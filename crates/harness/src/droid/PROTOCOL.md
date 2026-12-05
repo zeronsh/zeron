@@ -52,10 +52,12 @@ The host uses the same effective access when it prepares the MCP grant. A
 change in legacy MCP access starts a new process after outstanding work ends.
 The old grant is retired first. The RPC rejects `modelId: "default"` on 1.27.0.
 Zeron keeps the default from fresh initialization separate from active settings.
-On restore it initializes a no-tools session without prompting, then loads the
-saved session in the same process. A clean-home probe confirmed unrestricted
-Read returned after loading. Named models use a compatible listed effort when
-there is no explicit effort or same-model setting to keep.
+On restore the coding process loads the saved session directly. A separate
+no-tools process checks defaults in a temporary working directory without the
+coding grant, and with user, project, and plugin hooks disabled. Organization
+hooks may still run and the probe session can persist in Factory history.
+If load omits its model catalog, Zeron uses the catalog from this probe to
+choose compatible named-model effort.
 
 ## Zeron tools
 
@@ -96,8 +98,9 @@ notification}`:
 - `queued_messages_discarded`: messages that were not delivered, named by
   `drainedRequestIds`, else `messages[].requestId`, else `requestId`.
   Zeron rejects the matching routed messages without rotating the reply or
-  retrying them. Stop during a follow-up settings or tool check does not submit
-  the prompt, and Zeron retires that process.
+  retrying them. Late rejections release a terminal turn once the last delivery
+  is rejected. Both Stop signals can cancel a pending settings or tool check
+  without submitting the prompt, and Zeron retires that process.
 - `agent_turn_completed {turnId, reason}`: the only end of a turn
   (`completed`, `cancelled`, or an error). Neither the ACK nor
   `droid_working_state_changed` is one.

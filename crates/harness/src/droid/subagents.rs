@@ -230,14 +230,18 @@ impl Child {
                 continue;
             }
             let message_id = string(&record, "id");
-            if record["type"] != "message"
-                || message_id.is_empty()
-                || !shown.insert(message_id.into())
-            {
+            if record["type"] != "message" || message_id.is_empty() {
                 continue;
             }
+            let replay = !shown.insert(message_id.into());
             let message = &record["message"];
             for block in message["content"].as_array().into_iter().flatten() {
+                if replay {
+                    if message["role"] == "assistant" && block["type"] == "tool_use" {
+                        let _ = tools.tool_call(block);
+                    }
+                    continue;
+                }
                 events.extend(match (string(message, "role"), string(block, "type")) {
                     ("assistant", "text") if !string(block, "text").is_empty() => {
                         Some(AgentEvent::TextDelta {
@@ -467,6 +471,30 @@ mod tests {
             write_message(&mut foreign, "m3", "FOREIGN");
             assert!(feed.poll().is_empty());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn droid_same_child_replay_keeps_open_tool_results() {
+        let root = tempfile::tempdir().unwrap();
+        let mut feed = feed(root.path());
+        let path = root
+            .path()
+            .join(".factory/sessions/worktree")
+            .join(format!("{CHILD}.jsonl"));
+        let call = json!({"type":"message","id":"m1","message":{"role":"assistant","content":[{"type":"tool_use","id":"tool-1","name":"Read","input":{"file_path":"file"}}]}});
+        let result = json!({"type":"message","id":"m2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-1","content":"answer"}]}});
+        writeln!(history(root.path(), "parent", "task"), "{call}").unwrap();
+        feed.start(CHILD, "task", "prompt");
+        assert!(
+            matches!(feed.poll().as_slice(), [AgentEvent::Subagent { event, .. }] if matches!(event.as_ref(), AgentEvent::ToolCall { id, .. } if id == "tool-1"))
+        );
+        std::fs::rename(&path, path.with_extension("old")).unwrap();
+        writeln!(history(root.path(), "parent", "task"), "{call}\n{result}").unwrap();
+        assert!(
+            matches!(feed.poll().as_slice(), [AgentEvent::Subagent { event, .. }] if matches!(event.as_ref(), AgentEvent::ToolResult { id, output: Some(output), .. } if id == "tool-1" && output == "answer"))
+        );
+        assert!(feed.poll().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

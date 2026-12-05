@@ -907,17 +907,13 @@ async fn droid_resume_missing_only_falls_back_and_auth_does_not() {
         let events = done(&mut run.events).await;
         close(run).await;
         let frames = frames(&log);
-        assert_eq!(
-            frames[0]["params"]["restrictToolIds"],
-            json!(["__no-tools__"])
-        );
-        assert_eq!(frames[1]["method"], "droid.load_session");
-        assert_eq!(frames[1]["params"]["sessionId"], "droid-fixture-session");
+        assert_eq!(frames[0]["method"], "droid.load_session");
+        assert_eq!(frames[0]["params"]["sessionId"], "droid-fixture-session");
         assert_eq!(
             frames
                 .iter()
-                .skip(1)
-                .any(|f| f["method"] == "droid.initialize_session"),
+                .any(|f| f["method"] == "droid.initialize_session"
+                    && f["params"]["cwd"] == json!(temp.path())),
             scenario == "missing"
         );
         assert_eq!(events.iter().any(|e|matches!(e,AgentEvent::TextDelta {text} if text.contains("without the previous context"))),scenario=="missing");
@@ -1564,10 +1560,32 @@ async fn droid_default_is_not_the_last_model_on_switch_or_restore() {
     req.resume = Some("droid-fixture-session".into());
     req.model = Some("default".into());
     req.reasoning = None;
+    let mut run = start(req.clone()).await;
+    done(&mut run.events).await;
+    close(run).await;
+    req.model = Some("fixture-mini-fast".into());
+    req.prompt = "resume from auto".into();
     let mut run = start(req).await;
     done(&mut run.events).await;
     close(run).await;
     let log = frames(&dir.path().join("frames.jsonl"));
+    let initializations: Vec<_> = log
+        .iter()
+        .filter(|f| f["method"] == "droid.initialize_session")
+        .collect();
+    assert_eq!(
+        initializations
+            .iter()
+            .filter(|f| f["params"]["cwd"] == json!(dir.path()))
+            .count(),
+        1
+    );
+    assert_eq!(initializations.len(), 3);
+    assert!(
+        initializations[1..]
+            .iter()
+            .all(|f| f["params"]["restrictToolIds"] == json!(["__no-tools__"]))
+    );
     let updates: Vec<_> = log
         .iter()
         .filter(|f| f["method"] == "droid.update_session_settings")
@@ -1584,7 +1602,91 @@ async fn droid_default_is_not_the_last_model_on_switch_or_restore() {
             ("auto", "none"),
             ("fixture-mini-fast", "minimal"),
             ("fixture-mini", "low"),
-            ("fixture-mini", "low")
+            ("fixture-mini", "low"),
+            ("fixture-mini-fast", "minimal")
         ]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn droid_durable_interrupt_wins_against_a_ready_settings_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let req = coding_request(dir.path(), "cancel-with-ready-reply", "first");
+    let mut run = start(req).await;
+    done(&mut run.events).await;
+    let mut steer = SteerMessage::text("never send");
+    steer.message_id = Some("cancelled-row".into());
+    run.steering.send(steer).await.unwrap();
+    let log = dir.path().join("frames.jsonl");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while frames(&log)
+            .iter()
+            .filter(|f| f["method"] == "droid.update_session_settings")
+            .count()
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    std::fs::write(dir.path().join("release-settings"), "").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !dir.path().join("settings-sent").is_file() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    run.interrupt.cancel();
+    let events = done(&mut run.events).await;
+    assert!(events.iter().any(|event| matches!(event, AgentEvent::SteerRejected { message_id } if message_id == "cancelled-row")));
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::Done {
+            status: DoneStatus::Interrupted,
+            ..
+        })
+    ));
+    close(run).await;
+    assert_eq!(sent_prompts(dir.path()), ["first"]);
+}
+
+#[tokio::test]
+async fn droid_checked_catalog_preserves_late_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = coding_request(dir.path(), "discard-at-catalog", "wait");
+    req.disable_native_subagents = true;
+    let mut run = start_input(
+        req,
+        Box::new(|_| panic!("no permission request before prompting")),
+    )
+    .await;
+    while !matches!(next(&mut run.events).await, AgentEvent::TextDelta { .. }) {}
+    let mut discarded = SteerMessage::text("ack-steer");
+    discarded.message_id = Some("old-row".into());
+    run.steering.send(discarded).await.unwrap();
+    assert!(
+        !done(&mut run.events)
+            .await
+            .iter()
+            .any(|event| matches!(event, AgentEvent::SteerRejected { .. }))
+    );
+    run.steering
+        .send(SteerMessage::text("ordinary"))
+        .await
+        .unwrap();
+    let events = done(&mut run.events).await;
+    assert!(events.iter().any(
+        |event| matches!(event, AgentEvent::SteerRejected { message_id } if message_id == "old-row")
+    ));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TextDelta { text } if text == "ordinary"))
+    );
+    close(run).await;
+    assert!(
+        frames(&dir.path().join("frames.jsonl"))
+            .iter()
+            .any(|f| f["id"] == "catalog-permission" && f["result"]["selectedOption"] == "cancel")
     );
 }

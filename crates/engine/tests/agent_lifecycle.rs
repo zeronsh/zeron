@@ -270,9 +270,17 @@ impl Harness for Agent {
                     }
                     steer = controls.steering.recv() => {
                         let Some(steer) = steer else { return };
-                        if harness == HarnessId::Droid && steer.prompt == "discard fixture" {
+                        if harness == HarnessId::Droid
+                            && matches!(steer.prompt.as_str(), "discard fixture" | "late discard fixture")
+                        {
                             if let Some(message_id) = steer.message_id {
-                                if !send(AgentEvent::SteerRejected { message_id }).await || !send(done()).await {
+                                let rejected = AgentEvent::SteerRejected { message_id };
+                                let (first, second) = if steer.prompt == "late discard fixture" {
+                                    (done(), rejected)
+                                } else {
+                                    (rejected, done())
+                                };
+                                if !send(first).await || !send(second).await {
                                     return;
                                 }
                             }
@@ -529,6 +537,15 @@ async fn droid_disables_native_subagents_in_delegated_runs_on_each_transport() {
 
 #[tokio::test]
 async fn droid_rejected_steer_does_not_keep_the_chat_working() {
+    droid_rejection_case(false).await;
+}
+
+#[tokio::test]
+async fn droid_rejection_after_done_publishes_pending_completion() {
+    droid_rejection_case(true).await;
+}
+
+async fn droid_rejection_case(late: bool) {
     let rig = rig_for(HarnessId::Droid, false);
     let mut start = request("running-discard");
     start.harness = Some(HarnessId::Droid);
@@ -549,7 +566,12 @@ async fn droid_rejected_steer_does_not_keep_the_chat_working() {
         .unwrap()
         .last_completed_turn;
     let mut discard = start.clone();
-    discard.prompt = "discard fixture".into();
+    discard.prompt = if late {
+        "late discard fixture"
+    } else {
+        "discard fixture"
+    }
+    .into();
     rig.core
         .sessions
         .dispatch(

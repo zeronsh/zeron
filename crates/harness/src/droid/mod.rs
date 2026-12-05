@@ -229,8 +229,9 @@ impl DroidHarness {
         launch: Launch,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         let params = launch.params(&request)?;
+        let executable = self.resolve_executable()?;
         let mut host = Host::spawn(
-            &self.resolve_executable()?,
+            &executable,
             Path::new(&request.cwd),
             &request.env,
             launch.is_title(),
@@ -257,19 +258,28 @@ impl DroidHarness {
             };
             tokio::pin!(abandoned);
             let opened = tokio::select! {
-                opened = open(&mut host, &launch, &params, &request, &tx) => Some(opened),
+                biased;
                 _ = &mut abandoned => None,
+                opened = open(&mut host, &executable, &launch, &params, &request, &tx) => Some(opened),
             };
             match opened {
                 Some(Ok(session)) => {
-                    let mut runner =
-                        Runner::new(&mut host, launch, tx, request, turn.clone(), session);
+                    let mut runner = Runner::new(
+                        &mut host,
+                        launch,
+                        tx,
+                        request,
+                        turn.clone(),
+                        interrupt.clone(),
+                        session,
+                    );
                     let result = tokio::select! {
-                        result = runner.run(&mut steering) => result,
-                        _ = &mut abandoned => {
+                        biased;
+                        _ = consumer.closed() => {
                             runner.interrupt().await;
                             Ok(())
                         }
+                        result = runner.run(&mut steering) => result,
                     };
                     runner.close(result).await;
                 }
@@ -407,7 +417,14 @@ impl Host {
         let mut command = Command::new(exe);
         crate::process::owned::configure(&mut command);
         crate::compose_child_path(&mut command, exe);
-        command.env_remove(McpServer::RUN_FILE_ENV);
+        for key in [
+            McpServer::RUN_FILE_ENV,
+            McpServer::TOKEN_ENV,
+            McpServer::TOKEN_FILE_ENV,
+            zeron_proto::ORIGIN_ENV,
+        ] {
+            command.env_remove(key);
+        }
         crate::apply_run_env(&mut command, env);
         command
             .args([
@@ -495,7 +512,7 @@ impl Host {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, HarnessError> {
-        self.call_inner(method, params, timeout, false).await
+        self.call_inner(method, params, timeout, false, false).await
     }
 
     async fn call_inner(
@@ -504,18 +521,23 @@ impl Host {
         params: Value,
         timeout: Duration,
         retain_notices: bool,
+        retain_requests: bool,
     ) -> Result<Value, HarnessError> {
         let mut response = self.client.request_now(method, params);
         tokio::time::timeout(timeout, async {
             loop {
                 tokio::select! {
-                    result = &mut response => return result,
-                    frame = self.next_wire() => {
-                        match frame? {
-                            frame if retain_notices && self.deferred.len() < 256 => self.deferred.push_back(frame),
-                            Incoming::Request { id, method, .. } => dialogs::refuse(&self.client, &id, &method),
-                            _ => {}
+                    result = &mut response => {
+                        if retain_notices && !retain_requests {
+                            for _ in 0..256 {
+                                let Ok(frame) = self.incoming.try_recv() else { break };
+                                self.retain_frame(frame, retain_notices, retain_requests);
+                            }
                         }
+                        return result;
+                    },
+                    frame = self.next_wire() => {
+                        self.retain_frame(frame?, retain_notices, retain_requests);
                     }
                 }
             }
@@ -524,6 +546,18 @@ impl Host {
         .map_err(|_| HarnessError::Protocol(format!("{method} timed out")))?
     }
 
+    fn retain_frame(&mut self, frame: Incoming, retain_notices: bool, retain_requests: bool) {
+        let retain = match &frame {
+            Incoming::Notification { .. } => retain_notices,
+            Incoming::Request { .. } => retain_requests,
+            Incoming::Eof => true,
+        };
+        if retain && self.deferred.len() < 256 {
+            self.deferred.push_back(frame);
+        } else if let Incoming::Request { id, method, .. } = frame {
+            dialogs::refuse(&self.client, &id, &method);
+        }
+    }
     async fn shutdown(&mut self, grace: Duration) {
         self.client.close_stdin();
         self.child.shutdown(grace).await;
@@ -547,6 +581,7 @@ struct Session {
 
 async fn open(
     host: &mut Host,
+    executable: &Path,
     launch: &Launch,
     params: &Value,
     request: &RunRequest,
@@ -557,23 +592,6 @@ async fn open(
             session[key] = value.clone();
         }
         session
-    };
-    let defaults = if request.resume.is_some() {
-        Some(
-            host.call(
-                "droid.initialize_session",
-                json!({
-                    "machineId": "default",
-                    "cwd": request.cwd,
-                    "toolExecutionMode": "direct_only",
-                    "restrictToolIds": ["__no-tools__"],
-                }),
-                START_TIMEOUT,
-            )
-            .await?,
-        )
-    } else {
-        None
     };
     let loaded = match &request.resume {
         Some(id) => {
@@ -626,13 +644,63 @@ async fn open(
             )));
         }
     }
+    let probe = if resumed {
+        Some(probe_defaults(executable, request).await?)
+    } else {
+        None
+    };
+    let models = catalog::models(&json!({"models":session["availableModels"]}));
+    let models = if models.is_empty() {
+        probe.as_ref().map_or(models, |probe| {
+            catalog::models(&json!({"models":probe["availableModels"]}))
+        })
+    } else {
+        models
+    };
     Ok(Session {
         id,
         settings: settings.clone(),
-        defaults: defaults.as_ref().unwrap_or(&session)["settings"].clone(),
-        models: catalog::models(&json!({"models":session["availableModels"]})),
+        defaults: probe.as_ref().unwrap_or(&session)["settings"].clone(),
+        models,
         resumed,
     })
+}
+
+async fn probe_defaults(executable: &Path, request: &RunRequest) -> Result<Value, HarnessError> {
+    let scratch = tempfile::tempdir()?;
+    let mut env: BTreeMap<_, _> = request
+        .env
+        .iter()
+        .filter(|(key, _)| {
+            matches!(
+                key.as_str(),
+                "FACTORY_API_KEY" | "FACTORY_HOME_OVERRIDE" | "DROID_FIXTURE_LOG"
+            )
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if let Some(home) = env.get_mut("FACTORY_HOME_OVERRIDE") {
+        *home = Path::new(&request.cwd)
+            .join(&*home)
+            .to_string_lossy()
+            .into_owned();
+    }
+    let mut host = Host::spawn(executable, scratch.path(), &env, true)?;
+    let result = host
+        .call(
+            "droid.initialize_session",
+            json!({
+                "machineId": "default",
+                "cwd": scratch.path(),
+                "toolExecutionMode": "direct_only",
+                "restrictToolIds": ["__no-tools__"],
+                "autoRejectPermissionRequests": true,
+            }),
+            START_TIMEOUT,
+        )
+        .await;
+    host.shutdown(Duration::from_secs(3)).await;
+    result
 }
 
 fn failed(error: &HarnessError, session_id: Option<String>) -> AgentEvent {
@@ -667,6 +735,7 @@ struct Runner<'a> {
     tx: mpsc::Sender<Output>,
     request: RunRequest,
     control: crate::TurnControl,
+    interrupt: crate::CancellationToken,
     session_id: String,
     settings: Value,
     defaults: Value,
@@ -691,6 +760,7 @@ impl<'a> Runner<'a> {
         tx: mpsc::Sender<Output>,
         request: RunRequest,
         control: crate::TurnControl,
+        interrupt: crate::CancellationToken,
         session: Session,
     ) -> Self {
         let Session {
@@ -714,6 +784,7 @@ impl<'a> Runner<'a> {
             tx,
             request,
             control,
+            interrupt,
             session_id,
             settings,
             defaults,
@@ -753,15 +824,14 @@ impl<'a> Runner<'a> {
             assistant_message_id: self.assistant.clone(),
         })
         .await;
-        if self.control.stop_requested().now_or_never().is_some() {
+        let Some(first_request) = self.send_message(
+            self.request.prompt.clone(),
+            self.request.attachments.clone(),
+        ) else {
             self.control.retire_after_turn();
             self.finish(DoneStatus::Interrupted, None).await;
             return Ok(());
-        }
-        let first_request = self.send_message(
-            self.request.prompt.clone(),
-            self.request.attachments.clone(),
-        );
+        };
         self.turn = Some(Turn {
             first_request,
             ..Turn::default()
@@ -783,6 +853,10 @@ impl<'a> Runner<'a> {
             let stop_by = self.turn.as_ref().and_then(|turn| turn.stop_by);
             tokio::select! {
                 biased;
+                _ = self.interrupt.cancelled() => {
+                    self.interrupt().await;
+                    return Ok(());
+                }
                 _ = child_poll.tick(), if self.children.pending() > 0 => {
                     let events = self.child_io(|children| children.poll()).await;
                     self.child_events(events).await;
@@ -819,7 +893,12 @@ impl<'a> Runner<'a> {
                     {
                         queued.push_back(message);
                     }
-                    Some(message) => { self.follow_up(message.prompt, message.attachments, message.message_id); }
+                    Some(message) => {
+                        if self.follow_up(message.prompt, message.attachments, message.message_id).is_none() {
+                            self.interrupt().await;
+                            return Ok(());
+                        }
+                    }
                     None => mailbox_open = false,
                 },
                 _ = self.control.stop_requested(), if self.turn.is_none() => {}
@@ -841,13 +920,16 @@ impl<'a> Runner<'a> {
         }));
     }
 
-    fn send_message(&mut self, text: String, images: Vec<String>) -> String {
+    fn send_message(&mut self, text: String, images: Vec<String>) -> Option<String> {
         let (text, attached) = self
             .instructions
             .prepare(&text, crate::starts_with_slash_command(&text));
         let mut params = json!({ "text": text });
         if !images.is_empty() {
             params["imagePaths"] = json!(images);
+        }
+        if self.interrupt.is_cancelled() || self.control.stop_requested().now_or_never().is_some() {
+            return None;
         }
         let (id, response) = self
             .host
@@ -857,7 +939,7 @@ impl<'a> Runner<'a> {
         if attached {
             self.instruction_request = Some(id.clone());
         }
-        id
+        Some(id)
     }
 
     fn follow_up(
@@ -865,10 +947,10 @@ impl<'a> Runner<'a> {
         text: String,
         images: Vec<String>,
         message_id: Option<String>,
-    ) -> String {
-        let id = self.send_message(text, images);
+    ) -> Option<String> {
+        let id = self.send_message(text, images)?;
         self.deliveries.insert(id.clone(), message_id);
-        id
+        Some(id)
     }
 
     async fn prompt(&mut self, message: SteerMessage) -> Result<bool, HarnessError> {
@@ -879,15 +961,23 @@ impl<'a> Runner<'a> {
             self.request.auto_approve = config.auto_approve;
             self.request.plan = config.plan;
         }
-        if !self.ready_to_prompt(false).await? {
+        let first_request = if self.ready_to_prompt(false).await? {
+            self.follow_up(
+                message.prompt,
+                message.attachments,
+                message.message_id.clone(),
+            )
+        } else {
+            None
+        };
+        let Some(first_request) = first_request else {
             self.control.retire_after_turn();
             if let Some(message_id) = message.message_id {
                 self.emit(AgentEvent::SteerRejected { message_id }).await;
             }
             self.finish(DoneStatus::Interrupted, None).await;
             return Ok(false);
-        }
-        let first_request = self.follow_up(message.prompt, message.attachments, message.message_id);
+        };
         self.turn = Some(Turn {
             first_request,
             ..Turn::default()
@@ -897,12 +987,36 @@ impl<'a> Runner<'a> {
 
     async fn ready_to_prompt(&mut self, startup: bool) -> Result<bool, HarnessError> {
         let control = self.control.clone();
+        let interrupt = self.interrupt.clone();
         tokio::select! {
             biased;
+            _ = interrupt.cancelled() => return Ok(false),
             _ = control.stop_requested() => return Ok(false),
-            result = self.configure(startup) => result?,
+            result = self.prepare_prompt(startup) => result?,
         }
-        Ok(control.stop_requested().now_or_never().is_none())
+        Ok(!interrupt.is_cancelled() && control.stop_requested().now_or_never().is_none())
+    }
+
+    async fn prepare_prompt(&mut self, startup: bool) -> Result<(), HarnessError> {
+        self.configure(startup).await?;
+        let frames = std::mem::take(&mut self.host.deferred);
+        for frame in frames {
+            match frame {
+                Incoming::Notification { method, params } if method == SESSION_NOTIFICATION => {
+                    self.notification(params).await;
+                }
+                Incoming::Request { id, method, .. } => {
+                    dialogs::refuse(&self.host.client, &id, &method)
+                }
+                Incoming::Eof => {
+                    return Err(HarnessError::Protocol(
+                        "Droid stdout closed before prompting".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
     fn stop(&mut self) {
         let Some(turn) = self.turn.as_mut().filter(|turn| turn.stop_by.is_none()) else {
@@ -959,7 +1073,13 @@ impl<'a> Runner<'a> {
         };
         let catalog = self
             .host
-            .call_inner("droid.list_tools", json!({}), timeout, !checked)
+            .call_inner(
+                "droid.list_tools",
+                json!({}),
+                timeout,
+                true,
+                self.turn.is_some(),
+            )
             .await?;
         let tools = catalog["tools"]
             .as_array()

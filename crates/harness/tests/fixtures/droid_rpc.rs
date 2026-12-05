@@ -158,6 +158,7 @@ fn main() {
     let mut configured = false;
     let mut restricted = false;
     let mut updates = 0;
+    let mut late_discard = None;
     let scenario = std::env::var("DROID_FIXTURE_SCENARIO").unwrap_or_default();
     for line in io::stdin().lock().lines() {
         let line = line.unwrap();
@@ -177,6 +178,10 @@ fn main() {
         assert_eq!(frame["factoryApiVersion"], "1.0.0");
         assert!(frame["id"].is_string());
         if frame["type"] == "response" {
+            if frame["id"] == "catalog-permission" {
+                assert_eq!(frame["result"]["selectedOption"], "cancel");
+                continue;
+            }
             if let Some(id) = frame["id"].as_str().filter(|id| id.starts_with("title-")) {
                 if id.ends_with("-permission") {
                     assert_eq!(frame["result"]["selectedOption"], "cancel");
@@ -230,7 +235,14 @@ fn main() {
             "droid.initialize_session" => {
                 title = params.get("systemPrompt").is_some();
                 restricted = params.get("disabledToolIds").is_some();
-                if title {
+                if !title && params["restrictToolIds"] == json!(["__no-tools__"]) {
+                    let policy: Value = serde_json::from_slice(
+                        &std::fs::read(settings_file.expect("isolated defaults settings")).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(policy["hooks"]["hooksDisabled"], true);
+                    assert!(std::env::var_os(zeron_proto::McpServer::RUN_FILE_ENV).is_none());
+                } else if title {
                     let settings_file = settings_file.expect("title runtime settings");
                     let runtime: Value =
                         serde_json::from_slice(&std::fs::read(settings_file).unwrap()).unwrap();
@@ -298,9 +310,17 @@ fn main() {
                     children_started = false;
                 }
                 if scenario != "no-barrier" && !(scenario == "stop-settings" && updates > 1) {
+                    if scenario == "cancel-with-ready-reply" && updates == 2 {
+                        while !std::path::Path::new("release-settings").is_file() {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                    }
                     notification(
                         json!({"type":"settings_updated","requestId":id,"settings":settings}),
                     );
+                    if scenario == "cancel-with-ready-reply" && updates == 2 {
+                        std::fs::write("settings-sent", "").unwrap();
+                    }
                 }
             }
             "droid.list_tools" => {
@@ -316,17 +336,25 @@ fn main() {
                 if scenario == "stop-catalog" && updates > 1 {
                     continue;
                 }
+                if let Some(discarded) = late_discard.take() {
+                    notification(json!({"type":"queued_messages_discarded","requestId":discarded}));
+                    request("catalog-permission", "droid.request_permission", json!({}));
+                }
                 let result = match scenario.as_str() {
                     "mcp-policy" | "factory-mcp" => json!({"tools":[
                         {"id":"mcp_external_server_marker_tool","llmId":"external_server___marker_tool","currentlyAllowed":true}
                     ]}),
-                    "delegate" | "delegate-leak" | "stop-catalog" if restricted => json!({"tools":[
-                        {"id":"task-cli","llmId":"Task","currentlyAllowed":scenario == "delegate-leak"},
-                        {"id":"task-output-cli","llmId":"TaskOutput","currentlyAllowed":false},
-                        {"id":"task-stop-cli","llmId":"TaskStop","currentlyAllowed":false},
-                        {"id":"spawn-agent","llmId":"SpawnAgent","currentlyAllowed":false},
-                        {"id":"read-cli","llmId":"Read","currentlyAllowed":true},
-                    ]}),
+                    "delegate" | "delegate-leak" | "stop-catalog" | "discard-at-catalog"
+                        if restricted =>
+                    {
+                        json!({"tools":[
+                            {"id":"task-cli","llmId":"Task","currentlyAllowed":scenario == "delegate-leak"},
+                            {"id":"task-output-cli","llmId":"TaskOutput","currentlyAllowed":false},
+                            {"id":"task-stop-cli","llmId":"TaskStop","currentlyAllowed":false},
+                            {"id":"spawn-agent","llmId":"SpawnAgent","currentlyAllowed":false},
+                            {"id":"read-cli","llmId":"Read","currentlyAllowed":true},
+                        ]})
+                    }
                     "title-tools-enabled" => {
                         json!({"tools":[{"id":"Read","currentlyAllowed":true}]})
                     }
@@ -362,6 +390,12 @@ fn main() {
                 }
                 if matches!(params["text"].as_str(), Some("ack-steer" | "discard-steer")) {
                     notification(json!({"type":"assistant_text_delta","textDelta":"queued"}));
+                    if scenario == "discard-at-catalog" {
+                        late_discard = Some(id.clone());
+                        completed(&active, "completed");
+                        ongoing = false;
+                        continue;
+                    }
                     if params["text"] == "discard-steer" {
                         notification(
                             json!({"type":"queued_messages_discarded","requestId":id,"text":params["text"]}),
