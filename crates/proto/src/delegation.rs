@@ -1298,6 +1298,54 @@ pub fn contains_zeron_cli_invocation(command: &str) -> bool {
     parse_zeron_cli_command(command).is_some()
 }
 
+/// Whether a command's text could reach the Zeron CLI at all.
+///
+/// The parser above only recognizes an invocation it can see as a command word.
+/// A command that spells the CLI's name where it would be run — a command word
+/// in any of its segments, a nested shell script, a command substitution — is
+/// treated as one too, as is one whose expansions might spell it. A command
+/// that only carries the name in a path or an argument (`cd ~/Projects/zeron`)
+/// cannot put a grant's arguments into its own text, so it stays readable.
+pub fn may_reach_zeron_cli(command: &str) -> bool {
+    may_reach_zeron_cli_within(command, 0)
+}
+
+fn may_reach_zeron_cli_within(command: &str, depth: u8) -> bool {
+    if depth > MAX_SHELL_PARSE_DEPTH {
+        return true;
+    }
+    if contains_zeron_cli_invocation(command) {
+        return true;
+    }
+    let (segments, _) = tokenize_shell_segments(command);
+    for seg in &segments {
+        let (idx, _, env_script) = unwrap_command_wrappers(&seg.tokens);
+        if let Some(script) = env_script {
+            if may_reach_zeron_cli_within(&script, depth + 1) {
+                return true;
+            }
+            continue;
+        }
+        let Some(head) = seg.tokens.get(idx) else {
+            continue;
+        };
+        if is_zeron_executable(&head.text) {
+            return true;
+        }
+        if let Some(script) = extract_nested_shell_script(&seg.tokens[idx..])
+            && may_reach_zeron_cli_within(&script, depth + 1)
+        {
+            return true;
+        }
+    }
+    for sub in extract_command_substitutions(command) {
+        if may_reach_zeron_cli_within(&sub, depth + 1) {
+            return true;
+        }
+    }
+    command.contains('$') && command.to_ascii_lowercase().contains("zeron")
+}
+
 pub fn redact_zeron_cli_command(invocations: &[ZeronCliInvocation]) -> String {
     let labels: Vec<String> = invocations
         .iter()
@@ -1695,5 +1743,24 @@ mod tests {
         assert!(!contains_zeron_cli_invocation(
             r#"rg "zeron tool call" crates/"#
         ));
+    }
+
+    #[test]
+    fn a_command_that_names_the_cli_may_reach_it() {
+        assert!(may_reach_zeron_cli("zeron tool call send_message '{}'"));
+        assert!(may_reach_zeron_cli("./Zeron --help"));
+        assert!(may_reach_zeron_cli("cd ~ && zeron tool call send_message '{}'"));
+        assert!(may_reach_zeron_cli("sh -c 'zeron mcp call linear list_issues'"));
+        assert!(may_reach_zeron_cli("z=zeron; $z tool call send_message '{}'"));
+        assert!(may_reach_zeron_cli("$(zeron tool call whoami)"));
+    }
+
+    #[test]
+    fn a_command_that_only_carries_the_name_reads_as_it_is() {
+        assert!(!may_reach_zeron_cli("grep -rn status_v2 ~/projects"));
+        assert!(!may_reach_zeron_cli("cargo test --secret-flag"));
+        assert!(!may_reach_zeron_cli("cd /Users/vanik/Projects/zeron && cargo build"));
+        assert!(!may_reach_zeron_cli("rg zeron crates/"));
+        assert!(!may_reach_zeron_cli("git -C ~/Projects/zeron status"));
     }
 }
