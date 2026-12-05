@@ -167,6 +167,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(terminal::bridge(&argv[2..]));
     }
     relaunch::remember();
+    #[cfg(feature = "beta")]
+    {
+        let defaults = zeron_cli::env_file_defaults();
+        if !defaults.is_empty() {
+            let keys: Vec<&str> = defaults.iter().map(|(key, _)| *key).collect();
+            eprintln!("zeron-zgx: {} from {}", keys.join(", "), zeron_cli::env_file().unwrap_or_default().display());
+        }
+        for (key, value) in defaults {
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
     if std::env::var_os("ZGX_CHECK").is_none() {
         unsafe { std::env::set_var("ZGX_CHECK", "0") };
     }

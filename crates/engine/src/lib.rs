@@ -1213,6 +1213,7 @@ impl Engine {
             wake_update::arm();
         }
         let auth = Self::build_auth(&config).await;
+        auth.refuse_foreign_session()?;
         let mut auth_state = auth.watch_state();
         let workspace_scope = Self::initial_workspace_scope(&auth);
         let mut profile = Self::resolve_profile(&config, &auth, workspace_scope)?;
