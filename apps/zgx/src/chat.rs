@@ -696,6 +696,7 @@ pub(crate) fn known_harness_name(id: &str) -> &str {
         "hermes" => "Hermes",
         "antigravity" => "Antigravity",
         "muse" => "Muse",
+        "droid" => "Factory Droid",
         "mock" => "Mock",
         _ => id,
     }
@@ -6665,6 +6666,16 @@ mod tests {
         let words = super::thought_words(&format!("\n{}\n", long.join("\n")));
         assert!(words.starts_with("line 1\n") && words.ends_with("\nline 30"), "{words}");
         assert_eq!(words.lines().count(), 30);
+    }
+
+    #[test]
+    fn a_switch_to_native_droid_has_the_factory_name_and_mark() {
+        assert_eq!(super::known_harness_name("droid"), "Factory Droid");
+        assert_eq!(super::switch_mark("droid").as_deref(), Some("droid"));
+        assert_ne!(
+            super::switch_mark("droid"),
+            super::switch_mark("acp.factory-droid")
+        );
     }
 
     #[test]

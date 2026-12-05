@@ -48,6 +48,7 @@ pub struct TurnControl {
     background: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     processes: std::sync::Arc<background::BackgroundWork>,
     agent_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    retiring: std::sync::Arc<std::sync::atomic::AtomicBool>,
     recovery_prompt: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
@@ -58,6 +59,15 @@ impl TurnControl {
 
     pub async fn stop_requested(&self) {
         self.stop.notified().await;
+    }
+
+    pub fn retire_after_turn(&self) {
+        self.retiring
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn retiring(&self) -> bool {
+        self.retiring.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn set_recovery_prompt(&self, prompt: Option<String>) {
@@ -345,6 +355,7 @@ pub mod claude;
 pub mod codex;
 pub mod agent_ports;
 pub mod cursor;
+pub mod droid;
 pub(crate) mod executable;
 pub mod install;
 pub(crate) mod jsonl_tail;
@@ -684,6 +695,7 @@ pub use acp::AcpHarness;
 pub use claude::ClaudeHarness;
 pub use codex::CodexHarness;
 pub use cursor::CursorHarness;
+pub use droid::DroidHarness;
 pub use opencode::OpencodeHarness;
 pub use muse::MuseHarness;
 pub use pi::PiHarness;
@@ -939,12 +951,12 @@ pub(crate) fn with_system_instructions(
 pub fn supports_titles(id: HarnessId) -> bool {
     matches!(
         id,
-        HarnessId::Codex | HarnessId::ClaudeCode | HarnessId::Mock
+        HarnessId::Codex | HarnessId::ClaudeCode | HarnessId::Droid | HarnessId::Mock
     )
 }
 
 pub fn switches_native_subagents(id: HarnessId) -> bool {
-    matches!(id, HarnessId::ClaudeCode)
+    matches!(id, HarnessId::ClaudeCode | HarnessId::Droid)
 }
 
 pub fn supports_code_mode(id: HarnessId) -> bool {

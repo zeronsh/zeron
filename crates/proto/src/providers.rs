@@ -30,7 +30,7 @@ pub fn provider_name(harness: HarnessId) -> &'static str {
 }
 
 pub fn reports_usage(harness: HarnessId) -> bool {
-    harness != HarnessId::Fx
+    !matches!(harness, HarnessId::Fx | HarnessId::Droid)
 }
 
 pub fn keeps_one_login(_harness: HarnessId) -> bool {
@@ -38,7 +38,10 @@ pub fn keeps_one_login(_harness: HarnessId) -> bool {
 }
 
 pub fn switches_accounts(harness: HarnessId) -> bool {
-    !matches!(harness, HarnessId::Hermes | HarnessId::Fx)
+    !matches!(
+        harness,
+        HarnessId::Hermes | HarnessId::Fx | HarnessId::Droid
+    )
 }
 
 pub fn provider_note(harness: HarnessId) -> Option<&'static str> {

@@ -95,6 +95,8 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("antigravity-acp", "antigravity"),
 ];
 
+const REPLACED: &[&str] = &["factory-droid"];
+
 pub fn built_in(registry_id: &str) -> Option<&'static str> {
     BUILT_IN
         .iter()
@@ -117,7 +119,10 @@ pub fn parse_index(bytes: &[u8]) -> Result<Vec<Entry>, String> {
         let Ok(entry) = serde_json::from_value::<Entry>(raw.clone()) else {
             continue;
         };
-        if valid(&entry) && !out.iter().any(|e| e.id == entry.id) {
+        if valid(&entry)
+            && !REPLACED.contains(&entry.id.as_str())
+            && !out.iter().any(|e| e.id == entry.id)
+        {
             out.push(entry);
         }
     }
@@ -1099,6 +1104,7 @@ mod tests {
                 { "id": "escapes", "name": "x", "version": "1", "distribution": { "binary": { "linux-x86_64": { "archive": "https://x.dev/a.zip", "cmd": "../../bin/sh" } } } },
                 { "id": "no-dist", "name": "x", "version": "1", "distribution": {} },
                 { "id": "gemini", "name": "Twice", "version": "1", "distribution": { "npx": { "package": "a@1.0.0" } } },
+                { "id": "factory-droid", "name": "Factory Droid", "version": "1", "description": "z", "distribution": { "npx": { "package": "droid@1.0.0" } } },
                 "not an object"
             ],
             "extensions": []

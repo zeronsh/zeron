@@ -626,6 +626,18 @@ test("a move to another agent shows its seam over the prompt that moved it", fun
 	expect(app:count('"Codex"')).to_be(1)
 end)
 
+test("an unloaded catalog still names and brands a switch to native Droid", function()
+	local app = mount("chat_fixture.luau")
+	app:resize(900, 700)
+	open(app, "s2")
+	app:command("native_droid_switch")
+	settle(app)
+	local seam = '"Switched from Devin to Factory Droid"'
+	expect(app:has(seam)).to_be(true)
+	expect(app:has(`{seam} >> .registry-mark`)).to_be(false)
+	expect(app:error()).to_be_nil()
+end)
+
 test("a settled reply with no time still shows Copy under the pointer", function()
 	local app = mount("chat_fixture.luau")
 	app:resize(900, 700)

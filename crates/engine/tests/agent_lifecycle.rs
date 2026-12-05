@@ -26,6 +26,8 @@ struct Ledger {
     turn: Mutex<Option<TurnControl>>,
     mcp: Mutex<Vec<Option<zeron_proto::McpServer>>>,
     envs: Mutex<Vec<std::collections::BTreeMap<String, String>>>,
+    launch_policies: Mutex<Vec<bool>>,
+    live_configs: Mutex<Vec<RunRequest>>,
     instructions: Mutex<Vec<Option<String>>>,
     process: Mutex<Option<u32>>,
     wake: Mutex<Option<mpsc::UnboundedSender<String>>>,
@@ -34,6 +36,7 @@ struct Ledger {
 }
 
 struct Agent {
+    id: HarnessId,
     ledger: Arc<Ledger>,
     stops_when_idle: bool,
 }
@@ -50,7 +53,7 @@ fn done() -> AgentEvent {
 #[async_trait]
 impl Harness for Agent {
     fn id(&self) -> HarnessId {
-        HarnessId::Mock
+        self.id
     }
     fn display_name(&self) -> &str {
         "Agent"
@@ -75,6 +78,21 @@ impl Harness for Agent {
     }
     fn stops_when_idle(&self) -> bool {
         self.stops_when_idle
+    }
+    fn same_runtime(&self, live: &RunRequest, next: &RunRequest) -> bool {
+        if self.id == HarnessId::Droid {
+            return zeron_harness::DroidHarness::new().same_runtime(live, next);
+        }
+        live.model == next.model
+            && live.reasoning == next.reasoning
+            && zeron_harness::same_model_options(&live.model_options, &next.model_options)
+            && live.cwd == next.cwd
+            && live.access == next.access
+            && live.plan == next.plan
+    }
+    fn reconfigures_in_place(&self, live: &RunRequest, next: &RunRequest) -> bool {
+        self.id == HarnessId::Droid
+            && zeron_harness::DroidHarness::new().reconfigures_in_place(live, next)
     }
     fn configured_mcp_servers(
         &self,
@@ -116,6 +134,11 @@ impl Harness for Agent {
         ledger.mcp.lock().unwrap().push(request.mcp.clone());
         ledger.envs.lock().unwrap().push(request.env.clone());
         ledger
+            .launch_policies
+            .lock()
+            .unwrap()
+            .push(request.disable_native_subagents);
+        ledger
             .instructions
             .lock()
             .unwrap()
@@ -123,6 +146,7 @@ impl Harness for Agent {
         *ledger.turn.lock().unwrap() = Some(controls.turn.clone());
         controls.turn.set_agent_pid(*ledger.process.lock().unwrap());
         let (tx, rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(64);
+        let harness = self.id;
         tokio::spawn(async move {
             let turn = controls.turn.clone();
             let send = |event: AgentEvent| {
@@ -203,7 +227,7 @@ impl Harness for Agent {
                 }
             };
             let _ = send(AgentEvent::SessionStarted {
-                harness: HarnessId::Mock,
+                harness,
                 model: "agent".into(),
                 tools: vec![],
                 cwd: request.cwd.clone(),
@@ -211,7 +235,16 @@ impl Harness for Agent {
                 assistant_message_id: "a0".into(),
             })
             .await;
-            if !answer(request.prompt.clone()).await {
+            if harness == HarnessId::Droid && request.prompt == "running-discard" {
+                ledger.prompts.lock().unwrap().push(request.prompt.clone());
+                if !send(AgentEvent::TextDelta {
+                    text: "first turn".into(),
+                })
+                .await
+                {
+                    return;
+                }
+            } else if !answer(request.prompt.clone()).await {
                 return;
             }
             let (wake_tx, mut wakes) = mpsc::unbounded_channel::<String>();
@@ -237,6 +270,25 @@ impl Harness for Agent {
                     }
                     steer = controls.steering.recv() => {
                         let Some(steer) = steer else { return };
+                        if harness == HarnessId::Droid
+                            && matches!(steer.prompt.as_str(), "discard fixture" | "late discard fixture")
+                        {
+                            if let Some(message_id) = steer.message_id {
+                                let rejected = AgentEvent::SteerRejected { message_id };
+                                let (first, second) = if steer.prompt == "late discard fixture" {
+                                    (done(), rejected)
+                                } else {
+                                    (rejected, done())
+                                };
+                                if !send(first).await || !send(second).await {
+                                    return;
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some(config) = steer.config {
+                            ledger.live_configs.lock().unwrap().push(*config);
+                        }
                         let boundary = AgentEvent::Steered {
                             assistant_message_id: None,
                             next_assistant_message_id: None,
@@ -262,14 +314,19 @@ struct Rig {
 }
 
 fn rig(stops_when_idle: bool) -> Rig {
+    rig_for(HarnessId::Mock, stops_when_idle)
+}
+
+fn rig_for(id: HarnessId, stops_when_idle: bool) -> Rig {
     let ledger = Arc::new(Ledger::default());
     let registry = HarnessRegistry::new();
     registry.register(Arc::new(Agent {
+        id,
         ledger: ledger.clone(),
         stops_when_idle,
     }));
     let dir = tempfile::tempdir().unwrap();
-    let core = EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None)
+    let core = EngineCore::assemble(dir.path(), Arc::new(registry), id, None)
         .expect("engine core assembles");
     Rig {
         core,
@@ -323,7 +380,12 @@ impl Rig {
         let before = self.ledger.prompts.lock().unwrap().len();
         self.core
             .sessions
-            .dispatch(CHAT, HarnessId::Mock, request, None)
+            .dispatch(
+                CHAT,
+                request.harness.unwrap_or(HarnessId::Mock),
+                request,
+                None,
+            )
             .await
             .unwrap();
         wait_for(
@@ -366,6 +428,258 @@ impl Rig {
             "the idle agent to be stopped",
         )
         .await;
+    }
+}
+
+#[tokio::test]
+async fn droid_routes_unstamped_settings_into_a_stamped_session() {
+    let rig = rig_for(HarnessId::Droid, false);
+    rig.core
+        .sessions
+        .serve_mcp_endpoint(rig.core.rpc_service())
+        .await
+        .unwrap();
+    rig.core.sessions.set_cli_shim_ready(true);
+    let mut first = request("first");
+    first.harness = Some(HarnessId::Droid);
+    rig.send_request(first).await;
+    let mut second = request("second");
+    second.harness = Some(HarnessId::Droid);
+    second.model = Some("agent-2".into());
+    second.reasoning = Some(ReasoningLevel::High);
+    second.plan = true;
+    rig.send_request(second).await;
+    assert_eq!(rig.ledger.spawns.load(Ordering::SeqCst), 1);
+    assert!(rig.ledger.envs.lock().unwrap()[0].contains_key(zeron_proto::ORIGIN_ENV));
+    let configs = rig.ledger.live_configs.lock().unwrap();
+    assert_eq!(configs.len(), 1);
+    assert_eq!(configs[0].model.as_deref(), Some("agent-2"));
+    assert_eq!(configs[0].reasoning, Some(ReasoningLevel::High));
+    assert!(configs[0].plan);
+    assert!(!configs[0].env.contains_key(zeron_proto::ORIGIN_ENV));
+    drop(configs);
+    rig.core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn droid_disables_native_subagents_in_delegated_runs_on_each_transport() {
+    let rig = rig_for(HarnessId::Droid, false);
+    rig.core.sessions.async_delegation().set(true);
+    rig.core
+        .sessions
+        .serve_mcp_endpoint(rig.core.rpc_service())
+        .await
+        .unwrap();
+    rig.core
+        .registry
+        .set_native_subagents(HarnessId::Droid, false)
+        .unwrap();
+    let mut plain = request("root with preference");
+    plain.harness = Some(HarnessId::Droid);
+    rig.send_request(plain).await;
+    assert_eq!(
+        rig.ledger.launch_policies.lock().unwrap().as_slice(),
+        [true]
+    );
+    rig.core
+        .registry
+        .set_native_subagents(HarnessId::Droid, true)
+        .unwrap();
+    for (child, cli) in [("child-cli", true), ("child-fallback", false)] {
+        rig.core.sessions.set_cli_shim_ready(cli);
+        rig.core
+            .workspace
+            .create_chat_hosted(
+                child,
+                None,
+                Some(&rig.core.device_id),
+                None,
+                None,
+                Some("/tmp".into()),
+                Some(CHAT.into()),
+                Some(zeron_proto::ChildKind::Subagent),
+            )
+            .unwrap();
+        for enabled in [true, false] {
+            rig.core.sessions.async_delegation().set(enabled);
+            let mut req = request(child);
+            req.harness = Some(HarnessId::Droid);
+            let before = rig.ledger.prompts.lock().unwrap().len();
+            rig.core
+                .sessions
+                .dispatch(child, HarnessId::Droid, req, None)
+                .await
+                .unwrap();
+            wait_for(
+                || rig.ledger.prompts.lock().unwrap().len() > before,
+                "the delegated prompt",
+            )
+            .await;
+            {
+                let stamped = rig.ledger.launch_policies.lock().unwrap();
+                assert_eq!(stamped.last(), Some(&true));
+                let envs = rig.ledger.envs.lock().unwrap();
+                let env = envs.last().unwrap();
+                let mcp = rig.ledger.mcp.lock().unwrap();
+                if cli && cfg!(unix) && std::env::var_os("ZERON_LEGACY_MCP").is_none() {
+                    assert!(env.contains_key(zeron_proto::McpServer::RUN_FILE_ENV));
+                    assert!(mcp.last().unwrap().is_none());
+                } else {
+                    assert!(!env.contains_key(zeron_proto::McpServer::RUN_FILE_ENV));
+                    assert!(mcp.last().unwrap().is_some());
+                }
+            }
+            rig.core.sessions.terminate(child).await.unwrap();
+        }
+    }
+    rig.core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn droid_rejected_steer_does_not_keep_the_chat_working() {
+    droid_rejection_case(false).await;
+}
+
+#[tokio::test]
+async fn droid_rejection_after_done_publishes_pending_completion() {
+    droid_rejection_case(true).await;
+}
+
+async fn droid_rejection_case(late: bool) {
+    let rig = rig_for(HarnessId::Droid, false);
+    let mut start = request("running-discard");
+    start.harness = Some(HarnessId::Droid);
+    rig.core
+        .sessions
+        .dispatch(CHAT, HarnessId::Droid, start.clone(), None)
+        .await
+        .unwrap();
+    wait_for(
+        || !rig.ledger.prompts.lock().unwrap().is_empty(),
+        "the active turn",
+    )
+    .await;
+    let before = rig
+        .core
+        .sessions
+        .session_status(CHAT)
+        .unwrap()
+        .last_completed_turn;
+    let mut discard = start.clone();
+    discard.prompt = if late {
+        "late discard fixture"
+    } else {
+        "discard fixture"
+    }
+    .into();
+    rig.core
+        .sessions
+        .dispatch(
+            CHAT,
+            HarnessId::Droid,
+            discard,
+            Some("discarded-row".into()),
+        )
+        .await
+        .unwrap();
+    wait_for(
+        || {
+            rig.core.sessions.session_status(CHAT).is_some_and(|row| {
+                row.status == SessionStatus::Idle && row.last_completed_turn != before
+            })
+        },
+        "completion after a rejected delivery",
+    )
+    .await;
+    start.prompt = "next accepted prompt".into();
+    rig.send_request(start).await;
+    assert_eq!(
+        rig.ledger.prompts.lock().unwrap().as_slice(),
+        ["running-discard", "next accepted prompt"]
+    );
+    assert_eq!(rig.ledger.spawns.load(Ordering::SeqCst), 1);
+    rig.core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn droid_rotates_legacy_grants_before_access_changes() {
+    use zeron_proto::{AccessMode, McpServer};
+    for (old, new, legacy, old_access) in [
+        (
+            AccessMode::FullAccess,
+            AccessMode::Supervised,
+            false,
+            AccessMode::FullAccess,
+        ),
+        (
+            AccessMode::Supervised,
+            AccessMode::FullAccess,
+            false,
+            AccessMode::Supervised,
+        ),
+        (
+            AccessMode::Auto,
+            AccessMode::FullAccess,
+            true,
+            AccessMode::Supervised,
+        ),
+    ] {
+        let rig = rig_for(HarnessId::Droid, false);
+        rig.core
+            .sessions
+            .serve_mcp_endpoint(rig.core.rpc_service())
+            .await
+            .unwrap();
+        rig.core.sessions.set_cli_shim_ready(false);
+        let mut first = request("bg");
+        first.harness = Some(HarnessId::Droid);
+        first.access = old;
+        first.auto_approve = legacy;
+        rig.send_request(first).await;
+        let previous = rig.ledger.mcp.lock().unwrap()[0].clone().unwrap();
+        assert_eq!(
+            previous.env.contains_key("ZERON_RESTRICT_EXTERNAL_POOL"),
+            old_access != AccessMode::FullAccess
+        );
+        assert!(
+            rig.core
+                .sessions
+                .config_requires_transport_restart(CHAT, HarnessId::Droid, new)
+        );
+        let mut next = request("new grant");
+        next.harness = Some(HarnessId::Droid);
+        next.access = new;
+        assert!(
+            rig.core
+                .sessions
+                .transport_restart_blocked_by_busy(CHAT, HarnessId::Droid, &next)
+        );
+        assert!(
+            rig.core
+                .sessions
+                .dispatch(CHAT, HarnessId::Droid, next.clone(), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(rig.ledger.prompts.lock().unwrap().as_slice(), ["bg"]);
+        rig.ledger
+            .turn
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .set_background(0);
+        rig.send_request(next).await;
+        let current = rig.ledger.mcp.lock().unwrap()[1].clone().unwrap();
+        assert_eq!(
+            current.env.contains_key("ZERON_RESTRICT_EXTERNAL_POOL"),
+            new != AccessMode::FullAccess
+        );
+        let old_token = &previous.env[McpServer::TOKEN_ENV];
+        assert_ne!(current.env.get(McpServer::TOKEN_ENV), Some(old_token));
+        let (status, _) = post(&previous.env[McpServer::URL_ENV], old_token, "{}").await;
+        assert_eq!(status, 401);
+        rig.core.sessions.shutdown().await;
     }
 }
 
