@@ -76,8 +76,11 @@ cargo test --locked -p zeron-preview
 
 ## Code
 
-- Match the surrounding code: its naming, its idioms, and its comment density.
-  Comments explain *why*, not what.
+- Match the surrounding code: its naming and its idioms.
+- Write no comments, doc comments included. Names, types and structure carry
+  the meaning; when code seems to need a comment, rename or restructure it
+  instead. Explanations that matter to a reviewer go in the commit message or
+  the PR.
 - `cargo clippy --all-targets` should introduce no new warnings in code you
   touched.
 - Format only your own changes. Parts of the tree are not rustfmt-clean, and
