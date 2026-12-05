@@ -1,0 +1,7 @@
+<div id="counter" hx-ext="sse" sse-connect="/api/counters/{{name}}/events">
+  <output sse-swap="count">–</output>
+  <div class="actions">
+    <button hx-delete="/api/counters/{{name}}" hx-swap="none">Reset</button>
+    <button class="primary" hx-post="/api/counters/{{name}}" hx-swap="none">Increment</button>
+  </div>
+</div>
