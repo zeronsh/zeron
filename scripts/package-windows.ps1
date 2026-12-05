@@ -131,6 +131,7 @@ try {
         New-Item -ItemType Directory -Force -Path (Join-Path $files 'engine') | Out-Null
         Copy-Item -LiteralPath $ZgxEngine -Destination (Join-Path $files 'engine/zeron.exe')
         Copy-Item -Path 'apps/zgx/fonts/*-OFL.txt' -Destination $licenses
+        Copy-Item -LiteralPath 'apps/zgx/licenses/merman' -Destination (Join-Path $stage 'licenses/merman') -Recurse
     }
     Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
     if (-not $beta) {

@@ -512,14 +512,16 @@ licensed under `LICENSE`, like the rest of the repository.
 **Mermaid diagrams.** `apps/zgx/src/mermaid.rs` draws Mermaid with
 [Merman 0.11.0](https://github.com/Latias94/merman) (Copyright (c) 2026
 merman contributors). Exact versions are pinned in `apps/zgx/Cargo.lock`.
-Merman's crates carry these licences:
+Merman's crates carry these licences. Each crate's licence, notices and the
+licences of what it adapts ship with the app in `licenses/merman/<crate>/`
+(from `apps/zgx/licenses/merman/`).
 
 | Crate | License | Notes |
 | --- | --- | --- |
 | `merman`, `merman-core`, `merman-model`, `merman-markup`, `merman-render`, `merman-theme-contract`, `merman-layout-elk` | MIT OR Apache-2.0 | |
-| `merman-unicode-linebreak` | Apache-2.0 | A modified copy of [unicode-linebreak 0.1.5](https://github.com/axelf4/unicode-linebreak); its licence and notices ship in the crate (`THIRD_PARTY_LICENSES/`, `THIRD_PARTY_NOTICES.md`) |
+| `merman-unicode-linebreak` | Apache-2.0 | A modified copy of [unicode-linebreak 0.1.5](https://github.com/axelf4/unicode-linebreak); its licence and notices ship in `licenses/merman/merman-unicode-linebreak/` |
 | `roughr-merman` | MIT | A fork of roughr, Copyright (c) 2022 Orhan Balci and (c) 2019 Preet Shihn |
-| `merman-elk-layered` | **EPL-2.0** | A translation of [Eclipse ELK](https://github.com/eclipse-elk/elk)'s layered layout, used to lay out flowcharts. Its source, unmodified, is available from [crates.io](https://crates.io/crates/merman-elk-layered/0.11.0) and [the Merman repository](https://github.com/Latias94/merman/tree/main/crates/merman-elk-layered); the EPL-2.0 text is at https://www.eclipse.org/legal/epl-2.0/ and ships in the crate (`LICENSES/EPL-2.0.txt`). Zeron's own code is not licensed under the EPL. |
+| `merman-elk-layered` | **EPL-2.0** | A translation of [Eclipse ELK](https://github.com/eclipse-elk/elk)'s layered layout, used to lay out flowcharts. Its source, unmodified, is available from [crates.io](https://crates.io/crates/merman-elk-layered/0.11.0) and [the Merman repository](https://github.com/Latias94/merman/tree/main/crates/merman-elk-layered); the EPL-2.0 text is at https://www.eclipse.org/legal/epl-2.0/ and ships as `licenses/merman/merman-elk-layered/LICENSES/EPL-2.0.txt`. Zeron's own code is not licensed under the EPL. |
 
 **Solar icons.** Most interface glyphs, in `apps/zgx/ui/assets/icons/ui/`
 (also carried as code in `apps/zgx/ui/ds/icon_svgs.luau`) and in
