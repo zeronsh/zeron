@@ -1562,6 +1562,11 @@ async fn droid_default_is_not_the_last_model_on_switch_or_restore() {
     req.reasoning = None;
     let mut run = start(req.clone()).await;
     done(&mut run.events).await;
+    run.steering
+        .send(SteerMessage::text("cached default"))
+        .await
+        .unwrap();
+    done(&mut run.events).await;
     close(run).await;
     req.model = Some("fixture-mini-fast".into());
     req.prompt = "resume from auto".into();
@@ -1603,9 +1608,68 @@ async fn droid_default_is_not_the_last_model_on_switch_or_restore() {
             ("fixture-mini-fast", "minimal"),
             ("fixture-mini", "low"),
             ("fixture-mini", "low"),
+            ("fixture-mini", "low"),
             ("fixture-mini-fast", "minimal")
         ]
     );
+}
+
+#[tokio::test]
+async fn droid_explicit_resume_uses_loaded_values_without_a_defaults_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("fail-probe"), "").unwrap();
+    let mut req = coding_request(dir.path(), "restored-catalog", "explicit");
+    req.resume = Some("droid-fixture-session".into());
+    let mut run = start(req).await;
+    assert!(
+        done(&mut run.events)
+            .await
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TextDelta { text } if text == "explicit"))
+    );
+    for (model, text) in [
+        ("fixture-mini-fast", "loaded ladder"),
+        ("fixture-other", "missing ladder"),
+        ("fixture-unknown", "cached probe failure"),
+    ] {
+        let mut cfg = request(dir.path(), text);
+        cfg.model = Some(model.into());
+        cfg.reasoning = None;
+        let mut steer = SteerMessage::text(text);
+        steer.config = Some(Box::new(cfg));
+        run.steering.send(steer).await.unwrap();
+        assert!(
+            done(&mut run.events).await.iter().any(
+                |event| matches!(event, AgentEvent::TextDelta { text: reply } if reply == text)
+            )
+        );
+    }
+    close(run).await;
+    let log = frames(&dir.path().join("frames.jsonl"));
+    let steps: Vec<_> = log
+        .iter()
+        .filter_map(|frame| match frame["method"].as_str()? {
+            "droid.initialize_session" => Some("probe"),
+            "droid.add_user_message" => frame["params"]["text"].as_str(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "explicit",
+            "loaded ladder",
+            "probe",
+            "missing ladder",
+            "cached probe failure"
+        ]
+    );
+    let efforts: Vec<_> = log
+        .iter()
+        .filter(|frame| frame["method"] == "droid.update_session_settings")
+        .map(|frame| frame["params"]["reasoningEffort"].as_str().unwrap())
+        .collect();
+    assert_eq!(efforts, ["low", "high", "none", "none"]);
 }
 
 #[tokio::test(flavor = "current_thread")]

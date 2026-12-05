@@ -574,9 +574,47 @@ impl Drop for Host {
 struct Session {
     id: String,
     settings: Value,
-    defaults: Value,
-    models: Vec<Model>,
+    model_settings: ModelSettings,
     resumed: bool,
+}
+
+struct ModelSettings {
+    defaults: Option<Value>,
+    catalog: Vec<Model>,
+    probe: Option<PathBuf>,
+}
+
+impl ModelSettings {
+    async fn discover_if_needed(&mut self, request: &RunRequest, effective: &Value) {
+        let needed = match requested_model(request) {
+            None => true,
+            Some(model) => {
+                model != "auto"
+                    && request.reasoning.is_none()
+                    && (model != string(effective, "modelId")
+                        || effective["reasoningEffort"].is_null())
+                    && !self
+                        .catalog
+                        .iter()
+                        .any(|row| row.id == model && !row.reasoning_levels.is_empty())
+            }
+        };
+        if needed
+            && let Some(executable) = self.probe.take()
+            && let Ok(probe) = probe_defaults(&executable, request).await
+        {
+            self.defaults = Some(probe["settings"].clone());
+            for discovered in catalog::models(&json!({"models":probe["availableModels"]})) {
+                match self.catalog.iter_mut().find(|row| row.id == discovered.id) {
+                    Some(row) if row.reasoning_levels.is_empty() => {
+                        row.reasoning_levels = discovered.reasoning_levels;
+                    }
+                    None => self.catalog.push(discovered),
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 async fn open(
@@ -644,24 +682,14 @@ async fn open(
             )));
         }
     }
-    let probe = if resumed {
-        Some(probe_defaults(executable, request).await?)
-    } else {
-        None
-    };
-    let models = catalog::models(&json!({"models":session["availableModels"]}));
-    let models = if models.is_empty() {
-        probe.as_ref().map_or(models, |probe| {
-            catalog::models(&json!({"models":probe["availableModels"]}))
-        })
-    } else {
-        models
-    };
     Ok(Session {
         id,
         settings: settings.clone(),
-        defaults: probe.as_ref().unwrap_or(&session)["settings"].clone(),
-        models,
+        model_settings: ModelSettings {
+            defaults: (!resumed).then(|| settings.clone()),
+            catalog: catalog::models(&json!({"models":session["availableModels"]})),
+            probe: resumed.then(|| executable.to_owned()),
+        },
         resumed,
     })
 }
@@ -696,7 +724,7 @@ async fn probe_defaults(executable: &Path, request: &RunRequest) -> Result<Value
                 "restrictToolIds": ["__no-tools__"],
                 "autoRejectPermissionRequests": true,
             }),
-            START_TIMEOUT,
+            RPC_TIMEOUT,
         )
         .await;
     host.shutdown(Duration::from_secs(3)).await;
@@ -738,8 +766,7 @@ struct Runner<'a> {
     interrupt: crate::CancellationToken,
     session_id: String,
     settings: Value,
-    defaults: Value,
-    models: Vec<Model>,
+    model_settings: ModelSettings,
     assistant: String,
     turn: Option<Turn>,
     completed: HashSet<String>,
@@ -766,8 +793,7 @@ impl<'a> Runner<'a> {
         let Session {
             id: session_id,
             settings,
-            defaults,
-            models,
+            model_settings,
             resumed,
         } = session;
         let mut instructions = PromptInstructions::new(
@@ -787,8 +813,7 @@ impl<'a> Runner<'a> {
             interrupt,
             session_id,
             settings,
-            defaults,
-            models,
+            model_settings,
             assistant: uuid::Uuid::new_v4().to_string(),
             turn: None,
             completed: HashSet::new(),
@@ -872,6 +897,10 @@ impl<'a> Runner<'a> {
                 },
                 _ = self.control.stop_requested(), if self.turn.is_some() => self.stop(),
                 ack = self.acknowledgements.next(), if !self.acknowledgements.is_empty() => {
+                    if self.interrupt.is_cancelled() {
+                        self.interrupt().await;
+                        return Ok(());
+                    }
                     if let Some(ack) = ack {
                         ack?;
                     }
@@ -928,13 +957,17 @@ impl<'a> Runner<'a> {
         if !images.is_empty() {
             params["imagePaths"] = json!(images);
         }
+        let prompt = self
+            .host
+            .client
+            .prepare_request("droid.add_user_message", params);
         if self.interrupt.is_cancelled() || self.control.stop_requested().now_or_never().is_some() {
             return None;
         }
         let (id, response) = self
             .host
             .client
-            .request_with_id("droid.add_user_message", params);
+            .send_prepared(prompt, Some(self.interrupt.clone()));
         self.track(response);
         if attached {
             self.instruction_request = Some(id.clone());
@@ -1032,12 +1065,15 @@ impl<'a> Runner<'a> {
     }
 
     async fn configure(&mut self, startup: bool) -> Result<(), HarnessError> {
+        self.model_settings
+            .discover_if_needed(&self.request, &self.settings)
+            .await;
         let wanted = settings(
             &self.launch,
             &self.request,
             &self.settings,
-            &self.defaults,
-            &self.models,
+            self.model_settings.defaults.as_ref(),
+            &self.model_settings.catalog,
         )?;
         let (id, ack) = self
             .host
@@ -1453,36 +1489,32 @@ async fn overdue(stop_by: Option<Instant>) {
     }
 }
 
-fn model<'a>(request: &'a RunRequest, effective: &'a Value) -> Result<&'a str, HarnessError> {
-    let model = request
-        .model
-        .as_deref()
-        .filter(|model| *model != "default")
-        .unwrap_or_else(|| string(effective, "modelId"));
-    if model.is_empty() {
-        return Err(HarnessError::Protocol(
-            "Droid returned no default model".into(),
-        ));
-    }
-    Ok(model)
+fn requested_model(request: &RunRequest) -> Option<&str> {
+    request.model.as_deref().filter(|model| *model != "default")
 }
 
 fn settings(
     launch: &Launch,
     request: &RunRequest,
     effective: &Value,
-    defaults: &Value,
+    defaults: Option<&Value>,
     models: &[Model],
 ) -> Result<Value, HarnessError> {
-    let model = model(request, defaults)?;
+    let model = requested_model(request)
+        .or_else(|| defaults.and_then(|settings| settings["modelId"].as_str()))
+        .filter(|model| !model.is_empty())
+        .ok_or_else(|| HarnessError::Protocol("Droid returned no default model".into()))?;
     let current = &effective["reasoningEffort"];
     let effort = match launch {
         _ if model == "auto" => json!("none"),
         Launch::Coding => request.reasoning.map_or_else(
             || {
-                if model == string(defaults, "modelId") {
+                if let Some(defaults) =
+                    defaults.filter(|settings| model == string(settings, "modelId"))
+                    && !defaults["reasoningEffort"].is_null()
+                {
                     defaults["reasoningEffort"].clone()
-                } else if model == string(effective, "modelId") {
+                } else if model == string(effective, "modelId") && !current.is_null() {
                     current.clone()
                 } else {
                     catalog::title_effort(model, None, &json!("none"), models)

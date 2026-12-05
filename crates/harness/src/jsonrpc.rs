@@ -3,11 +3,11 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::HarnessError;
 use crate::process::{ChildStdin, ChildStdout};
+use crate::{CancellationToken, HarnessError};
 
 #[derive(Debug)]
 pub(crate) enum Incoming {
@@ -26,6 +26,18 @@ pub(crate) enum Incoming {
 type StdoutObserver = Box<dyn Fn(&str) + Send>;
 
 type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>;
+type Reply = futures::future::BoxFuture<'static, Result<Value, HarnessError>>;
+
+pub(crate) struct PreparedRequest {
+    id: i64,
+    method: String,
+    line: String,
+}
+
+struct Outgoing {
+    line: String,
+    cancellation: Option<(i64, CancellationToken)>,
+}
 
 #[derive(Clone, Copy)]
 enum Envelope {
@@ -50,6 +62,7 @@ impl Envelope {
 
 const EXITED: &str = "app-server exited before responding";
 const STDIN_CLOSED: &str = "app-server stdin closed";
+const CANCELLED: &str = "request cancelled before writing to stdin";
 
 pub(crate) fn transport_lost(error: &HarnessError) -> bool {
     let HarnessError::Protocol(message) = error else {
@@ -71,7 +84,7 @@ pub(crate) struct RpcClient {
     envelope: Envelope,
     next_id: Arc<AtomicI64>,
     pending: Pending,
-    writer: mpsc::UnboundedSender<String>,
+    writer: mpsc::UnboundedSender<Outgoing>,
     closed: Arc<AtomicBool>,
     voice_router: Arc<Mutex<Option<VoiceRouter>>>,
     close_stdin: Arc<tokio::sync::Notify>,
@@ -100,7 +113,7 @@ impl RpcClient {
         observer: Option<StdoutObserver>,
         envelope: Envelope,
     ) -> (Self, mpsc::Receiver<Incoming>) {
-        let (writer_tx, writer_rx) = mpsc::unbounded_channel::<String>();
+        let (writer_tx, writer_rx) = mpsc::unbounded_channel();
         let pending: Pending = Arc::default();
         let (incoming_tx, incoming_rx) = mpsc::channel(256);
         let closed = Arc::new(AtomicBool::new(false));
@@ -176,33 +189,44 @@ impl RpcClient {
         self.request_now(method, params).await
     }
 
-    pub fn request_now(
-        &self,
-        method: &str,
-        params: Value,
-    ) -> futures::future::BoxFuture<'static, Result<Value, HarnessError>> {
+    pub fn request_now(&self, method: &str, params: Value) -> Reply {
         self.request_with_id(method, params).1
     }
 
-    pub fn request_with_id(
-        &self,
-        method: &str,
-        params: Value,
-    ) -> (
-        String,
-        futures::future::BoxFuture<'static, Result<Value, HarnessError>>,
-    ) {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        (id.to_string(), self.send_request(id, method, params))
+    pub fn request_with_id(&self, method: &str, params: Value) -> (String, Reply) {
+        self.send_prepared(self.prepare_request(method, params), None)
     }
 
-    fn send_request(
+    pub fn prepare_request(&self, method: &str, params: Value) -> PreparedRequest {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let line = self.envelope.frame(
+            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+            "request",
+        );
+        PreparedRequest {
+            id,
+            method: method.to_owned(),
+            line: line.to_string(),
+        }
+    }
+
+    pub fn send_prepared(
+        &self,
+        request: PreparedRequest,
+        interrupt: Option<CancellationToken>,
+    ) -> (String, Reply) {
+        let PreparedRequest { id, method, line } = request;
+        let response = self.enqueue(id, method, line, interrupt);
+        (id.to_string(), response)
+    }
+
+    fn enqueue(
         &self,
         id: i64,
-        method: &str,
-        params: Value,
-    ) -> futures::future::BoxFuture<'static, Result<Value, HarnessError>> {
-        let method = method.to_owned();
+        method: String,
+        line: String,
+        interrupt: Option<CancellationToken>,
+    ) -> Reply {
         let (tx, rx) = oneshot::channel();
         {
             let mut pending = self.pending.lock().expect("pending lock");
@@ -213,11 +237,11 @@ impl RpcClient {
             }
             pending.insert(id, tx);
         }
-        let line = self.envelope.frame(
-            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
-            "request",
-        );
-        if self.writer.send(line.to_string()).is_err() {
+        let frame = Outgoing {
+            line,
+            cancellation: interrupt.map(|token| (id, token)),
+        };
+        if self.writer.send(frame).is_err() {
             self.pending.lock().expect("pending lock").remove(&id);
             return Box::pin(async move {
                 Err(HarnessError::Protocol(format!("{method}: {STDIN_CLOSED}")))
@@ -237,16 +261,12 @@ impl RpcClient {
             Some(params) => json!({ "jsonrpc": "2.0", "method": method, "params": params }),
             None => json!({ "jsonrpc": "2.0", "method": method }),
         };
-        let _ = self
-            .writer
-            .send(self.envelope.frame(line, "notification").to_string());
+        self.send_frame(line, "notification");
     }
 
     pub fn respond(&self, id: &Value, result: Value) {
         let line = json!({ "jsonrpc": "2.0", "id": id, "result": result });
-        let _ = self
-            .writer
-            .send(self.envelope.frame(line, "response").to_string());
+        self.send_frame(line, "response");
     }
 
     pub fn respond_error(&self, id: &Value, code: i64, message: &str) {
@@ -255,28 +275,52 @@ impl RpcClient {
             "id": id,
             "error": { "code": code, "message": message },
         });
-        let _ = self
-            .writer
-            .send(self.envelope.frame(line, "response").to_string());
+        self.send_frame(line, "response");
+    }
+
+    fn send_frame(&self, line: Value, kind: &str) {
+        let _ = self.writer.send(Outgoing {
+            line: self.envelope.frame(line, kind).to_string(),
+            cancellation: None,
+        });
     }
 }
 
 async fn write_loop(
-    mut stdin: ChildStdin,
-    mut rx: mpsc::UnboundedReceiver<String>,
+    mut stdin: impl AsyncWrite + Unpin,
+    mut rx: mpsc::UnboundedReceiver<Outgoing>,
     pending: Pending,
     closed: Arc<AtomicBool>,
     close: Arc<tokio::sync::Notify>,
 ) {
     loop {
-        let line = tokio::select! {
+        let frame = tokio::select! {
             biased;
-            line = rx.recv() => line,
+            frame = rx.recv() => frame,
             () = close.notified() => None,
         };
-        let Some(line) = line else { return };
+        let Some(Outgoing { line, cancellation }) = frame else {
+            return;
+        };
         let write = async {
-            stdin.write_all(line.as_bytes()).await?;
+            let mut bytes = line.as_bytes();
+            if let Some((id, token)) = cancellation {
+                let written = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        if let Some(sender) = pending.lock().expect("pending lock").remove(&id) {
+                            let _ = sender.send(Err(CANCELLED.into()));
+                        }
+                        return Ok(());
+                    }
+                    written = stdin.write(bytes) => written?,
+                };
+                if written == 0 {
+                    return Err(std::io::ErrorKind::WriteZero.into());
+                }
+                bytes = &bytes[written..];
+            }
+            stdin.write_all(bytes).await?;
             stdin.write_all(b"\n").await?;
             stdin.flush().await
         };
@@ -469,13 +513,63 @@ mod tests {
             close_stdin: Arc::default(),
         };
         client.notify("session/cancel", Some(json!({"sessionId": "parent"})));
-        let frame: Value = serde_json::from_str(&receiver.try_recv().unwrap()).unwrap();
+        let frame: Value = serde_json::from_str(&receiver.try_recv().unwrap().line).unwrap();
         assert_eq!(
             frame,
             json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "parent"}})
         );
         assert!(frame.get("id").is_none());
         assert!(client.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn droid_cancelled_serialized_prompt_never_reaches_stdin() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let (writer, receiver) = mpsc::unbounded_channel();
+        let client = RpcClient {
+            envelope: Envelope::Factory,
+            next_id: Arc::new(AtomicI64::new(0)),
+            pending: Arc::default(),
+            writer,
+            closed: Arc::new(AtomicBool::new(false)),
+            voice_router: Arc::default(),
+            close_stdin: Arc::default(),
+        };
+        let token = CancellationToken::new();
+        let prompt = client.prepare_request("droid.add_user_message", json!({"text":"never sent"}));
+        let (_, reply) = client.send_prepared(prompt, Some(token.clone()));
+        let (mut stdin, peer) = tokio::io::duplex(8);
+        stdin.write_all(b"blocked\n").await.unwrap();
+        let writer = write_loop(
+            stdin,
+            receiver,
+            client.pending.clone(),
+            client.closed.clone(),
+            client.close_stdin.clone(),
+        );
+        tokio::pin!(writer);
+        assert!(futures::poll!(&mut writer).is_pending());
+        token.cancel();
+        drop(client.request_now("droid.interrupt_session", json!({})));
+        client.respond(&json!("input"), json!({"cancelled":true}));
+        client.close_stdin();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(writer, async {
+                let mut lines = BufReader::new(peer).lines();
+                assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("blocked"));
+                let mut frame = async || -> Value {
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap()
+                };
+                assert_eq!(frame().await["method"], "droid.interrupt_session");
+                assert_eq!(frame().await["id"], "input");
+                assert!(lines.next_line().await.unwrap().is_none());
+            });
+            assert!(reply.await.unwrap_err().to_string().ends_with(CANCELLED));
+            assert!(!client.pending.lock().unwrap().contains_key(&1));
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

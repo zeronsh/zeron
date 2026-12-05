@@ -226,10 +226,14 @@ fn main() {
                         settings["modelId"] = json!("auto");
                         settings["reasoningEffort"] = json!("none");
                     }
-                    response(
-                        id,
-                        json!({"settings":settings,"cwd":std::env::current_dir().unwrap()}),
-                    );
+                    let mut loaded =
+                        json!({"settings":settings,"cwd":std::env::current_dir().unwrap()});
+                    if scenario == "restored-catalog" {
+                        loaded["availableModels"] = json!([
+                            {"id":"fixture-mini-fast","supportedReasoningEfforts":["high"]}
+                        ]);
+                    }
+                    response(id, loaded);
                 }
             },
             "droid.initialize_session" => {
@@ -242,6 +246,16 @@ fn main() {
                     .unwrap();
                     assert_eq!(policy["hooks"]["hooksDisabled"], true);
                     assert!(std::env::var_os(zeron_proto::McpServer::RUN_FILE_ENV).is_none());
+                    if std::env::var_os("DROID_FIXTURE_LOG").is_some_and(|log| {
+                        std::path::Path::new(&log)
+                            .with_file_name("fail-probe")
+                            .is_file()
+                    }) {
+                        write(
+                            json!({"jsonrpc":"2.0","type":"response","factoryApiVersion":"1.0.0","id":id,"error":{"code":-32603,"message":"fixture probe failed"}}),
+                        );
+                        continue;
+                    }
                 } else if title {
                     let settings_file = settings_file.expect("title runtime settings");
                     let runtime: Value =

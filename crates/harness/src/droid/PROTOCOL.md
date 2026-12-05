@@ -52,12 +52,13 @@ The host uses the same effective access when it prepares the MCP grant. A
 change in legacy MCP access starts a new process after outstanding work ends.
 The old grant is retired first. The RPC rejects `modelId: "default"` on 1.27.0.
 Zeron keeps the default from fresh initialization separate from active settings.
-On restore the coding process loads the saved session directly. A separate
-no-tools process checks defaults in a temporary working directory without the
-coding grant, and with user, project, and plugin hooks disabled. Organization
-hooks may still run and the probe session can persist in Factory history.
-If load omits its model catalog, Zeron uses the catalog from this probe to
-choose compatible named-model effort.
+On restore the coding process uses the loaded settings and model catalog.
+The first turn that requests the vendor default or needs an omitted reasoning
+ladder starts a separate no-tools probe. Its working directory is temporary,
+it receives no coding grant, and user, project, and plugin hooks are disabled.
+Organization hooks may still run, and the probe session can persist in Factory
+history. Zeron retains the loaded ladders and caches the probe result or
+failure for the running session.
 
 ## Zeron tools
 
