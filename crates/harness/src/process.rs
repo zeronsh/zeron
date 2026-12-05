@@ -1205,6 +1205,8 @@ mod tests {
 
 pub mod owned;
 pub mod registry;
+#[cfg(target_os = "linux")]
+pub mod scope;
 pub use registry::spawn as spawn_agent;
 
 #[cfg(all(test, unix))]
