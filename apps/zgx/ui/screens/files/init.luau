@@ -276,6 +276,11 @@ local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): 
 			revision = w.revision,
 			trash = false,
 			hooks = { tools = "files.tree.tools" },
+			-- The tree's eye (and its area menu) turns the same preference
+			-- Settings → Files does: that is what decides whether ignored
+			-- entries are read into the tree at all (screens/files/workspace),
+			-- so a switch of its own here would have nothing to show.
+			show_ignored = prefs.show_all_files,
 			loading = function(): boolean
 				w.revision:get()
 				return w.status:get() == "loading" or not w.listed
