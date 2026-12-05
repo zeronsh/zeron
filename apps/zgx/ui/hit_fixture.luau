@@ -17,6 +17,9 @@ end
 local node = require("./shell_fixture")
 
 local stub = store :: any
+stub.refresh_models = function(): any
+	return { after = function() end }
+end
 local opened: string? = nil
 stub.open = function(id: string?)
 	if id == opened then

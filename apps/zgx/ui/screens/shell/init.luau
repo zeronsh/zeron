@@ -225,6 +225,9 @@ return function(): Node
 	runs["shell.reload_interface"] = function()
 		host.invoke("app.reload_interface")
 	end
+	runs["shell.refresh_models"] = function()
+		require("@app/screens/shell/refresh_models")()
+	end
 	runs["shell.pin"] = function()
 		local s = route.current:peek().session
 		local sidebar = boundary.load("@app/screens/shell/sidebar")

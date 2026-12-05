@@ -2815,6 +2815,7 @@
         "shell_close": "Close",
         "shell_reload": "Reload Zeron",
         "shell_reload_interface": "Reload interface",
+        "shell_refresh_models": "Refresh models",
         "shell_dictate": "Hold to dictate"
       },
       "group": {
@@ -2861,6 +2862,9 @@
       "app": "App",
       "reload_zeron": "Reload Zeron",
       "reload_interface": "Reload interface",
+      "refresh_models": "Refresh models",
+      "models_refreshed": "Models refreshed",
+      "models_not_refreshed": "Couldn't refresh models",
       "commands": "Commands",
       "run": "Run",
       "default_interface": "Use Zeron v3"

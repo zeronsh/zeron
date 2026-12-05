@@ -2815,6 +2815,7 @@
         "shell_close": "关闭",
         "shell_reload": "重新启动 Zeron",
         "shell_reload_interface": "重新加载界面",
+        "shell_refresh_models": "刷新模型",
         "shell_dictate": "按住听写"
       },
       "group": {
@@ -2861,6 +2862,9 @@
       "app": "应用",
       "reload_zeron": "重新启动 Zeron",
       "reload_interface": "重新加载界面",
+      "refresh_models": "刷新模型",
+      "models_refreshed": "模型已刷新",
+      "models_not_refreshed": "无法刷新模型",
       "commands": "命令",
       "run": "运行",
       "default_interface": "使用 Zeron v3"
