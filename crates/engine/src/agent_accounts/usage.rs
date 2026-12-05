@@ -251,7 +251,8 @@ impl AgentAccounts {
         if fresh_enough && let Some(access_token) = antigravity_access_token(&source) {
             match self.antigravity_usage_with_token(&source, &access_token).await {
                 Ok(snapshot) => return Ok(snapshot),
-                Err(ProbeError::Unauthorized { .. }) => {
+                Err(ProbeError::Unauthorized { status: 401 }) => {
+                    // Fall through to refresh once via the unified CLI.
                 }
                 Err(other) => return Err(other),
             }
