@@ -84,9 +84,9 @@ accesskit_consumer = { git = "https://github.com/zeronsh/zgx", rev = "72f9bd2da2
 accesskit_atspi_common = { git = "https://github.com/zeronsh/zgx", rev = "72f9bd2da2dafdc87b7e2b8b355f7c15701c04e6" }
 accesskit_unix = { git = "https://github.com/zeronsh/zgx", rev = "72f9bd2da2dafdc87b7e2b8b355f7c15701c04e6" }
 accesskit_windows = { git = "https://github.com/zeronsh/zgx", rev = "72f9bd2da2dafdc87b7e2b8b355f7c15701c04e6" }
-# zgx's own mlua (zgx-mlua, mlua 0.12 with its fixes), for crates/visual's
-# too: one Luau linked (both link `lua`), the one zgx-script runs.
-mlua = { git = "https://github.com/zeronsh/zgx", rev = "72f9bd2da2dafdc87b7e2b8b355f7c15701c04e6", package = "zgx-mlua" }
+# crates/visual's mlua (zgx-mlua) as zgx-script's: one Luau linked (both
+# link `lua`).
+zgx-mlua = { git = "https://github.com/zeronsh/zgx", rev = "72f9bd2da2dafdc87b7e2b8b355f7c15701c04e6" }
 
 [profile.dev.package."*"]
 opt-level = 3
