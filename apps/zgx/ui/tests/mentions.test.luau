@@ -83,6 +83,22 @@ test("a file is named by the shortest end of its path that is its own", function
 	expect(mentions.short(FILES, FILES[2])).to_be("message_queue.rs")
 	expect(mentions.short(FILES, FILES[3])).to_be("ds/init.luau")
 	expect(mentions.short(FILES, FILES[4])).to_be("onboarding/init.luau")
+	local edge: { mentions.Item } = {
+		{ value = "a//b/init.luau", label = "init.luau", file = true },
+		{ value = "c/b/init.luau", label = "init.luau", file = true },
+		{ value = "README.md", label = "README.md", file = true },
+	}
+	expect(mentions.short(edge, edge[1])).to_be("a/b/init.luau")
+	expect(mentions.short(edge, edge[2])).to_be("c/b/init.luau")
+	expect(mentions.short(edge, edge[3])).to_be("README.md")
+	local first = mentions.filter(FILES, "que")
+	local second = mentions.filter(FILES, "QUE")
+	expect(#first).to_be(2)
+	expect(first[1].label).to_be("queue.rs")
+	expect(first[2].label).to_be("message_queue.rs")
+	expect(#second).to_be(2)
+	expect(second[1].label).to_be("queue.rs")
+	expect(second[2].label).to_be("message_queue.rs")
 end)
 
 test("the draft's highlight styles a token in type alone", function()

@@ -48,8 +48,14 @@ local function n(token: string, fallback: number): number
 	return if type(v) == "number" then v else fallback
 end
 
+local cached_theme: any = nil
+local cached_measures: { [string]: number }? = nil
 local function measures(): { [string]: number }
-	return {
+	local theme = if ui.theme and ui.theme.current then ui.theme.current:get() else nil
+	if cached_measures and theme ~= nil and theme == cached_theme then
+		return cached_measures
+	end
+	local m = {
 		W = n("zeron.prose.picture.w", 660),
 		H = n("zeron.prose.picture.h", 420),
 		PLACE = n("zeron.prose.picture.place", 1.6),
@@ -63,6 +69,11 @@ local function measures(): { [string]: number }
 		THUMB_W = n("zeron.prose.picture.thumb.w", 240),
 		THUMB_H = n("zeron.prose.picture.thumb.h", 160),
 	}
+	if theme ~= nil then
+		cached_theme = theme
+		cached_measures = m
+	end
+	return m
 end
 
 local function name_of(e: Entry): string
@@ -73,6 +84,33 @@ local function name_of(e: Entry): string
 end
 
 local DECODED = ui.state("reply_picture_decoded", {} :: { [string]: { w: number, h: number } })
+local PROBED_CAP = 256
+local probed: { [string]: { w: number, h: number } } = {}
+local probed_ring: { string } = {}
+local probed_head = 1
+local function remember_probed(file: string, w: number, h: number)
+	if probed[file] == nil then
+		local evicted = probed_ring[probed_head]
+		if evicted ~= nil then
+			probed[evicted] = nil
+		end
+		probed_ring[probed_head] = file
+		probed_head = if probed_head >= PROBED_CAP then 1 else probed_head + 1
+	end
+	probed[file] = { w = w, h = h }
+end
+local function probe_header(file: string): (number?, number?)
+	local cached = probed[file]
+	if cached then
+		return cached.w, cached.h
+	end
+	local ok, w, h = pcall(ui.image_size, file)
+	if not ok or type(w) ~= "number" or type(h) ~= "number" or w <= 0 or h <= 0 then
+		return nil, nil
+	end
+	remember_probed(file, w, h)
+	return w, h
+end
 local function size_of(file: string?): (number?, number?)
 	if not file or file == "" then
 		return nil, nil
@@ -81,21 +119,27 @@ local function size_of(file: string?): (number?, number?)
 	if d then
 		return d.w, d.h
 	end
-	local ok, w, h = pcall(ui.image_size, file)
-	if not ok or type(w) ~= "number" or type(h) ~= "number" or w <= 0 or h <= 0 then
-		return nil, nil
-	end
-	return w, h
+	return probe_header(file)
 end
 
 local function decoded(file: string, s: { w: number, h: number })
 	if file == "" or s.w <= 0 or s.h <= 0 then
 		return
 	end
-	local w, h = size_of(file)
-	if w ~= s.w or h ~= s.h then
-		DECODED:set_key(file, { w = s.w, h = s.h })
+	local d = DECODED:peek()[file]
+	if d then
+		if d.w ~= s.w or d.h ~= s.h then
+			DECODED:set_key(file, { w = s.w, h = s.h })
+		end
+		remember_probed(file, s.w, s.h)
+		return
 	end
+	local hw, hh = probe_header(file)
+	if hw == s.w and hh == s.h then
+		return
+	end
+	remember_probed(file, s.w, s.h)
+	DECODED:set_key(file, { w = s.w, h = s.h })
 end
 
 local BROKEN = ui.state("reply_picture_broken", {} :: { [string]: string })
@@ -295,8 +339,11 @@ local Frame = ui.component(function(props: FrameProps): Node
 	local src = e.src
 	local name = name_of(e)
 	follow(pictures, src)
-	local function now(): Picture
+	local current = ui.computed(function(): Picture
 		return now_of(pictures, src)
+	end)
+	local function now(): Picture
+		return current:get()
 	end
 	local function file(): string
 		local p = now()
@@ -613,7 +660,7 @@ function M.Single(props: Props): Node
 	return ui.component(function(): Node
 		local pictures = props.pictures
 		local e: Entry = { src = props.src, alt = props.alt }
-		local function fit(): Fit
+		local fit_now = ui.computed(function(): Fit
 			local m = measures()
 			local p = now_of(pictures, e.src)
 			local w, h = size_of(if p.state == "ready" then p.src else nil)
@@ -621,6 +668,9 @@ function M.Single(props: Props): Node
 				return { w = m.W, h = math.min(m.H, m.W / m.PLACE), crop = "none" }
 			end
 			return M.fit(w :: number, h :: number, m.W, m.H)
+		end)
+		local function fit(): Fit
+			return fit_now:get()
 		end
 		return ui.div {
 			class = "md-image",
@@ -663,22 +713,25 @@ function M.Thumbs(props: RunProps): Node
 	return ui.component(function(): Node
 		local pictures = props.pictures
 		local entries = ui.computed(props.items)
-		local function pick(failed: boolean): { Entry }
-			local out = {}
+		local grouped = ui.computed(function(): { shown: { Entry }, failed: { Entry } }
+			local shown_list: { Entry } = {}
+			local failed_list: { Entry } = {}
 			for _, e in entries:get() do
-				if (now_of(pictures, e.src).state == "failed") == failed then
-					table.insert(out, e)
+				if now_of(pictures, e.src).state == "failed" then
+					table.insert(failed_list, e)
+				else
+					table.insert(shown_list, e)
 				end
 			end
-			return out
-		end
+			return { shown = shown_list, failed = failed_list }
+		end)
 		return ui.column {
 			class = "md-image tool-pictures",
 			w_full = true,
 			min_w = 0,
 			gap = "$space.2",
 			ui.each(ui.computed(function(): { Entry }
-				return pick(false)
+				return grouped:get().shown
 			end), function(e: Entry): Node
 				local function size(): (number, number)
 					local p = now_of(pictures, e.src)
@@ -712,7 +765,7 @@ function M.Thumbs(props: RunProps): Node
 				gap = "$space.2",
 			}),
 			ui.each(ui.computed(function(): { Entry }
-				return pick(true)
+				return grouped:get().failed
 			end), function(e: Entry): Node
 				return Missing { pictures = pictures, entry = e, open_link = props.open_link, link_menu = props.link_menu }
 			end, {
@@ -731,27 +784,27 @@ function M.Run(props: RunProps): Node
 		local pictures = props.pictures
 		local entries = ui.computed(props.items)
 		local column = ui.use_state(m.W)
-		local function shown(): { Entry }
-			local out = {}
-			for _, e in entries:get() do
-				if now_of(pictures, e.src).state ~= "failed" then
-					table.insert(out, e)
-				end
-			end
-			return out
-		end
-		local function missing(): { Entry }
-			local out = {}
+		local grouped = ui.computed(function(): { shown: { Entry }, missing: { Entry } }
+			local shown_list: { Entry } = {}
+			local missing_list: { Entry } = {}
 			for _, e in entries:get() do
 				if now_of(pictures, e.src).state == "failed" then
-					table.insert(out, e)
+					table.insert(missing_list, e)
+				else
+					table.insert(shown_list, e)
 				end
 			end
-			return out
-		end
+			return { shown = shown_list, missing = missing_list }
+		end)
+		local tiles = ui.computed(function(): { Entry }
+			return grouped:get().shown
+		end)
+		local missing_tiles = ui.computed(function(): { Entry }
+			return grouped:get().missing
+		end)
 		local laid = ui.computed(function(): any
 			local list = {}
-			for _, e in shown() do
+			for _, e in tiles:get() do
 				local p = now_of(pictures, e.src)
 				local w, h = size_of(if p.state == "ready" then p.src else nil)
 				table.insert(list, { src = e.src, w = w, h = h })
@@ -760,7 +813,6 @@ function M.Run(props: RunProps): Node
 			local places, w, h = M.layout(list, math.max(inner, 1))
 			return { places = places, w = w, h = h }
 		end)
-		local tiles = ui.computed(shown)
 		return ui.column {
 			class = "md-image",
 			w_full = true,
@@ -827,7 +879,7 @@ function M.Run(props: RunProps): Node
 					}),
 				}
 			),
-			ui.each(ui.computed(missing), function(e: Entry): Node
+			ui.each(missing_tiles, function(e: Entry): Node
 				return Missing { pictures = pictures, entry = e, open_link = props.open_link, link_menu = props.link_menu }
 			end, {
 				key = function(e: Entry): string

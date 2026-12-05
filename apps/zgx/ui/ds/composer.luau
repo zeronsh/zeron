@@ -371,11 +371,16 @@ local function submenu(
 	unlisted: ({ Choice } | () -> { Choice })?,
 	on_choose: ((v: string) -> ())?
 ): Node
-	local function current(): Choice
+	local current_state = ui.computed(function(): Choice
 		local v = value:get()
 		local listed = list_of(choices) :: { Choice }
-		for _, list in { listed, list_of(unlisted) :: { Choice } } do
-			for _, c in list do
+		for _, c in listed do
+			if c.value == v then
+				return c
+			end
+		end
+		if unlisted then
+			for _, c in list_of(unlisted) :: { Choice } do
 				if c.value == v then
 					return c
 				end
@@ -383,6 +388,9 @@ local function submenu(
 		end
 		local at: number = if type(fallback) == "function" then fallback() else fallback
 		return listed[at] or listed[1] or { value = "", label = "" }
+	end)
+	local function current(): Choice
+		return current_state:get()
 	end
 	return Dropdown {
 		corridor = corridor,
@@ -469,7 +477,7 @@ local function work_in(
 		Menu.Heading { locale.t("ds.composer.work_in") },
 	}
 	if device and devices then
-		local function choices(): { Choice }
+		local choices_state = ui.computed(function(): { Choice }
 			local out: { Choice } = {}
 			for _, d in list_of(devices) :: { Device } do
 				local icon: Icon.Name = if d.cloud then "cloud" else "monitor"
@@ -484,16 +492,19 @@ local function work_in(
 				})
 			end
 			return out
+		end)
+		local function choices(): { Choice }
+			return choices_state:get()
 		end
 		table.insert(
 			rows,
 			ui.show(function(): boolean
-				return #choices() > 0
+				return #(list_of(devices) :: { Device }) > 0
 			end, submenu(corridor, locale.t("ds.composer.device.label"), device, choices, 1, locale.s("ds.composer.device.search")))
 		)
 	end
 	if project and projects then
-		local function choices(): { Choice }
+		local choices_state = ui.computed(function(): { Choice }
 			local out: { Choice } = {}
 			for _, p in list_of(projects) :: { Project } do
 				local icon: Icon.Name? = if p.hue or p.src or p.emoji then nil else "folder"
@@ -510,6 +521,9 @@ local function work_in(
 				})
 			end
 			return out
+		end)
+		local function choices(): { Choice }
+			return choices_state:get()
 		end
 		local p = project
 		table.insert(
@@ -564,8 +578,11 @@ local function work_in(
 end
 
 local function fixed_work_in(corridor: Menu.Corridor, fixed: () -> Fixed?, on_reach: ((reach: string) -> ())?): Node
-	local function f(): Fixed
+	local f_state = ui.computed(function(): Fixed
 		return fixed() or { worktree = false }
+	end)
+	local function f(): Fixed
+		return f_state:get()
 	end
 	local rows: { Node } = {
 		Menu.Heading { locale.t("ds.composer.work_in") },
@@ -1192,6 +1209,44 @@ return ui.component(function(props: Props): Node
 			ui.after(16, function()
 				tried:set(tried:peek() + 1)
 			end)
+		end
+		local prev = folded:peek()
+		local same = prev.level == now and prev.where_icon == where_icon
+		if same then
+			for k, v in access_at do
+				if prev.access_at[tostring(k)] ~= v then
+					same = false
+					break
+				end
+			end
+		end
+		if same then
+			for k in prev.access_at do
+				if access_at[tonumber(k) :: number] == nil then
+					same = false
+					break
+				end
+			end
+		end
+		if same then
+			local pm = prev.model_at or {}
+			for k, v in model_at do
+				if pm[tostring(k)] ~= v then
+					same = false
+					break
+				end
+			end
+			if same then
+				for k in pm do
+					if model_at[tonumber(k) :: number] == nil then
+						same = false
+						break
+					end
+				end
+			end
+		end
+		if same then
+			return
 		end
 		local at: { [string]: number } = {}
 		for k, v in access_at do
@@ -1981,7 +2036,7 @@ return ui.component(function(props: Props): Node
 			local function in_project(): boolean
 				return project == nil or project:get() ~= NO_PROJECT
 			end
-			local function chosen_project(): Project?
+			local chosen_project_state = ui.computed(function(): Project?
 				if not project or not props.projects or not in_project() then
 					return nil
 				end
@@ -1992,9 +2047,12 @@ return ui.component(function(props: Props): Node
 					end
 				end
 				return nil
+			end)
+			local function chosen_project(): Project?
+				return chosen_project_state:get()
 			end
 			local branch_state = props.branch :: State<string?>
-			local function branch_name(): string
+			local branch_name_state = ui.computed(function(): string
 				local v = branch_state:get()
 				for _, item in list_of(props.branches) :: { Dropdown.Item } do
 					if item.value == v then
@@ -2002,6 +2060,9 @@ return ui.component(function(props: Props): Node
 					end
 				end
 				return v or locale.s("ds.composer.branch.no_ref")
+			end)
+			local function branch_name(): string
+				return branch_name_state:get()
 			end
 			local function runs_in(): Icon.Name?
 				if on_cloud(props.device, props.devices) then
@@ -2016,7 +2077,7 @@ return ui.component(function(props: Props): Node
 			local function folded(): boolean
 				return left_fold(fold:get()) >= 3
 			end
-			local function chosen_device(): string?
+			local chosen_device_state = ui.computed(function(): string?
 				if not props.device or not props.devices then
 					return nil
 				end
@@ -2027,6 +2088,9 @@ return ui.component(function(props: Props): Node
 					end
 				end
 				return nil
+			end)
+			local function chosen_device(): string?
+				return chosen_device_state:get()
 			end
 			local function chip(menu: Dropdown.Menu, label: Message | () -> string, place: Place): Node
 				return ui.button {
@@ -2071,7 +2135,13 @@ return ui.component(function(props: Props): Node
 					})
 				end,
 			}
-			local fixed = props.branch_fixed
+			local fixed_raw = props.branch_fixed
+			local fixed_state = if fixed_raw then ui.computed(fixed_raw) else nil
+			local fixed: (() -> Fixed?)? = if fixed_state
+				then function(): Fixed?
+					return fixed_state:get()
+				end
+				else nil
 			local static_corridor = if fixed then Menu.corridor() else nil
 			local static: Node? = if fixed and static_corridor
 				then Dropdown {
