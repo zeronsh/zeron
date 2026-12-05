@@ -1180,9 +1180,15 @@ async fn droid_config_changes_wait_for_idle_and_reuse_the_runtime() {
     let mut req = request(temp.path(), "wait");
     req.env
         .insert("DROID_FIXTURE_LOG".into(), log.display().to_string());
-    let mut run = start(req.clone()).await;
+    req.env
+        .insert(zeron_proto::ORIGIN_ENV.into(), "host-origin".into());
+    req.env.insert(
+        zeron_proto::McpServer::RUN_FILE_ENV.into(),
+        "host-run-file".into(),
+    );
+    let mut next_config = request(temp.path(), "next-config");
+    let mut run = start(req).await;
     while !matches!(next(&mut run.events).await, AgentEvent::TextDelta { .. }) {}
-    let mut next_config = req;
     next_config.access = AccessMode::FullAccess;
     next_config.plan = true;
     next_config.model = Some("auto".into());

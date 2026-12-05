@@ -3354,6 +3354,9 @@ impl Inner {
         let access = request.effective_access();
         let cwd = Some(request.cwd.clone());
         let mode = self.zeron_tools_mode_for_access(harness_id, access);
+        let delegation = self.delegation(chat_id);
+        let restrict_droid = harness_id == HarnessId::Droid
+            && (side_chats_only || delegation == zeron_mcp::Delegation::Child);
         let fallback_mcp = |compact_bridge: bool| {
             let allow_external_pool_calls =
                 Self::allows_external_pool_calls_for(
@@ -3393,7 +3396,8 @@ impl Inner {
                             side_chats_only,
                             waits,
                         ),
-                        disable_native_subagents: compact_bridge && side_chats_only,
+                        disable_native_subagents: restrict_droid
+                            || (compact_bridge && side_chats_only),
                     }
                 }
                 None => ZeronToolsSetup {
@@ -3404,7 +3408,7 @@ impl Inner {
                     include_managed_external_mcp: self
                         .include_managed_external_mcp_for(ZeronToolsMode::None, access),
                     system_instructions: None,
-                    disable_native_subagents: false,
+                    disable_native_subagents: restrict_droid,
                 },
             }
         };
@@ -3418,13 +3422,12 @@ impl Inner {
                 include_managed_external_mcp: self
                     .include_managed_external_mcp_for(ZeronToolsMode::None, access),
                 system_instructions: None,
-                disable_native_subagents: false,
+                disable_native_subagents: restrict_droid,
             },
             ZeronToolsMode::CliOnly => {
                 let Some(endpoint) = lock(&self.mcp_endpoint).clone() else {
                     return fallback_mcp(false);
                 };
-                let delegation = self.delegation(chat_id);
                 let origin = zeron_mcp::Origin {
                     chat_id: Some(chat_id.to_owned()),
                     device_id: Some(self.device_id.clone()),
@@ -3460,7 +3463,7 @@ impl Inner {
                                     side_chats_only,
                                     waits,
                                 ),
-                                disable_native_subagents: side_chats_only,
+                                disable_native_subagents: side_chats_only || restrict_droid,
                             },
                             Err(err) => {
                                 tracing::warn!(

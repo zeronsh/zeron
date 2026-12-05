@@ -946,7 +946,7 @@ pub fn supports_titles(id: HarnessId) -> bool {
 }
 
 pub fn switches_native_subagents(id: HarnessId) -> bool {
-    matches!(id, HarnessId::ClaudeCode)
+    matches!(id, HarnessId::ClaudeCode | HarnessId::Droid)
 }
 
 pub fn supports_code_mode(id: HarnessId) -> bool {

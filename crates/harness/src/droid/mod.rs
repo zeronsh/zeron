@@ -801,12 +801,11 @@ impl<'a> Runner<'a> {
 
     async fn prompt(&mut self, message: SteerMessage) -> Result<(), HarnessError> {
         if let Some(config) = message.config {
-            if !launch_matches(&self.request, &config) {
-                return Err(HarnessError::Protocol(
-                    "Droid launch policy changed; restart the session to apply it".into(),
-                ));
-            }
-            self.request = *config;
+            self.request.model = config.model;
+            self.request.reasoning = config.reasoning;
+            self.request.access = config.access;
+            self.request.auto_approve = config.auto_approve;
+            self.request.plan = config.plan;
         }
         self.configure(false).await?;
         let first_request = self.follow_up(message.prompt, message.attachments);
