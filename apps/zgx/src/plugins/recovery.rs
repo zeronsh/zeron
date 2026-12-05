@@ -1,15 +1,15 @@
 use std::collections::HashMap;
 
-use zgx_script::Plugin;
+use zgx_script::{Script, Source};
 
-pub fn blame(error: &str, plugins: &[Plugin]) -> Option<String> {
+pub fn blame(error: &str, plugins: &[Script]) -> Option<String> {
     if let Some(plugin) = plugins.iter().find(|p| error.starts_with(&format!("{}: ", p.name))) {
         return Some(plugin.name.clone());
     }
     let at = std::path::Path::new(located(error)?);
     plugins
         .iter()
-        .find(|p| p.entry.parent().is_some_and(|dir| within(at, dir)))
+        .find(|p| matches!(&p.source, Source::File(entry) if entry.parent().is_some_and(|dir| within(at, dir))))
         .map(|p| p.name.clone())
 }
 
@@ -119,8 +119,8 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn plugin(name: &str, entry: &str) -> Plugin {
-        Plugin { name: name.into(), entry: PathBuf::from(entry), grants: vec![] }
+    fn plugin(name: &str, entry: &str) -> Script {
+        Script::file(name, PathBuf::from(entry))
     }
 
     #[test]

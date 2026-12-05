@@ -61,14 +61,14 @@ fn zeron_s_shortcuts_survive_plugins_coming_and_going() {
     let mut on: Vec<&'static str> = builtins.to_vec();
     let all = ["git", "github", "parallax-scenes", "keys", "rival", "flaky"];
     let set = |w: &mut Window, on: &[&str]| {
-        let plugins: Vec<zgx_script::Plugin> = on
+        let plugins: Vec<zgx_script::Script> = on
             .iter()
             .map(|id| match builtin_items.iter().find(|i| i.id() == *id) {
                 Some(item) => item.plugin().expect("a built-in loads"),
-                None => zgx_script::Plugin { name: (*id).into(), entry: dir.join(id).join("init.luau"), grants: vec![] },
+                None => zgx_script::Script::file(*id, dir.join(id).join("init.luau")),
             })
             .collect();
-        w.app.host.set_plugins(plugins);
+        w.app.host.set_scripts(plugins);
         let _ = w.app.host.reload();
         w.app.frames(5);
     };

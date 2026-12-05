@@ -145,10 +145,10 @@ impl Window {
     }
 }
 
-pub(crate) fn shell(bar: &Rc<MenuBar>, plugins: Vec<zgx_script::Plugin>) -> Window {
+pub(crate) fn shell(bar: &Rc<MenuBar>, plugins: Vec<zgx_script::Script>) -> Window {
     let w = Window::open(bar, "shell_fixture.luau", Role::Bar, move |host| {
         if !plugins.is_empty() {
-            host.set_plugins(plugins);
+            host.set_scripts(plugins);
         }
         host
     });
@@ -171,11 +171,11 @@ pub(crate) fn unreached(w: &mut Window, desktop: &Desktop, expected: &[(String, 
     wrong
 }
 
-pub(crate) fn plugin(dir: &Path, name: &str, body: &str) -> zgx_script::Plugin {
+pub(crate) fn plugin(dir: &Path, name: &str, body: &str) -> zgx_script::Script {
     let d = dir.join(name);
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(d.join("init.luau"), body).unwrap();
-    zgx_script::Plugin { name: name.into(), entry: d.join("init.luau"), grants: vec![] }
+    zgx_script::Script::file(name, d.join("init.luau"))
 }
 
 pub(crate) fn scratch(what: &str) -> PathBuf {
@@ -325,7 +325,7 @@ ui.command { id = "free", title = "Free", menu = "Keys", key = "cmd+shift+y", ru
     w.app.host.reload().unwrap();
     w.app.frames(10);
     check(&mut w, "reloaded", true);
-    w.app.host.set_plugins(vec![]);
+    w.app.host.set_scripts(vec![]);
     w.app.host.reload().unwrap();
     w.app.frames(10);
     check(&mut w, "unloaded", false);

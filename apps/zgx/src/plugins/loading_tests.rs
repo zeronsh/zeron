@@ -64,11 +64,11 @@ fn plugin(root: &Path, id: &str, init: &str, permissions: &[&str], change: &[&st
     }
 }
 
-fn app(root: &Path, items: &[Item], extra: Vec<zgx_script::Plugin>) -> (TestApp, Rc<RefCell<Vec<(String, String)>>>) {
+fn app(root: &Path, items: &[Item], extra: Vec<zgx_script::Script>) -> (TestApp, Rc<RefCell<Vec<(String, String)>>>) {
     app_of(root, APP, items, extra)
 }
 
-fn app_of(root: &Path, source: &str, items: &[Item], extra: Vec<zgx_script::Plugin>) -> (TestApp, Rc<RefCell<Vec<(String, String)>>>) {
+fn app_of(root: &Path, source: &str, items: &[Item], extra: Vec<zgx_script::Script>) -> (TestApp, Rc<RefCell<Vec<(String, String)>>>) {
     write(root, "app/app.luau", source);
     let heard: Rc<RefCell<Vec<(String, String)>>> = Rc::default();
     let entry = root.join("app/app.luau");
@@ -91,7 +91,7 @@ fn app_of(root: &Path, source: &str, items: &[Item], extra: Vec<zgx_script::Plug
             plugins.extend(item.plugin());
         }
         plugins.extend(extra);
-        host.set_plugins(plugins);
+        host.set_scripts(plugins);
         host
     });
     (app, heard)
@@ -657,12 +657,12 @@ impl Live {
         let entry = root.join(live::LIVE).join("app.luau");
         let heard: Rc<RefCell<Vec<(bool, String)>>> = Rc::default();
         let log = heard.clone();
-        let plugins: Vec<zgx_script::Plugin> = items.iter().filter_map(Item::plugin).collect();
+        let plugins: Vec<zgx_script::Script> = items.iter().filter_map(Item::plugin).collect();
         let app = TestApp::new(move |runtime| {
             let host = ScriptHost::new(runtime, &entry);
             expose_surface(&host);
             host.expose_shared("n", None);
-            host.set_plugins(plugins);
+            host.set_scripts(plugins);
             host.on_error(move |m| log.borrow_mut().push((false, m.to_string())));
             host
         });
@@ -696,13 +696,13 @@ impl Live {
             .collect();
         let (changed, overlay) = live::compose(&self.root, &id, &failed, whole).unwrap();
         self.overlay = overlay;
-        let plugins: Vec<zgx_script::Plugin> = self
+        let plugins: Vec<zgx_script::Script> = self
             .items
             .iter()
             .filter(|i| !self.failed_plugins.holds(i.id(), i.hash()))
             .filter_map(Item::plugin)
             .collect();
-        self.app.host.set_plugins(plugins);
+        self.app.host.set_scripts(plugins);
         let _ = changed;
         if let Err(error) = self.app.host.reload() {
             self.heard.borrow_mut().push((true, error));
@@ -724,7 +724,7 @@ impl Live {
             }
             let mut again = false;
             for (loading, error) in heard {
-                let loaded: Vec<zgx_script::Plugin> = self.items.iter().filter_map(Item::plugin).collect();
+                let loaded: Vec<zgx_script::Script> = self.items.iter().filter_map(Item::plugin).collect();
                 if let Some(id) = recovery::blame(&error, &loaded) {
                     let hash = self.items.iter().find(|i| i.id() == id).map(|i| i.hash().to_string()).unwrap_or_default();
                     if self.failed_plugins.fail(&id, &hash, &recovery::reason(&error)) {
@@ -1063,7 +1063,7 @@ n:set(n:peek() + 1)
     let a = TestApp::new(move |runtime| {
         let host = ScriptHost::new(runtime, &entry).storage(host_state);
         expose_surface(&host);
-        host.set_plugins(vec![p]);
+        host.set_scripts(vec![p]);
         host
     });
     a.frames(2);
@@ -1074,12 +1074,12 @@ n:set(n:peek() + 1)
         std::fs::read_to_string(dir.path().join("n.json")).ok()
     };
     assert_eq!(saved().as_deref().map(str::trim), Some("1"));
-    a.host.set_plugins(vec![]);
+    a.host.set_scripts(vec![]);
     a.host.reload().unwrap();
     a.frames(2);
     super::forget_state(&a.host, &id);
     assert_eq!(saved(), None, "its folder");
-    a.host.set_plugins(vec![item.plugin().unwrap()]);
+    a.host.set_scripts(vec![item.plugin().unwrap()]);
     a.host.reload().unwrap();
     a.frames(2);
     a.host.save();

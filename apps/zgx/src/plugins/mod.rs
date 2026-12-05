@@ -38,7 +38,7 @@ use std::{
 
 use serde_json::{Value as Json, json};
 use zgx_desktop::{TaskSpawner, WindowContext, WindowFactory};
-use zgx_script::{Capability, Plugin, ScriptHost, Shared, Value};
+use zgx_script::{Script, ScriptHost, Shared, Value};
 
 use crate::auth::text;
 use crate::engine::{
@@ -94,16 +94,16 @@ impl Item {
     pub fn permissions(&self) -> Vec<String> {
         self.list(&self.json["permissions"])
     }
-    pub fn network_hosts(&self) -> Vec<String> {
-        self.list(&self.json["network_hosts"])
-    }
     pub fn change(&self) -> Vec<String> {
         self.list(&self.json["ui"]["change"])
+    }
+    pub fn changes_sidebar(&self) -> bool {
+        self.permissions().iter().any(|p| p == "ui.change") && self.change().iter().any(|t| grants::SIDEBAR.contains(&t.as_str()))
     }
     pub fn may(&self, permission: &str) -> bool {
         self.status() == "on" && self.permissions().iter().any(|p| p == permission)
     }
-    pub fn plugin(&self) -> Option<Plugin> {
+    pub fn plugin(&self) -> Option<Script> {
         if self.status() != "on" || RESERVED.contains(&self.id()) {
             return None;
         }
@@ -112,17 +112,7 @@ impl Item {
         if entry.contains("..") || entry.starts_with('/') {
             return None;
         }
-        let ui = &self.json["ui"];
-        Some(Plugin {
-            name: self.id().into(),
-            entry: snapshot.join(entry),
-            grants: grants::capabilities(
-                self.id(),
-                &self.permissions(),
-                &self.list(&ui["change"]),
-                &self.list(&ui["replace"]),
-            ),
-        })
+        Some(Script::file(self.id(), snapshot.join(entry)).limits(crate::plugin_limits()))
     }
 }
 
@@ -165,7 +155,7 @@ pub struct Bridge {
     state: Cell<&'static str>,
     items: RefCell<Vec<Item>>,
     dirs: RefCell<Option<(PathBuf, PathBuf)>>,
-    loaded: RefCell<Vec<Plugin>>,
+    loaded: RefCell<Vec<Script>>,
     exposed: RefCell<HashSet<String>>,
     calls: RefCell<HashMap<String, Calls>>,
     inbox: RefCell<HashMap<String, Inbox>>,
@@ -210,31 +200,10 @@ pub struct Bridge {
 }
 
 pub fn expose_surface(host: &ScriptHost) {
-    host.reserve_prefix("zeron");
-    host.require_contribution_capability(Capability::Named(grants::UI_ADD.into()));
     tokens::install(host);
-    for slot in grants::FILES_SLOTS {
-        host.expose_hook(format!("slot:{slot}"), Some(Capability::Named(grants::UI_ADD_FILES.into())));
-    }
-    for (key, capability) in grants::SHARED_READ {
-        host.expose_shared_read(*key, capability.map(|c| Capability::Named(c.into())));
-    }
-    for (key, capability) in grants::SHARED_WRITE {
-        host.expose_shared(*key, Some(Capability::Named((*capability).into())));
-    }
-    for (name, capability) in grants::ACTIONS {
-        host.expose_action(*name, Some(Capability::Named((*capability).into())));
-    }
 }
 
 pub fn expose_own(host: &ScriptHost, id: &str) {
-    let own = grants::own(id);
-    for name in grants::OWN_SHARED {
-        host.expose_shared_read(format!("plugin.{id}.{name}"), Some(own.clone()));
-    }
-    for name in grants::OWN_ACTIONS {
-        host.expose_action(format!("plugin.{id}.{name}"), Some(own.clone()));
-    }
     tokens::serve(host, id, &host.shared(&format!("plugin.{id}.records"), Value::Nil));
 }
 
@@ -416,8 +385,7 @@ pub(crate) fn draft_of(session: &str, here: &Value, shown: &Value, cargo: &Value
 pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     expose_surface(host);
     let plugin_network = network::Network::default();
-    host.fetch_policy(plugin_network.clone());
-    host.guard(preview::guard);
+    plugin_network.install(host);
     host.function(preview::SWITCHING, |_| Value::Bool(preview::switching()));
     let bridge = Rc::new(Bridge {
         host: host.clone(),
@@ -824,7 +792,7 @@ pub(crate) fn shortcut_words(key: &str) -> String {
 pub fn lend_design_system(host: ScriptHost, entry: &Path) -> ScriptHost {
     let ui = entry.parent().map(Path::to_path_buf).unwrap_or_else(crate::ui_dir);
     let ds = ui.join("ds");
-    let host = host.package("ds", ds).grant_all_plugins(Capability::Package("ds".into()));
+    let host = host.package("ds", ds);
     with_catalog(host, &ui)
 }
 
@@ -844,7 +812,7 @@ pub fn dev_plugins(host: &ScriptHost) {
     let Some(dirs) = crate::dev::switch("ZERON_ZGX_DEV_PLUGINS") else { return };
     expose_surface(host);
     let plugin_network = network::Network::default();
-    host.fetch_policy(plugin_network.clone());
+    plugin_network.install(host);
     let mut hosts = Vec::new();
     let mut plugins = Vec::new();
     for dir in std::env::split_paths(&dirs) {
@@ -859,10 +827,9 @@ pub fn dev_plugins(host: &ScriptHost) {
                 "id": id, "name": manifest["name"], "status": "on", "entry": manifest["entry"],
                 "snapshot": dir, "permissions": manifest["permissions"],
                 "ui": manifest.get("ui").cloned().unwrap_or(json!({})),
-                "network_hosts": manifest["network"]["hosts"],
             }),
         };
-        hosts.push((id.clone(), item.network_hosts()));
+        hosts.push((id.clone(), manifest["permissions"].as_array().is_some_and(|p| p.iter().any(|p| p == "network"))));
         expose_own(host, &id);
         locales::publish(host, &id, &dir);
         let values = settings::values(&settings::declared(&id, &manifest, false), &Default::default());
@@ -890,7 +857,7 @@ pub fn dev_plugins(host: &ScriptHost) {
         plugins.extend(item.plugin());
     }
     plugin_network.set(hosts);
-    host.set_plugins(plugins);
+    host.set_scripts(plugins);
 }
 
 fn dev_github(host: &ScriptHost, id: &str) {
@@ -981,19 +948,20 @@ pub fn use_zeron_template() {
     }
 }
 
-fn filter_by(want: &[Plugin], items: &[Item]) -> Value {
-    let filter = Capability::Named("zeron.sidebar.filter".into());
-    let mut allowed = want.iter().filter(|p| p.grants.contains(&filter));
+fn filter_by(want: &[Script], items: &[Item]) -> Value {
+    let mut allowed = items.iter().filter(|i| i.changes_sidebar() && want.iter().any(|p| p.name == i.id()));
     match (allowed.next(), allowed.next()) {
-        (Some(one), None) => items.iter().find(|i| i.id() == one.name).map_or(Value::Nil, |i| Value::from(i.name())),
+        (Some(one), None) => Value::from(one.name()),
         _ => Value::Nil,
     }
 }
 
 pub(crate) fn forget_state(host: &ScriptHost, id: &str) {
-    host.forget_state(&format!("plugin:{id}"));
+    host.forget_state(id);
     if let Some(dir) = zgx_script::app_data_dir(crate::APP_ID) {
-        let _ = std::fs::remove_dir_all(dir.join("script-state").join(format!("plugin%3A{id}")));
+        for kept in ["script", "plugin"] {
+            let _ = std::fs::remove_dir_all(dir.join("script-state").join(format!("{kept}%3A{id}")));
+        }
     }
 }
 
@@ -1184,9 +1152,7 @@ impl Bridge {
         if let Some(records) = records {
             records.set(Value::record([("profile", Value::record(Vec::<(&str, Value)>::new()))]));
         }
-        let changed_sidebar = grants::capabilities(id, &old.permissions(), &old.change(), &[])
-            .contains(&Capability::Named("zeron.sidebar.filter".into()));
-        if changed_sidebar {
+        if old.changes_sidebar() {
             self.host.shared("sidebar.filter", Value::Nil).set(Value::Nil);
         }
         forget_state(&self.host, id);
@@ -1194,7 +1160,7 @@ impl Bridge {
 
     fn apply(&self) {
         let items = self.items.borrow().clone();
-        let want: Vec<Plugin> = items
+        let want: Vec<Script> = items
             .iter()
             .filter(|i| !self.failed_plugins.borrow_mut().holds(i.id(), i.hash()))
             .filter_map(Item::plugin)
@@ -1202,7 +1168,7 @@ impl Bridge {
         for plugin in &want {
             self.expose(&plugin.name);
         }
-        self.network.set(items.iter().filter(|i| want.iter().any(|p| p.name == i.id())).map(|i| (i.id().to_string(), i.network_hosts())));
+        self.network.set(items.iter().filter(|i| want.iter().any(|p| p.name == i.id())).map(|i| (i.id().to_string(), i.may("network"))));
         for item in items.iter().filter(|i| want.iter().any(|p| p.name == i.id())) {
             if let Some(dir) = item.json["snapshot"].as_str() {
                 locales::publish(&self.host, item.id(), Path::new(dir));
@@ -1238,7 +1204,7 @@ impl Bridge {
             return;
         }
         *self.loaded.borrow_mut() = want.clone();
-        self.host.set_plugins(want);
+        self.host.set_scripts(want);
         if !self.first_load.get() {
             self.reload();
         }
@@ -1423,14 +1389,6 @@ impl Bridge {
         let was = self.laid.borrow().id.clone();
         let name = template_name(root, &id);
         let kept = trusted && was_previewing.as_ref().is_some_and(|p| p.id == id);
-        let dropped = !kept && was_previewing.as_ref().is_some_and(|p| trusted || p.id != id);
-        let held_state = move |host: &ScriptHost| {
-            if kept {
-                host.keep_held_state();
-            } else if dropped {
-                host.drop_held_state();
-            }
-        };
         let switch = preview::Switch::begin((!trusted).then(|| preview::Preview { id: id.clone(), name: name.clone() }), id != live::BUILTIN);
         let retry = kept && {
             let files = self.failed_files.borrow_mut().forget_under(&format!("{id}:"));
@@ -1472,7 +1430,7 @@ impl Bridge {
         };
         let owed = preview::reload_owed();
         let own_app = self.overlay.borrow().from_template.iter().any(|rel| zeron_plugin_guard::path::fold(rel) == "app.luau");
-        let finished = switch.finish(was_laid, kept || (changed > 0 && template), own_app, &self.host, held_state, lay).await;
+        let finished = switch.finish(was_laid, kept || (changed > 0 && template), own_app, &self.host, lay).await;
         if let preview::Finished::Failed { error, lifted } = finished {
             eprintln!("zeron-zgx: the window didn't reload: {}", recovery::first_line(&error));
             self.blame_as(&error, true);
@@ -3269,7 +3227,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plugin_on_loads_from_its_snapshot_with_its_grants() {
+    fn only_a_plugin_on_loads_from_its_snapshot() {
         let on = item(json!({
             "id": "focus", "name": "Focus", "status": "on", "entry": "init.luau",
             "snapshot": "/d/plugins/.loaded/focus/0123", "permissions": ["ui.add", "ui.change"],
@@ -3277,8 +3235,8 @@ mod tests {
         }));
         let p = on.plugin().unwrap();
         assert_eq!(p.name, "focus");
-        assert_eq!(p.entry, PathBuf::from("/d/plugins/.loaded/focus/0123/init.luau"));
-        assert!(p.grants.contains(&Capability::OverrideElement("#sidebar-actions".into())));
+        assert_eq!(p.source, zgx_script::Source::File(PathBuf::from("/d/plugins/.loaded/focus/0123/init.luau")));
+        assert_eq!(p.limits, crate::plugin_limits());
         for status in ["off", "pending", "tampered", "broken"] {
             let mut json = on.json.clone();
             json["status"] = json!(status);

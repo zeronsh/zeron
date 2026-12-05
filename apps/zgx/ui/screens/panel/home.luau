@@ -704,7 +704,7 @@ local function actions(props: Props, sid: string): Node
 				edit(nil)
 			end,
 		},
-		ui.div { hook = false, editor, confirm_delete },
+		ui.div { editor, confirm_delete },
 	})
 end
 

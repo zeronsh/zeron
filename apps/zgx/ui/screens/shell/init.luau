@@ -315,7 +315,6 @@ return function(): Node
 				in_settings,
 				ui.column {
 					id = "shell-settings",
-					hook = false,
 					w_full = true,
 					h_full = true,
 					focusable = true,

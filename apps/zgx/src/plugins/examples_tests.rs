@@ -292,7 +292,7 @@ pub(super) fn shell_with(items: Vec<Item>, github: World) -> (TestApp, Heard) {
             fake_github(&host, &id, github.clone(), heard.clone());
             plugins.extend(item.plugin());
         }
-        host.set_plugins(plugins);
+        host.set_scripts(plugins);
         host
     });
     app.ui.scene.borrow_mut().resize(1200., 800.);
@@ -917,7 +917,7 @@ fn viewer_with(github: serde_json::Value) -> (TestApp, Heard) {
             host.action("plugin.github.open_url", move |v: zgx_script::Value| calls.borrow_mut().push(("open_url".into(), v.to_json())));
         }
         fake_github(&host, "github", github.clone(), calls.clone());
-        host.set_plugins(item.plugin().into_iter().collect());
+        host.set_scripts(item.plugin().into_iter().collect());
         host
     });
     app.ui.scene.borrow_mut().resize(600., 1200.);
@@ -1529,7 +1529,7 @@ fn board() -> (TestApp, Heard) {
             });
         }
         fake_github(&host, "github", github.clone(), calls.clone());
-        host.set_plugins(item.plugin().into_iter().collect());
+        host.set_scripts(item.plugin().into_iter().collect());
         host
     });
     app.ui.scene.borrow_mut().resize(1100., 900.);
@@ -2476,7 +2476,7 @@ fn git_in_within(
             };
             async move { answer.map(|v| json_value(&v)) }
         });
-        host.set_plugins(plugins);
+        host.set_scripts(plugins);
         host
     });
     app.ui.scene.borrow_mut().resize(1200., 800.);
@@ -3389,7 +3389,7 @@ fn settings_pages_lay_out_at_full_width_with_plugins_loaded() {
                     app.host.action(format!("plugin.{}.{name}", item.id()), |_| {});
                 }
             }
-            app.host.set_plugins(items.iter().filter_map(Item::plugin).collect());
+            app.host.set_scripts(items.iter().filter_map(Item::plugin).collect());
             app.host.reload().unwrap();
             app.frames(30);
         }
@@ -3440,7 +3440,7 @@ fn shell_with_agents(items: Vec<Item>, answer: serde_json::Value) -> (TestApp, H
             });
             plugins.extend(item.plugin());
         }
-        host.set_plugins(plugins);
+        host.set_scripts(plugins);
         host
     });
     app.ui.scene.borrow_mut().resize(1200., 800.);

@@ -488,7 +488,13 @@ fn finished_in_zeron_app() -> bool {
 const LOAD_BUDGET: Duration = Duration::from_secs(5);
 
 fn script_limits() -> zgx_script::Limits {
-    zgx_script::Limits { load: LOAD_BUDGET, ..Default::default() }
+    zgx_script::Limits { memory: Some(1 << 30), load: Some(LOAD_BUDGET), ..zgx_script::Limits::app_budgets() }
+}
+
+/// A plugin's VM: the app's budgets, in a heap of its own that counts what
+/// its states hold, so one plugin's runaway allocation stops it alone.
+pub(crate) fn plugin_limits() -> zgx_script::Limits {
+    zgx_script::Limits { memory: Some(32 << 20), count_state: true, ..script_limits() }
 }
 
 fn script_host(cx: &mut WindowContext, entry: &str) -> ScriptHost {
