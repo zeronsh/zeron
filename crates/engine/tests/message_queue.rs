@@ -2370,3 +2370,239 @@ async fn steer_queued_now_with_provider_switch_never_steers_into_old_provider() 
     let _ = ag.finish.send(());
     core.shutdown().await;
 }
+
+fn send_request(prompt: &str) -> RunRequest {
+    RunRequest {
+        mcp: None,
+        prompt: prompt.into(),
+        harness: Some(HarnessId::Mock),
+        model: None,
+        reasoning: None,
+        model_options: Default::default(),
+        cwd: "~".into(),
+        sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+        auto_approve: false,
+        access: Default::default(),
+        plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
+        attachments: Vec::new(),
+        worktree: None,
+        resume: None,
+        env: Default::default(),
+        extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
+    }
+}
+
+fn run_payload(prompt: &str, message_id: &str) -> SessionCommandPayload {
+    SessionCommandPayload::Run {
+        request: send_request(prompt),
+        message_id: message_id.into(),
+    }
+}
+
+fn command_status(core: &EngineCore, chat: &str, id: &str) -> Option<zeron_doc::SessionCommandStatus> {
+    core.doc_host
+        .open(chat)
+        .ok()?
+        .doc()
+        .read_commands()
+        .ok()?
+        .into_iter()
+        .find(|c| c.id == id)
+        .map(|c| c.status)
+}
+
+fn ran(prompts: &Mutex<Vec<String>>, text: &str) -> usize {
+    prompts.lock().unwrap().iter().filter(|p| p.as_str() == text).count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resend_under_the_same_message_id_runs_once() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    let client = zeron_rpc::memory_client(core.rpc_service());
+    let send = || {
+        client.call(
+            zeron_rpc::methods::QUEUE_COMMAND,
+            serde_json::json!({ "chatId": CHAT, "command": run_payload("deploy", "send-x-1") }),
+        )
+    };
+    let first = send().await.expect("first send");
+    assert_eq!(first["duplicate"], false);
+    let first_id = first["commandId"].as_str().unwrap().to_owned();
+    let again = send().await.expect("resend while pending");
+    assert_eq!(again["duplicate"], true, "{again}");
+    assert_eq!(again["commandId"], first_id.as_str());
+
+    wait_for(|| ran(&prompts, "deploy") == 1, "the message to run").await;
+    let _ = harness.finish.send(());
+    wait_for(
+        || command_status(&core, CHAT, &first_id) == Some(zeron_doc::SessionCommandStatus::Applied),
+        "the send to apply",
+    )
+    .await;
+    let late = send().await.expect("resend after it ran");
+    assert_eq!(late["duplicate"], true, "{late}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(ran(&prompts, "deploy"), 1, "never ran twice");
+    assert_eq!(
+        user_messages(&core).iter().filter(|m| *m == "deploy").count(),
+        1
+    );
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_skips_a_command_repeating_a_delivered_message() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    let first = core
+        .doc_host
+        .queue_command(CHAT, run_payload("once", "send-y-1"))
+        .expect("first send");
+    wait_for(|| ran(&prompts, "once") == 1, "the first send to run").await;
+    let _ = harness.finish.send(());
+    wait_for(
+        || command_status(&core, CHAT, &first) == Some(zeron_doc::SessionCommandStatus::Applied),
+        "the first send to apply",
+    )
+    .await;
+    let repeat = zeron_doc::SessionCommandEntry {
+        id: "cmd-repeat-from-another-device".into(),
+        payload: run_payload("once", "send-y-1"),
+        issued_by: "dev-other".into(),
+        issued_at: chrono::Utc::now().timestamp_millis(),
+        based_on: None,
+        expires_at: None,
+        status: zeron_doc::SessionCommandStatus::Pending,
+        resolution: None,
+    };
+    core.doc_host
+        .open(CHAT)
+        .unwrap()
+        .doc()
+        .queue_command(&repeat)
+        .unwrap();
+    wait_for(
+        || {
+            command_status(&core, CHAT, &repeat.id)
+                == Some(zeron_doc::SessionCommandStatus::Superseded)
+        },
+        "the repeat to be skipped",
+    )
+    .await;
+    assert_eq!(ran(&prompts, "once"), 1);
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pickup_reports_where_a_send_stands() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    let client = zeron_rpc::memory_client(core.rpc_service());
+    let id = core
+        .doc_host
+        .queue_command(CHAT, run_payload("look", "send-z-1"))
+        .expect("send");
+    wait_for(|| ran(&prompts, "look") == 1, "the send to run").await;
+    wait_for(
+        || command_status(&core, CHAT, &id) == Some(zeron_doc::SessionCommandStatus::Applied),
+        "the send to apply",
+    )
+    .await;
+    let pickup = client
+        .call(
+            zeron_rpc::methods::COMMAND_PICKUP,
+            serde_json::json!({ "chatId": CHAT, "commandId": id }),
+        )
+        .await
+        .expect("pickup");
+    assert_eq!(pickup["status"], "applied", "{pickup}");
+    assert!(pickup["expiresAt"].as_i64().is_some(), "{pickup}");
+
+    let missing = core.doc_host.command_pickup(CHAT, "nope").unwrap();
+    assert_eq!(missing.status, zeron_engine::doc_host::PickupStatus::Unknown);
+
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_agent_message_comes_back_to_its_sender() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    let client = zeron_rpc::memory_client(core.rpc_service());
+    client
+        .call(
+            zeron_rpc::methods::MUTATE,
+            serde_json::json!({ "op": "createChat", "chatId": "chat-sender", "deviceId": core.device_id }),
+        )
+        .await
+        .expect("create sender");
+    let prompt = zeron_proto::agent_messages::agent_message("Sender (chat-sen)", "chat-sender", "too late");
+    let now = chrono::Utc::now().timestamp_millis();
+    let stale = zeron_doc::SessionCommandEntry {
+        id: "cmd-stale".into(),
+        payload: run_payload(&prompt, "send-stale"),
+        issued_by: "dev-other".into(),
+        issued_at: now - 2_000,
+        based_on: None,
+        expires_at: Some(now - 1_000),
+        status: zeron_doc::SessionCommandStatus::Pending,
+        resolution: None,
+    };
+    core.doc_host
+        .open(CHAT)
+        .unwrap()
+        .doc()
+        .queue_command(&stale)
+        .unwrap();
+    wait_for(
+        || command_status(&core, CHAT, "cmd-stale") == Some(zeron_doc::SessionCommandStatus::Expired),
+        "the stale send to expire",
+    )
+    .await;
+    wait_for(
+        || {
+            prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("couldn't deliver your message") && p.contains("too late"))
+        },
+        "the sender to hear it never ran",
+    )
+    .await;
+    assert_eq!(ran(&prompts, &prompt), 0, "the expired message itself never ran");
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_row_with_the_senders_id_is_queued_once() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    core.doc_host
+        .queue_message(CHAT, "opening", Vec::new())
+        .expect("queue opening");
+    wait_for(|| ran(&prompts, "opening") == 1, "a turn to start").await;
+    let client = zeron_rpc::memory_client(core.rpc_service());
+    let queue = || {
+        client.call(
+            zeron_rpc::methods::QUEUE_MESSAGE,
+            serde_json::json!({ "chatId": CHAT, "text": "after", "holdForTurnEnd": true, "id": "send-q-1" }),
+        )
+    };
+    let first = queue().await.expect("queue");
+    assert_eq!(first["id"], "send-q-1");
+    assert_eq!(first["duplicate"], false);
+    let again = queue().await.expect("requeue");
+    assert_eq!(again["duplicate"], true, "{again}");
+    assert_eq!(queue_texts(&core), vec!["after"]);
+    let _ = harness.finish.send(());
+    wait_for(|| ran(&prompts, "after") == 1, "the row to run at turn end").await;
+    let late = queue().await.expect("requeue after it ran");
+    assert_eq!(late["duplicate"], true, "{late}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(ran(&prompts, "after"), 1);
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}

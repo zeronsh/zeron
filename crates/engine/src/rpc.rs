@@ -120,6 +120,8 @@ struct QueueMessageParams {
     chat_id: String,
     text: String,
     #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
     attachments: Vec<String>,
     #[serde(default)]
     hold_for_turn_end: bool,
@@ -3484,11 +3486,26 @@ impl RpcService for EngineRpc {
             }
             methods::QUEUE_COMMAND => {
                 let p: QueueCommandParams = parse_params(params)?;
-                let command_id = self
+                let (command_id, duplicate) = self
                     .doc_host
-                    .queue_command_with_transfers(&p.chat_id, p.command, p.transfers)
+                    .queue_command_once(&p.chat_id, p.command, p.transfers)
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
-                RpcReply::value(&serde_json::json!({ "commandId": command_id }))
+                RpcReply::value(&serde_json::json!({ "commandId": command_id, "duplicate": duplicate }))
+            }
+            methods::COMMAND_PICKUP => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct PickupParams {
+                    chat_id: String,
+                    command_id: String,
+                }
+                let p: PickupParams = parse_params(params)?;
+                let host = self.doc_host.clone();
+                let pickup = tokio::task::spawn_blocking(move || host.command_pickup(&p.chat_id, &p.command_id))
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&pickup)
             }
             methods::WARM_START => {
                 #[derive(Deserialize)]
@@ -3825,6 +3842,26 @@ impl RpcService for EngineRpc {
                             "This chat's computer needs a newer Zeron to switch provider".into(),
                         ));
                     }
+                }
+                if let Some(id) = p.id.as_deref() {
+                    if id.is_empty()
+                        || id.len() > 256
+                        || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+                    {
+                        return Err(RpcError::BadParams(
+                            "a queued message id is 1 to 256 letters, digits, or - _ . :".into(),
+                        ));
+                    }
+                    if p.config.is_some() || !p.attachments.is_empty() || !p.transfers.is_empty() {
+                        return Err(RpcError::BadParams(
+                            "a queued message with its own id carries text only".into(),
+                        ));
+                    }
+                    let (id, duplicate) = self
+                        .doc_host
+                        .queue_message_once(&p.chat_id, id, &p.text, p.hold_for_turn_end)
+                        .map_err(|e| RpcError::Failed(e.to_string()))?;
+                    return RpcReply::value(&serde_json::json!({ "id": id, "duplicate": duplicate }));
                 }
                 let id = self
                     .doc_host
