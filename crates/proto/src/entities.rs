@@ -513,6 +513,45 @@ pub struct BackgroundTaskOutput {
     pub text: String,
     #[serde(default)]
     pub truncated: bool,
+    /// Set once the task has ended: its output is then final.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<BackgroundTaskEnd>,
+    /// The agent's runtime doesn't let this task's output be read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unavailable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundTaskEnd {
+    pub at: DateTime<Utc>,
+    pub status: BackgroundTaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BackgroundTaskStatus {
+    Completed,
+    Failed,
+    Stopped,
+    /// Gone from the agent's list without saying how.
+    #[serde(other)]
+    Ended,
+}
+
+impl BackgroundTaskStatus {
+    /// How a runtime words a task's end (Claude's `task_notification`,
+    /// Codex's `commandExecution` status).
+    pub fn from_word(word: &str) -> Self {
+        match word {
+            "completed" | "success" | "succeeded" => Self::Completed,
+            "failed" | "error" | "declined" => Self::Failed,
+            "killed" | "stopped" | "interrupted" | "cancelled" | "canceled" => Self::Stopped,
+            _ => Self::Ended,
+        }
+    }
 }
 
 pub const TOOL_OUTPUT_MAX_BYTES: usize = 1024 * 1024;

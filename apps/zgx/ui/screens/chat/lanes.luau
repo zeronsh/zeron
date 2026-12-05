@@ -181,6 +181,16 @@ function M.open_task(session: string, ref: string)
 			return
 		end
 	end
+	local shown = store.session:peek()
+	if shown and shown.id == session then
+		for _, t in (shown :: any).tasks or {} do
+			if t.id == ref and t.kind == "process" then
+				local output = (require :: any)("@app/screens/panel/task_output")
+				output.open(session, { id = t.id, name = t.name, command = t.command or t.detail or t.name, since = t.since, ended_at = t.ended_at })
+				return
+			end
+		end
+	end
 end
 
 function M.child_of(ref: string): string?

@@ -57,6 +57,8 @@ struct Chats {
     let_go: RefCell<Vec<LetGo>>,
     let_go_turn: Cell<u64>,
     pending_switches: RefCell<HashMap<String, Vec<PendingSwitch>>>,
+    ran: RefCell<HashMap<String, Vec<Json>>>,
+    ended: RefCell<HashMap<String, Vec<(Json, i64)>>>,
 }
 
 struct Entry {
@@ -1056,6 +1058,7 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
         Ok(Value::Nil)
     });
     host.async_action("chat.stop_task", move |args| async move { stop_task(args).await.map_err(String::from) });
+    host.async_action("chat.task_output", move |args| async move { task_output(args).await.map_err(String::from) });
     host.async_action("chat.stop_waiting", move |id| async move { stop_waiting(text(&id)).await.map_err(String::from) });
     host.async_action("chat.warm", move |args| async move { warm(args).await.map_err(String::from) });
     host.async_action("chat.unwarm", move |args| async move { unwarm(args).await.map_err(String::from) });
@@ -1181,6 +1184,29 @@ fn refs_value(found: &Json) -> Value {
 }
 
 impl Chats {
+    /// Background processes that left a fresh session row since the last
+    /// look ended there: they stay listed, ended, so their final output can
+    /// still be opened. A row gone quiet says nothing about its processes.
+    fn note_ended_tasks(&self) {
+        let sessions = self.sessions.borrow();
+        let mut ran = self.ran.borrow_mut();
+        let mut ended = self.ended.borrow_mut();
+        note_ended(&sessions, &mut ran, &mut ended, now_seconds());
+    }
+
+    fn ended_tasks(&self, chat: &str) -> Vec<Value> {
+        let now = now_seconds();
+        let ended = self.ended.borrow();
+        let recent: Vec<(Json, i64)> = ended
+            .get(chat)
+            .into_iter()
+            .flatten()
+            .filter(|(_, at)| now - at < ENDED_TASK_SECONDS)
+            .cloned()
+            .collect();
+        ended_values(&recent)
+    }
+
     fn connected(self: &Rc<Self>, rpc: &Rpc) {
         let me = self.clone();
         engine::get().spawn(async move { me.look_ahead().await });
@@ -1189,6 +1215,7 @@ impl Chats {
         listening.push(engine::lists::listen(rpc, "WatchSessions", move |frame| {
             let Some(me) = weak.upgrade() else { return };
             frame.apply_to_map(&mut me.sessions.borrow_mut());
+            me.note_ended_tasks();
             me.follow_asks();
             me.publish_views();
             for view in me.views() {
@@ -3248,6 +3275,49 @@ async fn stop_task(args: Value) -> Result<Value, Outcome> {
         .await
         .map_err(|e| engine::outcome(&e))?;
     Ok(Value::Bool(answer["stopping"].as_bool() == Some(true)))
+}
+
+/// A background task's output as the engine reads it now: the newest
+/// part, how it ended once it has, or nil where the engine knows no such
+/// task (it ended long ago, or the agent's run is gone).
+async fn task_output(args: Value) -> Result<Value, Outcome> {
+    let id = args.field("session").map(text).unwrap_or_default();
+    let task = args.field("task").map(text).unwrap_or_default();
+    if id.is_empty() || task.is_empty() {
+        return Err("missing");
+    }
+    let chats = CHATS.with(Rc::clone);
+    let mut params = json!({ "chatId": id, "taskId": task });
+    if let Some(t) = chats.chat(&id).and_then(|c| chats.target(&c)) {
+        params["targetDeviceId"] = json!(t);
+    }
+    let answer = engine::get().call("ReadBackgroundTaskOutput", params).await.map_err(|e| {
+        if e.to_ascii_lowercase().contains("unknown method") { "update" } else { engine::outcome(&e) }
+    })?;
+    Ok(task_output_value(&answer))
+}
+
+fn task_output_value(answer: &Json) -> Value {
+    if !answer.is_object() {
+        return Value::Nil;
+    }
+    let mut fields = vec![
+        ("text", Value::from(answer["text"].as_str().unwrap_or_default())),
+        ("truncated", Value::Bool(answer["truncated"].as_bool() == Some(true))),
+        ("unavailable", Value::Bool(answer["unavailable"].as_bool() == Some(true))),
+    ];
+    let ended = &answer["ended"];
+    if ended.is_object() {
+        let mut end = vec![("status", Value::from(ended["status"].as_str().unwrap_or("ended")))];
+        if let Some(code) = ended["exitCode"].as_i64() {
+            end.push(("exit_code", Value::Num(code as f64)));
+        }
+        if let Some(at) = seconds(&ended["at"]) {
+            end.push(("at", Value::Num(at as f64)));
+        }
+        fields.push(("ended", Value::record(end)));
+    }
+    Value::record(fields)
 }
 
 async fn stop_waiting(id: String) -> Result<Value, Outcome> {
@@ -5832,7 +5902,8 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
     let ask = asked(open.entries.iter().rev().filter_map(|e| e.json.as_ref())).and_then(|p| ask_value(p, answered)).unwrap_or(Value::Nil);
     let session = chats.sessions.borrow().get(&open.id).cloned().unwrap_or(Json::Null);
     let live = chats.running(&open.id);
-    let tasks = background_tasks(&session);
+    let mut tasks = background_tasks(&session);
+    tasks.extend(chats.ended_tasks(&open.id));
     let queue: Vec<Value> = open
         .queue
         .iter()
@@ -5896,25 +5967,78 @@ fn background_tasks(session: &Json) -> Vec<Value> {
     if stale(&session["updatedAt"]) {
         return Vec::new();
     }
-    let s = |j: &Json| j.as_str().map(Value::from).unwrap_or(Value::Nil);
     session["backgroundTasks"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|t| {
-            let command = t["command"].as_str().unwrap_or_default();
-            let name = t["description"].as_str().filter(|d| !d.is_empty()).unwrap_or(command);
-            let mut fields = vec![
-                ("id", s(&t["id"])),
-                ("kind", Value::from("process")),
-                ("name", Value::from(name)),
-            ];
-            if name != command {
-                fields.push(("detail", Value::from(command)));
+        .map(|t| Value::record(process_fields(t)))
+        .collect()
+}
+
+fn process_fields(t: &Json) -> Vec<(&'static str, Value)> {
+    let command = t["command"].as_str().unwrap_or_default();
+    let name = t["description"].as_str().filter(|d| !d.is_empty()).unwrap_or(command);
+    let mut fields = vec![
+        ("id", t["id"].as_str().map(Value::from).unwrap_or(Value::Nil)),
+        ("kind", Value::from("process")),
+        ("name", Value::from(name)),
+        ("command", Value::from(command)),
+    ];
+    if name != command {
+        fields.push(("detail", Value::from(command)));
+    }
+    if let Some(since) = seconds(&t["startedAt"]) {
+        fields.push(("since", Value::Num(since as f64)));
+    }
+    fields
+}
+
+const ENDED_TASKS_KEPT: usize = 8;
+const ENDED_TASK_SECONDS: i64 = 30 * 60;
+
+fn note_ended(
+    sessions: &HashMap<String, Json>,
+    ran: &mut HashMap<String, Vec<Json>>,
+    ended: &mut HashMap<String, Vec<(Json, i64)>>,
+    now: i64,
+) {
+    ran.retain(|chat, _| sessions.contains_key(chat));
+    for list in ended.values_mut() {
+        list.retain(|(_, at)| now - at < ENDED_TASK_SECONDS);
+    }
+    ended.retain(|_, list| !list.is_empty());
+    for (chat, session) in sessions {
+        let fresh = !stale(&session["updatedAt"]);
+        let listed: Vec<Json> = if fresh {
+            session["backgroundTasks"].as_array().cloned().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let before = if listed.is_empty() { ran.remove(chat) } else { ran.insert(chat.clone(), listed.clone()) };
+        if let Some(list) = ended.get_mut(chat) {
+            list.retain(|(t, _)| !listed.iter().any(|l| l["id"] == t["id"]));
+        }
+        if !fresh {
+            continue;
+        }
+        for gone in before.into_iter().flatten().filter(|t| !listed.iter().any(|l| l["id"] == t["id"])) {
+            let list = ended.entry(chat.clone()).or_default();
+            list.retain(|(t, _)| t["id"] != gone["id"]);
+            list.push((gone, now));
+            if list.len() > ENDED_TASKS_KEPT {
+                list.remove(0);
             }
-            if let Some(since) = seconds(&t["startedAt"]) {
-                fields.push(("since", Value::Num(since as f64)));
-            }
+        }
+    }
+}
+
+fn ended_values(list: &[(Json, i64)]) -> Vec<Value> {
+    list.iter()
+        .rev()
+        .map(|(t, at)| {
+            let mut fields = process_fields(t);
+            fields.push(("ended", Value::from("ended")));
+            fields.push(("ended_at", Value::Num(*at as f64)));
             Value::record(fields)
         })
         .collect()
@@ -7861,6 +7985,63 @@ mod tests {
         assert!(!super::offered(&json!({ "id": "mock" }), "cloud-s-chat-1"));
         assert!(!super::offered(&json!({ "id": "claude-code", "installed": false }), "cloud-s-chat-1"));
         assert!(super::offered(&json!({ "id": "claude-code" }), "mac"));
+    }
+
+    #[test]
+    fn a_process_that_leaves_a_fresh_row_stays_listed_as_ended() {
+        use super::{HashMap, Value, ended_values, note_ended, now_seconds};
+        let fresh = (now_seconds() * 1000) as f64;
+        let row = |updated: f64, ids: &[&str]| {
+            let tasks: Vec<_> = ids.iter().map(|id| serde_json::json!({ "id": id, "command": format!("run {id}") })).collect();
+            serde_json::json!({ "updatedAt": updated, "backgroundTasks": tasks })
+        };
+        let mut sessions = HashMap::new();
+        let (mut ran, mut ended) = (HashMap::new(), HashMap::new());
+        sessions.insert("c1".to_string(), row(fresh, &["a", "b"]));
+        note_ended(&sessions, &mut ran, &mut ended, 100);
+        assert!(ended.is_empty());
+        sessions.insert("c1".to_string(), row(fresh, &["b"]));
+        note_ended(&sessions, &mut ran, &mut ended, 160);
+        let rows = ended_values(&ended["c1"]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].field("id"), Some(&Value::from("a")));
+        assert_eq!(rows[0].field("ended"), Some(&Value::from("ended")));
+        assert_eq!(rows[0].field("ended_at"), Some(&Value::Num(160.)));
+        assert_eq!(rows[0].field("command"), Some(&Value::from("run a")));
+
+        sessions.insert("c1".to_string(), row(fresh - 120_000., &[]));
+        note_ended(&sessions, &mut ran, &mut ended, 200);
+        assert_eq!(ended["c1"].len(), 1, "a row gone quiet ends nothing");
+
+        sessions.insert("c1".to_string(), row(fresh, &["a"]));
+        note_ended(&sessions, &mut ran, &mut ended, 220);
+        assert!(ended.get("c1").is_none_or(Vec::is_empty), "listed again, running again");
+
+        sessions.insert("c1".to_string(), row(fresh, &[]));
+        note_ended(&sessions, &mut ran, &mut ended, 300);
+        assert_eq!(ended["c1"].len(), 1);
+        note_ended(&sessions, &mut ran, &mut ended, 300 + super::ENDED_TASK_SECONDS);
+        assert!(ended.get("c1").is_none(), "an ended row goes after a while");
+    }
+
+    #[test]
+    fn task_output_reads_text_and_how_it_ended() {
+        use super::{Value, task_output_value};
+        assert_eq!(task_output_value(&serde_json::Value::Null), Value::Nil);
+        let live = task_output_value(&serde_json::json!({ "text": "tick 1\n", "truncated": true }));
+        assert_eq!(live.field("text"), Some(&Value::from("tick 1\n")));
+        assert_eq!(live.field("truncated"), Some(&Value::Bool(true)));
+        assert_eq!(live.field("unavailable"), Some(&Value::Bool(false)));
+        assert_eq!(live.field("ended"), None);
+        let done = task_output_value(&serde_json::json!({
+            "text": "", "ended": { "at": "2026-12-03T10:00:00Z", "status": "failed", "exitCode": 2 },
+        }));
+        let ended = done.field("ended").unwrap();
+        assert_eq!(ended.field("status"), Some(&Value::from("failed")));
+        assert_eq!(ended.field("exit_code"), Some(&Value::Num(2.)));
+        assert!(ended.field("at").is_some());
+        let blind = task_output_value(&serde_json::json!({ "text": "", "unavailable": true }));
+        assert_eq!(blind.field("unavailable"), Some(&Value::Bool(true)));
     }
 
     #[test]

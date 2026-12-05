@@ -4,9 +4,14 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use tokio::sync::{Notify, watch};
-use zeron_proto::{BackgroundTask, BackgroundTaskOutput, WaitingKind, WaitingOn};
+use zeron_proto::{
+    BackgroundTask, BackgroundTaskEnd, BackgroundTaskOutput, BackgroundTaskStatus, WaitingKind,
+    WaitingOn,
+};
 
 pub const OUTPUT_TAIL_BYTES: usize = 16 * 1024;
+/// How many ended tasks keep their final output, newest first.
+pub const ENDED_KEPT: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputSource {
@@ -35,6 +40,8 @@ struct Waits {
 pub(crate) struct BackgroundWork {
     tasks: watch::Sender<Vec<BackgroundTask>>,
     outputs: Mutex<HashMap<String, OutputSource>>,
+    ends: Mutex<HashMap<String, BackgroundTaskEnd>>,
+    ended: Mutex<VecDeque<(String, BackgroundTaskOutput)>>,
     stops: Mutex<VecDeque<String>>,
     stop_requested: Notify,
     waits: Mutex<Waits>,
@@ -47,6 +54,8 @@ impl Default for BackgroundWork {
         Self {
             tasks: watch::Sender::new(Vec::new()),
             outputs: Mutex::default(),
+            ends: Mutex::default(),
+            ended: Mutex::default(),
             stops: Mutex::default(),
             stop_requested: Notify::new(),
             waits: Mutex::default(),
@@ -67,11 +76,23 @@ impl BackgroundWork {
         {
             let current = self.tasks.borrow();
             let mut outputs = lock(&self.outputs);
+            let mut ends = lock(&self.ends);
+            let mut ended = lock(&self.ended);
             for gone in current
                 .iter()
                 .filter(|t| !tasks.iter().any(|n| n.id == t.id))
             {
-                outputs.remove(&gone.id);
+                let mut last = snapshot(outputs.remove(&gone.id).as_ref());
+                last.ended = Some(ends.remove(&gone.id).unwrap_or_else(|| BackgroundTaskEnd {
+                    at: chrono::Utc::now(),
+                    status: BackgroundTaskStatus::Ended,
+                    exit_code: None,
+                }));
+                ended.retain(|(id, _)| *id != gone.id);
+                if ended.len() >= ENDED_KEPT {
+                    ended.pop_front();
+                }
+                ended.push_back((gone.id.clone(), last));
             }
         }
         self.tasks.send_if_modified(|current| {
@@ -212,25 +233,47 @@ impl BackgroundWork {
         }
     }
 
+    /// A listed task's output so far, or an ended one's final output.
     pub fn output(&self, id: &str) -> Option<BackgroundTaskOutput> {
         if !self.tasks.borrow().iter().any(|t| t.id == id) {
-            return None;
+            return lock(&self.ended)
+                .iter()
+                .rev()
+                .find(|(ended, _)| ended == id)
+                .map(|(_, output)| output.clone());
         }
         let source = lock(&self.outputs).get(id).cloned();
-        Some(match source {
-            None => BackgroundTaskOutput::default(),
-            Some(OutputSource::Buffer { text, truncated }) => BackgroundTaskOutput {
-                text: plain_text(&text),
-                truncated,
-            },
-            Some(OutputSource::File(path)) => {
-                let (text, truncated) = read_tail(&path, OUTPUT_TAIL_BYTES).unwrap_or_default();
-                BackgroundTaskOutput {
-                    text: plain_text(&text),
-                    truncated,
-                }
+        Some(snapshot(source.as_ref()))
+    }
+
+    /// How a task ended, as its runtime said. A listed task keeps it until
+    /// it leaves the list; one already gone takes it on its final output; one
+    /// never listed (a command that ran in its turn) loses its output.
+    pub fn note_end(&self, id: &str, end: BackgroundTaskEnd) {
+        let listed = self.tasks.borrow().iter().any(|t| t.id == id);
+        if listed {
+            lock(&self.ends).insert(id.to_owned(), end);
+            // It printed all it will: read a file now, before the runtime cleans it up.
+            let mut outputs = lock(&self.outputs);
+            let last = match outputs.get(id) {
+                Some(OutputSource::File(path)) => read_tail(path, OUTPUT_TAIL_BYTES).ok(),
+                _ => None,
+            };
+            if let Some((text, truncated)) = last {
+                outputs.insert(id.to_owned(), OutputSource::Buffer { text, truncated });
             }
-        })
+            return;
+        }
+        lock(&self.outputs).remove(id);
+        if let Some(known) = lock(&self.ended)
+            .iter_mut()
+            .rev()
+            .find(|(ended, _)| ended == id)
+            .and_then(|(_, output)| output.ended.as_mut())
+        {
+            known.status = end.status;
+            known.exit_code = end.exit_code.or(known.exit_code);
+        }
     }
 
     pub fn request_stop(&self, id: &str) -> bool {
@@ -249,6 +292,28 @@ impl BackgroundWork {
                 return id;
             }
             notified.await;
+        }
+    }
+}
+
+fn snapshot(source: Option<&OutputSource>) -> BackgroundTaskOutput {
+    match source {
+        None => BackgroundTaskOutput {
+            unavailable: true,
+            ..BackgroundTaskOutput::default()
+        },
+        Some(OutputSource::Buffer { text, truncated }) => BackgroundTaskOutput {
+            text: plain_text(text),
+            truncated: *truncated,
+            ..BackgroundTaskOutput::default()
+        },
+        Some(OutputSource::File(path)) => {
+            let (text, truncated) = read_tail(path, OUTPUT_TAIL_BYTES).unwrap_or_default();
+            BackgroundTaskOutput {
+                text: plain_text(&text),
+                truncated,
+                ..BackgroundTaskOutput::default()
+            }
         }
     }
 }
@@ -378,7 +443,99 @@ mod tests {
         assert!(!work.request_stop("b"));
         assert!(work.request_stop("a"));
         work.set(Vec::new());
-        assert!(work.output("a").is_none(), "gone with the process");
+        assert!(!work.request_stop("a"), "an ended process can't be stopped");
+        let last = work.output("a").expect("its final output stays readable");
+        assert_eq!(last.text, "hello");
+        assert_eq!(last.ended.unwrap().status, BackgroundTaskStatus::Ended);
+    }
+
+    fn end(status: BackgroundTaskStatus, exit_code: Option<i32>) -> BackgroundTaskEnd {
+        BackgroundTaskEnd { at: chrono::Utc::now(), status, exit_code }
+    }
+
+    #[test]
+    fn a_running_process_reads_without_an_end() {
+        let work = BackgroundWork::default();
+        work.set(vec![task("a")]);
+        work.append_output("a", "one\n");
+        assert_eq!(work.output("a").unwrap().ended, None);
+        work.append_output("a", "two\n");
+        let output = work.output("a").unwrap();
+        assert_eq!(output.text, "one\ntwo");
+        assert!(!output.unavailable);
+    }
+
+    #[test]
+    fn an_end_noted_while_listed_lands_on_the_final_output() {
+        let work = BackgroundWork::default();
+        work.set(vec![task("a"), task("b")]);
+        work.append_output("a", "built\n");
+        work.note_end("a", end(BackgroundTaskStatus::Failed, Some(2)));
+        assert_eq!(work.output("a").unwrap().ended, None, "still listed, still running");
+        work.set(vec![task("b")]);
+        let last = work.output("a").unwrap();
+        assert_eq!(last.text, "built");
+        let ended = last.ended.unwrap();
+        assert_eq!((ended.status, ended.exit_code), (BackgroundTaskStatus::Failed, Some(2)));
+    }
+
+    #[test]
+    fn a_file_cleaned_up_after_its_end_keeps_the_final_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.output");
+        std::fs::write(&path, "listening\nready\n").unwrap();
+        let work = BackgroundWork::default();
+        work.set(vec![task("a")]);
+        work.set_output("a", OutputSource::File(path.clone()));
+        work.note_end("a", end(BackgroundTaskStatus::Stopped, None));
+        std::fs::remove_file(&path).unwrap();
+        work.set(Vec::new());
+        let last = work.output("a").unwrap();
+        assert_eq!(last.text, "listening\nready");
+        assert_eq!(last.ended.unwrap().status, BackgroundTaskStatus::Stopped);
+    }
+
+    #[test]
+    fn an_end_noted_after_it_left_the_list_still_lands() {
+        let work = BackgroundWork::default();
+        work.set(vec![task("a")]);
+        work.append_output("a", "done\n");
+        work.set(Vec::new());
+        work.note_end("a", end(BackgroundTaskStatus::Completed, Some(0)));
+        let ended = work.output("a").unwrap().ended.unwrap();
+        assert_eq!((ended.status, ended.exit_code), (BackgroundTaskStatus::Completed, Some(0)));
+    }
+
+    #[test]
+    fn a_command_that_never_backgrounded_leaves_nothing() {
+        let work = BackgroundWork::default();
+        work.append_output("fg", "quick\n");
+        work.note_end("fg", end(BackgroundTaskStatus::Completed, Some(0)));
+        assert!(work.output("fg").is_none());
+        assert!(lock(&work.outputs).is_empty());
+    }
+
+    #[test]
+    fn ended_outputs_are_kept_for_the_newest_few() {
+        let work = BackgroundWork::default();
+        for i in 0..ENDED_KEPT + 3 {
+            let id = format!("t{i}");
+            work.set(vec![task(&id)]);
+            work.set(Vec::new());
+        }
+        assert!(work.output("t0").is_none());
+        assert!(work.output("t2").is_none());
+        assert!(work.output("t3").is_some());
+        assert!(work.output(&format!("t{}", ENDED_KEPT + 2)).is_some());
+    }
+
+    #[test]
+    fn a_process_with_nowhere_to_read_says_so() {
+        let work = BackgroundWork::default();
+        work.set(vec![task("a")]);
+        let output = work.output("a").unwrap();
+        assert!(output.unavailable);
+        assert!(output.text.is_empty());
     }
 
     fn agent(id: &str) -> WaitingOn {
