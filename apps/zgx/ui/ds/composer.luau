@@ -27,6 +27,7 @@ local Layout = require("@self/composer_layout")
 local ComposerMotion = require("@self/composer_motion")
 local EditorMenu = require("@self/editor_menu")
 local ComposerAtoms = require("@self/composer_atoms")
+local Devices = require("@self/devices")
 
 type ViewGeometry = {
 	height: number, header_height: number, tray_inset: number,
@@ -42,6 +43,8 @@ export type Device = {
 	cloud: boolean?,
 	you: boolean?,
 	offline: boolean?,
+	platform: string?,
+	seen: number?,
 	description: string?,
 	disabled: boolean?,
 }
@@ -471,12 +474,11 @@ local function work_in(
 	if device and devices then
 		local function choices(): { Choice }
 			local out: { Choice } = {}
-			for _, d in list_of(devices) :: { Device } do
-				local icon: Icon.Name = if d.cloud then "cloud" else "monitor"
+			for _, d in Devices.order(list_of(devices) :: { Device }) do
 				table.insert(out, {
 					value = d.value,
 					label = d.label,
-					icon = icon,
+					icon = Devices.icon(d),
 					tag = if d.you then locale.s("ds.composer.device.you") else nil,
 					warn = d.offline,
 					description = d.description,
