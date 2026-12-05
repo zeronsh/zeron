@@ -1,7 +1,9 @@
 use serde_json::Value;
 use zeron_proto::{
-    AgentEvent, DoneStatus, TodoItem, TodoStatus, ToolCall, ToolReview, ToolReviewStatus,
+    AgentEvent, DoneStatus, TodoItem, TodoStatus, ToolCall, ToolDiff, ToolReview, ToolReviewStatus,
 };
+
+use crate::acp::normalize::{DIFF_TEXT_CAP, cap_text, patch_diff};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
@@ -330,6 +332,38 @@ fn file_change_call(changes: &[(String, String)]) -> ToolCall {
     }
 }
 
+fn change_kind(change: &Value) -> &str {
+    change
+        .get("kind")
+        .and_then(|k| k.as_str().or_else(|| k.get("type")?.as_str()))
+        .filter(|k| matches!(*k, "add" | "delete" | "update"))
+        .unwrap_or("update")
+}
+
+fn file_change_diff(item: &Value) -> Option<ToolDiff> {
+    let [change] = item.get("changes")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let path = str_field(change, &["path"]);
+    let text = change.get("diff")?.as_str()?;
+    if path.is_empty() {
+        return None;
+    }
+    Some(match change_kind(change) {
+        "add" => ToolDiff {
+            path,
+            old_text: None,
+            new_text: cap_text(text, DIFF_TEXT_CAP),
+        },
+        "delete" => ToolDiff {
+            path,
+            old_text: Some(cap_text(text, DIFF_TEXT_CAP)),
+            new_text: String::new(),
+        },
+        _ => patch_diff(path, text.lines().skip_while(|l| !l.starts_with("@@"))),
+    })
+}
+
 pub(crate) fn plan_update_events(params: &Value) -> Vec<AgentEvent> {
     let Some(plan) = params.get("plan").and_then(Value::as_array) else {
         return Vec::new();
@@ -479,21 +513,23 @@ pub(crate) fn map_item(phase: Phase, item: &Value) -> Vec<AgentEvent> {
                 .map(|a| a.as_slice())
                 .unwrap_or_default()
                 .iter()
-                .map(|c| {
-                    let kind = c
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .filter(|k| matches!(*k, "add" | "delete" | "update"))
-                        .unwrap_or("update");
-                    (str_field(c, &["path"]), kind.to_owned())
-                })
+                .map(|c| (str_field(c, &["path"]), change_kind(c).to_owned()))
                 .collect();
-            tool_lifecycle(
+            let mut events = tool_lifecycle(
                 phase,
                 id,
                 file_change_call(&changes),
                 status == "failed" || status == "declined",
-            )
+            );
+            if let Some(AgentEvent::ToolResult {
+                is_error: false,
+                diff,
+                ..
+            }) = events.last_mut()
+            {
+                *diff = file_change_diff(item);
+            }
+            events
         }
         "imageView" | "image_view" => tool_lifecycle(
             phase,
@@ -1093,6 +1129,80 @@ mod tests {
                 id: "f3".into(),
                 call: ToolCall::ApplyPatch { path: None },
             }]
+        );
+    }
+
+    fn completed_change_diff(item: Value) -> Option<ToolDiff> {
+        match map_item(Phase::Completed, &item).as_slice() {
+            [
+                AgentEvent::ToolCall { .. },
+                AgentEvent::ToolResult { diff, .. },
+            ] => diff.clone(),
+            other => panic!("expected a call and its result, got {other:?}"),
+        }
+    }
+
+    fn counts(diff: &ToolDiff) -> (String, u64, u64) {
+        let stat = zeron_doc::diff_stat(diff);
+        (stat.path, stat.additions, stat.deletions)
+    }
+
+    #[test]
+    fn completed_file_changes_carry_their_diff() {
+        let add = completed_change_diff(json!({"type": "fileChange", "id": "f1", "status": "completed",
+            "changes": [{"path": "/w/new.rs", "kind": {"type": "add"}, "diff": "fn a() {}\nfn b() {}\n"}]}))
+        .expect("add diff");
+        assert_eq!(add.old_text, None);
+        assert_eq!(counts(&add), ("/w/new.rs".into(), 2, 0));
+
+        let update = completed_change_diff(json!({"type": "fileChange", "id": "f2", "status": "completed",
+            "changes": [{"path": "/w/lib.rs", "kind": {"type": "update", "move_path": null},
+                "diff": "@@ -1,4 +1,4 @@\n fn a() {\n-    old();\n-    gone();\n+    new();\n }\n@@ -20,2 +20,3 @@\n x\n+y\n z\n"}]}))
+        .expect("update diff");
+        assert_eq!(counts(&update), ("/w/lib.rs".into(), 2, 2));
+
+        let delete = completed_change_diff(
+            json!({"type": "fileChange", "id": "f3", "status": "completed",
+            "changes": [{"path": "/w/old.rs", "kind": "delete", "diff": "one\ntwo\nthree\n"}]}),
+        )
+        .expect("delete diff");
+        assert_eq!(delete.new_text, "");
+        assert_eq!(counts(&delete), ("/w/old.rs".into(), 0, 3));
+
+        assert_eq!(
+            map_item(
+                Phase::Started,
+                &json!({"type": "fileChange", "id": "f1",
+                "changes": [{"path": "/w/new.rs", "kind": {"type": "add"}, "diff": "x\n"}]})
+            ),
+            vec![AgentEvent::ToolCall {
+                id: "f1".into(),
+                call: ToolCall::WriteFile {
+                    path: "/w/new.rs".into(),
+                    content: None
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn declined_or_multi_file_changes_carry_no_diff() {
+        assert_eq!(
+            completed_change_diff(
+                json!({"type": "fileChange", "id": "f1", "status": "declined",
+                "changes": [{"path": "/w/a.rs", "kind": {"type": "add"}, "diff": "x\n"}]})
+            ),
+            None
+        );
+        assert_eq!(
+            completed_change_diff(
+                json!({"type": "fileChange", "id": "f2", "status": "completed",
+                "changes": [
+                    {"path": "/w/a.rs", "kind": {"type": "add"}, "diff": "x\n"},
+                    {"path": "/w/b.rs", "kind": {"type": "delete"}, "diff": "y\n"},
+                ]})
+            ),
+            None
         );
     }
 
