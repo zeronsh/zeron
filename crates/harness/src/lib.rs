@@ -48,6 +48,7 @@ pub struct TurnControl {
     background: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     processes: std::sync::Arc<background::BackgroundWork>,
     agent_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    retiring: std::sync::Arc<std::sync::atomic::AtomicBool>,
     recovery_prompt: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
@@ -58,6 +59,15 @@ impl TurnControl {
 
     pub async fn stop_requested(&self) {
         self.stop.notified().await;
+    }
+
+    pub fn retire_after_turn(&self) {
+        self.retiring
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn retiring(&self) -> bool {
+        self.retiring.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn set_recovery_prompt(&self, prompt: Option<String>) {

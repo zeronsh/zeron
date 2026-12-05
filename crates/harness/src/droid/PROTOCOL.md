@@ -48,6 +48,15 @@ Zeron's label: Droid also runs medium-risk reversible local commands
 unprompted. Zeron's separate reviewer-backed Auto mode is unsupported and
 falls back to Supervised at the adapter. The `auto` model requires effort `none`.
 
+The host uses the same effective access when it prepares the MCP grant. A
+change in legacy MCP access starts a new process after outstanding work ends.
+The old grant is retired first. The RPC rejects `modelId: "default"` on 1.27.0.
+Zeron keeps the default from fresh initialization separate from active settings.
+On restore it initializes a no-tools session without prompting, then loads the
+saved session in the same process. A clean-home probe confirmed unrestricted
+Read returned after loading. Named models use a compatible listed effort when
+there is no explicit effort or same-model setting to keep.
+
 ## Zeron tools
 
 Coding sessions receive the engine-owned `ZERON_RUN_FILE` when available.
@@ -65,6 +74,11 @@ catalog used `id: "mcp_external_server_marker_tool"` and
 the catalogued alias to the same transcript tool. The probe did not exercise
 an authenticated MCP tool call.
 
+Optional alias discovery also runs when Droid loads only its own MCP servers.
+An unknown internal MCP ID triggers a bounded catalog refresh. Failure to
+discover optional aliases does not replace the fail-closed catalog checks for
+restricted or title sessions.
+
 ## Turns
 
 `droid.add_user_message {text, imagePaths?}` ACKs with `{}` before the turn
@@ -81,6 +95,9 @@ notification}`:
   under the original turn.
 - `queued_messages_discarded`: messages that were not delivered, named by
   `drainedRequestIds`, else `messages[].requestId`, else `requestId`.
+  Zeron rejects the matching routed messages without rotating the reply or
+  retrying them. Stop during a follow-up settings or tool check does not submit
+  the prompt, and Zeron retires that process.
 - `agent_turn_completed {turnId, reason}`: the only end of a turn
   (`completed`, `cancelled`, or an error). Neither the ACK nor
   `droid_working_state_changed` is one.
@@ -120,6 +137,10 @@ worktree's. Its first record, `session_start {id, callingSessionId,
 callingToolUseId}`, binds it to the parent and Task call; `message` records
 `{id, message: {role, content}}` follow and can repeat. The file can gain its
 last lines after settlement.
+
+The reader pins a regular-file handle and bounds each read and partial line.
+It checks the header again after replacement or truncation before emitting
+more transcript records.
 
 `tool_progress_update {toolName: "TaskOutput", update: {type,
 subagentSessionId, ...}}` arrives only while the parent reads the child's

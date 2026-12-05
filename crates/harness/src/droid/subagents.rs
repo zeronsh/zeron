@@ -8,8 +8,8 @@ use serde_json::Value;
 use tokio::time::Instant;
 use zeron_proto::{AgentEvent, DoneStatus};
 
+use super::history::HistoryReader;
 use super::normalize::{Normalizer, string, tool_call};
-use crate::jsonl_tail::TailReader;
 
 pub(super) const POLL: Duration = Duration::from_millis(250);
 const LOCATE_FOR: Duration = Duration::from_secs(10);
@@ -40,7 +40,7 @@ enum Transcript {
         until: Instant,
     },
     History {
-        reader: TailReader,
+        reader: HistoryReader,
         bound: bool,
         shown: HashSet<String>,
         tools: Normalizer,
@@ -51,6 +51,15 @@ enum Transcript {
 }
 
 impl Subagents {
+    pub fn take(&mut self) -> Self {
+        Self {
+            root: self.root.clone(),
+            parent: self.parent.clone(),
+            live: std::mem::take(&mut self.live),
+            settled: std::mem::take(&mut self.settled),
+        }
+    }
+
     pub fn new(env: &BTreeMap<String, String>, cwd: &str, parent: &str) -> Self {
         let home = env
             .get("FACTORY_HOME_OVERRIDE")
@@ -171,10 +180,10 @@ impl Child {
                 .flatten()
                 .flatten()
                 .map(|entry| entry.path().join(format!("{id}.jsonl")))
-                .find(|path| path.is_file());
+                .find_map(|path| HistoryReader::open(path).ok());
             self.transcript = match file {
-                Some(path) => Transcript::History {
-                    reader: TailReader::new(path),
+                Some(reader) => Transcript::History {
+                    reader,
                     bound: false,
                     shown: HashSet::new(),
                     tools: Normalizer::default(),
@@ -195,7 +204,13 @@ impl Child {
             return vec![];
         };
         let before = reader.position();
-        let records = reader.read_new();
+        let Ok((reset, records)) = reader.read() else {
+            return vec![];
+        };
+        if reset {
+            *bound = false;
+            *tools = Normalizer::default();
+        }
         if reader.position() != before {
             *grew = Instant::now();
         }
@@ -417,6 +432,41 @@ mod tests {
             feed.live["../escape"].transcript,
             Transcript::Absent
         ));
+    }
+
+    #[test]
+    fn droid_child_revalidates_replaced_or_truncated_histories() {
+        for replace in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut feed = feed(root.path());
+            let path = root
+                .path()
+                .join(".factory/sessions/worktree")
+                .join(format!("{CHILD}.jsonl"));
+            let write_message = |file: &mut std::fs::File, id, text| {
+                writeln!(file, "{}", json!({"type":"message","id":id,"message":{"role":"assistant","content":[{"type":"text","text":text}]}})).unwrap();
+            };
+            let mut file = history(root.path(), "parent", "task");
+            write_message(&mut file, "m1", "first");
+            feed.start(CHILD, "task", "prompt");
+            assert_eq!(
+                feed.poll(),
+                vec![tag(
+                    "task",
+                    AgentEvent::TextDelta {
+                        text: "first\n\n".into()
+                    }
+                )]
+            );
+            drop(file);
+            if replace {
+                std::fs::rename(&path, path.with_extension("old")).unwrap();
+            }
+            let mut foreign = history(root.path(), "other-parent", "task");
+            write_message(&mut foreign, "m2", "FOREIGN");
+            write_message(&mut foreign, "m3", "FOREIGN");
+            assert!(feed.poll().is_empty());
+        }
     }
 
     #[tokio::test(start_paused = true)]

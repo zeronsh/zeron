@@ -724,10 +724,11 @@ async fn droid_two_turns_share_process_and_settings_barrier() {
     );
     let methods: Vec<_> = frames.iter().filter_map(|f| f["method"].as_str()).collect();
     assert_eq!(
-        &methods[..5],
+        &methods[..6],
         [
             "droid.initialize_session",
             "droid.update_session_settings",
+            "droid.list_tools",
             "droid.add_user_message",
             "droid.update_session_settings",
             "droid.add_user_message"
@@ -836,6 +837,11 @@ async fn droid_stop_between_turns_does_not_stop_the_next_turn() {
     let mut run = start(request(temp.path(), "first")).await;
     done(&mut run.events).await;
     run.turn.stop_turn();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), run.events.next())
+            .await
+            .is_err()
+    );
     run.steering
         .send(SteerMessage::text("ack-only"))
         .await
@@ -901,11 +907,16 @@ async fn droid_resume_missing_only_falls_back_and_auth_does_not() {
         let events = done(&mut run.events).await;
         close(run).await;
         let frames = frames(&log);
-        assert_eq!(frames[0]["method"], "droid.load_session");
-        assert_eq!(frames[0]["params"]["sessionId"], "droid-fixture-session");
+        assert_eq!(
+            frames[0]["params"]["restrictToolIds"],
+            json!(["__no-tools__"])
+        );
+        assert_eq!(frames[1]["method"], "droid.load_session");
+        assert_eq!(frames[1]["params"]["sessionId"], "droid-fixture-session");
         assert_eq!(
             frames
                 .iter()
+                .skip(1)
                 .any(|f| f["method"] == "droid.initialize_session"),
             scenario == "missing"
         );
@@ -1367,7 +1378,7 @@ async fn droid_restricts_native_subagents_on_create_and_after_park() {
             matches!(
                 frame["method"].as_str(),
                 Some("droid.initialize_session" | "droid.load_session")
-            )
+            ) && frame["params"].get("restrictToolIds").is_none()
         })
         .collect();
     assert_eq!(launches.len(), 3);
@@ -1458,4 +1469,122 @@ fn droid_launch_policy_restarts_only_when_current_settings_cannot_apply() {
         assert!(!harness.same_runtime(&req, &next));
         assert!(!harness.reconfigures_in_place(&req, &next));
     }
+}
+
+#[tokio::test]
+async fn droid_stop_during_follow_up_barriers_never_submits_prompt() {
+    for (scenario, barrier) in [
+        ("stop-settings", "droid.update_session_settings"),
+        ("stop-catalog", "droid.list_tools"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = coding_request(dir.path(), scenario, "first");
+        req.disable_native_subagents = scenario == "stop-catalog";
+        let mut run = start(req).await;
+        done(&mut run.events).await;
+        let mut next = SteerMessage::text("never send");
+        next.message_id = Some("stopped-row".into());
+        run.steering.send(next).await.unwrap();
+        let log = dir.path().join("frames.jsonl");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while frames(&log)
+                .iter()
+                .filter(|f| f["method"] == barrier)
+                .count()
+                < 2
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        run.turn.stop_turn();
+        let events = done(&mut run.events).await;
+        assert!(events.iter().any(|event| matches!(event, AgentEvent::SteerRejected { message_id } if message_id == "stopped-row")));
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                status: DoneStatus::Interrupted,
+                ..
+            })
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(6), run.events.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(sent_prompts(dir.path()), ["first"]);
+    }
+}
+
+#[tokio::test]
+async fn droid_cli_first_resolves_factory_mcp_internal_ids_without_stamped_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = coding_request(dir.path(), "factory-mcp", "use fixture tool");
+    req.env.insert(
+        zeron_proto::McpServer::RUN_FILE_ENV.into(),
+        "fixture-run-file".into(),
+    );
+    let mut run = start(req).await;
+    assert!(
+        done(&mut run.events)
+            .await
+            .iter()
+            .any(|event| matches!(event,
+                AgentEvent::ToolCall { call: ToolCall::Mcp { server, tool, .. }, .. }
+                if server == "external_server" && tool == "marker_tool"
+            ))
+    );
+    close(run).await;
+    assert!(
+        frames(&dir.path().join("frames.jsonl"))[0]["params"]
+            .get("mcpServers")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn droid_default_is_not_the_last_model_on_switch_or_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = coding_request(dir.path(), "restored-default", "first");
+    req.model = Some("auto".into());
+    let mut run = start(req.clone()).await;
+    done(&mut run.events).await;
+    for (model, prompt) in [(Some("fixture-mini-fast"), "named"), (None, "default")] {
+        let mut cfg = request(dir.path(), prompt);
+        cfg.model = model.map(str::to_owned);
+        cfg.reasoning = None;
+        let mut steer = SteerMessage::text(prompt);
+        steer.config = Some(Box::new(cfg));
+        run.steering.send(steer).await.unwrap();
+        done(&mut run.events).await;
+    }
+    close(run).await;
+    req.resume = Some("droid-fixture-session".into());
+    req.model = Some("default".into());
+    req.reasoning = None;
+    let mut run = start(req).await;
+    done(&mut run.events).await;
+    close(run).await;
+    let log = frames(&dir.path().join("frames.jsonl"));
+    let updates: Vec<_> = log
+        .iter()
+        .filter(|f| f["method"] == "droid.update_session_settings")
+        .map(|f| {
+            (
+                f["params"]["modelId"].as_str().unwrap(),
+                f["params"]["reasoningEffort"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        updates,
+        [
+            ("auto", "none"),
+            ("fixture-mini-fast", "minimal"),
+            ("fixture-mini", "low"),
+            ("fixture-mini", "low")
+        ]
+    );
 }

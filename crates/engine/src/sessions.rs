@@ -52,6 +52,15 @@ struct RuntimeConfig {
     harness: Arc<dyn Harness>,
 }
 
+fn droid_legacy_grant_changed(
+    harness: HarnessId,
+    mode: ZeronToolsMode,
+    before: zeron_proto::AccessMode,
+    after: zeron_proto::AccessMode,
+) -> bool {
+    harness == HarnessId::Droid && mode == ZeronToolsMode::LegacyMcp && before != after
+}
+
 impl RuntimeConfig {
     fn new(harness_id: HarnessId, request: &RunRequest, harness: Arc<dyn Harness>) -> Self {
         Self {
@@ -1268,7 +1277,9 @@ impl SessionsEngine {
         let routed = lock(&self.inner.runs).get(chat_id).map(|h| {
             (
                 h.run_id.clone(),
-                h.steerable && !h.retiring.load(std::sync::atomic::Ordering::Acquire),
+                h.steerable
+                    && !h.turn.retiring()
+                    && !h.retiring.load(std::sync::atomic::Ordering::Acquire),
                 h.runtime_config.route(harness_id, &request),
                 h.steer_tx.clone(),
                 h.routed_steers.clone(),
@@ -1283,6 +1294,9 @@ impl SessionsEngine {
                 h.delegation,
                 h.extra_mcp_key.clone(),
                 h.tools_mode,
+                h.runtime_config
+                    .request
+                    .effective_access_for(Some(h.runtime_config.harness_id)),
             )
         });
         if let Some((
@@ -1302,6 +1316,7 @@ impl SessionsEngine {
             delegation,
             extra_mcp_key,
             tools_mode,
+            grant_access,
         )) = routed
         {
             if idle {
@@ -1311,9 +1326,23 @@ impl SessionsEngine {
                     Err(EngineError::Other("incompatible live runtime".into()))
                 };
             }
-            let route = if self
-                .credential_changed(chat_id, harness_id, credential.as_deref())
-                .await
+            let changed_grant = droid_legacy_grant_changed(
+                harness_id,
+                tools_mode,
+                grant_access,
+                request.effective_access_for(Some(harness_id)),
+            );
+            if changed_grant
+                && (self.turn_in_flight(chat_id) || self.holds_background_work(chat_id))
+            {
+                return Err(EngineError::Other(
+                    "Wait for the current Droid work before changing its MCP access".into(),
+                ));
+            }
+            let route = if changed_grant
+                || self
+                    .credential_changed(chat_id, harness_id, credential.as_deref())
+                    .await
                 || self
                     .binary_changed(chat_id, harness_id, live_harness, binary.as_deref())
                     .await
@@ -1407,6 +1436,11 @@ impl SessionsEngine {
                 );
             }
             self.terminate(chat_id).await?;
+            if changed_grant && self.is_live(chat_id, &run_id) {
+                return Err(EngineError::Other(
+                    "The previous Droid MCP grant has not retired yet".into(),
+                ));
+            }
         }
 
         if let Some(id) = &message_id
@@ -1808,10 +1842,11 @@ impl SessionsEngine {
         if !self.turn_in_flight(chat_id) && !self.holds_background_work(chat_id) {
             return false;
         }
-        let wanted = self.inner.zeron_tools_mode(harness_id, request);
-        lock(&self.inner.runs)
-            .get(chat_id)
-            .is_some_and(|h| h.tools_mode != wanted)
+        self.config_requires_transport_restart(
+            chat_id,
+            harness_id,
+            request.effective_access_for(Some(harness_id)),
+        )
     }
 
     pub fn config_requires_transport_restart(
@@ -1820,10 +1855,23 @@ impl SessionsEngine {
         harness_id: HarnessId,
         access: zeron_proto::AccessMode,
     ) -> bool {
+        let access = if harness_id == HarnessId::Droid && access == zeron_proto::AccessMode::Auto {
+            zeron_proto::AccessMode::Supervised
+        } else {
+            access
+        };
         let wanted = self.inner.zeron_tools_mode_for_access(harness_id, access);
-        lock(&self.inner.runs)
-            .get(chat_id)
-            .is_some_and(|h| h.tools_mode != wanted)
+        lock(&self.inner.runs).get(chat_id).is_some_and(|h| {
+            h.tools_mode != wanted
+                || droid_legacy_grant_changed(
+                    harness_id,
+                    h.tools_mode,
+                    h.runtime_config
+                        .request
+                        .effective_access_for(Some(h.runtime_config.harness_id)),
+                    access,
+                )
+        })
     }
 
     fn warm_fork_history(
@@ -1881,7 +1929,11 @@ impl SessionsEngine {
     ) -> Result<SteerOutcome, EngineError> {
         let target = lock(&self.inner.runs)
             .get(chat_id)
-            .filter(|h| h.steerable && !h.retiring.load(std::sync::atomic::Ordering::Acquire))
+            .filter(|h| {
+                h.steerable
+                    && !h.turn.retiring()
+                    && !h.retiring.load(std::sync::atomic::Ordering::Acquire)
+            })
             .map(|h| {
                 (
                     h.run_id.clone(),
@@ -3225,6 +3277,12 @@ impl Inner {
             })
     }
 
+    fn is_persisted_subagent(&self, chat_id: &str) -> bool {
+        self.workspace()
+            .and_then(|ws| ws.chat(chat_id).ok().flatten())
+            .is_some_and(|chat| chat.child_kind == Some(zeron_proto::ChildKind::Subagent))
+    }
+
     pub(super) fn delegation(&self, chat_id: &str) -> zeron_mcp::Delegation {
         if !self.async_delegation.get().is_some_and(|setting| setting.enabled())
             || zeron_proto::voice::is_orchestrator_chat(chat_id)
@@ -3267,7 +3325,7 @@ impl Inner {
         harness_id: HarnessId,
         request: &RunRequest,
     ) -> ZeronToolsMode {
-        self.zeron_tools_mode_for_access(harness_id, request.effective_access())
+        self.zeron_tools_mode_for_access(harness_id, request.effective_access_for(Some(harness_id)))
     }
 
     pub(super) fn zeron_tools_mode_for_access(
@@ -3351,12 +3409,12 @@ impl Inner {
         side_chats_only: bool,
         waits: bool,
     ) -> ZeronToolsSetup {
-        let access = request.effective_access();
+        let access = request.effective_access_for(Some(harness_id));
         let cwd = Some(request.cwd.clone());
         let mode = self.zeron_tools_mode_for_access(harness_id, access);
         let delegation = self.delegation(chat_id);
         let restrict_droid = harness_id == HarnessId::Droid
-            && (side_chats_only || delegation == zeron_mcp::Delegation::Child);
+            && (side_chats_only || self.is_persisted_subagent(chat_id));
         let fallback_mcp = |compact_bridge: bool| {
             let allow_external_pool_calls =
                 Self::allows_external_pool_calls_for(
@@ -3666,7 +3724,7 @@ impl Inner {
         harness_id: HarnessId,
         request: &RunRequest,
     ) -> [u8; 32] {
-        let access = request.effective_access();
+        let access = request.effective_access_for(Some(harness_id));
         let mode = self.zeron_tools_mode_for_access(harness_id, access);
         let include = self.include_managed_external_mcp_for(mode, access);
         let mut out = self
@@ -5932,7 +5990,7 @@ async fn drive_run(
         }
     };
     inner.refresh_mcp_servers_for_run().await;
-    let expected_access = request.effective_access();
+    let expected_access = request.effective_access_for(Some(harness_id));
     let expected_tools_mode = inner.zeron_tools_mode_for_access(harness_id, expected_access);
     let expected_extra_mcp_key = inner.expected_extra_mcp_key(harness_id, &request);
     let expected_instructions = inner.zeron_system_instructions(
@@ -7272,6 +7330,15 @@ async fn drive_run(
             }
             continue;
         }
+        if let AgentEvent::SteerRejected { message_id } = &event {
+            if let Some(handle) = lock(&inner.runs)
+                .get(&chat_id)
+                .filter(|h| h.run_id == run_id)
+            {
+                lock(&handle.routed_steers).retain(|steer| steer.message_id != *message_id);
+            }
+            continue;
+        }
         let turn_was_active = idle_since.is_none();
         const RESUME_GATE: std::time::Duration = std::time::Duration::from_secs(1);
         if idle_since.is_some() {
@@ -7807,6 +7874,7 @@ async fn drive_run(
             .then(|| entry_id.clone());
             if (*status == DoneStatus::Completed || stopped_in_place)
                 && steerable
+                && !turn.retiring()
                 && !interrupted
                 && !inner.registry.update_pending(harness_id)
             {

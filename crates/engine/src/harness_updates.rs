@@ -80,7 +80,10 @@ enum UpdateCheck {
     Available,
     Current,
     Manual,
+    NativeRefused,
 }
+
+const DROID_UPDATE_REFUSAL: &str = "Droid's native updater is disabled. Check the Factory updater configuration or update it through the installer that owns this copy.";
 
 struct ProviderSpec {
     version_args: &'static [&'static str],
@@ -689,6 +692,8 @@ struct Inner {
     shutdown: CancellationToken,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     client: reqwest::Client,
+    #[cfg(test)]
+    npm_registry: Mutex<Option<String>>,
     antigravity_release: Mutex<Option<zeron_harness::acp::AntigravityRelease>>,
 }
 
@@ -822,6 +827,8 @@ impl HarnessUpdateCoordinator {
                 shutdown: CancellationToken::new(),
                 worker: Mutex::new(None),
                 antigravity_release: Mutex::new(None),
+                #[cfg(test)]
+                npm_registry: Mutex::new(None),
                 client: reqwest::Client::builder()
                     .user_agent(concat!("zeron/", env!("CARGO_PKG_VERSION")))
                     .timeout(COMMAND_TIMEOUT)
@@ -1212,6 +1219,9 @@ impl HarnessUpdateCoordinator {
         let owner_latest = match &plan {
             Ok(UpdatePlan::Winget { winget, id }) => Some(self.winget_latest(winget, id).await),
             Ok(UpdatePlan::Scoop(app)) => Some(app.latest()),
+            Ok(UpdatePlan::Package { package, .. }) if harness == HarnessId::Droid => {
+                Some(self.npm_latest(package).await)
+            }
             _ => match homebrew_package(&executable).filter(|_| !ownership::mise_managed(&executable)) {
                 Some(package) => Some(self.homebrew_latest(&package).await),
                 None => None,
@@ -1314,11 +1324,20 @@ impl HarnessUpdateCoordinator {
             }
             Ok(UpdateCheck::Available) => (None, true),
             Ok(UpdateCheck::Current) => (None, false),
-            Ok(UpdateCheck::Manual) => {
+            Ok(UpdateCheck::Manual | UpdateCheck::NativeRefused) => {
+                let refused = matches!(latest, Ok(UpdateCheck::NativeRefused));
+                let can_apply = can_apply && !refused;
+                if refused {
+                    lock(&self.inner.checked_plans).remove(&harness);
+                }
                 let enabled = self.inner.registry.enabled_set().contains(&harness);
-                let manual_command = manual_command_for(harness, &executable, can_apply)
-                    .await
-                    .or_else(|| Some(spec.manual_command.into()));
+                let manual_command = if refused {
+                    Some(DROID_UPDATE_REFUSAL.into())
+                } else {
+                    manual_command_for(harness, &executable, can_apply)
+                        .await
+                        .or_else(|| Some(spec.manual_command.into()))
+                };
                 self.mutate(harness, |status| {
                     status.installed_version = Some(installed);
                     status.latest_version = None;
@@ -1850,6 +1869,17 @@ impl HarnessUpdateCoordinator {
             drop(lease);
             if cancel.is_cancelled() {
                 self.finish_cancelled(harness);
+            } else if harness == HarnessId::Droid && error == DROID_UPDATE_REFUSAL {
+                lock(&self.inner.cancellations).remove(&harness);
+                self.inner.registry.end_update(harness);
+                lock(&self.inner.checked_plans).remove(&harness);
+                self.mutate(harness, |status| {
+                    status.phase = HarnessUpdatePhase::ManualActionRequired;
+                    status.can_apply = false;
+                    status.progress = None;
+                    status.error = None;
+                    status.manual_command = Some(DROID_UPDATE_REFUSAL.into());
+                });
             } else {
                 self.finish_failed_update(harness, error.clone());
             }
@@ -2336,7 +2366,12 @@ impl HarnessUpdateCoordinator {
 
     async fn npm_release(&self, package: &str, channel: &str) -> Result<String, String> {
         let encoded = package.replace('/', "%2f");
-        let url = format!("https://registry.npmjs.org/{encoded}/{channel}");
+        let registry = "https://registry.npmjs.org";
+        #[cfg(test)]
+        let override_registry = lock(&self.inner.npm_registry).clone();
+        #[cfg(test)]
+        let registry = override_registry.as_deref().unwrap_or(registry);
+        let url = format!("{registry}/{encoded}/{channel}");
         let response = self
             .inner
             .client
@@ -3070,7 +3105,7 @@ fn parse_droid_update_check(output: &str) -> Result<UpdateCheck, String> {
     for line in output.lines() {
         let line = line.trim_start_matches(|ch: char| !ch.is_ascii_alphanumeric());
         if line.starts_with("Auto-update is disabled") {
-            return Ok(UpdateCheck::Manual);
+            return Ok(UpdateCheck::NativeRefused);
         }
         if line == "Already up to date!" {
             return Ok(UpdateCheck::Current);
@@ -3204,6 +3239,10 @@ const OPENCODE_REFUSALS: &[Refusal] = &[
 fn updater_refusals(harness: HarnessId) -> &'static [Refusal] {
     match harness {
         HarnessId::Opencode => OPENCODE_REFUSALS,
+        HarnessId::Droid => &[Refusal {
+            needle: "Auto-update is disabled",
+            message: DROID_UPDATE_REFUSAL,
+        }],
         _ => &[],
     }
 }
@@ -3921,6 +3960,87 @@ fn prerelease_is_newer(latest: Option<&str>, installed: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn droid_apply_refusal_disables_the_command_and_releases_the_lease() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("droid");
+        std::fs::write(&executable, "#!/bin/sh\ncase \"$1:$2\" in\n--version:) echo 1.0.0 ;;\nupdate:--check) echo 'Latest version: 2.0.0' ;;\nupdate:) echo 'Auto-update is disabled by environment or build configuration.' ;;\nesac\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.register(Arc::new(ExecutableHarness(executable, HarnessId::Droid)));
+        let coordinator = super::HarnessUpdateCoordinator::new(temp.path(), registry.clone());
+        coordinator.check_one(HarnessId::Droid).await.unwrap();
+        assert!(coordinator.status(HarnessId::Droid).can_apply);
+        assert_eq!(
+            coordinator.apply(HarnessId::Droid).await.unwrap_err(),
+            super::DROID_UPDATE_REFUSAL
+        );
+        let status = coordinator.status(HarnessId::Droid);
+        assert_eq!(status.phase, HarnessUpdatePhase::ManualActionRequired);
+        assert!(!status.can_apply);
+        assert!(!registry.update_pending(HarnessId::Droid));
+        coordinator.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn droid_native_refusal_disables_apply_but_npm_uses_its_feed() {
+        use std::os::unix::fs::PermissionsExt;
+        for npm_owned in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = if npm_owned {
+                "prefix/lib/node_modules/@factory/cli/bin"
+            } else {
+                "bin"
+            };
+            let dir = temp.path().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let executable = dir.join("droid");
+            let update = temp.path().join("native-update-called");
+            std::fs::write(&executable, format!(
+                "#!/bin/sh\ncase \"$1\" in\n--version) echo 1.0.0 ;;\nupdate) touch '{}'; echo 'Auto-update is disabled by environment or build configuration.' ;;\nesac\n",
+                update.display()
+            )).unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let launcher = if npm_owned {
+                let bin = temp.path().join("prefix/bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                let npm = bin.join("npm");
+                std::fs::write(&npm, "#!/bin/sh\nexit 0\n").unwrap();
+                std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let launcher = bin.join("droid");
+                std::os::unix::fs::symlink(&executable, &launcher).unwrap();
+                launcher
+            } else {
+                executable
+            };
+            let registry = Arc::new(HarnessRegistry::new());
+            registry.register(Arc::new(ExecutableHarness(launcher, HarnessId::Droid)));
+            let coordinator = super::HarnessUpdateCoordinator::new(temp.path(), registry);
+            let (url, hits) = policy_server(Some(r#"{"version":"2.0.0"}"#)).await;
+            *super::lock(&coordinator.inner.npm_registry) = Some(url);
+            coordinator.check_one(HarnessId::Droid).await.unwrap();
+            let status = coordinator.status(HarnessId::Droid);
+            assert_eq!(status.can_apply, npm_owned);
+            if npm_owned {
+                assert_eq!(status.phase, HarnessUpdatePhase::Available);
+                assert_eq!(status.latest_version.as_deref(), Some("2.0.0"));
+                assert!(!update.exists());
+                assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+            } else {
+                assert_eq!(status.phase, HarnessUpdatePhase::ManualActionRequired);
+                assert_eq!(
+                    status.manual_command.as_deref(),
+                    Some(super::DROID_UPDATE_REFUSAL)
+                );
+                assert!(coordinator.apply(HarnessId::Droid).await.is_err());
+            }
+            coordinator.shutdown().await;
+        }
+    }
+
     #[test]
     fn droid_update_check_distinguishes_current_from_disabled() {
         use super::{UpdateCheck, parse_droid_update_check as parse};
@@ -3934,7 +4054,7 @@ mod tests {
             parse(
                 "Auto-update is disabled by environment or build configuration.\nFor npm installations, run: npm update -g @factory/cli"
             ),
-            Ok(UpdateCheck::Manual)
+            Ok(UpdateCheck::NativeRefused)
         ));
         assert!(parse("Current version: 1.27.0").is_err());
     }

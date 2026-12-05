@@ -517,7 +517,13 @@ pub struct RunRequest {
 
 impl RunRequest {
     pub fn effective_access(&self) -> AccessMode {
-        if self.auto_approve {
+        self.effective_access_for(self.harness)
+    }
+
+    pub fn effective_access_for(&self, harness: Option<HarnessId>) -> AccessMode {
+        if harness == Some(HarnessId::Droid) && self.access == AccessMode::Auto {
+            AccessMode::Supervised
+        } else if self.auto_approve {
             AccessMode::FullAccess
         } else {
             self.access
@@ -1048,6 +1054,10 @@ pub enum AgentEvent {
     Steered {
         assistant_message_id: Option<String>,
         next_assistant_message_id: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    SteerRejected {
+        message_id: String,
     },
     #[serde(rename_all = "camelCase")]
     Done {

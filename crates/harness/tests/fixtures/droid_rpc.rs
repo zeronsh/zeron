@@ -157,6 +157,7 @@ fn main() {
     let mut title = false;
     let mut configured = false;
     let mut restricted = false;
+    let mut updates = 0;
     let scenario = std::env::var("DROID_FIXTURE_SCENARIO").unwrap_or_default();
     for line in io::stdin().lock().lines() {
         let line = line.unwrap();
@@ -216,6 +217,10 @@ fn main() {
                 ),
                 _ => {
                     restricted = params.get("disabledToolIds").is_some();
+                    if scenario == "restored-default" {
+                        settings["modelId"] = json!("auto");
+                        settings["reasoningEffort"] = json!("none");
+                    }
                     response(
                         id,
                         json!({"settings":settings,"cwd":std::env::current_dir().unwrap()}),
@@ -262,9 +267,16 @@ fn main() {
                     std::env::var("FACTORY_DROID_AUTO_UPDATE_ENABLED").unwrap(),
                     "false"
                 );
-                response(id, json!({"sessionId":session_id(), "settings":settings}));
+                response(
+                    id,
+                    json!({"sessionId":session_id(), "settings":settings,"availableModels":[
+                        {"id":"fixture-mini","supportedReasoningEfforts":["low","high"]},
+                        {"id":"fixture-mini-fast","supportedReasoningEfforts":["minimal","xhigh"]}
+                    ]}),
+                );
             }
             "droid.update_session_settings" => {
+                updates += 1;
                 configured = true;
                 for (key, value) in params.as_object().unwrap() {
                     settings[key] = value.clone();
@@ -285,14 +297,13 @@ fn main() {
                     );
                     children_started = false;
                 }
-                if scenario != "no-barrier" {
+                if scenario != "no-barrier" && !(scenario == "stop-settings" && updates > 1) {
                     notification(
                         json!({"type":"settings_updated","requestId":id,"settings":settings}),
                     );
                 }
             }
             "droid.list_tools" => {
-                assert!(title || restricted || scenario == "mcp-policy");
                 assert!(configured, "verify after the model/settings barrier");
                 assert_eq!(
                     params,
@@ -302,11 +313,14 @@ fn main() {
                 if scenario == "title-requests" {
                     title_requests("tools");
                 }
+                if scenario == "stop-catalog" && updates > 1 {
+                    continue;
+                }
                 let result = match scenario.as_str() {
-                    "mcp-policy" => json!({"tools":[
+                    "mcp-policy" | "factory-mcp" => json!({"tools":[
                         {"id":"mcp_external_server_marker_tool","llmId":"external_server___marker_tool","currentlyAllowed":true}
                     ]}),
-                    "delegate" | "delegate-leak" => json!({"tools":[
+                    "delegate" | "delegate-leak" | "stop-catalog" if restricted => json!({"tools":[
                         {"id":"task-cli","llmId":"Task","currentlyAllowed":scenario == "delegate-leak"},
                         {"id":"task-output-cli","llmId":"TaskOutput","currentlyAllowed":false},
                         {"id":"task-stop-cli","llmId":"TaskStop","currentlyAllowed":false},
@@ -337,7 +351,7 @@ fn main() {
                     ongoing = false;
                     continue;
                 }
-                if scenario == "mcp-policy" {
+                if matches!(scenario.as_str(), "mcp-policy" | "factory-mcp") {
                     assert_eq!(
                         std::env::var(zeron_proto::McpServer::RUN_FILE_ENV).as_deref(),
                         Ok("fixture-run-file")

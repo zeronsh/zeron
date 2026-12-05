@@ -14,6 +14,10 @@ pub(super) struct Normalizer {
 }
 
 impl Normalizer {
+    pub fn missing_mcp_alias(&self, name: &str) -> bool {
+        name.starts_with("mcp_") && !self.mcp_aliases.contains_key(name)
+    }
+
     pub fn set_mcp_aliases(&mut self, tools: &[Value]) {
         self.mcp_aliases = tools
             .iter()

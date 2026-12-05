@@ -17,10 +17,6 @@ impl TailReader {
         }
     }
 
-    pub(crate) fn position(&self) -> u64 {
-        self.offset
-    }
-
     pub(crate) fn read_new(&mut self) -> Vec<Value> {
         use std::io::{Read as _, Seek as _};
         let Ok(mut file) = std::fs::File::open(&self.path) else {

@@ -1,10 +1,11 @@
 mod catalog;
 mod dialogs;
+mod history;
 mod normalize;
 mod subagents;
 
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io::Write as _,
     path::{Path, PathBuf},
     time::Duration,
@@ -12,7 +13,7 @@ use std::{
 
 use async_trait::async_trait;
 use futures::{
-    StreamExt,
+    FutureExt, StreamExt,
     future::BoxFuture,
     stream::{BoxStream, FuturesUnordered},
 };
@@ -390,6 +391,7 @@ struct Host {
     child: Child,
     client: RpcClient,
     incoming: mpsc::Receiver<Incoming>,
+    deferred: VecDeque<Incoming>,
     tail: crate::StderrTail,
     stderr: tokio::task::JoinHandle<()>,
     _title_settings: Option<tempfile::NamedTempFile>,
@@ -452,6 +454,7 @@ impl Host {
             child,
             client,
             incoming,
+            deferred: VecDeque::new(),
             tail,
             stderr,
             _title_settings: title_settings,
@@ -459,6 +462,13 @@ impl Host {
     }
 
     async fn next(&mut self) -> Result<Incoming, HarnessError> {
+        if let Some(frame) = self.deferred.pop_front() {
+            return Ok(frame);
+        }
+        self.next_wire().await
+    }
+
+    async fn next_wire(&mut self) -> Result<Incoming, HarnessError> {
         tokio::select! {
             biased;
             frame = self.incoming.recv() => match frame {
@@ -485,14 +495,26 @@ impl Host {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, HarnessError> {
+        self.call_inner(method, params, timeout, false).await
+    }
+
+    async fn call_inner(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        retain_notices: bool,
+    ) -> Result<Value, HarnessError> {
         let mut response = self.client.request_now(method, params);
         tokio::time::timeout(timeout, async {
             loop {
                 tokio::select! {
                     result = &mut response => return result,
-                    frame = self.next() => {
-                        if let Incoming::Request { id, method, .. } = frame? {
-                            dialogs::refuse(&self.client, &id, &method);
+                    frame = self.next_wire() => {
+                        match frame? {
+                            frame if retain_notices && self.deferred.len() < 256 => self.deferred.push_back(frame),
+                            Incoming::Request { id, method, .. } => dialogs::refuse(&self.client, &id, &method),
+                            _ => {}
                         }
                     }
                 }
@@ -518,6 +540,8 @@ impl Drop for Host {
 struct Session {
     id: String,
     settings: Value,
+    defaults: Value,
+    models: Vec<Model>,
     resumed: bool,
 }
 
@@ -533,6 +557,23 @@ async fn open(
             session[key] = value.clone();
         }
         session
+    };
+    let defaults = if request.resume.is_some() {
+        Some(
+            host.call(
+                "droid.initialize_session",
+                json!({
+                    "machineId": "default",
+                    "cwd": request.cwd,
+                    "toolExecutionMode": "direct_only",
+                    "restrictToolIds": ["__no-tools__"],
+                }),
+                START_TIMEOUT,
+            )
+            .await?,
+        )
+    } else {
+        None
     };
     let loaded = match &request.resume {
         Some(id) => {
@@ -588,6 +629,8 @@ async fn open(
     Ok(Session {
         id,
         settings: settings.clone(),
+        defaults: defaults.as_ref().unwrap_or(&session)["settings"].clone(),
+        models: catalog::models(&json!({"models":session["availableModels"]})),
         resumed,
     })
 }
@@ -626,13 +669,16 @@ struct Runner<'a> {
     control: crate::TurnControl,
     session_id: String,
     settings: Value,
+    defaults: Value,
+    models: Vec<Model>,
     assistant: String,
     turn: Option<Turn>,
     completed: HashSet<String>,
     normalizer: normalize::Normalizer,
+    alias_probe_at: Option<Instant>,
     acknowledgements: FuturesUnordered<BoxFuture<'static, Result<Value, HarnessError>>>,
     dialogs: dialogs::Dialogs,
-    deliveries: HashSet<String>,
+    deliveries: HashMap<String, Option<String>>,
     instructions: PromptInstructions,
     instruction_request: Option<String>,
     children: subagents::Subagents,
@@ -650,6 +696,8 @@ impl<'a> Runner<'a> {
         let Session {
             id: session_id,
             settings,
+            defaults,
+            models,
             resumed,
         } = session;
         let mut instructions = PromptInstructions::new(
@@ -668,13 +716,16 @@ impl<'a> Runner<'a> {
             control,
             session_id,
             settings,
+            defaults,
+            models,
             assistant: uuid::Uuid::new_v4().to_string(),
             turn: None,
             completed: HashSet::new(),
             normalizer: Default::default(),
+            alias_probe_at: None,
             acknowledgements: FuturesUnordered::new(),
             dialogs: Default::default(),
-            deliveries: HashSet::new(),
+            deliveries: HashMap::new(),
             instructions,
             instruction_request: None,
         }
@@ -688,7 +739,11 @@ impl<'a> Runner<'a> {
         &mut self,
         steering: &mut mpsc::Receiver<SteerMessage>,
     ) -> Result<(), HarnessError> {
-        self.configure(true).await?;
+        if !self.ready_to_prompt(true).await? {
+            self.control.retire_after_turn();
+            self.finish(DoneStatus::Interrupted, None).await;
+            return Ok(());
+        }
         self.emit(AgentEvent::SessionStarted {
             harness: HarnessId::Droid,
             model: string(&self.settings, "modelId").into(),
@@ -698,6 +753,11 @@ impl<'a> Runner<'a> {
             assistant_message_id: self.assistant.clone(),
         })
         .await;
+        if self.control.stop_requested().now_or_never().is_some() {
+            self.control.retire_after_turn();
+            self.finish(DoneStatus::Interrupted, None).await;
+            return Ok(());
+        }
         let first_request = self.send_message(
             self.request.prompt.clone(),
             self.request.attachments.clone(),
@@ -713,7 +773,9 @@ impl<'a> Runner<'a> {
         loop {
             if self.turn.is_none() {
                 if let Some(message) = queued.pop_front() {
-                    self.prompt(message).await?;
+                    if !self.prompt(message).await? {
+                        return Ok(());
+                    }
                 } else if !mailbox_open && self.children.pending() == 0 {
                     return Ok(());
                 }
@@ -722,7 +784,7 @@ impl<'a> Runner<'a> {
             tokio::select! {
                 biased;
                 _ = child_poll.tick(), if self.children.pending() > 0 => {
-                    let events = self.children.poll();
+                    let events = self.child_io(|children| children.poll()).await;
                     self.child_events(events).await;
                 }
                 frame = self.host.next() => match frame? {
@@ -734,7 +796,7 @@ impl<'a> Runner<'a> {
                     }
                     _ => {}
                 },
-                _ = self.control.stop_requested() => self.stop(),
+                _ = self.control.stop_requested(), if self.turn.is_some() => self.stop(),
                 ack = self.acknowledgements.next(), if !self.acknowledgements.is_empty() => {
                     if let Some(ack) = ack {
                         ack?;
@@ -746,16 +808,21 @@ impl<'a> Runner<'a> {
                     }
                 }
                 message = steering.recv(), if mailbox_open => match message {
-                    Some(message) if self.turn.is_none() => self.prompt(message).await?,
+                    Some(message) if self.turn.is_none() => {
+                        if !self.prompt(message).await? {
+                            return Ok(());
+                        }
+                    }
                     Some(message)
                         if stop_by.is_some() || message.config.is_some()
                             || self.instruction_request.is_some() || !queued.is_empty() =>
                     {
                         queued.push_back(message);
                     }
-                    Some(message) => { self.follow_up(message.prompt, message.attachments); }
+                    Some(message) => { self.follow_up(message.prompt, message.attachments, message.message_id); }
                     None => mailbox_open = false,
                 },
+                _ = self.control.stop_requested(), if self.turn.is_none() => {}
                 _ = overdue(stop_by) => {
                     return Err(HarnessError::Protocol(format!(
                         "Droid did not complete its interrupted turn within {} seconds",
@@ -793,13 +860,18 @@ impl<'a> Runner<'a> {
         id
     }
 
-    fn follow_up(&mut self, text: String, images: Vec<String>) -> String {
+    fn follow_up(
+        &mut self,
+        text: String,
+        images: Vec<String>,
+        message_id: Option<String>,
+    ) -> String {
         let id = self.send_message(text, images);
-        self.deliveries.insert(id.clone());
+        self.deliveries.insert(id.clone(), message_id);
         id
     }
 
-    async fn prompt(&mut self, message: SteerMessage) -> Result<(), HarnessError> {
+    async fn prompt(&mut self, message: SteerMessage) -> Result<bool, HarnessError> {
         if let Some(config) = message.config {
             self.request.model = config.model;
             self.request.reasoning = config.reasoning;
@@ -807,15 +879,31 @@ impl<'a> Runner<'a> {
             self.request.auto_approve = config.auto_approve;
             self.request.plan = config.plan;
         }
-        self.configure(false).await?;
-        let first_request = self.follow_up(message.prompt, message.attachments);
+        if !self.ready_to_prompt(false).await? {
+            self.control.retire_after_turn();
+            if let Some(message_id) = message.message_id {
+                self.emit(AgentEvent::SteerRejected { message_id }).await;
+            }
+            self.finish(DoneStatus::Interrupted, None).await;
+            return Ok(false);
+        }
+        let first_request = self.follow_up(message.prompt, message.attachments, message.message_id);
         self.turn = Some(Turn {
             first_request,
             ..Turn::default()
         });
-        Ok(())
+        Ok(true)
     }
 
+    async fn ready_to_prompt(&mut self, startup: bool) -> Result<bool, HarnessError> {
+        let control = self.control.clone();
+        tokio::select! {
+            biased;
+            _ = control.stop_requested() => return Ok(false),
+            result = self.configure(startup) => result?,
+        }
+        Ok(control.stop_requested().now_or_never().is_none())
+    }
     fn stop(&mut self) {
         let Some(turn) = self.turn.as_mut().filter(|turn| turn.stop_by.is_none()) else {
             return;
@@ -830,7 +918,13 @@ impl<'a> Runner<'a> {
     }
 
     async fn configure(&mut self, startup: bool) -> Result<(), HarnessError> {
-        let wanted = settings(&self.launch, &self.request, &self.settings)?;
+        let wanted = settings(
+            &self.launch,
+            &self.request,
+            &self.settings,
+            &self.defaults,
+            &self.models,
+        )?;
         let (id, ack) = self
             .host
             .client
@@ -849,17 +943,23 @@ impl<'a> Runner<'a> {
             }
         }
         let checked = self.launch.is_title() || self.request.disable_native_subagents;
-        let has_mcp = self.request.mcp.is_some() || !self.request.extra_mcp.is_empty();
-        if checked || (startup && has_mcp) {
+        if checked {
             self.load_tool_catalog(checked).await?;
+        } else if startup {
+            let _ = self.load_tool_catalog(false).await;
         }
         Ok(())
     }
 
     async fn load_tool_catalog(&mut self, checked: bool) -> Result<(), HarnessError> {
+        let timeout = if checked {
+            START_TIMEOUT
+        } else {
+            Duration::from_millis(500)
+        };
         let catalog = self
             .host
-            .call("droid.list_tools", json!({}), START_TIMEOUT)
+            .call_inner("droid.list_tools", json!({}), timeout, !checked)
             .await?;
         let tools = catalog["tools"]
             .as_array()
@@ -943,14 +1043,18 @@ impl<'a> Runner<'a> {
                 }
             }
             "tool_progress_update" => {
-                let events = self.children.progress(&notification["update"]);
+                let update = notification["update"].clone();
+                let events = self
+                    .child_io(move |children| children.progress(&update))
+                    .await;
                 self.child_events(events).await;
             }
             "child_session_settled" => {
-                let events = self.children.settle(
-                    string(notification, "childSessionId"),
-                    string(notification, "status"),
-                );
+                let id = string(notification, "childSessionId").to_owned();
+                let status = string(notification, "status").to_owned();
+                let events = self
+                    .child_io(move |children| children.settle(&id, &status))
+                    .await;
                 self.child_events(events).await;
             }
             "create_message" => self.consumed(notification).await,
@@ -963,11 +1067,16 @@ impl<'a> Runner<'a> {
                 {
                     self.instruction_request = None;
                 }
-                let lost = discarded
-                    .into_iter()
-                    .filter(|id| self.deliveries.remove(*id))
-                    .count();
-                if lost > 0 {
+                let mut lost = false;
+                for id in discarded {
+                    if let Some(message_id) = self.deliveries.remove(id) {
+                        lost = true;
+                        if let Some(message_id) = message_id {
+                            self.emit(AgentEvent::SteerRejected { message_id }).await;
+                        }
+                    }
+                }
+                if lost {
                     self.emit(AgentEvent::Error {
                         message: "Droid discarded queued messages; they were not delivered. \
                                   Send them again."
@@ -978,6 +1087,17 @@ impl<'a> Runner<'a> {
             }
             "agent_turn_completed" => self.turn_completed(notification).await,
             _ => {
+                if notification["type"] == "tool_call"
+                    && self
+                        .normalizer
+                        .missing_mcp_alias(string(&notification["toolUse"], "name"))
+                    && self
+                        .alias_probe_at
+                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+                {
+                    self.alias_probe_at = Some(Instant::now());
+                    let _ = self.load_tool_catalog(false).await;
+                }
                 let Some(turn) = &mut self.turn else { return };
                 let Some(event) = self.normalizer.event(notification) else {
                     return;
@@ -1014,7 +1134,7 @@ impl<'a> Runner<'a> {
             self.instruction_request = None;
             self.instructions.acknowledge_sent(true);
         }
-        if self.deliveries.remove(request) {
+        if self.deliveries.remove(request).is_some() {
             let previous = std::mem::replace(&mut self.assistant, uuid::Uuid::new_v4().to_string());
             self.emit(AgentEvent::Steered {
                 assistant_message_id: Some(previous),
@@ -1059,6 +1179,24 @@ impl<'a> Runner<'a> {
         }
     }
 
+    async fn child_io(
+        &mut self,
+        operation: impl FnOnce(&mut subagents::Subagents) -> Vec<AgentEvent> + Send + 'static,
+    ) -> Vec<AgentEvent> {
+        let mut children = self.children.take();
+        match tokio::task::spawn_blocking(move || {
+            let events = operation(&mut children);
+            (children, events)
+        })
+        .await
+        {
+            Ok((children, events)) => {
+                self.children = children;
+                events
+            }
+            Err(_) => Vec::new(),
+        }
+    }
     async fn finish(&mut self, status: DoneStatus, error: Option<String>) {
         self.turn = None;
         self.dialogs.cancel(&self.host.client);
@@ -1089,7 +1227,7 @@ impl<'a> Runner<'a> {
         } else {
             DoneStatus::Interrupted
         };
-        let events = self.children.close(status);
+        let events = self.child_io(move |children| children.close(status)).await;
         self.child_events(events).await;
         if let Err(error) = result {
             self.turn = None;
@@ -1213,14 +1351,25 @@ fn settings(
     launch: &Launch,
     request: &RunRequest,
     effective: &Value,
+    defaults: &Value,
+    models: &[Model],
 ) -> Result<Value, HarnessError> {
-    let model = model(request, effective)?;
+    let model = model(request, defaults)?;
     let current = &effective["reasoningEffort"];
     let effort = match launch {
         _ if model == "auto" => json!("none"),
-        Launch::Coding => request
-            .reasoning
-            .map_or_else(|| current.clone(), |level| json!(level)),
+        Launch::Coding => request.reasoning.map_or_else(
+            || {
+                if model == string(defaults, "modelId") {
+                    defaults["reasoningEffort"].clone()
+                } else if model == string(effective, "modelId") {
+                    current.clone()
+                } else {
+                    catalog::title_effort(model, None, &json!("none"), models)
+                }
+            },
+            |level| json!(level),
+        ),
         Launch::Title { models } => {
             catalog::title_effort(model, request.reasoning, current, models)
         }

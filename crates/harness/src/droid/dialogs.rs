@@ -100,11 +100,7 @@ pub(super) fn offered(params: &Value, option: &str) -> bool {
 }
 
 pub(super) fn access(request: &zeron_proto::RunRequest) -> AccessMode {
-    if request.access == AccessMode::Auto {
-        AccessMode::Supervised
-    } else {
-        request.effective_access()
-    }
+    request.effective_access_for(Some(zeron_proto::HarnessId::Droid))
 }
 
 pub(super) fn autonomy(access: AccessMode) -> &'static str {
