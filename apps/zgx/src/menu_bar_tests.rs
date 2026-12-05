@@ -350,7 +350,7 @@ return ui.column {}
 
 #[test]
 fn the_host_s_own_items_follow_a_preview_and_no_script_takes_their_ids() {
-    let command = |id: &str, title: &str| zgx_script::Command { id: id.into(), title: title.into(), menu: "View".into(), key: None, separator: false };
+    let command = |id: &str, title: &str| zgx_script::Command { id: id.into(), title: title.into(), menu: "View".into(), key: None, separator: false, script: String::new() };
     let commands = vec![command("shell.toggle_sidebar", "Toggle sidebar"), command(crate::plugins::KEEP_TEMPLATE, "Mine")];
     let preview = crate::plugins::preview::Preview { id: "t".into(), name: "Dusk".into() };
     let bar = crate::menu_bar::Bar::of(&commands, &[], &[], Some(&preview));
