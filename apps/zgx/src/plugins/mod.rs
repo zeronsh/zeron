@@ -3299,7 +3299,7 @@ mod menu_tests {
     }
 
     fn command(id: &str, title: &str, menu: &str) -> zgx_script::Command {
-        zgx_script::Command { id: id.into(), title: title.into(), menu: menu.into(), key: None, separator: false }
+        zgx_script::Command { id: id.into(), title: title.into(), menu: menu.into(), key: None, separator: false, script: String::new() }
     }
 
     #[test]

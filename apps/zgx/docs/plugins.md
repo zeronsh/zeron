@@ -72,7 +72,7 @@ Your own plugins are signed as yours, and re-signed and reloaded each time you s
 
 ## Reaching the network
 
-With `network`, `ui.fetch`, remote pictures and the service's `zeron.fetch` all keep to one rule. It's checked for the address you ask, each redirect, and every address a name resolves to, before anything connects.
+In your plugin's window, `network` lets `ui.fetch` and remote pictures reach any address, as Zeron's own requests do; without it, they fail. Your service's `zeron.fetch` keeps to one rule, checked for the address you ask, each redirect, and every address a name resolves to, before anything connects.
 
 | Where | Reached |
 |---|---|
@@ -243,9 +243,9 @@ Zeron draws that row on your settings page: "Use as wallpaper", and while it's o
 
 **Cost.** Zeron times each build of your nodes. Past 1 ms a build (a row's badge) or 8 ms of builds in one frame, your row in Settings → Plugins says so ("Slow: 4.2 ms per row"), and `plugin_status` gives the numbers. Do the work outside the build (in `zeron.every`, or once per id), and read what changes in reactive functions.
 
-**Commands and shortcuts.** zgx's own `ui.command { id, title, menu, key, run }` works in a plugin. It shows in Zeron's menu bar as `<plugin>/<id>`, with `key` as its shortcut (`"cmd+shift+t"`). A shortcut Zeron (or an earlier plugin) already has stays theirs: yours shows without it, and your row in Settings → Plugins says so.
+**Commands and shortcuts.** zgx's own `ui.command { id, title, menu, key, run }` works in a plugin, and shows in Zeron's menu bar with `key` as its shortcut (`"cmd+shift+t"`). Ids are shared with Zeron's own commands and every other plugin's: start yours with your plugin's id (`"focus-timer.start"`), since an id declared twice fails the plugin that declares it second. A shortcut Zeron (or an earlier plugin) already has stays theirs: yours shows without it, and your row in Settings → Plugins says so.
 
-A shortcut needs a modifier: `"k"`, `"enter"`, `"f5"` or Shift alone on a character (`"shift+k"`) would take that key from every field, page and terminal. Written so, the plugin fails as it loads, and its row says why. A key alone that a state or function gives is dropped: the command stays in the menu bar without it, and the row says so. For letters while your own view has focus, use `on_key` on your element, or `panel_key` in the panel. A command's `id` can't start with `zeron`, those names being Zeron's own.
+A key alone (`"k"`, `"enter"`, `"f5"`) takes that key from every field, page and terminal while your plugin is on. For letters while your own view has focus, use `on_key` on your element, or `panel_key` in the panel.
 
 **Tools for agents.** List each in the manifest's `tools` (and ask `"tools"`), then:
 
@@ -693,7 +693,7 @@ A plugin you wrote that shows as Unverified here (one you copied in unsigned, sa
 
 ## Trust model
 
-- A plugin you install runs with the access you grant it, and nothing more. It runs in its own sandbox, and each call it makes is checked against what you allowed.
+- A plugin you install is trusted inside Zeron's window: it runs in a VM of its own, and can read and change any part of the interface, as Zeron's own code can. What reaches past the window (the network, your files, programs) is what its permissions allow.
 - What you grant, it has. A plugin with `commands`, `native` or `service` runs programs as you, so it can do anything you can. Grant those only to a plugin you trust.
 - Only you allow a plugin, in Zeron's window. An agent can make and install plugins, but never allow one for you.
 - Code already running as you on your computer (for example an agent with a shell) is trusted the same as you. Zeron doesn't try to confine it.

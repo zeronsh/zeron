@@ -37,7 +37,7 @@ pub const DEFAULT_INTERFACE_KEY: &str = "cmd+alt+shift+home";
 const USE_ZERON_TITLE: &str = "Use Zeron v3";
 
 pub fn is_plugins(command: &Command) -> bool {
-    command.id.contains('/')
+    !command.script.is_empty()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,10 +76,12 @@ impl Bar {
         }
         let find = |id: &str| commands.iter().position(|c| c.id == id);
         for d in dropped.iter().filter(|d| !d.script.is_empty()) {
-            let why = match d.holder.split_once('/') {
+            let holder = find(&d.holder).map(|at| &commands[at]);
+            let why = match holder {
                 _ if d.holder.is_empty() => Why::NoModifier,
-                Some((plugin, _)) => Why::Plugins(plugin.to_string()),
-                None => Why::Zerons(find(&d.holder).map_or_else(|| d.holder.clone(), |at| commands[at].title.clone())),
+                Some(holder) if is_plugins(holder) => Why::Plugins(holder.script.clone()),
+                Some(holder) => Why::Zerons(holder.title.clone()),
+                None => Why::Zerons(d.holder.clone()),
             };
             let at = find(&d.command).unwrap_or(usize::MAX);
             let title = commands.get(at).map(|c| c.title.clone()).unwrap_or_default();
@@ -88,7 +90,7 @@ impl Bar {
         let mut reserved: Vec<MenuAccelerator> = reserved
             .iter()
             .filter_map(|key| accelerator(key))
-            .filter(|key| menus.keys.get(&key.label()).is_some_and(|holder| !holder.contains('/')))
+            .filter(|key| menus.keys.get(&key.label()).is_some_and(|(_, script)| script.is_empty()))
             .collect();
         if let Some(key) = accelerator(DEFAULT_INTERFACE_KEY)
             && !reserved.contains(&key)
@@ -110,7 +112,7 @@ impl Bar {
 struct Menus {
     menus: Vec<AppMenu>,
     ids: HashSet<String>,
-    keys: HashMap<String, String>,
+    keys: HashMap<String, (String, String)>,
     dropped: Vec<(usize, Dropped)>,
 }
 
@@ -118,7 +120,7 @@ impl Menus {
     fn new() -> Self {
         let mut menus = Menus::default();
         if let Some(key) = accelerator(DEFAULT_INTERFACE_KEY) {
-            menus.keys.insert(key.label(), plugins::USE_ZERON_TEMPLATE.to_string());
+            menus.keys.insert(key.label(), (plugins::USE_ZERON_TEMPLATE.to_string(), String::new()));
         }
         menus
     }
@@ -153,8 +155,8 @@ impl Menus {
                 Ok(accelerator) => item = item.accelerator(accelerator),
                 Err(why) => {
                     eprintln!("zeron-zgx: menus: {}'s shortcut `{key}` left off ({why:?})", command.id);
-                    if let Some((plugin, _)) = command.id.split_once('/') {
-                        self.dropped.push((at, Dropped { plugin: plugin.to_string(), key: key.to_string(), title, why }));
+                    if is_plugins(command) {
+                        self.dropped.push((at, Dropped { plugin: command.script.clone(), key: key.to_string(), title, why }));
                     }
                 }
             }
@@ -171,13 +173,13 @@ impl Menus {
         if name.is_empty() {
             return Err(Why::NoKey);
         }
-        if let Some(holder) = self.keys.get(&name) {
-            return Err(match holder.split_once('/') {
-                Some((plugin, _)) => Why::Plugins(plugin.to_string()),
-                None => Why::Zerons(self.title_of(holder)),
+        if let Some((holder, script)) = self.keys.get(&name) {
+            return Err(match script.is_empty() {
+                false => Why::Plugins(script.clone()),
+                true => Why::Zerons(self.title_of(holder)),
             });
         }
-        self.keys.insert(name, command.id.clone());
+        self.keys.insert(name, (command.id.clone(), command.script.clone()));
         Ok(accelerator)
     }
 

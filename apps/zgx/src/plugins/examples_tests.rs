@@ -360,7 +360,7 @@ fn branch_pr(number: u64, state: &str, extra: serde_json::Value) -> serde_json::
 }
 
 fn refresh_until(app: &mut TestApp, done: impl Fn(&mut TestApp) -> bool) -> bool {
-    assert!(app.host.run_command("github/refresh"), "no refresh command");
+    assert!(app.host.run_command("github.refresh"), "no refresh command");
     app.wait_until(done)
 }
 
@@ -406,7 +406,7 @@ fn github_shows_each_session_s_pull_request_beside_its_title() {
         github.borrow_mut()["branches"]["fix/build"] = branch_pr(1264, "OPEN", step);
         assert!(refresh_until(&mut app, |_| notes(&heard).len() == n + 1), "{:?}", notes(&heard));
     }
-    assert!(app.host.run_command("github/refresh"));
+    assert!(app.host.run_command("github.refresh"));
     app.frames(30);
     assert_eq!(notes(&heard).len(), 3);
     github.borrow_mut()["branches"]["fix/build"] = branch_pr(1264, "MERGED", json!({}));
@@ -738,7 +738,7 @@ fn github_runs_two_gh_at_once_at_most() {
     let (mut app, heard, github) = github_at_scale(json!({ "viewer": "ada", "repos_by_cwd": true, "branches": {} }));
     github.borrow_mut()["hold"] = json!(true);
     let mark = runs(&heard).len();
-    assert!(app.host.run_command("github/refresh"));
+    assert!(app.host.run_command("github.refresh"));
     app.frames(5 * 60);
     assert_eq!(runs(&heard).len() - mark, 2, "gh runs at once: {}", runs(&heard).len() - mark);
     assert_eq!(app.error(), None);
@@ -836,7 +836,7 @@ fn github_shows_a_session_only_its_own_repository_s_pull_request() {
     let (mut app, heard) = shell_with(items.clone(), github.clone());
     sessions_in(&mut app, &items, &[("a1", "/work/atlas", "fix/build"), ("a2", "/work/atlas", "main"), ("a3", "/work/notes", "main"), ("b1", "/srv/borealis", "main")]);
     app.frames(5 * 60);
-    assert!(app.host.run_command("github/refresh"));
+    assert!(app.host.run_command("github.refresh"));
     app.frames(5 * 60);
     assert!(!app.tree().contains("4711"), "another repository's pull request shown: {}", app.tree());
     assert!(app.wait_until(|app| app.tree().contains("\"1300\"")), "{}\n{:?}", app.tree(), runs(&heard));

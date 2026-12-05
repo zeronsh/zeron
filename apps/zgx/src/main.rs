@@ -933,10 +933,6 @@ fn run_menu_command(host: &ScriptHost, id: &str) {
         }
         return;
     }
-    if id.contains('/') && plugins::preview::current().is_some() {
-        eprintln!("zeron-zgx: {id} waits until the template in preview is kept");
-        return;
-    }
     host.run_command(id);
 }
 

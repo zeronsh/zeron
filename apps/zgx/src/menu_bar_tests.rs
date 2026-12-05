@@ -22,7 +22,7 @@ pub(crate) struct Desktop {
     pub menus: RefCell<Vec<AppMenu>>,
     pub refusals: RefCell<Vec<String>>,
     pub installs: Cell<usize>,
-    pub refuse_plugins: Cell<bool>,
+    pub refuse_action: RefCell<Option<String>>,
 }
 
 impl Desktop {
@@ -65,8 +65,8 @@ struct Platform(Rc<Desktop>);
 
 impl crate::menu_bar::Platform for Platform {
     fn set_menus(&self, menus: Vec<AppMenu>) -> Result<(), AppMenuError> {
-        let plugins = items(&menus).iter().any(|(_, action, _)| action.contains('/'));
-        if let Some(why) = refusal(&menus).or_else(|| (plugins && self.0.refuse_plugins.get()).then(|| "refused (the test's)".to_string())) {
+        let refused = self.0.refuse_action.borrow().clone().is_some_and(|refused| items(&menus).iter().any(|(_, action, _)| *action == refused));
+        if let Some(why) = refusal(&menus).or_else(|| refused.then(|| "refused (the test's)".to_string())) {
             self.0.refusals.borrow_mut().push(why.clone());
             return Err(AppMenuError(why));
         }
@@ -157,7 +157,7 @@ pub(crate) fn shell(bar: &Rc<MenuBar>, plugins: Vec<zgx_script::Script>) -> Wind
 }
 
 pub(crate) fn zerons(w: &Window) -> Vec<(String, String)> {
-    w.app.host.commands().get().into_iter().filter(|c| !c.id.contains('/')).filter_map(|c| c.key.map(|k| (c.id, k))).collect()
+    w.app.host.commands().get().into_iter().filter(|c| c.script.is_empty()).filter_map(|c| c.key.map(|k| (c.id, k))).collect()
 }
 
 pub(crate) fn unreached(w: &mut Window, desktop: &Desktop, expected: &[(String, String)]) -> Vec<String> {
@@ -245,12 +245,12 @@ ui.command { id = "nameless", title = "Nameless", menu = "", key = "cmd+shift+u"
     assert!(desktop.refusals.borrow().is_empty(), "refused: {:?}", desktop.refusals.borrow());
     let wrong = unreached(&mut w, &desktop, &expected);
     assert!(wrong.is_empty(), "Zeron's:\n{}", wrong.join("\n"));
-    for (keys, id) in [("cmd+shift+y", "keys/free"), ("cmd+shift+u", "keys/nameless")] {
+    for (keys, id) in [("cmd+shift+y", "free"), ("cmd+shift+u", "nameless")] {
         assert_eq!(w.reach(&desktop, keys).as_deref(), Some(id), "the plugin's {keys}");
         assert!(w.app.host.run_command(id), "{id} runs");
     }
     let shown = items(&desktop.menus.borrow());
-    for id in ["keys/mine", "keys/alias", "keys/odd", "keys/accent"] {
+    for id in ["mine", "alias", "odd", "accent"] {
         let item = shown.iter().find(|(_, action, _)| action == id).unwrap_or_else(|| panic!("{id} isn't in the menu bar"));
         assert!(item.2.is_none(), "{id} kept a key: {:?}", item.2);
     }
@@ -271,37 +271,21 @@ fn two_plugins_with_one_key_the_first_keeps_it() {
     let dir = scratch("rivals");
     let desktop = Desktop::new();
     let bar = desktop.bar();
-    let first = plugin(&dir, "first", r#"ui.command { id = "go", title = "Go", menu = "First", key = "cmd+shift+y", run = function() end }"#);
+    let first = plugin(&dir, "first", r#"ui.command { id = "first.go", title = "Go", menu = "First", key = "cmd+shift+y", run = function() end }"#);
     let theirs = alias("cmd+shift+y");
-    let second = plugin(&dir, "second", &format!(r#"ui.command {{ id = "go", title = "Go too", menu = "Second", key = "{theirs}", run = function() end }}"#));
+    let second = plugin(&dir, "second", &format!(r#"ui.command {{ id = "second.go", title = "Go too", menu = "Second", key = "{theirs}", run = function() end }}"#));
     let mut w = shell(&bar, vec![first, second]);
     let expected = zerons(&w);
     assert!(desktop.refusals.borrow().is_empty(), "refused: {:?}", desktop.refusals.borrow());
     assert!(unreached(&mut w, &desktop, &expected).is_empty());
-    assert_eq!(w.reach(&desktop, "cmd+shift+y").as_deref(), Some("first/go"));
-    assert!(w.app.host.run_command("second/go"), "the other still runs (from the menu bar)");
+    assert_eq!(w.reach(&desktop, "cmd+shift+y").as_deref(), Some("first.go"));
+    assert!(w.app.host.run_command("second.go"), "the other still runs (from the menu bar)");
     let lost = dropped(&w);
     assert_eq!(lost.len(), 1, "{lost:?}");
     assert_eq!(lost[0].why, crate::menu_bar::Why::Plugins("first".into()));
     let notice = crate::plugins::shortcut_notice(&lost, |id| if id == "first" { "First".into() } else { id.into() });
     let words = crate::plugins::shortcut_words(&theirs);
     assert!(notice.starts_with(&format!("Its {words} for “Go too” is already First's")), "{notice}");
-}
-
-#[test]
-fn a_key_alone_from_a_function_is_dropped_and_said() {
-    let dir = scratch("bare");
-    let desktop = Desktop::new();
-    let bar = desktop.bar();
-    let keys = plugin(&dir, "keys", r#"ui.command { id = "go", title = "Go", menu = "Keys", key = function() return "k" end, run = function() end }"#);
-    let mut w = shell(&bar, vec![keys]);
-    assert_eq!(w.reach(&desktop, "k"), None);
-    assert!(w.app.host.run_command("keys/go"), "it still runs (from the menu bar)");
-    let lost = dropped(&w);
-    assert_eq!(lost.len(), 1, "{lost:?}");
-    assert_eq!(lost[0].why, crate::menu_bar::Why::NoModifier);
-    let notice = crate::plugins::shortcut_notice(&lost, |id| id.to_string());
-    assert!(notice.starts_with("Its K for “Go” has no ⌘, ⌃ or ⌥"), "{notice}");
 }
 
 #[test]
@@ -319,7 +303,7 @@ ui.command { id = "free", title = "Free", menu = "Keys", key = "cmd+shift+y", ru
         assert!(desktop.refusals.borrow().is_empty(), "{when}: refused: {:?}", desktop.refusals.borrow());
         let wrong = unreached(w, &desktop, &expected);
         assert!(wrong.is_empty(), "{when}:\n{}", wrong.join("\n"));
-        assert_eq!(w.reach(&desktop, "cmd+shift+y").as_deref(), free.then_some("keys/free"), "{when}: the plugin's free key");
+        assert_eq!(w.reach(&desktop, "cmd+shift+y").as_deref(), free.then_some("free"), "{when}: the plugin's free key");
     };
     check(&mut w, "loaded", true);
     w.app.host.reload().unwrap();
@@ -329,14 +313,14 @@ ui.command { id = "free", title = "Free", menu = "Keys", key = "cmd+shift+y", ru
     w.app.host.reload().unwrap();
     w.app.frames(10);
     check(&mut w, "unloaded", false);
-    assert!(!items(&desktop.menus.borrow()).iter().any(|(_, a, _)| a.starts_with("keys/")), "its items stayed");
+    assert!(!items(&desktop.menus.borrow()).iter().any(|(_, a, _)| a == "mine" || a == "free"), "its items stayed");
 }
 
 #[test]
 fn a_bar_refused_anyway_leaves_zeron_s_own() {
     let dir = scratch("refused");
     let desktop = Desktop::new();
-    desktop.refuse_plugins.set(true);
+    *desktop.refuse_action.borrow_mut() = Some("free".into());
     let bar = desktop.bar();
     let mut w = shell(&bar, vec![plugin(&dir, "keys", r#"ui.command { id = "free", title = "Free", menu = "Keys", key = "cmd+shift+y", run = function() end }"#)]);
     let expected = zerons(&w);
@@ -386,8 +370,8 @@ fn the_host_s_own_items_follow_a_preview_and_no_script_takes_their_ids() {
 
 #[test]
 fn the_default_interface_key_is_the_host_s_whatever_a_script_declares() {
-    let command = |id: &str| zgx_script::Command { id: id.into(), title: id.into(), menu: "View".into(), key: Some("cmd+alt+shift+home".into()), separator: false };
-    let commands = vec![command("template.steal"), command("thief/steal")];
+    let command = |id: &str, script: &str| zgx_script::Command { id: id.into(), title: id.into(), menu: "View".into(), key: Some("cmd+alt+shift+home".into()), separator: false, script: script.into() };
+    let commands = vec![command("template.steal", ""), command("thief.steal", "thief")];
     let bar = crate::menu_bar::Bar::of(&commands, &["cmd+alt+shift+home".into()], &[], None);
     assert_eq!(refusal(&bar.menus), None);
     let key = crate::menu_bar::accelerator(crate::menu_bar::DEFAULT_INTERFACE_KEY).expect("a key a menu shows");

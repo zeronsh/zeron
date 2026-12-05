@@ -781,7 +781,6 @@ return ui.column { ui.text { "its app" } }"#;
         trust: std::cell::RefCell<Option<live::Judged>>,
         overlay: std::cell::RefCell<live::Overlay>,
         app: zgx_script::testing::TestApp,
-        answered: std::rc::Rc<std::cell::Cell<u32>>,
     }
 
     impl Laying {
@@ -792,16 +791,14 @@ return ui.column { ui.text { "its app" } }"#;
             let (laid, trust, overlay) = (std::cell::RefCell::default(), std::cell::RefCell::default(), std::cell::RefCell::default());
             block_on(super::super::lay_down(&root, live::BUILTIN.into(), None, std::collections::BTreeSet::new(), false, Self::laid_as(live::BUILTIN), None, &laid, &trust, &overlay)).unwrap();
             let entry = root.join(live::LIVE).join("app.luau");
-            let answered = std::rc::Rc::new(std::cell::Cell::new(0));
-            let a = answered.clone();
             let app = zgx_script::testing::TestApp::new(move |runtime| {
                 let host = zgx_script::ScriptHost::new(runtime, &entry);
                 host.function(SWITCHING, |_| zgx_script::Value::Bool(switching()));
-                host.action("plugin.x.run", move |_| a.set(a.get() + 1));
+                host.action("plugin.x.run", |_| {});
                 host.action("plugin.k.run", |_| {});
                 host
             });
-            Self { root, laid, trust, overlay, app, answered }
+            Self { root, laid, trust, overlay, app }
         }
 
         fn laid_as(id: &str) -> live::Laid {
@@ -847,7 +844,6 @@ return ui.column { ui.text { "its app" } }"#;
         assert_eq!(now(switch.finish(false, true, false, &w.app.host, |_| std::future::ready(false))), Finished::NotLaid);
         w.app.host.reload_if_changed();
         w.app.frames(4);
-        assert_eq!(w.answered.get(), 0, "under its preview");
 
         let want = Laying::laid_as(live::BUILTIN);
         assert_ne!(*w.laid.borrow(), want, "so it lays it again");
@@ -856,7 +852,7 @@ return ui.column { ui.text { "its app" } }"#;
         assert_eq!(w.live_app(), ZERONS_APP);
         assert_eq!(now(switch.finish(true, true, false, &w.app.host, |_| std::future::ready(false))), Finished::Settled);
         w.app.frames(6);
-        assert_eq!((current(), w.answered.get()), (None, 0), "nothing of the preview's answered");
+        assert_eq!(current(), None);
         assert!(w.app.tree().contains("zeron's own"));
         set(None);
     }
@@ -869,7 +865,6 @@ return ui.column { ui.text { "its app" } }"#;
         set(Some(named("a")));
         w.app.host.reload().unwrap();
         w.app.frames(4);
-        assert_eq!(w.answered.get(), 0);
         const KEPTS_APP: &str = r#"pcall(ui.invoke, "plugin.k.run", 1)
 return ui.column { ui.text { "kept" } }"#;
         w.template_of("k", KEPTS_APP, false);
@@ -887,7 +882,6 @@ return ui.column { ui.text { "kept" } }"#;
         assert_eq!(*w.laid.borrow(), live::Laid::default(), "unknown");
         assert!(reload_owed());
         w.app.frames(6);
-        assert_eq!(w.answered.get(), 0, "nothing of the preview before answered");
         set(None);
     }
 
@@ -918,7 +912,7 @@ return ui.column { ui.text { "kept" } }"#;
         assert_eq!(now_or_block(switch.finish(true, true, true, &w.app.host, lay)), Finished::Settled);
         w.app.frames(6);
         assert_eq!(w.live_app(), KEPTS_APP, "the copy, not the rewrite");
-        assert_eq!((current(), w.answered.get()), (None, 0), "nothing of the rewrite answered");
+        assert_eq!(current(), None);
         assert!(!w.lay_from("x", None));
         set(None);
     }
