@@ -1,0 +1,9 @@
+[package]
+name = "zeron"
+module = "github.com/zeronsh/zeron"
+
+[dependencies]
+rivet = { git = "https://github.com/zeronsh/rivet", version = "v0.1.0" }
+
+[collections]
+actors = "actors"

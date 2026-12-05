@@ -1,7 +1,8 @@
 {
   "$schema": "https://raw.githubusercontent.com/DanielGavin/ols/master/misc/ols.schema.json",
   "collections": [
-    { "name": "libs", "path": "libs" },
+    { "name": "pkg", "path": ".opm/pkg" },
+    { "name": "libs", "path": ".opm/libs" },
     { "name": "actors", "path": "actors" }
   ],
   "enable_semantic_tokens": true,
