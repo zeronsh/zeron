@@ -669,7 +669,8 @@
         "capacity": "{n} token capacity",
         "waiting": "Waiting for context usage",
         "unreported": "Context usage not reported by this agent yet"
-      }
+      },
+      "focus_hint": "{shortcut} to focus"
     },
     "markdown": {
       "fit_content": "Fit content",
@@ -2815,7 +2816,8 @@
         "shell_close": "Close",
         "shell_reload": "Reload Zeron",
         "shell_reload_interface": "Reload interface",
-        "shell_dictate": "Hold to dictate"
+        "shell_dictate": "Hold to dictate",
+        "shell_focus_composer": "Focus composer"
       },
       "group": {
         "sessions": "Sessions",
