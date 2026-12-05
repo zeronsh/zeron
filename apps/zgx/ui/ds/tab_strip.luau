@@ -155,7 +155,33 @@ function M.new(props: Props)
 	end
 
 	local order = ui.computed(function(): { string }
-		local list = props.items()
+		local raw = props.items()
+		local list = raw
+		local n_raw = #raw
+		if n_raw > 1 then
+			local seen: { [string]: boolean } = {}
+			local dirty = false
+			for i = 1, n_raw do
+				local k = raw[i]
+				if k == nil or seen[k] then
+					dirty = true
+					break
+				end
+				seen[k] = true
+			end
+			if dirty then
+				table.clear(seen)
+				local deduped: { string } = {}
+				for i = 1, n_raw do
+					local k = raw[i]
+					if k ~= nil and not seen[k] then
+						seen[k] = true
+						table.insert(deduped, k)
+					end
+				end
+				list = deduped
+			end
+		end
 		local id = held:get()
 		if not id then
 			return list

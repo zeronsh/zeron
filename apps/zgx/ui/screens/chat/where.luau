@@ -425,16 +425,20 @@ function M.bind(c: Choices)
 
 	local branches = ui.computed(function(): { any }
 		local out = {}
+		local seen: { [string]: boolean } = {}
 		for _, ref in refs:get().list do
-			table.insert(out, {
-				value = ref.name,
-				label = ref.name,
-				icon = "git-branch",
-				tag = if ref.current
-					then ui.t(if on_cloud() then "chat.where.branch.default" else "chat.where.branch.current"):get()
-					elseif ref.worktree then ui.t("chat.where.branch.worktree"):get()
-					else nil,
-			})
+			if type(ref) == "table" and ref.name ~= nil and not seen[ref.name] then
+				seen[ref.name] = true
+				table.insert(out, {
+					value = ref.name,
+					label = ref.name,
+					icon = "git-branch",
+					tag = if ref.current
+						then ui.t(if on_cloud() then "chat.where.branch.default" else "chat.where.branch.current"):get()
+						elseif ref.worktree then ui.t("chat.where.branch.worktree"):get()
+						else nil,
+				})
+			end
 		end
 		return out
 	end)

@@ -456,8 +456,13 @@ end)
 
 M.tabs = steady(function(): { string }
 	local out: { string } = {}
+	local seen: { [string]: boolean } = {}
 	for _, t in trees:get() do
-		table.insert(out, key_of(t))
+		local k = key_of(t)
+		if k ~= "" and not seen[k] then
+			seen[k] = true
+			table.insert(out, k)
+		end
 	end
 	return out
 end)
