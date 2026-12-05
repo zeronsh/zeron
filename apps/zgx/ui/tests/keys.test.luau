@@ -55,3 +55,12 @@ test("Reload Zeron and Reload interface are the app's, with no key of their own"
 	end
 	expect((keys.get("shell.reload") :: any).title).to_be("Reload Zeron")
 end)
+
+test("⌘L focuses the composer; Open Location keeps its menu item with no key of its own", function()
+	local k = keys.get("shell.focus_composer") :: any
+	expect(k).never.to_be_nil()
+	expect(k.key).to_be("cmd+l")
+	expect(k.group).to_be("Sessions")
+	expect(k.title).to_be("Focus composer")
+	expect((keys.get("panel.focus_address") :: any).key).to_be("")
+end)

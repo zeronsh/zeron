@@ -154,7 +154,7 @@ test("annotation mode: the picker runs, a pick is a chip and a mark, the end han
 	expect(string.find(web_calls(app), "run:sync[[2,2]]", 1, true) ~= nil).to_be(true)
 end)
 
-test("the keys: ⌘T opens a browser tab beside, ⌘L takes the address, ⌘⇧R reloads; a page's popup is a tab of its own", function()
+test("the keys: ⌘T opens a browser tab beside, Open Location takes the address, ⌘⇧R reloads; a page's popup is a tab of its own", function()
 	local app = open_panel()
 	open_browser(app)
 	go(app, "example.com")
