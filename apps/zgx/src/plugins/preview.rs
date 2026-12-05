@@ -586,15 +586,6 @@ return ui.column {
 		return "bound " .. shared:get()
 	end },
 }"#;
-    const NEXT_OWN: &str = r#"ui.invoke("loaded", 1)
-local loads = ui.state("next_loads", 0)
-loads:set(loads:peek() + 1)
-ui.state("shared_n", 0):set(loads:peek())
-local width = ui.persist("width", 1)
-ui.state("width_read", 0):set(width:peek())
-pcall(ui.invoke, "plugin.x.load", 1)
-ui.command { id = "widen", title = "Widen", run = function() width:set(width:peek() + 1) end }
-return ui.column { ui.text { "next" } }"#;
     const NEXT: &str = concat!(
         r#"local asked, switching = pcall(ui.call_sync, "window.switching", nil)
 if asked and switching == true then return ui.column {} end
@@ -609,10 +600,7 @@ pcall(ui.invoke, "plugin.x.load", 1)
 ui.command { id = "widen", title = "Widen", run = function() width:set(width:peek() + 1) end }
 return ui.column { ui.text { "next" } }"#
     );
-    const NEXT_FAILING: &str = r#"ui.state("shared_n", 0):set(7)
-error("fails as it loads")"#;
     const QUIET: &str = r#"return ui.column { ui.text { "quiet" } }"#;
-    const BROKEN: &str = "return ui.column {";
 
     fn now<T>(f: impl std::future::Future<Output = T>) -> T {
         let mut f = std::pin::pin!(f);
@@ -626,7 +614,6 @@ error("fails as it loads")"#;
         app: zgx_script::testing::TestApp,
         file: PathBuf,
         counts: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<&'static str, u32>>>,
-        slow: std::rc::Rc<std::cell::RefCell<Vec<zgx::task::LatestSender<()>>>>,
         laid: std::rc::Rc<std::cell::RefCell<Vec<Lay>>>,
     }
 
@@ -636,8 +623,7 @@ error("fails as it loads")"#;
             let file = at.join("app.luau");
             std::fs::write(&file, ASKING).unwrap();
             let counts: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<&'static str, u32>>> = Default::default();
-            let slow: std::rc::Rc<std::cell::RefCell<Vec<zgx::task::LatestSender<()>>>> = Default::default();
-            let (c, w) = (counts.clone(), slow.clone());
+            let c = counts.clone();
             let (entry, storage) = (file.clone(), at.join("storage"));
             let app = zgx_script::testing::TestApp::new(move |runtime| {
                 let host = zgx_script::ScriptHost::new(runtime, &entry).storage(storage);
@@ -646,28 +632,14 @@ error("fails as it loads")"#;
                     let c = c.clone();
                     host.action(name, move |_| *c.borrow_mut().entry(name).or_default() += 1);
                 }
-                let w = w.clone();
-                host.async_action("slow", move |_| {
-                    let (tell, mut heard) = zgx::task::latest::<()>();
-                    w.borrow_mut().push(tell);
-                    async move {
-                        heard.recv().await;
-                        Ok(zgx_script::Value::Nil)
-                    }
-                });
+                host.async_action("slow", |_| async move { Ok(zgx_script::Value::Nil) });
                 host
             });
-            Self { app, file, counts, slow, laid: Default::default() }
+            Self { app, file, counts, laid: Default::default() }
         }
 
         fn count(&self, name: &str) -> u32 {
             self.counts.borrow().get(name).copied().unwrap_or(0)
-        }
-
-        fn run(&self) -> (u32, u32) {
-            let (turns, answered) = (self.count("turn") + self.count("window_turn"), self.count("plugin.x.run"));
-            self.app.frames(6);
-            (self.count("turn") + self.count("window_turn") - turns, self.count("plugin.x.run") - answered)
         }
 
         fn lay(&self, code: &str) {
@@ -687,43 +659,10 @@ error("fails as it loads")"#;
             finished
         }
 
-        fn state(&self, name: &str) -> String {
-            self.app.host.states().into_iter().find(|(n, _)| n.ends_with(name)).map(|(_, v)| v.to_json()).unwrap_or_default()
-        }
-
         fn switching(&self) -> bool {
             switching()
         }
 
-        fn keeps_its_width(&self) -> bool {
-            let before: u32 = self.state("width_read").parse().unwrap_or(0);
-            assert!(self.app.host.run_command("widen"));
-            self.app.frames(2);
-            self.app.host.save();
-            self.app.host.reload().unwrap();
-            self.app.frames(2);
-            self.state("width_read").parse::<u32>().unwrap_or(0) == before + 1
-        }
-
-        fn preview_is_gone_unless(&self, still: bool) {
-            if still {
-                let answered = self.count("plugin.x.run");
-                self.app.frames(6);
-                assert_eq!(self.count("plugin.x.run"), answered);
-            } else {
-                self.preview_is_gone();
-            }
-        }
-
-        fn preview_is_gone(&self) {
-            for tell in self.slow.borrow_mut().drain(..) {
-                tell.send(());
-            }
-            let turns = self.count("turn") + self.count("window_turn");
-            self.app.frames(6);
-            assert_eq!(self.count("turn") + self.count("window_turn"), turns, "nothing of the preview runs once it's replaced");
-            assert_eq!(self.count("answered_late"), 0, "nor does its call's answer reach it");
-        }
     }
 
     fn named(id: &str) -> Preview {
@@ -1132,26 +1071,6 @@ return ui.column { ui.text { id = "accent", function() return accent:get() end }
         assert!(!trusted_at(&templates, &id, &approvals));
         assert!(trusted_at(&templates, live::BUILTIN, &approvals));
         set(None);
-    }
-
-    fn serve() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let token = format!("preview-{}-{port}-{:?}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (counted, wanted) = (hits.clone(), token.clone());
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                let mut asked = [0; 4096];
-                let n = stream.read(&mut asked).unwrap_or(0);
-                if String::from_utf8_lossy(&asked[..n]).contains(&wanted) {
-                    counted.fetch_add(1, Ordering::SeqCst);
-                }
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
-            }
-        });
-        (format!("http://127.0.0.1:{port}/{token}"), hits)
     }
 
     use zgx_script::{ScriptHost, Value, testing::TestApp};

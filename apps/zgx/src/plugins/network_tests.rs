@@ -114,7 +114,7 @@ fn a_plugin_s_picture_is_held_to_the_permission() {
     let server = serve();
     let code = format!(r#"local shown = ui.image {{ id = "picture", w = 10, h = 10, src = "http://127.0.0.1:{}/a.png" }}"#, server.port);
     let pictures = |server: &Server| server.asked.lock().unwrap().iter().filter(|p| p.as_str() == "/a.png").count();
-    let mut app = as_plugin(&code, false);
+    let app = as_plugin(&code, false);
     for _ in 0..20 {
         app.frames(2);
         std::thread::sleep(std::time::Duration::from_millis(10));
