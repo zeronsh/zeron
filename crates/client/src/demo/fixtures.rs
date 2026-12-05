@@ -1,12 +1,10 @@
-//! The demo workspace: devices, projects, chats (pinned, sectioned,
-//! projectless, child, archived), live statuses, and PRs in every state.
-
 use chrono::Utc;
 use zeron_doc::RegistryDoc;
 use zeron_proto::{
     ChangeRequestState, ChangeRequestSummary, Chat, ChatConfig, CheckoutChangeRequestStatus,
-    ConversationSourceContext, Device, HarnessId, ReasoningLevel, SandboxLevel, Session,
-    SessionStatus, SidebarPinChange, SidebarSectionChange, Space,
+    ChildKind, ConversationSourceContext, Device, HarnessId, ReasoningLevel, SandboxLevel, Session,
+    SessionStatus, SessionWaiting, SidebarPinChange, SidebarSectionChange, Space, WaitingKind,
+    WaitingOn,
 };
 
 use crate::client::ms;
@@ -34,6 +32,33 @@ pub(crate) struct DemoChat {
     pub seen: bool,
     pub archived: bool,
     pub parent: Option<&'static str>,
+    pub waiting_on: Option<&'static str>,
+    pub sleep: Option<(i64, i64)>,
+    pub delegated: bool,
+}
+
+fn waiting_on_children(parent: &str, all: &[DemoChat], now: i64) -> Option<SessionWaiting> {
+    let open: Vec<&DemoChat> = all
+        .iter()
+        .filter(|c| c.delegated && c.parent == Some(parent))
+        .filter(|c| matches!(c.status, Some(SessionStatus::Working | SessionStatus::AwaitingInput)))
+        .collect();
+    let since = open.iter().map(|c| now - c.created_ago_ms).min()?;
+    Some(SessionWaiting {
+        since: ms(since),
+        on: open
+            .iter()
+            .map(|c| WaitingOn {
+                id: format!("task-{}", c.id),
+                kind: WaitingKind::SubagentChat,
+                label: c.title.into(),
+                child_chat_id: Some(c.id.into()),
+                device_id: Some(c.device.into()),
+                harness: Some(c.harness),
+                started_at: Some(ms(now - c.created_ago_ms)),
+            })
+            .collect(),
+    })
 }
 
 const MIN: i64 = 60_000;
@@ -61,6 +86,9 @@ pub(crate) fn chats() -> Vec<DemoChat> {
         seen: true,
         archived: false,
         parent: None,
+        waiting_on: None,
+        sleep: None,
+        delegated: false,
     };
     vec![
         DemoChat {
@@ -141,6 +169,7 @@ pub(crate) fn chats() -> Vec<DemoChat> {
             )),
             last_ago_ms: 80 * MIN,
             seen: false,
+            sleep: Some((-30 * MIN, DAY)),
             harness: Codex,
             model: "gpt-6-astra",
             reasoning: Ultra,
@@ -154,6 +183,8 @@ pub(crate) fn chats() -> Vec<DemoChat> {
         },
         DemoChat {
             last_ago_ms: 5 * HOUR,
+            status: Some(SessionStatus::Idle),
+            waiting_on: Some("xcodebuild test -scheme Zeron"),
             ..chat(
                 "chat-ios-keyboard",
                 Some("space-mobile"),
@@ -197,7 +228,7 @@ pub(crate) fn chats() -> Vec<DemoChat> {
         DemoChat {
             last_ago_ms: 5 * DAY,
             created_ago_ms: 6 * DAY,
-            // Started without picking a model: it runs the default.
+            sleep: Some((3 * HOUR, 2 * HOUR)),
             model: "",
             ..chat(
                 "chat-blog",
@@ -205,6 +236,82 @@ pub(crate) fn chats() -> Vec<DemoChat> {
                 STUDIO,
                 "Draft the launch post",
                 "## Outline",
+            )
+        },
+        DemoChat {
+            last_ago_ms: 3 * MIN,
+            created_ago_ms: 20 * MIN,
+            status: Some(SessionStatus::Idle),
+            ..chat(
+                "chat-release",
+                Some("space-zeron"),
+                MAC,
+                "Release check",
+                "Four subagents are on it; I'll summarise when they report back.",
+            )
+        },
+        DemoChat {
+            parent: Some("chat-release"),
+            delegated: true,
+            harness: Codex,
+            model: "gpt-5.6-terra",
+            reasoning: High,
+            status: Some(SessionStatus::AwaitingInput),
+            last_ago_ms: MIN,
+            created_ago_ms: 4 * MIN,
+            ..chat(
+                "chat-release-audit",
+                Some("space-zeron-vps"),
+                VPS,
+                "Audit the parser",
+                "Codex wants to run a fuzz target.",
+            )
+        },
+        DemoChat {
+            parent: Some("chat-release"),
+            delegated: true,
+            model: "claude-haiku-5-5",
+            reasoning: Medium,
+            status: Some(SessionStatus::Working),
+            last_ago_ms: 20_000,
+            created_ago_ms: 4 * MIN - 1_000,
+            ..chat(
+                "chat-release-notes",
+                Some("space-zeron"),
+                MAC,
+                "Draft the release notes",
+                "Reading the commits since 0.3.19.",
+            )
+        },
+        DemoChat {
+            parent: Some("chat-release"),
+            delegated: true,
+            model: "claude-haiku-5-5",
+            reasoning: Medium,
+            status: Some(SessionStatus::AwaitingInput),
+            last_ago_ms: 40_000,
+            created_ago_ms: 4 * MIN - 1_500,
+            ..chat(
+                "chat-release-branch",
+                Some("space-zeron"),
+                MAC,
+                "Cut the release branch",
+                "Which branch should 0.3.21 be cut from?",
+            )
+        },
+        DemoChat {
+            parent: Some("chat-release"),
+            delegated: true,
+            model: "claude-haiku-5-5",
+            reasoning: Medium,
+            last_ago_ms: 2 * MIN,
+            created_ago_ms: 4 * MIN - 2_000,
+            ..chat(
+                "chat-release-bench",
+                Some("space-zeron"),
+                MAC,
+                "Time the benchmark",
+                "bench.py: 0.90s for 60 runs.",
             )
         },
         DemoChat {
@@ -279,7 +386,6 @@ pub(crate) fn spaces(now: i64) -> Vec<Space> {
         };
     let zeron = |mut space: Space| {
         space.repository_id = Some("github.com/zeronsh/zeron".into());
-        // Cloud reaches it in the demo (its fixture repositories).
         space.github_repo = Some("acme/web".into());
         space
     };
@@ -300,7 +406,6 @@ pub(crate) fn spaces(now: i64) -> Vec<Space> {
             true,
             9 * DAY,
         )),
-        // A second clone of the same repository on the VPS.
         zeron(space(
             "space-zeron-vps",
             VPS,
@@ -377,15 +482,12 @@ pub(crate) fn devices(self_id: &str, self_name: &str, now: i64) -> Vec<Device> {
     ]
 }
 
-/// Devices whose presence the demo keeps fresh.
 pub(crate) const ONLINE: &[&str] = &[MAC, VPS];
 
 pub(crate) struct Seeded {
     pub change_requests: Vec<CheckoutChangeRequestStatus>,
 }
 
-/// Write the whole dataset into the replica (as local writes, which the
-/// local-only demo replica folds straight into its rows).
 pub(crate) fn seed(
     doc: &mut RegistryDoc,
     fixture: DemoFixture,
@@ -419,6 +521,7 @@ pub(crate) fn seed(
     for space in &spaces {
         doc.upsert_space(space)?;
     }
+    let all = chats();
     for demo in chats() {
         let space = demo.space.and_then(|id| spaces.iter().find(|s| s.id == id));
         let last = now - demo.last_ago_ms;
@@ -464,7 +567,8 @@ pub(crate) fn seed(
             last_seen_at: Some(ms(if demo.seen { last } else { last - MIN })),
             room_gen: Some(2),
             parent_chat_id: demo.parent.map(str::to_owned),
-            child_kind: None,
+            child_kind: demo.delegated.then_some(ChildKind::Subagent),
+            sleep: None,
         };
         doc.upsert_chat(&chat)?;
         if let Some(status) = demo.status {
@@ -479,7 +583,18 @@ pub(crate) fn seed(
                 status,
                 started_at: Some(ms(now - 95_000)),
                 updated_at: Utc::now(),
+                waiting: demo
+                    .waiting_on
+                    .map(|command| SessionWaiting {
+                        since: ms(last),
+                        on: vec![WaitingOn::runtime(format!("bg-{}", demo.id), WaitingKind::Process, command)],
+                    })
+                    .or_else(|| waiting_on_children(demo.id, &all, now)),
+                blocked_on_wait: false,
             })?;
+        }
+        if let Some((until_in, slept_ago)) = demo.sleep {
+            doc.set_chat_sleep(demo.id, Some(ms(now + until_in)), ms(now - slept_ago))?;
         }
         if let (Some((number, state, title)), Some(source)) = (demo.pr, &source_context) {
             change_requests.push(CheckoutChangeRequestStatus {

@@ -1,28 +1,5 @@
-/**
- * VaultDevices — one Durable Object per user (`dev1/{userId}`): the user's
- * enrolled device keys, each device's grant replay fence, the per-user kill
- * switch, and an append-only audit log.
- *
- * A grant request is a statement signed by a device key:
- *   Ed25519("zeron-vault-grant\n{userId}\n{deviceId}\n{provider}\n{ts}")
- * accepted only while `ts` is within ±120 s of now AND strictly greater than
- * that device's last accepted `ts`. The window bounds how long a captured
- * request is useful; the fence makes it single-use even inside the window.
- * Consumers therefore must send strictly increasing `ts` per device (Unix ms,
- * bumped past the previous value when two requests share a millisecond).
- *
- * Parents: every Cloud session runs in its own sandbox, enrolled as its own
- * device (own key, own fence) with `parent_id` = the account's logical Cloud
- * device. A credential authorized for the parent covers every child, and
- * revoking the parent — even one that never enrolled a key of its own —
- * refuses all of its children, present and future. One level only: a child
- * cannot itself be a parent.
- *
- * The audit log records who did what to which slot — never token material,
- * never signatures. It is bounded by age, not by trimming recent history.
- */
 import { DurableObject } from "cloudflare:workers";
-import type { EnrollDeviceRequest, GrantRequest, VaultDeviceView, VaultProviderId, VaultResult } from "./api";
+import type { EnrollDeviceRequest, VaultDeviceView, VaultProviderId, VaultResult } from "./api";
 import { fromBase64Url, utf8 } from "./encoding";
 import type { Env } from "./env";
 import { fail, ok, type VaultFailure } from "./result";
@@ -30,8 +7,16 @@ import { fail, ok, type VaultFailure } from "./result";
 export const GRANT_WINDOW_MS = 120_000;
 const AUDIT_RETAIN_MS = 400 * 24 * 60 * 60_000;
 
-export const grantMessage = (userId: string, deviceId: string, provider: VaultProviderId, ts: number): string =>
-  `zeron-vault-grant\n${userId}\n${deviceId}\n${provider}\n${ts}`;
+export const grantMessage = (userId: string, deviceId: string, subject: string, ts: number): string =>
+  `zeron-vault-grant\n${userId}\n${deviceId}\n${subject}\n${ts}`;
+
+export interface SignedGrant {
+  readonly provider?: VaultProviderId;
+  readonly subject?: string;
+  readonly deviceId: string;
+  readonly ts: number;
+  readonly sig: string;
+}
 
 export type AuditEvent =
   | "enroll"
@@ -48,14 +33,22 @@ export type AuditEvent =
   | "refresh"
   | "refresh_failed"
   | "github_connect"
-  | "github_installation_token";
+  | "github_installation_token"
+  | "github_revoke"
+  | "conn_put"
+  | "conn_update"
+  | "conn_delete"
+  | "conn_disconnect"
+  | "conn_grant"
+  | "conn_grant_denied"
+  | "conn_refresh"
+  | "conn_refresh_failed";
 
 export interface AuditEntry {
   readonly event: AuditEvent;
   readonly orgId?: string;
   readonly deviceId?: string;
   readonly provider?: VaultProviderId;
-  /** Short non-secret context: an error code, a generation, a device count. */
   readonly detail?: string;
 }
 
@@ -64,8 +57,6 @@ export interface AuditRecord extends AuditEntry {
   readonly at: number;
 }
 
-/** A verified grant request's principals: the device and, for a Cloud
- * session sandbox, its logical parent (either may be authorized). */
 export interface GrantPrincipal {
   readonly deviceId: string;
   readonly parentId?: string;
@@ -86,8 +77,6 @@ type DeviceRow = {
   parent_id: string | null;
 };
 
-/** `public_key` of a placeholder row: a parent revoked without ever enrolling
- * a key of its own. Never decodes, so it can never verify anything. */
 const NO_KEY = "";
 
 type AuditRow = {
@@ -105,7 +94,6 @@ const importDeviceKey = (raw: Uint8Array<ArrayBuffer>): Promise<CryptoKey> =>
 
 export class VaultDevices extends DurableObject<Env> {
   private readonly sql: SqlStorage;
-  /** Imported verify keys, keyed by the base64url public key. */
   private readonly keys = new Map<string, CryptoKey>();
   private pruned = false;
 
@@ -138,8 +126,6 @@ export class VaultDevices extends DurableObject<Env> {
     );
   }
 
-  // ── RPC surface (called only by VaultApi / VaultAccount) ─────────────────
-
   snapshot(userId: string): VaultResult<DevicesSnapshot> {
     const owner = this.claim(userId);
     if (owner) return owner;
@@ -168,8 +154,6 @@ export class VaultDevices extends DurableObject<Env> {
     } catch {
       return fail("bad_request", "publicKey is not a valid Ed25519 key");
     }
-    // One level of parents. A child under a revoked parent is refused here
-    // already (and would be refused at every grant anyway).
     const parentId = request.parentId ?? null;
     if (parentId !== null) {
       if (parentId === request.deviceId) return fail("bad_request", "a device cannot be its own parent");
@@ -181,16 +165,10 @@ export class VaultDevices extends DurableObject<Env> {
     const now = Date.now();
     const existing = this.device(request.deviceId);
     const sameKey = existing?.public_key === request.publicKey;
-    // A revoke retires the KEY, not just the row: engines may re-enroll
-    // idempotently on startup, and that must never silently re-trust a key
-    // the user revoked (lost laptop) — under its old id or any other.
-    // Recovery means a freshly generated key.
     const revokedKey = this.sql
       .exec("SELECT 1 FROM devices WHERE public_key = ? AND revoked_at IS NOT NULL LIMIT 1", request.publicKey)
       .toArray()[0];
     if (revokedKey) return fail("device_revoked", "this device key was revoked; enroll a new key");
-    // Re-enrolling with a new key (rotation, recovery after a revoke) resets
-    // the replay fence: a new key has its own `ts` history.
     this.sql.exec(
       `INSERT INTO devices (device_id, kind, public_key, enrolled_at, revoked_at, last_grant_ts, parent_id)
        VALUES (?, ?, ?, ?, NULL, 0, ?)
@@ -218,12 +196,6 @@ export class VaultDevices extends DurableObject<Env> {
     return ok(null);
   }
 
-  /**
-   * Revoke a device. Revoking a parent also stamps every child (so the UI
-   * shows them revoked) and, if the parent never enrolled a key itself, leaves
-   * a keyless revoked row for it: children enrolled LATER are refused too.
-   * Revoking a child touches only that child.
-   */
   revoke(userId: string, orgId: string, deviceId: string): VaultResult<null> {
     const owner = this.claim(userId);
     if (owner) return owner;
@@ -265,14 +237,7 @@ export class VaultDevices extends DurableObject<Env> {
     return ok(null);
   }
 
-  /**
-   * Authenticate a grant request: user not disabled, device (and its parent)
-   * enrolled-or-absent and not revoked, signature valid, `ts` fresh and past
-   * the fence. On success the fence advances — before the grant is even
-   * issued — so the request is spent whatever happens next. Returns the
-   * principals the account checks against `authorizedDevices`.
-   */
-  async verifyGrant(userId: string, orgId: string, request: GrantRequest): Promise<VaultResult<GrantPrincipal>> {
+  async verifyGrant(userId: string, orgId: string, request: SignedGrant): Promise<VaultResult<GrantPrincipal>> {
     const owner = this.claim(userId);
     if (owner) return owner;
     const refuse = (failure: VaultFailure): VaultFailure => {
@@ -291,14 +256,14 @@ export class VaultDevices extends DurableObject<Env> {
     const revoked = this.revocation(device);
     if (revoked) return refuse(revoked);
 
-    // Signature before freshness: callers without the key learn nothing about
-    // the fence.
     let signature: Uint8Array<ArrayBuffer>;
     try {
       signature = fromBase64Url(request.sig);
     } catch {
       return refuse(fail("bad_signature", "signature is not base64url"));
     }
+    const subject = request.subject ?? request.provider;
+    if (!subject) return refuse(fail("bad_request", "missing grant subject"));
     let valid = false;
     try {
       const key = await this.verifyKey(device.public_key);
@@ -306,16 +271,13 @@ export class VaultDevices extends DurableObject<Env> {
         { name: "Ed25519" },
         key,
         signature,
-        utf8(grantMessage(userId, request.deviceId, request.provider, request.ts))
+        utf8(grantMessage(userId, request.deviceId, subject, request.ts))
       );
     } catch {
       valid = false;
     }
     if (!valid) return refuse(fail("bad_signature", "signature does not verify"));
 
-    // Re-read after the awaits: a concurrent request (or a revoke/re-enroll)
-    // may have landed meanwhile. Everything from here to the write is
-    // synchronous, so the check-and-advance is atomic.
     const current = this.device(request.deviceId);
     if (!current || current.public_key !== device.public_key) {
       return refuse(fail("device_unknown", "device key changed"));
@@ -337,7 +299,6 @@ export class VaultDevices extends DurableObject<Env> {
     return ok(null);
   }
 
-  /** Newest first. Ops/test surface: entries are non-secret by construction. */
   auditLog(userId: string, limit = 100): VaultResult<AuditRecord[]> {
     const owner = this.claim(userId);
     if (owner) return owner;
@@ -357,10 +318,6 @@ export class VaultDevices extends DurableObject<Env> {
     );
   }
 
-  // ── internals ────────────────────────────────────────────────────────────
-
-  /** Pin the DO to the first user that touches it. Names are derived from the
-   * user id, so a mismatch means a routing bug — refuse rather than mix. */
   private claim(userId: string): VaultFailure | undefined {
     const owner = this.getMeta("owner");
     if (owner === undefined) this.setMeta("owner", userId);
@@ -372,8 +329,6 @@ export class VaultDevices extends DurableObject<Env> {
     return this.getMeta("disabled") === "1";
   }
 
-  /** The device's own revoke, or its parent's (a parent row that is revoked,
-   * keyless placeholder or not). */
   private revocation(device: DeviceRow): VaultFailure | undefined {
     if (device.revoked_at !== null) return fail("device_revoked", "device was revoked");
     if (device.parent_id) {

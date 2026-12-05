@@ -1,9 +1,3 @@
--- Settings → General → Language: the window's words follow the language
--- chosen at once (no reload), it's kept as chosen, and "System" follows the
--- Mac's again. Settings search finds it by its Chinese name too. On the
--- shell in ui/shell_fixture.luau. (The words themselves: ui/locales, whose
--- keys `zgx lint` and src/i18n_tests.rs check.)
-
 local function shows(app: any, scope: string, text: string): boolean
 	return app:tree(scope):find(text, 1, true) ~= nil
 end
@@ -25,7 +19,7 @@ test("Language follows the Mac's until one is chosen, and lists each language in
 	local app = open()
 	expect(app:state("settings_language")).to_be("system")
 	expect(shows(app, PAGE, "Language")).to_be(true)
-	expect(shows(app, PAGE, "Follows your Mac's preferred language.")).to_be(true)
+	expect(shows(app, PAGE, "Follows your computer's preferred language.")).to_be(true)
 	app:click(`{PAGE} >> role:button "Language"`)
 	app:frames(10)
 	expect(app:has('role:menuitem "English"')).to_be(true)
@@ -40,13 +34,10 @@ test("choosing 简体中文 changes the page's words at once, and English brings
 	app:click('role:menuitem "简体中文"')
 	app:frames(20)
 	expect(app:state("settings_language")).to_be("zh-Hans")
-	-- The same page, now in Chinese: none of its English is left.
 	expect(app:state("shell_route_path")).to_be("/settings/general")
 	expect(shows(app, PAGE, "Send messages with")).to_be(false)
 	expect(shows(app, PAGE, "Compact mode")).to_be(false)
 	expect(shows(app, PAGE, "简体中文")).to_be(true)
-	-- English again, as chosen in the same select (its name now in Chinese:
-	-- reached by its id).
 	app:click("#settings-language >> role:button")
 	app:frames(10)
 	app:click('role:menuitem "English"')

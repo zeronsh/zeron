@@ -1,6 +1,3 @@
-//! prepare (cold / warm) and layout (line_count / stats / lines) over a chat-like corpus:
-//! prose, inline code chips, paths, URLs, bold runs, some CJK and emoji.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +9,6 @@ struct Fallback;
 
 impl FallbackMeasurer for Fallback {
     fn measure(&self, _style: StyleId, text: &str) -> f32 {
-        // Stand-in for CoreText: ~1em per char at 15pt.
         text.chars().count() as f32 * 15.0
     }
 
@@ -158,7 +154,7 @@ fn paragraph(rng: &mut Rng, st: &Styles) -> (String, Vec<Span>) {
 }
 
 fn setup() -> (FontBook, Vec<(String, Vec<Span>)>, Styles) {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ui/assets/fonts");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
     let read = |n: &str| std::fs::read(dir.join(n)).unwrap();
     let mut book = FontBook::new();
     let geist = book.add_face(read("Geist.ttf")).unwrap();
@@ -233,7 +229,6 @@ fn benches(c: &mut Criterion) {
             })
         });
     }
-    // No inline boxes: must cost what `line_count` does.
     g.bench_function("height_1k_paragraphs_w390", |b| {
         b.iter(|| {
             prepared
@@ -260,7 +255,6 @@ fn benches(c: &mut Criterion) {
     });
     g.finish();
 
-    // Streaming: a reply grows token by token and is re-prepared after each one (warm cache).
     let (long, long_spans) = corpus.iter().max_by_key(|(t, _)| t.len()).cloned().unwrap();
     let cuts: Vec<usize> = long
         .char_indices()
@@ -296,7 +290,6 @@ fn benches(c: &mut Criterion) {
     });
     g.finish();
 
-    // Hot path for one short chat message (~20 words).
     let short = "Sounds good — I'll push the fix for the layout cache tonight and ping you when CI is green 👍";
     let spans = [Span::new(0..short.len(), st.sans)];
     let p = prepare(&book, &mut warm, short, &spans, &PrepareOptions::default());

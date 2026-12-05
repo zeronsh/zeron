@@ -1,19 +1,19 @@
-//! Demand-driven checkout change-request cache and polling streams.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures::future::{BoxFuture, Shared};
 use futures::stream::BoxStream;
-use tokio::sync::Mutex as AsyncMutex;
+use futures::{FutureExt, StreamExt};
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use zeron_proto::CheckoutChangeRequestStatus;
 
+use crate::fs_watch::{FsWatch, FsWatchHub};
 use crate::repos::{CheckoutIdentity, Repos};
 use crate::source_control::{
     BranchHeadContext, ChangeRequestError, ChangeRequestResolver, CheckoutChangeRequestLookup,
@@ -25,10 +25,12 @@ const WITHOUT_CHANGE_REQUEST_TTL: Duration = Duration::from_secs(45);
 const FAILURE_INITIAL_BACKOFF: Duration = Duration::from_secs(20);
 const FAILURE_MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 const CONTEXT_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const GIT_EVENT_SETTLE: Duration = Duration::from_millis(250);
+const DEFAULT_BRANCH_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ChangeRequestCacheKey {
-    pub checkout_id: String,
+    pub scope: String,
     pub branch: String,
     pub upstream_ref: String,
     pub remote: String,
@@ -41,6 +43,8 @@ struct Timing {
     failure_initial_backoff: Duration,
     failure_max_backoff: Duration,
     context_poll_interval: Duration,
+    default_branch_ttl: Duration,
+    git_event_settle: Duration,
 }
 
 impl Default for Timing {
@@ -51,6 +55,8 @@ impl Default for Timing {
             failure_initial_backoff: FAILURE_INITIAL_BACKOFF,
             failure_max_backoff: FAILURE_MAX_BACKOFF,
             context_poll_interval: CONTEXT_POLL_INTERVAL,
+            default_branch_ttl: DEFAULT_BRANCH_TTL,
+            git_event_settle: GIT_EVENT_SETTLE,
         }
     }
 }
@@ -58,6 +64,13 @@ impl Default for Timing {
 struct CacheEntry {
     state: AsyncMutex<CacheState>,
     demand: AtomicUsize,
+    stale_at: Mutex<Instant>,
+}
+
+impl CacheEntry {
+    fn is_stale(&self, now: Instant) -> bool {
+        now >= *self.stale_at.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 struct CacheState {
@@ -67,17 +80,136 @@ struct CacheState {
     last_error: Option<ChangeRequestError>,
 }
 
+type InspectionRun = Shared<BoxFuture<'static, Result<CheckoutSourceContext, ChangeRequestError>>>;
+
+struct Inspection {
+    started: Instant,
+    inputs: Option<GitFingerprint>,
+    watch: Weak<GitWatch>,
+    run: InspectionRun,
+}
+
 struct Inner {
     repos: Repos,
     device_id: String,
     lookup: Arc<dyn CheckoutChangeRequestLookup>,
     entries: Mutex<HashMap<ChangeRequestCacheKey, Arc<CacheEntry>>>,
+    inspections: Mutex<HashMap<PathBuf, Inspection>>,
+    git_watches: Mutex<HashMap<PathBuf, Weak<GitWatch>>>,
     timing: Timing,
     shutdown: CancellationToken,
 }
 
-/// Shared host-side cache. It owns no polling task: a stream drives refreshes only
-/// while it is actively polled, so dropping the last RPC subscription stops work.
+struct GitWatch {
+    git_dir: PathBuf,
+    changed: watch::Receiver<u64>,
+    watches: Vec<FsWatch>,
+}
+
+impl GitWatch {
+    fn start(git_dir: &Path) -> Self {
+        let (tx, changed) = watch::channel(0_u64);
+        let tx = Arc::new(tx);
+        let hub = FsWatchHub::global();
+        let common = common_dir(git_dir);
+        let mut dirs = vec![(git_dir.to_path_buf(), notify::RecursiveMode::NonRecursive)];
+        if common != git_dir {
+            dirs.push((common.clone(), notify::RecursiveMode::NonRecursive));
+        }
+        dirs.push((common.join("refs"), notify::RecursiveMode::Recursive));
+        let watches = dirs
+            .into_iter()
+            .map(|(dir, mode)| {
+                let tx = tx.clone();
+                hub.watch(&dir, mode, move |_event| {
+                    tx.send_modify(|n| *n = n.wrapping_add(1));
+                })
+            })
+            .collect();
+        Self {
+            git_dir: git_dir.to_path_buf(),
+            changed,
+            watches,
+        }
+    }
+
+    fn live(&self) -> bool {
+        self.watches.iter().all(FsWatch::is_live)
+    }
+}
+
+fn common_dir(git_dir: &Path) -> PathBuf {
+    match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(common) => git_dir.join(common.trim()),
+        Err(_) => git_dir.to_path_buf(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitFingerprint {
+    head: Option<Vec<u8>>,
+    stamps: Vec<(PathBuf, Option<(u64, i128, u64)>)>,
+}
+
+impl GitFingerprint {
+    fn read(git_dir: &Path) -> Self {
+        fn stamp(path: &Path) -> Option<(u64, i128, u64)> {
+            #[cfg(unix)]
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(path).ok()?;
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos() as i128);
+            #[cfg(unix)]
+            let inode = meta.ino();
+            #[cfg(not(unix))]
+            let inode = 0;
+            Some((inode, mtime, meta.len()))
+        }
+        let common = common_dir(git_dir);
+        let mut paths = vec![
+            common.join("config"),
+            git_dir.join("config.worktree"),
+            common.join("packed-refs"),
+            "/etc/gitconfig".into(),
+        ];
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let xdg = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"));
+            paths.push(home.join(".gitconfig"));
+            paths.push(xdg.join("git/config"));
+        }
+        let mut dirs = vec![common.join("refs/remotes")];
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    dirs.push(path);
+                } else {
+                    paths.push(path);
+                }
+            }
+        }
+        paths.sort();
+        Self {
+            head: std::fs::read(git_dir.join("HEAD")).ok(),
+            stamps: paths
+                .into_iter()
+                .map(|path| {
+                    let stamp = stamp(&path);
+                    (path, stamp)
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CheckoutChangeRequests {
     inner: Arc<Inner>,
@@ -108,6 +240,8 @@ impl CheckoutChangeRequests {
                 device_id: device_id.to_owned(),
                 lookup,
                 entries: Mutex::new(HashMap::new()),
+                inspections: Mutex::new(HashMap::new()),
+                git_watches: Mutex::new(HashMap::new()),
                 timing,
                 shutdown: CancellationToken::new(),
             }),
@@ -121,9 +255,6 @@ impl CheckoutChangeRequests {
         self.watch_for_branch(cwd, None).await
     }
 
-    /// Resolve a PR for the conversation-owned branch while using `cwd` only
-    /// for repository/remote identity. This keeps a later checkout switch from
-    /// changing which PR an older conversation displays.
     pub async fn watch_for_branch(
         &self,
         cwd: &Path,
@@ -160,26 +291,24 @@ impl CheckoutChangeRequests {
             requested_branch,
             lease: None,
             last_emitted: None,
+            git: None,
         };
         futures::stream::unfold(state, |mut state| async move {
+            if state.git.is_none() {
+                let git = state.service.git_watch(&state.identity.git_dir).await;
+                let mut changed = git.changed.clone();
+                changed.borrow_and_update();
+                state.git = Some((git, changed));
+            }
             loop {
                 if state.service.inner.shutdown.is_cancelled() {
                     return None;
                 }
-                let mut source = match state
-                    .service
-                    .inner
-                    .lookup
-                    .inspect_checkout(&state.cwd)
-                    .await
-                {
+                let mut source = match state.service.inspect(&state).await {
                     Ok(source) => source,
                     Err(error) => {
                         tracing::debug!(%error, "change request checkout inspection unavailable");
-                        if !state
-                            .sleep(state.service.inner.timing.context_poll_interval)
-                            .await
-                        {
+                        if !state.wait(None).await {
                             return None;
                         }
                         continue;
@@ -200,7 +329,10 @@ impl CheckoutChangeRequests {
                     state.lease = Some(state.service.acquire(key.clone()));
                 }
                 let (snapshot, next_refresh) = state.service.refresh(&key, &source).await;
-                if let Some(snapshot) = snapshot {
+                if let Some(mut snapshot) = snapshot {
+                    snapshot.checkout_id = state.identity.id.clone();
+                    snapshot.cwd = source.checkout_root.to_string_lossy().into_owned();
+                    snapshot.branch = source.branch.local_branch.clone();
                     let semantic = SemanticStatus::from(&snapshot);
                     if state.last_emitted.as_ref() != Some(&semantic) {
                         state.last_emitted = Some(semantic);
@@ -208,14 +340,100 @@ impl CheckoutChangeRequests {
                     }
                 }
 
-                let until_refresh = next_refresh.saturating_duration_since(Instant::now());
-                let delay = until_refresh.min(state.service.inner.timing.context_poll_interval);
-                if !state.sleep(delay).await {
+                if !state.wait(next_refresh).await {
                     return None;
                 }
             }
         })
         .boxed()
+    }
+
+    async fn git_watch(&self, git_dir: &Path) -> Arc<GitWatch> {
+        let shared = |watches: &HashMap<PathBuf, Weak<GitWatch>>| {
+            watches.get(git_dir).and_then(Weak::upgrade)
+        };
+        if let Some(watch) = shared(
+            &self
+                .inner
+                .git_watches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        ) {
+            return watch;
+        }
+        let dir = git_dir.to_owned();
+        let started = tokio::task::spawn_blocking(move || GitWatch::start(&dir))
+            .await
+            .unwrap_or_else(|_| GitWatch {
+                git_dir: git_dir.to_owned(),
+                changed: watch::channel(0).1,
+                watches: Vec::new(),
+            });
+        let mut watches = self
+            .inner
+            .git_watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(watch) = shared(&watches) {
+            return watch;
+        }
+        watches.retain(|_, watch| watch.strong_count() > 0);
+        let watch = Arc::new(started);
+        watches.insert(watch.git_dir.clone(), Arc::downgrade(&watch));
+        watch
+    }
+
+    async fn inspect(
+        &self,
+        state: &SubscriptionState,
+    ) -> Result<CheckoutSourceContext, ChangeRequestError> {
+        let cwd = state.cwd.as_path();
+        let live = state.git.as_ref().is_some_and(|(git, _)| git.live());
+        let git_dir = state.identity.git_dir.clone();
+        let inputs = tokio::task::spawn_blocking(move || GitFingerprint::read(&git_dir))
+            .await
+            .ok();
+        let max_age = self.inner.timing.context_poll_interval;
+        let run = {
+            let mut inspections = self
+                .inner
+                .inspections
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            inspections.retain(|_, inspection| {
+                inspection.watch.strong_count() > 0 || inspection.started.elapsed() < max_age * 2
+            });
+            match inspections.get(cwd) {
+                Some(inspection)
+                    if inputs.is_some()
+                        && inspection.inputs == inputs
+                        && (live || inspection.started.elapsed() < max_age) =>
+                {
+                    inspection.run.clone()
+                }
+                _ => {
+                    let lookup = self.inner.lookup.clone();
+                    let path = cwd.to_owned();
+                    let run = async move { lookup.inspect_checkout(&path).await }
+                        .boxed()
+                        .shared();
+                    inspections.insert(
+                        cwd.to_owned(),
+                        Inspection {
+                            started: Instant::now(),
+                            inputs,
+                            watch: state
+                                .git
+                                .as_ref()
+                                .map_or_else(Weak::new, |(git, _)| Arc::downgrade(git)),
+                            run: run.clone(),
+                        },
+                    );
+                    run
+                }
+            }
+        };
+        run.await
     }
 
     fn acquire(&self, key: ChangeRequestCacheKey) -> DemandLease {
@@ -225,6 +443,10 @@ impl CheckoutChangeRequests {
                 .entries
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            entries.retain(|_, entry| {
+                entry.demand.load(Ordering::Acquire) > 0 || !entry.is_stale(now)
+            });
             let entry = entries
                 .entry(key.clone())
                 .or_insert_with(|| {
@@ -236,12 +458,10 @@ impl CheckoutChangeRequests {
                             last_error: None,
                         }),
                         demand: AtomicUsize::new(0),
+                        stale_at: Mutex::new(Instant::now()),
                     })
                 })
                 .clone();
-            // Keep the demand transition under the entries lock. The final
-            // lease drop uses that same lock before evicting, so a new watcher
-            // cannot resurrect an entry after it was removed from the map.
             entry.demand.fetch_add(1, Ordering::AcqRel);
             entry
         };
@@ -256,7 +476,7 @@ impl CheckoutChangeRequests {
         &self,
         key: &ChangeRequestCacheKey,
         source: &CheckoutSourceContext,
-    ) -> (Option<CheckoutChangeRequestStatus>, Instant) {
+    ) -> (Option<CheckoutChangeRequestStatus>, Option<Instant>) {
         let entry = {
             let entries = self
                 .inner
@@ -268,18 +488,26 @@ impl CheckoutChangeRequests {
         let mut state = entry.state.lock().await;
         let now = Instant::now();
         if now < state.next_refresh {
-            return (state.last_success.clone(), state.next_refresh);
+            let unsupported = state.last_error == Some(ChangeRequestError::UnsupportedRepository);
+            return (
+                state.last_success.clone(),
+                (!unsupported).then_some(state.next_refresh),
+            );
         }
 
         match self.inner.lookup.resolve_github_source(source).await {
             Ok(change_request) => {
-                let ttl = if change_request.is_some() {
+                let on_default_branch = source.default_branch.as_deref()
+                    == Some(source.branch.head_branch.as_str());
+                let ttl = if on_default_branch {
+                    self.inner.timing.default_branch_ttl
+                } else if change_request.is_some() {
                     self.inner.timing.with_change_request_ttl
                 } else {
                     self.inner.timing.without_change_request_ttl
                 };
                 let snapshot = CheckoutChangeRequestStatus {
-                    checkout_id: key.checkout_id.clone(),
+                    checkout_id: String::new(),
                     device_id: self.inner.device_id.clone(),
                     cwd: source.checkout_root.to_string_lossy().into_owned(),
                     branch: source.branch.local_branch.clone(),
@@ -288,23 +516,33 @@ impl CheckoutChangeRequests {
                 };
                 state.last_success = Some(snapshot.clone());
                 state.next_refresh = Instant::now() + ttl;
+                *entry.stale_at.lock().unwrap_or_else(PoisonError::into_inner) = state.next_refresh;
                 state.failures = 0;
                 state.last_error = None;
-                (Some(snapshot), state.next_refresh)
+                (Some(snapshot), Some(state.next_refresh))
             }
             Err(error) => {
                 state.failures = state.failures.saturating_add(1);
-                let delay = failure_backoff(
-                    self.inner.timing.failure_initial_backoff,
-                    self.inner.timing.failure_max_backoff,
-                    state.failures,
-                );
+                let unsupported = error == ChangeRequestError::UnsupportedRepository;
+                let delay = if unsupported {
+                    self.inner.timing.failure_max_backoff
+                } else {
+                    failure_backoff(
+                        self.inner.timing.failure_initial_backoff,
+                        self.inner.timing.failure_max_backoff,
+                        state.failures,
+                    )
+                };
                 state.next_refresh = Instant::now() + delay;
+                *entry.stale_at.lock().unwrap_or_else(PoisonError::into_inner) = state.next_refresh;
                 if state.last_error != Some(error) {
                     tracing::warn!(%error, "change request refresh failed; retaining last success");
                     state.last_error = Some(error);
                 }
-                (state.last_success.clone(), state.next_refresh)
+                (
+                    state.last_success.clone(),
+                    (!unsupported).then_some(state.next_refresh),
+                )
             }
         }
     }
@@ -332,7 +570,10 @@ impl Drop for DemandLease {
         let is_cached_entry = entries
             .get(&self.key)
             .is_some_and(|entry| Arc::ptr_eq(entry, &self.entry));
-        if is_cached_entry && self.entry.demand.load(Ordering::Acquire) == 0 {
+        if is_cached_entry
+            && self.entry.demand.load(Ordering::Acquire) == 0
+            && self.entry.is_stale(Instant::now())
+        {
             entries.remove(&self.key);
         }
     }
@@ -345,13 +586,40 @@ struct SubscriptionState {
     requested_branch: Option<String>,
     lease: Option<DemandLease>,
     last_emitted: Option<SemanticStatus>,
+    git: Option<(Arc<GitWatch>, watch::Receiver<u64>)>,
 }
 
 impl SubscriptionState {
-    async fn sleep(&self, duration: Duration) -> bool {
+    async fn wait(&mut self, refresh_at: Option<Instant>) -> bool {
+        let timing = self.service.inner.timing;
+        let shutdown = self.service.inner.shutdown.clone();
+        let Some((git, changed)) = self.git.as_mut() else {
+            return false;
+        };
+        let poll_at = (!git.live()).then(|| Instant::now() + timing.context_poll_interval);
+        let wake_at = match (refresh_at, poll_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let deadline = async {
+            match wake_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
-            _ = self.service.inner.shutdown.cancelled() => false,
-            _ = tokio::time::sleep(duration) => true,
+            _ = shutdown.cancelled() => false,
+            () = deadline => true,
+            changed_ = changed.changed() => {
+                if changed_.is_err() {
+                    tokio::time::sleep(timing.context_poll_interval).await;
+                    return !shutdown.is_cancelled();
+                }
+                while let Ok(Ok(())) =
+                    tokio::time::timeout(timing.git_event_settle, changed.changed()).await
+                {}
+                !shutdown.is_cancelled()
+            }
         }
     }
 }
@@ -393,7 +661,7 @@ fn cache_key(checkout_id: &str, source: &CheckoutSourceContext) -> ChangeRequest
         })
         .unwrap_or_default();
     ChangeRequestCacheKey {
-        checkout_id: checkout_id.to_owned(),
+        scope: if remote.is_empty() { checkout_id.to_owned() } else { String::new() },
         branch: source.branch.local_branch.clone(),
         upstream_ref: source.branch.upstream_ref.clone().unwrap_or_default(),
         remote,
@@ -421,6 +689,7 @@ mod tests {
         source: Mutex<CheckoutSourceContext>,
         results: Mutex<VecDeque<Result<Option<ChangeRequestSummary>, ChangeRequestError>>>,
         resolves: AtomicUsize,
+        inspects: AtomicUsize,
     }
 
     impl FakeLookup {
@@ -432,6 +701,7 @@ mod tests {
                 source: Mutex::new(source),
                 results: Mutex::new(results.into_iter().collect()),
                 resolves: AtomicUsize::new(0),
+                inspects: AtomicUsize::new(0),
             })
         }
 
@@ -442,6 +712,10 @@ mod tests {
         fn resolve_count(&self) -> usize {
             self.resolves.load(Ordering::Acquire)
         }
+
+        fn inspect_count(&self) -> usize {
+            self.inspects.load(Ordering::Acquire)
+        }
     }
 
     #[async_trait]
@@ -450,6 +724,8 @@ mod tests {
             &self,
             _cwd: &Path,
         ) -> Result<CheckoutSourceContext, ChangeRequestError> {
+            self.inspects.fetch_add(1, Ordering::AcqRel);
+            tokio::task::yield_now().await;
             Ok(self.source.lock().unwrap().clone())
         }
 
@@ -517,6 +793,8 @@ mod tests {
             failure_initial_backoff: Duration::from_secs(1),
             failure_max_backoff: Duration::from_secs(2),
             context_poll_interval: Duration::from_millis(5),
+            default_branch_ttl: Duration::from_secs(60),
+            git_event_settle: Duration::from_millis(5),
         }
     }
 
@@ -545,6 +823,41 @@ mod tests {
         assert_eq!(first.unwrap().change_request.unwrap().number, 90);
         assert_eq!(second.unwrap().change_request.unwrap().number, 90);
         assert_eq!(lookup.resolve_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn subscribers_on_one_path_share_one_git_inspection() {
+        let lookup = FakeLookup::new(source("feature/status"), [Ok(Some(pull_request(90)))]);
+        let service = service(lookup.clone(), Timing::default());
+        let mut first = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        let mut second = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        let mut third = service.watch_checkout(PathBuf::from("/checkout"), identity());
+
+        let (first, second, third) = tokio::join!(first.next(), second.next(), third.next());
+
+        assert!(first.is_some() && second.is_some() && third.is_some());
+        assert_eq!(lookup.inspect_count(), 1);
+
+        let mut other = service.watch_checkout(PathBuf::from("/checkout/sub"), identity());
+        other.next().await.unwrap();
+        assert_eq!(lookup.inspect_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_subscriber_does_not_hold_up_its_path() {
+        let lookup = FakeLookup::new(source("feature/status"), [Ok(Some(pull_request(90)))]);
+        let service = service(lookup.clone(), Timing::default());
+        let mut stalled = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        assert!(futures::poll!(stalled.next()).is_pending());
+
+        let mut live = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        let status = tokio::time::timeout(Duration::from_secs(1), live.next())
+            .await
+            .expect("the live subscriber finishes the shared inspection")
+            .unwrap();
+
+        assert_eq!(status.change_request.unwrap().number, 90);
+        assert_eq!(lookup.inspect_count(), 1);
     }
 
     #[tokio::test]
@@ -656,6 +969,8 @@ mod tests {
             failure_initial_backoff: Duration::from_millis(1),
             failure_max_backoff: Duration::from_millis(1),
             context_poll_interval: Duration::from_millis(1),
+            default_branch_ttl: Duration::from_millis(1),
+            git_event_settle: Duration::from_millis(1),
         };
         let service = service(lookup.clone(), timing);
         let key = cache_key("checkout-1", &source);
@@ -699,7 +1014,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_last_subscriber_evicts_cache_and_stops_refresh_work() {
+    async fn dropping_last_subscriber_stops_refresh_work_and_a_stale_entry_goes() {
         let lookup = FakeLookup::new(
             source("feature/status"),
             [Ok(Some(pull_request(90))), Ok(Some(pull_request(91)))],
@@ -710,16 +1025,56 @@ mod tests {
         drop(stream);
 
         tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(lookup.resolve_count(), 1, "nobody watching: nothing asked");
 
-        assert_eq!(lookup.resolve_count(), 1);
-        assert!(service.inner.entries.lock().unwrap().is_empty());
-
-        // A later observer gets a fresh entry rather than reviving the
-        // abandoned snapshot retained by an inactive checkout.
         let mut renewed = service.watch_checkout(PathBuf::from("/checkout"), identity());
         let renewed_status = renewed.next().await.unwrap();
         assert_eq!(renewed_status.change_request.unwrap().number, 91);
         assert_eq!(lookup.resolve_count(), 2);
+        assert_eq!(service.inner.entries.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_watch_that_goes_and_comes_back_within_its_ttl_asks_nothing() {
+        let lookup = FakeLookup::new(source("feature/status"), [Ok(Some(pull_request(90)))]);
+        let service = service(lookup.clone(), Timing::default());
+        for _ in 0..20 {
+            let mut stream = service.watch_checkout(PathBuf::from("/checkout"), identity());
+            assert_eq!(stream.next().await.unwrap().change_request.unwrap().number, 90);
+        }
+        assert_eq!(lookup.resolve_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn checkouts_of_one_repository_and_branch_share_one_provider_query() {
+        let lookup = FakeLookup::new(source("feature/status"), [Ok(Some(pull_request(90)))]);
+        let service = service(lookup.clone(), Timing::default());
+        let other = CheckoutIdentity {
+            id: "checkout-2".into(),
+            root: PathBuf::from("/clone"),
+            git_dir: PathBuf::from("/clone/.git"),
+        };
+        let mut first = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        let first = first.next().await.unwrap();
+        let mut second = service.watch_checkout(PathBuf::from("/clone"), other);
+        let second = second.next().await.unwrap();
+        assert_eq!(lookup.resolve_count(), 1);
+        assert_eq!(second.change_request, first.change_request);
+        assert_eq!((first.checkout_id.as_str(), second.checkout_id.as_str()), ("checkout-1", "checkout-2"));
+    }
+
+    #[tokio::test]
+    async fn the_default_branch_is_asked_about_seldom() {
+        let lookup = FakeLookup::new(source("main"), [Ok(None), Ok(None)]);
+        let service = service(lookup.clone(), fast_timing());
+        let mut stream = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        assert_eq!(stream.next().await.unwrap().change_request, None);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), stream.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(lookup.resolve_count(), 1);
     }
 
     #[tokio::test]
@@ -732,5 +1087,121 @@ mod tests {
         service.shutdown();
 
         assert!(stream.next().await.is_none());
+    }
+
+    fn checkout_on_disk(branch: &str) -> (tempfile::TempDir, CheckoutIdentity) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let git_dir = root.join(".git");
+        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), format!("ref: refs/heads/{branch}\n")).unwrap();
+        std::fs::write(git_dir.join("config"), "[core]\n").unwrap();
+        let identity = CheckoutIdentity {
+            id: "checkout-1".into(),
+            root,
+            git_dir,
+        };
+        (dir, identity)
+    }
+
+    async fn until_watched(service: &CheckoutChangeRequests) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let live = service
+                    .inner
+                    .git_watches
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter_map(Weak::upgrade)
+                    .any(|git| git.live());
+                if live {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the git dir's watch goes live");
+    }
+
+    #[tokio::test]
+    async fn a_watched_checkout_runs_git_again_only_when_its_git_files_change() {
+        let (_dir, identity) = checkout_on_disk("feature/one");
+        let git_dir = identity.git_dir.clone();
+        let lookup = FakeLookup::new(
+            source("feature/one"),
+            [Ok(Some(pull_request(1))), Ok(Some(pull_request(2)))],
+        );
+        let timing = Timing {
+            with_change_request_ttl: Duration::from_secs(60),
+            without_change_request_ttl: Duration::from_secs(60),
+            git_event_settle: Duration::from_millis(20),
+            ..fast_timing()
+        };
+        let service = service(lookup.clone(), timing);
+        let mut stream = service.watch_checkout(identity.root.clone(), identity);
+        assert_eq!(stream.next().await.unwrap().branch, "feature/one");
+        until_watched(&service).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let inspected = lookup.inspect_count();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), stream.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            lookup.inspect_count(),
+            inspected,
+            "no Git while nothing changed"
+        );
+
+        std::fs::write(git_dir.join("index"), "staged").unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), stream.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            lookup.inspect_count(),
+            inspected,
+            "the index decides nothing here"
+        );
+
+        lookup.set_source(source("feature/two"));
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/feature/two\n").unwrap();
+        let switched = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("inspected again as HEAD changed")
+            .unwrap();
+        assert_eq!(switched.branch, "feature/two");
+        assert_eq!(switched.change_request.unwrap().number, 2);
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_repository_is_not_asked_again_on_a_timer() {
+        let (_dir, identity) = checkout_on_disk("feature/one");
+        let lookup = FakeLookup::new(
+            source("feature/one"),
+            [Err(ChangeRequestError::UnsupportedRepository)],
+        );
+        let timing = Timing {
+            failure_initial_backoff: Duration::from_millis(10),
+            failure_max_backoff: Duration::from_secs(60),
+            ..fast_timing()
+        };
+        let service = service(lookup.clone(), timing);
+        let mut stream = service.watch_checkout(identity.root.clone(), identity);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(status) = stream.next().await {
+                let _ = tx.send(status);
+            }
+        });
+        until_watched(&service).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(rx.try_recv().is_err());
+        assert_eq!(lookup.resolve_count(), 1);
     }
 }

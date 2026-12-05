@@ -1,7 +1,5 @@
 import Foundation
 
-/// A single-generation platform bridge. The Rust call owns the callback object;
-/// its back-reference is weak so releasing the call always closes native audio.
 @MainActor
 final class NativeVoiceMedia: VoiceMediaListener {
     weak var call: VoiceCall?
@@ -61,12 +59,10 @@ final class NativeVoiceMedia: VoiceMediaListener {
     }
 
     func muteLocally(_ muted: Bool) {
-        // UI mute never waits for the Rust control queue or the relay.
         guard !closed, activated else { return }
         try? peer.setMuted(muted)
     }
 
-    /// Proximity sensor state: the earpiece while the phone is at the ear.
     func setNearEar(_ near: Bool) {
         guard !closed else { return }
         peer.setNearEar(near)

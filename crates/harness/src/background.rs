@@ -1,33 +1,35 @@
-//! A runtime's background processes, shared between its driver and the host
-//! through [`crate::TurnControl`].
-//!
-//! The driver owns the list: it publishes the runtime's authoritative set
-//! (Claude's `background_tasks_changed` shells, Codex's commands that outlived
-//! their turn) and records where each one's output can be read. The host
-//! watches the list, reads output on request, and asks for a process to be
-//! stopped; the driver turns that into the agent's own stop request, and the
-//! process leaves the list when the agent reports it gone.
-
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use tokio::sync::{Notify, watch};
-use zeron_proto::{BackgroundTask, BackgroundTaskOutput};
+use zeron_proto::{BackgroundTask, BackgroundTaskOutput, WaitingKind, WaitingOn};
 
-/// Output kept per process the driver buffers itself (Codex output deltas),
-/// and read from the end of an output file at most.
 pub const OUTPUT_TAIL_BYTES: usize = 16 * 1024;
 
-/// Where a background process's output can be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputSource {
-    /// A file the agent writes the output to (Claude's task output files).
     File(PathBuf),
-    /// Output the driver received on the wire, kept as its last
-    /// [`OUTPUT_TAIL_BYTES`].
     Buffer { text: String, truncated: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkRefused {
+    NoWake,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MarkOutcome {
+    pub matched: Vec<String>,
+    pub unmatched: Vec<String>,
+}
+
+#[derive(Default)]
+struct Waits {
+    wakes: bool,
+    agents: Vec<WaitingOn>,
+    marked: HashSet<String>,
 }
 
 pub(crate) struct BackgroundWork {
@@ -35,6 +37,9 @@ pub(crate) struct BackgroundWork {
     outputs: Mutex<HashMap<String, OutputSource>>,
     stops: Mutex<VecDeque<String>>,
     stop_requested: Notify,
+    waits: Mutex<Waits>,
+    waiting: watch::Sender<Vec<WaitingOn>>,
+    woke: Notify,
 }
 
 impl Default for BackgroundWork {
@@ -44,6 +49,9 @@ impl Default for BackgroundWork {
             outputs: Mutex::default(),
             stops: Mutex::default(),
             stop_requested: Notify::new(),
+            waits: Mutex::default(),
+            waiting: watch::Sender::new(Vec::new()),
+            woke: Notify::new(),
         }
     }
 }
@@ -55,9 +63,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl BackgroundWork {
-    /// Driver: the runtime's whole set now. Output of a process that leaves
-    /// the list is dropped with it (output of one not yet listed — a
-    /// foreground command that may outlive its turn — is kept).
     pub fn set(&self, tasks: Vec<BackgroundTask>) {
         {
             let current = self.tasks.borrow();
@@ -76,22 +81,119 @@ impl BackgroundWork {
             *current = tasks;
             true
         });
+        {
+            let listed = self.tasks.borrow();
+            lock(&self.waits)
+                .marked
+                .retain(|id| listed.iter().any(|t| &t.id == id));
+        }
+        self.publish_waiting();
     }
 
     pub fn watch(&self) -> watch::Receiver<Vec<BackgroundTask>> {
         self.tasks.subscribe()
     }
 
+    pub fn set_wakes(&self, wakes: bool) {
+        lock(&self.waits).wakes = wakes;
+        self.publish_waiting();
+    }
+
+    pub fn set_agents(&self, agents: Vec<WaitingOn>) {
+        lock(&self.waits).agents = agents;
+        self.publish_waiting();
+    }
+
+    pub fn mark(&self, ids: &[String], waiting: bool) -> Result<MarkOutcome, MarkRefused> {
+        let mut outcome = MarkOutcome::default();
+        {
+            let listed = self.tasks.borrow();
+            let mut waits = lock(&self.waits);
+            if !waits.wakes {
+                return Err(MarkRefused::NoWake);
+            }
+            for id in ids {
+                let id = id.trim();
+                if id.is_empty() || outcome.matched.iter().chain(&outcome.unmatched).any(|seen| seen == id) {
+                    continue;
+                }
+                if listed.iter().any(|t| t.id == id) {
+                    if waiting {
+                        waits.marked.insert(id.to_owned());
+                    } else {
+                        waits.marked.remove(id);
+                    }
+                    outcome.matched.push(id.to_owned());
+                } else {
+                    outcome.unmatched.push(id.to_owned());
+                }
+            }
+        }
+        self.publish_waiting();
+        Ok(outcome)
+    }
+
+    pub fn clear_marks(&self) {
+        lock(&self.waits).marked.clear();
+        self.publish_waiting();
+    }
+
+    pub fn watch_waiting(&self) -> watch::Receiver<Vec<WaitingOn>> {
+        self.waiting.subscribe()
+    }
+
+    pub fn note_wake(&self) {
+        self.woke.notify_one();
+    }
+
+    pub async fn woke(&self) {
+        self.woke.notified().await;
+    }
+
+    fn publish_waiting(&self) {
+        let now: Vec<WaitingOn> = {
+            let listed = self.tasks.borrow();
+            let waits = lock(&self.waits);
+            if !waits.wakes {
+                Vec::new()
+            } else {
+                waits
+                    .agents
+                    .iter()
+                    .cloned()
+                    .chain(
+                        listed
+                            .iter()
+                            .filter(|t| waits.marked.contains(&t.id))
+                            .map(|t| {
+                                let label = t
+                                    .description
+                                    .clone()
+                                    .filter(|d| !d.trim().is_empty())
+                                    .unwrap_or_else(|| t.command.clone());
+                                WaitingOn::runtime(t.id.clone(), WaitingKind::Process, label)
+                            }),
+                    )
+                    .collect()
+            }
+        };
+        self.waiting.send_if_modified(|current| {
+            if *current == now {
+                return false;
+            }
+            *current = now;
+            true
+        });
+    }
+
     pub fn set_output(&self, id: &str, source: OutputSource) {
         lock(&self.outputs).insert(id.to_owned(), source);
     }
 
-    /// Driver: `id` ended without ever being listed.
     pub fn clear_output(&self, id: &str) {
         lock(&self.outputs).remove(id);
     }
 
-    /// Driver: output the wire delivered for `id`, kept as its tail.
     pub fn append_output(&self, id: &str, chunk: &str) {
         let mut outputs = lock(&self.outputs);
         let source = outputs
@@ -110,8 +212,6 @@ impl BackgroundWork {
         }
     }
 
-    /// Host: the output of a listed process, or `None` when it is not listed.
-    /// Reads a file source from disk: call it off the async runtime.
     pub fn output(&self, id: &str) -> Option<BackgroundTaskOutput> {
         if !self.tasks.borrow().iter().any(|t| t.id == id) {
             return None;
@@ -133,7 +233,6 @@ impl BackgroundWork {
         })
     }
 
-    /// Host: ask the driver to stop `id`. False when it is not listed.
     pub fn request_stop(&self, id: &str) -> bool {
         if !self.tasks.borrow().iter().any(|t| t.id == id) {
             return false;
@@ -143,11 +242,8 @@ impl BackgroundWork {
         true
     }
 
-    /// Driver: the next process the host asked to stop.
     pub async fn stop_requested(&self) -> String {
         loop {
-            // Registered before the queue is checked, so a request that
-            // lands in between still wakes this wait.
             let notified = self.stop_requested.notified();
             if let Some(id) = lock(&self.stops).pop_front() {
                 return id;
@@ -164,8 +260,6 @@ fn ceil_char_boundary(text: &str, mut at: usize) -> usize {
     at
 }
 
-/// The last `max` bytes of `path`, from the first whole line inside them,
-/// and whether anything before was cut.
 fn read_tail(path: &std::path::Path, max: usize) -> std::io::Result<(String, bool)> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -182,9 +276,6 @@ fn read_tail(path: &std::path::Path, max: usize) -> std::io::Result<(String, boo
     Ok((text, start > 0))
 }
 
-/// Output as it reads on a terminal, without the terminal: escape sequences
-/// dropped, carriage-return rewrites (progress bars) collapsed to what the
-/// line finally said, and no trailing blank lines.
 pub fn plain_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut line = String::new();
@@ -192,7 +283,6 @@ pub fn plain_text(raw: &str) -> String {
     while let Some(c) = chars.next() {
         match c {
             '\u{1b}' => match chars.next() {
-                // CSI: parameters and intermediates up to a final byte.
                 Some('[') => {
                     for c in chars.by_ref() {
                         if ('@'..='~').contains(&c) {
@@ -200,7 +290,6 @@ pub fn plain_text(raw: &str) -> String {
                         }
                     }
                 }
-                // OSC: up to BEL or ST.
                 Some(']') => {
                     while let Some(c) = chars.next() {
                         if c == '\u{7}' || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
@@ -290,6 +379,56 @@ mod tests {
         assert!(work.request_stop("a"));
         work.set(Vec::new());
         assert!(work.output("a").is_none(), "gone with the process");
+    }
+
+    fn agent(id: &str) -> WaitingOn {
+        WaitingOn::runtime(id, WaitingKind::Agent, format!("agent {id}"))
+    }
+
+    #[test]
+    fn nothing_is_waited_on_where_the_runtime_never_wakes_its_agent() {
+        let work = BackgroundWork::default();
+        work.set(vec![task("a")]);
+        work.set_agents(vec![agent("x")]);
+        assert_eq!(work.mark(&["a".into()], true), Err(MarkRefused::NoWake));
+        assert!(work.watch_waiting().borrow().is_empty());
+    }
+
+    #[test]
+    fn agents_always_count_and_processes_only_once_marked() {
+        let work = BackgroundWork::default();
+        work.set_wakes(true);
+        work.set(vec![task("dev"), task("tests")]);
+        let waiting = work.watch_waiting();
+        assert!(waiting.borrow().is_empty(), "a process left running is no wait");
+        work.set_agents(vec![agent("x")]);
+        let outcome = work.mark(&["tests".into(), "gone".into(), "tests".into()], true).unwrap();
+        assert_eq!(outcome, MarkOutcome { matched: vec!["tests".into()], unmatched: vec!["gone".into()] });
+        let ids: Vec<String> = waiting.borrow().iter().map(|w| w.id.clone()).collect();
+        assert_eq!(ids, ["x", "tests"]);
+        assert_eq!(waiting.borrow()[1].label, "run tests");
+        work.set(vec![task("dev")]);
+        work.set(vec![task("dev"), task("tests")]);
+        let ids: Vec<String> = waiting.borrow().iter().map(|w| w.id.clone()).collect();
+        assert_eq!(ids, ["x"]);
+        work.mark(&["dev".into()], true).unwrap();
+        work.mark(&["dev".into()], false).unwrap();
+        work.mark(&["tests".into()], true).unwrap();
+        work.clear_marks();
+        let ids: Vec<String> = waiting.borrow().iter().map(|w| w.id.clone()).collect();
+        assert_eq!(ids, ["x"]);
+        work.set_agents(Vec::new());
+        assert!(waiting.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_wake_reaches_the_host() {
+        let work = std::sync::Arc::new(BackgroundWork::default());
+        let host = work.clone();
+        let waiter = tokio::spawn(async move { host.woke().await });
+        tokio::task::yield_now().await;
+        work.note_wake();
+        waiter.await.unwrap();
     }
 
     #[tokio::test]

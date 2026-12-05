@@ -1,5 +1,3 @@
-//! Opt-in production engine + Cursor SDK checks. Uses real account quota.
-//! ZERON_CURSOR_STATE_DIR=$(mktemp -d) cargo test -p zeron-engine --test cursor_live -- --ignored --nocapture --test-threads=1
 use std::{sync::Arc, time::Duration};
 use zeron_doc::{
     MessagePart, MessageRole, MessageStatus, SessionCommandPayload, SessionMessageEntry,
@@ -84,11 +82,15 @@ fn start(core: &EngineCore, cwd: &std::path::Path, prompt: String) {
                     auto_approve: true,
                     access: Default::default(),
                     plan: false,
+                    code_mode: false,
+                    zeron_mcp_only: false,
                     attachments: vec![],
                     worktree: None,
                     resume: None,
                     env: Default::default(),
                     extra_mcp: Vec::new(),
+                    system_instructions: None,
+                    disable_native_subagents: false,
                 },
             },
         )

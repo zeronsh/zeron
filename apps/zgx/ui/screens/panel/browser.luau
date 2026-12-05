@@ -1,26 +1,4 @@
--- A browser tab: a web page beside the chat, as Zeron's right panel has it
--- (crates/ui/src/browser: the address bar, back and forward, reload, open
--- in the default browser), and the way a page's parts become attachments:
--- annotation mode (the bar's cursor, ⌘⇧I) runs a picker in the page
--- (screens/panel/annotate_script); pointing at an element rings it, a click
--- picks it, a drag over the page picks a region, Shift adds more, Escape
--- leaves (as do the bar's cursor and ⌘⇧I again, another page, another tab,
--- and the 24th pick). Each pick is a chip in the composer at once
--- (ds/composer_cargo's annotation chip: the annotate glyph and the
--- element's words, its markup in the card under the pointer) and a mark on
--- the page with the same glyph until its chip leaves; the chip under the
--- pointer lights its mark. A session that picked something hands the
--- keyboard to the composer, after the chips, to say what to do with them
--- (the shipping app's flow: no note of its own over the page).
---
--- The page lives in the host by the tab's id (ui.web), so switching tabs,
--- sessions or a reload shows it as it was, history and all; its address
--- rides with the tab (screens/panel/state), so a tab made again from a
--- saved panel loads where it left off.
---
---   Browser.Browser { key, tab, project, session, open_url }
---   Browser.title(tab)        the page's title, else its host
---   Browser.close(tab)        the tab's page let go
+-- A browser tab: a web page beside the chat, as Zeron's right panel has it (crates/ui/src/browser: the address bar, back and forward, reload, open in the default
 
 local ds = require("@ds")
 local Icon = require("@ds/icon")
@@ -37,8 +15,6 @@ local Suggest = require("@app/screens/panel/browser_suggest")
 local ContextMenu = require("@ds/context_menu")
 local SCRIPT = require("@app/screens/panel/annotate_script")
 local FIND_SCRIPT = require("@app/screens/panel/find_script")
--- The composer's cargo (screens/chat/shared), if the chat page is here (a
--- fixture mounts the panel alone).
 local shared: any = nil
 do
 	local ok, found = pcall(function(): any
@@ -48,9 +24,6 @@ do
 		shared = found
 	end
 end
--- The pages' cookie profile, one per account (browser_data.profile; nil
--- while the launch reads the Keychain), followed: the tab is made again
--- for another account.
 local function profile_name(): string?
 	return data.profile()
 end
@@ -59,75 +32,42 @@ type Tab = state.Tab
 
 local M = {}
 
--- Each tab's page title as it reports it, by tab id (for the strip).
 local titles = ui.state("panel_browser_titles", {} :: { [string]: string })
--- Whether a tab is in annotation mode, by tab id.
 local annotating = ui.state("panel_browser_annotating", {} :: { [string]: boolean })
--- Each tab's downloads, in the order they came: the file's name, how far
--- it is ("asking": the save dialog is up; "saving", "saved", "failed"),
--- where it went, why it failed.
 export type Download = { id: string, name: string, phase: string, received: number?, total: number?, path: string?, why: string? }
 local downloads = ui.state("panel_browser_downloads", {} :: { [string]: { Download } })
 local download_seq = 0
 
--- Tabs whose page has marks on it (picks numbered there), by tab id.
 local marked = ui.state("panel_browser_marked", {} :: { [string]: boolean })
--- Picks made in each tab's annotation session so far (the cap's count).
 local session_picks = ui.state("panel_browser_session_picks", {} :: { [string]: number })
--- Tabs whose empty address field has had the keyboard once (not again on a
--- reload).
 local focused_once = ui.state("panel_browser_focused", {} :: { [string]: boolean })
--- The pages, by tab id (the host keeps them; this is a lookup saver).
 local webs: { [string]: any } = {}
--- Each tab's pick's nonce (what its page's picker posts with), by tab id:
--- kept, so a reload mid-pick goes on hearing the page.
 local nonces = ui.state("panel_browser_nonces", {} :: { [string]: number })
--- Each tab's last pick's chip, by tab id.
 local last_chips = ui.state("panel_browser_last_chip", {} :: { [string]: string })
--- The find bar's field at its widest, and the room its count takes in it
--- (the editor's: ds/code_editor FIND_FIELD and FIND_TALLY).
 local FIND_FIELD, FIND_TALLY = 360, 96
--- Most picks one mode takes (a page's own script answers; it could
--- otherwise stream chips in without a click).
 local MOST_PICKS = 24
 
--- The bar's own ⋯, drawn to sit with refresh and the cursor (a 16-point
--- square, ink across ~15 of its 24 units): the design system's dots draw
--- at 2 points beside their 1.5 strokes; these are of the strokes' weight.
 local DOTS = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="5.25" cy="12" r="1.75"/><circle cx="12" cy="12" r="1.75"/><circle cx="18.75" cy="12" r="1.75"/></svg>'
 local GLYPH = require("@ds/icon_button").glyph_size("md")
 local function glyph(svg: string): Node
 	return ui.svg { src = `code:{svg}`, w = GLYPH, h = GLYPH, shrink = 0, aria_hidden = true, tint = "currentColor" }
 end
 
--- The address field's corner: a small field's pill, half its 28 height
--- (the suggestions' bottom corners match it).
 local FIELD_CORNER = 14
 
--- What a page last posted (a look, for devtools and tests).
 local heard = ui.state("panel_browser_heard", nil :: any)
 
--- The browser tab showing now, for the app's ⌘⇧I.
--- The browser tab showing now, for the app's keys (the shipping app's
--- Browser context: ⌘L the address, ⌘T a new tab, ⌘⇧R reload, ⌘⇧I
--- annotate; nothing when no browser tab shows). ⌘[ and ⌘] are the
--- router's here; back and forward are the bar's and WebKit's swipe.
 type Showing = {
 	id: string,
 	toggle: () -> (),
 	focus_address: () -> (),
 	reload: () -> (),
 	new_tab: () -> (),
-	-- Zoom in (1), out (-1) or back to the site's default (0).
 	zoom: (by: number) -> (),
-	-- The page (or its bar) has the keyboard: the zoom keys are the page's
-	-- then, else whatever has it (an image's zoom in the lightbox).
 	keyboard: () -> boolean,
 }
 local showing: Showing? = nil
 
--- Each on its key now, as Settings → Shortcuts binds it (screens/shell/keys
--- lists these four), else its own.
 local shell_keys: any = (function()
 	local ok, k = pcall(require, "@app/screens/shell/keys")
 	return if ok and type(k) == "table" and k.key then k else nil
@@ -150,15 +90,12 @@ local function command(id: string, title: string, menu: string, key: string, act
 		end,
 	}
 end
--- (A command's title is a string, read once as it's made.)
 command("panel.annotate", ui.t("panel.browser.command.annotate"):get(), "View", "cmd+shift+i", function(s)
 	s.toggle()
 end)
 command("panel.new_browser_tab", ui.t("panel.browser.command.new_tab"):get(), "File", "cmd+t", function(s)
 	s.new_tab()
 end)
--- (A palette open over the page takes ⌘L, as its own: New project's folder
--- path to edit.)
 local CommandPalette = require("@ds/command_palette")
 ui.command {
 	id = "panel.focus_address",
@@ -178,9 +115,6 @@ ui.command {
 command("panel.reload_page", ui.t("panel.browser.command.reload"):get(), "View", "cmd+shift+r", function(s)
 	s.reload()
 end)
--- ⌘+ ⌘− ⌘0, the page's while it has the keyboard (each site keeps its
--- own: browser_data), else the window's, as before. (Binding them takes
--- zgx's own window-zoom items out of the View menu: these stand in.)
 local function zoom_window(by: number)
 	local ok = pcall(function()
 		if not ui.window.zoomable:peek() then
@@ -212,24 +146,16 @@ zoom_command("panel.zoom_in", ui.t("panel.browser.command.zoom_in"):get(), "cmd+
 zoom_command("panel.zoom_out", ui.t("panel.browser.command.zoom_out"):get(), "cmd+-", -1)
 zoom_command("panel.zoom_reset", ui.t("panel.browser.command.zoom_reset"):get(), "cmd+0", 0)
 
--- Each tab's page icon (a file the host fetched: src/favicons.rs), by tab
--- id, for the strip.
 local icons = ui.state("panel_browser_icons", {} :: { [string]: string })
--- The icon a page names, else the site's /favicon.ico.
 local ICON_JS = "(() => { const link = document.querySelector('link[rel~=\"icon\"]'); return link ? link.href : new URL('/favicon.ico', location.href).href; })()"
 
 function M.icon(tab: Tab): string?
 	return icons:get()[tab.id]
 end
 
--- Which tabs have their find bar open (the app's ⌘F while the tab has the
--- keyboard, and the bar's own field, count, arrows and close).
 local finding = ui.state("panel_browser_finding", {} :: { [string]: boolean })
--- A bump that hands the open bar's field the keyboard (⌘F again).
 local find_focus = ui.state("panel_browser_find_focus", 0)
 
--- Whether the tab has the keyboard of its own (its page, or its find bar):
--- the panel's own focus tracking doesn't see into a native page.
 function M.has_keyboard(tab: Tab): boolean
 	local web = webs[tab.id]
 	local ok, focused = pcall(function(): any
@@ -245,8 +171,6 @@ function M.open_find(tab: Tab)
 	find_focus:add(1)
 end
 
--- Settings → Browser: its History page ("history"), else Browsing. (The
--- shell's, when it's here: a fixture mounts the panel alone.)
 function M.open_settings(page: string?)
 	pcall(function()
 		local route: any = (require :: any)("@app/screens/shell/route")
@@ -283,8 +207,6 @@ function M.close(tab: Tab)
 	marked:set_key(tab.id, nil)
 end
 
--- A prop's value now: a function's answer, a state's value (tracked), or
--- the value itself (as screens/panel reads them).
 local function read(v: any): any
 	local t = type(v)
 	if t == "function" then
@@ -300,12 +222,10 @@ local function read(v: any): any
 	return v
 end
 
--- A JavaScript string literal.
 local function js_string(v: string): string
 	return `"{string.gsub(string.gsub(string.gsub(v, "\\", "\\\\"), '"', '\\"'), "\n", "\\n")}"`
 end
 
--- A JavaScript literal for a flat table of strings, numbers and booleans.
 local function js(value: { [string]: any }): string
 	local parts = {}
 	for k, v in value do
@@ -324,8 +244,6 @@ local function js(value: { [string]: any }): string
 	return `\{{table.concat(parts, ",")}}`
 end
 
--- The design system's look, for the page's overlay: a colour token's value
--- when it is a plain colour (the script keeps its own where one isn't).
 local function page_theme(): { [string]: any }
 	local function colour(name: string): string?
 		local v = ui.theme.get(name)
@@ -344,8 +262,6 @@ local function page_theme(): { [string]: any }
 	}
 end
 
--- The picker's look and words: the design system's colours, and its hint
--- in the locale shown.
 local function annotate_theme(): { [string]: any }
 	local t = page_theme()
 	t.hint = ui.t("panel.browser.annotate_page.hint"):get()
@@ -357,13 +273,8 @@ end
 
 export type Props = { key: string, tab: string, project: any?, session: any?, open_url: ((url: string) -> ())?, profile: string?, [any]: any }
 
--- Which cookie profile each tab's page was made with, by tab id (kept over
--- a reload, as the host keeps the page): a page made for another account
--- is let go and made again.
 local made_for = ui.state("panel_browser_profile", {} :: { [string]: string })
 
--- The page for a tab, made with the profile it's for (and the browser's
--- settings: whether it may be inspected).
 local function page_for(id: string, profile: string): any
 	local was = made_for:peek()[id]
 	local web = webs[id]
@@ -390,9 +301,6 @@ local function page_for(id: string, profile: string): any
 	return web
 end
 
--- What a page that turned out to be a file says (WebKit stops a load it
--- can't show: a download, a zip), as the shipping app's "This file can't
--- be previewed here".
 local function is_file_error(e: any): boolean
 	if type(e) ~= "string" then
 		return false
@@ -404,8 +312,6 @@ local function is_file_error(e: any): boolean
 end
 
 local Page: (props: any) -> Node
--- The tab, once it's known whose sign-ins its pages keep (not while the
--- launch reads the Keychain), made again for another account.
 M.Browser = ui.component(function(props: Props): Node
 	return ui.presence(profile_name, function(profile: string): Node
 		local with = table.clone(props) :: any
@@ -423,20 +329,28 @@ Page = ui.component(function(props: Props): Node
 	end
 	local t0 = tab()
 	local web = page_for(id, profile)
-	-- What the field says: the page's address, or what's being typed.
 	local address = ui.use_state(if t0 and t0.url then t0.url else "")
-	-- The address the field last showed of the page's, so typing over it
-	-- is told from the page moving on.
 	local last_url: string = address:peek()
-	-- An address that couldn't be taken, and why.
 	local problem = ui.use_state(nil :: string?)
-	-- Annotation mode, as the bar's toggle shows it.
 	local mode = ui.use_state(annotating:peek()[id] == true)
 
-	-- Made with an address and no page yet (a saved tab, a link opened):
-	-- the page loads. (A reload finds the page where it was: nothing moves.)
-	-- A new tab with a home page set opens on it (once: the start page is
-	-- the way back to the project's previews when it's left).
+	local committed = ui.use_state(false)
+	local crashed = ui.use_state(false)
+	local dismissed = ui.use_state(false)
+	local function failed(): boolean
+		if not has_page(web) or web.error == nil or dismissed:get() then
+			return false
+		end
+		return crashed:get() or not committed:get()
+	end
+	local function dismiss(): boolean
+		if not failed() then
+			return false
+		end
+		dismissed:set(true)
+		return true
+	end
+
 	if t0 and t0.url and not has_page(web) then
 		local url = t0.url
 		ui.after(0, function()
@@ -444,10 +358,6 @@ Page = ui.component(function(props: Props): Node
 		end)
 	end
 
-	-- What was typed and taken: the field keeps it until the page answers
-	-- (set to the address at once, the field would commit again on blur,
-	-- as changed). Words that don't read as an address search them, on the
-	-- engine Settings → Browser chooses.
 	local submitted: string? = nil
 	local function navigate(text: string)
 		local url, err = api.resolve(text, data.engine_url())
@@ -462,8 +372,6 @@ Page = ui.component(function(props: Props): Node
 		web:load(url)
 	end
 
-	-- Each site's zoom (⌘+ ⌘− ⌘0, the bar's percentage, Settings' default),
-	-- put on the page as it reaches the site.
 	local function site(): string?
 		local u = web.url
 		return if type(u) == "string" then api.host_of(u) else nil
@@ -471,7 +379,6 @@ Page = ui.component(function(props: Props): Node
 	local function zoom_now(): number
 		return data.zoom_of(site())
 	end
-	-- (A page starts at 100%: only a zoom off it goes on.)
 	local shown_zoom: number = 1
 	ui.effect(function()
 		local z = zoom_now()
@@ -491,8 +398,6 @@ Page = ui.component(function(props: Props): Node
 		data.set_zoom(host, z)
 	end
 
-	-- History: each page reached, kept for its account (and its title, once
-	-- the page says it).
 	local function record(url: string?)
 		if type(url) == "string" and has_page(web) and not web.error then
 			local t = web.title
@@ -503,17 +408,12 @@ Page = ui.component(function(props: Props): Node
 		local t = web.title
 		local u = web.url
 		if type(t) == "string" and t ~= "" and type(u) == "string" then
-			-- (Peeks only: the effect follows the page alone.)
 			data.retitle(profile, u, t)
 		end
 	end)
 
-	-- The address bar's suggestions (made with the bar, below): told when
-	-- the field's words are the page's, not typed.
 	local suggestions: any = nil
 
-	-- The page moving on: the field follows (unless something else is being
-	-- typed), the tab keeps the address.
 	ui.effect(function()
 		local u = web.url
 		if type(u) ~= "string" or u == "" or u == "about:blank" then
@@ -529,9 +429,6 @@ Page = ui.component(function(props: Props): Node
 		submitted = nil
 		last_url = u
 		state.set_url(key, id, u)
-		-- (On the address, not the load's end: a page's own moves, which
-		-- finish nothing, are visits too. The title follows as it comes.
-		-- After, so the page's title and error it reads aren't followed here.)
 		ui.after(0, function()
 			record(u)
 		end)
@@ -545,7 +442,6 @@ Page = ui.component(function(props: Props): Node
 		end
 	end)
 
-	-- Annotation mode: the picker into the page, and out again.
 	local function stop_annotating()
 		web:run("window.__zeronAnnotator && window.__zeronAnnotator.stop();")
 		if annotating:peek()[id] then
@@ -556,7 +452,7 @@ Page = ui.component(function(props: Props): Node
 		end
 	end
 	local function start_annotating()
-		if not has_page(web) or web.error then
+		if not has_page(web) or failed() then
 			if mode:peek() then
 				mode:set(false)
 			end
@@ -610,13 +506,10 @@ Page = ui.component(function(props: Props): Node
 		if showing and showing.id == id then
 			showing = nil
 		end
-		-- (Hidden for another tab, or closed: no session goes on unseen.)
 		if annotating:peek()[id] then
 			stop_annotating()
 		end
 	end)
-	-- Another tab of the panel showing (or this one closing): annotating
-	-- stops, as the shipping app's does when its browser hides.
 	ui.effect(function()
 		local s = state.of(key)
 		if s.active ~= id and annotating:peek()[id] then
@@ -626,9 +519,6 @@ Page = ui.component(function(props: Props): Node
 
 	local on_state: (ended: string) -> ()
 	local take_download: (d: any) -> ()
-	-- A pick, as the page posts it: a chip, and the mark numbered as the
-	-- chip is (the number it rides the prompt by; the mark shows the
-	-- annotate glyph, as the chip does).
 	local function on_pick(pick: { [string]: any })
 		local made = session_picks:peek()[id] or 0
 		if not shared or made >= MOST_PICKS then
@@ -637,28 +527,19 @@ Page = ui.component(function(props: Props): Node
 		made += 1
 		session_picks:set_key(id, made)
 		local marker = if type(pick.marker) == "number" then pick.marker else nil
-		-- (Numbered on the page before the chip is there: the marks follow
-		-- the chips, and an unnumbered one would be let go.)
 		if marker then
 			web:run(`window.__zeronAnnotator && window.__zeronAnnotator.label({marker}, {shared.next_annotation()});`)
 			marked:set_key(id, true)
 		end
 		local chip_id = shared.attach_annotation(pick, { tab = id, marker = marker })
 		last_chips:set_key(id, chip_id)
-		-- The most one session takes: it ends there, as the shipping app's
-		-- (the page's picker stops; its "cancelled" finds the mode ended).
 		if made >= MOST_PICKS then
 			web:run("window.__zeronAnnotator && window.__zeronAnnotator.stop();")
 			on_state("done")
 		end
 	end
-	-- The session over (a pick without Shift, Escape, the cap): the mode
-	-- off and, if it picked anything, the keyboard to the composer, after
-	-- the chips, to write about them (the shipping app's; no note of its
-	-- own over the page).
 	on_state = function(_ended: string)
 		annotating:set_key(id, nil)
-		-- (Its nonce forgotten: what the page might still post is no pick.)
 		nonces:set_key(id, nil)
 		if mode:peek() then
 			mode:set(false)
@@ -672,10 +553,6 @@ Page = ui.component(function(props: Props): Node
 		end
 	end
 
-	-- The marks follow the chips: one whose chip left the draft goes, and
-	-- the rest take the chips' numbers as they close up (shared.renumber).
-	-- The page is told each kept mark's number then and now; what it was
-	-- last told is kept by chip, here.
 	local told: { [string]: number } = {}
 	local synced: string? = nil
 	ui.effect(function()
@@ -692,9 +569,6 @@ Page = ui.component(function(props: Props): Node
 			end
 		end
 		local now = table.concat(pairs_, ",")
-		-- (The first time too, on a page with marks: chips sent or let go
-		-- while the tab wasn't showing take their marks with them as it
-		-- shows.)
 		if now ~= synced and (synced ~= nil or marked:peek()[id]) then
 			web:run(`window.__zeronAnnotator && window.__zeronAnnotator.sync([{now}]);`)
 			if now == "" and marked:peek()[id] then
@@ -702,7 +576,6 @@ Page = ui.component(function(props: Props): Node
 			end
 		end
 		told = now_told
-		-- (Said as now: the next change is told from these.)
 		local same: { string } = {}
 		for _, item in shared.cargo:peek() do
 			if item.kind == "annotation" and item.tab == id and item.index then
@@ -712,8 +585,6 @@ Page = ui.component(function(props: Props): Node
 		synced = table.concat(same, ",")
 	end)
 
-	-- The chip under the pointer in the composer: its mark firms on the
-	-- page (and comes into view), the others as they were.
 	local lit: number? = nil
 	ui.effect(function()
 		local over = Cargo.hovered:get()
@@ -731,10 +602,6 @@ Page = ui.component(function(props: Props): Node
 		end
 	end)
 
-	-- The page loaded again (reloaded, or come back to): the picks' marks
-	-- are put back, by their selectors (else where their boxes were).
-	-- The page's icon: what it names (else /favicon.ico), fetched by the
-	-- host to a file the strip shows. A page without one keeps the globe.
 	local function find_icon()
 		web:eval(ICON_JS, function(value: any, err: string?)
 			if err or type(value) ~= "string" or not api.allowed(value) then
@@ -748,7 +615,6 @@ Page = ui.component(function(props: Props): Node
 				if icons:peek()[id] ~= now then
 					icons:set_key(id, now)
 				end
-				-- (History shows it beside the visit.)
 				local u = web.url
 				if now and type(u) == "string" then
 					data.set_icon(profile, u, now)
@@ -757,7 +623,6 @@ Page = ui.component(function(props: Props): Node
 		end)
 	end
 
-	-- Two addresses of one page (its fragment aside).
 	local function same_page(a: string?, b: any): boolean
 		if type(a) ~= "string" or type(b) ~= "string" then
 			return false
@@ -771,8 +636,6 @@ Page = ui.component(function(props: Props): Node
 		local items = {}
 		for _, item in shared.cargo:peek() do
 			local a = item.annotation
-			-- (Only this page's, by their selectors: a box was where it was
-			-- in the viewport then, not where it is in the page now.)
 			if item.kind == "annotation" and item.tab == id and item.index and a and same_page(a.url, web.url) then
 				table.insert(items, `\{n:{item.index},selector:{js_string(a.selector)},rect:[]}`)
 			end
@@ -791,13 +654,10 @@ Page = ui.component(function(props: Props): Node
 		return has_page(web)
 	end
 
-	-- The site's zoom is off the default (its percentage shows in the field).
 	local function zoomed(): boolean
 		return has_page(web) and math.abs(zoom_now() - data.default_zoom:get()) > 0.001
 	end
 
-	-- The page's other actions, under ⋯: zoom, find, the address copied,
-	-- the inspector, the browser's settings.
 	local menu_open = ui.use_state(false)
 	local more_menu = ContextMenu {
 		open = menu_open,
@@ -805,7 +665,6 @@ Page = ui.component(function(props: Props): Node
 		shrink = 0,
 		items = function(): { any }
 			local page = can_leave()
-			-- Greyed with no page, without a reason under each: the empty tab says it.
 			local no_page = not page
 			local entries: { any } = {
 				{ heading = ui.t("panel.browser.menu.zoom", { level = data.percent(zoom_now()) }):get() },
@@ -863,9 +722,6 @@ Page = ui.component(function(props: Props): Node
 		},
 	}
 
-	-- The address bar's suggestions (browser_suggest): where Enter could go
-	-- as you type, the likeliest site finished in the field. The project's
-	-- dev servers are the start page's (`services`, made further down).
 	local preview_list: () -> { any } = function(): { any }
 		return {}
 	end
@@ -885,7 +741,6 @@ Page = ui.component(function(props: Props): Node
 		end,
 	}
 
-	-- The address field, in a box the suggestions hang from (as wide).
 	local field_row = ui.row {
 		ref = field_box,
 		grow = 1,
@@ -905,21 +760,17 @@ Page = ui.component(function(props: Props): Node
 			grow = 1,
 			role = "combobox",
 			expanded = suggestions.open,
-			-- (Open, the field and its suggestions are one shape.)
 			joined = suggestions.open,
 			active_descendant = suggestions.descendant,
 			on_focus_change = suggestions.on_focus_change,
 			trailing = ui.row {
 				items = "center",
 				gap = "$space.1",
-				-- The site's zoom, while it's off the default: its percentage,
-				-- which puts it back.
 				ui.show(zoomed, ui.button {
 					id = `panel-browser-zoom-{id}`,
 					label = function(): string
 						return ui.t("panel.browser.zoom.reset_to", { level = data.percent(zoom_now()) }):get()
 					end,
-					-- (A string, read as it's built, as the bar's other tooltips.)
 					-- zgx-lint: allow(untracked-get)
 					tooltip = ui.t("panel.browser.zoom.reset"):get(),
 					h = 20,
@@ -950,17 +801,11 @@ Page = ui.component(function(props: Props): Node
 					end,
 					size = 12,
 					tone = "neutral",
-					-- (A string, read as it's built: the ring says it with its
-					-- progress.)
 					-- zgx-lint: allow(untracked-get)
 					label = ui.t("common.loading"):get(),
 				}),
 			},
-			-- (Enter goes, here: zgx's commit comes on leaving the field too,
-			-- once the page's address has replaced what was typed, and that
-			-- would load the page again.)
 			on_key = function(e: any): boolean?
-				-- (The list's keys first, while it's out.)
 				if suggestions.keys(e) then
 					return true
 				end
@@ -969,7 +814,9 @@ Page = ui.component(function(props: Props): Node
 					return true
 				end
 				if e.key == "Escape" then
-					-- (Back to the page's address, as a browser's.)
+					if address:peek() == last_url and dismiss() then
+						return true
+					end
 					suggestions.quiet(last_url)
 					address:set(last_url)
 					problem:set(nil)
@@ -980,11 +827,6 @@ Page = ui.component(function(props: Props): Node
 		},
 	}
 
-	-- The bar: back, forward and reload (stop while loading), the address,
-	-- annotate, and the rest under ⋯ (open in the default browser among it).
-	-- (Three Tab stops: the history pair, the address, the page's controls;
-	-- each pair or trio a toolbar of its own, so the arrows move within it
-	-- and the field keeps its own arrows for the caret.)
 	local bar = ui.row {
 		id = `panel-browser-bar-{id}`,
 		label = ui.t("panel.browser.bar"),
@@ -1024,7 +866,6 @@ Page = ui.component(function(props: Props): Node
 				web:forward()
 			end,
 		},
-		-- Reload beside them (Stop while it loads), as a browser has it.
 		ui.show(loading, IconButton {
 			icon = "stop",
 			label = ui.t("panel.browser.stop"),
@@ -1057,14 +898,13 @@ Page = ui.component(function(props: Props): Node
 			id = `panel-browser-annotate-{id}`,
 			on = mode,
 			icon = "cursor",
-			-- (Quiet, as the bar's other glyphs: on, it lights all the same.)
 			tone = "quiet",
 			label = ui.t("panel.browser.annotate"),
 			-- zgx-lint: allow(untracked-get)
 			tooltip = ui.t("panel.browser.annotate_tooltip", { key = ui.shortcut_text(if shell_keys then shell_keys.combo("panel.annotate") else "cmd+shift+i") }):get(),
 			tooltip_side = "bottom",
 			disabled = function(): boolean
-				return not can_leave() or web.error ~= nil
+				return not can_leave() or failed()
 			end,
 			on_change = function(on: boolean)
 				if on then
@@ -1081,7 +921,6 @@ Page = ui.component(function(props: Props): Node
 		focused_once:set_key(id, true)
 	end
 
-	-- An address that couldn't be taken: why, under the bar.
 	local problem_line = ui.show(function(): boolean
 		return problem:get() ~= nil
 	end, ui.row {
@@ -1103,11 +942,6 @@ Page = ui.component(function(props: Props): Node
 		},
 	})
 
-	-- Find in page: the words, lit in the page by its script (find_script),
-	-- the current match in the accent and in view; Enter steps on, Shift
-	-- Enter back, Escape closes (the page takes the keyboard back). The bar
-	-- is a row of the tab under the address, as the editor's is, so it never
-	-- covers a match.
 	local query = ui.use_state("")
 	local found = ui.use_state({ count = 0, current = 0 } :: { count: number, current: number })
 	local find_input = ui.ref()
@@ -1151,7 +985,6 @@ Page = ui.component(function(props: Props): Node
 		end
 		found:set({ count = 0, current = 0 })
 	end
-	-- The words searched as they're typed (a beat after, as the editor's).
 	local searched: string? = nil
 	ui.effect(function()
 		local text = query:get()
@@ -1164,7 +997,6 @@ Page = ui.component(function(props: Props): Node
 		searched = text
 		search(text)
 	end)
-	-- ⌘F again, with the bar open: its field, selected.
 	local focus_seen = find_focus:peek()
 	ui.effect(function()
 		local n = find_focus:get()
@@ -1195,12 +1027,6 @@ Page = ui.component(function(props: Props): Node
 	local function none(): boolean
 		return found:get().count == 0
 	end
-	-- Downloads: what a page hands over (a download link, a file it can't
-	-- show) is saved where the person says, the save dialog suggesting its
-	-- name (zgx saves only to a file the person picked: nothing lands in a
-	-- folder unasked). Each is a line under the bar while it saves and
-	-- after: its file, how far, then Show in Finder (or why it failed),
-	-- and a × to put it away.
 	local function list(): { Download }
 		return downloads:get()[id] or {}
 	end
@@ -1247,7 +1073,6 @@ Page = ui.component(function(props: Props): Node
 		end
 		promise:after(function(file: any)
 			if type(file) ~= "table" then
-				-- (The dialog cancelled: nothing saved, nothing to show.)
 				change(did, nil)
 				return
 			end
@@ -1344,7 +1169,7 @@ Page = ui.component(function(props: Props): Node
 						pcall(ui.call, "image.reveal", { path = path })
 					end
 				end,
-				ui.text { ui.t("panel.browser.download.show") },
+				ui.text { ui.t("panel.browser.download.show", { platform = ds.Locale.platform() }) },
 			}),
 			ui.show(function(): boolean
 				return phase() ~= "asking" and phase() ~= "saving"
@@ -1384,9 +1209,6 @@ Page = ui.component(function(props: Props): Node
 		id = `panel-browser-find-{id}`,
 		role = "toolbar",
 		label = ui.t("panel.browser.find.label"),
-		-- (The editor's find bar's metrics, to the point: ds/code_editor
-		-- `find_bar`: the row's inset and gap, the glyph's slot, the field's
-		-- size and widest, the tally's room in it, the small glyph buttons.)
 		w_full = true,
 		shrink = 0,
 		p = "$space.1",
@@ -1464,10 +1286,6 @@ Page = ui.component(function(props: Props): Node
 		},
 	})
 
-	-- The dev servers running for the session (the engine's previews), for
-	-- the address bar's suggestions: watched while the start page shows
-	-- (screens/panel/previews shares the host's watch with the panel's
-	-- home, which lists them as its Ports).
 	local chat_id = ui.computed(function(): string?
 		local s = read(props.session)
 		return if type(s) == "string" then s elseif type(s) == "table" then s.id else nil
@@ -1486,10 +1304,8 @@ Page = ui.component(function(props: Props): Node
 	end
 	preview_list = services
 
-	-- The address of the load that failed last (a file's, for its page).
 	local failed_url: string? = nil
 
-	-- The page, or the start page before there is one.
 	local content = ui.presence(function(): string
 		return if has_page(web) then "page" else "start"
 	end, function(which: string): Node
@@ -1503,7 +1319,6 @@ Page = ui.component(function(props: Props): Node
 				justify = "center",
 				p = "$space.4",
 				gap = "$space.4",
-				-- (The session's running ports are the panel's home's: its Ports.)
 				ds.EmptyState {
 					icon = "global",
 					size = "sm",
@@ -1533,9 +1348,19 @@ Page = ui.component(function(props: Props): Node
 					on_state(value.state)
 				end
 			end,
+			on_error = function(url: string, _why: string)
+				if url == "" then
+					crashed:set(true)
+				end
+			end,
 			on_navigate = function(e: any)
-				-- Another page: its picker is gone with the last, so the mode
-				-- ends (the shipping app's; its marks come back by restore).
+				if type(e) == "table" and e.kind == "started" then
+					committed:set(false)
+					crashed:set(false)
+					dismissed:set(false)
+				elseif type(e) == "table" and e.kind == "committed" then
+					committed:set(true)
+				end
 				if type(e) == "table" and e.kind == "committed" and annotating:peek()[id] then
 					on_state("cancelled")
 				end
@@ -1558,10 +1383,6 @@ Page = ui.component(function(props: Props): Node
 		}
 	end, { w_full = true, grow = 1, min_h = 0 })
 
-	-- A page that didn't load: what happened, over where it would be, and
-	-- the way back.
-	-- WebKit's words for no network at all read as offline (the shipping
-	-- app's words otherwise, the error's own under them).
 	local function offline(): boolean
 		local e = web.error
 		if type(e) ~= "string" then
@@ -1572,9 +1393,7 @@ Page = ui.component(function(props: Props): Node
 			or string.find(l, "internet connection", 1, true) ~= nil
 			or string.find(l, "not connected", 1, true) ~= nil
 	end
-	local trouble = ui.show(function(): boolean
-		return has_page(web) and web.error ~= nil
-	end, ui.column {
+	local trouble = ui.show(failed, ui.column {
 		absolute = true,
 		left = 0,
 		right = 0,
@@ -1597,8 +1416,6 @@ Page = ui.component(function(props: Props): Node
 					action = {
 						label = ui.t("panel.browser.open_in_browser") :: any,
 						on_click = function()
-							-- (The file's address: the page's may still be the one
-							-- its link was on.)
 							local u = failed_url or web.url
 							if type(u) == "string" then
 								api.open_externally(u)
@@ -1623,6 +1440,12 @@ Page = ui.component(function(props: Props): Node
 						web:reload()
 					end,
 				},
+				secondary = {
+					label = ui.t("panel.browser.dismiss_error") :: any,
+					on_click = function()
+						dismiss()
+					end,
+				},
 			}
 		end, { w_full = true, grow = 1, min_h = 0 }),
 	})
@@ -1634,6 +1457,12 @@ Page = ui.component(function(props: Props): Node
 		w_full = true,
 		grow = 1,
 		min_h = 0,
+		on_key = function(e: any): boolean?
+			if e.key == "Escape" and not (e.shift or e.cmd or e.alt or e.ctrl) and dismiss() then
+				return true
+			end
+			return nil
+		end,
 		bar,
 		problem_line,
 		find_bar,
@@ -1646,7 +1475,6 @@ Page = ui.component(function(props: Props): Node
 			content,
 			trouble,
 		},
-		-- The address bar's suggestions, last: over the page.
 		suggestions.list(field_box, root_ref, FIELD_CORNER),
 	}
 end)

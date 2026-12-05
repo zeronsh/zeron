@@ -1,11 +1,5 @@
--- The Composer page: every state the composer can be in, one at a time,
--- chosen from an index at the top, the composer itself at the foot of a
--- stage below (a chat behind it, so the trays read over something). Each
--- state is real: the chips can be removed, the queue dragged, the plan
--- opened, a question answered, the mentions typed at; "Everything at
--- once" is the worst case, built first.
-
 local ds = require("@ds")
+local motion = require("@ds/motion")
 local Composer = require("@ds/composer")
 local UserMessage = require("@ds/user_message")
 local Markdown = require("@ds/markdown")
@@ -17,10 +11,8 @@ local Ask = require("@ds/composer_ask")
 local Dropdown = require("@ds/dropdown")
 local EffortSlider = require("@ds/effort_slider")
 
--- A gallery page (as gallery.luau reads one).
 type Page = { id: string, title: string, about: string, demo: () -> Node, foot: (() -> Node)?, fill: boolean? }
 
--- The composer's own state: all of it set by a state of the page.
 local draft = ui.state("cx_draft", "")
 local turn = ui.state("cx_turn", "idle")
 local running = ui.computed(function(): boolean
@@ -38,6 +30,7 @@ local cargo = ui.state("cx_cargo", {} :: { Cargo.Item })
 local queue = ui.state("cx_queue", {} :: { Dock.Queued })
 local todos = ui.state("cx_todos", {} :: { Dock.Todo })
 local tasks = ui.state("cx_tasks", {} :: { Dock.Task })
+local alerts = ui.state("cx_alerts", {} :: { Dock.Alert })
 local tray = ui.state("cx_tray", nil :: Dock.Tray?)
 local question = ui.state("cx_question", nil :: Ask.Question?)
 local chosen = ui.state("cx_chosen", {} :: { [string]: boolean })
@@ -46,11 +39,13 @@ local notice = ui.state("cx_notice", nil :: Composer.Notice?)
 local dictating = ui.state("cx_dictating", false)
 local disabled = ui.state("cx_disabled", false)
 local narrow = ui.state("cx_narrow", false)
+local jump = ui.state("cx_jump", false)
+local jump_w = ui.state("cx_jump_w", 0)
+local pill_w = ui.state("cx_pill_w", 0)
 local expanded = ui.state("cx_expanded", false)
 local dropping = ui.state("cx_dropping", false)
 local focus = ui.state("cx_focus", 0)
 local current = ui.state("cx_state", "idle")
--- The draft set aside while a queued row is edited.
 local aside = ui.state("cx_aside", "")
 
 local HARNESSES: { ds.Harness } = {
@@ -93,8 +88,6 @@ local BRANCHES: { Dropdown.Item } = {
 	{ value = "zeron/composer", label = "zeron/composer" },
 }
 
--- Timers a state runs (an upload climbing, words arriving while
--- dictating), stopped as the next state is chosen.
 local timers: { () -> () } = {}
 local function stop_timers()
 	for _, stop in timers do
@@ -103,7 +96,6 @@ local function stop_timers()
 	timers = {}
 end
 
--- The cargo with one item changed.
 local function patch_cargo(id: string, change: (item: Cargo.Item) -> ())
 	local list = table.clone(cargo:peek())
 	for i, it in list do
@@ -125,8 +117,6 @@ local function drop_cargo(id: string)
 	cargo:set(list)
 end
 
--- An upload climbing to 99% (the last step is the commit's: Zeron caps it
--- there), one item finishing on the way.
 local function climb(id: string, from: number, done_at: number?)
 	local p = from
 	table.insert(
@@ -147,8 +137,6 @@ local function climb(id: string, from: number, done_at: number?)
 	)
 end
 
--- Words arriving while dictating, as a transcription lands them. What the
--- draft held before is kept: Cancel gives it back; Stop keeps the words.
 local SPOKEN = "port the queue tray's reorder then fold the plan when every step is done and capture both themes before you stop"
 local before_dictation = ui.state("cx_before_dictation", "")
 local function transcribe()
@@ -175,7 +163,6 @@ local function transcribe()
 	)
 end
 
--- Everything back to an idle composer.
 local function reset()
 	stop_timers()
 	draft:set("")
@@ -184,6 +171,7 @@ local function reset()
 	queue:set({})
 	todos:set({})
 	tasks:set({})
+	alerts:set({})
 	tray:set(nil)
 	question:set(nil)
 	chosen:set({})
@@ -192,6 +180,7 @@ local function reset()
 	dictating:set(false)
 	disabled:set(false)
 	narrow:set(false)
+	jump:set(false)
 	expanded:set(false)
 	dropping:set(false)
 	plan:set(false)
@@ -505,6 +494,63 @@ local GROUPS: { Group } = {
 				end,
 			},
 			{
+				id = "subagents_1",
+				label = "1 subagent",
+				apply = function()
+					turn:set("running")
+					tasks:set(data.subagents(1))
+					tray:set(nil)
+				end,
+			},
+			{
+				id = "subagents_3",
+				label = "3 subagents",
+				apply = function()
+					turn:set("running")
+					tasks:set(data.subagents(3))
+					tray:set(nil)
+				end,
+			},
+			{
+				id = "subagents_10",
+				label = "10 subagents, open",
+				apply = function()
+					turn:set("running")
+					tasks:set(data.subagents(10))
+					tray:set("agents")
+				end,
+			},
+			{
+				id = "subagents_50",
+				label = "50 subagents, open",
+				apply = function()
+					turn:set("running")
+					tasks:set(data.subagents(50))
+					tray:set("agents")
+				end,
+			},
+			{
+				id = "alerts",
+				label = "Alerts",
+				apply = function()
+					turn:set("running")
+					alerts:set(data.alerts())
+					tasks:set(data.subagents(3))
+					tray:set(nil)
+				end,
+			},
+			{
+				id = "beside_jump",
+				label = "Beside Scroll to end",
+				apply = function()
+					turn:set("running")
+					tasks:set(data.subagents(3))
+					queue:set(data.queue())
+					tray:set(nil)
+					jump:set(true)
+				end,
+			},
+			{
 				id = "everything",
 				label = "Everything at once",
 				apply = function()
@@ -514,6 +560,7 @@ local GROUPS: { Group } = {
 					queue:set(data.queue())
 					todos:set(data.todos())
 					tasks:set(data.tasks())
+					alerts:set(data.alerts())
 					tray:set("queue")
 				end,
 			},
@@ -635,7 +682,6 @@ local function apply(id: string)
 	end
 end
 
--- A state's chip in the index: quiet, ringed while it is the one shown.
 local function chip(s: Spec): Node
 	local function on(): boolean
 		return current:get() == s.id
@@ -692,7 +738,6 @@ local function index(): Node
 	return ui.column { gap = "$space.1", role = "radiogroup", label = "Composer state", table.unpack(rows) }
 end
 
--- Something to send to: the two turns before, faded behind the composer.
 local function behind(): Node
 	return ui.column {
 		absolute = true,
@@ -707,7 +752,6 @@ local function behind(): Node
 		pointer_events = "none",
 		ui.column {
 			w_full = true,
-			max_w = "$zeron.prose.measure",
 			gap = "$space.4",
 			UserMessage { text = "Port the composer dock to zgx: the queue tray first, then the plan. Keep Zeron's tuck." },
 			Markdown {
@@ -751,7 +795,69 @@ local page: Page = {
 						max_w = function(): number
 							return if narrow:get() then 360 else 640
 						end,
+						relative = true,
+						ui.row {
+							absolute = true,
+							left = 0,
+							right = 0,
+							top = -36,
+							justify = "center",
+							x = motion.spring(ui.computed(function(): number
+								local w = pill_w:get()
+								return if w > 0 then -(w + 8) / 2 else 0
+							end), { stiffness = 380, damping = 30 }),
+							ui.presence(function(): string?
+								return if jump:get() then "jump" else nil
+							end, function(): Node
+								local p = ds.glass({
+									id = "cx-jump",
+									h = 30,
+									px = "$space.3",
+									gap = "$space.2",
+									items = "center",
+									rounded = "$zeron.prose.bubble.radius",
+									color = "$text.primary",
+									text_size = "$font.size.sm",
+									weight = "$font.weight.medium",
+									on_resize = function(size: { w: number, h: number })
+										jump_w:set(size.w)
+									end,
+								}, "menu")
+								p.shadow = "$shadow.md"
+								p[1] = ui.text { "Scroll to end" }
+								p[2] = ds.Icon { name = "arrow-down", size = 14 }
+								return ui.row(p)
+							end, {
+								enter = { opacity = { 0, 1 }, y = { 8, 0 }, duration = 180, ease = "outQuad" },
+								exit = { opacity = 0, y = 8, duration = 120 },
+							}),
+						},
 						Composer {
+							aside = function(): number?
+								return if jump:get() then jump_w:get() else nil
+							end,
+							on_pill_width = function(w: number?)
+								pill_w:set(w or 0)
+							end,
+							alerts = alerts,
+							on_alert_action = function(id: string)
+								local list = {}
+								for _, x in alerts:peek() do
+									if x.id ~= id then
+										table.insert(list, x)
+									end
+								end
+								alerts:set(list)
+							end,
+							on_dismiss_alert = function(id: string)
+								local list = {}
+								for _, x in alerts:peek() do
+									if x.id ~= id then
+										table.insert(list, x)
+									end
+								end
+								alerts:set(list)
+							end,
 							value = draft,
 							placeholder = "Ask anything, @ to mention…",
 							expanded = function()
@@ -780,7 +886,6 @@ local page: Page = {
 								return disabled:get()
 							end,
 							notice = notice,
-							-- What a notice's action does, by the state it came with.
 							on_notice_action = function()
 								local id = current:peek()
 								if id == "error" then
@@ -938,6 +1043,9 @@ local page: Page = {
 							end,
 							on_stop_all = function()
 								tasks:set({})
+							end,
+							on_open_task = function(id: string)
+								notice:set({ tone = "info", text = `Opened subagent {id}`, dismissable = true })
 							end,
 							question = question,
 							chosen = chosen,

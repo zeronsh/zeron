@@ -1,8 +1,3 @@
--- The window's layout across a route change (ui/shell_fixture.luau, the
--- shell as it is): another session, or a new chat, lands at once (its panel
--- shown at its width or gone on the first frame, no step); the person's own
--- toggle of the panel still eases.
-
 local function eventually(app: any, ok: () -> boolean, ms: number?): boolean
 	local tries = math.ceil((ms or 15000) / 50)
 	for _ = 1, tries do
@@ -31,7 +26,6 @@ local function open(): any
 	return app
 end
 
--- (Settled: the width stays put across a few frames.)
 local function settled(app: any): number
 	local last = -1
 	expect(eventually(app, function(): boolean
@@ -55,15 +49,12 @@ test("switching to a chat with its panel open or closed lands at once, no step",
 	app:click('#titlebar >> role:button "Panel"')
 	local open_w = settled(app)
 	expect(open_w > 300).to_be(true)
-	-- To a chat whose panel is closed: gone on the first frame.
 	show_chat(app, "Write the docs")
 	app:frames(1)
 	expect(panel_width(app)).to_be(0)
-	-- And back: at its width on the first frame.
 	show_chat(app, "Fix the build")
 	app:frames(1)
 	expect(panel_width(app)).to_be(open_w)
-	-- A new chat has no panel: gone at once; back to the chat, there at once.
 	app:click('#shell-sidebar >> role:button "New chat"')
 	app:frames(1)
 	expect(panel_width(app)).to_be(0)
@@ -87,13 +78,6 @@ test("the person's own toggle of the panel still eases open and shut", function(
 	expect(closing > 0 and closing < open_w).to_be(true)
 end)
 
--- (The composer between a new chat and a session, its fade and its place,
--- is read in src/route_motion_tests.rs: these tests can't read an opacity.)
-
--- (The person's own sequence, Nov 2: a width chosen narrower than the
--- panel's least without its tree, then from a chat with no panel to one
--- with it. Its width while hidden was pushed to that least, so it arrived
--- wide and eased narrower.)
 test("arriving at a chat whose panel is open at a chosen width, it's that width from the first frame", function()
 	local app = open()
 	app:resize(1283, 800)
@@ -102,8 +86,7 @@ test("arriving at a chat whose panel is open at a chosen width, it's that width 
 	app:frames(20)
 	app:click('#titlebar >> role:button "Panel"')
 	settled(app)
-	-- Keyed narrower: a width chosen.
-	app:click('#shell-files >> role:slider')
+	app:click('#shell-chats >> role:slider "Resize files"')
 	for _ = 1, 12 do
 		app:key("ArrowRight")
 	end
@@ -126,8 +109,6 @@ test("arriving at a chat whose panel is open at a chosen width, it's that width 
 	end
 end)
 
--- (And the window resized meanwhile, on the chat with no panel: what the
--- panel stands at there is worked out as it arrives, at once.)
 test("arriving after the window resized on a chat with no panel, the panel stands at its width from the first frame", function()
 	local app = open()
 	app:resize(1400, 800)
@@ -136,7 +117,7 @@ test("arriving after the window resized on a chat with no panel, the panel stand
 	app:frames(20)
 	app:click('#titlebar >> role:button "Panel"')
 	settled(app)
-	app:click('#shell-files >> role:slider')
+	app:click('#shell-chats >> role:slider "Resize files"')
 	for _ = 1, 4 do
 		app:key("ArrowLeft")
 	end
@@ -159,4 +140,70 @@ test("arriving after the window resized on a chat with no panel, the panel stand
 			end
 		end
 	end
+end)
+
+local function width_of(app: any, id: string): number?
+	for line in app:tree("#shell"):gmatch("[^\n]+") do
+		if line:find(` #{id} `, 1, true) and not line:find(" hidden", 1, true) then
+			return tonumber(line:match(" %-?%d+,%-?%d+ (%d+)x%d+"))
+		end
+	end
+	return nil
+end
+test("the panel's content keeps one width as the panel opens and closes, follows it as it expands and collapses, and the page under it keeps one", function()
+	local app = open()
+	show_chat(app, "Fix the build")
+	app:frames(20)
+	local function widths(click: string, ids: { string }): { [string]: { number } }
+		app:click(click)
+		local seen: { [string]: { number } } = {}
+		for _ = 1, 30 do
+			app:frames(1)
+			for _, id in ids do
+				local w = width_of(app, id)
+				local list = seen[id] or {}
+				seen[id] = list
+				if w and list[#list] ~= w then
+					table.insert(list, w)
+				end
+			end
+		end
+		return seen
+	end
+	local function one(seen: { [string]: { number } }, id: string, step: string): number
+		local list = seen[id] or {}
+		expect(`{step}: {id} at {table.concat(list, ", ")}`).to_be(`{step}: {id} at {list[1]}`)
+		return list[1]
+	end
+	local CONTENT, PAGE = "shell-files-content", "shell-page-room"
+	local opening = widths('#titlebar >> role:button "Panel"', { CONTENT, PAGE })
+	local rest = one(opening, CONTENT, "opening")
+	expect(#opening[PAGE] > 4).to_be(true)
+	local beside = opening[PAGE][#opening[PAGE]]
+	local function follows(seen: { [string]: { number } }, step: string, from: number, to: number)
+		local list = seen[CONTENT] or {}
+		local all = `{step}: {table.concat(list, ", ")}`
+		expect(#list >= 4).to_be(true)
+		expect(list[#list]).to_be(to)
+		local was = from
+		for _, w in list do
+			expect(math.abs(w - was) <= math.abs(to - from) / 2 and (w - was) * (to - from) >= 0 and all or "").to_be(all)
+			was = w
+		end
+	end
+	local expanding = widths("#panel-expand", { CONTENT, PAGE })
+	local wide = (expanding[CONTENT] or {})[#(expanding[CONTENT] or {})] or 0
+	expect(wide > rest + 200).to_be(true)
+	follows(expanding, "expanding", rest, wide)
+	expect(one(expanding, PAGE, "expanding")).to_be(beside)
+	local collapsing = widths("#panel-expand", { CONTENT, PAGE })
+	follows(collapsing, "collapsing", wide, rest)
+	expect(one(collapsing, PAGE, "collapsing")).to_be(beside)
+	local closing = widths('#titlebar >> role:button "Panel"', { CONTENT })
+	expect(one(closing, CONTENT, "closing")).to_be(rest)
+	expect(panel_width(app)).to_be(0)
+	expect(width_of(app, CONTENT)).to_be_nil()
+	widths('#titlebar >> role:button "Panel"', { CONTENT })
+	widths("#panel-expand", { CONTENT })
+	expect(one(widths('#titlebar >> role:button "Panel"', { CONTENT }), CONTENT, "closing expanded")).to_be(wide)
 end)

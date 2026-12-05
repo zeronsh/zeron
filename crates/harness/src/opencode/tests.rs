@@ -7,8 +7,6 @@ enum NativeCommandReply {
     DelayedHttp404,
 }
 
-/// Real HTTP/SSE transport with explicitly ordered turn events. No provider or
-/// installed CLI is involved, so duplicate completion frames are reproducible.
 struct TurnWire {
     bus: mpsc::UnboundedSender<Value>,
     posts: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
@@ -18,13 +16,9 @@ struct TurnWire {
     turn: crate::TurnControl,
     steering: Option<mpsc::Sender<crate::SteerMessage>>,
     polls: Arc<std::sync::atomic::AtomicUsize>,
-    /// SSE connections accepted (a reconnect adds one).
     bus_connections: Arc<std::sync::atomic::AtomicUsize>,
-    /// Pending-request list GETs answered.
     listings: Arc<std::sync::atomic::AtomicUsize>,
-    /// The `pending` lists served to a reconnect sweep.
     pending: Arc<std::sync::Mutex<Value>>,
-    /// Every question put to the person, in order.
     asked: Arc<std::sync::Mutex<Vec<UserInputQuestion>>>,
     command_failure_release: Option<tokio::sync::oneshot::Sender<()>>,
     server: tokio::task::JoinHandle<()>,
@@ -44,8 +38,6 @@ impl TurnWire {
         Self::start_proto(queued, false).await
     }
 
-    /// `v2` serves the 2.x wire (`/api/*` routes, `{data}` wrappers,
-    /// version-bearing `/api/health`); otherwise the 1.18 one.
     async fn start_proto(queued: bool, v2: bool) -> Self {
         Self::start_policy(queued, v2, true, None).await
     }
@@ -169,8 +161,6 @@ impl TurnWire {
                     }
                     if is_post { recorded.lock().unwrap().push((path.clone(), serde_json::from_slice(&request[header_end..header_end+length]).unwrap_or(Value::Null))); }
                     if path == "/global/event" || path == "/api/event" {
-                        // A reconnect supersedes the previous stream before
-                        // it consumes another event; `"close"` ends one.
                         let generation = connected.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                         superseded.send_replace(generation);
                         let mut superseded = superseded.subscribe();
@@ -196,13 +186,10 @@ impl TurnWire {
                         std::future::pending::<()>().await;
                         return;
                     }
-                    // The prompt is read, then the connection drops before
-                    // any answer: the client cannot tell whether it landed.
                     if drop_prompt && (path.ends_with("/prompt_async") || path.ends_with("/prompt")) {
                         let _ = request_tx.send(path);
                         return;
                     }
-                    // The stored prompt, found under the id it was posted with.
                     if message_exists && !is_post && let Some(id) = path.strip_prefix("/session/fixture/message/") {
                         let body = json!({"info": {"id": id, "role": "user"}}).to_string();
                         socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
@@ -244,7 +231,6 @@ impl TurnWire {
                         socket.write_all(format!("HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
                         return;
                     }
-                    // Pending-request lists (`pending` override: per kind).
                     let route = path.split('?').next().unwrap_or_default();
                     let kind = match route {
                         "/permission" if !v2 => Some("permission"),
@@ -268,7 +254,6 @@ impl TurnWire {
                             "/api/health" => ("200 OK", health.as_str()),
                             "/api/session" => ("200 OK", r#"{"data":{"id":"fixture"}}"#),
                             "/api/command" => ("200 OK", r#"{"data":[]}"#),
-                            // Non-empty: the catalog-sync retry loop must not stall tests.
                             "/api/model" => ("200 OK", r#"{"data":[{"providerID":"opencode","id":"muse","name":"Muse","limit":{"context":1000},"variants":[{"id":"low"}],"enabled":true},{"providerID":"opencode","id":"long-context","name":"Long Context","limit":{"context":2000},"enabled":true}]}"#),
                             _ => ("200 OK", "{}"),
                         }
@@ -353,9 +338,6 @@ impl TurnWire {
             request: serde_json::from_value(request).unwrap(),
             interrupt_grace: Duration::from_secs(2),
             kill_grace: Duration::from_millis(50),
-            // A test stepping a paused clock past the bus's silence bound
-            // would otherwise trip the wedged-server probe, whose answer
-            // (real loopback IO) the stepped clock outruns.
             bus_timeouts: if overrides["noBusWatchdog"].as_bool() == Some(true) {
                 let never = Duration::from_secs(24 * 3600);
                 BusTimeouts {
@@ -401,8 +383,6 @@ impl TurnWire {
         }
     }
 
-    /// Requests whose relative order the fixture's concurrent HTTP handlers
-    /// do not preserve.
     async fn requests_any_order(&mut self, suffixes: &[&str]) {
         let mut seen = Vec::new();
         for _ in suffixes {
@@ -458,8 +438,6 @@ impl TurnWire {
             .unwrap();
     }
 
-    /// Push one raw 2.x `/api/event` frame (normalized in the real
-    /// stream_bus, not here).
     fn v2(&self, kind: &str, data: Value) {
         self.bus
             .send(json!({"id": format!("evt_{kind}"), "type": kind, "data": data}))
@@ -528,11 +506,8 @@ async fn completed_turn_keeps_mailbox_alive_for_the_next_queued_request() {
 async fn queued_turn_ignores_previous_turn_duplicate_idle() {
     for status_first in [true, false] {
         let mut wire = TurnWire::start(true).await;
-        // The queued steer preempts the generation at once.
         wire.requests_any_order(&["/prompt_async", "/abort"]).await;
         wire.status("busy");
-        // Both completion encodings belong to the first turn. The first frame
-        // submits the queued prompt; the second must not finish that new turn.
         if status_first {
             wire.status("idle");
             wire.idle();
@@ -599,14 +574,11 @@ async fn native_command_http_failures_settle_the_current_turn() {
 #[tokio::test]
 async fn late_native_command_failure_does_not_poison_the_queued_turn() {
     let mut wire = TurnWire::start_native_command(true, NativeCommandReply::DelayedHttp404).await;
-    // The queued steer preempts the generation at once.
     wire.requests_any_order(&["/command", "/abort"]).await;
     wire.status("busy");
     wire.status("idle");
     wire.request("/prompt_async").await;
 
-    // The synchronous command endpoint returns only after the event bus has
-    // settled its turn and the queued ordinary prompt owns a new generation.
     wire.command_failure_release
         .take()
         .unwrap()
@@ -657,8 +629,6 @@ async fn v2_wire_streams_text_and_settles_on_execution_success() {
             "text": "PONG"
         }),
     );
-    // Each step reports its own tokens; `session.usage.updated` follows with
-    // the cumulative session totals, which must not read as occupancy.
     let step = |wire: &TurnWire, message: &str, model: &str, tokens: Value, cumulative: Value| {
         wire.v2(
             "session.step.started",
@@ -697,7 +667,6 @@ async fn v2_wire_streams_text_and_settles_on_execution_success() {
                        "cache": {"read": 0, "write": 0}}
         }),
     );
-    // A model switch resolves the new model's advertised window.
     step(
         &wire,
         "msg_b",
@@ -705,7 +674,6 @@ async fn v2_wire_streams_text_and_settles_on_execution_success() {
         json!({"input": 20, "output": 3, "reasoning": 0, "cache": {"read": 5, "write": 0}}),
         json!({"input": 30, "output": 5, "reasoning": 0, "cache": {"read": 5, "write": 0}}),
     );
-    // A step without reported usage is not an empty context.
     step(
         &wire,
         "msg_c",
@@ -713,7 +681,6 @@ async fn v2_wire_streams_text_and_settles_on_execution_success() {
         json!({"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}),
         json!({"input": 30, "output": 5, "reasoning": 0, "cache": {"read": 5, "write": 0}}),
     );
-    // After compaction the next prompt is smaller; the totals keep climbing.
     step(
         &wire,
         "msg_d",
@@ -886,15 +853,11 @@ async fn read_http_request_headers(socket: &mut tokio::net::TcpStream) {
     }
 }
 
-/// The loopback `opencode serve` gets our Basic-auth password on every call,
-/// so a system/env proxy must never see that traffic.
 #[test]
 fn http_client_never_proxies_the_loopback_server() {
     const NAME: &str = "opencode::tests::http_client_never_proxies_the_loopback_server";
     const CHILD: &str = "ZERON_OPENCODE_PROXY_PROBE";
     if std::env::var_os(CHILD).is_none() {
-        // reqwest reads the proxy from the environment, and mutating it here
-        // would race sibling tests, so run the body in a child process.
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([NAME, "--exact", "--test-threads=1"])
             .env(CHILD, "1")
@@ -929,8 +892,6 @@ fn http_client_never_proxies_the_loopback_server() {
                 .await
                 .unwrap();
         });
-        // Control: a default client does route loopback through the dead
-        // proxy, so this test cannot pass vacuously.
         assert!(reqwest::Client::new().get(&url).send().await.is_err());
         let response = http_client()
             .get(&url)
@@ -1066,13 +1027,18 @@ fn models_map_provider_catalog_with_variant_ladders() {
     }))
     .unwrap();
     let models = models_from_providers(&providers);
-    // `connected` filters: the full catalog is 194 providers / 7k models of
-    // which the user can run almost none (v0.2.21 field report).
     assert_eq!(models.len(), 2);
     let opus = models
         .iter()
         .find(|m| m.id == "anthropic/claude-opus-5")
         .expect("opus");
+    assert_eq!(
+        opus.provider,
+        Some(zeron_proto::ModelProvider {
+            id: "anthropic".into(),
+            name: "Anthropic".into(),
+        })
+    );
     assert_eq!(opus.label, "Claude Opus 5");
     assert_eq!(opus.description.as_deref(), Some("Anthropic"));
     assert_eq!(
@@ -1132,7 +1098,6 @@ fn variants_only_ride_models_that_advertise_them() {
         pick_variant(&providers, "anthropic", "opus", Some(ReasoningLevel::High)).as_deref(),
         Some("high")
     );
-    // XHigh clamps down the candidate ladder to an advertised id.
     assert_eq!(
         pick_variant(&providers, "anthropic", "opus", Some(ReasoningLevel::XHigh)).as_deref(),
         Some("high")
@@ -1177,26 +1142,22 @@ fn feed_with_assistant(message: &str) -> SessionFeed {
 #[test]
 fn reasoning_parts_stream_as_reasoning_deltas() {
     let mut feed = feed_with_assistant("msg_a");
-    // Opening snapshot: empty reasoning part fixes the kind.
     let open = json!({
         "id": "prt_r", "messageID": "msg_a", "sessionID": "ses_1",
         "type": "reasoning", "text": "",
     });
     assert!(part_snapshot_events(&mut feed, &open, true, None).is_empty());
-    // Deltas append as ReasoningDelta, not text.
     let props = json!({"sessionID": "ses_1", "messageID": "msg_a", "partID": "prt_r"});
     let events = part_delta_events(&mut feed, &props, "prt_r", "thinking hard");
     assert!(matches!(
         events.as_slice(),
         [AgentEvent::ReasoningDelta { text }] if text == "thinking hard"
     ));
-    // The closing full snapshot re-sends everything: dedup emits nothing.
     let close = json!({
         "id": "prt_r", "messageID": "msg_a", "sessionID": "ses_1",
         "type": "reasoning", "text": "thinking hard",
     });
     assert!(part_snapshot_events(&mut feed, &close, true, None).is_empty());
-    // A longer snapshot emits only the suffix.
     let more = json!({
         "id": "prt_r", "messageID": "msg_a", "sessionID": "ses_1",
         "type": "reasoning", "text": "thinking hard about it",
@@ -1217,7 +1178,6 @@ fn reasoning_ahead_of_its_message_role_is_held_and_replayed() {
     });
     assert!(part_snapshot_events(&mut feed, &part, true, None).is_empty());
     assert_eq!(feed.pending_parts.len(), 1);
-    // The role lands; replay drains the held part.
     feed.assistant_messages.insert("msg_a".into(), true);
     let mut turn = TurnState::begin(None, false);
     let events = replay_pending(&mut feed, "msg_a", true, &mut turn);
@@ -1237,7 +1197,6 @@ fn main_feed_user_text_is_the_prompt_echo_and_never_renders() {
         "type": "text", "text": "the prompt",
     });
     assert!(part_snapshot_events(&mut feed, &part, true, None).is_empty());
-    // On a CHILD feed the same shape is the message INTO the child.
     let mut child = SessionFeed::default();
     child.assistant_messages.insert("msg_u".into(), false);
     let events = part_snapshot_events(&mut child, &part, false, None);
@@ -1245,7 +1204,6 @@ fn main_feed_user_text_is_the_prompt_echo_and_never_renders() {
         events.as_slice(),
         [AgentEvent::UserMessage { text }] if text == "the prompt"
     ));
-    // Re-delivered snapshots don't double the entry.
     assert!(part_snapshot_events(&mut child, &part, false, None).is_empty());
 }
 
@@ -1277,8 +1235,6 @@ fn tool_parts_open_and_resolve_once() {
     ));
 }
 
-/// A running tool that takes no arguments is open too: steering preempts
-/// only when no tool is open, so an unseen one would be aborted.
 #[test]
 fn a_running_tool_without_arguments_opens_before_it_completes() {
     let mut feed = feed_with_assistant("msg_a");
@@ -1322,7 +1278,6 @@ fn task_spawn_registers_child_by_metadata_and_completion_settles() {
             true,
             Some((&mut children, &mut pending, &mut unbound)),
         );
-        // Genus-gated spawn naming, keyed by the PART id.
         assert!(matches!(
             events.as_slice(),
             [AgentEvent::ToolCall { id, call: ToolCall::Unknown { name, .. } }]
@@ -1368,10 +1323,8 @@ fn child_binding_falls_back_to_title_match() {
     ));
     assert_eq!(children.get("ses_b").unwrap().parent_tool_use_id, "prt_2");
     assert_eq!(pending.len(), 1);
-    // Unmatched title binds FIFO.
     assert!(bind_child(&mut children, &mut pending, "ses_a", "mystery"));
     assert_eq!(children.get("ses_a").unwrap().parent_tool_use_id, "prt_1");
-    // Nothing pending: no bind.
     assert!(!bind_child(
         &mut children,
         &mut pending,
@@ -1398,9 +1351,7 @@ fn questions_map_to_input_panel_shape() {
     let pairs = map_questions(&props);
     assert_eq!(pairs.len(), 1);
     let (key, question) = &pairs[0];
-    // A key-less 1.x question falls back to the positional form key.
     assert_eq!(key, "q0");
-    // Panel ids are minted per question, never taken from the wire.
     assert_ne!(question.id, "q0");
     assert_ne!(question.id, map_questions(&props)[0].1.id);
     assert_eq!(question.header, "Color");
@@ -1409,8 +1360,6 @@ fn questions_map_to_input_panel_shape() {
     assert!(question.multi_select);
 }
 
-/// A live 2.0.24 `form.created` frame (the `question` tool's transport)
-/// folds into the same bus payload the 1.x question path consumes.
 #[test]
 fn v2_question_forms_fold_into_the_input_panel_shape() {
     let mut tools = HashMap::new();
@@ -1441,7 +1390,6 @@ fn v2_question_forms_fold_into_the_input_panel_shape() {
              "options":[{"label":"A"},{"label":"B"}]}
         ]}})]
     );
-    // Forms from other features (no question metadata) never reach the panel.
     assert!(
         normalize_v2_frame(
             json!({"id":"evt_other","type":"form.created","data":{"form":{
@@ -1453,8 +1401,6 @@ fn v2_question_forms_fold_into_the_input_panel_shape() {
     );
 }
 
-/// Form answers key by field: one label for a single-select field, the label
-/// array for a multiselect.
 #[test]
 fn form_answers_key_by_field_with_multiselect_arrays() {
     let pairs = map_questions(&json!({"questions":[
@@ -1475,7 +1421,6 @@ fn form_answers_key_by_field_with_multiselect_arrays() {
         form_answer_body(&pairs, &answers),
         json!({"answer":{"q0":"Red","q1":["A","B"]}})
     );
-    // An unanswered single-select degrades to an empty string, never an array.
     assert_eq!(
         form_answer_body(&pairs, &[]),
         json!({"answer":{"q0":"","q1":[]}})
@@ -1560,8 +1505,6 @@ fn canonical_command_removed_after_discovery_is_not_downgraded_to_prompt_text() 
     assert!(selected_native_command(&canonical, HarnessId::Opencode));
     let delivered = harness_prompt(&canonical, HarnessId::Opencode);
 
-    // The project-scoped catalog changed after composer discovery. A
-    // canonical selection retains command intent and fails explicitly.
     let live = commands_from_wire(&json!([]));
     let error = native_command_request(&delivered, &live, true).unwrap_err();
     assert_eq!(
@@ -1569,8 +1512,6 @@ fn canonical_command_removed_after_discovery_is_not_downgraded_to_prompt_text() 
         "harness protocol error: The selected OpenCode command /project-review is no longer available in this project"
     );
 
-    // Identical raw slash text was never a composer selection, so it keeps
-    // the historical ordinary-prompt fallback.
     assert!(
         native_command_request(&delivered, &live, false)
             .unwrap()
@@ -1580,7 +1521,6 @@ fn canonical_command_removed_after_discovery_is_not_downgraded_to_prompt_text() 
 
 #[test]
 fn stall_env_and_startup_env_parse() {
-    // Defaults (no env in test runner): bounded stall, 300s startup.
     assert_eq!(stall_bound(), Some(DEFAULT_STALL_BOUND));
     assert_eq!(startup_timeout(), DEFAULT_STARTUP_TIMEOUT);
 }
@@ -1597,7 +1537,6 @@ fn directory_header_percent_encodes() {
 #[test]
 fn v2_frames_normalize_to_v1_payloads() {
     let mut tools = HashMap::new();
-    // Lifecycle: busy on start, idle on the terminal frames.
     let out = normalize_v2_frame(
         json!({"id":"evt_1","type":"session.execution.started","data":{"sessionID":"ses_1"}}),
         &mut tools,
@@ -1622,21 +1561,18 @@ fn v2_frames_normalize_to_v1_payloads() {
             ]
         );
     }
-    // Terminal failure = error chip + idle (both shapes captured live).
     let out = normalize_v2_frame(
         json!({"id":"evt_3","type":"session.execution.failed","data":{
             "sessionID":"ses_1","error":{"type":"provider.auth","message":""}}}),
         &mut tools,
     );
     assert_eq!(out.len(), 2);
-    // Empty message (live shape) falls back to the error type.
     assert_eq!(
         out[0],
         json!({"type":"session.error","properties":{
             "sessionID":"ses_1",
             "error":{"name":"provider.auth","data":{"message":"provider.auth"}}}}),
     );
-    // The interrupt's step-level echo is NOT a provider error.
     assert!(
         normalize_v2_frame(
             json!({"id":"evt_4","type":"session.step.failed","data":{
@@ -1645,8 +1581,6 @@ fn v2_frames_normalize_to_v1_payloads() {
         )
         .is_empty()
     );
-    // Streaming: the step registers its assistant message, then text flows
-    // as a part delta keyed by message + kind + ordinal.
     let out = normalize_v2_frame(
         json!({"id":"evt_5","type":"session.step.started","data":{
             "sessionID":"ses_1","assistantMessageID":"msg_a"}}),
@@ -1668,7 +1602,6 @@ fn v2_frames_normalize_to_v1_payloads() {
             "sessionID":"ses_1","messageID":"msg_a","partID":"msg_a:t0",
             "field":"text","delta":"hi"}})]
     );
-    // A tool: the NAME rides input.started; later frames carry only ids.
     normalize_v2_frame(
         json!({"id":"evt_7","type":"session.tool.input.started","data":{
             "sessionID":"ses_1","assistantMessageID":"msg_a","id":"call_1","name":"read"}}),
@@ -1687,7 +1620,6 @@ fn v2_frames_normalize_to_v1_payloads() {
             "type":"tool","tool":"read",
             "state":{"status":"running","input":{"path":"/tmp/x"}}}}})]
     );
-    // A step's own usage reaches the engine as an assistant message.updated.
     let out = normalize_v2_frame(
         json!({"id":"evt_9","type":"session.step.ended","data":{
             "sessionID":"ses_1","assistantMessageID":"msg_a","finish":"stop","cost":0,
@@ -1701,8 +1633,6 @@ fn v2_frames_normalize_to_v1_payloads() {
                     "tokens":{"input":10,"output":2,"reasoning":0,
                               "cache":{"read":0,"write":0}}}}})]
     );
-    // Cumulative session totals are spend, not occupancy; malformed step
-    // usage is dropped.
     for data in [
         json!({"id":"evt_10","type":"session.usage.updated","data":{
             "sessionID":"ses_1","cost":0,"tokens":{"input":10,"output":2}}}),
@@ -1713,8 +1643,6 @@ fn v2_frames_normalize_to_v1_payloads() {
     ] {
         assert_eq!(normalize_v2_frame(data, &mut tools), Vec::<Value>::new());
     }
-    // step.ended omits model identity; the session's latest step supplies
-    // it so the context window resolves downstream.
     let mut session_models = HashMap::new();
     let step = normalize_v2_frame_with_session_models(
         json!({"id":"evt_12","type":"session.step.started","data":{
@@ -1738,7 +1666,6 @@ fn v2_frames_normalize_to_v1_payloads() {
                     "tokens":{"input":1,"output":2},
                     "providerID":"opencode","modelID":"long-context"}}})]
     );
-    // A malformed model leaves the cached one in place.
     for model in [
         json!(null),
         json!("opencode/muse"),
@@ -1755,8 +1682,6 @@ fn v2_frames_normalize_to_v1_payloads() {
         session_models.get("ses_2").map(|m| m.model_id.as_str()),
         Some("long-context")
     );
-    // The permission ask keeps its 1.x name on 2.x (observed live when a
-    // tool reaches outside the workspace); the auto-approver replies.
     let out = normalize_v2_frame(
         json!({"id":"evt_11","type":"permission.asked","data":{
             "id":"per_1","sessionID":"ses_1","action":"external_directory",
@@ -1768,7 +1693,6 @@ fn v2_frames_normalize_to_v1_payloads() {
         vec![json!({"type":"permission.asked","properties":{
             "id":"per_1","sessionID":"ses_1","action":"external_directory","resources":["/tmp/*"]}})]
     );
-    // Boilerplate frames (catalog sync etc.) drop.
     assert!(
         normalize_v2_frame(
             json!({"id":"evt_10","type":"catalog.updated","data":{}}),
@@ -1785,7 +1709,6 @@ fn v2_model_list_folds_into_provider_catalog() {
         "data": [
             {"providerID": "opencode", "id": "muse-spark", "name": "Muse Spark",
              "limit": {"context": 1000000},
-             // Live shape: variants are `{id, settings}` objects.
              "variants": [{"id": "low", "settings": {"x": 1}}, {"id": "high"}],
              "enabled": true},
             {"providerID": "opencode", "id": "plain", "enabled": true},
@@ -1805,7 +1728,6 @@ fn v2_model_list_folds_into_provider_catalog() {
         muse.reasoning_levels,
         vec![ReasoningLevel::Low, ReasoningLevel::High]
     );
-    // The folded catalog feeds variant picking exactly like 1.x's.
     assert_eq!(
         pick_variant(
             &catalog,
@@ -1856,7 +1778,6 @@ async fn permissions_stay_session_scoped_and_never_persist_grants() {
         };
         wire.bus.send(ask(Some("foreign"), "foreign")).unwrap();
         wire.bus.send(ask(None, "missing")).unwrap();
-        // Establish an owned child before its first permission request.
         wire.bus.send(if v2 {
             json!({"type":"session.created","data":{"sessionID":"child","parentID":"fixture"}})
         } else {
@@ -1904,7 +1825,6 @@ async fn permissions_stay_session_scoped_and_never_persist_grants() {
 async fn permissions_always_approve_without_user_input() {
     for version in ["2.0.0", "2.0.3", "2.0.4", "2.0.11"] {
         for auto_approve in [false, true] {
-            // No input callback is available: any permission prompt fails the fixture.
             let mut wire =
                 TurnWire::start_config(false, true, auto_approve, None, version, json!({}), false)
                     .await;
@@ -1937,7 +1857,6 @@ async fn permissions_do_not_auto_answer_agent_questions() {
     assert_eq!(body, json!({"answers": [["No"]]}));
 }
 
-/// Waits for the fixture's first prompt, on either wire.
 async fn first_prompt(wire: &mut TurnWire, v2: bool) {
     if v2 {
         wire.request("/api/model").await;
@@ -1946,8 +1865,6 @@ async fn first_prompt(wire: &mut TurnWire, v2: bool) {
         .await;
 }
 
-/// An edit then a command, as 1.x asks them (`permission`, `patterns`,
-/// `metadata`; observed live, 1.19.4) or 2.x (`action`, `resources`).
 fn ask_edit_and_command(wire: &TurnWire, v2: bool) {
     for (id, permission, pattern, metadata) in [
         (
@@ -2033,8 +1950,6 @@ async fn auto_accept_edits_approves_edits_and_asks_before_commands() {
     }
 }
 
-/// Full access, or `auto_approve` whatever the mode, approves without
-/// asking: the fixture has no answer, so a question would fail it.
 #[tokio::test]
 async fn full_access_approves_every_permission_without_asking() {
     for (auto_approve, overrides) in [
@@ -2066,7 +1981,6 @@ fn permission_questions_name_what_is_asked() {
         ),
         "OpenCode wants to modify src/a.rs. Allow it?"
     );
-    // apply_patch: several files, no single filepath.
     assert_eq!(
         question(
             json!({"permission": "edit", "patterns": ["a.rs", "b.rs"]}),
@@ -2095,7 +2009,6 @@ fn permission_questions_name_what_is_asked() {
     );
 }
 
-/// A steer adopting `plan`, as the engine sends a changed configuration.
 fn plan_config(plan: bool) -> crate::SteerMessage {
     let config: RunRequest = serde_json::from_value(json!({
         "prompt": "", "cwd": "", "sandbox": "workspace-write", "plan": plan
@@ -2109,8 +2022,6 @@ fn plan_config(plan: bool) -> crate::SteerMessage {
     }
 }
 
-/// 1.x names the plan agent on each prompt in plan mode and none outside
-/// it (the server's default agent then runs, verified live on 1.19.4).
 #[tokio::test]
 async fn plan_mode_names_the_plan_agent_on_each_v1_prompt() {
     let overrides = json!({"plan": true, "keepSteering": true});
@@ -2137,8 +2048,6 @@ async fn plan_mode_names_the_plan_agent_on_each_v1_prompt() {
     assert_eq!(agents, [json!("plan"), Value::Null, json!("plan")]);
 }
 
-/// 2.x holds the agent on the session: plan mode creates it on the plan
-/// agent, and leaving or re-entering plan mode switches it before the prompt.
 #[tokio::test]
 async fn plan_mode_sets_the_v2_session_agent() {
     let overrides = json!({"plan": true, "keepSteering": true});
@@ -2153,7 +2062,6 @@ async fn plan_mode_sets_the_v2_session_agent() {
         assert_eq!(wire.done().await.0, DoneStatus::Completed);
         let steering = wire.steering.as_ref().unwrap();
         steering.send(plan_config(plan)).await.unwrap();
-        // Adopting a configuration re-reads the catalog first.
         first_prompt(&mut wire, true).await;
     }
     let posts = wire.posts.lock().unwrap();
@@ -2194,19 +2102,14 @@ fn access_changes_restart_the_server_and_plan_changes_do_not() {
     let full = request("full-access", false, false);
     assert!(!harness.reconfigures_in_place(&full, &request("supervised", false, false)));
     assert!(harness.reconfigures_in_place(&full, &request("full-access", false, true)));
-    // auto_approve is full access whatever the mode says.
     assert!(harness.reconfigures_in_place(&full, &request("supervised", true, false)));
 }
 
 #[test]
 fn access_config_asks_through_opencode_permission_rules() {
-    // 1.x: a permission object, merged into the inherited inline layer; a
-    // `deny` set there is kept, the one-word form spelled out.
     let v1 = |inherited: Option<&str>, access| -> Value {
         serde_json::from_str(&access_config(inherited, access, Protocol::V1).unwrap()).unwrap()
     };
-    // Everything is asked but looking around (and, short of supervised,
-    // file changes); the catch-all leads so the named rules win.
     let expected = |edit: &str, overrides: Value| -> Value {
         let mut rules = json!({"*": "ask", "edit": edit, "bash": "ask", "webfetch": "ask",
                                "websearch": "ask"});
@@ -2232,7 +2135,6 @@ fn access_config_asks_through_opencode_permission_rules() {
         supervised["permission"],
         expected("ask", json!({"bash": "deny"}))
     );
-    // The plan agent keeps its edit denial and asks before its plan file.
     assert_eq!(
         supervised["agent"]["plan"]["permission"]["edit"],
         json!({"*": "deny", "*opencode/plans/*.md": "ask"})
@@ -2241,7 +2143,6 @@ fn access_config_asks_through_opencode_permission_rules() {
         .as_object()
         .unwrap();
     assert_eq!(rules.keys().collect::<Vec<_>>(), ["*", PLAN_FILES]);
-    // An inherited allow-everything is overridden; a deny-everything kept.
     assert_eq!(
         v1(
             Some(r#"{"permission": "allow"}"#),
@@ -2253,7 +2154,6 @@ fn access_config_asks_through_opencode_permission_rules() {
         v1(Some(r#"{"permission": "deny"}"#), AccessMode::Supervised)["permission"]["*"],
         "deny"
     );
-    // 2.x: ordered rules appended after the inherited ones.
     let v2: Value = serde_json::from_str(
         &access_config(
             Some(r#"{"permissions": [{"action": "read", "resource": "*", "effect": "allow"}]}"#),
@@ -2293,10 +2193,6 @@ fn access_config_asks_through_opencode_permission_rules() {
     );
 }
 
-/// 2.x (2.0.24+) answers question forms, keyed by field, on the session's
-/// form route — and the harness emits NO `InputRequested`/`InputResolved` of
-/// its own (the engine's input bridge owns that lifecycle; a twin under
-/// opencode's id folded an unanswerable duplicate chip into the doc).
 #[tokio::test]
 async fn v2_question_forms_answer_through_the_form_route() {
     let mut wire = TurnWire::start_policy(false, true, false, Some(true)).await;
@@ -2316,7 +2212,6 @@ async fn v2_question_forms_answer_through_the_form_route() {
     );
     let body = wire.posted("/api/session/fixture/form/frm_1/reply").await;
     assert_eq!(body, json!({"answer":{"q0":"Yes","q1":["Yes"]}}));
-    // Let the pre-fix twin (if any) land, then prove the stream carries none.
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut twins = Vec::new();
     while let Ok(event) = wire.events.try_recv() {
@@ -2466,7 +2361,6 @@ async fn v2_model_selection_and_prompt_use_the_documented_bodies() {
         .unwrap()
         .1
         .clone();
-    // A client-minted id makes a retried POST idempotent.
     let id = prompt["id"].take();
     assert!(id.as_str().is_some_and(|id| id.starts_with("msg_")), "{id}");
     prompt.as_object_mut().unwrap().remove("id");
@@ -2958,13 +2852,6 @@ async fn stalled_prompt_post_has_a_bounded_timeout() {
         wire.request(if v2 { "/prompt" } else { "/prompt_async" })
             .await;
         tokio::task::yield_now().await;
-        // The server never shows the prompt (not running, no message under
-        // its id): one retry, then the turn fails instead of spinning. The
-        // paused clock is stepped by hand: a timer of the test's own would
-        // fire early while loopback IO is in flight. Each step gives that IO
-        // a moment of real time (a blocking task holds the paused clock
-        // still), or the stepped clock times out a request the fake has not
-        // even read yet.
         tokio::time::pause();
         let mut status = None;
         for _ in 0..200 {
@@ -2996,8 +2883,6 @@ async fn stalled_prompt_post_has_a_bounded_timeout() {
     }
 }
 
-/// A prompt POST that dies without an answer, for a turn the bus shows
-/// running, was taken by the server: the turn lives on and completes.
 #[tokio::test]
 async fn unanswered_prompt_post_of_a_running_turn_keeps_the_turn() {
     let mut wire = TurnWire::start_config(
@@ -3012,7 +2897,6 @@ async fn unanswered_prompt_post_of_a_running_turn_keeps_the_turn() {
     .await;
     wire.request("/prompt_async").await;
     wire.status("busy");
-    // The retry fails the same way; the bus still shows the turn running.
     wire.request("/prompt_async").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     wire.bus.send(json!({"type":"message.updated", "properties":{"info":{"id":"answer", "sessionID":"fixture", "role":"assistant"}}})).unwrap();
@@ -3025,8 +2909,6 @@ async fn unanswered_prompt_post_of_a_running_turn_keeps_the_turn() {
     );
 }
 
-/// A prompt POST that dies without an answer is not posted again when the
-/// session already holds a message under the id it was sent with.
 #[tokio::test]
 async fn unanswered_prompt_found_by_its_message_id_is_not_reposted() {
     let mut wire = TurnWire::start_config(
@@ -3055,9 +2937,6 @@ async fn unanswered_prompt_found_by_its_message_id_is_not_reposted() {
     assert_eq!(prompts, 1);
 }
 
-/// A prompt whose POST died unanswered is posted again only while its turn
-/// is live: after a stop or an interrupt, the retry never goes out (it
-/// would start the stopped turn over on the server).
 #[tokio::test]
 async fn a_stopped_prompt_is_never_posted_again() {
     for interrupt in [false, true] {
@@ -3081,7 +2960,6 @@ async fn a_stopped_prompt_is_never_posted_again() {
         wire.status("idle");
         wire.idle();
         assert_eq!(wire.done().await.0, DoneStatus::Interrupted);
-        // Past the retry delay and its landed check.
         tokio::time::sleep(PROMPT_RETRY_DELAY * 3).await;
         let prompts = wire
             .posts
@@ -3266,9 +3144,7 @@ fn sse_decoder_frames_every_line_ending_even_split_across_chunks() {
         &[b"data: a\n\ndata: b\n\n".as_slice()][..],
         &[b"data: a\r\n\r\ndata: b\r\n\r\n"],
         &[b"data: a\r\rdata: b\r\r"],
-        // A CR ends one chunk and its LF opens the next: one line ending.
         &[b"data: a\r", b"\n\r", b"\ndata: b\r\n", b"\r\n"],
-        // A lone CR at a chunk's end is a complete line ending too.
         &[b"data: a\r", b"\r", b"data: b\n", b"\n"],
         &[b"da", b"ta:", b" a\n", b"\n", b"data: b", b"\n\n"],
     ] {
@@ -3289,9 +3165,7 @@ fn sse_decoder_joins_data_lines_and_skips_comments_and_other_fields() {
         b"data\n\n",
     ]);
     assert_eq!(events, vec!["{\"a\":\n1}".to_owned(), String::new()]);
-    // Comment-only blocks (the 2.x heartbeat) count as frames.
     assert_eq!(frames, 4);
-    // An unterminated event is not dispatched.
     assert_eq!(sse_feed(&[b"data: partial\n"]).0, Vec::<String>::new());
 }
 
@@ -3304,7 +3178,6 @@ fn sse_decoder_replaces_invalid_utf8_instead_of_dropping_the_event() {
         b"\x93}\n\n",
     ]);
     assert_eq!(events[0], "{\"text\":\"a\u{FFFD}b\"}");
-    // A character split across chunks still decodes whole.
     assert_eq!(events[1], "{\"ok\":\u{2713}}");
     assert!(serde_json::from_str::<Value>(&events[0]).is_ok());
 }
@@ -3320,7 +3193,6 @@ fn sse_decoder_scans_a_large_frame_once() {
     }
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].len(), (8 << 20) + 11);
-    // Rescanning the buffer per chunk took minutes at this size.
     assert!(
         start.elapsed() < Duration::from_secs(5),
         "{:?}",
@@ -3328,8 +3200,6 @@ fn sse_decoder_scans_a_large_frame_once() {
     );
 }
 
-/// One SSE response per accepted connection, from `bodies` in turn; each
-/// connection is held open after its body for `hold`.
 async fn sse_server(bodies: Vec<&'static [u8]>, hold: Duration) -> String {
     use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3362,8 +3232,6 @@ async fn stream_bus_counts_only_framed_streams_and_abandons_silent_ones() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut tools = HashMap::new();
     let mut models = HashMap::new();
-    // Accepted, then nothing: not a healthy stream (the reconnect budget
-    // must keep counting), and never announced.
     let resp = reqwest::get(format!("{base}/global/event")).await.unwrap();
     let silence = Duration::from_millis(300);
     let before = tokio::time::Instant::now();
@@ -3380,7 +3248,6 @@ async fn stream_bus_counts_only_framed_streams_and_abandons_silent_ones() {
     assert!(!streamed.await);
     assert!(rx.try_recv().is_err());
     assert_eq!(last_frame, before, "no frame, no stamp");
-    // A frame, then silence past the bound: abandoned for a reconnect.
     let resp = reqwest::get(format!("{base}/global/event")).await.unwrap();
     let start = tokio::time::Instant::now();
     let streamed = stream_bus(
@@ -3428,7 +3295,6 @@ fn attachment_urls_survive_reserved_characters_and_windows_paths() {
 
 #[test]
 fn windows_directories_encode_like_encode_uri_component() {
-    // encodeURIComponent output, except `/` (which decodes the same).
     assert_eq!(
         encode_directory(r"C:\Users\Zoë\my proj"),
         "C%3A%5CUsers%5CZo%C3%AB%5Cmy%20proj"
@@ -3445,11 +3311,9 @@ fn prompt_message_ids_sort_like_the_servers() {
         assert!(id[4..16].bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
         assert!(id[16..].bytes().all(|b| b.is_ascii_alphanumeric()), "{id}");
     }
-    // The time prefix strictly ascends, within a millisecond too.
     for pair in ids.windows(2) {
         assert!(pair[0][..16] < pair[1][..16], "{pair:?}");
     }
-    // 1.x mints the same shape: 12 hex digits of ms*4096+counter.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -3458,9 +3322,6 @@ fn prompt_message_ids_sort_like_the_servers() {
     assert!((stamp >> 12).abs_diff(now & 0xF_FFFF_FFFF) < 10_000);
 }
 
-/// The bus never replays: requests asked while it reconnected are listed
-/// and answered (permissions approved, questions put to the user), and
-/// ones the live bus already delivered are not answered twice.
 #[tokio::test]
 async fn reconnect_sweep_answers_requests_asked_in_the_gap() {
     for v2 in [false, true] {
@@ -3523,7 +3384,6 @@ async fn reconnect_sweep_answers_requests_asked_in_the_gap() {
             "/permission/per_live/reply"
         };
         wire.posted(live).await;
-        // The stream drops; the reconnect sweeps what was asked meanwhile.
         wire.bus.send(json!("close")).unwrap();
         let gap = if v2 {
             "/api/session/fixture/permission/per_gap/reply"
@@ -3574,8 +3434,6 @@ async fn reconnect_sweep_answers_requests_asked_in_the_gap() {
     }
 }
 
-/// A permission approval that cannot be delivered leaves the agent waiting
-/// forever: after its retries the turn ends, visibly.
 #[tokio::test]
 async fn undeliverable_permission_reply_ends_the_turn_with_an_error() {
     let mut wire = TurnWire::start_config(
@@ -3619,8 +3477,6 @@ async fn undeliverable_permission_reply_ends_the_turn_with_an_error() {
     assert!(posts.iter().any(|(p, _)| p.ends_with("/abort")));
 }
 
-/// A server that dies mid-turn is noticed within the process poll, with its
-/// own stderr, not after the bus burns its reconnect budget.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_server_crash_mid_turn_settles_promptly_with_its_stderr() {
@@ -3691,7 +3547,6 @@ http.createServer((req, res) => {
     })
     .await
     .unwrap();
-    // The bus alone would take 40 reconnects (10s+, far longer on Windows).
     assert!(
         start.elapsed() < Duration::from_secs(4),
         "{:?}",
@@ -3705,9 +3560,6 @@ http.createServer((req, res) => {
     drop(steer_tx);
 }
 
-/// The losers of a first-start migration race, as 1.18.21 prints them: the
-/// statement rides the lines after "Failed query:". Other failed queries,
-/// and DDL outside one, are not transient.
 #[test]
 fn a_lost_migration_race_is_transient() {
     let raced = "\x1b[91m\x1b[1mError: \x1b[0mUnexpected error\n\nFailed query: \n        CREATE TABLE `workspace` (\n          `id` text PRIMARY KEY\n        );\n      \nparams: ";
@@ -3731,7 +3583,6 @@ fn a_lost_migration_race_is_transient() {
     }
 }
 
-/// A server that lost the migration race is relaunched, not reported.
 #[cfg(unix)]
 #[tokio::test]
 async fn startup_retries_a_lost_migration_race() {
@@ -3763,9 +3614,6 @@ http.createServer((req, res) => {
     assert!(fixture.path().join("raced").exists());
 }
 
-/// A scripted 1.x `opencode serve` with the routes a run needs. `on_prompt`
-/// and `on_abort` are JavaScript run with the request's `res` and an
-/// `emit(payload)` that writes one bus frame.
 #[cfg(unix)]
 fn scripted_opencode(dir: &std::path::Path, on_prompt: &str, on_abort: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -3804,8 +3652,6 @@ http.createServer((req, res) => {{
     exe
 }
 
-/// Run `exe` on a one-prompt request; the steering sender keeps the
-/// mailbox open between turns.
 #[cfg(unix)]
 async fn scripted_run(
     exe: &std::path::Path,
@@ -3840,7 +3686,6 @@ async fn scripted_run(
     )
 }
 
-/// Events up to and including the next Done.
 #[cfg(unix)]
 async fn until_done(
     stream: &mut BoxStream<'static, Result<AgentEvent, HarnessError>>,
@@ -3861,8 +3706,6 @@ async fn until_done(
     .unwrap()
 }
 
-/// A server that dies while a stop is settling ends the turn the user
-/// stopped as stopped, not as a failure.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_crash_during_a_stop_settles_interrupted() {
@@ -3875,7 +3718,6 @@ async fn a_crash_during_a_stop_settles_interrupted() {
          setTimeout(() => { console.error('fatal: abort exploded'); process.exit(7); }, 50);",
     );
     let (mut stream, turn, _steer) = scripted_run(&exe, fixture.path()).await;
-    // The turn is running once the prompt went out.
     tokio::time::sleep(Duration::from_millis(500)).await;
     turn.stop_turn();
     let events = until_done(&mut stream).await;
@@ -3886,9 +3728,6 @@ async fn a_crash_during_a_stop_settles_interrupted() {
     assert_eq!(*error, None);
 }
 
-/// A server that dies between turns ends the run with one Errored Done
-/// carrying its crash (the turn already completed; no error chip of its
-/// own), so the next message starts a fresh server.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_crash_between_turns_reports_the_crash_once() {
@@ -3926,10 +3765,6 @@ async fn a_crash_between_turns_reports_the_crash_once() {
     assert!(matches!(rest, Ok(None)), "{rest:?}");
 }
 
-/// A 1.x server that serves a run until its prompt lands, then wedges: the
-/// open bus goes quiet and every later connection is accepted (as a stopped
-/// process's would be) but never answered — health checks too, unless
-/// `answer_health`. Also returns the count of bus subscriptions.
 async fn wedging_server(answer_health: bool) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3959,7 +3794,6 @@ async fn wedging_server(answer_health: bool) -> (String, Arc<std::sync::atomic::
                     subscribed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 if wedged.load(std::sync::atomic::Ordering::SeqCst) && !(health && answer_health) {
-                    // Held open, never answered.
                     let _ = socket.read(&mut buf).await;
                     std::future::pending::<()>().await;
                 }
@@ -3992,8 +3826,6 @@ async fn wedging_server(answer_health: bool) -> (String, Arc<std::sync::atomic::
     (base, subscriptions)
 }
 
-/// Run one prompt against `base` with the given bus bounds; returns the
-/// error chip and the Done once it settles.
 async fn wedged_run(base: String, timeouts: BusTimeouts) -> (Option<String>, DoneStatus, String) {
     let (event_tx, mut events) = mpsc::channel(64);
     let (_steer_tx, steering) = mpsc::channel(1);
@@ -4033,9 +3865,6 @@ async fn wedged_run(base: String, timeouts: BusTimeouts) -> (Option<String>, Don
     .expect("a wedged server must end the turn")
 }
 
-/// A server that stops serving without exiting (stopped, hung) still
-/// accepts connections, so reconnects alone would keep the turn Working
-/// for half an hour. One silence and an unanswered health check end it.
 #[tokio::test]
 async fn a_wedged_server_fails_the_turn_after_one_silence() {
     let (base, subscriptions) = wedging_server(false).await;
@@ -4058,12 +3887,9 @@ async fn a_wedged_server_fails_the_turn_after_one_silence() {
         "{:?}",
         start.elapsed()
     );
-    // Checked on the live stream's silence, before any reconnect.
     assert_eq!(subscriptions.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-/// A server that still answers health checks but whose bus never frames
-/// again is given up on once the wedge budget passes.
 #[tokio::test]
 async fn a_frameless_bus_fails_the_turn_past_the_wedge_budget() {
     let (base, _) = wedging_server(true).await;
@@ -4088,8 +3914,6 @@ async fn a_frameless_bus_fails_the_turn_past_the_wedge_budget() {
     );
 }
 
-/// The live case: a SIGSTOPped `opencode serve`. The turn fails fast and the
-/// stopped process is torn down with the run.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_stopped_server_process_fails_the_turn_and_is_torn_down() {
@@ -4137,7 +3961,6 @@ async fn a_stopped_server_process_fails_the_turn_and_is_torn_down() {
         "{:?}",
         start.elapsed()
     );
-    // The run ends only once its server is gone.
     let rest = tokio::time::timeout(Duration::from_secs(5), stream.next()).await;
     assert!(matches!(rest, Ok(None)), "{rest:?}");
     let pid = std::fs::read_to_string(fixture.path().join("pid")).unwrap();

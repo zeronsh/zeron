@@ -1,4 +1,3 @@
-//! Windows npm Codex must survive the production registry and ListHarnesses RPC.
 #![cfg(windows)]
 
 use zeron_engine::{EngineCore, registry::default_registry};
@@ -36,9 +35,6 @@ async fn catalog_child() {
     println!("Codex RPC descriptor: {codex}");
 }
 
-/// `npm i -g @openai/codex` leaves a `codex.cmd` shim on PATH (the native
-/// payload stays buried in `node_modules`): that shim is what the registry
-/// must discover and the launcher must be able to run.
 #[test]
 fn npm_codex_is_offered_by_production_catalog() {
     let dir = tempfile::tempdir().unwrap();

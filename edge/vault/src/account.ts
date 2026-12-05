@@ -1,47 +1,16 @@
-/**
- * VaultAccount — one Durable Object per (user, provider), `acct1/{userId}/{provider}`:
- * the provider's stored logins ("accounts", any number), which one is ACTIVE
- * (grants come from it), the devices allowed to draw grants, generations,
- * status and refresh bookkeeping per account. The github object also holds
- * pending device-flow attempts and the App installation tokens it minted
- * (sealed, reused until 15 minutes before they expire).
- *
- * The point of one object per provider is refresh-token safety. Providers
- * rotate refresh tokens and treat reuse as theft (OpenAI signs the user out),
- * so two concurrent refreshes from one chain must never happen. A DO is
- * single-threaded, but it still interleaves events across `await`s — the
- * upstream fetch especially — so refreshes go through `refreshing`, an
- * in-memory promise gate per account: every caller that finds a refresh due
- * while one is in flight awaits the same promise, then re-reads the account.
- * Commits run under `blockConcurrencyWhile` and re-check the generation they
- * started from, so an upload that lands mid-refresh wins and the refreshed
- * tokens are dropped. A new generation is always persisted BEFORE any grant
- * built from it is returned (and the output gate holds the reply until the
- * write is durable). Generations count across the object's accounts, so an
- * envelope's AAD never repeats.
- *
- * Accounts: a sign-in to a login already stored (same email + organization,
- * same ChatGPT account, same API key, same GitHub login) replaces it; any
- * other adds one; either way it becomes active. Forgetting the active account
- * leaves none active until the user picks one.
- *
- * Failure semantics (design "Grants"): `reconnect` from the adapter marks the
- * account `needs_reconnect` and stops grants from it; `transient` keeps the
- * current generation, serves the still-valid token if there is one, and
- * retries on a later grant (no sooner than `REFRESH_BACKOFF_MS`).
- *
- * KEK rotation is lazy: every decrypt of an account sealed under the previous
- * key re-seals it under the current one (see `open`).
- */
 import { DurableObject } from "cloudflare:workers";
+import { isKeyProvider } from "./api";
 import type {
   Grant,
   GithubDevicePoll,
   GithubRepoView,
   GithubDeviceStart,
+  GithubInstallationView,
+  GithubListingView,
+  GithubUnavailableView,
   VaultAccountProfile,
   VaultAccountView,
-  VaultConnectionView,
+  VaultProviderConnectionView,
   VaultMaterial,
   VaultProviderId,
   VaultResult,
@@ -55,27 +24,43 @@ import { devicesStub } from "./names";
 import { adapterFor } from "./providers";
 import { codexEmail } from "./providers/codex";
 import { fetchGithubLogin, parseGithubToken, pollDeviceFlow, startDeviceFlow } from "./providers/github";
-import { appJwt, findInstallation, installUrl, mintInstallationToken, repoAccess } from "./providers/github-app";
-import { filterRepos, listGithubBranches, listGithubRepos } from "./providers/github-repos";
+import {
+  accountId,
+  appJwt,
+  findInstallation,
+  installUrl,
+  manageInstallationUrl,
+  mintInstallationToken,
+  repoAccess,
+  revokeInstallationToken,
+  revokeUserToken,
+  type Revocation
+} from "./providers/github-app";
+import {
+  filterRepos,
+  listGithubBranches,
+  listGithubRepos,
+  mergeListings,
+  type FoundInstallation,
+  type ListedRepo
+} from "./providers/github-repos";
 import type { FetchFn, GrantMaterial, ProviderAdapter } from "./providers/types";
 import { fetchUsage, hasUsage } from "./providers/usage";
 import { fail, ok, type VaultFailure } from "./result";
 
-/** A refresh attempted this recently is not retried while the current token
- * is still good: bounds upstream traffic during a provider outage, and for
- * providers whose tokens are always "due" (short-lived) it caps refreshes. */
 export const REFRESH_BACKOFF_MS = 60_000;
-/** Concurrent GitHub device flows kept per user; older ones are dropped. */
 const MAX_FLOWS = 5;
 const CANARY_KEEP = 60;
-/** Canary warns when a non-refreshable credential has less life than this. */
 const CANARY_EXPIRY_WARNING_MS = 30 * 24 * 60 * 60_000;
-/** A cached installation token is handed out again only with more life than
- * this — above the engine's 10-minute re-grant lead, so a re-grant never
- * gets back the token it is replacing. */
 const INSTALLATION_TOKEN_REUSE_MS = 15 * 60_000;
-/** More logins per provider than anyone plausibly keeps; bounds the object. */
 const MAX_ACCOUNTS = 20;
+const MAX_GITHUB_LOGINS = 10;
+const MAX_GITHUB_SESSIONS = 2000;
+const MAX_LISTED_REPOS = 2000;
+const REVOKE_RETRY_MS = 60_000;
+const REVOKE_RETRY_MAX_MS = 60 * 60_000;
+const REVOKE_USER_TOKEN_FOR_MS = 7 * 24 * 60 * 60_000;
+const REVOKE_BATCH = 50;
 const PROFILE_FIELD_MAX = 200;
 
 type AccountKind = VaultAccountView["kind"];
@@ -85,23 +70,48 @@ type AccountRow = {
   generation: number;
   status: string;
   kind: string;
-  /** De-duplication key (lower-cased email|org, key fingerprint, …); null =
-   * unknown, never matched. */
   identity: string | null;
   account: string | null;
-  /** Non-secret `VaultAccountProfile` JSON. */
   profile: string | null;
   authorized_devices: string;
   envelope: string;
   created_at: number;
   updated_at: number;
-  /** Non-secret end of life for credentials that cannot refresh. */
   hard_expires_at: number | null;
   last_refresh_at: number | null;
   last_attempt_at: number | null;
   last_error: string | null;
   failures: number;
 };
+
+type GithubSessionRow = {
+  device_id: string;
+  repo: string;
+  login: string;
+  account: string | null;
+  installation_id: number;
+  created_at: number;
+};
+
+type RepoProbe =
+  | {
+      readonly kind: "reach";
+      readonly login: string;
+      readonly account: string | undefined;
+      readonly generation: number;
+      readonly material: GrantMaterial;
+      readonly installation: FoundInstallation;
+      readonly push: boolean;
+    }
+  | { readonly kind: "no_installation"; readonly accessToken: string }
+  | { readonly kind: "no_repo" }
+  | { readonly kind: "dead" }
+  | { readonly kind: "flaky"; readonly failure: VaultFailure }
+  | { readonly kind: "refused"; readonly failure: VaultFailure };
+
+type LoginListing =
+  | { readonly ok: true; readonly account: string | undefined; readonly repos: readonly ListedRepo[] }
+  | { readonly ok: false; readonly failure: VaultFailure };
 
 type FlowRow = {
   flow_id: string;
@@ -112,8 +122,6 @@ type FlowRow = {
   authorized_devices: string;
 };
 
-/** `ok` = a new generation was committed, or another write superseded the
- * refresh; either way, re-read the account. */
 type RefreshDone =
   | { readonly kind: "ok" }
   | { readonly kind: "reconnect"; readonly reason: string }
@@ -122,13 +130,10 @@ type RefreshDone =
 export interface CanaryResult {
   readonly provider: VaultProviderId;
   readonly ok: boolean;
-  /** `refreshed` · `valid` · `expiring` · `missing` · `needs_reconnect` ·
-   * `not_refreshable` · `upstream` · `error` — the worst over the accounts. */
   readonly status: string;
   readonly at: number;
 }
 
-/** Account stored but unreadable (corruption, AAD mismatch, rotated KEK). */
 class RecordUnreadable extends Error {}
 
 const parseDevices = (json: string): string[] => {
@@ -150,7 +155,6 @@ const parseProfile = (json: string | null): VaultAccountProfile => {
   }
 };
 
-/** Only short plain strings survive: the profile is display data. */
 export const cleanProfile = (profile: VaultAccountProfile | undefined): VaultAccountProfile => {
   const out: Record<string, string> = {};
   for (const key of ["email", "displayName", "organization", "plan"] as const) {
@@ -161,15 +165,36 @@ export const cleanProfile = (profile: VaultAccountProfile | undefined): VaultAcc
 };
 
 const flowAad = (userId: string, flowId: string): string => `${userId}|github|flow:${flowId}`;
-/** A cached token is for one repository at one access level. */
 const repoTokenKey = (installationId: number, repo: string, readOnly: boolean): string =>
   `${installationId}:${repo.toLowerCase()}:${readOnly ? "read" : "write"}`;
-const repoTokenAad = (userId: string, key: string): string => `${userId}|github|repo-token:${key}`;
+const mintedTokenAad = (userId: string, id: string): string => `${userId}|github|installation-token:${id}`;
 
-/** Why a session can't reach `owner`, in words the engine shows the user. */
-const notInstalled = (owner: string, slug: string | undefined): string =>
-  `github_app_not_installed: The Zeron GitHub App isn't installed on ${owner}` +
-  (slug ? ` — install it at ${installUrl(slug)}` : "");
+type RevocationRow = {
+  id: string;
+  kind: string;
+  envelope: string;
+  aad: string;
+  login: string | null;
+  give_up_at: number;
+  attempts: number;
+  next_at: number;
+};
+
+const notInstalled = (owner: string, slug: string | undefined, targetId?: number): string =>
+  `github_app_not_installed: The Zeron GitHub App isn't installed on ${owner}, or no GitHub account you connected can reach it` +
+  (slug ? ` — install it at ${installUrl(slug, targetId)}` : "") +
+  ", or connect the account that can in Settings → Cloud";
+
+const loginKey = (row: Pick<AccountRow, "identity" | "slot">): string => row.identity ?? `slot:${row.slot}`;
+
+const loginName = (account: string | null | undefined): string => account ?? "your GitHub account";
+
+const needsReconnecting = (account: string | null | undefined): string =>
+  `github_account_needs_reconnect: GitHub account ${loginName(account)} needs reconnecting. Reconnect it in Settings → Cloud, then send again.`;
+const wasDisconnected = (account: string | null | undefined): string =>
+  `github_account_disconnected: GitHub account ${loginName(account)} was disconnected, and this session uses it. Connect it again in Settings → Cloud, or start a new session.`;
+const noLongerReaches = (account: string | null | undefined, repo: string): string =>
+  `github_account_no_access: GitHub account ${loginName(account)} can't reach ${repo} any more, and this session uses it. Give it access on GitHub, or start a new session.`;
 
 const hardExpired = (row: AccountRow, now: number): boolean =>
   row.hard_expires_at !== null && row.hard_expires_at <= now;
@@ -179,21 +204,18 @@ const statusOf = (row: AccountRow, now: number): "connected" | "needsReconnect" 
 
 const kindOf = (provider: VaultProviderId, secret: unknown): AccountKind => {
   if (provider === "github") return "github";
-  if (provider === "anthropic-key" || provider === "openai-key") return "api-key";
+  if (isKeyProvider(provider)) return "api-key";
   if (provider === "claude" && (secret as { kind?: string } | null)?.kind === "setup-token") return "setup-token";
   return "oauth";
 };
 
-/** Canary statuses, worst first: the provider reports its worst account. */
 const CANARY_SEVERITY = ["error", "needs_reconnect", "upstream", "expiring", "not_refreshable", "missing", "valid", "refreshed"];
 
 export class VaultAccount extends DurableObject<Env> {
   private readonly sql: SqlStorage;
-  /** Resolved at call time so tests can stub the global `fetch`. */
   private readonly fetchFn: FetchFn = (input, init) => fetch(input, init);
   private userId = "";
   private provider: VaultProviderId = "codex";
-  /** One refresh in flight per account (by slot). */
   private readonly refreshing = new Map<string, Promise<RefreshDone>>();
   private readonly polls = new Map<string, Promise<VaultResult<GithubDevicePoll>>>();
 
@@ -235,21 +257,85 @@ export class VaultAccount extends DurableObject<Env> {
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS canary (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, ok INTEGER NOT NULL, status TEXT NOT NULL)"
     );
-    // Whole-installation tokens are no longer minted; drop any still cached.
     this.sql.exec("DROP TABLE IF EXISTS installation_tokens");
+    this.sql.exec("DROP TABLE IF EXISTS repo_tokens");
     this.sql.exec(
-      `CREATE TABLE IF NOT EXISTS repo_tokens (
-        key TEXT PRIMARY KEY,
+      `CREATE TABLE IF NOT EXISTS github_tokens (
+        id TEXT PRIMARY KEY,
+        key TEXT NOT NULL,
+        login TEXT NOT NULL,
         installation_id INTEGER NOT NULL,
         envelope TEXT NOT NULL,
         expires_at INTEGER NOT NULL
       )`
     );
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS github_revocations (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        envelope TEXT NOT NULL,
+        aad TEXT NOT NULL,
+        login TEXT,
+        give_up_at INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_at INTEGER NOT NULL
+      )`
+    );
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS github_installations (
+        installation_id INTEGER PRIMARY KEY,
+        target TEXT,
+        target_type TEXT,
+        seen_at INTEGER NOT NULL
+      )`
+    );
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS github_login_installations (
+        login TEXT NOT NULL,
+        account TEXT,
+        installation_id INTEGER NOT NULL,
+        seen_at INTEGER NOT NULL,
+        PRIMARY KEY (login, installation_id)
+      )`
+    );
+    this.sql.exec(
+      `CREATE TABLE IF NOT EXISTS github_sessions (
+        device_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        login TEXT NOT NULL,
+        account TEXT,
+        installation_id INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, repo)
+      )`
+    );
     this.migrateSingleRecord();
+    this.settleGithubLogins();
   }
 
-  /** The pre-accounts layout held one `record` row: it becomes the provider's
-   * one (active) account, same generation and envelope (so the same AAD). */
+  private settleGithubLogins(): void {
+    this.sql.exec(
+      "UPDATE accounts SET identity = 'login:' || lower(account) WHERE kind = 'github' AND identity IS NULL AND account IS NOT NULL"
+    );
+    const twins = this.sql
+      .exec<{ identity: string }>(
+        "SELECT identity FROM accounts WHERE kind = 'github' AND identity IS NOT NULL GROUP BY identity HAVING COUNT(*) > 1"
+      )
+      .toArray();
+    for (const { identity } of twins) {
+      const [keep, ...rest] = this.sql
+        .exec<{ slot: string }>(
+          "SELECT slot FROM accounts WHERE identity = ? ORDER BY status = 'connected' DESC, generation DESC",
+          identity
+        )
+        .toArray();
+      for (const { slot } of rest) {
+        this.sql.exec("DELETE FROM accounts WHERE slot = ?", slot);
+        if (this.getMeta("active") === slot) this.setMeta("active", keep!.slot);
+      }
+    }
+  }
+
   private migrateSingleRecord(): void {
     const legacy = this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'record'").toArray();
     if (legacy.length === 0) return;
@@ -283,11 +369,7 @@ export class VaultAccount extends DurableObject<Env> {
     this.sql.exec("DROP TABLE record");
   }
 
-  // ── RPC surface ──────────────────────────────────────────────────────────
-
-  /** The provider's connection, summarized from its active account (else
-   * its most recent one); null when it holds none. */
-  view(userId: string, provider: VaultProviderId): VaultResult<VaultConnectionView | null> {
+  view(userId: string, provider: VaultProviderId): VaultResult<VaultProviderConnectionView | null> {
     const owner = this.claim(userId, provider);
     if (owner) return owner;
     const rows = this.rows();
@@ -305,7 +387,6 @@ export class VaultAccount extends DurableObject<Env> {
     });
   }
 
-  /** Every stored login, most recently updated first. */
   accounts(userId: string, provider: VaultProviderId): VaultResult<VaultAccountView[]> {
     const owner = this.claim(userId, provider);
     if (owner) return owner;
@@ -331,7 +412,6 @@ export class VaultAccount extends DurableObject<Env> {
     });
   }
 
-  /** Grant access to `authorizedDevices` on every account of the provider. */
   authorize(userId: string, provider: VaultProviderId, authorizedDevices: string[]): VaultResult<null> {
     const owner = this.claim(userId, provider);
     if (owner) return owner;
@@ -340,7 +420,6 @@ export class VaultAccount extends DurableObject<Env> {
     return ok(null);
   }
 
-  /** `slot` becomes the account grants come from; `null` = none. */
   activate(userId: string, provider: VaultProviderId, slot: string | null): VaultResult<VaultAccountView[]> {
     const owner = this.claim(userId, provider);
     if (owner) return owner;
@@ -353,70 +432,81 @@ export class VaultAccount extends DurableObject<Env> {
     return ok(this.accountViews());
   }
 
-  /** Delete one account. The active one leaves none active. Idempotent. */
-  forget(
+  async forget(
     userId: string,
     provider: VaultProviderId,
     slot: string
-  ): VaultResult<{ readonly removed: boolean; readonly accounts: VaultAccountView[] }> {
+  ): Promise<VaultResult<{ readonly removed: boolean; readonly accounts: VaultAccountView[] }>> {
     const owner = this.claim(userId, provider);
     if (owner) return owner;
-    const removed = this.row(slot) !== undefined;
+    const row = this.row(slot);
+    const removed = row !== undefined;
+    if (provider === "github" && row) this.queueLoginRevocations(row);
     this.sql.exec("DELETE FROM accounts WHERE slot = ?", slot);
-    if (this.getMeta("active") === slot) this.deleteMeta("active");
-    if (this.rows().length === 0) this.sql.exec("DELETE FROM repo_tokens");
+    if (this.getMeta("active") === slot) {
+      const next = provider === "github" ? this.rankedLogins()[0] : undefined;
+      if (next) this.setMeta("active", next.slot);
+      else this.deleteMeta("active");
+    }
+    if (provider === "github" && row) {
+      this.sql.exec("DELETE FROM github_login_installations WHERE login = ?", loginKey(row));
+      this.dropUnreachedInstallations();
+      await this.revokeDue();
+    }
     return ok({ removed, accounts: this.accountViews() });
   }
 
-  /** Wipe every account (and pending flows). Idempotent. The generation
-   * counter survives, so a later upload never reuses an old generation's AAD. */
-  disconnect(userId: string, provider: VaultProviderId): VaultResult<{ readonly removed: boolean }> {
+  async disconnect(userId: string, provider: VaultProviderId): Promise<VaultResult<{ readonly removed: boolean }>> {
     const owner = this.claim(userId, provider);
     if (owner) return owner;
     const removed = this.rows().length > 0;
+    if (provider === "github") for (const row of this.rows()) this.queueLoginRevocations(row);
     this.sql.exec("DELETE FROM accounts");
     this.sql.exec("DELETE FROM github_flows");
-    this.sql.exec("DELETE FROM repo_tokens");
+    this.sql.exec("DELETE FROM github_login_installations");
+    this.sql.exec("DELETE FROM github_installations");
     this.deleteMeta("active");
+    if (provider === "github") await this.revokeDue();
     return ok({ removed });
   }
 
-  /** Issue a grant from the ACTIVE account to an already-authenticated
-   * device (VaultDevices verified the signature, the fence, and that neither
-   * the device nor its parent is revoked). Authorized when the account's
-   * `authorizedDevices` lists the device OR its parent (a Cloud session
-   * sandbox under the logical Cloud device). A `github` grant is an App
-   * installation token for `repo`'s owner; the user token itself is never
-   * granted. */
+  async alarm(): Promise<void> {
+    this.userId = this.getMeta("owner") ?? "";
+    this.provider = (this.getMeta("provider") as VaultProviderId | undefined) ?? this.provider;
+    await this.revokeDue();
+  }
+
   grant(
     userId: string,
     provider: VaultProviderId,
     deviceId: string,
     parentId?: string,
-    repo?: string
+    repo?: string,
+    inheritFrom?: string
   ): Promise<VaultResult<Grant>> {
     const owner = this.claim(userId, provider);
     if (owner) return Promise.resolve(owner);
     return this.guard(async () => {
+      const allowed = (row: AccountRow): VaultFailure | undefined => {
+        const devices = parseDevices(row.authorized_devices);
+        return devices.includes(deviceId) || (parentId !== undefined && devices.includes(parentId))
+          ? undefined
+          : fail("not_authorized", `device is not authorized for ${provider}`);
+      };
+      if (provider === "github") {
+        if (repo === undefined) return fail("bad_request", "github grants need the repository they are for");
+        return this.githubGrant(deviceId, repo, allowed, inheritFrom);
+      }
       const active = this.activeRow();
       if (!active) {
         return fail("not_found", this.rows().length > 0 ? `no ${provider} account is active` : `no ${provider} credential`);
       }
-      const usable = await this.usableMaterial(active.slot, (row) => {
-        const allowed = parseDevices(row.authorized_devices);
-        return allowed.includes(deviceId) || (parentId !== undefined && allowed.includes(parentId))
-          ? undefined
-          : fail("not_authorized", `device is not authorized for ${provider}`);
-      });
+      const usable = await this.usableMaterial(active.slot, allowed);
       if (!usable.ok) return usable;
-      if (provider !== "github") return ok(this.toGrant(usable.value.generation, usable.value.material));
-      if (repo === undefined) return fail("bad_request", "github grants need the repository they are for");
-      return this.installationGrant(active.slot, usable.value.generation, usable.value.material, repo);
+      return ok(this.toGrant(usable.value.generation, usable.value.material, active.slot));
     });
   }
 
-  /** Plan usage of one Claude or Codex account, read here; the token never
-   * leaves. Refreshes the token first when due (same path as grants). */
   usage(userId: string, provider: VaultProviderId, slot: string): Promise<VaultResult<VaultUsageView>> {
     const owner = this.claim(userId, provider);
     if (owner) return Promise.resolve(owner);
@@ -436,54 +526,78 @@ export class VaultAccount extends DurableObject<Env> {
     });
   }
 
-  /** Repositories the user's GitHub connection can reach (users only — the
-   * caller checks). Same refresh path as grants; the token never leaves. */
-  githubRepos(userId: string, query?: string): Promise<VaultResult<GithubRepoView[]>> {
+  async githubRepos(userId: string, query?: string): Promise<VaultResult<GithubRepoView[]>> {
+    const listing = await this.githubListing(userId, query);
+    return listing.ok ? ok([...listing.value.repos]) : listing;
+  }
+
+  githubListing(userId: string, query?: string): Promise<VaultResult<GithubListingView>> {
     const owner = this.claim(userId, "github");
     if (owner) return Promise.resolve(owner);
     return this.guard(async () => {
-      const slot = this.activeRow()?.slot;
-      if (!slot) return fail("not_found", "no github credential");
-      const usable = await this.usableMaterial(slot, () => undefined);
-      if (!usable.ok) return usable;
-      const listing = await listGithubRepos(usable.value.material.accessToken, this.fetchFn);
-      if (listing.kind === "unauthorized") {
-        this.markReconnect(slot, usable.value.generation, "GitHub answered 401");
-        return fail("needs_reconnect", "GitHub rejected the stored token; reconnect GitHub");
+      const rows = this.rankedLogins().slice(0, MAX_GITHUB_LOGINS);
+      if (rows.length === 0) return fail("not_found", "no github credential");
+      const listings = await Promise.all(rows.map((row) => this.listLogin(row)));
+      const answered = listings.flatMap((listing) => (listing.ok ? [listing] : []));
+      const failures = listings.flatMap((listing) => (listing.ok ? [] : [listing.failure]));
+      if (answered.length === 0) {
+        return failures.find((failure) => failure.error === "needs_reconnect") ?? failures[0]!;
       }
-      if (listing.kind === "failed") return fail("upstream", `GitHub repository listing failed: ${listing.reason}`);
-      return ok(filterRepos(listing.repos, query));
+      const unavailable = rows.flatMap((row, i): GithubUnavailableView[] => {
+        const listing = listings[i]!;
+        if (listing.ok) return [];
+        return [
+          {
+            slot: row.slot,
+            ...(row.account ? { account: row.account } : {}),
+            reason: listing.failure.error === "needs_reconnect" ? "needs_reconnect" : "upstream"
+          }
+        ];
+      });
+      return ok({
+        repos: filterRepos(mergeListings(answered), query).slice(0, MAX_LISTED_REPOS),
+        installations: this.installationViews(),
+        ...(unavailable.length > 0 ? { unavailable } : {})
+      });
     });
   }
 
-  /** Branch names of `repo` through the user's connection (users only — the
-   * caller checks). Same refresh path as grants; the token never leaves. */
   githubBranches(userId: string, repo: string): Promise<VaultResult<string[]>> {
     const owner = this.claim(userId, "github");
     if (owner) return Promise.resolve(owner);
     return this.guard(async () => {
-      const slot = this.activeRow()?.slot;
-      if (!slot) return fail("not_found", "no github credential");
-      const usable = await this.usableMaterial(slot, () => undefined);
-      if (!usable.ok) return usable;
-      const listing = await listGithubBranches(usable.value.material.accessToken, repo, this.fetchFn);
-      switch (listing.kind) {
-        case "unauthorized":
-          this.markReconnect(slot, usable.value.generation, "GitHub answered 401");
-          return fail("needs_reconnect", "GitHub rejected the stored token; reconnect GitHub");
-        case "not_found":
-          return fail("not_found", `GitHub can't see ${repo} through this connection`);
-        case "failed":
-          return fail("upstream", `GitHub branch listing failed: ${listing.reason}`);
-        case "ok":
-          return ok(listing.branches);
+      const rows = this.rankedLogins();
+      if (rows.length === 0) return fail("not_found", "no github credential");
+      let dead: AccountRow | undefined;
+      let flaky: VaultFailure | undefined;
+      for (const row of rows) {
+        const usable = await this.githubUsable(row.slot, () => undefined);
+        if (!usable.ok) {
+          if (usable.error === "needs_reconnect") dead ??= row;
+          else flaky ??= usable;
+          continue;
+        }
+        const listing = await listGithubBranches(usable.value.material.accessToken, repo, this.fetchFn);
+        switch (listing.kind) {
+          case "ok":
+            return ok(listing.branches);
+          case "unauthorized":
+            this.markReconnect(row.slot, usable.value.generation, "GitHub answered 401");
+            dead ??= row;
+            break;
+          case "failed":
+            flaky ??= fail("upstream", `GitHub branch listing failed: ${listing.reason}`);
+            break;
+          case "not_found":
+            break;
+        }
       }
+      if (flaky) return flaky;
+      if (dead) return fail("needs_reconnect", `GitHub account ${loginName(dead.account)} needs reconnecting. Reconnect it in Settings → Cloud.`);
+      return fail("not_found", `GitHub can't see ${repo} through this connection`);
     });
   }
 
-  /** Daily canary: force one refresh of every account through the same gate
-   * grants use (so a login kept but not in use stays alive too); the
-   * provider reports its worst account. */
   async canary(userId: string, provider: VaultProviderId): Promise<CanaryResult> {
     const at = Date.now();
     const finish = (okFlag: boolean, status: string): CanaryResult => {
@@ -520,8 +634,6 @@ export class VaultAccount extends DurableObject<Env> {
       if (!started.ok) return fail("upstream", `GitHub device flow failed: ${started.reason}`);
       const { start } = started;
       const flowId = randomId(16);
-      // The device code is a bearer for the pending authorization: sealed
-      // like any credential.
       const envelope = await sealJson(await this.keyring(), start.deviceCode, flowAad(userId, flowId));
       const now = Date.now();
       const expiresAt = now + start.expiresInSecs * 1000;
@@ -551,8 +663,6 @@ export class VaultAccount extends DurableObject<Env> {
     });
   }
 
-  /** Concurrent polls of one flow share a single upstream exchange: the
-   * device code is single-use, so a second exchange could only fail. */
   githubPoll(userId: string, flowId: string): Promise<VaultResult<GithubDevicePoll>> {
     const owner = this.claim(userId, "github");
     if (owner) return Promise.resolve(owner);
@@ -564,8 +674,6 @@ export class VaultAccount extends DurableObject<Env> {
     this.polls.set(flowId, run);
     return run;
   }
-
-  // ── internals ────────────────────────────────────────────────────────────
 
   private async canaryOne(row: AccountRow, at: number): Promise<{ ok: boolean; status: string }> {
     try {
@@ -590,56 +698,174 @@ export class VaultAccount extends DurableObject<Env> {
     }
   }
 
-  /**
-   * An App installation token for `repo` alone. The user token (already
-   * refreshed by `usableMaterial`) lists the installations the user can
-   * reach and reads the repository itself — the access check: a user who
-   * can't see it gets nothing, one who can't push gets a read-only token.
-   * The App JWT mints for that one repository, never the whole installation.
-   * A minted token is cached sealed (per repository and access level) and
-   * reused while it has more than `INSTALLATION_TOKEN_REUSE_MS` left; both
-   * checks still run on every grant, so losing access stops grants at once.
-   */
-  private async installationGrant(
-    slot: string,
-    generation: number,
-    user: GrantMaterial,
-    repo: string
+  private async githubGrant(
+    deviceId: string,
+    repo: string,
+    allowed: (row: AccountRow) => VaultFailure | undefined,
+    inheritFrom: string | undefined
   ): Promise<VaultResult<Grant>> {
+    const session = this.githubSession(deviceId, repo) ?? this.inheritGithubSession(deviceId, repo, inheritFrom);
+    return session ? this.sessionGrant(session, repo, allowed) : this.firstGithubGrant(deviceId, repo, allowed);
+  }
+
+  private async sessionGrant(
+    session: GithubSessionRow,
+    repo: string,
+    allowed: (row: AccountRow) => VaultFailure | undefined
+  ): Promise<VaultResult<Grant>> {
+    const row = this.rows().find((candidate) => loginKey(candidate) === session.login);
+    if (!row) return fail("needs_reconnect", wasDisconnected(session.account));
+    const probe = await this.probeRepo(row, repo, allowed);
+    switch (probe.kind) {
+      case "reach":
+        if (probe.installation.id !== session.installation_id) {
+          this.sql.exec(
+            "UPDATE github_sessions SET installation_id = ? WHERE device_id = ? AND repo = ?",
+            probe.installation.id,
+            session.device_id,
+            session.repo
+          );
+        }
+        return this.mintRepoGrant(probe, repo);
+      case "dead":
+        return fail("needs_reconnect", needsReconnecting(row.account ?? session.account));
+      case "flaky":
+      case "refused":
+        return probe.failure;
+      case "no_repo":
+        return fail("not_found", noLongerReaches(row.account ?? session.account, repo));
+      case "no_installation":
+        return fail("not_found", await this.notInstalledMessage(repo, probe.accessToken));
+    }
+  }
+
+  private async firstGithubGrant(
+    deviceId: string,
+    repo: string,
+    allowed: (row: AccountRow) => VaultFailure | undefined
+  ): Promise<VaultResult<Grant>> {
+    const rows = this.rankedLogins();
+    if (rows.length === 0) return fail("not_found", "no github credential");
+    let reader: (RepoProbe & { kind: "reach" }) | undefined;
+    let readerRow: AccountRow | undefined;
+    let flaky: VaultFailure | undefined;
+    let refused: VaultFailure | undefined;
+    let notInstalledToken: string | undefined;
+    let noRepo = false;
+    const dead: AccountRow[] = [];
+    for (const row of rows) {
+      const probe = await this.probeRepo(row, repo, allowed);
+      switch (probe.kind) {
+        case "reach":
+          if (probe.push) return this.mintAndKeep(deviceId, repo, row, probe, true);
+          if (!reader) {
+            reader = probe;
+            readerRow = row;
+          }
+          break;
+        case "dead":
+          dead.push(row);
+          break;
+        case "flaky":
+          flaky ??= probe.failure;
+          break;
+        case "refused":
+          refused ??= probe.failure;
+          break;
+        case "no_repo":
+          noRepo = true;
+          break;
+        case "no_installation":
+          notInstalledToken ??= probe.accessToken;
+          break;
+      }
+    }
+    if (reader && readerRow) return this.mintAndKeep(deviceId, repo, readerRow, reader, !flaky && dead.length === 0);
+    if (flaky) return flaky;
+    if (dead.length > 0) {
+      return fail("needs_reconnect", needsReconnecting(dead.flatMap((row) => row.account ?? []).join(", ") || undefined));
+    }
+    if (noRepo) return fail("not_found", `No GitHub account you connected can reach ${repo} through the Zeron app.`);
+    if (notInstalledToken !== undefined) return fail("not_found", await this.notInstalledMessage(repo, notInstalledToken));
+    return refused ?? fail("not_found", "no github credential");
+  }
+
+  private async mintAndKeep(
+    deviceId: string,
+    repo: string,
+    row: AccountRow,
+    probe: RepoProbe & { kind: "reach" },
+    keep: boolean
+  ): Promise<VaultResult<Grant>> {
+    const grant = await this.mintRepoGrant(probe, repo);
+    if (grant.ok && keep) {
+      this.saveGithubSession(deviceId, repo, loginKey(this.row(row.slot) ?? row), probe.account ?? null, probe.installation.id);
+    }
+    return grant;
+  }
+
+  private async probeRepo(
+    row: AccountRow,
+    repo: string,
+    allowed: (row: AccountRow) => VaultFailure | undefined
+  ): Promise<RepoProbe> {
+    const usable = await this.githubUsable(row.slot, allowed);
+    if (!usable.ok) {
+      if (usable.error === "needs_reconnect") return { kind: "dead" };
+      if (usable.error === "not_authorized") return { kind: "refused", failure: usable };
+      return { kind: "flaky", failure: usable };
+    }
+    const { generation, material, account } = usable.value;
+    const owner = repo.slice(0, repo.indexOf("/"));
+    const found = await findInstallation(material.accessToken, owner, this.fetchFn);
+    switch (found.kind) {
+      case "unauthorized":
+        this.markReconnect(row.slot, generation, "GitHub answered 401");
+        return { kind: "dead" };
+      case "failed":
+        return { kind: "flaky", failure: fail("upstream", `GitHub installation lookup failed: ${found.reason}`) };
+      case "none":
+        return { kind: "no_installation", accessToken: material.accessToken };
+      case "found":
+        break;
+    }
+    const access = await repoAccess(material.accessToken, repo, this.fetchFn);
+    switch (access.kind) {
+      case "unauthorized":
+        this.markReconnect(row.slot, generation, "GitHub answered 401");
+        return { kind: "dead" };
+      case "failed":
+        return { kind: "flaky", failure: fail("upstream", `GitHub repository lookup failed: ${access.reason}`) };
+      case "none":
+        return { kind: "no_repo" };
+      case "ok":
+        break;
+    }
+    const login = loginKey(this.row(row.slot) ?? row);
+    this.noteInstallation(login, account, found);
+    return { kind: "reach", login, account, generation, material, installation: found, push: access.push };
+  }
+
+  private async mintRepoGrant(probe: RepoProbe & { kind: "reach" }, repo: string): Promise<VaultResult<Grant>> {
     const clientId = this.env.GITHUB_APP_CLIENT_ID;
     const pem = this.env.GITHUB_APP_PRIVATE_KEY;
     if (!clientId || !pem) return fail("unavailable", "GitHub App installation tokens are not configured");
     const owner = repo.slice(0, repo.indexOf("/"));
-    const found = await findInstallation(user.accessToken, owner, this.fetchFn);
-    switch (found.kind) {
-      case "unauthorized":
-        this.markReconnect(slot, generation, "GitHub answered 401");
-        return fail("needs_reconnect", "GitHub rejected the stored token; reconnect GitHub");
-      case "failed":
-        return fail("upstream", `GitHub installation lookup failed: ${found.reason}`);
-      case "none":
-        return fail("not_found", notInstalled(owner, this.env.GITHUB_APP_SLUG));
-      case "found":
-        break;
-    }
-    const access = await repoAccess(user.accessToken, repo, this.fetchFn);
-    switch (access.kind) {
-      case "unauthorized":
-        this.markReconnect(slot, generation, "GitHub answered 401");
-        return fail("needs_reconnect", "GitHub rejected the stored token; reconnect GitHub");
-      case "failed":
-        return fail("upstream", `GitHub repository lookup failed: ${access.reason}`);
-      case "none":
-        return fail("not_found", `Your GitHub account can't reach ${repo} through the Zeron app.`);
-      case "ok":
-        break;
-    }
-    const readOnly = !access.push;
+    const { generation, material, installation: found } = probe;
+    const readOnly = !probe.push;
     const key = repoTokenKey(found.id, repo, readOnly);
+    const account = probe.account ?? material.account;
     const grant = (token: string, expiresAt: number): VaultResult<Grant> =>
-      ok({ provider: "github", accessToken: token, expiresAt, generation, ...(user.account ? { account: user.account } : {}) });
+      ok({
+        provider: "github",
+        accessToken: token,
+        expiresAt,
+        generation,
+        installationId: found.id,
+        ...(account ? { account } : {})
+      });
 
-    const cached = await this.cachedRepoToken(key);
+    const cached = await this.cachedRepoToken(key, probe.login);
     if (cached) return grant(cached.token, cached.expiresAt);
 
     let jwt: string;
@@ -653,11 +879,9 @@ export class VaultAccount extends DurableObject<Env> {
     const minted = await mintInstallationToken(jwt, found.id, { repository: name, readOnly }, this.fetchFn);
     switch (minted.kind) {
       case "gone":
-        this.sql.exec("DELETE FROM repo_tokens WHERE installation_id = ?", found.id);
+        this.sql.exec("DELETE FROM github_tokens WHERE installation_id = ?", found.id);
         return fail("not_found", notInstalled(owner, this.env.GITHUB_APP_SLUG));
       case "rejected":
-        // Our App credentials, never the user's: page someone, don't
-        // mark the user's connection.
         console.error(JSON.stringify({ event: "vault.github.app_rejected", reason: minted.reason }));
         return fail("unavailable", `GitHub refused the App's credentials (${minted.reason})`);
       case "failed":
@@ -665,44 +889,295 @@ export class VaultAccount extends DurableObject<Env> {
       case "ok":
         break;
     }
-    const envelope = await sealJson(await this.keyring(), minted.token, repoTokenAad(this.userId, key));
+    const id = randomId(12);
+    const envelope = await sealJson(await this.keyring(), minted.token, mintedTokenAad(this.userId, id));
+    this.sql.exec("DELETE FROM github_tokens WHERE expires_at <= ?", Date.now());
     this.sql.exec(
-      `INSERT INTO repo_tokens (key, installation_id, envelope, expires_at) VALUES (?, ?, ?, ?)
-       ON CONFLICT(key) DO UPDATE SET envelope = excluded.envelope, expires_at = excluded.expires_at`,
+      "INSERT INTO github_tokens (id, key, login, installation_id, envelope, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+      id,
       key,
+      probe.login,
       found.id,
       envelope,
       minted.expiresAt
     );
+    if (!this.rows().some((row) => loginKey(row) === probe.login)) {
+      this.queueMintedRevocations(probe.login);
+      await this.revokeDue();
+      return fail("needs_reconnect", wasDisconnected(account));
+    }
     await this.audit({
       event: "github_installation_token",
       provider: "github",
-      detail: `installation ${found.id} · ${repo}${readOnly ? " (read-only)" : ""}`
+      detail: `installation ${found.id} · ${repo}${readOnly ? " (read-only)" : ""} · ${account ?? "unknown login"}`
     });
     return grant(minted.token, minted.expiresAt);
   }
 
-  private async cachedRepoToken(key: string): Promise<{ readonly token: string; readonly expiresAt: number } | undefined> {
+  private async notInstalledMessage(repo: string, accessToken: string): Promise<string> {
+    const owner = repo.slice(0, repo.indexOf("/"));
+    const slug = this.env.GITHUB_APP_SLUG;
+    return notInstalled(owner, slug, slug ? await accountId(accessToken, owner, this.fetchFn) : undefined);
+  }
+
+  private async listLogin(row: AccountRow): Promise<LoginListing> {
+    const usable = await this.githubUsable(row.slot, () => undefined);
+    if (!usable.ok) {
+      return {
+        ok: false,
+        failure:
+          usable.error === "needs_reconnect"
+            ? fail("needs_reconnect", `GitHub account ${loginName(row.account)} needs reconnecting. Reconnect it in Settings → Cloud.`)
+            : usable
+      };
+    }
+    const { account, generation, material } = usable.value;
+    const listing = await listGithubRepos(material.accessToken, this.fetchFn);
+    if (listing.kind === "unauthorized") {
+      this.markReconnect(row.slot, generation, "GitHub answered 401");
+      return {
+        ok: false,
+        failure: fail("needs_reconnect", `GitHub account ${loginName(account)} needs reconnecting. Reconnect it in Settings → Cloud.`)
+      };
+    }
+    if (listing.kind === "failed") {
+      return { ok: false, failure: fail("upstream", `GitHub repository listing failed: ${listing.reason}`) };
+    }
+    const login = loginKey(this.row(row.slot) ?? row);
+    const now = Date.now();
+    for (const installation of listing.installations) this.noteInstallation(login, account, installation, now);
+    this.sql.exec("DELETE FROM github_login_installations WHERE login = ? AND seen_at < ?", login, now);
+    this.dropUnreachedInstallations();
+    return { ok: true, account, repos: listing.repos };
+  }
+
+  private async githubUsable(
+    slot: string,
+    authorize: (row: AccountRow) => VaultFailure | undefined
+  ): Promise<VaultResult<{ readonly generation: number; readonly material: GrantMaterial; readonly account: string | undefined }>> {
+    try {
+      const usable = await this.usableMaterial(slot, authorize);
+      if (!usable.ok) return usable;
+      return ok({ ...usable.value, account: await this.githubLoginOf(slot, usable.value.material) });
+    } catch (error) {
+      return this.failureOf(error);
+    }
+  }
+
+  private async githubLoginOf(slot: string, material: GrantMaterial): Promise<string | undefined> {
+    const row = this.row(slot);
+    if (!row || row.account) return row?.account ?? material.account;
+    const login = material.account ?? (await fetchGithubLogin(material.accessToken, this.fetchFn));
+    if (!login) return undefined;
+    const identity = `login:${login.toLowerCase()}`;
+    this.sql.exec("UPDATE accounts SET account = ?, identity = ? WHERE slot = ?", login, identity, slot);
+    this.sql.exec("UPDATE github_sessions SET login = ?, account = ? WHERE login = ?", identity, login, loginKey(row));
+    this.sql.exec("UPDATE github_login_installations SET login = ?, account = ? WHERE login = ?", identity, login, loginKey(row));
+    this.settleGithubLogins();
+    return login;
+  }
+
+  private rankedLogins(): AccountRow[] {
+    const active = this.getMeta("active");
+    return this.rows().sort(
+      (a, b) => Number(b.slot === active) - Number(a.slot === active) || b.created_at - a.created_at
+    );
+  }
+
+  private githubSession(deviceId: string, repo: string): GithubSessionRow | undefined {
+    return this.sql
+      .exec<GithubSessionRow>("SELECT * FROM github_sessions WHERE device_id = ? AND repo = ?", deviceId, repo.toLowerCase())
+      .toArray()[0];
+  }
+
+  private inheritGithubSession(deviceId: string, repo: string, parentDevice: string | undefined): GithubSessionRow | undefined {
+    const parent = parentDevice === undefined ? undefined : this.githubSession(parentDevice, repo);
+    if (!parent) return undefined;
+    this.saveGithubSession(deviceId, repo, parent.login, parent.account, parent.installation_id);
+    return this.githubSession(deviceId, repo);
+  }
+
+  private saveGithubSession(deviceId: string, repo: string, login: string, account: string | null, installationId: number): void {
+    this.sql.exec(
+      `INSERT INTO github_sessions (device_id, repo, login, account, installation_id, created_at) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(device_id, repo) DO NOTHING`,
+      deviceId,
+      repo.toLowerCase(),
+      login,
+      account,
+      installationId,
+      Date.now()
+    );
+    this.sql.exec(
+      `DELETE FROM github_sessions WHERE (device_id, repo) NOT IN
+         (SELECT device_id, repo FROM github_sessions ORDER BY created_at DESC, device_id LIMIT ?)`,
+      MAX_GITHUB_SESSIONS
+    );
+  }
+
+  private noteInstallation(login: string, account: string | undefined, installation: FoundInstallation, now = Date.now()): void {
+    this.sql.exec(
+      `INSERT INTO github_installations (installation_id, target, target_type, seen_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(installation_id) DO UPDATE SET target = excluded.target, target_type = excluded.target_type, seen_at = excluded.seen_at`,
+      installation.id,
+      installation.target ?? null,
+      installation.targetType ?? null,
+      now
+    );
+    this.sql.exec(
+      `INSERT INTO github_login_installations (login, account, installation_id, seen_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(login, installation_id) DO UPDATE SET account = excluded.account, seen_at = excluded.seen_at`,
+      login,
+      account ?? null,
+      installation.id,
+      now
+    );
+  }
+
+  private dropUnreachedInstallations(): void {
+    const reached = "(SELECT installation_id FROM github_login_installations)";
+    this.sql.exec(`DELETE FROM github_installations WHERE installation_id NOT IN ${reached}`);
+  }
+
+  private queueLoginRevocations(row: AccountRow): void {
+    const now = Date.now();
+    this.sql.exec(
+      `INSERT INTO github_revocations (id, kind, envelope, aad, login, give_up_at, attempts, next_at)
+       VALUES (?, 'user', ?, ?, ?, ?, 0, ?)`,
+      randomId(12),
+      row.envelope,
+      recordAad(this.userId, "github", row.generation),
+      row.account,
+      now + REVOKE_USER_TOKEN_FOR_MS,
+      now
+    );
+    this.queueMintedRevocations(loginKey(row));
+  }
+
+  private queueMintedRevocations(login: string): void {
+    const now = Date.now();
+    const minted = this.sql
+      .exec<{ id: string; envelope: string; expires_at: number }>(
+        "SELECT id, envelope, expires_at FROM github_tokens WHERE login = ? AND expires_at > ?",
+        login,
+        now
+      )
+      .toArray();
+    for (const token of minted) {
+      this.sql.exec(
+        `INSERT INTO github_revocations (id, kind, envelope, aad, login, give_up_at, attempts, next_at)
+         VALUES (?, 'installation', ?, ?, ?, ?, 0, ?)`,
+        token.id,
+        token.envelope,
+        mintedTokenAad(this.userId, token.id),
+        login,
+        token.expires_at,
+        now
+      );
+    }
+    this.sql.exec("DELETE FROM github_tokens WHERE login = ?", login);
+  }
+
+  private async revokeDue(): Promise<void> {
+    const now = Date.now();
+    const due = this.sql
+      .exec<RevocationRow>("SELECT * FROM github_revocations WHERE next_at <= ? ORDER BY next_at LIMIT ?", now, REVOKE_BATCH)
+      .toArray();
+    let revoked = 0;
+    let waiting = 0;
+    for (const row of due) {
+      if (row.give_up_at <= now) {
+        this.sql.exec("DELETE FROM github_revocations WHERE id = ?", row.id);
+        continue;
+      }
+      let outcome: Revocation;
+      try {
+        outcome = await this.revokeOne(row);
+      } catch (error) {
+        if (!(error instanceof VaultUnavailable)) {
+          console.error(JSON.stringify({ event: "vault.github.revoke_unreadable", kind: row.kind }));
+          this.sql.exec("DELETE FROM github_revocations WHERE id = ?", row.id);
+          continue;
+        }
+        outcome = "retry";
+      }
+      if (outcome === "retry") {
+        waiting++;
+        const backoff = Math.min(REVOKE_RETRY_MS * 2 ** row.attempts, REVOKE_RETRY_MAX_MS);
+        this.sql.exec(
+          "UPDATE github_revocations SET attempts = attempts + 1, next_at = ? WHERE id = ?",
+          Date.now() + backoff,
+          row.id
+        );
+      } else {
+        revoked++;
+        this.sql.exec("DELETE FROM github_revocations WHERE id = ?", row.id);
+      }
+    }
+    if (due.length > 0) {
+      console.log(JSON.stringify({ event: "vault.github.revoke", revoked, waiting }));
+      await this.audit({ event: "github_revoke", provider: "github", detail: `revoked ${revoked}, retrying ${waiting}` });
+    }
+    const next = this.sql.exec<{ at: number | null }>("SELECT MIN(next_at) AS at FROM github_revocations").toArray()[0]?.at;
+    if (next !== null && next !== undefined) await this.ctx.storage.setAlarm(Math.max(next, Date.now() + 1000));
+  }
+
+  private async revokeOne(row: RevocationRow): Promise<Revocation> {
+    const keyring = await this.keyring();
+    if (row.kind === "installation") {
+      const token = (await openJson<string>(keyring, row.envelope, row.aad)).value;
+      return revokeInstallationToken(token, this.fetchFn);
+    }
+    const secret = (await openJson<{ accessToken?: unknown }>(keyring, row.envelope, row.aad)).value;
+    const clientId = this.env.GITHUB_APP_CLIENT_ID;
+    const clientSecret = this.env.GITHUB_APP_CLIENT_SECRET;
+    if (typeof secret?.accessToken !== "string") return "gone";
+    if (!clientId || !clientSecret) return "retry";
+    return revokeUserToken(clientId, clientSecret, secret.accessToken, this.fetchFn);
+  }
+
+  private installationViews(): GithubInstallationView[] {
+    const links = this.sql
+      .exec<{ installation_id: number; account: string | null }>("SELECT installation_id, account FROM github_login_installations")
+      .toArray();
+    return this.sql
+      .exec<{ installation_id: number; target: string | null; target_type: string | null }>(
+        "SELECT installation_id, target, target_type FROM github_installations ORDER BY target, installation_id"
+      )
+      .toArray()
+      .map((row) => {
+        const manageUrl = manageInstallationUrl(row.installation_id, row.target ?? undefined, row.target_type ?? undefined);
+        return {
+          id: row.installation_id,
+          ...(row.target ? { target: row.target } : {}),
+          ...(row.target_type ? { targetType: row.target_type } : {}),
+          reachedBy: links.flatMap((link) => (link.installation_id === row.installation_id && link.account ? [link.account] : [])),
+          ...(manageUrl ? { manageUrl } : {})
+        };
+      });
+  }
+
+  private async cachedRepoToken(
+    key: string,
+    login: string
+  ): Promise<{ readonly token: string; readonly expiresAt: number } | undefined> {
     const row = this.sql
-      .exec<{ envelope: string; expires_at: number }>("SELECT envelope, expires_at FROM repo_tokens WHERE key = ?", key)
+      .exec<{ id: string; envelope: string; expires_at: number }>(
+        "SELECT id, envelope, expires_at FROM github_tokens WHERE key = ? AND login = ? ORDER BY expires_at DESC LIMIT 1",
+        key,
+        login
+      )
       .toArray()[0];
     if (!row || row.expires_at - Date.now() <= INSTALLATION_TOKEN_REUSE_MS) return undefined;
     try {
-      const opened = await openJson<string>(await this.keyring(), row.envelope, repoTokenAad(this.userId, key));
+      const opened = await openJson<string>(await this.keyring(), row.envelope, mintedTokenAad(this.userId, row.id));
       return { token: opened.value, expiresAt: row.expires_at };
     } catch (error) {
       if (error instanceof VaultUnavailable) throw error;
-      // Unreadable (rotated past, corrupt): mint a fresh one instead.
       return undefined;
     }
   }
 
-  /**
-   * An account's current credential, refreshed first when due — the one
-   * path grants and vault-side API calls share. Each pass re-reads the
-   * account; passes repeat only when another write (refresh commit, upload,
-   * forget) landed during an await.
-   */
   private async usableMaterial(
     slot: string,
     authorize: (row: AccountRow) => VaultFailure | undefined
@@ -748,13 +1223,11 @@ export class VaultAccount extends DurableObject<Env> {
     const flow = this.flow(flowId);
     if (!flow) return fail("not_found", "no such GitHub device flow");
     const now = Date.now();
-    const finished = (state: "connected" | "failed", extra: { account?: string; error?: string }) => {
+    const finished = (state: "connected" | "failed", extra: { account?: string; alreadyConnected?: boolean; error?: string }) => {
       this.sql.exec("DELETE FROM github_flows WHERE flow_id = ?", flowId);
       return ok<GithubDevicePoll>({ state, ...extra });
     };
     if (now >= flow.expires_at) return finished("failed", { error: "expired" });
-    // Polling faster than GitHub's interval earns `slow_down` penalties; an
-    // early poll is answered locally.
     if (now < flow.next_poll_at) return ok<GithubDevicePoll>({ state: "pending" });
 
     const deviceCode = await this.openFlow(userId, flow);
@@ -789,12 +1262,14 @@ export class VaultAccount extends DurableObject<Env> {
         if (!secret) return finished("failed", { error: "unexpected token response" });
         const stored = await this.store(secret, parseDevices(flow.authorized_devices), {});
         if (!stored.ok) return finished("failed", { error: stored.message });
-        return finished("connected", login ? { account: login } : {});
+        return finished("connected", {
+          ...(login ? { account: login } : {}),
+          ...(stored.value.added ? {} : { alreadyConnected: true })
+        });
       }
     }
   }
 
-  /** At most one refresh in flight per account; late arrivals share it. */
   private refreshOnce(row: AccountRow, secret: unknown): Promise<RefreshDone> {
     const inflight = this.refreshing.get(row.slot);
     if (inflight) return inflight;
@@ -814,13 +1289,13 @@ export class VaultAccount extends DurableObject<Env> {
       fetch: this.fetchFn,
       now: Date.now(),
       githubClientId: this.env.GITHUB_APP_CLIENT_ID,
-      githubClientSecret: this.env.GITHUB_APP_CLIENT_SECRET
+      githubClientSecret: this.env.GITHUB_APP_CLIENT_SECRET,
+      antigravityClientId: this.env.ANTIGRAVITY_OAUTH_CLIENT_ID,
+      antigravityClientSecret: this.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET
     });
     let generation = row.generation;
     const done = await this.ctx.blockConcurrencyWhile(async (): Promise<RefreshDone> => {
       const current = this.row(row.slot);
-      // Superseded by an upload or forget while upstream was answering:
-      // that write is the user's newer intent; drop the refreshed tokens.
       if (!current || current.generation !== row.generation) return { kind: "ok" };
       const now = Date.now();
       switch (outcome.kind) {
@@ -866,19 +1341,19 @@ export class VaultAccount extends DurableObject<Env> {
     return done;
   }
 
-  /**
-   * Seal `secret` as the next generation of the account it identifies (the
-   * same login signed in again) or of a new account, and make that account
-   * active — a sign-in is a request to use it.
-   */
-  private async store(secret: unknown, authorizedDevices: string[], profile: VaultAccountProfile): Promise<VaultResult<string>> {
+  private async store(
+    secret: unknown,
+    authorizedDevices: string[],
+    profile: VaultAccountProfile
+  ): Promise<VaultResult<{ readonly slot: string; readonly added: boolean }>> {
     const keyring = await this.keyring();
     const identity = await this.identityOf(secret, profile);
     const adapter = this.adapter();
-    return this.ctx.blockConcurrencyWhile(async (): Promise<VaultResult<string>> => {
+    return this.ctx.blockConcurrencyWhile(async (): Promise<VaultResult<{ readonly slot: string; readonly added: boolean }>> => {
       const existing = identity === undefined ? undefined : this.rows().find((row) => row.identity === identity);
-      if (!existing && this.rows().length >= MAX_ACCOUNTS) {
-        return fail("bad_request", `at most ${MAX_ACCOUNTS} ${this.provider} accounts; remove one first`);
+      const most = this.provider === "github" ? MAX_GITHUB_LOGINS : MAX_ACCOUNTS;
+      if (!existing && this.rows().length >= most) {
+        return fail("bad_request", `at most ${most} ${this.provider} accounts; remove one first`);
       }
       const slot = existing?.slot ?? newSlot();
       const generation = this.lastGeneration() + 1;
@@ -908,17 +1383,18 @@ export class VaultAccount extends DurableObject<Env> {
       );
       this.setMeta("last_generation", String(generation));
       this.setMeta("active", slot);
-      return ok(slot);
+      return ok({ slot, added: !existing });
     });
   }
 
-  /** What makes two uploads the same login: never secret material itself. */
   private async identityOf(secret: unknown, profile: VaultAccountProfile): Promise<string | undefined> {
     const value = (secret ?? {}) as Record<string, unknown>;
+    const adapter = this.adapter();
+    if (adapter.identity) return adapter.identity(secret, profile);
+    if (isKeyProvider(this.provider)) {
+      return typeof value.key === "string" ? `key:${await keyId(utf8(value.key))}` : undefined;
+    }
     switch (this.provider) {
-      case "anthropic-key":
-      case "openai-key":
-        return typeof value.key === "string" ? `key:${await keyId(utf8(value.key))}` : undefined;
       case "github":
         return typeof value.login === "string" ? `login:${value.login.toLowerCase()}` : undefined;
       case "codex": {
@@ -932,24 +1408,22 @@ export class VaultAccount extends DurableObject<Env> {
     }
   }
 
-  private toGrant(generation: number, material: GrantMaterial): Grant {
+  private toGrant(generation: number, material: GrantMaterial, slot: string): Grant {
     return {
       provider: this.provider,
       accessToken: material.accessToken,
       expiresAt: material.expiresAt,
+      slot,
       generation,
       ...(material.accountId ? { accountId: material.accountId } : {}),
       ...(material.idToken ? { idToken: material.idToken } : {}),
       ...(material.account ? { account: material.account } : {}),
       ...(material.scopes ? { scopes: [...material.scopes] } : {}),
-      ...(material.subscriptionType ? { subscriptionType: material.subscriptionType } : {})
+      ...(material.subscriptionType ? { subscriptionType: material.subscriptionType } : {}),
+      ...(material.settings && Object.keys(material.settings).length > 0 ? { settings: { ...material.settings } } : {})
     };
   }
 
-  /** Stop issuing from an account until the user reconnects it (expired
-   * non-refreshable credential, or the provider rejected the token
-   * outright); persisted so `status` says so too. Scoped to the generation
-   * that failed. */
   private markReconnect(slot: string, generation: number, reason: string): void {
     this.sql.exec(
       "UPDATE accounts SET status = 'needs_reconnect', last_error = ? WHERE slot = ? AND generation = ?",
@@ -959,13 +1433,6 @@ export class VaultAccount extends DurableObject<Env> {
     );
   }
 
-  /**
-   * Decrypt an account. One sealed under `VAULT_KEK_PREVIOUS` is re-sealed
-   * under the current key (same generation, same AAD) and persisted before
-   * the plaintext is used, so normal traffic migrates accounts after a
-   * rotation. The write is conditional on the row still holding the envelope
-   * we opened: a concurrent upload or refresh commit wins.
-   */
   private async open(row: AccountRow): Promise<unknown> {
     const keyring = await this.keyring();
     const aad = recordAad(this.userId, this.provider, row.generation);
@@ -973,7 +1440,6 @@ export class VaultAccount extends DurableObject<Env> {
     try {
       opened = await openJson<unknown>(keyring, row.envelope, aad);
     } catch (error) {
-      // An unknown kid stays `unavailable` (503) and names the key.
       if (error instanceof VaultUnavailable) throw error;
       throw new RecordUnreadable(`${this.provider} record (generation ${row.generation}) could not be decrypted`);
     }
@@ -1000,8 +1466,6 @@ export class VaultAccount extends DurableObject<Env> {
     }
   }
 
-  /** Loaded per use: imported keys are cached per isolate by kid, and a
-   * missing/invalid secret must fail now rather than stay cached. */
   private keyring(): Promise<Keyring> {
     return loadKeyring(this.env);
   }
@@ -1010,19 +1474,22 @@ export class VaultAccount extends DurableObject<Env> {
     return adapterFor(this.provider);
   }
 
-  /** Refusals are values; only bugs throw. Messages never carry secrets. */
   private async guard<T>(run: () => Promise<VaultResult<T>>): Promise<VaultResult<T>> {
     try {
       return await run();
     } catch (error) {
-      if (error instanceof VaultUnavailable) return fail("unavailable", error.message, 503);
-      if (error instanceof RecordUnreadable) {
-        console.error(JSON.stringify({ event: "vault.unreadable", provider: this.provider, message: error.message }));
-        return fail("unavailable", error.message, 500);
-      }
-      console.error(JSON.stringify({ event: "vault.error", provider: this.provider, message: errorMessage(error) }));
-      return fail("unavailable", "internal vault error", 500);
+      return this.failureOf(error);
     }
+  }
+
+  private failureOf(error: unknown): VaultFailure {
+    if (error instanceof VaultUnavailable) return fail("unavailable", error.message, 503);
+    if (error instanceof RecordUnreadable) {
+      console.error(JSON.stringify({ event: "vault.unreadable", provider: this.provider, message: error.message }));
+      return fail("unavailable", error.message, 500);
+    }
+    console.error(JSON.stringify({ event: "vault.error", provider: this.provider, message: errorMessage(error) }));
+    return fail("unavailable", "internal vault error", 500);
   }
 
   private async audit(entry: AuditEntry): Promise<void> {
@@ -1033,8 +1500,6 @@ export class VaultAccount extends DurableObject<Env> {
     }
   }
 
-  /** Pin the object to its (user, provider) on first use; a mismatch is a
-   * routing bug and is refused rather than mixed. */
   private claim(userId: string, provider: VaultProviderId): VaultFailure | undefined {
     const owner = this.getMeta("owner");
     const slot = this.getMeta("provider");
@@ -1049,9 +1514,7 @@ export class VaultAccount extends DurableObject<Env> {
     return undefined;
   }
 
-  /** Most recently updated first. */
   private rows(): AccountRow[] {
-    // Creation order: a re-sign-in or a switch never moves an account.
     return this.sql.exec<AccountRow>("SELECT * FROM accounts ORDER BY created_at, slot").toArray();
   }
 
@@ -1074,6 +1537,9 @@ export class VaultAccount extends DurableObject<Env> {
       kind: (ACCOUNT_KINDS.includes(row.kind as AccountKind) ? row.kind : "oauth") as AccountKind,
       ...(row.account ? { account: row.account } : {}),
       ...parseProfile(row.profile),
+      ...(row.kind === "github" && row.account
+        ? { avatarUrl: `https://github.com/${encodeURIComponent(row.account)}.png?size=64` }
+        : {}),
       authorizedDevices: parseDevices(row.authorized_devices),
       createdAt: row.created_at,
       updatedAt: row.updated_at
@@ -1104,7 +1570,6 @@ export class VaultAccount extends DurableObject<Env> {
 
 const ACCOUNT_KINDS: readonly AccountKind[] = ["oauth", "setup-token", "api-key", "github"];
 
-/** Account ids: short, random, URL- and route-safe. */
 const newSlot = (): string => `a${randomId(9)}`;
 
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));

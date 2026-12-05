@@ -1,23 +1,3 @@
-/**
- * Boat (https://docs.boat.dev) as a `SandboxProvider`. The ONLY module that
- * knows Boat's URLs, field names, state vocabulary, headers, error codes and
- * account rules; everything else speaks sandbox-provider.ts.
- *
- * Wire facts (verified against the live API):
- * - the lifecycle field is `sandbox.state` (action replies also carry a
- *   coarse top-level `status` like "archiving" — not the state);
- * - user sandboxes are ALWAYS created `noEnv: true` (Boat's platform rule:
- *   nothing of our Boat account reaches a user's machine) with what they
- *   need passed as per-sandbox `env`, which `exec` commands see;
- * - `Idempotency-Key` makes create retry-safe (same key + same body; a
- *   different body is 409 `idempotency_key_reused`);
- * - DELETE requires `X-Ascii-Confirm-Delete: {id}` and afterwards usage is
- *   gone (404), so the delete path reads the final figure first;
- * - commands are never retried by Boat and may still be running after a
- *   502, so only idempotent scripts go through `exec`;
- * - scoped API keys answer 403 `api_key_action_forbidden` with
- *   `error.details.action` naming the missing permission.
- */
 import {
   SandboxError,
   type CreateSandbox,
@@ -25,6 +5,9 @@ import {
   type ListedSandbox,
   type SandboxAction,
   type SandboxErrorKind,
+  type SandboxFailure,
+  type SandboxInfo,
+  type SandboxMachine,
   type SandboxProvider,
   type SandboxState,
   type SandboxUsage
@@ -34,7 +17,6 @@ export type BoatFetch = (input: string, init?: RequestInit) => Promise<Response>
 
 export interface BoatConfig {
   readonly apiKey: string;
-  /** Default `https://boat.dev/api/v1`. */
   readonly base?: string;
   readonly fetch?: BoatFetch;
 }
@@ -42,14 +24,11 @@ export interface BoatConfig {
 const PROVIDER = "boat";
 const DEFAULT_BASE = "https://boat.dev/api/v1";
 
-/** Boat `sandbox.state` → normalized state. */
 export const boatState = (state: string): SandboxState => {
   switch (state) {
     case "ready":
     case "idle":
     case "running":
-      // `idle`/`running` only reflect Boat's own prompt queue — a sandbox
-      // whose engine is busy reads `idle`. Both mean "machine is up".
       return "ready";
     case "archiving":
       return "stopping";
@@ -59,7 +38,6 @@ export const boatState = (state: string): SandboxState => {
     case "cancelled":
       return "error";
     default:
-      // init · provisioning · provisioned · cloning, and anything Boat adds.
       return "provisioning";
   }
 };
@@ -85,16 +63,35 @@ const CONFIG = new Set([
   "org_suspended"
 ]);
 
-/** Boat HTTP status + code → normalized kind. */
 export const boatErrorKind = (status: number, code: string): SandboxErrorKind => {
   if (status === 0 || status === 408 || status === 425 || status >= 500) return "retryable";
   if (status === 409 && (code === "idempotency_in_progress" || code === "boat_starting")) return "retryable";
+  if (status === 409 && code === "sandbox_starting") return "retryable";
   if (status === 400 && code === "machine_not_running") return "retryable";
   if (status === 429 && code === "rate_limited") return "retryable";
   if (status === 404) return "notFound";
   if (status === 401 || status === 402 || status === 403 || CONFIG.has(code)) return "config";
   if (status === 409) return "conflict";
   return "fatal";
+};
+
+const DISK_NEEDED_RE = /needs\s+(\d+(?:\.\d+)?)\s*GiB\s+of\s+disk/i;
+const DISK_USES_RE = /uses\s+(\d+(?:\.\d+)?)\s*GB\s+of\s+disk/i;
+const DATA_DELETED_RE = /data was deleted/i;
+
+export const boatFailure = (code: string | undefined, message: string | null | undefined): SandboxFailure | undefined => {
+  if (code === "snapshot_data_expired" || (message && DATA_DELETED_RE.test(message))) return { kind: "data_expired" };
+  const needed = message ? DISK_NEEDED_RE.exec(message) : null;
+  if (needed) {
+    const neededGiB = Number(needed[1]);
+    return Number.isFinite(neededGiB) ? { kind: "disk_too_small", neededGiB } : { kind: "disk_too_small" };
+  }
+  const uses = message ? DISK_USES_RE.exec(message) : null;
+  if (uses) {
+    const neededGiB = Math.round(((Number(uses[1]) * 1e9) / 2 ** 30 - BOAT_IMAGE_GIB) * 10) / 10;
+    return Number.isFinite(neededGiB) && neededGiB > 0 ? { kind: "disk_too_small", neededGiB } : { kind: "disk_too_small" };
+  }
+  return code === "type_too_small" ? { kind: "disk_too_small" } : undefined;
 };
 
 const boatErrorMessage = (code: string, message: string, action?: string): string => {
@@ -119,7 +116,15 @@ interface BoatSandbox {
   type?: string;
   error?: string | null;
   createdAt?: string | null;
+  dataExpiredAt?: string | null;
+  stoppedAt?: string | null;
+  healthReason?: string | null;
+  hydrated?: boolean | null;
 }
+
+const STOPPED_RETENTION_MS = 14 * 24 * 60 * 60_000;
+
+export const BOAT_IMAGE_GIB = 20.5;
 
 const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
 
@@ -130,9 +135,12 @@ const parseTime = (value: string | null | undefined): number | undefined => {
 
 export class BoatProvider implements SandboxProvider {
   readonly name = PROVIDER;
-  // Boat's own cap; a trial account additionally requires auto-stop ≤ 7200 s
-  // (CLOUD_TTL_SECONDS), which Boat reports as `trial_auto_stop_required`.
-  readonly capabilities = { ttlRequired: false, maxTtlSeconds: 2_592_000 };
+  readonly capabilities = {
+    ttlRequired: false,
+    maxTtlSeconds: 2_592_000,
+    stoppedRetentionMs: STOPPED_RETENTION_MS,
+    diskOverheadGiB: BOAT_IMAGE_GIB
+  };
   private readonly base: string;
   private readonly apiKey: string;
   private readonly doFetch: BoatFetch;
@@ -140,8 +148,6 @@ export class BoatProvider implements SandboxProvider {
   constructor(config: BoatConfig) {
     this.apiKey = config.apiKey;
     this.base = (config.base ?? DEFAULT_BASE).replace(/\/+$/, "");
-    // Never call the global `fetch` as a method of this object: workerd
-    // rejects a foreign `this` ("Illegal invocation").
     this.doFetch = config.fetch ?? ((input, init) => fetch(input, init));
   }
 
@@ -181,10 +187,11 @@ export class BoatProvider implements SandboxProvider {
       const action = str(envelope.error?.details?.action);
       const hinted = envelope.retryable ?? envelope.error?.retryable;
       let kind = boatErrorKind(status, code);
-      // Boat's explicit hint wins for the transient/terminal split.
       if (hinted === true) kind = "retryable";
       else if (hinted === false && kind === "retryable") kind = "conflict";
-      throw new SandboxError(kind, boatErrorMessage(code, message, action), code, PROVIDER, action ? ACTIONS[action] : undefined);
+      const failure = boatFailure(code, message);
+      if (failure) kind = "conflict";
+      throw new SandboxError(kind, boatErrorMessage(code, message, action), code, PROVIDER, action ? ACTIONS[action] : undefined, failure);
     }
     if (parsed === undefined) {
       throw new SandboxError("retryable", "Boat returned a non-JSON reply", "invalid_json_response", PROVIDER);
@@ -213,7 +220,6 @@ export class BoatProvider implements SandboxProvider {
           ttlSeconds: request.ttlSeconds,
           noEnv: true,
           env: request.env,
-          // A named snapshot; its own env/noEnv never apply because ours are explicit.
           ...(request.from ? { from: request.from } : {})
         },
         { "idempotency-key": request.idempotencyKey }
@@ -223,25 +229,40 @@ export class BoatProvider implements SandboxProvider {
     return createdAt === undefined ? { sandboxId: sandbox.id } : { sandboxId: sandbox.id, createdAt };
   }
 
-  async get(sandboxId: string) {
+  async get(sandboxId: string): Promise<SandboxInfo> {
     try {
       const sandbox = BoatProvider.sandboxOf(await this.request("GET", this.path(sandboxId)));
       const state = boatState(sandbox.state);
-      return sandbox.error && state === "error" ? { state, error: sandbox.error } : { state };
+      const failure: SandboxFailure | undefined = sandbox.dataExpiredAt
+        ? { kind: "data_expired" }
+        : (boatFailure(undefined, sandbox.error) ?? boatFailure(undefined, sandbox.healthReason));
+      const stoppedAt = parseTime(sandbox.stoppedAt);
+      return {
+        state,
+        ...(sandbox.error && state === "error" ? { error: sandbox.error } : {}),
+        ...(failure ? { failure } : {}),
+        ...(stoppedAt === undefined ? {} : { stoppedAt }),
+        ...(typeof sandbox.hydrated === "boolean" ? { hydrated: sandbox.hydrated } : {})
+      };
     } catch (e) {
       if (e instanceof SandboxError && e.kind === "notFound") return { state: "deleted" as const };
       throw e;
     }
   }
 
-  /** Never `force`: a forced stop discards everything since the last good
-   * snapshot. Boat refuses a stop while snapshots fail (billing nothing). */
   async stop(sandboxId: string): Promise<void> {
     await this.request("POST", this.path(sandboxId, "/stop"), {});
   }
 
-  async resume(sandboxId: string, options: { ttlSeconds: number | null }): Promise<void> {
-    await this.request("POST", this.path(sandboxId, "/resume"), { ttlSeconds: options.ttlSeconds });
+  async resume(sandboxId: string, options: { ttlSeconds: number | null; machine?: SandboxMachine }): Promise<void> {
+    try {
+      await this.request("POST", this.path(sandboxId, "/resume"), {
+        ...(options.machine ? { type: options.machine } : {}),
+        ttlSeconds: options.ttlSeconds
+      });
+    } catch (e) {
+      if (!(e instanceof SandboxError && e.providerCode === "sandbox_resuming")) throw e;
+    }
   }
 
   async delete(sandboxId: string): Promise<{ operationId?: string }> {

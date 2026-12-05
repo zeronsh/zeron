@@ -1,5 +1,3 @@
--- Divider, link, breadcrumbs, key–value list; split button and toolbar.
-
 local layout = require("@ds/layout")
 local SplitButton = require("@ds/split_button")
 local toolbar = require("@ds/toolbar")
@@ -13,8 +11,6 @@ local Hint = require("@ds/hint")
 local Rail = require("@ds/rail")
 local kit = require("@demos/kit")
 
--- A scroll view's offset, how tall its content is and how tall it is, for
--- the rail over it.
 local rail_at = ui.state("sx_rail_at", 0)
 local rail_extent = ui.state("sx_rail_extent", 0)
 local rail_view = ui.state("sx_rail_view", 0)
@@ -148,9 +144,6 @@ return {
 					w = 420,
 					gap = "$space.3",
 					Hint { "The app's rail over a scroll view: there while it scrolls and a moment after, or under the pointer; dragged, the view follows. Scroll the card." },
-					-- A card of lines, taller than it is: the rail lays over the
-					-- scroll in a `relative` box, its thumb 2 in from the card's
-					-- edge and 4 from its ends, so it clears the corners.
 					ui.div {
 						id = "sx-rail-card",
 						w = 320,

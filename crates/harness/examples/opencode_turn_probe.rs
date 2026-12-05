@@ -1,15 +1,3 @@
-//! Live probe: one full turn through the native driver against a chosen
-//! opencode binary — prints the event stream and exits 0 only on a
-//! Completed turn with text. Arg 1 = executable (default: PATH resolution),
-//! arg 2 = model (`provider/model`), arg 3 = prompt.
-//! Optional env: OPENCODE_PROBE_WORKSPACE uses an existing configured directory,
-//! OPENCODE_PROBE_AGENT selects an agent, OPENCODE_PROBE_INTERRUPT_MS cancels
-//! after the first text delta. Set TMPDIR to control temporary workspace placement.
-//!
-//!     cargo run -p zeron-harness --example opencode_turn_probe -- \
-//!         ~/.opencode/bin/opencode opencode/muse-spark-1.3-contributor-free \
-//!         "Reply with exactly: PONG"
-
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use zeron_harness::{CancellationToken, Harness, OpencodeHarness, RunControls};
@@ -53,11 +41,15 @@ async fn main() {
         auto_approve: !answer_yes,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         resume: None,
         worktree: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     let mut harness = OpencodeHarness::new();
     if let Some(exe) = exe {

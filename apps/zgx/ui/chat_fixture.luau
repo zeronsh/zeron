@@ -1,10 +1,3 @@
--- The chat page on its own, with a made-up session and no engine: what
--- tests/chat_*.test.luau drive. The host's calls (screens/chat/store) are
--- stubbed to change this data as the engine would; `ui.command`s stand in
--- for what the engine does on its own (a reply streaming, a turn ending,
--- an approval asked). Here, beside app.luau, as a mounted script loads
--- modules from its own directory down.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -13,7 +6,6 @@ local route = require("@app/screens/shell/route")
 local chat = require("@app/screens/chat")
 local sessions = require("@account/sessions")
 local files = require("@app/screens/files/api")
--- Cloud for the new chat's Work in (none until `cloud_stub.offer`).
 require("./cloud_stub")
 
 local EFFORT = {
@@ -27,8 +19,6 @@ store.catalog:set {
 	models = {
 		{ value = "opus", label = "Opus", harness = "claude-code", efforts = EFFORT, effort = "high" },
 		{ value = "sonnet", label = "Sonnet", harness = "claude-code", efforts = EFFORT, effort = "medium" },
-		-- A model configured in place (Devin Fusion's shape): its lead and
-		-- sidekick are options.
 		{
 			value = "fusion",
 			label = "Fusion",
@@ -44,7 +34,6 @@ store.catalog:set {
 	},
 }
 
--- Two sessions' transcripts: a long one and a short one.
 local function long(n: number): { any }
 	local out = {}
 	for i = 1, n do
@@ -54,7 +43,6 @@ local function long(n: number): { any }
 			role = "assistant",
 			text = `Part {i} works like this.\n\nIt reads its input, then it writes **its answer**, then it stops. That's the whole of part {i}.`,
 			model = "Opus",
-			-- (Each its own minute, so a lane can be told from another.)
 			at = `Sep 8, 4:{10 + i} PM`,
 			copy = `Part {i} works like this.`,
 			tools = { { id = `t{i}`, kind = "read", verb = "Read", target = `part{i}.rs` } },
@@ -71,18 +59,39 @@ local META: { [string]: any } = {
 	s2 = { title = "Short chat", project = "atlas", model = "sonnet", effort = "medium", access = "edits", plan = false },
 }
 
--- What the page asked of the host, in order (`calls`).
 local said: { string } = {}
 local calls = ui.state("calls", "")
 local function note(what: string)
 	table.insert(said, what)
 	calls:set(table.concat(said, ","))
 end
+do
+	local stub_agents = require("@account/agents") :: any
+	stub_agents.watch_device = function(key: string)
+		note(`watch_device:{key}`)
+	end
+	stub_agents.refresh_device = function(key: string)
+		note(`refresh_device:{key}`)
+	end
+	stub_agents.switch_on = function(key: string, id: string, account: string): any
+		note(`switch_on:{key}:{id}:{account}`)
+		return { after = function(_: any, done: (any) -> ()) done(nil) end }
+	end
+	stub_agents.target = function(device: string?)
+		note(`target:{device or ""}`)
+	end
+	stub_agents.sign_in_to = function(id: string, provider: string)
+		note(`sign_in_to:{id}:{provider}`)
+	end
+end
 
 local function publish(id: string, patch: { [string]: any }?)
 	local s = table.clone(META[id] or {})
 	s.id = id
 	s.state = if META[id] then "ready" else "missing"
+	if s.steers == nil then
+		s.steers = true
+	end
 	for k, v in patch or {} do
 		s[k] = v
 	end
@@ -91,7 +100,6 @@ local function publish(id: string, patch: { [string]: any }?)
 end
 
 local stub = store :: any
--- The open session with a dev server running in the background.
 ui.command {
 	id = "task_running",
 	title = "A background process runs",
@@ -102,8 +110,175 @@ ui.command {
 		end
 	end,
 }
--- The open session, as if it ran on the box (a remote device that's up),
--- or on the old laptop (one gone quiet).
+do
+	local lanes = require("@app/screens/chat/lanes") :: any
+	lanes.open_subagent = function(session: string, sub: any)
+		note(`open_subagent:{session}:{sub.ref}`)
+	end
+	local open_lane = lanes.open
+	lanes.open = function(session: string, lane: any)
+		note(`open_lane:{session}:{lane.kind}:{lane.id}`)
+		open_lane(session, lane)
+	end
+	ui.command {
+		id = "child_chats",
+		title = "s2 has child chats: two a Zeron chat started, one the person did",
+		run = function()
+			local now = table.clone(sessions.now:peek() :: any)
+			local children = table.clone(now.children or {})
+			children.s2 = {
+				{ id = "k3", parent = "s2", title = "my own side chat", device = "mac", updated = 30, created = 30 },
+				{ id = "k2", parent = "s2", title = "draft the release notes", device = "mac", updated = 20, created = 20, child_kind = "side" },
+				{ id = "k1", parent = "s2", title = "audit the parser", device = "mac", status = "working", updated = 10, created = 10, child_kind = "subagent" },
+			}
+			now.children = children
+			sessions.now:set(now)
+		end,
+	}
+	ui.command {
+		id = "delegated",
+		title = "s2 waits on children it delegated to, one asking for approval",
+		run = function()
+			local now = table.clone(sessions.now:peek() :: any)
+			local children = table.clone(now.children or {})
+			children.s2 = {
+				{ id = "k1", parent = "s2", title = "Audit the parser", device = "box", status = "input", updated = 20, created = 10, since = os.time() - 192, child_kind = "subagent", harness_name = "Codex" },
+				{ id = "k2", parent = "s2", title = "Draft the release notes", device = "mac", status = "working", updated = 20, created = 20, since = os.time() - 65, child_kind = "subagent", harness_name = "Cursor" },
+			}
+			now.children = children
+			sessions.now:set(now)
+			ui.shared("chat.ask_details", {} :: { [string]: any }):set({
+				k1 = { request = "r1", kind = "approval", command = "cargo fuzz run parse -- -max_total_time=60" },
+			})
+			ui.shared("chat.asks", {} :: { [string]: string }):set({ k1 = "approval" })
+		end,
+	}
+	ui.command {
+		id = "delegated_question",
+		title = "The asking child asks a question instead",
+		run = function()
+			ui.shared("chat.ask_details", {} :: { [string]: any }):set({
+				k1 = { request = "r2", kind = "question", detail = "Which branch should I audit?", options = { "main", "release/1.9", "The one this chat is on" } },
+			})
+			ui.shared("chat.asks", {} :: { [string]: string }):set({ k1 = "question" })
+		end,
+	}
+	local function handing(live: boolean)
+		return {
+			id = "start1",
+			role = "assistant",
+			text = "",
+			streaming = live,
+			model = "Opus",
+			blocks = {
+				{ id = "t1", kind = "text", text = "I'll have the parser audited and the notes drafted while I look at the benchmark." },
+				{
+					id = "d:c1",
+					kind = "delegated",
+					what = "subagents",
+					live = live,
+					tasks = {
+						{ title = "Audit the parser", agent = "openai", chat = if live then nil else "k1", pending = live },
+						{ title = "Draft the release notes", agent = "cursor", chat = if live then nil else "k2", pending = live },
+					},
+				},
+				if live then nil else { id = "t2", kind = "text", text = "Both are running. I'll pick this up when they report back." },
+			},
+		}
+	end
+	ui.command {
+		id = "delegated_many",
+		title = "s2 delegated to a dozen, in every state",
+		run = function()
+			local names = {
+				"Audit the parser for panics reachable from untrusted input, and write up each with a reproducer", "Draft the release notes",
+				"Time the benchmark", "Port the settings page", "Check the Windows installer signs every binary it ships", "Read the docs",
+				"Find the flaky test", "Bisect the regression", "Review the migration", "Translate the new strings", "Profile the cold start", "Tidy the changelog",
+			}
+			local looks = { { "openai", "Codex" }, { "cursor", "Cursor" }, { "claude", "Claude" } }
+			local stands = { "input", "working", "working", nil, "failed", "waiting", "input", nil, "working", nil, "working", nil }
+			local now = table.clone(sessions.now:peek() :: any)
+			local children = table.clone(now.children or {})
+			local rows, handed, results = {}, {}, {}
+			for i, name in names do
+				local look = looks[i % 3 + 1]
+				table.insert(rows, {
+					id = `n{i}`, parent = "s2", title = name, device = if i % 4 == 1 then "box" else "mac", status = stands[i], agent = look[1],
+					harness_name = look[2], updated = 40, created = i, since = os.time() - 37 * i, child_kind = "subagent",
+				})
+				table.insert(handed, { title = name, agent = look[1], chat = `n{i}`, pending = false })
+				if stands[i] == nil then
+					table.insert(results, { chat = `n{i}`, title = name, agent = look[1], status = "done", said = "Done: four files changed, every test passes, and one thing to decide before it merges, which I left in the pull request" })
+				end
+			end
+			children.s2 = rows
+			now.children = children
+			sessions.now:set(now)
+			ui.shared("chat.ask_details", {} :: { [string]: any }):set({
+				n1 = { request = "r1", kind = "approval", command = "cargo fuzz run parse -- -max_total_time=60 -max_len=65536 \\\n  -dict=fuzz/dictionaries/parse.dict fuzz/corpus/parse", detail = "Runs for a minute and writes to fuzz/corpus" },
+				n7 = { request = "r7", kind = "question", detail = "The test passes alone and fails beside two others. Should I quarantine it, or keep looking?", options = { "Quarantine it", "Keep looking" } },
+			})
+			ui.shared("chat.asks", {} :: { [string]: string }):set({ n1 = "approval", n7 = "question" })
+			store.messages:push { id = "many1", role = "assistant", text = "", model = "Opus", blocks = {
+				{ id = "t1", kind = "text", text = "I'll split this up." },
+				{ id = "d:many", kind = "delegated", what = "subagents", live = false, tasks = handed },
+			} }
+			store.messages:push { id = "many2", role = "wake", text = "", wake = { kind = "results", open = 8, tasks = results } }
+			store.messages:push { id = "many3", role = "assistant", text = "Four are back.", model = "Opus" }
+		end,
+	}
+	ui.command {
+		id = "delegating",
+		title = "s2 is handing work to children",
+		run = function()
+			publish("s2", { running = true })
+			store.messages:push(handing(true))
+		end,
+	}
+	ui.command {
+		id = "delegating_done",
+		title = "s2 handed it over",
+		run = function()
+			local list = table.clone(store.messages:peek())
+			list[#list] = handing(false)
+			store.messages:set(list)
+			publish("s2", { running = false })
+		end,
+	}
+	ui.command {
+		id = "delegated_woke",
+		title = "s2 is woken with its children's results",
+		run = function()
+			store.messages:push {
+				id = "wake1",
+				role = "wake",
+				text = "",
+				wake = {
+					kind = "results",
+					open = 1,
+					tasks = {
+						{ chat = "k1", title = "Audit the parser", agent = "openai", status = "done", said = "No unsafe paths left: 3 fuzz targets, 41 million inputs, no crash" },
+						{ chat = "k2", title = "Draft the release notes", agent = "cursor", status = "failed", said = "Cursor isn't signed in on this device" },
+						{ chat = "gone", title = "Time the benchmark", agent = "claude", status = "stopped" },
+					},
+				},
+			}
+			store.messages:push { id = "wake2", role = "assistant", text = "The parser audit came back clean. The release notes run failed, so I'm writing those here while the benchmark finishes.", model = "Opus" }
+		end,
+	}
+	local published = ui.shared("chat.subagents", {} :: { any })
+	ui.command {
+		id = "subagents_running",
+		title = "Subagents run: two working, one done",
+		run = function()
+			published:set({
+				{ ref = "d1", title = "scan the repo", status = "running" },
+				{ ref = "d2", title = "read the docs", status = "running" },
+				{ ref = "d3", title = "find the flaky test", status = "done" },
+			})
+		end,
+	}
+end
 for _, d in { "box", "old" } do
 	ui.command {
 		id = `session_on_{d}`,
@@ -116,12 +291,60 @@ for _, d in { "box", "old" } do
 		end,
 	}
 end
--- The chat open, kept across a reload as the host keeps it (the fixture
--- runs again on one; the host's transcript doesn't start over).
+ui.command {
+	id = "session_on_cloud",
+	title = "The open session runs on Cloud",
+	run = function()
+		local now = table.clone(sessions.now:peek() :: any)
+		local devices = table.clone(now.devices)
+		table.insert(devices, { id = "cloud-s2", name = "Cloud machine", platform = "cloud", here = false, online = false, cloud = true })
+		now.devices = devices
+		sessions.now:set(now)
+		local s = store.session:peek()
+		if s and s.id then
+			publish(s.id, { device = "cloud-s2" })
+		end
+	end,
+}
 local kept_open = ui.state("fixture_opened", nil :: string?)
 local opened: string? = kept_open:peek()
+local TAIL_FIRST = ui.state("fixture_tail_first", 0)
+ui.command {
+	id = "tail_first",
+	title = "Chats open with their newest rows first",
+	run = function()
+		TAIL_FIRST:set(16)
+	end,
+}
+local SLOW_OPEN = ui.state("fixture_slow_open", false)
+ui.command {
+	id = "slow_open",
+	title = "Chats open as the host opens one it no longer holds",
+	run = function()
+		SLOW_OPEN:set(true)
+	end,
+}
+local NEVER_OPEN = ui.state("fixture_never_open", false)
+ui.command {
+	id = "never_open",
+	title = "Chats open and never arrive",
+	run = function()
+		NEVER_OPEN:set(true)
+	end,
+}
+local pending_history: { any }? = nil
+ui.command {
+	id = "history",
+	title = "The open chat's whole history arrives",
+	run = function()
+		local whole = pending_history
+		pending_history = nil
+		if whole then
+			store.messages:set(whole)
+		end
+	end,
+}
 stub.open = function(id: string?)
-	-- (As the host: the chat open already, nothing changes.)
 	if id == opened then
 		return
 	end
@@ -131,11 +354,52 @@ stub.open = function(id: string?)
 	if not id then
 		return
 	end
-	store.messages:set(TRANSCRIPTS[id] or {})
-	store.draft:set { id = "", text = "" }
-	publish(id)
+	local function arrive()
+		local whole = TRANSCRIPTS[id] or {}
+		local tail = TAIL_FIRST:peek()
+		if tail > 0 and #whole > tail then
+			pending_history = whole
+			store.messages:set(table.move(whole, #whole - tail + 1, #whole, 1, {}))
+		else
+			pending_history = nil
+			store.messages:set(whole)
+		end
+		store.draft:set { id = "", text = "" }
+		publish(id)
+	end
+	if NEVER_OPEN:peek() then
+		ui.batch(function()
+			store.messages:set({})
+			store.draft:set { id = "", text = "" }
+			publish(id, { state = "loading" })
+		end)
+		return
+	end
+	if SLOW_OPEN:peek() then
+		ui.batch(function()
+			store.messages:set({})
+			store.draft:set { id = "", text = "" }
+			publish(id, { state = "loading" })
+		end)
+		ui.after(300, function()
+			if opened == id then
+				arrive()
+			end
+		end)
+		return
+	end
+	arrive()
 end
--- A promise settled at once.
+ui.effect(function()
+	if store.session:get() == nil and opened and META[opened] then
+		local id = opened :: string
+		ui.after(0, function()
+			if opened == id and store.session:peek() == nil then
+				store.session:set(META[id])
+			end
+		end)
+	end
+end)
 local function settled(value: any): any
 	return {
 		after = function(self: any, ok: (any) -> (), _err: any)
@@ -143,33 +407,72 @@ local function settled(value: any): any
 		end,
 	}
 end
+local SEND_FAILS = ui.state("fixture_send_fails", false)
+ui.command {
+	id = "send_fails",
+	title = "The next send doesn't go",
+	run = function()
+		SEND_FAILS:set(true)
+	end,
+}
+stub.warm = function(id: string, req: any, typed: boolean): any
+	local m = META[id]
+	note(`warm:{if m then id else "new"}:{if typed then "typed" else "open"}`)
+	note(`warm_ask:{id}|{req.model or "-"}|{req.cwd or "-"}|{req.device or "-"}`)
+	return { after = function(_: any, done: (any) -> ()) done("started") end }
+end
+stub.unwarm = function(id: string)
+	note(`unwarm:{if META[id] then id else "new"}`)
+end
+stub.warm_cleared = function(id: string)
+	note(`warm_cleared:{if META[id] then id else "new"}`)
+end
+stub.warm_taken = function(id: string)
+	note(`warm_taken:{id}`)
+end
 stub.send = function(req: any)
 	note(`send:{req.session or "new"}:{req.text}`)
+	if req.at or req.issued_at or req.sent_at or req.expires_at then
+		note(`stamped:{req.text}`)
+	end
+	if SEND_FAILS:peek() then
+		SEND_FAILS:set(false)
+		return {
+			after = function(_self: any, _ok: any, err: (any) -> ())
+				err({ message = "failed" })
+			end,
+		}
+	end
 	for _, a in req.attachments or {} do
 		note(`att:{a.path}|{if a.on_host then "host" else "upload"}`)
 	end
-	-- (An Appshot's: what the host writes after the words.)
+	for _, a in req.attachments or {} do
+		note(`attname:{a.name or "-"}`)
+	end
 	for _, a in req.appshots or {} do
 		note(`appshot:{a.app}|{a.title or "-"}|{a.path}|{if a.text then "text" else "-"}`)
 	end
-	-- Sent with a pick (another agent, model or effort): the run takes it,
-	-- and the session with it, as the host does once the run is sent.
 	if req.session and not req.fresh and (req.model or req.effort or req.fast ~= nil) then
 		note(`took:{req.session}:{req.harness or "-"}|{req.model or "-"}|{req.effort or "-"}`)
-		local patch: { [string]: any } = {}
-		for _, k in { "harness", "model", "effort", "fast" } do
-			if req[k] ~= nil then
-				patch[k] = req[k]
+		if not (META[req.session] and META[req.session].running) then
+			local patch: { [string]: any } = {}
+			for _, k in { "harness", "model", "effort", "fast" } do
+				if req[k] ~= nil then
+					patch[k] = req[k]
+				end
 			end
+			publish(req.session, patch)
 		end
-		publish(req.session, patch)
 	end
 	if req.fresh then
 		note(`run:{req.cwd or "-"}|{if req.worktree then "worktree" else "local"}|{req.branch or "-"}`)
 	end
 	if req.fresh then
-		TRANSCRIPTS[req.session] = { { id = req.message_id or `{req.session}u`, role = "user", text = req.text } }
-		-- (As the host: a prompt to the chat open shows at once.)
+		local m = META[req.session]
+		local on_cloud = m ~= nil and type(m.device) == "string" and string.sub(m.device, 1, 6) == "cloud-"
+		TRANSCRIPTS[req.session] = {
+			{ id = req.message_id or `{req.session}u`, role = "user", text = req.text, waiting = if on_cloud then "sending" else nil },
+		}
 		if opened == req.session then
 			store.messages:set(TRANSCRIPTS[req.session])
 		end
@@ -179,8 +482,33 @@ end
 stub.retry = function(id: string, message: string)
 	note(`retry:{id}:{message}`)
 end
--- Each project's branches, as git where it lives would list them (the
--- box's asked of the box).
+local no_removal = false
+ui.command {
+	id = "engine_without_removal",
+	title = "The engine can't take a send out of its outbox",
+	run = function()
+		no_removal = true
+	end,
+}
+stub.remove_held = function(id: string, item: string, message: string?): any
+	note(`remove_held:{id}:{item}:{message or "-"}`)
+	if no_removal then
+		return { after = function(_self: any, _ok: any, err: (any) -> ()) err({ message = "unsupported" }) end }
+	end
+	local s = META[id]
+	local kept, found = {}, false
+	for _, w in (s and s.waiting) or {} do
+		if w.id == item then
+			found = true
+		else
+			table.insert(kept, w)
+		end
+	end
+	if found then
+		publish(id, { waiting = kept })
+	end
+	return settled(found)
+end
 local REFS: { [string]: { any } } = {
 	["/tmp/atlas"] = {
 		{ name = "main", current = true },
@@ -192,8 +520,6 @@ local REFS: { [string]: { any } } = {
 		{ name = "feature/sync", current = false },
 	},
 }
--- The clipboard's picture, written out (noted): a picture of the app's own
--- here, or none after `clipboard_empty`.
 local CLIPBOARD_IMAGE = ui.state("fixture_clipboard_image", true)
 stub.paste_image = function()
 	note("paste_image")
@@ -206,8 +532,6 @@ ui.command {
 		CLIPBOARD_IMAGE:set(false)
 	end,
 }
--- The open session working in a worktree of Atlas, where the agent has
--- since switched to a branch of its own (the chat still names main).
 REFS["/tmp/atlas-wt/pr"] = {
 	{ name = "main", current = false },
 	{ name = "zeron/readme-pr", current = true, worktree = "/tmp/atlas-wt/pr" },
@@ -236,7 +560,17 @@ ui.command {
 stub.interrupt = function(id: string)
 	note(`interrupt:{id}`)
 end
--- A background process stopped (noted); `stop_fails` makes the next fail.
+stub.respond_child = function(chat: string, request: string, decision: string, option: string?): any
+	note(`respond_child:{chat}:{request}:{option or decision}`)
+	return settled(nil)
+end
+do
+	local children_stub = require("@account/sessions") :: any
+	children_stub.stop = function(id: string): any
+		note(`stop:{id}`)
+		return settled(nil)
+	end
+end
 local STOP_FAILS = ui.state("fixture_stop_fails", false)
 stub.stop_task = function(session: string, task: string): any
 	note(`stop_task:{session}:{task}`)
@@ -274,8 +608,40 @@ stub.deny = function(id: string, request: string)
 	note(`deny:{id}:{request}`)
 end
 stub.answer = function() end
-stub.queue = function() end
--- One queued message, editable here.
+local STEER_FAILS = ui.state("fixture_steer_fails", false)
+stub.queue = function(id: string, op: any, failed: (() -> ())?)
+	if op.op ~= "send" then
+		return
+	end
+	note(`queue:{id}:send:{op.item}`)
+	if STEER_FAILS:peek() then
+		STEER_FAILS:set(false)
+		if failed then
+			failed()
+		end
+	end
+end
+ui.command {
+	id = "steer_lands",
+	title = "The steered message joins the transcript",
+	run = function()
+		store.messages:push { id = "q1", role = "user", text = "Queued words", attachments = {} }
+		if opened then
+			publish(opened, { queue = {} })
+		end
+	end,
+}
+ui.command {
+	id = "steer_fails",
+	title = "The next steer doesn't go",
+	run = function()
+		STEER_FAILS:set(true)
+	end,
+}
+local QUEUED_FILES = {
+	{ path = "/host/uploads/9e97a72f-shot.png", name = "shot.png", kind = "image", src = "/host/uploads/9e97a72f-shot.png", on_host = true },
+	{ path = "/host/uploads/ea958e1e-note.txt", name = "note.txt", kind = "file", on_host = true },
+}
 stub.queue_edit = function(id: string, item: string): any
 	note(`queue_edit:{id}:{item}`)
 	local s = table.clone(META[id] or {})
@@ -286,13 +652,33 @@ stub.queue_edit = function(id: string, item: string): any
 		end
 	end
 	publish(id, { queue = q })
+	if item == "q2" then
+		return settled({ text = "Queued with files", attachments = QUEUED_FILES })
+	end
 	return settled({ text = "Queued words" })
 end
-stub.queue_finish = function(id: string, item: string, action: string, text: string?): any
-	note(`queue_finish:{id}:{item}:{action}:{text or ""}`)
+stub.queue_finish = function(id: string, item: string, action: string, text: string?, attachments: { any }?): any
+	local files = ""
+	if attachments then
+		local names = {}
+		for _, a in attachments do
+			table.insert(names, `{a.path}{if a.on_host then "@host" else ""}`)
+		end
+		files = `:files={table.concat(names, ",")}`
+	end
+	note(`queue_finish:{id}:{item}:{action}:{text or ""}{files}`)
 	publish(id, { queue = { { id = item, text = if action == "commit" then text else "Queued words" } } })
 	return settled(nil)
 end
+ui.command {
+	id = "queue_with_files",
+	title = "A message with files waits in the queue",
+	run = function()
+		if opened then
+			publish(opened, { queue = { { id = "q2", text = "Queued with files" } } })
+		end
+	end,
+}
 ui.command {
 	id = "queue_one",
 	title = "A message waits in the queue",
@@ -302,17 +688,29 @@ ui.command {
 		end
 	end,
 }
+ui.command {
+	id = "queue_switch",
+	title = "A provider-switching message waits in the queue while steering is available",
+	run = function()
+		if opened then
+			publish(opened, {
+				running = true,
+				steers = true,
+				queue = { { id = "q-sw", text = "Switch to GPT", reconfigures = true } },
+			})
+		end
+	end,
+}
 stub.load_catalog = function() end
--- (The device whose catalog the composer reads, noted as it changes.)
 stub.catalog_on = function(device: string?)
 	note(`catalog_on:{device or "here"}`)
 end
 
--- The session's files, searched for `@`.
 local FILES = { "src/chat.rs", "src/main.rs", "ui/screens/chat/composer.luau", "README.md" }
 local files_stub = files :: any
 files_stub.search = function(target: any, query: string): any
 	note(`search:{target.chat or target.space or "?"}:{query}`)
+	note(`search_on:{target.device or "here"}`)
 	local found = {}
 	for _, path in FILES do
 		if query == "" or string.find(string.lower(path), string.lower(query), 1, true) then
@@ -322,8 +720,6 @@ files_stub.search = function(target: any, query: string): any
 	return settled(found)
 end
 
--- The agent's `/` commands and `$` skills, as the host lists them
--- (screens/chat/invocations), each read noted.
 local Invocations = require("@app/screens/chat/invocations")
 local invocations_stub = Invocations :: any
 invocations_stub.read = function(harness: string, target: any): any
@@ -332,15 +728,12 @@ invocations_stub.read = function(harness: string, target: any): any
 		rows = {
 			{ kind = "command", name = "review", label = "/review", detail = "Review the diff · <branch>", link = "[/review](zeron-invoke:7b226b696e64223a22636f6d6d616e64222c226e616d65223a22726576696577227d)" },
 			{ kind = "command", name = "compact", label = "/compact", detail = "Summarize the conversation", link = "[/compact](zeron-invoke:7b7d)" },
-			-- (The agent's own `/new`: Zeron's is `/zeron:new` beside it.)
 			{ kind = "command", name = "new", label = "/new", detail = "The agent's new", link = "[/new](zeron-invoke:7b7d)" },
 			{ kind = "skill", name = "code-review", label = "Code Review", detail = "Careful review — /s/code-review/SKILL.md", link = "[$code-review](zeron-invoke:7b7d)" },
 		},
 	})
 end
 
--- The engine's copy of the prompt just sent landing: the same message (its
--- id), a new table, as the host publishes it.
 ui.command {
 	id = "engine_copy",
 	title = "The engine's copy of the prompt lands",
@@ -349,13 +742,39 @@ ui.command {
 		local list = table.clone(all)
 		local last = list[#list]
 		if last and last.role == "user" then
-			-- (Still sending: the session's turn hasn't begun.)
 			list[#list] = { id = last.id, role = "user", text = last.text, attachments = {}, waiting = "sending" }
 			store.messages:set(list)
 		end
 	end,
 }
--- The engine starts the turn: the newest prompt's line turns to working.
+ui.command {
+	id = "cloud_setup_lands",
+	title = "The Cloud machine's own setup steps land",
+	run = function()
+		local n = store.messages:len()
+		local prompt = store.messages:peek()[n]
+		if not prompt or prompt.role ~= "user" then
+			return
+		end
+		local mid = prompt.id
+		local machine = { id = `{mid}.cloud-machine`, kind = "cloud", verb = "Woke the machine", output = "ready after 12s" }
+		local clone = { id = `{mid}.cloud-clone`, kind = "git", verb = "Cloning acme/atlas", call = "git clone acme/atlas" }
+		ui.batch(function()
+			store.messages:set_key({ n, "waiting" }, ui.null)
+			store.messages:push {
+				id = `{mid}.cloud-setup`,
+				role = "assistant",
+				text = "",
+				streaming = true,
+				started = ui.now() / 1000,
+				tools = { machine, clone },
+				blocks = {
+					{ id = `g:{mid}.cloud-machine`, kind = "tools", summary = "Woke the Cloud machine", live = true, tools = { machine, clone } },
+				},
+			}
+		end)
+	end,
+}
 ui.command {
 	id = "turn_starts",
 	title = "The turn begins",
@@ -371,7 +790,6 @@ ui.command {
 	end,
 }
 
--- The engine's side: a reply streaming into the open session, word by word.
 local REPLY = "Here is a longer answer, written a few words at a time so the transcript grows in place while you read it. It keeps going for a while."
 local shown = 0
 ui.command {
@@ -382,7 +800,6 @@ ui.command {
 			return
 		end
 		shown = 0
-		-- The prompt's line gives way to the reply's own.
 		local n = store.messages:len()
 		local prompt = store.messages:peek()[n]
 		if prompt and prompt.role == "user" and prompt.waiting then
@@ -396,12 +813,31 @@ ui.command {
 			streaming = true,
 			started = ui.now() / 1000,
 			tools = {},
-			-- (A host sending its time early, as an older one did: no lane
-			-- shows it until the reply is done.)
 			at = "Sep 8, 5:00 PM",
 			copy = "early",
 		}
 		store.draft:set { id = "live", text = "" }
+		publish(opened, { running = true })
+	end,
+}
+ui.command {
+	id = "start_block_reply",
+	title = "A reply in blocks starts",
+	run = function()
+		if not opened then
+			return
+		end
+		store.messages:push {
+			id = "live",
+			role = "assistant",
+			text = "",
+			model = "Opus",
+			streaming = true,
+			started = ui.now() / 1000,
+			tools = {},
+			blocks = { { id = "t", kind = "text", text = "" } },
+		}
+		store.draft:set { id = "live", text = "", part = "t", part_text = "" }
 		publish(opened, { running = true })
 	end,
 }
@@ -426,6 +862,67 @@ ui.command {
 		local tools = table.clone(m.tools or {})
 		table.insert(tools, { id = `lt{#tools + 1}`, kind = "exec" :: any, verb = "Ran", target = "cargo test" })
 		store.messages:set_key({ n, "tools" }, tools)
+	end,
+}
+ui.command {
+	id = "reply_stalls",
+	title = "The reply's host stops reporting",
+	run = function()
+		local n = store.messages:len()
+		if n > 0 then
+			store.messages:set_key({ n, "started" }, ui.now() / 1000 - 120)
+		end
+		if opened then
+			publish(opened, { running = false })
+		end
+	end,
+}
+ui.command {
+	id = "waiting_old",
+	title = "A message sent three days ago, not yet taken",
+	run = function()
+		if opened then
+			publish(opened, { waiting = { { id = "w1", message = "m-w1", text = "Sent long ago", sent = os.time() - 3 * 86400, expires = os.time() + 4 * 86400 } } })
+		end
+	end,
+}
+ui.command {
+	id = "waiting_expired",
+	title = "A message that waited past its week",
+	run = function()
+		if opened then
+			publish(opened, { waiting = { { id = "w2", message = "m-w2", text = "Too late", sent = os.time() - 8 * 86400, expires = os.time() - 86400 } } })
+		end
+	end,
+}
+ui.command {
+	id = "waiting_store_full",
+	title = "A message whose files the store refused",
+	run = function()
+		if opened then
+			publish(opened, { waiting = { { id = "o1", message = "m-o1", text = "With files", sent = os.time(), held = true, failure = "too many files are waiting for Cloud machines to collect them; retry once one has" } } })
+		end
+	end,
+}
+ui.command {
+	id = "waiting_outbox",
+	title = "Two sends in this device's outbox",
+	run = function()
+		if opened then
+			publish(opened, { waiting = {
+				{ id = "o-up", message = "m-up", text = "Still uploading", sent = os.time(), held = true },
+				{ id = "o-stop", message = "m-stop", text = "Gave up", sent = os.time(), held = true, failure = "upload failed" },
+			} })
+		end
+	end,
+}
+ui.command {
+	id = "queue_old",
+	title = "A message queued three days ago",
+	run = function()
+		if opened then
+			publish(opened, { queue = { { id = "q-old", text = "Old words", at = os.time() - 3 * 86400 } } })
+		end
 	end,
 }
 ui.command {
@@ -462,13 +959,29 @@ ui.command {
 	end,
 }
 
--- The theme, for captures in both.
+ui.command {
+	id = "reply_without_time",
+	title = "A reply with no time",
+	run = function()
+		store.messages:push { id = "notime1", role = "assistant", text = "Answered with no clock.", copy = "Answered with no clock." }
+	end,
+}
+
+ui.command {
+	id = "messages_from_chats",
+	title = "Other chats send messages",
+	run = function()
+		store.messages:push { id = "from1", role = "user", text = "The layout pass is done.", at = "Sep 8, 5:00 PM", copy = "The layout pass is done.", sender = { chat = "s2", title = "Old title" } }
+		store.messages:push { id = "from2", role = "user", text = "Waiting on you.", at = "Sep 8, 5:01 PM", copy = "Waiting on you.", sender = { chat = "gone", title = "Gone chat" } }
+		store.messages:push { id = "from3", role = "user", text = "And a word from far away.", at = "Sep 8, 5:02 PM", copy = "And a word from far away.", sender = { chat = "gone2", title = string.rep("A very long chat title ", 12) } }
+	end,
+}
+
 ui.command { id = "theme_light", title = "Light theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-light") end }
 ui.command { id = "theme_dark", title = "Dark theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-dark") end }
 ui.command { id = "opaque", title = "Opaque surfaces", run = function() require("@ds/material").frosted:set(false) end }
 ui.command { id = "frosted", title = "Frosted surfaces", run = function() require("@ds/material").frosted:set(true) end }
 
--- A passage of a reply attached, as the transcript's selection Attach does.
 ui.command {
 	id = "attach_passage",
 	title = "A reply's passage attached",
@@ -503,7 +1016,6 @@ ui.command {
 	end,
 }
 
--- The same question as the second of two pages (the first answered).
 ui.command {
 	id = "ask_question_page2",
 	title = "The agent's question, on its second page",
@@ -528,10 +1040,8 @@ ui.command {
 		end
 	end,
 }
--- Back a page (noted): what the first page had picked.
 stub.question_back = function(id: string, request: string): any
 	note(`question_back:{id}:{request}`)
-	-- (The host shows the first page again.)
 	if opened then
 		publish(opened, {
 			ask = {
@@ -553,15 +1063,11 @@ stub.question_back = function(id: string, request: string): any
 	return settled({ "fix" })
 end
 
--- The registry icons the app has heard of (src/agents.rs `agent_icons`):
--- Factory Droid's, as the registry draws it.
 local ICONS = {
-	-- (Factory Droid's icon as the registry serves it.)
 	["acp.factory-droid"] = [==[<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 900 900" fill="none"><path fill="currentColor" d="M622.037 192.524a10.58 10.58 0 0 1-4.056-2.001 10.573 10.573 0 0 1-3.98-7.89 10.595 10.595 0 0 1 .804-4.452c20.214-49.194 29.134-88.555 14.74-105.033-38.123-43.716-191.004 43.219-239.75 72.663a10.596 10.596 0 0 1-10.841.041 10.576 10.576 0 0 1-4.396-5.07c-20.491-49.089-42.031-83.233-63.865-84.714-57.871-3.96-104.516 165.624-118.17 220.895a10.574 10.574 0 0 1-1.993 4.057 10.572 10.572 0 0 1-7.884 3.977 10.586 10.586 0 0 1-4.447-.802c-49.194-20.215-88.572-29.134-105.033-14.74-43.717 38.123 43.202 191.005 72.644 239.75a10.553 10.553 0 0 1 1.454 4.279 10.573 10.573 0 0 1-6.481 10.958c-49.072 20.491-83.216 42.031-84.715 63.864-3.944 57.871 165.624 104.516 220.913 118.171a10.566 10.566 0 0 1 5.658 3.601 10.57 10.57 0 0 1 2.355 6.281 10.58 10.58 0 0 1-.799 4.442c-20.214 49.194-29.134 88.572-14.739 105.033 38.121 43.717 191.021-43.202 239.767-72.644a10.566 10.566 0 0 1 15.238 5.027c20.489 49.072 42.013 83.216 63.862 84.715 57.871 3.944 104.516-165.624 118.153-220.913a10.603 10.603 0 0 1 9.895-8.021 10.566 10.566 0 0 1 4.449.808c49.193 20.214 88.553 29.116 105.032 14.738 43.718-38.121-43.219-191.022-72.663-239.767a10.602 10.602 0 0 1 1.326-12.655 10.604 10.604 0 0 1 3.703-2.582c49.089-20.49 83.233-42.031 84.714-63.863 3.96-57.871-165.624-104.516-220.895-118.153Zm-66.394-55.478c11.123 19.938-46.196 152.797-88.83 245.724a8.36 8.36 0 0 1-8.239 4.855 8.374 8.374 0 0 1-7.412-6.043c-17.219-60.42-36.899-131.411-57.957-191.675a10.557 10.557 0 0 1 4.924-12.759c52.586-28.721 142.568-66.86 157.514-40.102ZM303.635 153.49c21.953 6.233 75.365 140.709 110.92 236.564a8.364 8.364 0 0 1-2.394 9.249 8.364 8.364 0 0 1-9.504.978c-54.943-30.493-119.013-66.824-176.522-94.546a10.565 10.565 0 0 1-5.528-12.501c16.926-57.44 53.532-148.095 83.028-139.744ZM137.064 343.322c19.921-11.123 152.795 46.197 245.707 88.83a8.369 8.369 0 0 1-1.189 15.652c-60.401 17.219-131.411 36.899-191.675 57.957a10.552 10.552 0 0 1-12.742-4.925c-28.668-52.584-66.876-142.568-40.101-157.514Zm16.443 252.009c6.217-21.953 140.709-75.365 236.564-110.921a8.368 8.368 0 0 1 10.227 11.898c-30.511 54.945-66.842 119.014-94.563 176.507a10.548 10.548 0 0 1-5.229 5.075 10.544 10.544 0 0 1-7.271.468c-57.441-16.822-148.095-53.531-139.728-83.027ZM343.34 761.902c-11.14-19.922 46.197-152.796 88.829-245.707a8.383 8.383 0 0 1 5.713-4.66 8.38 8.38 0 0 1 7.182 1.664 8.371 8.371 0 0 1 2.758 4.184c17.217 60.403 36.898 131.412 57.957 191.675a10.558 10.558 0 0 1-4.942 12.743c-52.568 28.668-142.568 66.875-157.445 40.101h-.052Zm252.009-16.443c-21.971-6.216-75.383-140.709-110.939-236.564a8.37 8.37 0 0 1 11.916-10.228c54.926 30.494 119.014 66.842 176.506 94.563a10.538 10.538 0 0 1 5.527 12.502c-16.909 57.526-53.515 148.094-83.01 139.727Zm166.57-189.834c-19.938 11.141-152.796-46.197-245.724-88.83a8.367 8.367 0 0 1-2.993-12.892 8.378 8.378 0 0 1 4.182-2.759c60.419-17.218 131.41-36.899 191.675-57.958a10.577 10.577 0 0 1 12.758 4.943c28.652 52.568 66.86 142.569 40.102 157.496Zm-16.444-252.009c-6.232 21.971-140.709 75.383-236.562 110.94a8.371 8.371 0 0 1-10.229-11.917c30.495-54.926 66.825-119.012 94.547-176.505a10.555 10.555 0 0 1 12.5-5.528c57.441 16.909 148.096 53.516 139.744 83.01Z"/></svg>]==],
 }
 local agent_icons = ui.shared("agent_icons", {} :: { [string]: string })
 agent_icons:set(ICONS)
--- (Not heard of yet, then heard of.)
 ui.command { id = "forget_icons", title = "Forget the registry icons", run = function()
 	agent_icons:set({})
 end }
@@ -569,7 +1075,6 @@ ui.command { id = "learn_icons", title = "Hear of the registry icons", run = fun
 	agent_icons:set(ICONS)
 end }
 
--- The shell's sessions: one project, two chats, this Mac.
 local function seed()
 	local chats: { any } = {}
 	for id, m in META do
@@ -581,17 +1086,14 @@ local function seed()
 	sessions.now:set(({
 		state = "ready",
 		here = "mac",
-		-- This Mac; a box that's up (seen a moment ago); one gone quiet.
 		devices = {
 			{ id = "mac", name = "MacBook Pro", platform = "macos", here = true, online = true },
-			-- (Its beat a day ahead: up however long the fixture runs.)
 			{ id = "box", name = "Build box", platform = "linux", here = false, online = true, seen = ui.now() / 1000 + 86400 },
 			{ id = "old", name = "Old laptop", platform = "macos", here = false, online = false, seen = ui.now() / 1000 - 3 * 3600 },
 		},
 		projects = {
 			{ id = "atlas", name = "Atlas", device = "mac", path = "/tmp/atlas", git = true, github = "acme/atlas" },
 			{ id = "notes", name = "Notes", device = "mac", path = "/tmp/notes", git = false },
-			-- (Its folder the app's own assets: a picture in it loads.)
 			{ id = "kit", name = "Kit", device = "mac", path = "assets", git = false },
 			{ id = "borealis", name = "Borealis", device = "box", path = "/srv/borealis", git = true },
 			{ id = "attic", name = "Attic", device = "old", path = "/Users/me/attic", git = true },
@@ -603,7 +1105,30 @@ local function seed()
 	}) :: any)
 end
 seed()
--- This device's connection as the shell hears it (`connection`).
+ui.command {
+	id = "fixture.cloud_copies",
+	title = "Fixture: Cloud machines, each with a copy of Atlas's repository",
+	run = function()
+		local now = table.clone(sessions.now:peek() :: any)
+		now.devices = table.clone(now.devices)
+		now.projects = table.clone(now.projects)
+		for i, created in { 100, 300, 200 } do
+			table.insert(now.devices, { id = `cloud-m{i}`, name = "Cloud session", platform = "cloud", here = false, online = false, cloud = true })
+			table.insert(now.projects, { id = `atlas-c{i}`, name = "atlas", device = `cloud-m{i}`, path = "/home/user/atlas", git = true, github = "acme/atlas", created = created })
+		end
+		sessions.now:set(now)
+	end,
+}
+ui.command {
+	id = "fixture.site_project",
+	title = "Fixture: Site, a second repository Cloud can open",
+	run = function()
+		local now = table.clone(sessions.now:peek() :: any)
+		now.projects = table.clone(now.projects)
+		table.insert(now.projects, { id = "site", name = "Site", device = "box", path = "/srv/site", git = true, github = "acme/site" })
+		sessions.now:set(now)
+	end,
+}
 for _, c in { { "connection_reconnecting", "reconnecting" }, { "connection_offline", "offline" }, { "connection_back", nil } } do
 	ui.command {
 		id = c[1],
@@ -617,16 +1142,82 @@ for _, c in { { "connection_reconnecting", "reconnecting" }, { "connection_offli
 end
 local made_chats = 0
 local sessions_stub = sessions :: any
+local SLOW_CLOUD_CREATE = ui.state("fixture_slow_cloud_create", false)
+local CLOUD_CREATE_FAILS = ui.state("fixture_cloud_create_fails", false)
+local held_create: { ok: (any) -> (), bad: (any) -> (), value: any }? = nil
+ui.command { id = "slow_cloud_create", title = "Cloud takes a while to make a new chat", run = function()
+	SLOW_CLOUD_CREATE:set(true)
+end }
+ui.command { id = "cloud_creates_fail", title = "Cloud refuses the next new chat", run = function()
+	CLOUD_CREATE_FAILS:set(true)
+end }
+ui.command { id = "cloud_create_lands", title = "Cloud has made the new chat", run = function()
+	local h = held_create
+	held_create = nil
+	if h then
+		h.ok(h.value)
+	end
+end }
+ui.command { id = "cloud_create_refused", title = "Cloud refuses the new chat being made", run = function()
+	local h = held_create
+	held_create = nil
+	if h then
+		h.bad({ message = "Cloud is out of credits for new machines." })
+	end
+end }
+stub.creating = function(req: any)
+	note(`creating:{req.session}`)
+	META[req.session] = { title = "New chat", project = req.project, cloud = true }
+	TRANSCRIPTS[req.session] = { { id = req.message_id, role = "user", text = req.text, attachments = {}, waiting = "sending" } }
+	seed()
+end
+stub.created = function(id: string)
+	note(`created:{id}`)
+	if opened == id then
+		publish(id)
+	end
+end
+stub.create_failed = function(id: string)
+	note(`create_failed:{id}`)
+	META[id] = nil
+	TRANSCRIPTS[id] = nil
+	seed()
+end
+local CREATE_FAILS = ui.state("fixture_create_fails", false)
+ui.command { id = "create_fails", title = "The next new chat isn't made", run = function()
+	CREATE_FAILS:set(true)
+end }
 sessions_stub.create = function(req: any)
+	if CREATE_FAILS:peek() and not req.cloud then
+		CREATE_FAILS:set(false)
+		note(`create_failed_for:{req.id or "-"}`)
+		return { after = function(_self: any, _ok: any, bad: (any) -> ())
+			bad("offline")
+		end }
+	end
 	made_chats += 1
-	local id = `new{made_chats}`
+	local id = req.id or `new{made_chats}`
 	note(`create:{req.project or "none"}:{req.config and req.config.model or ""}`)
 	note(`made:{req.project or "-"}|{req.device or "-"}|{req.branch or "-"}|{req.cwd or "-"}{if req.cloud then "|cloud" else ""}`)
 	META[id] = { title = "New chat", project = req.project, model = req.config and req.config.model }
-	TRANSCRIPTS[id] = {}
-	seed()
-	-- On Cloud: made on a machine of its own, its checkout of the repository.
 	if req.cloud then
+		META[id].device = `cloud-{id}`
+	end
+	TRANSCRIPTS[id] = TRANSCRIPTS[id] or {}
+	seed()
+	if req.cloud then
+		if CLOUD_CREATE_FAILS:peek() then
+			CLOUD_CREATE_FAILS:set(false)
+			META[id] = nil
+			return { after = function(_self: any, _ok: any, bad: (any) -> ())
+				bad({ message = "Cloud is out of credits for new machines." })
+			end }
+		end
+		if SLOW_CLOUD_CREATE:peek() then
+			return { after = function(_self: any, ok: (any) -> (), bad: (any) -> ())
+				held_create = { ok = ok, bad = bad, value = { id = id, cwd = "/home/user/atlas" } }
+			end }
+		end
 		return settled({ id = id, cwd = "/home/user/atlas" })
 	end
 	return settled(id)
@@ -635,8 +1226,6 @@ sessions_stub.archive = function(id: string)
 	note(`archive:{id}`)
 end
 
--- Where the shell is, moved as the sidebar would.
--- A session whose config has no model (made elsewhere, with none set).
 ui.command {
 	id = "model_less",
 	title = "A session with no model",
@@ -646,7 +1235,15 @@ ui.command {
 		seed()
 	end,
 }
--- A session of long messages (each folds to five lines).
+ui.command {
+	id = "codex_model_less",
+	title = "A Codex session with no model",
+	run = function()
+		META.s3 = { title = "Codex chat", project = "atlas", agent = "codex", harness = "codex", access = "full", plan = false }
+		TRANSCRIPTS.s3 = { { id = "z1", role = "user", text = "Hi" } }
+		seed()
+	end,
+}
 do
 	local long_chat = {}
 	for n = 1, 4 do
@@ -661,8 +1258,6 @@ do
 	TRANSCRIPTS.s4 = long_chat
 	seed()
 end
--- A reply in blocks, as the host lays one out: text, three tools, text,
--- then two tools still running (its open group, at the tail).
 local function tool_of(id: string, kind: string, verb: string, target: string): any
 	return { id = id, kind = kind, verb = verb, target = target }
 end
@@ -691,9 +1286,6 @@ local GROUPED = {
 }
 META.s5 = { title = "Grouped tools", project = "atlas", model = "opus", effort = "high", access = "full", plan = false }
 TRANSCRIPTS.s5 = GROUPED
--- Settled replies and a move to another agent, as the shipping app's
--- reply-footer fixture has them: each message's time and Copy under it on
--- hover, the switch seam over the prompt that moved the chat.
 local function line(id: string, role: string, minute: number, text: string, extra: any?): any
 	local m: any = { id = id, role = role, text = text, at = `Sep 8, 1:{minute + 40} PM`, copy = text, model = "GPT-5.5" }
 	if extra then
@@ -708,7 +1300,6 @@ TRANSCRIPTS.s6 = {
 	line("f1", "assistant", 1, "Layout is 61% of the frame and paint 22%. The rest is present and input.", {
 		blocks = {
 			{ id = "g:fr", kind = "tools", summary = "Thought process", tools = {
-				-- (As the host gives a thought: its words to open to, as prose.)
 				{
 					id = "fr",
 					kind = "thought",
@@ -737,9 +1328,6 @@ ui.command {
 		store.messages:set_key({ n, "blocks", 4, "summary" }, "Read 2 files · searched 1 time")
 	end,
 }
--- Tall replies, far taller than the list's estimate for a row not yet
--- measured (as a real agent's are): what a view put back after a reload
--- has to find its place among.
 do
 	local tall = {}
 	for i = 1, 20 do
@@ -762,9 +1350,172 @@ do
 	META.s7 = { title = "Tall replies", project = "atlas", model = "opus", effort = "high", access = "full", plan = false }
 	TRANSCRIPTS.s7 = tall
 	seed()
+	local added = 0
+	ui.command {
+		id = "reply_away",
+		title = "A reply lands in Tall replies",
+		run = function()
+			added += 1
+			local n = 20 + added
+			local paragraphs = {}
+			for k = 1, 12 do
+				table.insert(paragraphs, `Late reply {n}, paragraph {k}: it came while the chat was away.`)
+			end
+			local text = table.concat(paragraphs, "\n\n")
+			local now = table.clone(TRANSCRIPTS.s7)
+			table.insert(now, { id = `tu{n}`, role = "user", text = `Turn {n}: and then?`, at = "Sep 9, 5:00 PM", copy = `Turn {n}: and then?` })
+			table.insert(now, { id = `ta{n}`, role = "assistant", text = text, model = "Opus", at = "Sep 9, 5:01 PM", copy = text, blocks = { { id = "t", kind = "text", text = text } } })
+			TRANSCRIPTS.s7 = now
+			if store.session:peek() and (store.session:peek() :: any).id == "s7" then
+				store.messages:set(now)
+			end
+		end,
+	}
+	ui.command {
+		id = "long_chat",
+		title = "Tall replies becomes a long working chat",
+		run = function()
+			TRANSCRIPTS.s7 = (require("./long_chat_fixture") :: any).chat(150)
+			if store.session:peek() and (store.session:peek() :: any).id == "s7" then
+				store.messages:set(TRANSCRIPTS.s7)
+			end
+		end,
+	}
+	ui.command {
+		id = "tall_reply",
+		title = "A short chat with one very tall reply",
+		run = function()
+			TRANSCRIPTS.s7 = (require("./tall_reply_fixture") :: any).chat()
+			if store.session:peek() and (store.session:peek() :: any).id == "s7" then
+				store.messages:set(TRANSCRIPTS.s7)
+			end
+		end,
+	}
+	local STATUS_TABLE = [[
+Beta.5 is almost out. Here's where everything stands:
+
+| Area | Status |
+|---|---|
+| **Beta.5** | Windows and both Linux builds passed. macOS has been building, signing and notarizing for about 40 minutes; notarization usually takes the longest. It publishes right after. |
+| **Memory** | Two of the three fixes are merged in zgx (#1960, #1981); #1945 merges after its checks. Together they bring memory after heavy use to about **264 MB** (was 315, and beta.1 was 271). The memory chat is now chasing the remaining ~50 MB stuck in partly used memory pages. |
+| **Streaming** | ff4bff4f's three zgx PRs are open and in CI: append-only text, styled text that follows state, and the fade-in drawn as one piece. Next is the GPU-run fade-in under the glass, worked out with the render chat. Your staging app's build is at 5.9% (from 7.1%), with about 4–4.5% as the next target. |
+| **Scrolling** | Waiting on zgx CI: accessibility updates (#1931), zgx's built-in scroll bar (#1961), and the "scrolling stopped" timer (#1975). The Zeron side of each is ready on branches. The working-rings fix is merged. |
+| **The scroll-skip / overlapping-rows bug** | Not reproduced, and no cause yet. Tests are in place. If it happens again, send a screenshot and the chat name before navigating away. |
+]]
+	ui.command {
+		id = "status_table",
+		title = "A reply with a wide status table",
+		run = function()
+			TRANSCRIPTS.s7 = {
+				{ id = "st1", role = "user", text = "Where does everything stand?" },
+				{ id = "st2", role = "assistant", text = STATUS_TABLE, model = "Opus" },
+			}
+			if store.session:peek() and (store.session:peek() :: any).id == "s7" then
+				store.messages:set(TRANSCRIPTS.s7)
+			end
+		end,
+	}
+	ui.command {
+		id = "long_chat_cross",
+		title = "Tall replies becomes a long working chat with other chats' messages",
+		run = function()
+			TRANSCRIPTS.s7 = (require("./long_chat_fixture") :: any).chat(150, false, true)
+			if store.session:peek() and (store.session:peek() :: any).id == "s7" then
+				store.messages:set(TRANSCRIPTS.s7)
+			end
+		end,
+	}
+	ui.command {
+		id = "long_chat_cross_late",
+		title = "A long working chat whose last rows aren't whole yet",
+		run = function()
+			local whole = (require("./long_chat_fixture") :: any).chat(150, false, true)
+			local now = {}
+			for i, m in whole do
+				local early = table.clone(m)
+				if i > #whole - 40 and (m.sender or string.sub(m.id, 1, 2) == "ly") then
+					early.text = string.sub(m.text, 1, 40)
+					early.copy = early.text
+					if early.blocks then
+						early.blocks = { early.blocks[1] }
+					end
+				end
+				table.insert(now, early)
+			end
+			TRANSCRIPTS.s7 = now
+			if store.session:peek() and (store.session:peek() :: any).id == "s7" then
+				store.messages:set(now)
+			end
+		end,
+	}
+	ui.command {
+		id = "long_chat_cross_fill",
+		title = "The long working chat's last rows come whole",
+		run = function()
+			TRANSCRIPTS.s7 = (require("./long_chat_fixture") :: any).chat(150, false, true)
+			if store.session:peek() and (store.session:peek() :: any).id == "s7" then
+				store.messages:set(TRANSCRIPTS.s7)
+			end
+		end,
+	}
+	ui.command {
+		id = "long_chat_sent",
+		title = "Tall replies becomes a long working chat, its last turn to come",
+		run = function()
+			TRANSCRIPTS.s7 = (require("./long_chat_fixture") :: any).chat(150, true)
+			if store.session:peek() and (store.session:peek() :: any).id == "s7" then
+				store.messages:set(TRANSCRIPTS.s7)
+			end
+		end,
+	}
+	local stage = 0
+	ui.command {
+		id = "long_chat_streams",
+		title = "The long working chat's last reply streams a step",
+		run = function()
+			local fixture = require("./long_chat_fixture") :: any
+			local stages = fixture.stages()
+			local n = store.messages:len()
+			if stage < 0 then
+				return
+			end
+			stage += 1
+			if stage == 1 then
+				local prompt = store.messages:peek()[n]
+				if prompt and prompt.role == "user" and prompt.waiting then
+					store.messages:set_key({ n, "waiting" }, ui.null)
+				end
+				store.messages:push { id = "orbit-trigger", role = "assistant", text = "", model = "Opus", streaming = true, started = ui.now() / 1000, tools = {}, blocks = {} }
+				publish(opened :: any, { running = true })
+				n += 1
+			end
+			local s = stages[stage]
+			if s then
+				ui.batch(function()
+					store.messages:set_key({ n, "blocks" }, s.blocks)
+					store.draft:set { id = "orbit-trigger", text = s.part_text or "", part = s.part, part_text = s.part_text }
+				end)
+				return
+			end
+			local done = fixture.trigger()
+			local text = {}
+			for _, b in done do
+				if b.kind == "text" then
+					table.insert(text, b.text)
+				end
+			end
+			ui.batch(function()
+				store.messages:set_key({ n, "blocks" }, done)
+				store.messages:set_key({ n, "text" }, table.concat(text, "\n\n"))
+				store.messages:set_key({ n, "streaming" }, false)
+				store.messages:set_key({ n, "at" }, "Nov 10, 1:13 PM")
+				store.draft:set { id = "", text = "" }
+			end)
+			publish(opened :: any, { running = false })
+			stage = -1
+		end,
+	}
 end
--- The content of the shipping app's compare fixture (a reply's text, a
--- tool group and a code block, then a settled turn), for side by sides.
 do
 	local fix = "The second check fails: the engine drops before the write lands. The fix:\n\n```rust\nlet ack = engine.write(doc, change).await?;\nack.persisted().await?;\n```\n\nIt passes now, **200 runs** in a row."
 	TRANSCRIPTS.s8 = {
@@ -784,8 +1535,6 @@ do
 				} },
 				{ id = "p2", kind = "text", text = fix },
 			},
-			-- Compact (as the host lays it out): its work folded, done in
-			-- 12 s, the reply it ends on shown.
 			compact = {
 				{ id = "work", kind = "work", summary = "Worked for 12s", tools = {
 					{ id = "k1", kind = "exec", verb = "Ran", target = "cargo test" },
@@ -804,8 +1553,6 @@ do
 		{ id = "ca1", role = "assistant", text = "Done. The release workflow is running.", model = "Opus", at = "Sep 8, 1:43 PM", copy = "Done. The release workflow is running.", blocks = { { id = "t", kind = "text", text = "Done. The release workflow is running." } } },
 	}
 	META.s8 = { title = "Fix the failing test", project = "atlas", model = "opus", effort = "high", access = "full", plan = false }
-	-- An agent from the ACP registry: a chat moved to it, named by its
-	-- harness alone everywhere (its mark found by that: `agent_icons`).
 	TRANSCRIPTS.s9 = {
 		line("g0", "user", 0, "Look at the flaky upload test."),
 		line("g1", "assistant", 1, "It races the progress callback; I'll pin the order."),
@@ -815,8 +1562,6 @@ do
 	META.s9 = { title = "Moved to Factory Droid", project = "atlas", model = "droid", effort = "high", access = "full", plan = false, agent = "acp.factory-droid" }
 	seed()
 end
--- A reply as the engine starts one: no blocks yet (its first part an
--- empty thought), then its text, then done with its time.
 ui.command {
 	id = "bare_reply",
 	title = "A reply starts with nothing to show",
@@ -832,7 +1577,6 @@ ui.command {
 		}
 	end,
 }
--- The files pane's "Add to chat" on two of the project's files.
 ui.command {
 	id = "add_to_chat",
 	title = "Add two project files to the chat",
@@ -840,8 +1584,6 @@ ui.command {
 		require("@app/screens/chat/shared").add_to_chat({ "src/lib.rs", "docs/notes.md" }, "/tmp/atlas")
 	end,
 }
--- Files dropped from outside: a GIF and a HEIC (no thumbnail zgx can
--- draw yet), and a PNG of the app's own.
 ui.command {
 	id = "drop_pictures",
 	title = "Drop a GIF, a HEIC and a PNG",
@@ -853,7 +1595,6 @@ ui.command {
 		})
 	end,
 }
--- Two review comments left on files in the files pane.
 ui.command {
 	id = "leave_comments",
 	title = "Leave two review comments",
@@ -864,8 +1605,6 @@ ui.command {
 		shared.update_comment(id, "Rename this.\nIt reads badly.")
 	end,
 }
--- A review comment as the files pane leaves it (screens/files/comments:
--- `{ path, line, body, root }`), then carried two lines down by edits.
 ui.command {
 	id = "comment_from_files",
 	title = "Leave a comment from the files pane",
@@ -875,10 +1614,6 @@ ui.command {
 		ui.state("test_comment_id", ""):set(id)
 	end,
 }
--- Two comments a plugin left on a diff (Git's Changes, through
--- `zeron.compose_comment`; screens/plugins hands them on as this does): a
--- range of the changed file's lines with its code, and an old line.
--- `test_plugin_comments` says which of the plugin's are still carried.
 ui.command {
 	id = "plugin_diff_comments",
 	title = "A plugin leaves two comments on a diff",
@@ -898,6 +1633,26 @@ ui.effect(function()
 	table.sort(keys)
 	plugin_comments:set(table.concat(keys, ","))
 end)
+local lifted: any = nil
+local lifted_said = ui.state("test_lifted", "")
+ui.command {
+	id = "draft_lift",
+	title = "A plugin takes the draft",
+	run = function()
+		lifted = require("@app/screens/chat/shared").lift()
+		lifted_said:set(if lifted then `{lifted.text}|{#lifted.cargo}` else "nothing")
+	end,
+}
+ui.command {
+	id = "draft_lay",
+	title = "A plugin puts the draft back",
+	run = function()
+		if lifted then
+			require("@app/screens/chat/shared").lay(lifted)
+			lifted = nil
+		end
+	end,
+}
 ui.command {
 	id = "comment_moves",
 	title = "The comment is carried two lines down",
@@ -906,9 +1661,6 @@ ui.command {
 		shared.move_comment(ui.state("test_comment_id", ""):peek(), 14)
 	end,
 }
--- One long reply (about 400 top-level blocks: paragraphs, lists, code,
--- quotes), as a long agent answer comes: what a message's own windowing is
--- measured on.
 local function long_reply_text(): string
 	local parts: { string } = {}
 	for i = 1, 100 do
@@ -935,7 +1687,76 @@ ui.command {
 		}
 	end,
 }
--- The shell's ⌘/: the composer's model picker opened.
+local function long_thread(steps: number): { any }
+	local blocks: { any } = {}
+	for n = 1, steps do
+		local text = `Step {n} of {steps}. I read src/invoices.ts and noted what step {n} needs from it.`
+		if n % 5 == 0 then
+			text ..= "\n\n```ts\nfunction summarize(invoice: Invoice): InvoiceSummary {\n  const total = invoiceTotal(invoice);\n  return { id: invoice.id, totalCents: total };\n}\n```"
+		end
+		table.insert(blocks, { id = `t{n}`, kind = "text", text = text })
+		table.insert(blocks, {
+			id = `g:toolu_{n}`,
+			kind = "tools",
+			summary = "Read 1 file",
+			live = false,
+			tools = { { id = `toolu_{n}`, kind = "read", verb = "Read", target = "invoices.ts", call = "src/invoices.ts" } },
+		})
+	end
+	table.insert(blocks, { id = "tend", kind = "text", text = "All steps done. LONGTHREAD-END" })
+	local texts = {}
+	for _, b in blocks do
+		if b.kind == "text" then
+			table.insert(texts, b.text)
+		end
+	end
+	local whole = table.concat(texts, "\n\n")
+	return {
+		{ id = "lt1", role = "user", text = `/longthread {steps}` },
+		{ id = "lt2", role = "assistant", text = whole, model = "Opus", at = "Nov 13, 9:00 PM", copy = whole, blocks = blocks },
+	}
+end
+ui.command {
+	id = "long_thread",
+	title = "A thread of a thousand steps",
+	run = function()
+		TRANSCRIPTS.s7 = long_thread(1000)
+		if store.session:peek() and (store.session:peek() :: any).id == "s7" then
+			store.messages:set(TRANSCRIPTS.s7)
+		end
+	end,
+}
+ui.command {
+	id = "many_long_messages",
+	title = "Many long messages",
+	run = function()
+		local words = string.rep("A line of a long message, about what was done and why. ", 120)
+		for i = 1, 400 do
+			local mine = i % 2 == 1
+			store.messages:push {
+				id = `many{i}`,
+				role = if mine then "user" else "assistant",
+				text = `Message {i}: {words}`,
+				model = if mine then nil else "Opus",
+				blocks = if mine then nil else { { id = "t", kind = "text", text = `Message {i}: {words}` } },
+			}
+		end
+	end,
+}
+ui.command {
+	id = "long_reply_grows",
+	title = "The long reply grows",
+	run = function()
+		local n = store.messages:len()
+		local m = store.messages:peek()[n]
+		if not m or m.id ~= "long1" then
+			return
+		end
+		local text = m.text .. "\n\nAnd one part more, at its end."
+		store.messages:set_key({ n, "text" }, text)
+		store.messages:set_key({ n, "blocks" }, { { id = "t", kind = "text", text = text } })
+	end,
+}
 ui.command {
 	id = "open_model_picker",
 	title = "Open the model picker",
@@ -943,7 +1764,6 @@ ui.command {
 		note(`model_picker:{tostring(require("@app/screens/chat").open_model_picker())}`)
 	end,
 }
--- A picture of a project on this computer (Kit's), added to the chat.
 ui.command {
 	id = "add_picture_to_chat",
 	title = "Add a picture of a project here to the chat",
@@ -951,7 +1771,6 @@ ui.command {
 		require("@app/screens/chat/shared").add_to_chat({ "favicons/zgx.png" }, "assets")
 	end,
 }
--- A picture of a project on another computer (the build box's).
 ui.command {
 	id = "add_far_picture_to_chat",
 	title = "Add a picture of a project elsewhere to the chat",
@@ -959,8 +1778,6 @@ ui.command {
 		require("@app/screens/chat/shared").add_to_chat({ "ui/logo.png" }, "/srv/borealis")
 	end,
 }
--- A turn with emoji and an inline code span long enough to wrap: what a
--- look at colour glyphs and wrapped code corners wants.
 ui.command {
 	id = "emoji_turn",
 	title = "A turn with emoji and wrapped code",
@@ -979,15 +1796,10 @@ ui.command {
 		}
 	end,
 }
--- A turn whose prompt mentions a file and whose reply links files (one at
--- a line, one outside the chat's folder, one on the web), in a chat whose
--- folder is /work/atlas; what opens a file there noted (`open_file:`).
 local panel_stub: any = (require :: any)("@app/screens/panel")
 panel_stub.open_file = function(session: any, path: string)
 	note(`open_file:{if type(session) == "table" then session.id else session}:{path}`)
 end
--- The app taking web links (ds/links, as the shell sets it for "Open links
--- in Zeron"): each link opened is noted, nothing else happens.
 ui.command {
 	id = "set_opener",
 	title = "Take web links",
@@ -999,9 +1811,6 @@ ui.command {
 		end
 	end,
 }
--- "Open links in" as the shell has it (`test_open_links`: "zeron" or
--- "external"), the panel's browser tab noting what it's sent (`panel:`); a
--- chat's Zeron link and Reveal in Finder noted as asked (ds/links' menus).
 local open_links = ui.state("test_open_links", "zeron")
 ui.command {
 	id = "set_links",
@@ -1056,9 +1865,88 @@ ui.command {
 		}
 	end,
 }
--- A live turn whose tools include a command of five lines (a shell script
--- run as one call), a tool named only, and a thought: as the user's turn
--- had it. `call` is the whole command, as the host gives it.
+local function invoke(kind: string, name: string): string
+	local json = `\{"kind":"{kind}","name":"{name}"\}`
+	return "zeron-invoke:" .. (string.gsub(json, ".", function(c: string): string
+		return string.format("%02x", string.byte(c))
+	end))
+end
+ui.command {
+	id = "chip_turn",
+	title = "A turn with chips",
+	run = function()
+		local s = table.clone(store.session:peek() or {})
+		s.cwd = "/work/atlas"
+		s.harness = "claude-code"
+		store.session:set(s)
+		local skill, command = invoke("skill", "frontend-design"), invoke("command", "review")
+		store.messages:push {
+			id = "cu1",
+			role = "user",
+			text = `[AGENTS.md](zeron-file:AGENTS.md) first\n\n[Long chat](zeron-chat:s1) then\n\n[$frontend-design]({skill}) and\n\n[/review]({command}) last`,
+			at = "Sep 8, 1:52 PM",
+		}
+		local reply = `[AGENTS.md](AGENTS.md) came through\n\n[Long chat](zeron-chat:s1) too\n\n[$frontend-design]({skill}) as well\n\n[the docs](https://example.com/) stay a link\n\n[the review skill](/Users/me/.agents/skills/code-review/SKILL.md) is one\n\n[that skill](/Users/me/.agents/skills/not-listed/SKILL.md) is not\n\n[hosts](/etc/hosts.conf) is outside`
+		store.messages:push {
+			id = "ca1",
+			role = "assistant",
+			text = reply,
+			model = "Opus",
+			at = "Sep 8, 1:52 PM",
+			copy = reply,
+			blocks = { { id = "t", kind = "text", text = reply } },
+		}
+	end,
+}
+ui.command {
+	id = "attachment_turn",
+	title = "A prompt naming what it carries",
+	run = function()
+		store.messages:push {
+			id = "au1",
+			role = "user",
+			text = "Look at (attachment: zgx.png) not (attachment: gone.png)",
+			attachments = { { kind = "image", name = "zgx.png", src = "assets/favicons/zgx.png" } },
+			at = "Sep 8, 1:54 PM",
+		}
+		store.messages:push {
+			id = "au2",
+			role = "user",
+			text = "Also Look at (attachment: zgx.png) here",
+			at = "Sep 8, 1:55 PM",
+		}
+	end,
+}
+ui.command {
+	id = "attach_odd",
+	title = "Attach pictures and files with odd names",
+	run = function()
+		require("@app/screens/chat/shared").attach_files({
+			{ name = "Screenshot 2026-11-07 at 1.10.14\u{202F}PM.png", path = "assets/favicons/zgx.png" },
+			{ name = "notes (draft) [v2] \u{1F4DD}.md", path = "README.md" },
+			{ name = "see (attachment: other).txt", path = "README.md" },
+			{ name = string.rep("a-very-long-name-", 8) .. "end.txt", path = "README.md" },
+			{ name = "same.txt", path = "README.md" },
+			{ name = "same.txt", path = "README.md" },
+		})
+	end,
+}
+ui.command {
+	id = "mention_turn",
+	title = "A prompt mentioning what it carries, read back",
+	run = function()
+		store.messages:push {
+			id = "mu1",
+			role = "user",
+			text = "Look at [Image 1](zeron-image:1) and [notes \\[v2\\].md](zeron-attachment:2)",
+			attachments = {
+				{ kind = "image", name = "92a7aa9f-Image_1.png", src = "assets/favicons/zgx.png" },
+				{ kind = "file", name = "1b2c3d4e-notes__v2_.md" },
+			},
+			at = "Sep 8, 1:56 PM",
+		}
+	end,
+}
 local SCRIPT = table.concat({
 	"echo '--- extension-ish in main'; git grep -n 'extension' -- '*.rs' | head -20",
 	"echo '--- plugin dirs'; ls -d crates/*plugin* apps/*/plugins 2>/dev/null",
@@ -1088,9 +1976,6 @@ ui.command {
 		}
 	end,
 }
--- The same, with the command's newlines left in its line (what the host
--- sent before it made each tool's line one line): the row must still hold
--- it to one line.
 ui.command {
 	id = "script_turn_raw",
 	title = "A live turn whose command's line has its newlines",
@@ -1112,7 +1997,6 @@ ui.command {
 		}
 	end,
 }
--- ⌘F's find in the chat shown (what the shell's Find runs).
 ui.command {
 	id = "find_open",
 	title = "Find in the chat",
@@ -1120,8 +2004,6 @@ ui.command {
 		require("@app/screens/chat/find").open()
 	end,
 }
--- A live turn still thinking (its thought being written, as the host gives
--- it: live), then the thought settling.
 ui.command {
 	id = "thinking_turn",
 	title = "A live turn, thinking",
@@ -1141,7 +2023,6 @@ ui.command {
 		}
 	end,
 }
--- The thought going on (its words past the fold, the latest still coming).
 ui.command {
 	id = "thought_grows",
 	title = "The thought grows past the fold",
@@ -1151,6 +2032,24 @@ ui.command {
 			{ n, "blocks", 1, "tools", 1, "call" },
 			"Weighing the parser first.\n\n**The parser**\n\nIt reads the whole file on every keystroke, and the file is the transcript, so the cost grows with the chat. A cursor into the last block would read only what changed, which is what the host already keeps.\n\n**The host**\n\nIt sends each block whole as it grows, so the parser's input is the bottleneck twice over. The last line is the freshest thought."
 		)
+	end,
+}
+ui.command {
+	id = "thought_streams",
+	title = "More of the thought arrives",
+	run = function()
+		store.draft:set { id = "th1", text = "", thought = "th-r", thought_text = "Weighing the parser first. Then the host." }
+	end,
+}
+ui.command {
+	id = "thought_written",
+	title = "The thought is written",
+	run = function()
+		local n = store.messages:len()
+		store.messages:set_key({ n, "blocks", 1, "tools", 1, "call" }, "Weighing the parser first. Then the host.")
+		store.messages:set_key({ n, "blocks", 1, "tools", 1, "live" }, false)
+		store.messages:set_key({ n, "blocks", 1, "live" }, false)
+		store.draft:set { id = "", text = "" }
 	end,
 }
 ui.command {
@@ -1181,7 +2080,6 @@ ui.command {
 		store.messages:set_key({ n, "copy" }, "The moon knocked. I opened the window. It came home.")
 	end,
 }
--- (A session dropped from the sidebar on the chat: s1 mentioned.)
 ui.command {
 	id = "mention_s9",
 	title = "Mention s9",
@@ -1206,6 +2104,20 @@ for _, id in { "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9" } do
 	}
 end
 ui.command {
+	id = "go_new",
+	title = "New chat",
+	run = function()
+		route.new_chat()
+	end,
+}
+ui.command {
+	id = "go_new_by_hand",
+	title = "New chat, by hand",
+	run = function()
+		route.new_chat("atlas")
+	end,
+}
+ui.command {
 	id = "go_home",
 	title = "A new chat",
 	run = function()
@@ -1213,8 +2125,6 @@ ui.command {
 	end,
 }
 
--- The catalog changing: an agent arriving with its models, and none at all
--- (signed out of every agent, or still looking).
 ui.command {
 	id = "catalog_grows",
 	title = "Another agent arrives",
@@ -1227,8 +2137,6 @@ ui.command {
 		store.catalog:set { state = "ready", harnesses = harnesses, models = models }
 	end,
 }
--- An agent from the ACP registry in the catalog, as the host lists it: its
--- mark its harness (no icon carried: found by that).
 ui.command {
 	id = "catalog_registry",
 	title = "Factory Droid arrives",
@@ -1248,8 +2156,102 @@ ui.command {
 		store.catalog:set { state = "ready", harnesses = {}, models = {} }
 	end,
 }
+ui.command {
+	id = "catalog_of_box",
+	title = "The box's catalog comes",
+	run = function()
+		local c = table.clone(store.catalog:peek()) :: any
+		c.device = "box"
+		store.catalog:set(c)
+	end,
+}
+ui.command {
+	id = "catalog_box_looking",
+	title = "The box doesn't answer",
+	run = function()
+		store.catalog:set { state = "looking", complete = false, device = "box", harnesses = {}, models = {} }
+	end,
+}
+ui.command {
+	id = "catalog_box_settled",
+	title = "The box's look settles unanswered",
+	run = function()
+		store.catalog:set { state = "ready", complete = true, device = "box", harnesses = {}, models = {} }
+	end,
+}
+ui.command {
+	id = "session_names_no_model",
+	title = "The open session names no model",
+	run = function()
+		local s = store.session:peek()
+		if s and s.id then
+			local next = table.clone(META[s.id] or {}) :: any
+			next.id = s.id
+			next.state = "ready"
+			next.harness = "claude-code"
+			next.model = nil
+			next.effort = nil
+			next.model_label = "Its own model"
+			META[s.id] = next
+			store.session:set(next)
+		end
+	end,
+}
+ui.command {
+	id = "catalog_complete_without_opus",
+	title = "The catalog is complete, without Opus",
+	run = function()
+		local c = store.catalog:peek()
+		local models: { any } = {}
+		for _, m in c.models do
+			if m.value ~= "opus" then
+				table.insert(models, m)
+			end
+		end
+		store.catalog:set({ state = "ready", complete = true, harnesses = c.harnesses, models = models } :: any)
+	end,
+}
+ui.command {
+	id = "catalog_marks_fusion_default",
+	title = "The catalog marks Fusion its agent's default",
+	run = function()
+		local c = store.catalog:peek()
+		local models: { any } = {}
+		for _, m in c.models do
+			local row = table.clone(m) :: any
+			row.default = if m.value == "fusion" then true else nil
+			table.insert(models, row)
+		end
+		store.catalog:set({ state = "ready", complete = (c :: any).complete, harnesses = c.harnesses, models = models } :: any)
+	end,
+}
+ui.command {
+	id = "catalog_complete_without_opus_marks_fusion",
+	title = "The catalog is complete, without Opus, Fusion its default",
+	run = function()
+		local c = store.catalog:peek()
+		local models: { any } = {}
+		for _, m in c.models do
+			if m.value ~= "opus" then
+				local row = table.clone(m) :: any
+				row.default = if m.value == "fusion" then true else nil
+				table.insert(models, row)
+			end
+		end
+		store.catalog:set({ state = "ready", complete = true, harnesses = c.harnesses, models = models } :: any)
+	end,
+}
+ui.command {
+	id = "session_model_elsewhere",
+	title = "The open session runs a model the catalog doesn't list",
+	run = function()
+		local s = store.session:peek()
+		if s and s.id then
+			publish(s.id, { model = "pi/kimi-k3", model_label = "Kimi K3" })
+		end
+	end,
+}
 
--- A plugin putting words into the composer (`zeron.compose.insert`).
 ui.command {
 	id = "insert_words",
 	title = "Insert words into the composer",
@@ -1258,7 +2260,6 @@ ui.command {
 	end,
 }
 
--- The session page made again, as a hot reload or a saved template does.
 local remade = ui.state("remade", 0)
 ui.command {
 	id = "remake_session",
@@ -1268,8 +2269,6 @@ ui.command {
 	end,
 }
 
--- The shell, as small as can hold the page: the route's page, and the
--- composer over it.
 return ui.overlay {
 	w_full = true,
 	h_full = true,
@@ -1278,7 +2277,6 @@ return ui.overlay {
 		h_full = true,
 		pt = ui.raw(38, "the title bar's height"),
 		ui.presence(function(): string
-			-- (Keyed by the remake count too: the test's stand-in for a reload.)
 			return `{route.current:get().name}:{remade:get()}`
 		end, function(key: string): Node
 			local name = string.match(key, "^(%a+)")
@@ -1289,12 +2287,8 @@ return ui.overlay {
 		end, { w_full = true, grow = 1, min_h = 0 }),
 	},
 	chat.Composer(),
-	-- A link's context menu, as the shell hangs it (ds/menu_at).
 	require("@ds/menu_at").Host {},
-	-- What's said for a moment, as the shell has it (ds/toast).
 	ds.toast.Host {},
-	-- In the title bar's strip, what a drag may come from: the files pane's
-	-- files (their paths), and something else (a sidebar section).
 	ui.row {
 		absolute = true,
 		left = ui.raw(80, "past the traffic lights"),

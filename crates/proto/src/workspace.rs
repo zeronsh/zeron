@@ -1,12 +1,6 @@
-//! Workspace lifecycle types shared by the engine and its clients.
-
 use serde::{Deserialize, Serialize};
 
-/// Protocol features are advertised explicitly because personal/integration
-/// builds may share a semver with upstream while exposing a different RPC and
-/// document surface.
 pub mod capabilities {
-    /// The host decodes durable composer references at the harness boundary.
     pub const COMPOSER_REFERENCES_V1: &str = "composer-references-v1";
     pub const MESSAGE_QUEUE_V1: &str = "message-queue-v1";
     pub const MESSAGE_QUEUE_ACTIONS_V1: &str = "message-queue-actions-v1";
@@ -15,32 +9,16 @@ pub mod capabilities {
         "message-queue-clean-attachment-text-v1";
     pub const MESSAGE_QUEUE_EDIT_LEASE_V1: &str = "message-queue-edit-lease-v1";
     pub const HARNESS_UPDATES_V1: &str = "harness-updates-v1";
-    /// The host creates a projectless chat's scratch folder
-    /// (`crate::projectless`) when it runs; older hosts only know `~`.
     pub const PROJECTLESS_SCRATCH_V1: &str = "projectless-scratch-v1";
-    /// The host accepts `SidebarSectionChange::Move` and orders sections by
-    /// their placed key; older hosts reject the action outright.
     pub const SIDEBAR_SECTION_ORDER_V1: &str = "sidebar-section-order-v1";
-    /// The engine posts the desktop banners (finished runs, questions,
-    /// failures, connection loss, agent updates) and takes viewport focus
-    /// through `SetViewportFocus`; a viewport attached to it posts none of
-    /// its own. Advertised only by desktop engines, so not in [`CURRENT`].
     pub const DESKTOP_NOTIFICATIONS_V1: &str = "desktop-notifications-v1";
-    /// The host runs a chat on whichever provider its config names, resuming
-    /// each provider's own session and marking the switch in the transcript.
-    /// Older hosts resume the chat's one stored session whatever the
-    /// provider, so a switch there hands one provider another's session id.
     pub const PROVIDER_SWITCH_V1: &str = "provider-switch-v1";
-    /// The host publishes its chats' background processes on their session
-    /// rows and answers `StopBackgroundTask` / `ReadBackgroundTaskOutput`
-    /// (forwarding them, for a chat another device hosts).
     pub const BACKGROUND_TASKS_V1: &str = "background-tasks-v1";
-    /// The host serves the zgx interface (Zeron.app's beta): `AccessToken`,
-    /// plugins and templates, the ACP registry, `setSpaceIcon`,
-    /// `PostNotification`, `TerminalStatus` and change-request threads. The
-    /// interface asks for it on connect and offers Stable on an engine
-    /// without it.
     pub const ZGX_INTERFACE_V1: &str = "zgx-interface-v1";
+    pub const UPDATE_ABILITY_V1: &str = "update-ability-v1";
+    pub const ATTACHMENT_STORE_V1: &str = "attachment-store-v1";
+
+    pub const ASYNC_DELEGATION_V1: &str = "async-delegation-v1";
 
     pub const CURRENT: &[&str] = &[
         COMPOSER_REFERENCES_V1,
@@ -55,6 +33,8 @@ pub mod capabilities {
         PROVIDER_SWITCH_V1,
         BACKGROUND_TASKS_V1,
         ZGX_INTERFACE_V1,
+        UPDATE_ABILITY_V1,
+        ATTACHMENT_STORE_V1,
         crate::voice::remote::CAPABILITY,
     ];
 
@@ -63,10 +43,25 @@ pub mod capabilities {
     }
 }
 
-/// The fixed data boundary selected when an engine runtime is assembled.
-///
-/// Authentication can change while a runtime is alive, but its workspace scope
-/// cannot. Switching scopes requires assembling a new runtime.
+pub const KEEP_CHATS_LOCAL_FILE: &str = "keep-chats-local";
+
+pub fn keeps_chats_local(data_dir: &std::path::Path) -> bool {
+    data_dir.join(KEEP_CHATS_LOCAL_FILE).exists()
+}
+
+pub fn set_keep_chats_local(data_dir: &std::path::Path, on: bool) -> std::io::Result<()> {
+    let marker = data_dir.join(KEEP_CHATS_LOCAL_FILE);
+    if on {
+        std::fs::create_dir_all(data_dir)?;
+        std::fs::write(marker, b"")
+    } else {
+        match std::fs::remove_file(marker) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WorkspaceScope {
@@ -75,22 +70,15 @@ pub enum WorkspaceScope {
     Development,
 }
 
-/// Stable information about the engine runtime reached by a client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineInfo {
     pub device_id: String,
     pub workspace_scope: WorkspaceScope,
-    /// SDK selected by the owning engine, absent on older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_sdk_version: Option<String>,
-    /// Supported protocol/document features. Missing on older engines.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
-    /// Which build of the engine this is: its git commit and when its
-    /// executable was built (`zeron-engine --build-id` says the same of a
-    /// binary on disk), so a client that started it can tell it's older than
-    /// the one it would start now. Absent on older engines: unknown, stale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
 }
@@ -148,6 +136,8 @@ mod tests {
                     "provider-switch-v1",
                     "background-tasks-v1",
                     "zgx-interface-v1",
+                    "update-ability-v1",
+                    "attachment-store-v1",
                     "voice-client-media-v1"
                 ],
             })

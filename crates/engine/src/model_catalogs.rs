@@ -1,4 +1,3 @@
-//! Persist only successful live catalogs, partitioned by credential/binary context.
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -9,6 +8,8 @@ use zeron_harness::{
     CatalogFailure, CatalogFailureCode, Harness, HarnessError, ModelCatalog, ModelContext,
 };
 use zeron_proto::Model;
+
+const SCHEMA: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -26,7 +27,7 @@ fn location(root: &Path, harness: &dyn Harness, context: &ModelContext) -> PathB
 }
 fn read(path: &Path, context: &ModelContext) -> Option<Vec<Model>> {
     let saved: Saved = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    (saved.schema_version == 1
+    (saved.schema_version == SCHEMA
         && saved.binary_version == context.binary_version
         && !saved.catalog.is_empty())
     .then_some(saved.catalog)
@@ -37,7 +38,7 @@ fn save(path: &Path, context: &ModelContext, models: &[Model]) -> std::io::Resul
     }
     std::fs::create_dir_all(path.parent().unwrap())?;
     let bytes = serde_json::to_vec(&Saved {
-        schema_version: 1,
+        schema_version: SCHEMA,
         fetched_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -73,8 +74,6 @@ fn unchanged(harness: &dyn Harness, context: &ModelContext) -> bool {
         .is_some_and(|now| now.hash == context.hash)
 }
 
-// Both the request and any background refresh retain the execution lease so
-// cancellation or an early disk-cache response cannot race a binary update.
 pub(crate) async fn list_with_lease(
     root: &Path,
     harness: Arc<dyn Harness>,
@@ -105,6 +104,15 @@ async fn list_inner(
     force: bool,
     lease: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
 ) -> Result<Vec<Model>, HarnessError> {
+    let hosted = crate::hosted_models::HostedModels::shared(root);
+    let overlay = |catalog: ModelCatalog, cli: Option<&str>| {
+        let source = if catalog.source == "static" {
+            crate::hosted_models::Source::BuiltIn
+        } else {
+            crate::hosted_models::Source::Cli
+        };
+        hosted.apply(harness.id(), catalog.models, cli, source)
+    };
     let Some(context) = harness.model_context().map_err(|error| {
         let failure = CatalogFailure::from(error);
         tracing::warn!(code = %failure.code, error = %failure, "Model discovery context unavailable");
@@ -113,11 +121,10 @@ async fn list_inner(
         return harness
             .model_catalog(force)
             .await
-            .map(|catalog| catalog.models);
+            .map(|catalog| overlay(catalog, None));
     };
     let path = location(root, harness.as_ref(), &context);
     let disk = read(&path, &context);
-    // The refresh owns its lifetime; returning disk early must not cancel it.
     let mut refresh = tokio::spawn({
         let harness = harness.clone();
         let context = context.clone();
@@ -134,8 +141,6 @@ async fn list_inner(
                 let code = CatalogFailure::classify(error);
                 tracing::warn!(%code, %error, "Model discovery failed");
                 if !code.allows_stale() {
-                    // A revoked credential must not be resurrected from disk on
-                    // the next outage, even if its file contents did not change.
                     if let Err(error) = std::fs::remove_file(&path)
                         && error.kind() != std::io::ErrorKind::NotFound
                     {
@@ -153,7 +158,7 @@ async fn list_inner(
             result
         }
     });
-    let result = if disk.is_some() {
+    let result = if disk.is_some() && !force {
         tokio::time::timeout(Duration::from_millis(100), &mut refresh)
             .await
             .ok()
@@ -168,7 +173,6 @@ async fn list_inner(
     let catalog = match result {
         Some(Ok(Ok(catalog))) if !catalog.models.is_empty() => catalog,
         Some(Ok(Err(error))) if !CatalogFailure::classify(&error).allows_stale() => {
-            // Claude intentionally offers its manifest even while logged out.
             if harness.id() == zeron_proto::HarnessId::ClaudeCode
                 && CatalogFailure::classify(&error) == CatalogFailureCode::AuthRequired
             {
@@ -203,7 +207,7 @@ async fn list_inner(
         }
     };
     tracing::info!(harness = ?harness.id(), source = catalog.source, binary_path = %context.binary_path.display(), binary_version = ?context.binary_version, model_count = catalog.models.len(), "Model discovery");
-    Ok(catalog.models)
+    Ok(overlay(catalog, context.binary_version.as_deref()))
 }
 
 #[cfg(test)]
@@ -218,8 +222,10 @@ mod tests {
     }
     fn models() -> Vec<Model> {
         vec![Model {
+            default: false,
             id: "live".into(),
             label: "Live".into(),
+            provider: None,
             description: None,
             reasoning_levels: vec![],
             options: vec![],
@@ -312,7 +318,7 @@ mod tests {
         probe.delay.store(true, SeqCst);
         let gate = Arc::new(tokio::sync::RwLock::new(()));
         let lease = Arc::new(gate.clone().read_owned().await);
-        list_with_lease(dir.path(), probe, true, Some(lease))
+        list_with_lease(dir.path(), probe, false, Some(lease))
             .await
             .unwrap();
         assert!(
@@ -404,7 +410,6 @@ mod tests {
             models()
         );
         assert!(probe.forced.load(SeqCst));
-        // A fresh harness instance represents an engine restart (no memory cache).
         let restarted = Probe::new();
         restarted.fail.store(true, SeqCst);
         assert_eq!(
@@ -433,6 +438,18 @@ mod tests {
         assert_eq!(read(&path, &context), Some(models()));
     }
     #[tokio::test]
+    async fn a_forced_list_waits_for_the_probe_over_the_kept_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Probe::new();
+        let context = probe.model_context().unwrap().unwrap();
+        let path = location(dir.path(), probe.as_ref(), &context);
+        let mut old = models();
+        old[0].id = "old-live".into();
+        save(&path, &context, &old).unwrap();
+        probe.delay.store(true, SeqCst);
+        assert_eq!(list(dir.path(), probe, true).await.unwrap(), models());
+    }
+    #[tokio::test]
     async fn account_swap_during_probe_never_publishes_or_persists_old_account() {
         let dir = tempfile::tempdir().unwrap();
         let probe = Probe::new();
@@ -457,7 +474,7 @@ mod tests {
         let mut wrong = context.clone();
         wrong.binary_version = Some("2.0.0".into());
         assert!(read(&path, &wrong).is_none());
-        for value in ["broken".to_owned(), serde_json::json!({"schema_version":2,"fetched_at":0,"binary_version":"1.0.0","catalog":models()}).to_string(), serde_json::json!({"schema_version":1,"fetched_at":0,"binary_version":"1.0.0","catalog":[]}).to_string()] {
+        for value in ["broken".to_owned(), serde_json::json!({"schema_version":SCHEMA + 1,"fetched_at":0,"binary_version":"1.0.0","catalog":models()}).to_string(), serde_json::json!({"schema_version":1,"fetched_at":0,"binary_version":"1.0.0","catalog":models()}).to_string(), serde_json::json!({"schema_version":SCHEMA,"fetched_at":0,"binary_version":"1.0.0","catalog":[]}).to_string()] {
             std::fs::write(&path, value).unwrap(); assert!(read(&path, &context).is_none());
         }
     }

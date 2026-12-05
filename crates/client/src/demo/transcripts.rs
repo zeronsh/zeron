@@ -1,9 +1,3 @@
-//! Demo transcripts: hand-written fixtures that exercise every renderer path
-//! (headings, nested/ordered/task lists, tables, quotes, links, inline code,
-//! code blocks in several languages, long paths/URLs, CJK + emoji, tool
-//! groups, questions, errors, attachments), the synthetic big transcripts
-//! for benchmarks, and the scripted streaming reply.
-
 use zeron_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry, ToolDiffStat};
 use zeron_proto::{TodoItem, TodoStatus, ToolCall, UserInputQuestion};
 
@@ -38,14 +32,17 @@ pub(crate) fn tool(id: &str, call: ToolCall, is_error: bool, output: Option<&str
         subagent_ref: None,
         subagent_status: None,
         subagent_tail: None,
+        preview_paths: Vec::new(),
         exit_code: None,
         output_truncated: false,
         output_lines: None,
+        review: None,
+        chats: Vec::new(),
+        privacy_suppressed: false,
+        execution_key: None,
     }
 }
 
-/// A subagent spawn as hosts stamp it: `Agent: <description>`, bound to the
-/// child's doc (`{chat}--sub--{tool id}`), with its own lifecycle.
 fn agent(
     chat: &str,
     id: &str,
@@ -81,15 +78,12 @@ pub(crate) fn subagent_doc_id(chat: &str, tool_id: &str) -> String {
     format!("{chat}--sub--{tool_id}")
 }
 
-/// The veil chat's subagents, as (tool id, running).
 pub(crate) const VEIL_AGENTS: &[(&str, bool)] = &[
     ("toolu_veil_graphemes", false),
     ("toolu_veil_bench", true),
     ("toolu_veil_review", false),
 ];
 
-/// A demo subagent's transcript. A running one returns a prefix of its
-/// script, `step` parts long, so it grows as the demo streams it.
 pub(crate) fn subagent_transcript(
     doc_id: &str,
     host: &str,
@@ -224,7 +218,6 @@ pub(crate) fn subagent_transcript(
     ])
 }
 
-/// Script length of a demo subagent (its parts).
 pub(crate) fn subagent_steps(doc_id: &str) -> usize {
     subagent_transcript(doc_id, "", 0, None).map_or(0, |e| e.last().map_or(0, |r| r.parts.len()))
 }
@@ -287,7 +280,6 @@ fn assistant(id: &str, host: &str, at: i64, parts: Vec<MessagePart>) -> SessionM
     entry(id, MessageRole::Assistant, host, at, parts)
 }
 
-/// Paths the demo serves generated images for.
 pub(crate) const DEMO_IMAGES: &[(&str, u32, u32, u32)] = &[
     (
         "/Users/dev/.zeron/uploads/4f1c9a2e-Image_1.png",
@@ -379,7 +371,6 @@ Reference: https://www.unicode.org/reports/tr29/#Grapheme_Cluster_Boundaries_and
 
 const VEIL_LIVE_PREFIX: &str = "All 14 veil tests pass. Pushing `veil-fade` and";
 
-/// The remainder `chat-veil`'s live entry streams when the session opens.
 pub(crate) const VEIL_LIVE_REST: &str = r#" opening the pull request against `main`:
 
 - [x] `cargo test -p zeron-ui veil` — 14 passed
@@ -394,8 +385,6 @@ gh pr create --base main --title "Stream pull request status on every client"
 PR **#90** is open: https://github.com/zeron-sh/zeron/pull/90"#;
 
 fn veil(host: &str, now: i64) -> Vec<SessionMessageEntry> {
-    // Sent from the desktop composer: file, folder and skill chips, plus the
-    // image and recording it attached, each mentioned by its chip.
     let review = zeron_proto::invocation::Invocation::Skill {
         name: "review".into(),
         path: "/Users/dev/.claude/skills/review/SKILL.md".into(),
@@ -572,6 +561,7 @@ fn picker(host: &str, now: i64) -> Vec<SessionMessageEntry> {
                     request_id: "req-1".into(),
                     questions: vec![
                         UserInputQuestion {
+                            note: None,
                             id: "q1".into(),
                             header: "Catalog source".into(),
                             question:
@@ -587,6 +577,7 @@ fn picker(host: &str, now: i64) -> Vec<SessionMessageEntry> {
                             multi_select: false,
                         },
                         UserInputQuestion {
+                            note: None,
                             id: "q2".into(),
                             header: "Harnesses".into(),
                             question: "Which harnesses should the picker offer on phones?".into(),
@@ -621,7 +612,6 @@ fn tabs(host: &str, now: i64) -> Vec<SessionMessageEntry> {
             host,
             now - 950_000,
             vec![
-                // The chat moved from Claude Code to Codex before this turn.
                 MessagePart::Switch {
                     id: "s0".into(),
                     from: "Claude Code".into(),
@@ -684,8 +674,6 @@ fn errored(host: &str, now: i64) -> Vec<SessionMessageEntry> {
         ],
     );
     failed.status = Some(MessageStatus::Aborted);
-    // The error states, oldest first: signed out, a usage limit, then a plain
-    // failure (the first two offer "Log in").
     let mut signed_out = assistant(
         "m2a",
         host,
@@ -899,8 +887,6 @@ fn short(host: &str, now: i64, prompt: &str, reply: &str) -> Vec<SessionMessageE
     ]
 }
 
-/// The Codex side chat that messages `chat-side` (see [`side`]): its
-/// `send_message` call reads as the message it sent.
 fn easing(host: &str, now: i64) -> Vec<SessionMessageEntry> {
     let send = ToolCall::Mcp {
         server: "zeron".into(),
@@ -927,8 +913,6 @@ fn easing(host: &str, now: i64) -> Vec<SessionMessageEntry> {
     ]
 }
 
-/// A side chat another chat messaged through Zeron's `send_message`: its
-/// header names the Codex side chat that sent it.
 fn side(host: &str, now: i64) -> Vec<SessionMessageEntry> {
     let sent = zeron_proto::agent_messages::agent_message(
         "Spring vs. power curve for the veil (chat-sid)",
@@ -948,7 +932,101 @@ fn side(host: &str, now: i64) -> Vec<SessionMessageEntry> {
     ]
 }
 
-/// Fixture transcript for a demo chat (`None` = starts empty).
+fn release(host: &str, now: i64) -> Vec<SessionMessageEntry> {
+    let call = ToolCall::Mcp {
+        server: "zeron".into(),
+        tool: "create_chats".into(),
+        input: Some(serde_json::json!({ "requests": [
+            { "title": "Audit the parser", "harness": "codex", "device": "dev-vps", "prompt": "Audit crates/parser for panics on untrusted input." },
+            { "title": "Draft the release notes", "harness": "claude-code", "prompt": "Draft release notes for the commits since 0.3.19." },
+            { "title": "Cut the release branch", "harness": "claude-code", "prompt": "Cut the 0.3.21 release branch." },
+            { "title": "Time the benchmark", "harness": "claude-code", "prompt": "Run bench.py and report its time." },
+        ] })),
+    };
+    let mut handed = tool("k1", call, false, None);
+    if let MessagePart::Tool { chats, .. } = &mut handed {
+        *chats = vec![
+            "chat-release-audit".into(),
+            "chat-release-notes".into(),
+            "chat-release-branch".into(),
+            "chat-release-bench".into(),
+        ];
+    }
+    vec![
+        user("m1", now - 240_000, "Get 0.3.21 ready: audit the parser, draft the notes, cut the branch, and time the benchmark."),
+        assistant(
+            "m2",
+            host,
+            now - 230_000,
+            vec![
+                text("t0", "Those don't depend on each other, so I'll hand them out and carry on."),
+                handed,
+                text("t1", "Four subagents are on it; I'll summarise when they report back."),
+            ],
+        ),
+    ]
+}
+
+fn release_audit(host: &str, now: i64) -> Vec<SessionMessageEntry> {
+    vec![
+        user("m1", now - 230_000, "Audit crates/parser for panics on untrusted input."),
+        assistant(
+            "m2",
+            host,
+            now - 60_000,
+            vec![
+                text("t0", "Three fuzz targets cover the tokenizer and the expression parser. I'll run the parser's for a minute."),
+                MessagePart::Input {
+                    id: "req-fuzz".into(),
+                    request_id: "req-fuzz".into(),
+                    questions: vec![UserInputQuestion {
+                        note: None,
+                        id: "q1".into(),
+                        header: "Approve command".into(),
+                        question: "Codex wants to run `cargo fuzz run parse -- -max_total_time=60`. Allow it?".into(),
+                        options: vec!["Yes".into(), "No".into()],
+                        prefill: None,
+                        multiline: false,
+                        multi_select: false,
+                    }],
+                    resolved: false,
+                    answers: None,
+                },
+            ],
+        ),
+    ]
+}
+
+fn release_branch(host: &str, now: i64) -> Vec<SessionMessageEntry> {
+    vec![
+        user("m1", now - 230_000, "Cut the 0.3.21 release branch."),
+        assistant(
+            "m2",
+            host,
+            now - 40_000,
+            vec![
+                text("t0", "`main` is 82 commits past `release/0.3`, and `next` has the new sync protocol."),
+                MessagePart::Input {
+                    id: "req-branch".into(),
+                    request_id: "req-branch".into(),
+                    questions: vec![UserInputQuestion {
+                        note: None,
+                        id: "q1".into(),
+                        header: "Branch".into(),
+                        question: "Which branch should 0.3.21 be cut from?".into(),
+                        options: vec!["main".into(), "release/0.3".into(), "next".into()],
+                        prefill: None,
+                        multiline: false,
+                        multi_select: false,
+                    }],
+                    resolved: false,
+                    answers: None,
+                },
+            ],
+        ),
+    ]
+}
+
 pub(crate) fn fixture(chat_id: &str, host: &str, last_activity: i64) -> Vec<SessionMessageEntry> {
     let now = last_activity;
     match chat_id {
@@ -978,6 +1056,11 @@ pub(crate) fn fixture(chat_id: &str, host: &str, last_activity: i64) -> Vec<Sess
             "Draft the launch post outline.",
             "## Outline\n\n1. Why a phone viewport\n2. The CRDT under the hood\n3. What's next",
         ),
+        "chat-release" => release(host, now),
+        "chat-release-audit" => release_audit(host, now),
+        "chat-release-branch" => release_branch(host, now),
+        "chat-release-notes" => vec![user("m1", now - 230_000, "Draft release notes for the commits since 0.3.19.")],
+        "chat-release-bench" => short(host, now, "Run bench.py and report its time.", "`bench.py` reported **0.90s** for 60 runs (10.9s wall clock, most of it the script's own 10s sleep)."),
         "chat-side" => side(host, now),
         "chat-side-easing" => easing(host, now),
         "chat-oklch" => short(
@@ -1021,7 +1104,6 @@ useEffect(() => { void warmRefIndex() }, [])
 return <Menu items={refs ?? []} loading={refs == null} />
 ```"#;
 
-/// `turns` synthetic user/assistant pairs (legacy BenchRunner shape).
 pub(crate) fn synthetic(turns: u32, host: &str, start: i64) -> Vec<SessionMessageEntry> {
     let mut out = Vec::with_capacity(turns as usize * 2);
     for i in 0..turns as i64 {
@@ -1061,7 +1143,6 @@ pub(crate) fn synthetic(turns: u32, host: &str, start: i64) -> Vec<SessionMessag
     out
 }
 
-/// One step of a scripted assistant turn.
 pub(crate) enum Step {
     Reasoning(String),
     Text(String),
@@ -1092,8 +1173,6 @@ const REPLY_TAIL: &str = r#"| Stage | Per token |
 
 When the turn settles, this entry flips `streaming → complete`, the veil drops, and the row ids stay stable so nothing flickers."#;
 
-/// The scripted reply to a prompt (the legacy demo responder, plus a thinking
-/// block and a tool group so every live-row kind streams).
 pub(crate) fn reply(prompt: &str, long: bool) -> Vec<Step> {
     let first_line = prompt.lines().next().unwrap_or("").trim();
     let quoted: String = first_line.chars().take(80).collect();
@@ -1123,7 +1202,6 @@ pub(crate) fn reply(prompt: &str, long: bool) -> Vec<Step> {
     ]
 }
 
-/// Reply after answering a question panel.
 pub(crate) fn answered(labels: &[String]) -> Vec<Step> {
     let picked = if labels.is_empty() {
         "your defaults".to_owned()
@@ -1135,11 +1213,11 @@ pub(crate) fn answered(labels: &[String]) -> Vec<Step> {
     ))]
 }
 
-/// A reply that ends by asking a question (prompts containing "?ask").
 pub(crate) fn asking() -> Vec<Step> {
     vec![
         Step::Text("Before I continue I need one decision:".into()),
         Step::Question(vec![UserInputQuestion {
+            note: None,
             id: "q1".into(),
             header: "Scope".into(),
             question: "Should the fix cover Android too?".into(),

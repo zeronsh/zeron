@@ -1,12 +1,3 @@
-//! One chat's chat2 room membership: the viewer sink (remote rows → the
-//! session doc), durable local publication (own commands/queue rows → the
-//! outbox → the room), debounced snapshot+cursor persistence, and the join
-//! loop that NEVER gives up (the legacy one-shot join left a chat dark until
-//! relaunch).
-//!
-//! Shape follows the engine's `EngineChatSink` / `ChatPersistence`, minus
-//! host duties (checkpoint posting, command execution).
-
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -16,29 +7,31 @@ use loro::VersionVector;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use zeron_doc::SessionDoc;
+use zeron_proto::relay_gen::RELAY_ROOM_GEN;
 use zeron_sync::chat_client::{ChatTransport, RowImportOutcome};
+use zeron_sync::chat_relay::{RelayHandle, RelayImport, RelayPolicy};
 use zeron_sync::{
     ChatClient, ChatDocSink, ChatEvent, CheckpointFetcher, DocsStore, SyncError, UrlProvider,
 };
 
+use super::urls::PullReader;
 use super::{Bearer, JOIN_RETRY_BASE, JOIN_RETRY_CAP, urls};
 use crate::lock;
 
-/// chat2 doc epoch stamped on every snapshot (pre-chat2 epochs are ignored).
 pub(crate) const CHAT2_DOC_EPOCH: u32 = 2;
-/// Snapshot flush cadence while rows stream in.
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Loaded local state for a chat (instant open).
 pub(crate) struct LocalDoc {
     pub doc: SessionDoc,
     pub cursor: u64,
-    /// A snapshot or outbox existed — content is on screen immediately.
     pub had_content: bool,
+    pub journaled: i64,
 }
 
-/// Restore a chat doc from disk: the chat2 snapshot (epoch ≥ 2 only — a
-/// retired s2 lineage is never imported) plus any unacknowledged own writes.
+pub(crate) fn parked_inbox(chat_id: &str) -> String {
+    format!("{chat_id}#parked")
+}
+
 pub(crate) fn load_local(store: &DocsStore, chat_id: &str) -> LocalDoc {
     let raw = loro::LoroDoc::new();
     let mut cursor = 0;
@@ -67,15 +60,44 @@ pub(crate) fn load_local(store: &DocsStore, chat_id: &str) -> LocalDoc {
             }
         }
     }
+    let mut journaled = 0;
+    match store.pending_chat_inbox(chat_id) {
+        Ok((received, newest)) => {
+            journaled = newest;
+            for bytes in received {
+                match raw.import(&bytes) {
+                    Ok(_) => had_content = true,
+                    Err(err) => {
+                        tracing::warn!(chat = %chat_id, error = %err, "couldn't replay a kept relay update")
+                    }
+                }
+            }
+        }
+        Err(err) => tracing::warn!(chat = %chat_id, error = %err, "relay journal load failed"),
+    }
+    let parked_key = parked_inbox(chat_id);
+    if let Ok((parked, newest)) = store.pending_chat_inbox(&parked_key)
+        && !parked.is_empty()
+    {
+        let mut waiting = false;
+        for bytes in &parked {
+            match raw.import(bytes) {
+                Ok(status) => waiting |= status.pending.is_some(),
+                Err(err) => tracing::warn!(chat = %chat_id, error = %err, "couldn't replay a parked relay update"),
+            }
+        }
+        if !waiting {
+            let _ = store.retire_chat_inbox(&parked_key, newest);
+        }
+    }
     LocalDoc {
         doc: SessionDoc::from_doc(raw),
         cursor,
         had_content,
+        journaled,
     }
 }
 
-/// Debounced snapshot + cursor writer (cursor sampled BEFORE export, both
-/// committed in one transaction).
 pub(crate) struct Persister {
     doc: Weak<SessionDoc>,
     store: Arc<DocsStore>,
@@ -86,6 +108,8 @@ pub(crate) struct Persister {
     urgent: AtomicBool,
     write: Mutex<()>,
     wake: Arc<Notify>,
+    journaled: AtomicI64,
+    retired: AtomicI64,
 }
 
 impl Persister {
@@ -105,7 +129,13 @@ impl Persister {
             urgent: AtomicBool::new(false),
             write: Mutex::new(()),
             wake: Arc::new(Notify::new()),
+            journaled: AtomicI64::new(0),
+            retired: AtomicI64::new(0),
         })
+    }
+
+    pub(crate) fn note_journaled(&self, ordinal: i64) {
+        self.journaled.fetch_max(ordinal, Ordering::AcqRel);
     }
 
     pub(crate) fn start(self: &Arc<Self>, cancel: CancellationToken) {
@@ -158,7 +188,6 @@ impl Persister {
         self.wake.notify_one();
     }
 
-    /// Write now if anything changed since the last save (blocking I/O).
     pub(crate) fn flush(&self) {
         let _serial = lock(&self.write);
         let generation = self.generation.load(Ordering::Acquire);
@@ -169,6 +198,7 @@ impl Persister {
             return;
         };
         let cursor = self.cursor();
+        let journaled = self.journaled.load(Ordering::Acquire);
         let bytes = match doc.export_snapshot() {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -182,7 +212,17 @@ impl Persister {
             cursor,
             CHAT2_DOC_EPOCH,
         ) {
-            Ok(()) => self.saved.store(generation, Ordering::Release),
+            Ok(()) => {
+                self.saved.store(generation, Ordering::Release);
+                if journaled > self.retired.load(Ordering::Acquire) {
+                    match self.store.retire_chat_inbox(&self.chat_id, journaled) {
+                        Ok(()) => self.retired.store(journaled, Ordering::Release),
+                        Err(err) => {
+                            tracing::warn!(chat = %self.chat_id, error = %err, "relay journal retirement failed")
+                        }
+                    }
+                }
+            }
             Err(err) => {
                 tracing::warn!(chat = %self.chat_id, error = %err, "chat snapshot save failed")
             }
@@ -190,14 +230,25 @@ impl Persister {
     }
 }
 
-/// Remote bytes → the session doc; outbox hooks → the docs store.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RelayRoute {
+    pub generation: u32,
+    pub host: String,
+    pub host_reads_queue: bool,
+    pub on_screen: bool,
+    pub host_online: bool,
+}
+
+const DEFER_PATIENCE: Duration = Duration::from_secs(8);
+
 pub(crate) struct ViewerSink {
     pub(crate) doc: Weak<SessionDoc>,
     pub(crate) store: Arc<DocsStore>,
     pub(crate) chat_id: String,
     pub(crate) persister: Arc<Persister>,
-    /// Coalesced "the doc changed remotely" wake (republish).
     pub(crate) on_applied: Arc<dyn Fn() + Send + Sync>,
+    pub(crate) relay: bool,
+    pub(crate) defer_checkpoint: Arc<AtomicBool>,
 }
 
 impl ViewerSink {
@@ -205,7 +256,7 @@ impl ViewerSink {
         let Some(doc) = self.doc.upgrade() else {
             return RowImportOutcome::Applied;
         };
-        match doc.doc().import(bytes) {
+        match doc.import(bytes) {
             Ok(status) if status.pending.is_some() => RowImportOutcome::PendingDependencies,
             Ok(_) => {
                 self.persister.applied(cursor, urgent);
@@ -213,7 +264,6 @@ impl ViewerSink {
                 RowImportOutcome::Applied
             }
             Err(err) => {
-                // A poison row must not wedge the room: skip it, keep going.
                 tracing::warn!(chat = %self.chat_id, error = %err, "chat row import failed; skipping");
                 self.persister.applied(cursor, urgent);
                 RowImportOutcome::Applied
@@ -259,9 +309,17 @@ impl ChatDocSink for ViewerSink {
     }
 
     fn acknowledge_update(&self, batch_id: &str) -> Result<(), String> {
-        self.store
-            .acknowledge_chat_update(&self.chat_id, batch_id)
-            .map_err(|e| e.to_string())
+        let persister = self.persister.clone();
+        let store = self.store.clone();
+        let chat_id = self.chat_id.clone();
+        let batch_id = batch_id.to_owned();
+        crate::runtime::shared().spawn_blocking(move || {
+            persister.flush();
+            if let Err(err) = store.acknowledge_chat_update(&chat_id, &batch_id) {
+                tracing::warn!(chat = %chat_id, error = %err, "outbox retirement failed");
+            }
+        });
+        Ok(())
     }
 
     fn reject_update(&self, batch_id: &str) -> Result<(), String> {
@@ -287,8 +345,6 @@ impl ChatDocSink for ViewerSink {
         let Some(doc) = self.doc.upgrade() else {
             return false;
         };
-        // An undecodable or EMPTY frontier is "not contained": fetch the
-        // checkpoint (an empty-VV shortcut once left readers blank).
         match VersionVector::decode(frontier) {
             Ok(vv) if !vv.is_empty() => doc.doc().oplog_vv().includes_vv(&vv),
             _ => false,
@@ -298,21 +354,94 @@ impl ChatDocSink for ViewerSink {
     fn advance_cursor(&self, cursor: u64) {
         self.persister.applied(cursor, true);
     }
+
+    fn relay_version(&self) -> Option<Vec<u8>> {
+        if !self.relay {
+            return None;
+        }
+        Some(self.doc.upgrade()?.doc().oplog_vv().encode())
+    }
+
+    fn relay_lacks(&self, version: &[u8]) -> bool {
+        let (Some(doc), Ok(vv)) = (self.doc.upgrade(), VersionVector::decode(version)) else {
+            return false;
+        };
+        !doc.doc().oplog_vv().includes_vv(&vv)
+    }
+
+    fn relay_behind(&self, version: &[u8]) -> bool {
+        let (Some(doc), Ok(vv)) = (self.doc.upgrade(), VersionVector::decode(version)) else {
+            return false;
+        };
+        !vv.includes_vv(&doc.doc().oplog_vv())
+    }
+
+    fn relay_export(&self, since: &[u8]) -> Option<Vec<u8>> {
+        let doc = self.doc.upgrade()?;
+        let vv = VersionVector::decode(since).ok()?;
+        if vv.includes_vv(&doc.doc().oplog_vv()) {
+            return Some(Vec::new());
+        }
+        doc.export(loro::ExportMode::updates(&vv)).ok()
+    }
+
+    fn relay_import(&self, bytes: &[u8], history: bool) -> RelayImport {
+        let Some(doc) = self.doc.upgrade() else {
+            return RelayImport::Unreadable;
+        };
+        let before = doc.doc().oplog_vv();
+        let status = match doc.import(bytes) {
+            Ok(status) => status,
+            Err(err) => {
+                tracing::warn!(chat = %self.chat_id, error = %err, "relay import failed");
+                return RelayImport::Unreadable;
+            }
+        };
+        if status.pending.is_some() {
+            if let Err(err) = self.store.journal_chat_inbox(&parked_inbox(&self.chat_id), bytes) {
+                tracing::warn!(chat = %self.chat_id, error = %err, "parked relay journal write failed")
+            }
+        } else if doc.doc().oplog_vv() != before {
+            match self.store.journal_chat_inbox(&self.chat_id, bytes) {
+                Ok(ordinal) => self.persister.note_journaled(ordinal),
+                Err(err) => {
+                    tracing::warn!(chat = %self.chat_id, error = %err, "relay journal write failed")
+                }
+            }
+        }
+        if doc.doc().oplog_vv() != before {
+            self.persister.dirty(history);
+            (self.on_applied)();
+        }
+        if status.pending.is_some() {
+            RelayImport::Parked
+        } else {
+            RelayImport::Applied
+        }
+    }
+
+    fn relay_durable(&self) -> bool {
+        true
+    }
+
+    fn relay_defer_checkpoint(&self) -> bool {
+        self.defer_checkpoint.load(Ordering::Acquire)
+            && self.doc.upgrade().is_some_and(|doc| !doc.doc().oplog_vv().is_empty())
+    }
 }
 
-/// Fresh `?token=` per dial.
 pub(crate) struct ChatUrl {
     pub(crate) bearer: Bearer,
     pub(crate) edge: String,
     pub(crate) chat_id: String,
     pub(crate) device_id: String,
-    pub(crate) host_device_id: String,
+    pub(crate) host: Arc<Mutex<String>>,
 }
 
 impl UrlProvider for ChatUrl {
     fn url(&self) -> BoxFuture<'static, Result<String, SyncError>> {
         let bearer = self.bearer.clone();
-        let host = self.host_device_id.clone();
+        let host = lock(&self.host).clone();
         let (edge, chat, device) = (
             self.edge.clone(),
             self.chat_id.clone(),
@@ -329,14 +458,13 @@ impl UrlProvider for ChatUrl {
     }
 }
 
-/// `GET /chat2/{id}/checkpoint` with Range resume (engine
-/// `EdgeCheckpointFetcher`), plus the HTTPS rows pull/push transport.
 pub(crate) struct ChatHttp {
     pub(crate) bearer: Bearer,
     pub(crate) edge: String,
     pub(crate) chat_id: String,
     pub(crate) device_id: String,
-    pub(crate) host_device_id: String,
+    pub(crate) host: Arc<Mutex<String>>,
+    pub(crate) relay: bool,
 }
 
 fn http_err(err: reqwest::Error) -> SyncError {
@@ -376,7 +504,6 @@ impl CheckpointFetcher for ChatHttp {
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
                 if seq.is_some() && seen_seq.is_some() && seq != seen_seq {
-                    // A new checkpoint committed between attempts: restart.
                     got.clear();
                     seen_seq = seq;
                     continue;
@@ -410,10 +537,10 @@ impl CheckpointFetcher for ChatHttp {
     }
 }
 
-impl ChatTransport for ChatHttp {
-    fn fetch_rows(&self, after: u64) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
+impl ChatHttp {
+    fn pull(&self, after: u64, reader: PullReader) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
         let bearer = self.bearer.clone();
-        let url = urls::chat_rows(&self.edge, &self.chat_id, after, &self.device_id);
+        let url = urls::chat_rows(&self.edge, &self.chat_id, after, &self.device_id, reader);
         Box::pin(async move {
             let _permit = zeron_sync::budget::shared()
                 .http(zeron_sync::budget::Priority::Interactive)
@@ -435,6 +562,18 @@ impl ChatTransport for ChatHttp {
             Ok(response.bytes().await.map_err(http_err)?.to_vec())
         })
     }
+}
+
+impl ChatTransport for ChatHttp {
+    fn fetch_rows(&self, after: u64) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
+        let reader = if self.relay { PullReader::Relay } else { PullReader::Stored };
+        self.pull(after, reader)
+    }
+
+    fn fetch_rows_fallback(&self, after: u64) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
+        let reader = if self.relay { PullReader::Socketless } else { PullReader::Stored };
+        self.pull(after, reader)
+    }
 
     fn push(
         &self,
@@ -445,7 +584,7 @@ impl ChatTransport for ChatHttp {
         let url = format!(
             "{}&hostDevice={}",
             urls::chat_push(&self.edge, &self.chat_id, &batch_id, &self.device_id),
-            urls::encode(&self.host_device_id)
+            urls::encode(&lock(&self.host))
         );
         Box::pin(async move {
             let _permit = zeron_sync::budget::shared()
@@ -470,18 +609,31 @@ impl ChatTransport for ChatHttp {
     }
 }
 
-/// Room connection posture (feeds connectivity + the composer strip).
 #[derive(Default)]
 pub(crate) struct RoomStatus {
     pub connected: AtomicBool,
-    /// A server state has been applied at least once (hydration).
     pub caught_up: AtomicBool,
-    /// Next scheduled join attempt while the first join keeps failing.
     pub retry_at_ms: AtomicI64,
     pub last_failure: Mutex<Option<String>>,
 }
 
-/// One live chat room. Dropping it stops the client and flushes the doc.
+impl RoomRelay {
+    fn apply_route(&self, route: &RelayRoute) {
+        if lock(&self.applied).as_ref() == Some(route) {
+            return;
+        }
+        *lock(&self.applied) = Some(route.clone());
+        let relayed = route.generation >= RELAY_ROOM_GEN;
+        self.relayed.store(relayed, Ordering::Release);
+        *lock(&self.host) = route.host.clone();
+        self.handle.set_host(Some(route.host.clone()));
+        self.handle.set_hello(relayed, false);
+        self.handle.set_queue_pushes(relayed && route.host_reads_queue);
+        self.defer_checkpoint
+            .store(relayed && (!route.on_screen || route.host_online), Ordering::Release);
+    }
+}
+
 pub(crate) struct Room {
     pub(crate) chat_id: String,
     slot: Arc<Mutex<Slot>>,
@@ -489,14 +641,21 @@ pub(crate) struct Room {
     pub(crate) persister: Arc<Persister>,
     cancel: CancellationToken,
     _local_updates: loro::Subscription,
+    relay: Option<RoomRelay>,
+}
+
+struct RoomRelay {
+    handle: RelayHandle,
+    host: Arc<Mutex<String>>,
+    relayed: Arc<AtomicBool>,
+    defer_checkpoint: Arc<AtomicBool>,
+    deferred_since: Mutex<Option<std::time::Instant>>,
+    applied: Mutex<Option<RelayRoute>>,
 }
 
 #[derive(Default)]
 struct Slot {
     client: Option<ChatClient>,
-    /// Own updates committed before the client existed (also durable in the
-    /// store's outbox; handed to the client on join — duplicates are
-    /// idempotent: batch-id dedupe + Loro re-import no-op).
     unsent: Vec<(String, Vec<u8>)>,
 }
 
@@ -504,20 +663,17 @@ pub(crate) struct RoomDeps {
     pub bearer: Bearer,
     pub edge: String,
     pub device_id: String,
-    pub host_device_id: String,
     pub store: Arc<DocsStore>,
-    /// Remote change landed (schedule a coalesced session refresh).
     pub on_applied: Arc<dyn Fn() + Send + Sync>,
-    /// Connection posture changed (connectivity recompute).
     pub on_status: Arc<dyn Fn() + Send + Sync>,
-    /// The client's lifetime: sign-out stops the room even while a view
-    /// still holds its session.
     pub cancel: CancellationToken,
+    pub relay_layer: bool,
+    pub route: RelayRoute,
+    pub journaled: i64,
+    pub path: super::path_gate::PathGate,
 }
 
 impl Room {
-    /// Start publishing local writes and joining the room. `cursor` is the
-    /// verified cursor from [`load_local`].
     pub(crate) fn start(
         doc: &Arc<SessionDoc>,
         chat_id: &str,
@@ -527,14 +683,48 @@ impl Room {
         let persister = Persister::new(doc, deps.store.clone(), chat_id, cursor);
         let cancel = deps.cancel.child_token();
         persister.start(cancel.clone());
+        if deps.journaled > 0 {
+            persister.note_journaled(deps.journaled);
+            persister.dirty(false);
+        }
         let slot = Arc::new(Mutex::new(Slot::default()));
+        let sink = Arc::new(ViewerSink {
+            doc: Arc::downgrade(doc),
+            store: deps.store.clone(),
+            chat_id: chat_id.to_owned(),
+            persister: persister.clone(),
+            on_applied: deps.on_applied.clone(),
+            relay: deps.relay_layer,
+            defer_checkpoint: Arc::new(AtomicBool::new(false)),
+        });
+        let relay = deps.relay_layer.then(|| {
+            let _runtime = crate::runtime::handle().enter();
+            let handle = RelayHandle::spawn(&deps.device_id, sink.clone(), RelayPolicy::default());
+            handle.set_serve_host_only(true);
+            let host = Arc::new(Mutex::new(deps.route.host.clone()));
+            RoomRelay {
+                handle,
+                host,
+                relayed: Arc::new(AtomicBool::new(false)),
+                defer_checkpoint: sink.defer_checkpoint.clone(),
+                deferred_since: Mutex::new(None),
+                applied: Mutex::new(None),
+            }
+        });
+        if let Some(relay) = &relay {
+            relay.apply_route(&deps.route);
+        }
+        let host = relay
+            .as_ref()
+            .map_or_else(|| Arc::new(Mutex::new(deps.route.host.clone())), |r| r.host.clone());
 
-        // Own writes (commands, queue rows): durable outbox first, then the
-        // live client (or the pre-join buffer).
         let publish_slot = slot.clone();
         let store = deps.store.clone();
         let publish_chat = chat_id.to_owned();
         let publish_persister = persister.clone();
+        let shortcut = relay
+            .as_ref()
+            .map(|r| (r.handle.clone(), r.relayed.clone()));
         let local_updates = doc
             .doc()
             .subscribe_local_update(Box::new(move |bytes: &Vec<u8>| {
@@ -547,6 +737,11 @@ impl Room {
                     Some(client) => client.enqueue_batch(batch_id, bytes.clone()),
                     None => slot.unsent.push((batch_id, bytes.clone())),
                 }
+                if let Some((relay, relayed)) = &shortcut
+                    && relayed.load(Ordering::Acquire)
+                {
+                    relay.local_update(bytes.clone(), false);
+                }
                 publish_persister.dirty(false);
                 true
             }));
@@ -558,52 +753,72 @@ impl Room {
             persister,
             cancel,
             _local_updates: local_updates,
+            relay,
         });
-        room.spawn_join(doc, deps);
+        room.spawn_join(sink, host, deps);
         room
     }
 
-    fn spawn_join(self: &Arc<Self>, doc: &Arc<SessionDoc>, deps: RoomDeps) {
-        let sink = Arc::new(ViewerSink {
-            doc: Arc::downgrade(doc),
-            store: deps.store.clone(),
-            chat_id: self.chat_id.clone(),
-            persister: self.persister.clone(),
-            on_applied: deps.on_applied.clone(),
-        });
+    pub(crate) fn set_route(&self, route: &RelayRoute) {
+        let Some(relay) = &self.relay else { return };
+        relay.apply_route(route);
+        let guard = lock(&self.slot);
+        let Some(client) = guard.client.as_ref() else { return };
+        let mut since = lock(&relay.deferred_since);
+        if route.on_screen && client.checkpoint_deferred() {
+            let at = *since.get_or_insert_with(std::time::Instant::now);
+            if !route.host_online || at.elapsed() >= DEFER_PATIENCE {
+                client.read_deferred_checkpoint();
+                *since = None;
+            }
+        } else {
+            *since = None;
+        }
+    }
+
+
+    fn spawn_join(self: &Arc<Self>, sink: Arc<ViewerSink>, host: Arc<Mutex<String>>, deps: RoomDeps) {
         let url: Arc<dyn UrlProvider> = Arc::new(ChatUrl {
             bearer: deps.bearer.clone(),
             edge: deps.edge.clone(),
             chat_id: self.chat_id.clone(),
             device_id: deps.device_id.clone(),
-            host_device_id: deps.host_device_id.clone(),
+            host: host.clone(),
         });
         let http = Arc::new(ChatHttp {
             bearer: deps.bearer.clone(),
             edge: deps.edge.clone(),
             chat_id: self.chat_id.clone(),
             device_id: deps.device_id.clone(),
-            host_device_id: deps.host_device_id.clone(),
+            host,
+            relay: deps.relay_layer,
         });
+        let relay = self.relay.as_ref().map(|relay| relay.handle.clone());
         let weak = Arc::downgrade(self);
         let cancel = self.cancel.clone();
         let device_id = deps.device_id.clone();
         let on_status = deps.on_status.clone();
         let on_applied = deps.on_applied.clone();
+        let path = deps.path.clone();
         crate::runtime::shared().spawn(async move {
             let mut backoff = JOIN_RETRY_BASE;
             let client = loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = path.ready() => {}
+                }
                 let Some(room) = weak.upgrade() else { return };
                 let cursor = room.persister.cursor();
                 let status = room.status.clone();
                 drop(room);
-                let attempt = ChatClient::connect_via_transport(
+                let attempt = ChatClient::connect_via_relay(
                     url.clone(),
                     sink.clone(),
                     http.clone(),
                     &device_id,
                     cursor,
                     http.clone(),
+                    relay.clone(),
                 );
                 let result = tokio::select! {
                     _ = cancel.cancelled() => return,
@@ -668,7 +883,6 @@ impl Room {
         });
     }
 
-    /// Liveness hint (view attached / foreground): probe or redial now.
     pub(crate) fn kick(&self) {
         if let Some(client) = &lock(&self.slot).client {
             if client.stats().connected {
@@ -679,11 +893,15 @@ impl Room {
         }
     }
 
-    /// Fresh socket (retry delivery).
     pub(crate) fn redial(&self) {
         if let Some(client) = &lock(&self.slot).client {
             client.redial();
         }
+    }
+
+    pub(crate) fn answered(&self) -> bool {
+        self.status.caught_up.load(Ordering::Acquire)
+            || lock(&self.slot).client.as_ref().is_some_and(ChatClient::caught_up)
     }
 
     pub(crate) fn connected(&self) -> bool {
@@ -693,7 +911,6 @@ impl Room {
             .is_some_and(|c| c.stats().connected)
     }
 
-    /// Has unacknowledged own writes (never evict / keep the room).
     pub(crate) fn has_pending_pushes(&self) -> bool {
         let slot = lock(&self.slot);
         !slot.unsent.is_empty()
@@ -720,5 +937,191 @@ impl Drop for Room {
             crate::runtime::shared().spawn(client.shutdown());
         }
         self.persister.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sink(store: Arc<DocsStore>, doc: &Arc<SessionDoc>, chat: &str) -> ViewerSink {
+        ViewerSink {
+            doc: Arc::downgrade(doc),
+            store: store.clone(),
+            chat_id: chat.into(),
+            persister: Persister::new(doc, store, chat, 0),
+            on_applied: Arc::new(|| {}),
+            relay: true,
+            defer_checkpoint: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn update(text: &str) -> (loro::LoroDoc, Vec<u8>) {
+        let doc = loro::LoroDoc::new();
+        doc.get_text("t").insert(0, text).unwrap();
+        doc.commit();
+        let bytes = doc.export(loro::ExportMode::all_updates()).unwrap();
+        (doc, bytes)
+    }
+
+    #[test]
+    fn a_repeat_delivery_writes_nothing_and_a_save_retires_only_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        let sink = sink(store.clone(), &doc, "chat");
+        let (_, first) = update("first");
+        assert_eq!(sink.relay_import(&first, false), RelayImport::Applied);
+        assert_eq!(sink.relay_import(&first, false), RelayImport::Applied, "idempotent");
+        assert_eq!(store.pending_chat_inbox("chat").unwrap().0.len(), 1, "one row, however often it comes");
+        assert!(sink.relay_durable());
+
+        sink.persister.flush();
+        assert!(store.pending_chat_inbox("chat").unwrap().0.is_empty(), "the save holds it");
+
+        let (_, second) = update("second");
+        assert_eq!(sink.relay_import(&second, false), RelayImport::Applied);
+        assert_eq!(store.pending_chat_inbox("chat").unwrap().0.len(), 1);
+        let local = load_local(&store, "chat");
+        assert!(local.had_content);
+        assert!(local.journaled > 0, "the load knows what it replayed");
+        let text = local.doc.doc().get_text("t").to_string();
+        assert!(text.contains("first") && text.contains("second"), "{text}");
+    }
+
+    #[test]
+    fn a_frame_that_parks_keeps_what_it_could_apply_and_says_it_parked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        let sink = sink(store.clone(), &doc, "chat");
+        let (remote, first) = update("first");
+        let at = remote.oplog_vv();
+        remote.get_text("t").insert(0, "second ").unwrap();
+        remote.commit();
+        let later = remote.export(loro::ExportMode::updates(&at)).unwrap();
+        assert_eq!(sink.relay_import(&later, false), RelayImport::Parked);
+        assert!(store.pending_chat_inbox("chat").unwrap().0.is_empty());
+        assert_eq!(store.pending_chat_inbox(&parked_inbox("chat")).unwrap().0, vec![later.clone()]);
+        let reloaded = load_local(&store, "chat");
+        assert_eq!(reloaded.doc.doc().get_text("t").to_string(), "");
+        assert_eq!(store.pending_chat_inbox(&parked_inbox("chat")).unwrap().0.len(), 1, "still waiting");
+        assert_eq!(sink.relay_import(&first, false), RelayImport::Applied);
+        assert_eq!(store.pending_chat_inbox("chat").unwrap().0.len(), 1);
+        assert_eq!(doc.doc().get_text("t").to_string(), "second first");
+        let complete = load_local(&store, "chat");
+        assert_eq!(complete.doc.doc().get_text("t").to_string(), "second first");
+        assert!(store.pending_chat_inbox(&parked_inbox("chat")).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_relayed_update_for_a_doc_thats_gone_isnt_taken_as_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        let sink = sink(store, &doc, "chat");
+        drop(doc);
+        let (_, bytes) = update("x");
+        assert_eq!(sink.relay_import(&bytes, false), RelayImport::Unreadable);
+    }
+
+    #[test]
+    fn an_ack_never_exports_the_doc_on_the_callers_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        let sink = sink(store.clone(), &doc, "chat");
+        store.enqueue_chat_update("chat", "sent", &[1]).unwrap();
+        let caller = std::thread::current().id();
+        let hooked_here = Arc::new(AtomicBool::new(false));
+        let flag = hooked_here.clone();
+        let _hook = doc.doc().subscribe_local_update(Box::new(move |_| {
+            if std::thread::current().id() == caller {
+                flag.store(true, Ordering::SeqCst);
+            }
+            true
+        }));
+        doc.doc().get_text("t").insert(0, "typed, not committed").unwrap();
+        sink.persister.dirty(false);
+        sink.acknowledge_update("sent").unwrap();
+        assert!(!hooked_here.load(Ordering::SeqCst), "exported under the caller's lock");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !store.pending_chat_updates("chat").unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the outbox row was never retired");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_save_between_journal_rows_never_retires_a_row_it_does_not_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        let sink = sink(store.clone(), &doc, "chat");
+        let (_, first) = update("first");
+        sink.relay_import(&first, false);
+        let (_, second) = update("second");
+        let row = store.journal_chat_inbox("chat", &second).unwrap();
+        sink.persister.flush();
+        let kept = store.pending_chat_inbox("chat").unwrap();
+        assert_eq!(kept.0.len(), 1, "the later row stays");
+        assert_eq!(kept.1, row);
+        let text = load_local(&store, "chat").doc.doc().get_text("t").to_string();
+        assert!(text.contains("first") && text.contains("second"), "{text}");
+    }
+
+    #[test]
+    fn a_doc_with_nothing_in_it_never_defers_its_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        let sink = sink(store, &doc, "chat");
+        sink.defer_checkpoint.store(true, Ordering::Release);
+        assert!(!sink.relay_defer_checkpoint(), "with nothing to show, it reads");
+        let (_, first) = update("first");
+        sink.relay_import(&first, false);
+        assert!(sink.relay_defer_checkpoint());
+        sink.defer_checkpoint.store(false, Ordering::Release);
+        assert!(!sink.relay_defer_checkpoint());
+    }
+
+    #[test]
+    fn a_route_turns_every_relay_behaviour_on_or_off_together() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _guard = runtime.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        let sink = Arc::new(sink(store, &doc, "chat"));
+        let handle = RelayHandle::spawn("ios", sink.clone(), RelayPolicy::default());
+        let relay = RoomRelay {
+            handle: handle.clone(),
+            host: Arc::new(Mutex::new(String::new())),
+            relayed: Arc::new(AtomicBool::new(false)),
+            defer_checkpoint: sink.defer_checkpoint.clone(),
+            deferred_since: Mutex::new(None),
+            applied: Mutex::new(None),
+        };
+        let route = RelayRoute {
+            generation: 3,
+            host: "mac".into(),
+            host_reads_queue: true,
+            on_screen: true,
+            host_online: true,
+        };
+        relay.apply_route(&route);
+        assert!(relay.relayed.load(Ordering::Acquire));
+        assert_eq!(*lock(&relay.host), "mac");
+        assert!(relay.defer_checkpoint.load(Ordering::Acquire), "the host can answer");
+
+        relay.apply_route(&RelayRoute { host_online: false, ..route.clone() });
+        assert!(!relay.defer_checkpoint.load(Ordering::Acquire));
+
+        relay.apply_route(&RelayRoute { host_online: false, on_screen: false, ..route.clone() });
+        assert!(relay.defer_checkpoint.load(Ordering::Acquire));
+
+        relay.apply_route(&RelayRoute { generation: 2, ..route });
+        assert!(!relay.relayed.load(Ordering::Acquire));
+        assert!(!relay.defer_checkpoint.load(Ordering::Acquire));
     }
 }

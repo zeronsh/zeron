@@ -1,12 +1,5 @@
-//! chat2 wire frames — Rust twin of `edge/src/chat-frames.ts` (the DO's
-//! codec). Binary WS frames: `[type u8][headerLen u32 LE][header JSON][payload]`.
-//! Headers are tiny JSON; payloads are opaque bytes (Loro updates, checkpoint
-//! frontiers, presence ephemera). Cross-language contract — the layout tests
-//! here pin the same vectors as the TS suite; change both together.
-
 use serde::{Deserialize, Serialize};
 
-/// Frame type bytes (shared client/server space; mirror `FRAME` in TS).
 pub mod frame_type {
     pub const HELLO: u8 = 0x01;
     pub const STATE: u8 = 0x02;
@@ -19,9 +12,30 @@ pub mod frame_type {
     pub const PROBE: u8 = 0x09;
     pub const PROBE_OK: u8 = 0x0a;
     pub const ERROR: u8 = 0x0b;
+    pub const RELAY: u8 = 0x0c;
+    pub const ANNOUNCE: u8 = 0x0d;
+    pub const SYNC_REQ: u8 = 0x0e;
+    pub const SYNC_DATA: u8 = 0x0f;
+    pub const ENQUEUE: u8 = 0x10;
+    pub const QUEUED: u8 = 0x11;
+    pub const QUEUE_REQ: u8 = 0x12;
+    pub const QUEUE_DONE: u8 = 0x13;
+    pub const DELIVERED: u8 = 0x14;
+    pub const LEGACY_PEER: u8 = 0x15;
 }
 
-/// Headers are ids + a few integers; anything bigger is a peer bug.
+pub fn is_relay_frame(kind: u8) -> bool {
+    matches!(
+        kind,
+        frame_type::RELAY
+            | frame_type::ANNOUNCE
+            | frame_type::SYNC_REQ
+            | frame_type::SYNC_DATA
+            | frame_type::QUEUE_DONE
+            | frame_type::LEGACY_PEER
+    )
+}
+
 pub const MAX_HEADER_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,8 +55,6 @@ pub fn encode(kind: u8, header: &impl Serialize, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `None` = malformed. Unknown type bytes are NOT rejected here (unlike the
-/// DO): the client tolerates future server frame types by skipping them.
 pub fn decode(bytes: &[u8]) -> Option<WireFrame> {
     if bytes.len() < 5 {
         return None;
@@ -63,13 +75,17 @@ pub fn decode(bytes: &[u8]) -> Option<WireFrame> {
     })
 }
 
-// ── typed headers (parse via `serde_json::from_value(frame.header)`) ────────
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HelloHeader<'a> {
     pub cursor: u64,
     pub device: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay: Option<u8>,
+    #[serde(rename = "gen", skip_serializing_if = "Option::is_none")]
+    pub room_gen: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relaying: Option<u8>,
 }
 
 #[derive(Debug, Serialize)]
@@ -153,7 +169,6 @@ mod tests {
 
     #[test]
     fn pins_the_wire_layout() {
-        // Must match the TS vector: [type][headerLen u32 LE][header][payload].
         let frame = encode(
             frame_type::PUSH,
             &serde_json::json!({"batchId": "b1"}),
@@ -177,14 +192,11 @@ mod tests {
 
         assert!(decode(&[]).is_none());
         assert!(decode(&[frame_type::HELLO]).is_none());
-        // Header length past the buffer.
         let mut truncated = encode(frame_type::HELLO, &serde_json::json!({}), &[]);
         truncated[1..5].copy_from_slice(&9999u32.to_le_bytes());
         assert!(decode(&truncated).is_none());
-        // Non-object header.
         let arr = encode(frame_type::HELLO, &serde_json::json!([1]), &[]);
         assert!(decode(&arr).is_none());
-        // Oversized header.
         let fat = encode(
             frame_type::HELLO,
             &serde_json::json!({"pad": "x".repeat(MAX_HEADER_BYTES)}),

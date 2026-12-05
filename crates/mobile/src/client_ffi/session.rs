@@ -1,7 +1,3 @@
-//! The per-chat FFI object: composer-facing state and every command.
-//! Transcript rows never cross here — the layout engine reads
-//! [`zeron_client::SessionSnapshot`] in Rust.
-
 use std::sync::Arc;
 
 use zeron_client as zc;
@@ -10,9 +6,7 @@ use super::types::{CoreResult, SendState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum BusyPolicy {
-    /// Park it on the shared queue until the turn ends (default).
     Queue,
-    /// Deliver mid-turn (steer).
     Steer,
 }
 
@@ -25,9 +19,7 @@ pub struct OutgoingAttachment {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct WorktreeSpec {
-    /// The repo to branch (the project's folder on the host).
     pub repo_path: String,
-    /// Base ref for the fresh `zeron/<name>` branch.
     pub base: String,
     pub space_id: Option<String>,
 }
@@ -36,7 +28,6 @@ pub struct WorktreeSpec {
 pub struct SendRequest {
     pub text: String,
     pub attachments: Vec<OutgoingAttachment>,
-    /// Isolated host worktree for this run (new-session "New worktree").
     pub worktree: Option<WorktreeSpec>,
     pub busy: BusyPolicy,
 }
@@ -69,11 +60,8 @@ impl From<SendRequest> for zc::SendRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum SendOutcome {
-    /// A new turn was requested; the echo's id is `message_id`.
     Started { message_id: String },
-    /// Delivered into the live turn.
     Steered { message_id: String },
-    /// Parked on the shared queue.
     Queued { queue_id: String },
 }
 
@@ -94,11 +82,8 @@ pub struct HostCapabilities {
     pub queue_attachments: bool,
     pub clean_attachment_text: bool,
     pub queue_edit_lease: bool,
-    /// Host ≥ 0.2.12: attachments ride `pending://` refs.
     pub queued_attachments: bool,
-    /// The chat's harness steers mid-turn (unknown until a live catalog).
     pub mid_turn_steering: Option<bool>,
-    /// The host moves the chat to another provider between turns.
     pub provider_switch: bool,
 }
 
@@ -112,35 +97,27 @@ pub struct HostInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct LiveStatus {
-    /// Display status (an in-flight send reads Working).
     pub indicator: super::types::ChatIndicator,
-    /// A turn is actually running on the host (sends queue/steer).
     pub turn_running: bool,
     pub working_since_ms: Option<i64>,
-    /// The newest transcript entry is streaming.
     pub streaming: bool,
-    /// Stop is meaningful.
     pub can_interrupt: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum QueueGate {
-    /// Someone holds an edit lease; the row won't deliver until released.
     Editing {
         owner_device_id: String,
         expires_at_ms: i64,
         mine: bool,
     },
-    /// A lease lapsed — a person must review before it sends.
     ReviewRequired { owner_device_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct QueueItem {
     pub id: String,
-    /// Raw row text (what the host will send).
     pub text: String,
-    /// User-visible text (trailer/Appshot context stripped).
     pub visible_text: String,
     pub attachments: Vec<String>,
     pub hold_for_turn_end: bool,
@@ -149,7 +126,6 @@ pub struct QueueItem {
     pub issued_at_ms: i64,
     pub edited_at_ms: Option<i64>,
     pub gate: Option<QueueGate>,
-    /// A Send-now / Remove is awaiting the host's acknowledgement.
     pub action_pending: bool,
 }
 
@@ -161,15 +137,14 @@ pub enum PendingKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PendingSend {
-    /// Client-minted id (the host's user entry reuses it).
     pub message_id: String,
-    /// Raw content (attachment trailer included).
     pub text: String,
     pub visible_text: String,
     pub images: Vec<String>,
     pub kind: PendingKind,
     pub sent_at_ms: i64,
     pub state: SendState,
+    pub removable: bool,
 }
 
 impl From<&zc::PendingSend> for PendingSend {
@@ -185,6 +160,7 @@ impl From<&zc::PendingSend> for PendingSend {
             },
             sent_at_ms: p.sent_at_ms,
             state: p.state.into(),
+            removable: p.removable,
         }
     }
 }
@@ -203,7 +179,6 @@ pub struct UserInputQuestion {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct UserInputAnswer {
     pub question_id: String,
-    /// Picked option labels (or free text as a single label).
     pub labels: Vec<String>,
 }
 
@@ -212,13 +187,13 @@ pub struct InputRequest {
     pub entry_id: String,
     pub request_id: String,
     pub questions: Vec<UserInputQuestion>,
+    pub is_approval: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RoomState {
     pub connected: bool,
     pub retry_at_ms: Option<i64>,
-    /// Graced degradation for this chat.
     pub degraded: bool,
 }
 
@@ -228,7 +203,27 @@ pub struct ContextUsage {
     pub window: Option<u64>,
 }
 
-/// Everything the composer and its status strip render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum TranscriptLoad {
+    Ready,
+    Syncing,
+    Reconnecting,
+    Offline,
+    HostAway,
+}
+
+impl From<zc::TranscriptLoad> for TranscriptLoad {
+    fn from(load: zc::TranscriptLoad) -> Self {
+        match load {
+            zc::TranscriptLoad::Ready => Self::Ready,
+            zc::TranscriptLoad::Syncing => Self::Syncing,
+            zc::TranscriptLoad::Reconnecting => Self::Reconnecting,
+            zc::TranscriptLoad::Offline => Self::Offline,
+            zc::TranscriptLoad::HostAway => Self::HostAway,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct ComposerState {
     pub chat_id: String,
@@ -236,24 +231,17 @@ pub struct ComposerState {
     pub title: String,
     pub host: HostInfo,
     pub live: LiveStatus,
-    /// The shared queue, delivery order.
     pub queue: Vec<QueueItem>,
-    /// This device's unadopted sends, oldest first.
     pub pending_sends: Vec<PendingSend>,
-    /// Headline state of the oldest pending send.
     pub send_state: Option<SendState>,
-    /// A send now would queue rather than deliver promptly.
     pub delivery_degraded: bool,
     pub room: RoomState,
-    /// Attachment escort progress (0..1).
     pub transfer_progress: Option<f64>,
-    /// Answer this instead of typing.
     pub open_input: Option<InputRequest>,
-    /// Last queue action failure.
     pub queue_error: Option<String>,
-    /// Scroll-to-own-send target.
     pub last_submitted_message_id: Option<String>,
     pub context_usage: Option<ContextUsage>,
+    pub transcript_load: TranscriptLoad,
 }
 
 impl From<&zc::ComposerState> for ComposerState {
@@ -327,6 +315,7 @@ impl From<&zc::ComposerState> for ComposerState {
             },
             transfer_progress: c.transfer_progress,
             open_input: c.open_input.as_ref().map(|i| InputRequest {
+                is_approval: zeron_proto::is_approval(&i.questions),
                 entry_id: i.entry_id.clone(),
                 request_id: i.request_id.clone(),
                 questions: i
@@ -349,32 +338,28 @@ impl From<&zc::ComposerState> for ComposerState {
                 tokens: u.tokens,
                 window: u.window,
             }),
+            transcript_load: c.transcript_load.into(),
         }
     }
 }
 
-/// Transcript-level facts the platform needs without the rows (loader vs
-/// empty state, scroll-to-bottom affordances, the working pill).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TranscriptStatus {
     pub revision: u64,
-    /// Content present (false = show a loader, not an empty chat).
     pub hydrated: bool,
-    /// Host-written entries.
     pub entry_count: u32,
     pub pending_count: u32,
     pub streaming: bool,
     pub working: bool,
     pub working_since_ms: Option<i64>,
-    /// Id of the newest entry (host or echo).
     pub last_entry_id: Option<String>,
+    pub restored_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct QueueEditLease {
     pub row_id: String,
     pub lease_id: String,
-    /// Row text at lease time.
     pub text: String,
     pub base_text_hash: String,
     pub expires_at_ms: i64,
@@ -409,38 +394,28 @@ pub enum QueueEditStart {
     Acquired {
         lease: QueueEditLease,
     },
-    /// Another editor holds the row.
     Locked,
-    /// The row left the queue.
     Missing,
-    /// Host unreachable / capability missing.
     Unavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum QueueEditAction {
-    /// Save the new text.
     Commit,
-    /// Keep the old text, release the row.
     Cancel,
-    /// Delete the row.
     Discard,
-    /// Release without changing anything.
     Release,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum QueueEditFinish {
     Finished,
-    /// The row changed under the lease.
     Conflict,
     Missing,
-    /// The lease was superseded or expired.
     Lost,
     Unavailable,
 }
 
-/// One open chat. Obtain via `CoreClient.open_session`.
 #[derive(uniffi::Object)]
 pub struct SessionHandle {
     pub(crate) inner: zc::SessionHandle,
@@ -451,15 +426,12 @@ impl SessionHandle {
         Arc::new(Self { inner })
     }
 
-    /// The Rust handle (transcript snapshots + subscription for the layout
-    /// engine).
     #[allow(dead_code)]
     pub fn handle(&self) -> &zc::SessionHandle {
         &self.inner
     }
 }
 
-/// Run an async client call on the client runtime (executor-agnostic).
 async fn on_runtime<T, F>(fut: F) -> CoreResult<T>
 where
     F: std::future::Future<Output = Result<T, zc::ClientError>> + Send + 'static,
@@ -474,7 +446,6 @@ impl SessionHandle {
         self.inner.chat_id().to_owned()
     }
 
-    /// Composer + status strip state (pull after `ComposerChanged`).
     pub fn composer(&self) -> ComposerState {
         (&*self.inner.composer()).into()
     }
@@ -490,10 +461,14 @@ impl SessionHandle {
             working: snap.working,
             working_since_ms: snap.working_since_ms,
             last_entry_id: snap.entries.last().map(|e| e.id.clone()),
+            restored_at_ms: snap.restored_at_ms,
         }
     }
 
-    /// Plain text of one entry's text parts (copy / share).
+    pub fn dismiss_restored_note(&self) {
+        self.inner.dismiss_restored_note();
+    }
+
     pub fn message_text(&self, entry_id: String) -> Option<String> {
         let snap = self.inner.snapshot();
         let entry = snap.entry(&entry_id)?;
@@ -514,7 +489,6 @@ impl SessionHandle {
         })
     }
 
-    /// A transcript view is on/off screen (marks seen on attach).
     pub fn set_view_attached(&self, attached: bool) {
         self.inner.set_view_attached(attached);
     }
@@ -523,7 +497,6 @@ impl SessionHandle {
         self.inner.mark_seen();
     }
 
-    /// Send: a new turn when idle; while working, queue (or steer per `busy`).
     pub fn send(&self, request: SendRequest) -> CoreResult<SendOutcome> {
         Ok(self.inner.send(request.into())?.into())
     }
@@ -547,7 +520,6 @@ impl SessionHandle {
         Ok(self.inner.respond_input(&request_id, answers)?)
     }
 
-    /// Park a message on the shared queue directly. Returns the row id.
     pub fn enqueue(
         &self,
         text: String,
@@ -557,12 +529,10 @@ impl SessionHandle {
         Ok(self.inner.enqueue(&text, attachments, hold_for_turn_end)?)
     }
 
-    /// Move a queue row to index `to` (clamped). False when it can't move.
     pub fn move_queued(&self, id: String, to: u32) -> CoreResult<bool> {
         Ok(self.inner.move_queued(&id, to as usize)?)
     }
 
-    /// Nudge a row one slot up (`-1`) or down (`+1`).
     pub fn move_queued_by(&self, id: String, delta: i32) -> CoreResult<bool> {
         Ok(self.inner.move_queued_by(&id, delta)?)
     }
@@ -618,20 +588,16 @@ impl SessionHandle {
         }
     }
 
-    /// Deliver a queued row now (interrupting the live turn if needed).
     pub async fn send_queued_now(&self, id: String) -> CoreResult<bool> {
         let inner = self.inner.clone();
         on_runtime(async move { inner.send_queued_now(&id).await }).await
     }
 
-    /// A row's primary action: steer text into the live turn (never
-    /// interrupts); attachments send now.
     pub async fn deliver_queued_now(&self, id: String) -> CoreResult<bool> {
         let inner = self.inner.clone();
         on_runtime(async move { inner.deliver_queued_now(&id).await }).await
     }
 
-    /// Remove a queued row (applied locally after the host acks).
     pub async fn remove_queued(&self, id: String) -> CoreResult<bool> {
         let inner = self.inner.clone();
         on_runtime(async move { inner.remove_queued(&id).await }).await
@@ -641,8 +607,11 @@ impl SessionHandle {
         self.inner.clear_queue_error();
     }
 
-    /// "Not delivered — tap to retry".
     pub fn retry_delivery(&self) -> CoreResult<()> {
         Ok(self.inner.retry_delivery()?)
+    }
+
+    pub fn remove_send(&self, message_id: String) -> CoreResult<bool> {
+        Ok(self.inner.remove_send(&message_id)?)
     }
 }

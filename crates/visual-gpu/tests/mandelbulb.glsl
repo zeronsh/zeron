@@ -1,5 +1,3 @@
-// A raymarched Mandelbulb in the style of cznull's volume shader: distance
-// estimation, an orbit camera from iCamera, and a transparent sky.
 float bulb(vec3 p, out float trap) {
     vec3 z = p;
     float dr = 1.0;

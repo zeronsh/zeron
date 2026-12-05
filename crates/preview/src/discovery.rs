@@ -1,7 +1,3 @@
-//! Observe only this user's listeners, and attribute each to the Zeron agent
-//! run or terminal that started it (see [`zeron_proto::ORIGIN_ENV`]). HTTP probes
-//! run only after that origin is established and commands performing
-//! authentication have been excluded.
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -19,35 +15,143 @@ pub struct Listener {
     pub args: Vec<String>,
     pub started_at: u64,
     pub address: SocketAddr,
-    /// Started, directly or through any ancestor, by a Zeron agent run or
-    /// terminal.
     pub zeron_owned: bool,
-    /// What started it: the origin marker's value (`chat:…`, `terminal:…`).
     pub origin: Option<String>,
-    /// The chat that owns [`Self::origin`], once resolved against the chats
-    /// and terminals this device hosts.
     pub chat_id: Option<String>,
-    /// Part of an agent's sign-in (its process, or an ancestor, carries
-    /// [`SIGN_IN_ENV`]): a browser callback, never probed (Gemini CLI's
-    /// OAuth server ends the sign-in on the first request that isn't the
-    /// callback).
     pub signing_in: bool,
+    pub test_run: bool,
 }
 
-/// What an engine sets on an agent's sign-in (the file its browser's page
-/// is recorded in): a listener under it is that sign-in's callback.
 pub const SIGN_IN_ENV: &str = "ZERON_LOGIN_URL_FILE";
+
+const TEST_RUNNERS: &[&str] = &[
+    "vitest",
+    "jest",
+    "mocha",
+    "_mocha",
+    "pytest",
+    "py.test",
+    "cargo-nextest",
+];
+const TEST_RUNNER_PACKAGES: &[&str] = &[
+    "vitest",
+    "@vitest",
+    "jest",
+    "jest-cli",
+    "jest-worker",
+    "@jest",
+    "mocha",
+];
+const LAUNCHERS: &[&str] = &[
+    "node", "nodejs", "npx", "bunx", "pnpx", "tsx", "ts-node", "env", "uv", "poetry", "pipenv",
+    "exec", "x", "dlx", "run", "sh", "bash", "zsh",
+];
+
+fn program_name(word: &str) -> String {
+    let name = Path::new(word)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(word)
+        .to_lowercase();
+    for extension in [".js", ".mjs", ".cjs", ".ts", ".mts", ".exe", ".cmd"] {
+        if let Some(stem) = name.strip_suffix(extension) {
+            return stem.to_owned();
+        }
+    }
+    name
+}
+
+fn is_python(name: &str) -> bool {
+    name.strip_prefix("python")
+        .is_some_and(|version| version.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+fn is_rust_test_binary(program: &str) -> bool {
+    let path = Path::new(program);
+    if path.parent().and_then(Path::file_name) != Some(std::ffi::OsStr::new("deps")) {
+        return false;
+    }
+    let hashed = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.strip_suffix(".exe").unwrap_or(n))
+        .and_then(|n| n.rsplit_once('-'))
+        .is_some_and(|(_, hash)| hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit()));
+    hashed || path.components().any(|c| c.as_os_str() == "target")
+}
+
+pub fn is_test_command(args: &[String]) -> bool {
+    let Some(program) = args.first() else {
+        return false;
+    };
+    if is_rust_test_binary(program)
+        || args
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--test-threads" || arg.starts_with("--test-threads="))
+    {
+        return true;
+    }
+    if Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".test"))
+        .is_some_and(|stem| !stem.is_empty())
+    {
+        return true;
+    }
+    let words: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .take_while(|arg| *arg != "--")
+        .filter(|arg| !arg.starts_with('-') && !arg.starts_with('+'))
+        .collect();
+    let names: Vec<String> = words.iter().map(|word| program_name(word)).collect();
+    let script = |name: Option<&String>| {
+        name.is_some_and(|name| name == "test" || name.starts_with("test:"))
+    };
+    for (i, name) in names.iter().enumerate() {
+        let command = i == 0
+            || LAUNCHERS.contains(&names[i - 1].as_str())
+            || is_python(&names[i - 1]);
+        if command && TEST_RUNNERS.contains(&name.as_str()) {
+            return true;
+        }
+        let path = Path::new(words[i]);
+        let mut components = path.components().map(|c| c.as_os_str().to_str().unwrap_or(""));
+        let mut previous = "";
+        let in_runner_package = components.any(|component| {
+            let found = previous == "node_modules" && TEST_RUNNER_PACKAGES.contains(&component);
+            previous = component;
+            found
+        });
+        if in_runner_package {
+            return true;
+        }
+        let next = names.get(i + 1);
+        let tested = match name.as_str() {
+            "cargo" => next.is_some_and(|n| matches!(n.as_str(), "test" | "t" | "nextest")),
+            "go" | "deno" => next.is_some_and(|n| n == "test"),
+            "npm" | "npm-cli" | "pnpm" | "yarn" | "bun" => {
+                script(next)
+                    || (name.starts_with("npm") && next.is_some_and(|n| n == "t"))
+                    || (next.is_some_and(|n| n == "run" || n == "run-script")
+                        && script(names.get(i + 2)))
+            }
+            _ => false,
+        };
+        if tested {
+            return true;
+        }
+    }
+    false
+}
 
 impl Listener {
     pub fn belongs_to(&self, root: &Path) -> bool {
         self.cwd.starts_with(root)
     }
 
-    /// A login CLI may open an HTTP listener in the project's cwd, but that
-    /// listener is a browser callback, not a development server. Some (such as
-    /// Infisical) abort the login on an unsolicited HEAD, so exclude explicit
-    /// authentication commands before connecting at all. Match whole arguments,
-    /// not paths, URLs or source strings that happen to mention authentication.
     pub(crate) fn is_authentication_command(&self) -> bool {
         self.args
             .iter()
@@ -67,10 +171,12 @@ impl Listener {
                 )
             })
     }
+
+    pub(crate) fn is_test_run(&self) -> bool {
+        self.test_run || is_test_command(&self.args)
+    }
 }
 
-/// Preserve a useful framework label without advertising process arguments,
-/// which may contain credentials. Rank frontends above generic HTTP services.
 pub fn framework(args: &[String]) -> (&'static str, u8) {
     for (needle, name) in [
         ("vite", "Vite"),
@@ -98,7 +204,6 @@ pub fn framework(args: &[String]) -> (&'static str, u8) {
     }
 }
 
-/// Port flags are operational settings, never part of a service identity.
 pub fn command_identity(args: &[String]) -> String {
     let mut skip = false;
     let python_http = args.iter().any(|arg| arg == "http.server");
@@ -156,33 +261,49 @@ pub async fn is_http(address: SocketAddr) -> bool {
     .is_some()
 }
 
-/// One process in the scan: enough to walk ancestry and to key the origin
-/// cache by process identity (a recycled pid is a different process).
 #[derive(Clone, Copy)]
 struct Process {
     parent: u32,
     started_at: u64,
 }
 
-/// Each process's origin marker, read once per process lifetime: a process's
-/// environment is fixed when it execs, so neither the verdict nor the cost of
-/// reading it repeats every scan, and a later transient read failure (the
-/// process exiting mid-scan, a busy sysctl) cannot drop a server already
-/// attributed.
 #[derive(Default)]
 pub struct Origins {
-    /// `Some(origin)` when the marker is present, and whether the process
-    /// is an agent's sign-in.
     markers: HashMap<(u32, u64), (Option<String>, bool)>,
+    unreadable: HashMap<(u32, u64), u8>,
+    test_commands: HashMap<(u32, u64), bool>,
+}
+
+const UNREADABLE_TRIES: u8 = 3;
+
+#[derive(Default)]
+pub struct Owned {
+    processes: HashMap<u32, Process>,
+    pids: HashSet<u32>,
+}
+
+impl Owned {
+    pub fn is_empty(&self) -> bool {
+        self.pids.is_empty()
+    }
+    pub fn signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut pids: Vec<(u32, u64)> = self
+            .pids
+            .iter()
+            .map(|pid| (*pid, self.processes.get(pid).map_or(0, |p| p.started_at)))
+            .collect();
+        pids.sort_unstable();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        pids.hash(&mut hasher);
+        hasher.finish()
+    }
+    pub fn len(&self) -> usize {
+        self.pids.len()
+    }
 }
 
 impl Origins {
-    /// What started `pid`: its own marker, else the nearest
-    /// ancestor's, so a server whose launcher scrubbed its environment still
-    /// counts while that launcher lives. The walk stops at this engine: an
-    /// engine itself started by an agent (a nested development build) must
-    /// not lend that outer chat to everything it spawns.
-    /// Also whether it, or an ancestor on the way, is an agent's sign-in.
     fn resolve(
         &mut self,
         pid: u32,
@@ -203,13 +324,12 @@ impl Origins {
             let (marker, sign_in) = match self.markers.get(&key) {
                 Some(marker) => marker.clone(),
                 None => match read(pid) {
-                    Some(environment) => {
+                    Some(environment) if !environment.is_empty() => {
                         let marker = (origin_marker(&environment), has_variable(&environment, SIGN_IN_ENV));
                         self.markers.insert(key, marker.clone());
                         marker
                     }
-                    // Unreadable now: retried next scan, never cached.
-                    None => (None, false),
+                    _ => (None, false),
                 },
             };
             signing_in |= sign_in;
@@ -224,34 +344,160 @@ impl Origins {
         (None, signing_in)
     }
 
-    /// Attribute `listeners`, then forget processes no longer running.
-    fn attribute(
+    fn owned(
         &mut self,
-        listeners: &mut [Listener],
-        processes: &HashMap<u32, Process>,
+        processes: HashMap<u32, Process>,
+        mine: &HashSet<u32>,
+        accept: &dyn Fn(&str) -> bool,
         mut read: impl FnMut(u32) -> Option<Vec<u8>>,
-    ) {
-        for listener in listeners.iter_mut() {
-            let (origin, signing_in) = self.resolve(listener.pid, processes, &mut read);
-            listener.signing_in = signing_in;
-            listener.zeron_owned = origin.is_some();
-            listener.origin = origin.filter(|origin| !origin.is_empty());
+    ) -> Owned {
+        let engine = std::process::id();
+        let mut roots = HashSet::new();
+        for (&pid, process) in &processes {
+            if pid <= 1 || pid == engine || !mine.contains(&pid) {
+                continue;
+            }
+            let key = (pid, process.started_at);
+            let marker = match self.markers.get(&key) {
+                Some((marker, _)) => marker.clone(),
+                None if self.unreadable.get(&key).is_some_and(|n| *n >= UNREADABLE_TRIES) => continue,
+                None => match read(pid) {
+                    Some(environment) if !environment.is_empty() => {
+                        let marker = origin_marker(&environment);
+                        let sign_in = has_variable(&environment, SIGN_IN_ENV);
+                        self.markers.insert(key, (marker.clone(), sign_in));
+                        self.unreadable.remove(&key);
+                        marker
+                    }
+                    Some(_) => {
+                        let tries = self.unreadable.entry(key).or_default();
+                        *tries += 1;
+                        if *tries >= UNREADABLE_TRIES {
+                            self.unreadable.remove(&key);
+                            self.markers.insert(key, (None, false));
+                        }
+                        continue;
+                    }
+                    None => {
+                        *self.unreadable.entry(key).or_default() += 1;
+                        continue;
+                    }
+                },
+            };
+            if marker.as_deref().is_some_and(accept) {
+                roots.insert(pid);
+            }
+        }
+        let mut pids = HashSet::new();
+        let mut outside = HashSet::new();
+        for &start in processes.keys() {
+            let mut path = Vec::new();
+            let mut pid = start;
+            let owned = loop {
+                if roots.contains(&pid) || pids.contains(&pid) {
+                    break true;
+                }
+                if pid <= 1 || pid == engine || outside.contains(&pid) || path.len() >= 64 {
+                    break false;
+                }
+                let Some(process) = processes.get(&pid) else {
+                    break false;
+                };
+                path.push(pid);
+                if process.parent == pid {
+                    break false;
+                }
+                pid = process.parent;
+            };
+            if owned {
+                pids.extend(path);
+                pids.extend(roots.get(&pid));
+            } else {
+                outside.extend(path);
+            }
         }
         let alive: HashSet<_> = processes
             .iter()
             .map(|(pid, process)| (*pid, process.started_at))
             .collect();
         self.markers.retain(|key, _| alive.contains(key));
+        self.unreadable.retain(|key, _| alive.contains(key));
+        Owned { processes, pids }
+    }
+
+    fn under_test_run(
+        &mut self,
+        pid: u32,
+        processes: &HashMap<u32, Process>,
+        arguments: &mut impl FnMut(u32) -> Option<Vec<String>>,
+    ) -> bool {
+        let engine = std::process::id();
+        let Some(mut pid) = processes.get(&pid).map(|p| p.parent) else {
+            return false;
+        };
+        for _ in 0..64 {
+            if pid <= 1 || pid == engine {
+                return false;
+            }
+            let Some(process) = processes.get(&pid) else {
+                return false;
+            };
+            if process.parent == engine {
+                return false;
+            }
+            let key = (pid, process.started_at);
+            let test = match self.test_commands.get(&key) {
+                Some(test) => *test,
+                None => match arguments(pid) {
+                    Some(args) => {
+                        let test = is_test_command(&args);
+                        self.test_commands.insert(key, test);
+                        test
+                    }
+                    None => false,
+                },
+            };
+            if test {
+                return true;
+            }
+            if process.parent == pid {
+                return false;
+            }
+            pid = process.parent;
+        }
+        false
+    }
+
+    fn attribute(
+        &mut self,
+        listeners: &mut [Listener],
+        processes: &HashMap<u32, Process>,
+        mut read: impl FnMut(u32) -> Option<Vec<u8>>,
+        mut arguments: impl FnMut(u32) -> Option<Vec<String>>,
+    ) {
+        for listener in listeners.iter_mut() {
+            let (origin, signing_in) = self.resolve(listener.pid, processes, &mut read);
+            listener.signing_in = signing_in;
+            listener.zeron_owned = origin.is_some();
+            listener.origin = origin.filter(|origin| !origin.is_empty());
+            listener.test_run = listener.zeron_owned
+                && !signing_in
+                && self.under_test_run(listener.pid, processes, &mut arguments);
+        }
+        let alive: HashSet<_> = processes
+            .iter()
+            .map(|(pid, process)| (*pid, process.started_at))
+            .collect();
+        self.markers.retain(|key, _| alive.contains(key));
+        self.test_commands.retain(|key, _| alive.contains(key));
     }
 }
 
-/// Whether a NUL-separated environment block sets `name`.
 fn has_variable(environment: &[u8], name: &str) -> bool {
     let prefix = format!("{name}=");
     environment.split(|b| *b == 0).any(|entry| entry.starts_with(prefix.as_bytes()))
 }
 
-/// The origin marker's value in a NUL-separated environment block.
 fn origin_marker(environment: &[u8]) -> Option<String> {
     let prefix = format!("{ORIGIN_ENV}=");
     environment
@@ -260,8 +506,6 @@ fn origin_marker(environment: &[u8]) -> Option<String> {
         .map(|value| String::from_utf8_lossy(value).into_owned())
 }
 
-/// Process start in ms since the epoch, derived the same way for the scanner
-/// and for [`same_process`] so the two agree exactly.
 #[cfg(target_os = "linux")]
 fn linux_clock() -> (u64, u64) {
     let boot = std::fs::read_to_string("/proc/stat")
@@ -287,10 +531,6 @@ fn linux_started_at(stat_fields: &[&str], boot: u64, ticks: u64) -> u64 {
             / ticks
 }
 
-/// Whether `pid` is still the process the scanner observed with `started_at`.
-/// Cheap enough to run per proxied connection; a full [`listeners`] pass
-/// walks every process (and spawns lsof/ps on macOS), which the proxy used
-/// to do for every asset a remote page requested.
 #[cfg(target_os = "linux")]
 pub fn same_process(pid: u32, started_at: u64) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
@@ -304,11 +544,53 @@ pub fn same_process(pid: u32, started_at: u64) -> bool {
     linux_started_at(&fields, boot, ticks) == started_at
 }
 
-/// This user's loopback-reachable TCP listeners, attributed to their origin
-/// chat. `None` when the process table itself could not be read: the caller
-/// keeps what it last saw rather than reading a failed scan as "nothing runs".
 #[cfg(target_os = "linux")]
 pub fn listeners(origins: &mut Origins) -> Option<Vec<Listener>> {
+    linux_listeners(origins, None)
+}
+
+#[cfg(target_os = "linux")]
+pub fn owned(origins: &mut Origins, accept: &dyn Fn(&str) -> bool) -> Option<Owned> {
+    use std::{fs, os::unix::fs::MetadataExt};
+    let (boot, ticks) = linux_clock();
+    let uid = unsafe { libc::geteuid() };
+    let mut processes = HashMap::new();
+    let mut mine = HashSet::new();
+    for process in fs::read_dir("/proc").ok()?.flatten() {
+        let Ok(pid) = process.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let path = process.path();
+        let Ok(stat) = fs::read_to_string(path.join("stat")) else {
+            continue;
+        };
+        let Some((_, tail)) = stat.rsplit_once(") ") else {
+            continue;
+        };
+        let fields: Vec<_> = tail.split_whitespace().collect();
+        let Some(parent) = fields.get(1).and_then(|v| v.parse().ok()) else {
+            continue;
+        };
+        if fs::metadata(&path).is_ok_and(|m| m.uid() == uid) {
+            mine.insert(pid);
+        }
+        processes.insert(pid, Process { parent, started_at: linux_started_at(&fields, boot, ticks) });
+    }
+    Some(origins.owned(processes, &mine, accept, |pid| {
+        fs::read(format!("/proc/{pid}/environ")).ok()
+    }))
+}
+
+#[cfg(target_os = "linux")]
+pub fn owned_listeners(origins: &mut Origins, owned: &Owned) -> Option<Vec<Listener>> {
+    if owned.is_empty() {
+        return Some(Vec::new());
+    }
+    linux_listeners(origins, Some(&owned.pids))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_listeners(origins: &mut Origins, only: Option<&HashSet<u32>>) -> Option<Vec<Listener>> {
     use std::{fs, os::unix::fs::MetadataExt};
     let mut sockets = HashMap::new();
     let mut tables = 0;
@@ -353,8 +635,9 @@ pub fn listeners(origins: &mut Origins) -> Option<Vec<Listener>> {
         };
         let started_at = linux_started_at(&fields, boot, ticks);
         processes.insert(pid, Process { parent, started_at });
-        // Sockets first: most processes listen on nothing, and need neither
-        // their cwd nor their arguments read.
+        if only.is_some_and(|only| !only.contains(&pid)) {
+            continue;
+        }
         let Ok(fds) = fs::read_dir(path.join("fd")) else {
             continue;
         };
@@ -373,12 +656,7 @@ pub fn listeners(origins: &mut Origins) -> Option<Vec<Listener>> {
         let Ok(cwd) = fs::read_link(path.join("cwd")) else {
             continue;
         };
-        let args = fs::read(path.join("cmdline"))
-            .unwrap_or_default()
-            .split(|b| *b == 0)
-            .filter(|b| !b.is_empty())
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .collect::<Vec<_>>();
+        let args = linux_arguments(pid).unwrap_or_default();
         for address in addresses {
             result.push(Listener {
                 pid,
@@ -391,15 +669,31 @@ pub fn listeners(origins: &mut Origins) -> Option<Vec<Listener>> {
                 origin: None,
                 chat_id: None,
                 signing_in: false,
+                test_run: false,
             });
         }
     }
-    origins.attribute(&mut result, &processes, |pid| {
-        fs::read(format!("/proc/{pid}/environ")).ok()
-    });
+    origins.attribute(
+        &mut result,
+        &processes,
+        |pid| fs::read(format!("/proc/{pid}/environ")).ok(),
+        linux_arguments,
+    );
     result.sort_by_key(|l| (l.address, l.pid));
     result.dedup_by_key(|l| (l.address, l.pid));
     Some(result)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_arguments(pid: u32) -> Option<Vec<String>> {
+    Some(
+        std::fs::read(format!("/proc/{pid}/cmdline"))
+            .ok()?
+            .split(|b| *b == 0)
+            .filter(|b| !b.is_empty())
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect(),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -441,7 +735,6 @@ fn proc_address(value: &str, ipv6: bool) -> Option<SocketAddr> {
     ))
 }
 
-/// `ps lstart=` tokens ("Thu Sep 11 16:14:42 2026") to ms since the epoch.
 #[cfg(target_os = "macos")]
 fn parse_lstart(parts: &[&str]) -> u64 {
     use chrono::TimeZone;
@@ -452,26 +745,92 @@ fn parse_lstart(parts: &[&str]) -> u64 {
         .unwrap_or(0)
 }
 
-/// See the Linux variant. One `ps -p` for a single pid instead of two lsof
-/// passes and a full `ps -ax` per proxied connection.
 #[cfg(target_os = "macos")]
 pub fn same_process(pid: u32, started_at: u64) -> bool {
-    let Ok(output) = std::process::Command::new("/bin/ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .env("LC_ALL", "C")
-        .output()
-    else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    let parts: Vec<_> = text.split_whitespace().collect();
-    parts.len() >= 5 && parse_lstart(&parts[..5]) == started_at
+    libproc::started_at(pid).is_some_and(|at| at == started_at)
 }
 
-/// `program`'s stdout, or `None` when it could not run or outlived
-/// `timeout` (lsof can block on an unresponsive network mount; a stuck scan
-/// would otherwise freeze discovery for good). The exit status is not
-/// checked: lsof exits 1 when it simply found nothing.
+#[cfg(target_os = "macos")]
+pub fn listeners(origins: &mut Origins) -> Option<Vec<Listener>> {
+    let Some(sockets) = libproc::listening_sockets(None) else {
+        tracing::debug!("preview scan: libproc sockets unreadable; asking lsof");
+        return lsof_listeners(origins);
+    };
+    if sockets.is_empty() {
+        return Some(Vec::new());
+    }
+    let processes = libproc::process_table()?;
+    Some(macos_listeners(origins, sockets, &processes))
+}
+
+#[cfg(target_os = "macos")]
+pub fn owned(origins: &mut Origins, accept: &dyn Fn(&str) -> bool) -> Option<Owned> {
+    let processes = libproc::process_table()?;
+    let mine: HashSet<u32> = libproc::pids(unsafe { libc::geteuid() }).into_iter().collect();
+    Some(origins.owned(processes, &mine, accept, environment))
+}
+
+#[cfg(target_os = "macos")]
+pub fn owned_listeners(origins: &mut Origins, owned: &Owned) -> Option<Vec<Listener>> {
+    if owned.is_empty() {
+        return Some(Vec::new());
+    }
+    let Some(sockets) = libproc::listening_sockets(Some(&owned.pids)) else {
+        tracing::debug!("preview scan: libproc sockets unreadable; asking lsof");
+        let mut all = lsof_listeners(origins)?;
+        all.retain(|listener| owned.pids.contains(&listener.pid));
+        return Some(all);
+    };
+    Some(macos_listeners(origins, sockets, &owned.processes))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_listeners(
+    origins: &mut Origins,
+    sockets: Vec<(u32, Option<IpAddr>, u16)>,
+    processes: &HashMap<u32, Process>,
+) -> Vec<Listener> {
+    let mut result = Vec::new();
+    for (pid, ip, port) in sockets {
+        let addresses = match ip {
+            None => vec![
+                SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+                SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port),
+            ],
+            Some(ip) if ip.is_loopback() => vec![SocketAddr::new(ip, port)],
+            Some(_) => continue,
+        };
+        let Some(process) = processes.get(&pid) else {
+            continue;
+        };
+        let Some(cwd) = libproc::cwd(pid).and_then(|cwd| std::fs::canonicalize(cwd).ok()) else {
+            continue;
+        };
+        let Some(args) = libproc::arguments(pid) else {
+            continue;
+        };
+        for address in addresses {
+            result.push(Listener {
+                pid,
+                parent: process.parent,
+                cwd: cwd.clone(),
+                args: args.clone(),
+                started_at: process.started_at,
+                address,
+                zeron_owned: false,
+                origin: None,
+                chat_id: None,
+                signing_in: false,
+                test_run: false,
+            });
+        }
+    }
+    origins.attribute(&mut result, processes, environment, libproc::arguments);
+    result.sort_by_key(|l| (l.address, l.pid));
+    result.dedup_by_key(|l| (l.address, l.pid));
+    result
+}
+
 #[cfg(target_os = "macos")]
 fn command_output(program: &str, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
     use std::{io::Read, process::Stdio};
@@ -506,11 +865,13 @@ fn command_output(program: &str, args: &[&str], timeout: Duration) -> Option<Vec
     reader.join().ok()
 }
 
-/// `pid`'s environment as a NUL-separated block, read the way `ps -E` does
-/// (`KERN_PROCARGS2`: argc, the exec path, padding, argv, then envp). Only
-/// this user's processes are readable, which is all discovery looks at.
 #[cfg(target_os = "macos")]
 fn environment(pid: u32) -> Option<Vec<u8>> {
+    procargs(pid).and_then(|buffer| procargs_environment(&buffer))
+}
+
+#[cfg(target_os = "macos")]
+fn procargs(pid: u32) -> Option<Vec<u8>> {
     let mut argmax: libc::c_int = 0;
     let mut size = std::mem::size_of::<libc::c_int>();
     let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
@@ -545,15 +906,27 @@ fn environment(pid: u32) -> Option<Vec<u8>> {
         return None;
     }
     buffer.truncate(size);
-    procargs_environment(&buffer)
+    Some(buffer)
 }
 
-/// The envp section of a `KERN_PROCARGS2` buffer.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn procargs_arguments(buffer: &[u8]) -> Option<Vec<String>> {
+    let argc = i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?);
+    let rest = buffer.get(4..)?;
+    let rest = &rest[rest.iter().position(|b| *b == 0)?..];
+    let rest = &rest[rest.iter().position(|b| *b != 0).unwrap_or(rest.len())..];
+    let argv: Vec<_> = rest
+        .split(|b| *b == 0)
+        .take(argc.max(0) as usize)
+        .map(String::from_utf8_lossy)
+        .collect();
+    Some(argv.join(" ").split_whitespace().map(str::to_owned).collect())
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn procargs_environment(buffer: &[u8]) -> Option<Vec<u8>> {
     let argc = i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?);
     let rest = buffer.get(4..)?;
-    // The exec path, then the NUL padding after it.
     let rest = &rest[rest.iter().position(|b| *b == 0)?..];
     let rest = &rest[rest.iter().position(|b| *b != 0).unwrap_or(rest.len())..];
     let mut entries = rest.split(|b| *b == 0);
@@ -568,9 +941,8 @@ fn procargs_environment(buffer: &[u8]) -> Option<Vec<u8>> {
     Some(environment)
 }
 
-/// See the Linux variant.
 #[cfg(target_os = "macos")]
-pub fn listeners(origins: &mut Origins) -> Option<Vec<Listener>> {
+fn lsof_listeners(origins: &mut Origins) -> Option<Vec<Listener>> {
     const TIMEOUT: Duration = Duration::from_secs(10);
     let uid = unsafe { libc::geteuid() }.to_string();
     let fields = |arguments: &[&str]| -> Option<Vec<(u32, String)>> {
@@ -650,17 +1022,237 @@ pub fn listeners(origins: &mut Origins) -> Option<Vec<Listener>> {
                 origin: None,
                 chat_id: None,
                 signing_in: false,
+                test_run: false,
             });
         }
     }
-    origins.attribute(&mut result, &processes, environment);
+    origins.attribute(&mut result, &processes, environment, |pid| commands.get(&pid).cloned());
     result.sort_by_key(|l| (l.address, l.pid));
     result.dedup_by_key(|l| (l.address, l.pid));
     Some(result)
 }
 
+#[cfg(target_os = "macos")]
+mod libproc {
+    use super::Process;
+    use std::{
+        collections::HashMap,
+        ffi::c_int,
+        net::{IpAddr, Ipv4Addr, Ipv6Addr},
+        os::unix::ffi::OsStrExt,
+        path::PathBuf,
+    };
+
+    const PROC_PIDFDSOCKETINFO: c_int = 3;
+    const SOCKET_FDINFO_SIZE: usize = 792;
+    const SOI_FAMILY: usize = 184;
+    const SOI_KIND: usize = 256;
+    const INSI_LPORT: usize = 268;
+    const INSI_LADDR: usize = 312;
+    const INSI_LADDR_V4: usize = INSI_LADDR + 12;
+    const TCPSI_STATE: usize = 344;
+    const SOCKINFO_TCP: i32 = 2;
+    const TSI_S_LISTEN: i32 = 1;
+    const PROC_UID_ONLY: u32 = 4;
+
+    const KINFO_PROC_SIZE: usize = 648;
+    const P_STARTTIME_SEC: usize = 0;
+    const P_PID: usize = 40;
+    const E_PPID: usize = 560;
+
+    fn i32_at(bytes: &[u8], at: usize) -> i32 {
+        i32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    pub fn listening_sockets(
+        only: Option<&std::collections::HashSet<u32>>,
+    ) -> Option<Vec<(u32, Option<IpAddr>, u16)>> {
+        let uid = unsafe { libc::geteuid() };
+        let mut sockets = Vec::new();
+        let pids: Vec<u32> = match only {
+            Some(only) => only.iter().copied().collect(),
+            None => pids(uid),
+        };
+        for pid in pids {
+            for fd in socket_fds(pid) {
+                let mut record = [0u64; SOCKET_FDINFO_SIZE / 8];
+                let read = unsafe {
+                    libc::proc_pidfdinfo(
+                        pid as c_int,
+                        fd,
+                        PROC_PIDFDSOCKETINFO,
+                        record.as_mut_ptr().cast(),
+                        SOCKET_FDINFO_SIZE as c_int,
+                    )
+                };
+                if read <= 0 {
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM) {
+                        return None;
+                    }
+                    continue;
+                }
+                if read as usize != SOCKET_FDINFO_SIZE {
+                    return None;
+                }
+                let bytes: &[u8] =
+                    unsafe { std::slice::from_raw_parts(record.as_ptr().cast(), SOCKET_FDINFO_SIZE) };
+                if let Some((ip, port)) = tcp_listener(bytes) {
+                    sockets.push((pid, ip, port));
+                }
+            }
+        }
+        Some(sockets)
+    }
+
+    fn tcp_listener(record: &[u8]) -> Option<(Option<IpAddr>, u16)> {
+        if i32_at(record, SOI_KIND) != SOCKINFO_TCP || i32_at(record, TCPSI_STATE) != TSI_S_LISTEN {
+            return None;
+        }
+        let port = u16::from_be_bytes([record[INSI_LPORT], record[INSI_LPORT + 1]]);
+        let ip: IpAddr = match i32_at(record, SOI_FAMILY) {
+            libc::AF_INET => {
+                let v4: [u8; 4] = record[INSI_LADDR_V4..INSI_LADDR_V4 + 4].try_into().ok()?;
+                Ipv4Addr::from(v4).into()
+            }
+            libc::AF_INET6 => {
+                let v6: [u8; 16] = record[INSI_LADDR..INSI_LADDR + 16].try_into().ok()?;
+                Ipv6Addr::from(v6).into()
+            }
+            _ => return None,
+        };
+        Some(((!ip.is_unspecified()).then_some(ip), port))
+    }
+
+    pub fn pids(uid: libc::uid_t) -> Vec<u32> {
+        let needed = unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
+        if needed <= 0 {
+            return Vec::new();
+        }
+        let mut pids = vec![0 as c_int; needed as usize / 4 + 64];
+        let read = unsafe {
+            libc::proc_listpids(PROC_UID_ONLY, uid, pids.as_mut_ptr().cast(), (pids.len() * 4) as c_int)
+        };
+        pids.truncate(read.max(0) as usize / 4);
+        pids.into_iter().filter(|pid| *pid > 0).map(|pid| pid as u32).collect()
+    }
+
+    fn socket_fds(pid: u32) -> Vec<c_int> {
+        let entry = std::mem::size_of::<libc::proc_fdinfo>();
+        let needed =
+            unsafe { libc::proc_pidinfo(pid as c_int, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if needed <= 0 {
+            return Vec::new();
+        }
+        let mut fds = vec![libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 }; needed as usize / entry + 16];
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid as c_int,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                (fds.len() * entry) as c_int,
+            )
+        };
+        fds.truncate(read.max(0) as usize / entry);
+        fds.into_iter()
+            .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+            .map(|fd| fd.proc_fd)
+            .collect()
+    }
+
+    pub fn process_table() -> Option<HashMap<u32, Process>> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL];
+        for _ in 0..3 {
+            let mut size = 0;
+            if unsafe {
+                libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0)
+            } != 0
+            {
+                return None;
+            }
+            size += size / 8 + KINFO_PROC_SIZE * 16;
+            let mut buffer = vec![0u64; size / 8 + 1];
+            let mut size = buffer.len() * 8;
+            if unsafe {
+                libc::sysctl(mib.as_mut_ptr(), 3, buffer.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0)
+            } != 0
+            {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM) {
+                    continue;
+                }
+                return None;
+            }
+            if !size.is_multiple_of(KINFO_PROC_SIZE) {
+                return None;
+            }
+            let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), size) };
+            let mut table = HashMap::new();
+            for record in bytes.as_chunks::<KINFO_PROC_SIZE>().0 {
+                let seconds = i64::from_ne_bytes(record[P_STARTTIME_SEC..P_STARTTIME_SEC + 8].try_into().ok()?);
+                let pid = i32_at(record, P_PID);
+                let parent = i32_at(record, E_PPID);
+                if pid < 0 {
+                    continue;
+                }
+                table.insert(
+                    pid as u32,
+                    Process {
+                        parent: parent.max(0) as u32,
+                        started_at: (seconds.max(0) as u64) * 1000,
+                    },
+                );
+            }
+            return Some(table);
+        }
+        None
+    }
+
+    pub fn started_at(pid: u32) -> Option<u64> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as c_int;
+        let read = unsafe {
+            libc::proc_pidinfo(pid as c_int, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size)
+        };
+        (read == size).then_some(info.pbi_start_tvsec * 1000)
+    }
+
+    pub fn cwd(pid: u32) -> Option<PathBuf> {
+        let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as c_int;
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid as c_int,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                (&mut info as *mut libc::proc_vnodepathinfo).cast(),
+                size,
+            )
+        };
+        if read != size {
+            return None;
+        }
+        let path: &[u8] = unsafe {
+            std::slice::from_raw_parts(info.pvi_cdir.vip_path.as_ptr().cast(), std::mem::size_of_val(&info.pvi_cdir.vip_path))
+        };
+        let path = &path[..path.iter().position(|b| *b == 0)?];
+        (!path.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+    }
+
+    pub fn arguments(pid: u32) -> Option<Vec<String>> {
+        super::procargs(pid).and_then(|buffer| super::procargs_arguments(&buffer))
+    }
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn listeners(_origins: &mut Origins) -> Option<Vec<Listener>> {
+    Some(Vec::new())
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn owned(_origins: &mut Origins, _accept: &dyn Fn(&str) -> bool) -> Option<Owned> {
+    Some(Owned::default())
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn owned_listeners(_origins: &mut Origins, _owned: &Owned) -> Option<Vec<Listener>> {
     Some(Vec::new())
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -684,6 +1276,7 @@ mod tests {
             origin: Some("chat:chat".into()),
             chat_id: Some("chat".into()),
             signing_in: false,
+            test_run: false,
         };
         for args in [
             vec!["/usr/bin/infisical", "login"],
@@ -721,6 +1314,134 @@ mod tests {
             assert!(!listener(&args).is_authentication_command(), "{args:?}");
         }
     }
+    #[test]
+    fn test_runs_are_not_preview_candidates() {
+        let listener = |args: &[&str]| Listener {
+            args: args.iter().map(|arg| (*arg).into()).collect(),
+            ..listener_of(1)
+        };
+        for args in [
+            vec!["/work/app/target/debug/deps/app-0123456789abcdef"],
+            vec!["/work/app/target/debug/deps/api_tests-89ab01cd23ef4567", "--nocapture"],
+            vec!["/tmp/cargo-target/aarch64-apple-darwin/release/deps/app-0123456789abcdef"],
+            vec!["/work/app/target/debug/deps/fixtures"],
+            vec!["/work/app/target/debug/app", "--test-threads=1"],
+            vec!["./runner", "--test-threads", "4"],
+            vec!["cargo", "test"],
+            vec!["/Users/me/.cargo/bin/cargo", "+nightly", "test", "-p", "api"],
+            vec!["cargo", "t"],
+            vec!["cargo", "nextest", "run"],
+            vec!["/Users/me/.cargo/bin/cargo-nextest", "nextest", "run"],
+            vec!["bun", "test"],
+            vec!["/Users/me/.bun/bin/bun", "test", "--watch"],
+            vec!["bun", "run", "test"],
+            vec!["npm", "test"],
+            vec!["npm", "t"],
+            vec!["node", "/usr/local/bin/npm", "run", "test:unit"],
+            vec!["node", "/usr/local/lib/node_modules/npm/bin/npm-cli.js", "test"],
+            vec!["pnpm", "test"],
+            vec!["pnpm", "run", "test"],
+            vec!["yarn", "test"],
+            vec!["yarn", "run", "test:e2e"],
+            vec!["vitest"],
+            vec!["vitest", "run"],
+            vec!["node", "/work/app/node_modules/.bin/vitest", "run"],
+            vec!["node", "/work/app/node_modules/vitest/vitest.mjs", "run"],
+            vec!["node", "/work/app/node_modules/vitest/dist/workers/forks.js"],
+            vec!["npx", "vitest"],
+            vec!["bunx", "jest"],
+            vec!["jest", "--runInBand"],
+            vec!["node", "--expose-gc", "/work/app/node_modules/jest/bin/jest.js"],
+            vec!["/usr/local/bin/node", "/work/app/node_modules/jest-worker/build/workers/processChild.js"],
+            vec!["mocha", "test/**/*.spec.js"],
+            vec!["node", "/work/app/node_modules/mocha/bin/_mocha"],
+            vec!["deno", "test", "--allow-net"],
+            vec!["pytest", "-x", "tests/"],
+            vec!["/work/app/.venv/bin/pytest"],
+            vec!["python3", "-m", "pytest", "-k", "fixture"],
+            vec!["/usr/bin/python3.12", "-m", "pytest"],
+            vec!["uv", "run", "pytest"],
+            vec!["py.test"],
+            vec!["go", "test", "./..."],
+            vec!["/tmp/go-build2214/b001/server.test", "-test.v"],
+        ] {
+            assert!(listener(&args).is_test_run(), "{args:?}");
+        }
+        for args in [
+            vec![],
+            vec!["vite"],
+            vec!["node", "/work/app/node_modules/vite/bin/vite.js", "--port", "5173"],
+            vec!["node", "/work/app/node_modules/.bin/next", "dev"],
+            vec!["next", "dev"],
+            vec!["next-server"],
+            vec!["bun", "run", "dev"],
+            vec!["bun", "--hot", "server.ts"],
+            vec!["npm", "run", "dev"],
+            vec!["npm", "start"],
+            vec!["pnpm", "dev"],
+            vec!["yarn", "start"],
+            vec!["python", "-m", "http.server", "8000"],
+            vec!["python3", "manage.py", "runserver"],
+            vec!["deno", "run", "-A", "main.ts"],
+            vec!["go", "run", "./cmd/server"],
+            vec!["/work/app/target/debug/server"],
+            vec!["cargo", "run", "--bin", "server"],
+            vec!["cargo", "watch", "-x", "run"],
+            vec!["node", "-e", "require('vitest')"],
+            vec!["node", "/work/tests/server.js"],
+            vec!["node", "/work/app/test/fixtures/server.js"],
+            vec!["node", "/work/vitest-demo/server.js"],
+            vec!["node", "/work/jest/server.js"],
+            vec!["python3", "/work/pytest_plugins/serve.py"],
+            vec!["node", "server.js", "--", "--test-threads", "1"],
+            vec!["./serve", "--mode", "test"],
+            vec!["/work/app/target/debug/deps"],
+            vec!["/work/app/deps/server"],
+            vec!["/work/.test"],
+        ] {
+            assert!(!listener(&args).is_test_run(), "{args:?}");
+        }
+        let fixture = Listener { args: vec!["python3".into(), "fixture.py".into()], test_run: true, ..listener_of(1) };
+        assert!(fixture.is_test_run());
+    }
+    #[test]
+    fn a_listener_under_a_test_runner_is_a_test_run() {
+        let engine = std::process::id();
+        let p = |parent, started_at| Process { parent, started_at };
+        let processes: HashMap<u32, Process> = [
+            (100, p(engine, 1)),
+            (101, p(100, 2)),
+            (102, p(101, 3)),
+            (103, p(102, 4)),
+            (104, p(101, 5)),
+            (105, p(engine, 1)),
+            (106, p(1, 6)),
+        ]
+        .into();
+        let words = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        let reads = std::cell::RefCell::new(Vec::new());
+        let arguments = |pid: u32| {
+            reads.borrow_mut().push(pid);
+            Some(match pid {
+                100 | 105 => words(&["gemini", "-p", "run", "npm", "test", "then", "npm", "run", "dev"]),
+                101 => words(&["/bin/zsh", "-c", "npm test; npm run dev"]),
+                102 => words(&["node", "/usr/local/bin/npm", "test"]),
+                _ => words(&["node", "server.js"]),
+            })
+        };
+        let marked = |_| Some(environment(&["ZERON_ORIGIN=chat:a"]));
+        let mut origins = Origins::default();
+        let mut listeners: Vec<Listener> =
+            [103, 104, 105, 106].into_iter().map(listener_of).collect();
+        origins.attribute(&mut listeners, &processes, marked, arguments);
+        let verdicts: Vec<_> = listeners.iter().map(|l| (l.pid, l.test_run)).collect();
+        assert_eq!(verdicts, [(103, true), (104, false), (105, false), (106, false)]);
+        assert!(!reads.borrow().contains(&100), "the agent is never judged");
+        reads.borrow_mut().clear();
+        origins.attribute(&mut listeners, &processes, marked, arguments);
+        assert!(reads.borrow().is_empty(), "{:?}", reads.borrow());
+        assert!(listeners[0].test_run);
+    }
     fn listener_of(pid: u32) -> Listener {
         Listener {
             pid,
@@ -733,6 +1454,7 @@ mod tests {
             origin: None,
             chat_id: None,
             signing_in: false,
+            test_run: false,
         }
     }
     fn environment(entries: &[&str]) -> Vec<u8> {
@@ -746,8 +1468,6 @@ mod tests {
     #[test]
     fn origin_is_the_nearest_marked_process_and_never_the_engine() {
         let engine = std::process::id();
-        // shell (agent's chat) → env-scrubbed server; an unrelated server;
-        // and a server whose ancestry reaches this engine before any marker.
         let processes: HashMap<u32, Process> = [
             (
                 100,
@@ -797,7 +1517,7 @@ mod tests {
         };
         let mut origins = Origins::default();
         let mut listeners = vec![listener_of(102), listener_of(200), listener_of(300)];
-        origins.attribute(&mut listeners, &processes, &mut read);
+        origins.attribute(&mut listeners, &processes, &mut read, |_| None);
         assert!(listeners[0].zeron_owned);
         assert_eq!(listeners[0].origin.as_deref(), Some("terminal:b"));
         assert!(!listeners[1].zeron_owned);
@@ -806,12 +1526,10 @@ mod tests {
             !reads.borrow().contains(&engine),
             "the engine's own environment is never consulted"
         );
-        // A process's verdict is read once for its lifetime.
         let first = reads.borrow().len();
-        origins.attribute(&mut listeners, &processes, &mut read);
+        origins.attribute(&mut listeners, &processes, &mut read, |_| None);
         assert_eq!(reads.borrow().len(), first);
         assert_eq!(listeners[0].origin.as_deref(), Some("terminal:b"));
-        // A recycled pid is a different process: read afresh.
         let mut recycled = processes.clone();
         recycled.insert(
             102,
@@ -821,13 +1539,11 @@ mod tests {
             },
         );
         let mut listeners = vec![listener_of(102)];
-        origins.attribute(&mut listeners, &recycled, &mut read);
+        origins.attribute(&mut listeners, &recycled, &mut read, |_| None);
         assert!(!listeners[0].zeron_owned);
     }
     #[test]
     fn an_agents_sign_in_is_never_probed() {
-        // A chat's engine (zeron-owned, chat:a) runs an agent's sign-in
-        // (the marker on it); the agent's callback server is its child.
         let processes: HashMap<u32, Process> = [
             (100, Process { parent: 1, started_at: 1 }),
             (101, Process { parent: 100, started_at: 2 }),
@@ -844,7 +1560,7 @@ mod tests {
         };
         let mut origins = Origins::default();
         let mut listeners = vec![listener_of(102), listener_of(103)];
-        origins.attribute(&mut listeners, &processes, read);
+        origins.attribute(&mut listeners, &processes, read, |_| None);
         assert!(listeners[0].zeron_owned && listeners[0].signing_in, "the sign-in's callback");
         assert!(listeners[1].zeron_owned && !listeners[1].signing_in, "a dev server beside it");
         assert!(has_variable(&environment(&["A=1", "ZERON_LOGIN_URL_FILE="]), SIGN_IN_ENV));
@@ -862,12 +1578,108 @@ mod tests {
         .into();
         let mut origins = Origins::default();
         let mut listeners = vec![listener_of(100)];
-        origins.attribute(&mut listeners, &processes, |_| None);
+        origins.attribute(&mut listeners, &processes, |_| None, |_| None);
         assert!(!listeners[0].zeron_owned);
-        origins.attribute(&mut listeners, &processes, |_| {
-            Some(environment(&["ZERON_ORIGIN=chat:c"]))
-        });
+        origins.attribute(
+            &mut listeners,
+            &processes,
+            |_| Some(environment(&["ZERON_ORIGIN=chat:c"])),
+            |_| None,
+        );
         assert_eq!(listeners[0].origin.as_deref(), Some("chat:c"));
+    }
+    #[test]
+    fn an_empty_environment_is_unknown_not_unmarked() {
+        let p = |parent, started_at| Process { parent, started_at };
+        let processes: HashMap<u32, Process> =
+            [(100, p(1, 1)), (200, p(1, 2)), (300, p(100, 3))].into();
+        let mine: HashSet<u32> = processes.keys().copied().collect();
+        let accept = |origin: &str| origin == "chat:a";
+        let scan = std::cell::Cell::new(0);
+        let reads = std::cell::RefCell::new(Vec::new());
+        let read = |pid: u32| {
+            reads.borrow_mut().push(pid);
+            Some(match (pid, scan.get()) {
+                (200, 0) | (300, _) => Vec::new(),
+                _ => environment(&["ZERON_ORIGIN=chat:a"]),
+            })
+        };
+        let mut origins = Origins::default();
+        let owned = origins.owned(processes.clone(), &mine, &accept, read);
+        let mut pids: Vec<_> = owned.pids.iter().copied().collect();
+        pids.sort();
+        assert_eq!(pids, [100, 300], "the one read empty is not yet known");
+        let mut listeners = vec![listener_of(200)];
+        origins.attribute(&mut listeners, &processes, read, |_| None);
+        assert!(!listeners[0].zeron_owned);
+        scan.set(1);
+        let owned = origins.owned(processes.clone(), &mine, &accept, read);
+        let mut pids: Vec<_> = owned.pids.iter().copied().collect();
+        pids.sort();
+        assert_eq!(pids, [100, 200, 300], "found once its environment reads");
+        origins.attribute(&mut listeners, &processes, read, |_| None);
+        assert_eq!(listeners[0].origin.as_deref(), Some("chat:a"));
+        for _ in 0..UNREADABLE_TRIES + 2 {
+            origins.owned(processes.clone(), &mine, &accept, read);
+        }
+        let empty_reads = reads.borrow().iter().filter(|pid| **pid == 300).count();
+        assert_eq!(empty_reads, UNREADABLE_TRIES as usize);
+        let owned = origins.owned(processes.clone(), &mine, &accept, read);
+        assert!(owned.pids.contains(&300), "still owned through its agent");
+        assert_eq!(reads.borrow().iter().filter(|pid| **pid == 300).count(), empty_reads);
+    }
+    #[test]
+    fn owned_processes_are_the_marked_trees_in_scope() {
+        let engine = std::process::id();
+        let p = |parent, started_at| Process { parent, started_at };
+        let processes: HashMap<u32, Process> = [
+            (100, p(engine, 1)),
+            (101, p(100, 2)),
+            (102, p(101, 3)),
+            (110, p(1, 4)),
+            (200, p(1, 5)),
+            (201, p(200, 6)),
+            (300, p(1, 7)),
+            (400, p(engine, 8)),
+            (500, p(1, 9)),
+        ]
+        .into();
+        let mine: HashSet<u32> = processes.keys().copied().collect();
+        let reads = std::cell::RefCell::new(Vec::new());
+        let read = |pid: u32| {
+            reads.borrow_mut().push(pid);
+            match pid {
+                100 | 110 => Some(environment(&["ZERON_ORIGIN=chat:a"])),
+                200 => Some(environment(&["ZERON_ORIGIN=chat:z"])),
+                500 => None,
+                _ => Some(environment(&["PATH=/bin"])),
+            }
+        };
+        let accept = |origin: &str| origin == "chat:a";
+        let mut origins = Origins::default();
+        let owned = origins.owned(processes.clone(), &mine, &accept, read);
+        let mut pids: Vec<_> = owned.pids.iter().copied().collect();
+        pids.sort();
+        assert_eq!(pids, [100, 101, 102, 110]);
+        assert!(!reads.borrow().contains(&engine));
+        for _ in 0..UNREADABLE_TRIES + 2 {
+            reads.borrow_mut().clear();
+            let again = origins.owned(processes.clone(), &mine, &accept, read);
+            assert_eq!(again.len(), 4);
+            assert!(reads.borrow().iter().all(|pid| *pid == 500), "{:?}", reads.borrow());
+        }
+        reads.borrow_mut().clear();
+        origins.owned(processes.clone(), &mine, &accept, read);
+        assert!(reads.borrow().is_empty(), "gave up on the unreadable process");
+        let rest: HashMap<u32, Process> = processes
+            .into_iter()
+            .filter(|(pid, _)| ![100, 101, 102, 110].contains(pid))
+            .collect();
+        assert!(origins.owned(rest, &mine, &accept, read).is_empty());
+        reads.borrow_mut().clear();
+        let theirs: HashMap<u32, Process> = [(700, p(1, 10))].into();
+        assert!(origins.owned(theirs, &HashSet::new(), &accept, read).is_empty());
+        assert!(reads.borrow().is_empty());
     }
     #[test]
     fn origin_marker_matches_the_whole_name() {
@@ -933,8 +1745,6 @@ mod tests {
             }
         }
         let _guard = Kill(child);
-        // `listeners()` only reports sockets; derive the scanner's start time
-        // through the same platform path it uses.
         #[cfg(target_os = "linux")]
         let started_at = {
             let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
@@ -966,6 +1776,117 @@ mod tests {
             !same_process(pid, started_at),
             "a reaped pid no longer matches"
         );
+    }
+    #[test]
+    fn procargs_arguments_read_argv_as_ps_split_it() {
+        let mut buffer = 3i32.to_ne_bytes().to_vec();
+        buffer.extend_from_slice(b"/usr/bin/node\0\0\0node\0my server.js\0--port=3000\0A=1\0\0");
+        assert_eq!(
+            procargs_arguments(&buffer).unwrap(),
+            ["node", "my", "server.js", "--port=3000"]
+        );
+        assert!(procargs_arguments(&[1, 0]).is_none());
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn libproc_finds_the_listeners_lsof_finds() {
+        let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let v6 = std::net::TcpListener::bind("[::1]:0").unwrap();
+        let any = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let pid = std::process::id();
+        let mut ours: Vec<String> = libproc::listening_sockets(None)
+            .expect("socket records readable")
+            .into_iter()
+            .filter(|(p, _, _)| *p == pid)
+            .map(|(_, ip, port)| match ip {
+                None => format!("*:{port}"),
+                Some(IpAddr::V6(ip)) => format!("[{ip}]:{port}"),
+                Some(ip) => format!("{ip}:{port}"),
+            })
+            .collect();
+        ours.sort();
+        let output = std::process::Command::new("/usr/sbin/lsof")
+            .args(["-nP", "-a", "-p", &pid.to_string(), "-iTCP", "-sTCP:LISTEN", "-F0pn"])
+            .output()
+            .unwrap();
+        let mut theirs: Vec<String> = output
+            .stdout
+            .split(|b| *b == 0)
+            .filter_map(|field| {
+                let field = String::from_utf8_lossy(field);
+                field.trim_start_matches('\n').strip_prefix('n').map(str::to_owned)
+            })
+            .collect();
+        theirs.sort();
+        let ports: Vec<String> = [&v4, &v6, &any]
+            .iter()
+            .map(|l| format!(":{}", l.local_addr().unwrap().port()))
+            .collect();
+        let mine = |list: Vec<String>| -> Vec<String> {
+            list.into_iter().filter(|a| ports.iter().any(|p| a.ends_with(p))).collect()
+        };
+        let (ours, theirs) = (mine(ours), mine(theirs));
+        assert_eq!(ours.len(), 3, "{ours:?}");
+        assert_eq!(ours, theirs);
+        assert_eq!(libproc::cwd(pid), std::env::current_dir().ok());
+        let args = libproc::arguments(pid).unwrap();
+        assert_eq!(args.first().map(String::as_str), std::env::args().next().as_deref());
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_process_table_agrees_with_ps_and_same_process() {
+        let pid = std::process::id();
+        let table = libproc::process_table().unwrap();
+        let me = &table[&pid];
+        assert_eq!(me.parent, std::os::unix::process::parent_id());
+        assert!(me.started_at > 0);
+        assert!(same_process(pid, me.started_at));
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let parts: Vec<_> = text.split_whitespace().collect();
+        assert_eq!(parse_lstart(&parts[..5]), me.started_at);
+        let before = libproc::process_table().unwrap();
+        let ps = std::process::Command::new("/bin/ps")
+            .args(["-axo", "pid="])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ps_pid = ps.id();
+        let ps = ps.wait_with_output().unwrap();
+        let after = libproc::process_table().unwrap();
+        let listed: Vec<u32> = String::from_utf8_lossy(&ps.stdout)
+            .split_whitespace()
+            .filter_map(|p| p.parse().ok())
+            .collect();
+        let missing = listed
+            .iter()
+            .filter(|p| **p != ps_pid && !before.contains_key(p) && !after.contains_key(p))
+            .count();
+        assert!(missing <= 2, "{missing} of {} missing", listed.len());
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn scan_cost() {
+        let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let time = |f: &dyn Fn() -> usize| {
+            let start = std::time::Instant::now();
+            let mut found = 0;
+            for _ in 0..10 {
+                found = f();
+            }
+            (start.elapsed() / 10, found)
+        };
+        let (new, n) = time(&|| listeners(&mut Origins::default()).unwrap().len());
+        let (old, m) = time(&|| lsof_listeners(&mut Origins::default()).unwrap().len());
+        println!("listeners: libproc {new:?} ({n} found), lsof+ps {old:?} ({m} found)");
+        let a: Vec<_> = listeners(&mut Origins::default()).unwrap().into_iter().map(|l| (l.address, l.pid, l.parent, l.cwd, l.args, l.started_at)).collect();
+        let b: Vec<_> = lsof_listeners(&mut Origins::default()).unwrap().into_iter().map(|l| (l.address, l.pid, l.parent, l.cwd, l.args, l.started_at)).collect();
+        assert_eq!(a, b);
     }
     #[tokio::test]
     async fn requires_an_http_response() {

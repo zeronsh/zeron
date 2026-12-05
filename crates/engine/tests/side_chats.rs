@@ -141,7 +141,6 @@ async fn fork_is_frozen_durable_idempotent_and_has_an_independent_provider_sessi
     assert!(fork.on_chat2());
     let target = core.doc_host.open("side").unwrap();
     let copied = target.doc().read_entries().unwrap();
-    // The frozen prefix, then the seam: a system entry naming the source.
     assert_eq!(copied[..2], source.doc().read_entries().unwrap()[..2]);
     assert_eq!(copied.len(), 3);
     assert_eq!(copied[2].role, MessageRole::System);
@@ -175,11 +174,15 @@ async fn fork_is_frozen_durable_idempotent_and_has_an_independent_provider_sessi
                 auto_approve: true,
                 access: Default::default(),
                 plan: false,
+                code_mode: false,
+                zeron_mcp_only: false,
                 resume: None,
                 attachments: vec![],
                 worktree: None,
                 env: Default::default(),
                 extra_mcp: Vec::new(),
+                system_instructions: None,
+                disable_native_subagents: false,
             },
             Some("side-user".into()),
         )
@@ -194,8 +197,6 @@ async fn fork_is_frozen_durable_idempotent_and_has_an_independent_provider_sessi
     .unwrap();
     let request = requests.lock().unwrap()[0].clone();
     assert_eq!(request.resume, None);
-    // The host stamps its MCP server onto the run: this binary's `zeron
-    // mcp`, dialing the served port, identified as the side chat.
     let mcp = request
         .mcp
         .clone()
@@ -205,15 +206,11 @@ async fn fork_is_frozen_durable_idempotent_and_has_an_independent_provider_sessi
     assert_eq!(mcp.env["ZERON_IPC_PORT"], "27699");
     assert_eq!(mcp.env["ZERON_CHAT_ID"], "side");
     assert_eq!(mcp.env["ZERON_DEVICE_ID"], core.device_id);
-    // The IPC bearer rides as a path to the owner-only file, never inline:
-    // harness CLIs may receive this env on their (world-readable) argv.
     assert_eq!(mcp.env["ZERON_IPC_TOKEN_FILE"], "/data/ipc-token");
     assert!(!mcp.env.contains_key("ZERON_IPC_TOKEN"));
     assert!(request.prompt.contains("PINEAPPLE"));
     assert!(!request.prompt.contains("unfinished turn"));
     assert_eq!(source.doc().read_entries().unwrap().len(), 4);
-    // The fork's first own turn lands after the seam, and the seam itself
-    // never reaches the provider as conversation text.
     assert_eq!(
         target.doc().read_entries().unwrap()[3].parts[0],
         MessagePart::Text {
@@ -324,8 +321,6 @@ async fn forking_a_side_chat_can_land_as_a_sibling_under_the_main_chat() {
         ))
         .unwrap();
     let client = zeron_rpc::memory_client(core.rpc_service());
-    // A first-level side chat, then its own fork button: the copy hangs
-    // under MAIN (the side chat's parent), not under the side chat.
     let side = client
         .call_as::<zeron_proto::Chat>(
             methods::FORK_SIDE_CHAT,
@@ -335,8 +330,6 @@ async fn forking_a_side_chat_can_land_as_a_sibling_under_the_main_chat() {
         .unwrap();
     core.workspace.rename_chat("side", "Side quest").unwrap();
     assert_eq!(side.parent_chat_id.as_deref(), Some("main"));
-    // A turn of its own after the seam, so the seam sits inside the frozen
-    // prefix the next fork copies.
     let side_doc = core.doc_host.open("side").unwrap();
     side_doc
         .doc()
@@ -375,8 +368,6 @@ async fn forking_a_side_chat_can_land_as_a_sibling_under_the_main_chat() {
         .doc()
         .read_entries()
         .unwrap();
-    // Lineage survives: the side chat's own seam is copied, then a new one
-    // names the side chat (by its title at fork time) as this copy's source.
     let seams: Vec<_> = entries
         .iter()
         .filter_map(|e| match e.parts.first() {
@@ -384,9 +375,7 @@ async fn forking_a_side_chat_can_land_as_a_sibling_under_the_main_chat() {
             _ => None,
         })
         .collect();
-    // The untitled main chat falls back to the placeholder title.
     assert_eq!(seams, ["New session", "Side quest"]);
-    // An empty parent falls back to the source, like an omitted one.
     let nested = client
         .call_as::<zeron_proto::Chat>(
             methods::FORK_SIDE_CHAT,
@@ -401,9 +390,6 @@ async fn forking_a_side_chat_can_land_as_a_sibling_under_the_main_chat() {
     assert_eq!(nested.parent_chat_id.as_deref(), Some("side"));
 }
 
-/// A subagent still running in the source keeps running, and reporting,
-/// there only: its copied chip settles `failed` with its ref intact, and a
-/// copied question settles answered. The source keeps both as they are.
 #[tokio::test]
 async fn a_fork_settles_the_running_subagent_chips_it_copies() {
     let dir = tempfile::tempdir().unwrap();
@@ -434,9 +420,14 @@ async fn a_fork_settles_the_running_subagent_chips_it_copies() {
         subagent_ref: Some(format!("main--sub--{id}")),
         subagent_status: Some(status),
         subagent_tail: None,
+        preview_paths: Vec::new(),
         exit_code: None,
         output_truncated: false,
         output_lines: None,
+        review: None,
+        chats: Vec::new(),
+        privacy_suppressed: false,
+        execution_key: None,
     };
     core.doc_host
         .open("main")
@@ -450,6 +441,7 @@ async fn a_fork_settles_the_running_subagent_chips_it_copies() {
                     id: "a1-input".into(),
                     request_id: "q-1".into(),
                     questions: vec![zeron_proto::UserInputQuestion {
+                        note: None,
                         id: "q1".into(),
                         header: "Pick".into(),
                         question: "Which one?".into(),
@@ -473,8 +465,6 @@ async fn a_fork_settles_the_running_subagent_chips_it_copies() {
         )
         .await
         .unwrap();
-    // Each chip's (subagentRef, subagentStatus), then each question's
-    // (`resolved`, `answers`).
     let settled = |chat: &str| {
         let parts: Vec<_> = core
             .doc_host
@@ -517,8 +507,6 @@ async fn a_fork_settles_the_running_subagent_chips_it_copies() {
             ),
         ]
     };
-    // The fork's copy of the open question reads closed unanswered; the
-    // source's stays open.
     assert_eq!(
         settled("side"),
         (chips(SubagentStatus::Failed), vec![(true, Some(vec![]))])
@@ -530,7 +518,6 @@ async fn a_fork_settles_the_running_subagent_chips_it_copies() {
     core.shutdown().await;
 }
 
-/// One turn through the engine; returns the request the provider received.
 async fn side_turn(
     core: &EngineCore,
     requests: &Arc<Mutex<Vec<RunRequest>>>,
@@ -561,11 +548,15 @@ async fn side_turn(
                 auto_approve: true,
                 access: Default::default(),
                 plan: false,
+                code_mode: false,
+                zeron_mcp_only: false,
                 resume,
                 attachments: vec![],
                 worktree: None,
                 env: Default::default(),
                 extra_mcp: Vec::new(),
+                system_instructions: None,
+                disable_native_subagents: false,
             },
             Some(message_id.into()),
         )
@@ -586,9 +577,6 @@ async fn side_turn(
     requests.lock().unwrap()[before].clone()
 }
 
-/// A native command must lead the delivered prompt so the provider routes it
-/// (Codex `command_request`, OpenCode commands): no bootstrap wrapper in front
-/// of it, and none at all when there is no prior conversation.
 #[tokio::test]
 async fn native_commands_and_empty_side_chats_skip_the_history_wrapper() {
     let dir = tempfile::tempdir().unwrap();
@@ -612,14 +600,11 @@ async fn native_commands_and_empty_side_chats_skip_the_history_wrapper() {
             )
             .unwrap();
     }
-    // A fresh `+` side chat: nothing to bootstrap.
     let request = side_turn(&core, &requests, "plus-review", "/review", "u-review").await;
     assert_eq!(request.prompt, "/review");
     let request = side_turn(&core, &requests, "plus", "hello there", "u-hello").await;
     assert_eq!(request.prompt, "hello there");
 
-    // A fork whose first turn is a command: the command goes out bare, and
-    // the copied history rides the first ordinary turn, once.
     let source = core.doc_host.open("main").unwrap();
     for (id, role, text) in [
         ("u1", MessageRole::User, "Remember PINEAPPLE"),
@@ -651,9 +636,6 @@ async fn native_commands_and_empty_side_chats_skip_the_history_wrapper() {
     core.shutdown().await;
 }
 
-/// A provider runtime that stays alive between turns: later sends arrive
-/// through the steering mailbox (the engine's warm dispatch), not new runs.
-/// Each record: (prompt, resumed session, arrived through the mailbox).
 type WarmLog = Arc<Mutex<Vec<(String, Option<String>, bool)>>>;
 struct Warm(WarmLog);
 #[async_trait]
@@ -724,9 +706,6 @@ impl Harness for Warm {
     }
 }
 
-/// A fork whose first turn is a native command, continued in the SAME live
-/// provider runtime: the copied history must ride the next ordinary send
-/// (warm dispatch or steer), exactly once, and survive a cold resume.
 #[tokio::test]
 async fn warm_side_chat_sends_owed_fork_history_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -773,11 +752,15 @@ async fn warm_side_chat_sends_owed_fork_history_once() {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         resume: None,
         attachments: vec![],
         worktree: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     let settle = |count: usize| {
         let seen = seen.clone();
@@ -810,7 +793,6 @@ async fn warm_side_chat_sends_owed_fork_history_once() {
         None,
         "nothing delivered yet"
     );
-    // Warm dispatch into the live runtime: the owed history goes out.
     dispatch("What should you remember?", "f2").await.unwrap();
     let warm = settle(2).await;
     assert!(warm.contains("PINEAPPLE"), "{warm}");
@@ -820,14 +802,12 @@ async fn warm_side_chat_sends_owed_fork_history_once() {
         doc.doc().fork_history_session().as_deref(),
         Some("warm-session")
     );
-    // Delivered: an explicit steer and later sends go out bare.
     core.sessions
         .steer("fork", "And now?", Some("f3".into()))
         .await
         .unwrap();
     assert_eq!(settle(3).await, "And now?");
     assert!(seen.lock().unwrap()[2].2);
-    // A cold resume of the same provider session owes nothing either.
     core.sessions.interrupt("fork").await.unwrap();
     dispatch("Again", "f4").await.unwrap();
     assert_eq!(settle(4).await, "Again");
@@ -840,8 +820,6 @@ async fn warm_side_chat_sends_owed_fork_history_once() {
     core.shutdown().await;
 }
 
-/// A runtime that answers its first turn, then exits once released without
-/// reading its mailbox: sends routed into it are orphaned and re-dispatched.
 struct Dropping {
     runs: Arc<Mutex<Vec<(String, Option<String>)>>>,
     release: Arc<tokio::sync::Notify>,
@@ -896,8 +874,6 @@ impl Harness for Dropping {
             }),
         ];
         let release = self.release.clone();
-        // The first runtime lingers (mailbox unread) until released, then
-        // ends; later ones end after their turn.
         let tail = futures::stream::once(async move {
             let _mailbox = controls.steering;
             if first {
@@ -909,9 +885,6 @@ impl Harness for Dropping {
     }
 }
 
-/// A steer carrying the owed fork history counts as delivered only once the
-/// runtime consumes it: orphaned in a dying runtime, its re-dispatch into
-/// the same provider session still carries the history.
 #[tokio::test]
 async fn orphaned_history_steer_still_owes_the_history() {
     let dir = tempfile::tempdir().unwrap();
@@ -962,11 +935,15 @@ async fn orphaned_history_steer_still_owes_the_history() {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         resume: None,
         attachments: vec![],
         worktree: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     core.sessions
         .dispatch(
@@ -989,7 +966,6 @@ async fn orphaned_history_steer_still_owes_the_history() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     assert!(idle(), "the /review turn ends; its runtime lingers");
-    // Routed into the live runtime's mailbox, never read.
     core.sessions
         .dispatch(
             "fork",
@@ -1024,11 +1000,6 @@ async fn orphaned_history_steer_still_owes_the_history() {
     core.shutdown().await;
 }
 
-/// Native subagents off (Settings → Providers) is for top-level chats:
-/// delegation is one level deep, so a side chat, which can't create chats,
-/// launches with its provider's subagent tools, and its Zeron server never
-/// tells it to delegate through side chats. So does a chat whose run reached
-/// its host before its row: the claimed row can't say it has no parent.
 #[tokio::test]
 async fn a_side_chat_keeps_its_subagent_tools_when_native_subagents_are_off() {
     let dir = tempfile::tempdir().unwrap();
@@ -1041,15 +1012,11 @@ async fn a_side_chat_keeps_its_subagent_tools_when_native_subagents_are_off() {
     ));
     let core =
         EngineCore::assemble(dir.path(), registry.clone(), HarnessId::ClaudeCode, None).unwrap();
-    // A served IPC port: runs carry Zeron's own MCP server.
     core.sessions.set_ipc_port(27699);
     registry
         .set_native_subagents(HarnessId::ClaudeCode, false)
         .unwrap();
-    // Per chat: the init frame's tools, then the fake CLI's reply naming
-    // its Zeron server's mode.
     let mut launched = Vec::new();
-    // `None`: no createChat yet, the run claims the row.
     for (chat, parent) in [
         ("main", Some(None)),
         ("side", Some(Some("main"))),
@@ -1069,7 +1036,6 @@ async fn a_side_chat_keeps_its_subagent_tools_when_native_subagents_are_off() {
                 .unwrap(),
             None => core.workspace.claim_chat(chat, Some("/tmp")).unwrap(),
         }
-        // Titled up front: no title run.
         core.workspace.rename_chat(chat, chat).unwrap();
         core.sessions
             .dispatch(
@@ -1087,11 +1053,15 @@ async fn a_side_chat_keeps_its_subagent_tools_when_native_subagents_are_off() {
                     auto_approve: true,
                     access: Default::default(),
                     plan: false,
+                    code_mode: false,
+                    zeron_mcp_only: false,
                     resume: None,
                     attachments: vec![],
                     worktree: None,
                     env: Default::default(),
                     extra_mcp: Vec::new(),
+                    system_instructions: None,
+                    disable_native_subagents: false,
                 },
                 Some(format!("{chat}-u1")),
             )

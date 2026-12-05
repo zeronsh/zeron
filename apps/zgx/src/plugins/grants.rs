@@ -1,91 +1,57 @@
-//! What a plugin may do in zgx, from what it was allowed: a manifest's
-//! permissions mapped onto zgx's capabilities, and what Zeron shows plugins
-//! of itself, named once.
-//!
-//! Plugins place their nodes by selector, anywhere (`elements` names what's
-//! there); what they read of Zeron comes as records the host keeps for each
-//! plugin, holding only what it was allowed (`records`). Every plugin is also
-//! granted `plugin:<id>`, which opens its own calls, messages, records and
-//! actions (`plugin.<id>.*`) to it alone: zgx's host actions don't know which
-//! plugin called, so each plugin's are named for it.
-
 use zgx_script::Capability;
 
-/// The capability adding anywhere takes ("ui.add"): every contribution
-/// before or after an element asks it.
 pub const UI_ADD: &str = "zeron.ui.add";
 
-/// Adding into a slot whose place gives what only "files.read" reads:
-/// a plugin allowed both "ui.add" and "files.read".
 pub const UI_ADD_FILES: &str = "zeron.ui.add.files";
 
-/// Those slots: Git's, whose places give a checkout's folder, its remote
-/// and its commits' authors (`git_branch`, `git_commit`).
 pub const FILES_SLOTS: &[&str] = &["git.branch", "git.commit", "git.commit.face", "git.commit.head"];
 
-/// What the app shows plugins to read and follow, and the capability each
-/// needs (none: every plugin). The app writes them (screens/plugins);
-/// plugins can't.
 pub const SHARED_READ: &[(&str, Option<&str>)] = &[
     ("zeron.route", None),
     ("zeron.appearance", None),
-    // The locale the app shows (Settings → General → Language): a plugin's
-    // own words follow it (the SDK's `zeron.t`).
     ("zeron.locale", None),
-    // The session page's session, as an id (what a record is found by).
     ("zeron.page_session", None),
     ("zeron.profile_id", Some("zeron.profile")),
     ("zeron.session", Some("zeron.sessions")),
     ("zeron.project", Some("zeron.sessions")),
     ("zeron.device", Some("zeron.devices")),
     ("zeron.devices", Some("zeron.devices")),
-    // Whether the window shows and is in front (the SDK's `zeron.window`):
-    // work no one would see waits for it.
+    ("zeron.draft", Some("zeron.draft")),
     ("zgx.window.shown", None),
     ("zgx.window.active", None),
+    ("system.reduced_transparency", None),
+    ("system.popups_blur", None),
+    ("window.corner_radius", None),
+    ("window.blur", None),
+    ("platform", None),
 ];
 
-/// What plugins may change of the app's own shared state, and the grant
-/// each needs: the sidebar's filter (`{ statuses, by }`, the shell's), for
-/// a plugin allowed "ui.change" on the sidebar or its rows (it's one virtual
-/// list, so the shell filters its sessions by this instead).
 pub const SHARED_WRITE: &[(&str, &str)] = &[("sidebar.filter", "zeron.sidebar.filter")];
 
-/// The selectors a "ui.change" plugin names to be allowed the sidebar's
-/// filter.
 const SIDEBAR: &[&str] = &["#sidebar", "#shell-sidebar", ".session-row", "hook:sidebar.sessions"];
 
-/// The app's actions plugins may call, by the capability each needs.
 pub const ACTIONS: &[(&str, &str)] = &[
     ("zeron.open", "zeron.navigate"),
     ("zeron.compose.insert", "zeron.compose"),
 ];
 
-/// Screens no plugin may replace, whatever it was allowed: allowing
-/// happens there (or Settings around it).
 pub const NEVER_REPLACED: &[&str] = &["@app/screens/plugins", "@app/screens/shell/settings"];
 
-/// Each plugin's own actions (`plugin.<id>.<name>`).
-pub const OWN_ACTIONS: &[&str] = &["result", "ack", "send", "menus", "toast", "problem", "open_tab", "add_page", "github_watch", "github_call", "store_set", "setting_status", "open_url", "notify", "cost", "run", "db", "service_call", "menu_run", "compose_comment", "file", "block"];
-/// Each plugin's own shared state, to read (`plugin.<id>.<name>`).
-pub const OWN_SHARED: &[&str] = &["calls", "inbox", "records", "github", "store", "settings", "locales", "menu_items", "composed"];
+pub const OWN_ACTIONS: &[&str] = &["result", "ack", "send", "menus", "toast", "problem", "open_tab", "add_page", "github_watch", "github_call", "store_set", "setting_status", "open_url", "notify", "cost", "run", "db", "service_call", "agents", "menu_run", "compose_comment", "draft", "draft_of", "file", "block"];
+pub const OWN_SHARED: &[&str] = &["calls", "inbox", "records", "github", "store", "settings", "locales", "menu_items", "composed", "drafts"];
 
-/// The capability naming plugin `id`'s own calls and actions.
 pub fn own(id: &str) -> Capability {
     Capability::Named(format!("plugin:{id}"))
 }
 
-/// Where plugin `id`'s tabs are drawn, as the SDK places them.
 pub fn tab_selector(id: &str) -> String {
     format!(".plugin-tab.plugin-{id}")
 }
 
-/// Where plugin `id`'s pages are drawn, as the SDK places them.
 pub fn page_selector(id: &str) -> String {
     format!(".plugin-page.plugin-{id}")
 }
 
-/// May `module` be replaced by a plugin allowed "ui.replace"?
 pub fn replaceable(module: &str) -> bool {
     module.starts_with("@app/screens/")
         && !NEVER_REPLACED
@@ -93,21 +59,11 @@ pub fn replaceable(module: &str) -> bool {
             .any(|never| module == *never || module.starts_with(&format!("{never}/")))
 }
 
-/// May a plugin allowed "ui.change" be given `target`? Only an element's
-/// selector, as zgx reads one: zgx's `Override` also lets `ui.override`
-/// swap an `@app/…` module (running the plugin as the app), so a target
-/// naming a module, or everything (`*`), is never given; nor Zeron's
-/// plugin placeholders (`.plugin-…`: a plugin's tabs, pages and the
-/// Unverified badge, each plugin's own through "panel.tabs" and
-/// "pages.add" alone). The engine refuses such a manifest too
-/// (`change_target_problem`); this holds whatever it lists.
 pub fn change_target(target: &str) -> bool {
     let trimmed = target.trim();
     if trimmed.is_empty()
         || target.len() > 200
         || target.chars().any(char::is_control)
-        // Outside quoted names: a module (`@app/…`), a node's number
-        // (`@n`), everything (`*`), a row or nth match.
         || unquoted(target).any(|c| matches!(c, '@' | '*' | '[' | ']' | '~'))
         || zgx_script::driver::parse(target).is_err()
     {
@@ -117,16 +73,6 @@ pub fn change_target(target: &str) -> bool {
         && last_id(target).is_none_or(|id| !UNTIL_ZGX_KEEPS_PRIVATE.contains(&id))
 }
 
-/// Temporary, emptied the day zgx keeps private controls over an
-/// ancestor's replacement (its R8 (c), asked for 0.1.10): the composer and
-/// the chat are meant to be changeable. The elements holding a control
-/// you decide with (an agent's tool approval, Settings, sign-in in it):
-/// replacing or filtering one would take the control with it. zgx keeps a `private` control out of every
-/// target's reach, but not yet out of an ancestor's replacement (asked of
-/// zgx: private controls kept over it and drawn above plugin layers), so
-/// until then these aren't given to "ui.change". Everything else stays
-/// open, these elements' insides included (adding, and changing their
-/// other parts).
 pub const UNTIL_ZGX_KEEPS_PRIVATE: &[&str] = &[
     "shell",
     "shell-chats",
@@ -141,7 +87,6 @@ pub const UNTIL_ZGX_KEEPS_PRIVATE: &[&str] = &[
     "chat-composer",
 ];
 
-/// The id a target's last part names (`#id`, or a bare word), if any.
 fn last_id(target: &str) -> Option<&str> {
     let last = target.rsplit(">>").next()?.trim();
     if let Some(rest) = last.strip_prefix('#') {
@@ -152,7 +97,6 @@ fn last_id(target: &str) -> Option<&str> {
     bare.then_some(word)
 }
 
-/// `target`'s characters outside its quoted names.
 fn unquoted(target: &str) -> impl Iterator<Item = char> + '_ {
     let mut quoted = false;
     target.chars().filter(move |c| {
@@ -164,7 +108,6 @@ fn unquoted(target: &str) -> impl Iterator<Item = char> + '_ {
     })
 }
 
-/// The class names a target asks for (`.name`), as zgx reads them.
 fn classes(target: &str) -> impl Iterator<Item = &str> {
     let mut quoted = false;
     let mut starts = Vec::new();
@@ -184,8 +127,6 @@ fn classes(target: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// What a plugin asking `permissions` (all allowed), with these `change`
-/// targets and `replace` modules, may do.
 pub fn capabilities(id: &str, permissions: &[String], change: &[String], replace: &[String]) -> Vec<Capability> {
     let mut out = vec![own(id)];
     let named = |name: &str| Capability::Named(name.into());
@@ -201,10 +142,8 @@ pub fn capabilities(id: &str, permissions: &[String], change: &[String], replace
                 out.extend(
                     change
                         .iter()
-                        // A raw target may not reach what's private: zgx
-                        // keeps `hook = false` out of every target's reach.
                         .filter(|t| change_target(t))
-                        .map(|t| Capability::Override(t.clone())),
+                        .map(|t| Capability::OverrideElement(t.clone())),
                 );
                 if change.iter().any(|t| SIDEBAR.contains(&t.as_str())) {
                     out.push(named("zeron.sidebar.filter"));
@@ -214,38 +153,28 @@ pub fn capabilities(id: &str, permissions: &[String], change: &[String], replace
                 replace
                     .iter()
                     .filter(|m| replaceable(m))
-                    .map(|m| Capability::Override(m.clone())),
+                    .map(|m| Capability::OverrideModule(m.clone())),
             ),
-            // Read through records (`records`), but these two follow what
-            // Zeron keeps window-wide too.
             "profile.read" => out.push(named("zeron.profile")),
             "sessions.read" => out.push(named("zeron.sessions")),
-            // Records only: what's read is the host's to give.
             "messages.read" | "account.email" | "files.read" => {}
-            // Zeron's GitHub, lent by proxy: the host checks it on each ask
-            // (`github`), and no token reaches the plugin.
             "github" | "github.write" => {}
-            // Links go where Zeron opens links; the host checks each.
             "links.open" => {}
-            // The programs its manifest names: the host checks each run
-            // (`commands`).
             "commands" => {}
-            // Banners go through Zeron's own, under its Settings.
             "notifications" => {}
-            // Its own tabs and pages: Zeron draws a placeholder of each,
-            // which only this plugin may fill (replace).
-            "panel.tabs" => out.push(Capability::Override(tab_selector(id))),
-            "pages.add" => out.push(Capability::Override(page_selector(id))),
+            "usage.read" | "accounts.read" | "accounts.switch" | "accounts.pin" | "models.read" | "models.set" | "messages.send" => {}
+            "panel.tabs" => out.push(Capability::OverrideElement(tab_selector(id))),
+            "pages.add" => out.push(Capability::OverrideElement(page_selector(id))),
             "navigate" => out.push(named("zeron.navigate")),
             "compose" => out.push(named("zeron.compose")),
+            "draft" => out.push(named("zeron.draft")),
             "devices" => out.push(named("zeron.devices")),
             "network" => out.push(Capability::Fetch),
             "clipboard" => out.push(Capability::Clipboard),
             "files" => out.push(Capability::Files),
             "web" => out.push(Capability::Web),
             "windows" => out.push(Capability::Windows),
-            // The engine's: tools reach agents through Zeron's MCP server,
-            // a native server runs beside agents.
+            "scene3d" => out.push(Capability::Scene3d),
             "tools" | "native" => {}
             _ => {}
         }
@@ -279,12 +208,18 @@ mod tests {
             vec![
                 own("focus"),
                 Capability::Named("zeron.ui.add".into()),
-                Capability::Override(".session-row".into()),
+                Capability::OverrideElement(".session-row".into()),
                 Capability::Named("zeron.sidebar.filter".into()),
                 Capability::Named("zeron.sessions".into()),
                 Capability::Fetch,
             ]
         );
+    }
+
+    #[test]
+    fn a_plugin_draws_3d_only_with_its_permission() {
+        assert!(capabilities("x", &s(&["scene3d"]), &[], &[]).contains(&Capability::Scene3d));
+        assert!(!capabilities("x", &s(&["windows"]), &[], &[]).contains(&Capability::Scene3d));
     }
 
     #[test]
@@ -302,7 +237,7 @@ mod tests {
                 "@ds/button",
             ]),
         );
-        assert_eq!(got, vec![own("x"), Capability::Override("@app/screens/shell/sidebar".into())]);
+        assert_eq!(got, vec![own("x"), Capability::OverrideModule("@app/screens/shell/sidebar".into())]);
     }
 
     #[test]
@@ -312,15 +247,12 @@ mod tests {
             got,
             vec![
                 own("prs"),
-                Capability::Override(".plugin-tab.plugin-prs".into()),
-                Capability::Override(".plugin-page.plugin-prs".into()),
+                Capability::OverrideElement(".plugin-tab.plugin-prs".into()),
+                Capability::OverrideElement(".plugin-page.plugin-prs".into()),
             ]
         );
     }
 
-    /// R1 and R8: "ui.change" grants selectors of elements alone, never a
-    /// module (`@app/…`, a zgx module override), everything, or another
-    /// plugin's placeholders.
     #[test]
     fn change_grants_elements_never_modules_or_placeholders() {
         let got = capabilities(
@@ -337,8 +269,6 @@ mod tests {
                 ".plugin-tab.plugin-github",
                 ".plugin-page",
                 "#panel >> .plugin-unverified",
-                // (Holding what you decide with: refused only until zgx keeps
-                // private controls over a replaced ancestor, R8 (c).)
                 "#chat-composer",
                 "#shell >> #settings-page",
                 "shell",
@@ -353,12 +283,35 @@ mod tests {
             got,
             vec![
                 own("x"),
-                Capability::Override("#composer-toolbar".into()),
-                Capability::Override("hook:sidebar.sessions".into()),
-                Capability::Override("\"Send @ once\"".into()),
+                Capability::OverrideElement("#composer-toolbar".into()),
+                Capability::OverrideElement("hook:sidebar.sessions".into()),
+                Capability::OverrideElement("\"Send @ once\"".into()),
                 Capability::Named("zeron.sidebar.filter".into()),
             ]
         );
+    }
+
+    #[test]
+    fn change_and_replace_grant_apart() {
+        let got = capabilities(
+            "x",
+            &s(&["ui.change", "ui.replace", "panel.tabs", "pages.add"]),
+            &s(&["#composer-toolbar", "@app/screens/chat"]),
+            &s(&["@app/screens/chat", "#composer-toolbar"]),
+        );
+        assert!(got.contains(&Capability::OverrideElement("#composer-toolbar".into())));
+        assert!(got.contains(&Capability::OverrideModule("@app/screens/chat".into())));
+        assert!(!got.contains(&Capability::OverrideElement("@app/screens/chat".into())));
+        assert!(!got.contains(&Capability::OverrideModule("#composer-toolbar".into())));
+        assert!(!got.iter().any(|c| matches!(c, Capability::Override(_))));
+    }
+
+    #[test]
+    fn only_draft_reads_the_draft() {
+        let draft = Capability::Named("zeron.draft".into());
+        assert_eq!(capabilities("stash", &s(&["draft"]), &[], &[]), vec![own("stash"), draft.clone()]);
+        assert!(!capabilities("x", &s(&["compose"]), &[], &[]).contains(&draft));
+        assert!(SHARED_READ.contains(&("zeron.draft", Some("zeron.draft"))));
     }
 
     #[test]
@@ -367,11 +320,6 @@ mod tests {
         assert_eq!(got, vec![own("x")]);
     }
 
-    /// Allowing and claiming a plugin, and installing someone else's
-    /// template, are the consent windows' alone: no
-    /// other file in the app asks the engine to decide or sign, or names
-    /// the actions that do, so nothing the main window runs (plugins and
-    /// templates among it) can say yes on your behalf.
     #[test]
     fn only_the_consent_window_decides_or_signs() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -381,7 +329,6 @@ mod tests {
             for entry in std::fs::read_dir(&dir).unwrap().flatten() {
                 let path = entry.path();
                 if path.is_dir() {
-                    // (Not `.zgx/`: generated types, not the app's own code.)
                     if path.file_name().is_some_and(|n| n != ".zgx") {
                         stack.push(path);
                     }
@@ -395,7 +342,6 @@ mod tests {
                         | "consent_fixture.luau"
                         | "plugins_consent.test.luau"
                         | "grants.rs"
-                        // Installing someone else's template: its own window.
                         | "template_consent.rs"
                         | "template_consent.luau"
                         | "template_consent_fixture.luau"

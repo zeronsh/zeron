@@ -12,14 +12,12 @@ import argparse
 
 RATE = 48000
 MASTER = .55
-# Harmonics are quiet, harmonic and rapidly damped; no noise or metallic modes.
 COLORS = {
     'felt': [(1, 1, 1), (2, .075, .55), (3, .018, .35)],
     'warm': [(1, 1, 1), (2, .16, .60)],
     'clear': [(1, 1, 1), (2, .10, .55), (3, .035, .32)],
     'hollow': [(1, 1, 1), (3, .09, .40)],
 }
-# Clicks: onset, amplitude, width. Notes: onset, Hz, amplitude, decay, color.
 CUES = [
 ('01-send', 'Send accepted', 'One compact click with a tiny muted note.', .30,
  [( .009,.20,.00062)], [(.040,293.66,.036,.045,'felt')]),
@@ -109,7 +107,7 @@ if __name__=='__main__':
         frames,peak=render(cue)
         write(folder/(cue[0]+'.wav'),frames)
         if args.install_attention and cue[0] == '06-attention':
-            asset = Path(__file__).resolve().parents[1] / 'crates/ui/assets/sounds/attention.wav'
+            asset = Path(__file__).resolve().parents[1] / 'assets/sounds/attention.wav'
             write(asset, frames)
         manifest.append(dict(file=cue[0]+'.wav',name=cue[1],description=cue[2],duration=cue[3],
                              peak_dbfs=round(20*math.log10(peak),1)))

@@ -1,4 +1,3 @@
-//! CPAL streams: callbacks touch only preallocated lock-free rings and atomics.
 use crate::{AudioError, dsp::Resampler};
 use cpal::{
     FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
@@ -17,8 +16,6 @@ struct OutputSample {
     generation: u64,
     value: f32,
 }
-/// Open returns paused streams. Caller starts after explicit user action and
-/// eligibility; merely constructing preferences must never open a microphone.
 pub struct AudioIo {
     input: Stream,
     output: Stream,
@@ -233,7 +230,6 @@ where
                     for sample in frame {
                         *sample = T::from_sample(value);
                     }
-                    // Exactly what was sent to the device, including underrun silence.
                     if reference.push(value).is_err() {
                         failed.store(true, Ordering::Release);
                     }

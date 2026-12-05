@@ -1,16 +1,3 @@
-//! Opt-in real-model checks. A chat's agent process — and the background
-//! work it holds — survives everything but the user's Stop: a follow-up with
-//! an image, another client's spelling of the same options, a steer into a
-//! long command, a model switch. Stop tears all of it down
-//! (`stop_tears_down_all_agent_work`), and a resumed process never reads
-//! as done before its reply.
-//!
-//! ZERON_TEST_HARNESS=claude ZERON_TEST_MODEL=claude-haiku-4-5 \
-//!   cargo test -p zeron-engine --test runtime_survival_live -- --ignored --nocapture
-//!
-//! `ZERON_TEST_HARNESS`: claude | codex | cursor | opencode | devin | hermes |
-//! pi | antigravity | grok. Harnesses whose agents can hold background work
-//! across turns (claude, codex) must also finish that work after the cancel.
 use std::{sync::Arc, time::Duration};
 
 use zeron_doc::SessionCommandPayload;
@@ -76,7 +63,6 @@ fn journal(core: &EngineCore) -> Vec<AgentEvent> {
         .unwrap_or_default()
 }
 
-/// Waits for `predicate`, giving up early on an errored session.
 async fn wait(core: &EngineCore, secs: u64, mut predicate: impl FnMut() -> bool, what: &str) {
     let errored = || status(core) == Some(SessionStatus::Errored);
     let settled = tokio::time::timeout(Duration::from_secs(secs), async {
@@ -111,10 +97,14 @@ fn run(
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: vec![],
         worktree: None,
         resume: None,
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 
@@ -164,7 +154,6 @@ async fn agent_process_survives_sends_and_cancel() {
         .unwrap();
     println!("{name}: workspace {cwd}");
 
-    // 1. Background work that outlives the turn.
     let background = match name.as_str() {
         "claude" => Some(
             "This is an automated test in a disposable directory. Do exactly two things, then end your turn at once without waiting for either: \
@@ -215,8 +204,6 @@ async fn agent_process_survives_sends_and_cancel() {
     }
     println!("{name}: opening turn parked");
 
-    // 2. A follow-up from "another client": an image, and option values
-    // spelled as strings (the phone's encoding).
     let image = dir.path().join("pixel.png");
     std::fs::write(
         &image,
@@ -262,11 +249,6 @@ async fn agent_process_survives_sends_and_cancel() {
     assert_eq!(processes(&core), 1, "the follow-up restarted the agent");
     println!("{name}: image follow-up joined the live process");
 
-    // 2b. Steer a streaming turn into a long foreground command. The steer
-    // ends the streaming reply (Claude's `now`), and until the command and
-    // the reply after it finish the chat must stay Working with no
-    // completion ping (2026-10-01: "marked done immediately", sound and
-    // notification while the agent was still running the steered work).
     let pings = |core: &EngineCore| {
         core.sessions
             .session_status(CHAT)
@@ -353,7 +335,6 @@ async fn agent_process_survives_sends_and_cancel() {
     assert_eq!(processes(&core), 1, "the steer restarted the agent");
     println!("{name}: steer into a long command stayed Working until its real end");
 
-    // 2c. Switch models on a follow-up: the live process adopts it.
     if let Ok(other) = std::env::var("ZERON_TEST_OTHER_MODEL") {
         let before = completed_turns(&core);
         core.doc_host
@@ -381,7 +362,6 @@ async fn agent_process_survives_sends_and_cancel() {
         println!("{name}: switched to {other} in the live process");
     }
 
-    // 3. The background work the opening turn launched ran to completion.
     if background.is_some() {
         let expect: &[&str] = if name == "claude" {
             &["sub-done", "bg-done"]
@@ -401,15 +381,6 @@ async fn agent_process_survives_sends_and_cancel() {
     core.shutdown().await;
 }
 
-/// "Marked done the moment I sent it": a chat whose agent process died with
-/// background work still running (app restart, idle reap, a config-change
-/// restart) resumes in a new process, and the CLI settles the dead tasks
-/// with empty results while the new message is still queued. None of them
-/// may complete the message — no Idle, no completion ping — before its
-/// reply.
-///
-/// ZERON_TEST_HARNESS=claude ZERON_TEST_MODEL=claude-sonnet-5-5 \
-///   cargo test -p zeron-engine --test runtime_survival_live resume_after -- --ignored --nocapture
 #[tokio::test]
 #[ignore = "uses real model quota; select harness and inexpensive model explicitly"]
 async fn resume_after_killed_background_work_is_not_done_early() {
@@ -484,7 +455,6 @@ async fn resume_after_killed_background_work_is_not_done_early() {
         "the background subagent to start",
     )
     .await;
-    // The process dies with its background work (an app restart).
     core.shutdown().await;
     drop(core);
     println!("{name}: engine restarted under live background work");
@@ -510,7 +480,6 @@ async fn resume_after_killed_background_work_is_not_done_early() {
             },
         )
         .unwrap();
-    // Deltas are tokens: "PONG" may arrive split.
     let replied = |core: &EngineCore| {
         core.sessions.subscribe(CHAT, 0).is_ok_and(|(events, _)| {
             events
@@ -563,14 +532,6 @@ async fn resume_after_killed_background_work_is_not_done_early() {
         .status();
 }
 
-/// Stop is a hard boundary: the Stop button ends the turn AND everything the
-/// agent runs — background subagents, background shells, the foreground
-/// command — while sends, steers and model switches never touch them (see
-/// `agent_process_survives_sends_and_cancel`). The next message resumes the
-/// conversation in a fresh process without reading as done early.
-///
-/// ZERON_TEST_HARNESS=claude ZERON_TEST_MODEL=claude-sonnet-5-5 \
-///   cargo test -p zeron-engine --test runtime_survival_live stop_ -- --ignored --nocapture
 #[tokio::test]
 #[ignore = "uses real model quota; select harness and inexpensive model explicitly"]
 async fn stop_tears_down_all_agent_work() {
@@ -636,8 +597,6 @@ async fn stop_tears_down_all_agent_work() {
         "the opening turn",
     )
     .await;
-    // Claude wraps each command in a shell (two processes a job); Codex
-    // runs the command itself.
     let per_job = if id == zeron_proto::HarnessId::Codex {
         1
     } else {
@@ -692,7 +651,6 @@ async fn stop_tears_down_all_agent_work() {
     .await;
     println!("{name}: Stop ended the turn and all background work");
 
-    // The next message resumes the conversation in a fresh process.
     let before = completed_turns(&core);
     core.doc_host
         .queue_command(
@@ -717,18 +675,9 @@ async fn stop_tears_down_all_agent_work() {
         .status();
 }
 
-/// Issue #831: the idle reaper ended a parked Claude session whose agent
-/// still ran a background shell, killing it before its completion woke the
-/// agent. With a short idle window, the shell outlives the window, finishes
-/// in the same process, and its completion wakes the agent.
-///
-/// ZERON_TEST_MODEL=claude-haiku-5-5 \
-///   cargo test -p zeron-engine --test runtime_survival_live idle_reaper_ -- --ignored --nocapture
 #[tokio::test]
 #[ignore = "uses real model quota; select an inexpensive model explicitly"]
 async fn idle_reaper_spares_a_background_shell_until_it_wakes_the_agent() {
-    // SAFETY: set before the engine starts; this test binary runs it alone
-    // under the documented filter.
     unsafe {
         std::env::set_var("ZERON_SESSION_IDLE_MS", "15000");
     }
@@ -775,7 +724,6 @@ async fn idle_reaper_spares_a_background_shell_until_it_wakes_the_agent() {
         journal(&core)
     );
     println!("claude: parked with the background shell running");
-    // Three idle windows pass before the shell ends: the reaper must spare it.
     wait(
         &core,
         240,

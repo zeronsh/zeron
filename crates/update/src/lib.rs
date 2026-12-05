@@ -1,31 +1,3 @@
-//! zeron-update — release checking and self-update, shared by the engine (the
-//! background checker + `ApplyUpdate`), the CLI (`zeron update`), and the UI
-//! (its own report-only checker, the "Check for Updates…" menu item, the
-//! sidebar update strip, and the desktop install paths).
-//!
-//! Release layout (see `.github/workflows/release.yml` and `edge/src/install.sh`):
-//! artifacts live in the `comet-native-releases` R2 bucket, served pre-auth at
-//! `{edge}/releases/*`. `manifest.json` carries the latest version plus a
-//! sha256 per artifact; `latest.txt` (version only) remains as the fallback for
-//! releases published before the manifest existed.
-//!
-//! Install kinds and their update paths:
-//! - **Managed** (`~/.zeron/app/<ver>` + `current` symlink — the curl|sh
-//!   installer and the Linux tarball's `install.sh`): download the headless
-//!   tarball into a new versioned dir, flip the symlink, then restart the
-//!   service (daemon) or relaunch (desktop). Same flow the installer script
-//!   performs, natively.
-//! - **MacApp** (running out of an app bundle): download the app tarball, swap the
-//!   bundle directory, relaunch. Driven by the UI.
-//! - **WindowsPortable** (the Windows installer or portable zip — both carry
-//!   `zeron-update.json`): swap the executable in place. Driven by the UI.
-//! - **Unmanaged** (source builds, hand-copied binaries): report only — the
-//!   UI's advisory strip links to [`RELEASES_PAGE`].
-//!
-//! Desktop installs download as soon as a release is seen and install either
-//! on "Restart to update" or when the app next quits, so an app nobody
-//! restarts deliberately still lands on the new version at its next launch.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -44,80 +16,57 @@ pub mod windows;
 
 pub mod channel;
 pub mod desktop;
+pub mod transaction;
 pub use channel::Channel;
+pub use transaction::{UpdateReport, UpdateState};
 
-/// The version compiled into this binary (the workspace version).
 pub const fn current_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    match option_env!("ZERON_ENGINE_VERSION") {
+        Some(version) => version,
+        None => env!("CARGO_PKG_VERSION"),
+    }
 }
 
 static APP_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// The app's own version when it isn't this crate's: a beta interface built
-/// apart from the workspace (`0.2.136-beta.1`). Set once, before the desktop
-/// checker starts.
+static APP_FOLLOWS_CHANNELS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_app_follows_channels() {
+    APP_FOLLOWS_CHANNELS.store(true, Ordering::SeqCst);
+}
+
 pub fn set_app_version(version: &str) {
     let _ = APP_VERSION.set(version.trim().to_owned());
 }
 
-/// The version the desktop app compares releases with: [`set_app_version`]'s,
-/// or [`current_version`].
 pub fn app_version() -> &'static str {
     APP_VERSION.get().map(String::as_str).unwrap_or(current_version())
 }
 
-/// Successful checks repeat this often. The feed is a sub-kilobyte,
-/// edge-cached document, so hourly polling is free and bounds how long a
-/// long-running app can sit on a stale release.
 const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
-/// Failed checks (offline boot, captive portal, transient edge error) back off
-/// through these delays, then stay at the last one.
 const CHECK_RETRY: [Duration; 4] = [
     Duration::from_secs(60),
     Duration::from_secs(5 * 60),
     Duration::from_secs(15 * 60),
     Duration::from_secs(30 * 60),
 ];
-/// Check deadlines are wall-clock times: a monotonic sleep stops counting
-/// while the machine sleeps, so a laptop closed overnight used to push its
-/// next check out by the whole night. The loop re-reads the clock this often.
 const SCHEDULE_TICK: Duration = Duration::from_secs(60);
-/// The engine's first check waits out engine boot (room joins, doc re-sync).
 const ENGINE_INITIAL_DELAY: Duration = Duration::from_secs(20);
-/// The desktop checker only needs the window on screen first.
 const DESKTOP_INITIAL_DELAY: Duration = Duration::from_secs(2);
-/// While an auto-apply is deferred behind active sessions, re-probe idleness
-/// this often.
 const IDLE_RECHECK: Duration = Duration::from_secs(5 * 60);
-/// A staged binary must answer `--version` within this window.
 const STAGED_VERSION_TIMEOUT: Duration = Duration::from_secs(30);
-/// Release metadata is tiny. Bound both its buffered size and total transfer
-/// time so a compromised or misconfigured public feed cannot hold a checker
-/// forever or make every local install buffer an unbounded response.
 const RELEASE_METADATA_MAX_BYTES: usize = 1024 * 1024;
 const RELEASE_METADATA_TIMEOUT: Duration = Duration::from_secs(60);
 
-// ---------------------------------------------------------------------------
-// Release metadata
-// ---------------------------------------------------------------------------
-
-/// `{edge}/releases/manifest.json` — written by the release workflow.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: String,
-    /// Artifact file name → metadata. Empty for pre-manifest releases resolved
-    /// via `latest.txt` — downloads then skip checksum verification (with a log).
     #[serde(default)]
     pub files: BTreeMap<String, FileMeta>,
-    /// The engine inside the release's app, when it isn't `version`'s own (a
-    /// beta app carries the stable engine).
     #[serde(default, rename = "engineVersion", skip_serializing_if = "Option::is_none")]
     pub engine_version: Option<String>,
-    /// The oldest macOS the release's app runs on, when it's newer than the
-    /// stable app's (beta: [`channel::BETA_MINIMUM_MACOS`]).
     #[serde(default, rename = "minimumMacOS", skip_serializing_if = "Option::is_none")]
     pub minimum_macos: Option<String>,
-    /// The channel this manifest was fetched from: where its files are.
     #[serde(skip)]
     pub channel: Channel,
 }
@@ -128,8 +77,6 @@ pub struct FileMeta {
     pub sha256: Option<String>,
 }
 
-/// Artifact-name platform pair matching the packaging scripts. Unsupported
-/// updater targets retain their real OS name rather than impersonating Linux.
 pub fn platform_key() -> (&'static str, &'static str) {
     let os = std::env::consts::OS;
     let arch = match (os, std::env::consts::ARCH) {
@@ -163,20 +110,23 @@ fn require_mac_app_update_platform() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `zeron-<ver>-<os>-<arch>.tar.gz` — the headless/CLI tarball (Linux CI builds).
 pub fn headless_artifact(version: &str) -> String {
     let (os, arch) = platform_key();
     format!("zeron-{version}-{os}-{arch}.tar.gz")
 }
 
-/// `zeron-<ver>-macos-<arch>-app.tar.gz` — the macOS app update payload.
+pub fn managed_dir(version: &str) -> String {
+    match Channel::of_version(version) {
+        Channel::Beta => format!("beta-{version}"),
+        Channel::Stable => version.to_owned(),
+    }
+}
+
 pub fn mac_app_artifact(version: &str) -> String {
     let (_, arch) = platform_key();
     format!("zeron-{version}-macos-{arch}-app.tar.gz")
 }
 
-/// A release version: dotted numbers and, for a prerelease, its semver
-/// identifiers (`0.2.136-beta.2` → `[0, 2, 136]`, `["beta", "2"]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Version {
     core: Vec<u64>,
@@ -185,7 +135,6 @@ struct Version {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum PreId {
-    // Numeric identifiers sort below alphanumeric ones (semver 11.4.3).
     Num(u64),
     Text(String),
 }
@@ -195,11 +144,9 @@ impl Ord for Version {
         use std::cmp::Ordering;
         self.core.cmp(&other.core).then_with(|| {
             match (self.pre.is_empty(), other.pre.is_empty()) {
-                // A release outranks its prereleases.
                 (true, true) => Ordering::Equal,
                 (true, false) => Ordering::Greater,
                 (false, true) => Ordering::Less,
-                // Identifier by identifier; a shorter prefix is lower.
                 (false, false) => self.pre.cmp(&other.pre),
             }
         })
@@ -212,8 +159,6 @@ impl PartialOrd for Version {
     }
 }
 
-/// Dotted numbers with an optional leading `v` and an optional `-prerelease`
-/// (`0.2.136-beta.1`). Build metadata (`+…`) and anything else is rejected.
 fn parse_version(v: &str) -> Option<Version> {
     let v = v.trim().trim_start_matches('v');
     let (core, pre) = match v.split_once('-') {
@@ -245,10 +190,6 @@ fn parse_version(v: &str) -> Option<Version> {
     Some(Version { core, pre })
 }
 
-/// Strictly-newer compare (`0.1.10` > `0.1.9` > `0.1`), semver's for
-/// prereleases: `0.2.135` < `0.2.136-beta.1` < `0.2.136-beta.2` < `0.2.136`.
-/// Unparseable versions never count as newer — a garbage `latest.txt` must not
-/// trigger an update loop.
 pub fn version_newer(latest: &str, current: &str) -> bool {
     match (parse_version(latest), parse_version(current)) {
         (Some(l), Some(c)) => l > c,
@@ -256,18 +197,11 @@ pub fn version_newer(latest: &str, current: &str) -> bool {
     }
 }
 
-/// What a release means for the build that's running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Offer {
-    /// Nothing to install.
     Current,
-    /// A newer release on the build's own channel (or a newer beta for a
-    /// stable build that chose beta).
     Newer,
-    /// The chosen channel's release replaces this build of the other
-    /// channel even though it isn't newer: leaving beta for stable.
     Switch,
-    /// Not installable here, and why (in words for the person).
     Held(String),
 }
 
@@ -277,16 +211,6 @@ impl Offer {
     }
 }
 
-/// What `manifest` (the `selected` channel's) offers a build of `running`
-/// whose bundle carries the engine `running_engine`, on macOS `macos`.
-///
-/// - Its channel's release installs when newer.
-/// - Choosing beta on a stable build installs a beta only when it's newer:
-///   a stable that moved past the last beta waits for the next one.
-/// - Choosing stable on a beta build installs stable even when older, unless
-///   stable's engine is older than the one the beta brought (it would run on
-///   data a newer engine wrote): then it waits until stable catches up.
-/// - A release needing a newer macOS than this one is held.
 pub fn offer(
     manifest: &Manifest,
     running: &str,
@@ -294,11 +218,23 @@ pub fn offer(
     running_engine: Option<&str>,
     macos: Option<&str>,
 ) -> Offer {
+    offer_given(manifest, running, selected, running_engine, macos, channel::stable_on_record())
+}
+
+fn offer_given(
+    manifest: &Manifest,
+    running: &str,
+    selected: Channel,
+    running_engine: Option<&str>,
+    macos: Option<&str>,
+    stable_chosen: bool,
+) -> Offer {
     let latest = manifest.version.as_str();
     if parse_version(latest).is_none() || latest.trim() == running.trim() {
         return Offer::Current;
     }
-    let leaving_beta = Channel::of_version(running) == Channel::Beta && selected == Channel::Stable;
+    let leaving_beta =
+        Channel::of_version(running) == Channel::Beta && selected == Channel::Stable && stable_chosen;
     if !leaving_beta && !version_newer(latest, running) {
         return Offer::Current;
     }
@@ -327,13 +263,10 @@ pub fn offer(
     }
 }
 
-/// Fetch the newest release metadata: `manifest.json`, falling back to
-/// `latest.txt` (version only, no checksums) for pre-manifest releases.
 pub async fn fetch_latest(edge_url: &str) -> anyhow::Result<Manifest> {
     fetch_latest_on(edge_url, channel::selected()).await
 }
 
-/// [`fetch_latest`] from `channel`'s feed.
 pub async fn fetch_latest_on(edge_url: &str, channel: Channel) -> anyhow::Result<Manifest> {
     let mut manifest = fetch_latest_from(&channel.base(&release_base(edge_url)?)).await?;
     manifest.channel = channel;
@@ -407,9 +340,6 @@ async fn fetch_release_metadata_with_limits(
     let request = async {
         let response = client
             .get(url)
-            // Intermediaries must revalidate: the edge already bounds its own
-            // cache to a minute, and a proxy holding an old manifest for
-            // longer is exactly the "prompt appears late" failure.
             .header(reqwest::header::CACHE_CONTROL, "no-cache")
             .send()
             .await
@@ -451,8 +381,6 @@ fn http_client() -> anyhow::Result<reqwest::Client> {
 fn http_client_with_timeouts(connect: Duration, read: Duration) -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(connect)
-        // Inactivity timeout, not a total download cap: slow progressing
-        // updates remain viable on constrained links.
         .read_timeout(read)
         .user_agent(concat!("zeron/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -472,8 +400,10 @@ fn http_client_with_timeouts(connect: Duration, read: Duration) -> anyhow::Resul
 
 fn validate_release_override(value: &str) -> anyhow::Result<String> {
     let url = reqwest::Url::parse(value.trim()).context("invalid update feed URL")?;
+    let local_test_feed =
+        cfg!(debug_assertions) && url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
     anyhow::ensure!(
-        url.scheme() == "https" && url.host_str().is_some(),
+        local_test_feed || (url.scheme() == "https" && url.host_str().is_some()),
         "update feed must use HTTPS"
     );
     anyhow::ensure!(
@@ -486,13 +416,8 @@ fn validate_release_override(value: &str) -> anyhow::Result<String> {
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
-/// The project's GitHub releases page — the advisory update strip opens this
-/// for unmanaged installs (source builds, hand-copied binaries), where no
-/// updater flow exists to drive.
 pub const RELEASES_PAGE: &str = "https://github.com/zeronsh/zeron/releases";
 
-/// The newest release's page — the download destination offered when this
-/// installation cannot replace itself.
 pub const LATEST_RELEASE_PAGE: &str = "https://github.com/zeronsh/zeron/releases/latest";
 
 fn release_base(edge_url: &str) -> anyhow::Result<String> {
@@ -508,36 +433,19 @@ fn release_base(edge_url: &str) -> anyhow::Result<String> {
     Ok(format!("{}/releases", edge_url.trim_end_matches('/')))
 }
 
-// ---------------------------------------------------------------------------
-// Install-kind detection
-// ---------------------------------------------------------------------------
-
-/// How this binary was installed — decides the update path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallKind {
-    /// `~/.zeron/app/<ver>/zeron` behind the `current` symlink
-    /// (curl|sh installer, the Linux tarball's `install.sh`, or a previous
-    /// `zeron update`).
     Managed { app_root: PathBuf },
-    /// Running out of a macOS `.app` bundle.
     MacApp { bundle: PathBuf },
-    /// Windows installer or portable package with an explicit update-feed
-    /// configuration.
     #[cfg(windows)]
     WindowsPortable { directory: PathBuf },
-    /// Source build or hand-copied binary — updates are report-only.
     Unmanaged,
 }
 
-/// Why an installation that normally updates itself cannot right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateBlocker {
-    /// macOS App Translocation ran the app from a randomized read-only path
-    /// (launched from Downloads or a disk image without being moved first).
     Translocated,
-    /// Running straight from the mounted disk image.
     DiskImage,
-    /// The directory holding the installation is not writable by this user.
     NotWritable(PathBuf),
 }
 
@@ -558,12 +466,9 @@ impl std::fmt::Display for UpdateBlocker {
 }
 
 impl InstallKind {
-    /// Whether the desktop app downloads and installs updates itself.
     pub fn supports_desktop_update(&self) -> bool {
         match self {
             Self::MacApp { .. } => true,
-            // The desktop path relaunches a GUI binary; on Linux that binary
-            // is the managed install itself.
             Self::Managed { .. } => cfg!(target_os = "linux"),
             #[cfg(windows)]
             Self::WindowsPortable { .. } => true,
@@ -571,9 +476,18 @@ impl InstallKind {
         }
     }
 
-    /// Why this installation cannot replace itself, when it can't. Checked
-    /// before downloading so the UI can explain the fix instead of failing
-    /// after a wasted download with a raw rename error.
+    pub fn follows_channels(&self) -> bool {
+        match self {
+            Self::MacApp { .. } => true,
+            Self::Unmanaged => false,
+            _ => {
+                self.supports_desktop_update()
+                    && (APP_FOLLOWS_CHANNELS.load(Ordering::SeqCst)
+                        || Channel::of_version(app_version()) == Channel::Beta)
+            }
+        }
+    }
+
     pub fn desktop_update_blocker(&self) -> Option<UpdateBlocker> {
         match self {
             Self::MacApp { bundle } => mac_bundle_blocker(bundle, dir_writable),
@@ -607,16 +521,19 @@ impl InstallKind {
         }
     }
 
-    /// Install a staged update. With `relaunch`, the new version starts once
-    /// this process exits ("Restart to update"); without it the update takes
-    /// effect at the next launch ("install on quit"). Either way the caller
-    /// must quit after this succeeds.
     pub fn apply_desktop(&self, staged: &Path, relaunch: bool) -> anyhow::Result<()> {
+        if channel::data_dir()
+            .and_then(transaction::read)
+            .is_some_and(|update| update.in_progress())
+        {
+            bail!("An update is already in progress on this device.");
+        }
         match self {
             Self::MacApp { bundle } => {
                 apply_mac_app(staged, bundle)?;
-                // The swap copied the staged bundle; the cache is spent.
-                if let Some(version_dir) = staged.parent() {
+                if let Some(version_dir) = staged.parent()
+                    && !process_runs_from(version_dir)
+                {
                     let _ = std::fs::remove_dir_all(version_dir);
                 }
                 if relaunch {
@@ -625,11 +542,11 @@ impl InstallKind {
                 Ok(())
             }
             Self::Managed { app_root } if self.supports_desktop_update() => {
-                let version = staged
+                let dir = staged
                     .file_name()
                     .and_then(|name| name.to_str())
                     .context("staged install has no version directory")?;
-                apply_headless(app_root, version)?;
+                apply_headless(app_root, dir.strip_prefix("beta-").unwrap_or(dir))?;
                 if relaunch {
                     let binary = app_root.join("current").join("zeron");
                     relaunch_after_exit(&binary, Path::new(""));
@@ -660,8 +577,6 @@ fn mac_bundle_blocker(bundle: &Path, writable: impl Fn(&Path) -> bool) -> Option
     Some(UpdateBlocker::NotWritable(parent.to_path_buf()))
 }
 
-/// Probe by creating (and removing) a file: permission bits alone miss
-/// read-only mounts, ACLs, and sandboxed locations.
 fn dir_writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".zeron-write-probe-{}", std::process::id()));
     match std::fs::OpenOptions::new()
@@ -674,7 +589,6 @@ fn dir_writable(dir: &Path) -> bool {
             let _ = std::fs::remove_file(&probe);
             true
         }
-        // A leftover probe from a crashed run still proves writability.
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             let _ = std::fs::remove_file(&probe);
             true
@@ -683,13 +597,143 @@ fn dir_writable(dir: &Path) -> bool {
     }
 }
 
-/// Where this process was installed from, resolved once: an update moves
-/// the running image aside (Windows renames it to `zeron.exe.old`), and a
-/// long-running engine must still recognise the installation it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InstallMethod {
+    LinuxService,
+    LinuxApp,
+    StartedByHand,
+    MacApp,
+    WindowsApp,
+    Unmanaged,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateAbility {
+    pub install: InstallMethod,
+    pub can_apply_remotely: bool,
+    pub cannot_apply_reason: Option<String>,
+    pub manual_command: Option<String>,
+}
+
+const LINUX_INSTALL_COMMAND: &str = "curl -fsSL https://zeron.sh/install.sh | sh";
+
+impl UpdateAbility {
+    fn refused(
+        install: InstallMethod,
+        reason: impl Into<String>,
+        manual_command: Option<&str>,
+    ) -> Self {
+        Self {
+            install,
+            can_apply_remotely: false,
+            cannot_apply_reason: Some(reason.into()),
+            manual_command: manual_command.map(str::to_owned),
+        }
+    }
+
+    fn decide(
+        kind: &InstallKind,
+        os: &str,
+        supervised: bool,
+        systemd: bool,
+        blocker: Option<UpdateBlocker>,
+    ) -> Self {
+        match kind {
+            InstallKind::Managed { .. } if os != "linux" => Self::refused(
+                InstallMethod::Unmanaged,
+                "Zeron on a Mac updates through the Zeron app. Install the app on this Mac.",
+                None,
+            ),
+            InstallKind::Managed { .. } if !supervised => Self::refused(
+                InstallMethod::StartedByHand,
+                "Zeron was started by hand on this device, so nothing would start it again \
+                 after an update. Update it on the device, then start it again.",
+                Some("zeron update"),
+            ),
+            InstallKind::Managed { .. } => {
+                let install = if systemd {
+                    InstallMethod::LinuxService
+                } else {
+                    InstallMethod::LinuxApp
+                };
+                match blocker {
+                    Some(blocker) => Self::refused(install, blocker.to_string(), None),
+                    None => Self {
+                        install,
+                        can_apply_remotely: true,
+                        cannot_apply_reason: None,
+                        manual_command: None,
+                    },
+                }
+            }
+            InstallKind::MacApp { .. } => Self::desktop(
+                InstallMethod::MacApp,
+                "This Zeron wasn't started by the app, so nothing would bring it back after an \
+                 update. Update it from the Zeron app on that Mac.",
+                supervised,
+                blocker,
+            ),
+            #[cfg(windows)]
+            InstallKind::WindowsPortable { .. } => Self::desktop(
+                InstallMethod::WindowsApp,
+                "This Zeron wasn't started by the app, so nothing would bring it back after an \
+                 update. Update it from the Zeron app on that PC.",
+                supervised,
+                blocker,
+            ),
+            InstallKind::Unmanaged => Self::refused(
+                InstallMethod::Unmanaged,
+                "This copy of Zeron wasn't installed by the installer, so it can't replace itself.",
+                (os == "linux").then_some(LINUX_INSTALL_COMMAND),
+            ),
+        }
+    }
+
+    fn desktop(
+        install: InstallMethod,
+        unsupervised: &str,
+        supervised: bool,
+        blocker: Option<UpdateBlocker>,
+    ) -> Self {
+        match blocker {
+            _ if !supervised => Self::refused(install, unsupervised, None),
+            Some(blocker) => Self::refused(install, blocker.to_string(), None),
+            None => Self {
+                install,
+                can_apply_remotely: true,
+                cannot_apply_reason: None,
+                manual_command: None,
+            },
+        }
+    }
+
+    pub fn current() -> Self {
+        let kind = detect_install();
+        Self::decide(
+            &kind,
+            std::env::consts::OS,
+            running_as_installed_service(),
+            MANAGED_RESTART.get().is_none(),
+            kind.desktop_update_blocker(),
+        )
+    }
+}
+
+pub const INSTALLED_AT_ENV: &str = "ZERON_INSTALLED_AT";
+
 pub fn detect_install() -> InstallKind {
     static INSTALL: std::sync::OnceLock<InstallKind> = std::sync::OnceLock::new();
     INSTALL
         .get_or_init(|| {
+            if let Some(installed) = std::env::var_os(INSTALLED_AT_ENV).map(PathBuf::from) {
+                #[cfg(windows)]
+                return InstallKind::WindowsPortable { directory: installed };
+                #[cfg(not(windows))]
+                return InstallKind::MacApp { bundle: installed };
+            }
             let Ok(exe) = std::env::current_exe() else {
                 return InstallKind::Unmanaged;
             };
@@ -705,18 +749,15 @@ fn detect_install_from(exe: &Path, home: Option<&Path>) -> InstallKind {
 
 fn detect_install_from_for_os(exe: &Path, home: Option<&Path>, os: &str) -> InstallKind {
     #[cfg(windows)]
-    if os == "windows" && windows::is_managed(exe) {
-        return InstallKind::WindowsPortable {
-            directory: exe.parent().unwrap().to_owned(),
-        };
+    if os == "windows"
+        && let Some(directory) = windows::managed_directory(exe)
+    {
+        return InstallKind::WindowsPortable { directory };
     }
-    // Never interpret a coincidental Windows `%HOME%\.zeron\app` layout as
-    // the Unix symlink-managed installation.
     if !managed_updates_supported(os) {
         return InstallKind::Unmanaged;
     }
     if let Some(home) = home {
-        // `current_exe` resolves the `current` symlink to the versioned dir.
         let app_root = home.join(".zeron").join("app");
         if exe.starts_with(&app_root) {
             return InstallKind::Managed { app_root };
@@ -734,10 +775,6 @@ fn detect_install_from_for_os(exe: &Path, home: Option<&Path>, os: &str) -> Inst
     InstallKind::Unmanaged
 }
 
-/// The version currently installed on disk for `kind`, read without executing
-/// anything. A long-running process compares it with its own version to notice
-/// that something else (the desktop app, `zeron update`, a re-run installer)
-/// has already replaced its binary.
 pub fn installed_version(kind: &InstallKind) -> Option<String> {
     let version = match kind {
         InstallKind::Managed { app_root } => std::fs::read_link(app_root.join("current"))
@@ -753,19 +790,16 @@ pub fn installed_version(kind: &InstallKind) -> Option<String> {
     parse_version(&version).map(|_| version)
 }
 
-/// The engine a macOS app bundle carries: its Info.plist's `ZeronEngineVersion`
-/// (packaging writes it; a beta app's engine is stable's, older than the app),
-/// else `CFBundleShortVersionString` (bundles from before the key, whose
-/// engine was always the app's own version). An engine compares this with
-/// its own to restart into a newer one; comparing the app's version would
-/// restart a beta's engine forever.
 pub fn bundle_engine_version(bundle: &Path) -> Option<String> {
     let plist = std::fs::read_to_string(bundle.join("Contents/Info.plist")).ok()?;
     plist_string(&plist, "ZeronEngineVersion").or_else(|| plist_string(&plist, "CFBundleShortVersionString"))
 }
 
-/// A string value from an XML property list (the packaging template;
-/// codesign leaves the format alone).
+pub fn bundle_app_version(bundle: &Path) -> Option<String> {
+    let plist = std::fs::read_to_string(bundle.join("Contents/Info.plist")).ok()?;
+    plist_string(&plist, "ZeronVersion").or_else(|| plist_string(&plist, "CFBundleShortVersionString"))
+}
+
 fn plist_string(plist: &str, key: &str) -> Option<String> {
     let after_key = plist.split(&format!("<key>{key}</key>")).nth(1)?;
     let value = after_key.trim_start().strip_prefix("<string>")?;
@@ -773,21 +807,22 @@ fn plist_string(plist: &str, key: &str) -> Option<String> {
     Some(value[..end].trim().to_owned()).filter(|v| !v.is_empty())
 }
 
-// ---------------------------------------------------------------------------
-// Download + verify
-// ---------------------------------------------------------------------------
-
-/// Stream `{edge}/releases/<file>` to `dest`, verifying the manifest sha256 when
-/// present. Writes through a `.partial` sidecar so an interrupted download never
-/// leaves a plausible-looking artifact behind.
 pub async fn download_release_file(
     edge_url: &str,
     manifest: &Manifest,
     file: &str,
     dest: &Path,
 ) -> anyhow::Result<()> {
-    // From the feed the manifest came from: a beta's files are beta's.
-    let url = format!("{}/{file}", manifest.channel.base(&release_base(edge_url)?));
+    download_release_file_from(&manifest.channel.base(&release_base(edge_url)?), manifest, file, dest).await
+}
+
+pub(crate) async fn download_release_file_from(
+    base: &str,
+    manifest: &Manifest,
+    file: &str,
+    dest: &Path,
+) -> anyhow::Result<()> {
+    let url = format!("{base}/{file}");
     let expected = manifest.files.get(file).and_then(|m| m.sha256.as_deref());
     if expected.is_none() {
         tracing::warn!(
@@ -844,9 +879,6 @@ fn run(program: &str, args: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Run a freshly unpacked binary's `--version` before it can replace anything:
-/// proves the payload is complete, executable on this machine, and the release
-/// the manifest promised.
 async fn verify_staged_binary(binary: &Path, version: &str) -> anyhow::Result<()> {
     let output = tokio::time::timeout(
         STAGED_VERSION_TIMEOUT,
@@ -868,25 +900,27 @@ async fn verify_staged_binary(binary: &Path, version: &str) -> anyhow::Result<()
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Managed (symlink) installs — the daemon/VPS path and Linux desktop
-// ---------------------------------------------------------------------------
-
-/// Download + unpack the headless tarball into `app_root/<ver>` (idempotent —
-/// an already-staged version is reused). Returns the versioned dir.
 pub async fn stage_headless(
     edge_url: &str,
     manifest: &Manifest,
     app_root: &Path,
 ) -> anyhow::Result<PathBuf> {
-    // Reject unsupported targets before creating a stage or making a request.
+    stage_headless_on(edge_url, manifest, app_root, on_cloud()).await
+}
+
+async fn stage_headless_on(
+    edge_url: &str,
+    manifest: &Manifest,
+    app_root: &Path,
+    cloud: bool,
+) -> anyhow::Result<PathBuf> {
     require_managed_update_platform()?;
     let version = &manifest.version;
     anyhow::ensure!(
         parse_version(version).is_some(),
         "invalid release version {version:?}"
     );
-    let dest = app_root.join(version);
+    let dest = app_root.join(managed_dir(version));
     if dest.join("zeron").exists() {
         return Ok(dest);
     }
@@ -899,8 +933,6 @@ pub async fn stage_headless(
         download_release_file(edge_url, manifest, &file, &tarball).await?;
         let unpacked = stage.join("unpacked");
         std::fs::create_dir_all(&unpacked)?;
-        // Tarball root is the versioned stage dir (see scripts/package-linux.sh);
-        // strip it exactly as install.sh does.
         run(
             "tar",
             &[
@@ -915,9 +947,11 @@ pub async fn stage_headless(
             bail!("tarball {file} did not contain a zeron binary");
         }
         verify_staged_binary(&unpacked.join("zeron"), version).await?;
+        if cloud {
+            strip_cloud_unused(&unpacked);
+        }
         match std::fs::rename(&unpacked, &dest) {
             Ok(()) => {}
-            // Lost a race with another stager — the staged copy is equivalent.
             Err(_) if dest.join("zeron").exists() => {}
             Err(err) => {
                 return Err(err).with_context(|| format!("moving {} into place", dest.display()));
@@ -930,12 +964,10 @@ pub async fn stage_headless(
     result
 }
 
-/// Atomically repoint `app_root/current` at `app_root/<ver>` (symlink to a temp
-/// name, then rename over — never a window with no `current`).
 pub fn apply_headless(app_root: &Path, version: &str) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
-        let target = app_root.join(version);
+        let target = app_root.join(managed_dir(version));
         if !target.join("zeron").exists() {
             bail!("{} is not a staged install", target.display());
         }
@@ -953,15 +985,160 @@ pub fn apply_headless(app_root: &Path, version: &str) -> anyhow::Result<()> {
     }
 }
 
+pub fn older_versions_kept() -> usize {
+    older_versions_kept_on(std::env::var("ZERON_DEVICE_PLATFORM").ok().as_deref())
+}
+
+fn older_versions_kept_on(platform: Option<&str>) -> usize {
+    if on_cloud_platform(platform) { 0 } else { 1 }
+}
+
+fn on_cloud_platform(platform: Option<&str>) -> bool {
+    platform == Some("cloud")
+}
+
+fn on_cloud() -> bool {
+    on_cloud_platform(std::env::var("ZERON_DEVICE_PLATFORM").ok().as_deref())
+}
+
+pub const CLOUD_UNUSED_FILES: &[&str] = &[];
+
+pub fn strip_cloud_unused(dir: &Path) {
+    for name in CLOUD_UNUSED_FILES {
+        let path = dir.join(name);
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+            && let Err(err) = std::fs::remove_file(&path)
+        {
+            tracing::warn!(path = %path.display(), error = %err, "couldn't remove an unused release file");
+        }
+    }
+}
+
+pub fn strip_cloud_unused_installed(app_root: &Path) {
+    if on_cloud() {
+        strip_unused_from_versions(app_root);
+    }
+}
+
+fn strip_unused_from_versions(app_root: &Path) {
+    let Ok(entries) = std::fs::read_dir(app_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let named_like_a_version =
+            entry.file_name().to_str().is_some_and(|name| parse_version(name).is_some());
+        if named_like_a_version && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            strip_cloud_unused(&entry.path());
+        }
+    }
+}
+
+pub fn prune_installed_versions(
+    app_root: &Path,
+    older_kept: usize,
+    abandoned: Option<&str>,
+) -> Vec<String> {
+    let Some(current) = std::fs::read_link(app_root.join("current"))
+        .ok()
+        .and_then(|target| Some(target.file_name()?.to_str()?.to_owned()))
+        .filter(|name| app_root.join(name).join("zeron").is_file())
+    else {
+        return Vec::new();
+    };
+    let Some(current_version) = parse_version(&current) else {
+        return Vec::new();
+    };
+    let running = std::env::current_exe()
+        .ok()
+        .map(|exe| std::fs::canonicalize(&exe).unwrap_or(exe))
+        .and_then(|exe| Some(exe.parent()?.file_name()?.to_str()?.to_owned()));
+    let Ok(entries) = std::fs::read_dir(app_root) else {
+        return Vec::new();
+    };
+    let mut older = Vec::new();
+    let mut doomed = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if let Some(rest) = name.strip_prefix(".stage-") {
+            if stage_is_abandoned(rest) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+            continue;
+        }
+        if name == current || running.as_deref() == Some(name.as_str()) {
+            continue;
+        }
+        let Some(version) = parse_version(&name) else {
+            continue;
+        };
+        if abandoned == Some(name.as_str()) {
+            doomed.push(name);
+        } else if version < current_version {
+            older.push((version, name));
+        }
+    }
+    older.sort_by(|a, b| b.0.cmp(&a.0));
+    doomed.extend(older.into_iter().skip(older_kept).map(|(_, name)| name));
+    doomed.retain(|name| {
+        let dir = app_root.join(name);
+        !process_runs_from(&dir) && std::fs::remove_dir_all(dir).is_ok()
+    });
+    if !doomed.is_empty() {
+        let _ = std::fs::File::open(app_root).and_then(|dir| dir.sync_all());
+        tracing::info!(removed = ?doomed, %current, "removed engine versions no longer needed");
+    }
+    doomed
+}
+
+fn stage_is_abandoned(rest: &str) -> bool {
+    let Some(pid) = rest.rsplit_once('-').and_then(|(_, pid)| pid.parse::<u32>().ok()) else {
+        return false;
+    };
+    if pid == std::process::id() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        !Path::new("/proc").join(pid.to_string()).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+type BeforeRestart = std::sync::Arc<dyn Fn() + Send + Sync>;
+static BEFORE_RESTART: std::sync::Mutex<Option<BeforeRestart>> = std::sync::Mutex::new(None);
+
+pub fn set_before_restart(prepare: impl Fn() + Send + Sync + 'static) {
+    *BEFORE_RESTART.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(std::sync::Arc::new(prepare));
+}
+
+#[doc(hidden)]
+pub fn run_before_restart() {
+    before_restart();
+}
+
+fn before_restart() {
+    let prepare = BEFORE_RESTART
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(prepare) = prepare {
+        prepare();
+    }
+}
+
 type ManagedRestart = Box<dyn Fn() -> anyhow::Result<()> + Send + Sync>;
 
 static MANAGED_RESTART: std::sync::OnceLock<ManagedRestart> = std::sync::OnceLock::new();
 
-/// This process is the desktop app's background engine, which no service
-/// manager supervises: `restart` relaunches it (the replacement waits for
-/// this one to let go of the data directory) and stops this one. With it set,
-/// [`Updater::restart_when_superseded`] restarts into a newer installed
-/// version once nothing is running, exactly as for an installed service.
 pub fn set_managed_restart(restart: impl Fn() -> anyhow::Result<()> + Send + Sync + 'static) {
     let _ = MANAGED_RESTART.set(Box::new(restart));
 }
@@ -969,9 +1146,6 @@ pub fn set_managed_restart(restart: impl Fn() -> anyhow::Result<()> + Send + Syn
 type ManagedRestartReady = Box<dyn Fn() -> bool + Send + Sync>;
 static MANAGED_RESTART_READY: std::sync::OnceLock<ManagedRestartReady> = std::sync::OnceLock::new();
 
-/// When the background engine may restart into a newer installed version,
-/// on top of nothing running (e.g. only while the app that starts it runs).
-/// Checked on every pass, so a restart it holds back happens on a later one.
 pub fn set_managed_restart_ready(ready: impl Fn() -> bool + Send + Sync + 'static) {
     let _ = MANAGED_RESTART_READY.set(Box::new(ready));
 }
@@ -980,10 +1154,6 @@ fn managed_restart_ready() -> bool {
     MANAGED_RESTART_READY.get().is_none_or(|ready| ready())
 }
 
-/// Whether this process is the engine service [`restart_service`] manages:
-/// the desktop app's background engine ([`set_managed_restart`]); systemd
-/// places a service in the `zeron.service` cgroup; launchd names the job in
-/// `XPC_SERVICE_NAME`.
 pub fn running_as_installed_service() -> bool {
     if MANAGED_RESTART.get().is_some() {
         return true;
@@ -999,17 +1169,74 @@ pub fn running_as_installed_service() -> bool {
 }
 
 fn in_zeron_service_cgroup(cgroups: &str) -> bool {
+    in_service_cgroup(cgroups, &service_unit())
+}
+
+fn in_service_cgroup(cgroups: &str, unit: &str) -> bool {
     cgroups
         .lines()
         .filter_map(|line| line.rsplit(':').next())
-        .any(|path| path.split('/').any(|part| part == "zeron.service"))
+        .any(|path| path.split('/').any(|part| part == unit))
 }
 
-/// Restart the installed engine service (the same units `zeron daemon` and the
-/// curl|sh installer manage). Called after a symlink swap so the running daemon
-/// picks up the new binary. Only queues the restart: the caller may be the
-/// service itself, which must stay responsive to the stop signal that follows.
+pub const CLOUD_SERVICE_UNIT: &str = "zeron-cloud.service";
+
+pub fn service_unit() -> String {
+    resolve_service_unit(
+        std::env::var("ZERON_SERVICE_UNIT").ok().as_deref(),
+        std::env::var("ZERON_DEVICE_PLATFORM").ok().as_deref(),
+    )
+}
+
+fn resolve_service_unit(unit: Option<&str>, platform: Option<&str>) -> String {
+    match unit.filter(|unit| !unit.trim().is_empty()) {
+        Some(unit) => unit.to_owned(),
+        None if platform == Some("cloud") => CLOUD_SERVICE_UNIT.to_owned(),
+        None => "zeron.service".to_owned(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceScope {
+    User,
+    System,
+}
+
+impl ServiceScope {
+    pub fn of(unit: &str) -> Self {
+        if unit == CLOUD_SERVICE_UNIT {
+            Self::System
+        } else {
+            Self::User
+        }
+    }
+}
+
+pub fn systemctl_action(unit: &str) -> std::process::Command {
+    match ServiceScope::of(unit) {
+        ServiceScope::User => {
+            let mut command = std::process::Command::new("systemctl");
+            command.arg("--user");
+            command
+        }
+        ServiceScope::System => {
+            let mut command = std::process::Command::new("sudo");
+            command.args(["-n", "systemctl"]);
+            command
+        }
+    }
+}
+
+pub fn systemctl_query(unit: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("systemctl");
+    if ServiceScope::of(unit) == ServiceScope::User {
+        command.arg("--user");
+    }
+    command
+}
+
 pub fn restart_service() -> anyhow::Result<()> {
+    before_restart();
     if let Some(restart) = MANAGED_RESTART.get() {
         return restart();
     }
@@ -1022,27 +1249,33 @@ pub fn restart_service() -> anyhow::Result<()> {
             &["kickstart", "-k", &format!("gui/{uid}/sh.zeron.app")],
         )
     } else {
-        run(
-            "systemctl",
-            &["--user", "--no-block", "restart", "zeron.service"],
-        )
+        ask_systemd_to_restart(&service_unit())
     }
 }
 
-// ---------------------------------------------------------------------------
-// macOS app-bundle installs — the desktop path
-// ---------------------------------------------------------------------------
+fn ask_systemd_to_restart(unit: &str) -> anyhow::Result<()> {
+    let output = systemctl_action(unit)
+        .args(["--no-block", "restart", unit])
+        .output()
+        .context("running systemctl")?;
+    restart_outcome(output.status.code(), &output.stderr)
+}
 
-/// Download + unpack the app tarball into `{data_dir}/updates/<ver>/Zeron.app`
-/// (idempotent). The bundle is unpacked beside its final name and renamed in
-/// only after its binary answers with the expected version, so an interrupted
-/// unpack can never be mistaken for a staged update. Returns the staged bundle.
+fn restart_outcome(code: Option<i32>, stderr: &[u8]) -> anyhow::Result<()> {
+    match code {
+        None | Some(0) => Ok(()),
+        Some(code) => bail!(
+            "systemctl restart failed ({code}): {}",
+            String::from_utf8_lossy(stderr).trim()
+        ),
+    }
+}
+
 pub async fn stage_mac_app(
     edge_url: &str,
     manifest: &Manifest,
     data_dir: &Path,
 ) -> anyhow::Result<PathBuf> {
-    // Reject unsupported targets before creating a stage or making a request.
     require_mac_app_update_platform()?;
     let version = &manifest.version;
     anyhow::ensure!(
@@ -1091,22 +1324,92 @@ pub async fn stage_mac_app(
     Ok(staged)
 }
 
-/// Staged bundles of other versions are dead weight (each is a whole app):
-/// drop them whenever a new version stages.
 fn prune_stale_stages(updates: &Path, keep: &str) {
     let Ok(entries) = std::fs::read_dir(updates) else {
         return;
     };
     for entry in entries.flatten() {
-        if entry.file_name() != keep {
+        if entry.file_name() != keep && !process_runs_from(&entry.path()) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
 }
 
-/// Swap the installed bundle for the staged one: `ditto` the staged copy next to
-/// the target (metadata-preserving, cross-volume safe), then two renames — the
-/// old bundle is restored if the second rename fails.
+pub fn process_runs_from(dir: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let mut pids = vec![0 as libc::pid_t; 8192];
+        let bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+        let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        if count <= 0 {
+            return true;
+        }
+        let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        pids.iter().take(count as usize).filter(|pid| **pid > 0).any(|&pid| {
+            let len =
+                unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+            len > 0 && Path::new(std::ffi::OsStr::from_bytes(&path[..len as usize])).starts_with(&dir)
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+pub fn prune_retired_mac_bundles(bundle: &Path) {
+    let (Some(parent), Some(name)) = (bundle.parent(), bundle.file_name()) else {
+        return;
+    };
+    let name = name.to_string_lossy();
+    let (old, new) = (format!(".{name}.old-"), format!(".{name}.new-"));
+    let waiting = channel::data_dir()
+        .and_then(transaction::read)
+        .filter(|update| update.in_progress())
+        .and_then(|update| match update.layout {
+            transaction::Layout::MacBundle { incoming, .. } => Some(incoming),
+            _ => None,
+        });
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if (file_name.starts_with(&old) || file_name.starts_with(&new))
+            && waiting.as_deref() != Some(entry.path().as_path())
+            && !process_runs_from(&entry.path())
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+pub(crate) fn swap_mac_bundles(incoming: &Path, bundle: &Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
+        let (from, to) = (c(incoming)?, c(bundle)?);
+        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("swapping in the new app");
+        }
+        let parent = bundle.parent().context("app bundle has no parent directory")?;
+        let name = bundle.file_name().context("app bundle has no name")?.to_string_lossy();
+        let retired = parent.join(format!(".{name}.old-{}", std::process::id()));
+        let _ = std::fs::rename(incoming, &retired);
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (incoming, bundle);
+        bail!("macOS app updates are not supported on {}", std::env::consts::OS)
+    }
+}
+
 pub fn apply_mac_app(staged: &Path, bundle: &Path) -> anyhow::Result<()> {
     require_mac_app_update_platform()?;
     let parent = bundle
@@ -1136,14 +1439,10 @@ pub fn apply_mac_app(staged: &Path, bundle: &Path) -> anyhow::Result<()> {
         let _ = std::fs::remove_dir_all(&fresh);
         return Err(err).context("installing the new app bundle");
     }
-    let _ = std::fs::remove_dir_all(&old);
+    prune_retired_mac_bundles(bundle);
     Ok(())
 }
 
-/// Detached relauncher: waits for THIS process to exit, then runs `program`
-/// (with `argument` unless empty). Launching before exit would race the
-/// single-instance engine lock and the IPC port. Paths travel as positional
-/// parameters, never spliced into the script. The caller quits after this.
 pub fn relaunch_after_exit(program: &Path, argument: &Path) {
     #[cfg(unix)]
     {
@@ -1171,13 +1470,6 @@ if [ -n "$3" ]; then exec "$2" "$3"; else exec "$2"; fi"#;
     let _ = (program, argument);
 }
 
-// ---------------------------------------------------------------------------
-// Background checker
-// ---------------------------------------------------------------------------
-
-/// What the checker reports (the engine's `UpdateStatus` stream, the desktop
-/// strip). Version facts only — download/apply progress is owned by whoever
-/// drives the update (UI or CLI).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStatus {
@@ -1186,22 +1478,28 @@ pub struct UpdateStatus {
     pub latest_version: Option<String>,
     #[serde(default)]
     pub update_available: bool,
-    /// Epoch ms of the last successful check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// The channel the check followed (`stable` | `beta`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
-    /// `latest_version` exists but can't be installed here, and why (an
-    /// older macOS; a beta's engine newer than stable's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
-    /// Installing `latest_version` leaves this build's channel and may go
-    /// back a version (beta → stable).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub switch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<InstallMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_apply_remotely: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cannot_apply_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
 }
 
 impl UpdateStatus {
@@ -1215,74 +1513,70 @@ impl UpdateStatus {
             channel: None,
             held: None,
             switch: false,
+            install: None,
+            can_apply_remotely: None,
+            cannot_apply_reason: None,
+            manual_command: None,
+            update: None,
+            app_version: None,
         }
+    }
+
+    fn with_ability(mut self, ability: UpdateAbility) -> Self {
+        self.install = Some(ability.install);
+        self.can_apply_remotely = Some(ability.can_apply_remotely);
+        self.cannot_apply_reason = ability.cannot_apply_reason;
+        self.manual_command = ability.manual_command;
+        self
     }
 }
 
-/// `ZERON_AUTO_UPDATE=1|true|yes` — headless daemons apply updates themselves.
+pub fn can_update_at_boot() -> bool {
+    auto_update_enabled()
+        && matches!(detect_install(), InstallKind::Managed { .. })
+        && UpdateAbility::current().can_apply_remotely
+}
+
 fn auto_update_enabled() -> bool {
     std::env::var("ZERON_AUTO_UPDATE")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false)
 }
 
-/// `ZERON_AUTO_UPDATE=0|false|no` — the desktop app then only reports: no
-/// background download and no install on quit. Unset means on.
 pub fn desktop_auto_update_enabled() -> bool {
     std::env::var("ZERON_AUTO_UPDATE")
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
         .unwrap_or(true)
 }
 
-/// "Nothing would be interrupted by a restart right now" — wired by the engine
-/// to its live-run and open-terminal registries. `None` = no gate.
 pub type QuiescentCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// Who runs the checker — decides what it may do beyond reporting.
 enum Role {
-    /// The engine: managed installs with `ZERON_AUTO_UPDATE` apply themselves,
-    /// and a service daemon restarts into a binary someone else installed.
     Engine { quiescent: Option<QuiescentCheck> },
-    /// The desktop app: report only — downloading and installing are UI
-    /// decisions (see `crates/ui/src/app_update.rs`).
     Desktop,
 }
 
-/// Background release checker: polls `{edge}/releases` hourly on a wall-clock
-/// schedule (so sleep/wake cannot stretch it), backs off on failure, and
-/// publishes [`UpdateStatus`] over a watch channel. In the engine, managed
-/// installs with `ZERON_AUTO_UPDATE` set stage + apply + service restart on
-/// their own — but only in a quiet window: while `quiescent` reports activity,
-/// the apply defers and re-probes every [`IDLE_RECHECK`].
 #[derive(Clone)]
 pub struct Updater {
     edge_url: String,
     role: Arc<Role>,
-    /// The version releases are compared with: the engine's own, or the app's
-    /// ([`app_version`]).
     version: Arc<str>,
     status_tx: Arc<watch::Sender<UpdateStatus>>,
-    /// Wakes the loop; `forced` says whether the wake demands a check or only
-    /// a fresh look at the wall clock.
     wake_tx: Arc<watch::Sender<u64>>,
     forced: Arc<AtomicBool>,
-    /// Set by `zeron headless`: this process is the installed service and may
-    /// restart itself into a newer installed binary.
     service: Arc<AtomicBool>,
-    /// Flips to true exactly once; the check loop selects against it so
-    /// cancellation lands at any await point (no tokio-util in this crate).
+    follows_wakes: Arc<AtomicBool>,
+    follows_installs: Arc<AtomicBool>,
+    boot_update: Arc<AtomicBool>,
     shutdown_tx: Arc<watch::Sender<bool>>,
     check_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 impl Updater {
-    /// Spawn the engine's check loop (must run on a tokio runtime).
     pub fn spawn(edge_url: String, quiescent: Option<QuiescentCheck>) -> Self {
         Self::spawn_role(edge_url, Role::Engine { quiescent })
     }
 
-    /// Spawn the desktop app's report-only check loop (must run on a tokio
-    /// runtime).
     pub fn spawn_desktop(edge_url: String) -> Self {
         Self::spawn_role(edge_url, Role::Desktop)
     }
@@ -1296,7 +1590,16 @@ impl Updater {
             Role::Engine { .. } => current_version().into(),
             Role::Desktop => app_version().into(),
         };
-        let (status_tx, _) = watch::channel(UpdateStatus::initial(&version));
+        let initial = UpdateStatus::initial(&version);
+        let initial = match role {
+            Role::Engine { .. } => UpdateStatus {
+                update: channel::data_dir().and_then(transaction::report),
+                app_version: installed_app_version(),
+                ..initial.with_ability(UpdateAbility::current())
+            },
+            Role::Desktop => initial,
+        };
+        let (status_tx, _) = watch::channel(initial);
         let (wake_tx, _) = watch::channel(0);
         let (shutdown_tx, _) = watch::channel(false);
         let updater = Self {
@@ -1307,12 +1610,12 @@ impl Updater {
             wake_tx: Arc::new(wake_tx),
             forced: Arc::new(AtomicBool::new(false)),
             service: Arc::new(AtomicBool::new(false)),
+            follows_wakes: Arc::new(AtomicBool::new(false)),
+            follows_installs: Arc::new(AtomicBool::new(false)),
+            boot_update: Arc::new(AtomicBool::new(false)),
             shutdown_tx: Arc::new(shutdown_tx),
             check_task: Arc::new(std::sync::Mutex::new(None)),
         };
-        // Subscribe before spawning so an immediate `check_now` cannot land
-        // before the background task first polls and be lost behind the
-        // initial delay.
         let wakes = updater.wake_tx.subscribe();
         let for_loop = updater.clone();
         let task = tokio::spawn(async move { for_loop.check_loop(wakes, initial_delay).await });
@@ -1320,9 +1623,6 @@ impl Updater {
         updater
     }
 
-    /// Stop the check loop and wait for it to exit — a replaced runtime must
-    /// not keep polling `{edge}/releases` (or auto-applying) in the background.
-    /// Idempotent, and callable from any clone.
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         let task = self
@@ -1339,25 +1639,47 @@ impl Updater {
         self.status_tx.subscribe()
     }
 
-    /// Check immediately, for example when authentication recovers after the
-    /// process started offline.
     pub fn check_now(&self) {
         self.forced.store(true, Ordering::SeqCst);
         self.wake_tx
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 
-    /// Re-read the wall clock now (window activation, system wake): checks
-    /// only if one is due, so frequent pokes cost nothing.
     pub fn poke(&self) {
         self.wake_tx
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 
-    /// Called by `zeron headless`: when this process is the installed engine
-    /// service and something else installs a newer binary, restart into it at
-    /// the next quiet moment. A hand-started `zeron headless` is left alone —
-    /// restarting the service unit would start a second engine beside it.
+    pub fn follow_installs(&self) {
+        self.follows_installs.store(true, Ordering::SeqCst);
+        self.poke();
+    }
+
+    pub fn follow_wakes(&self, mut wakes: tokio::sync::broadcast::Receiver<()>) {
+        self.follows_wakes.store(true, Ordering::SeqCst);
+        let updater = self.clone();
+        let mut shutdown = self.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let woke = tokio::select! {
+                    _ = shutdown.wait_for(|stop| *stop) => return,
+                    woke = wakes.recv() => woke,
+                };
+                match woke {
+                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        updater.poke();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        updater.follows_wakes.store(false, Ordering::SeqCst);
+                        updater.poke();
+                        return;
+                    }
+                }
+            }
+        });
+        self.poke();
+    }
+
     pub fn restart_when_superseded(&self) {
         if !running_as_installed_service() {
             return;
@@ -1366,8 +1688,6 @@ impl Updater {
         self.poke();
     }
 
-    /// One user-requested check, awaited: publishes the result like a
-    /// scheduled check and returns it.
     pub async fn check(&self) -> anyhow::Result<UpdateStatus> {
         match fetch_latest(&self.edge_url).await {
             Ok(manifest) => {
@@ -1391,16 +1711,10 @@ impl Updater {
 
     async fn check_loop(&self, mut wakes: watch::Receiver<u64>, initial_delay: Duration) {
         let mut shutdown = self.shutdown_tx.subscribe();
-        // Shutdown must cut the loop at ANY await point — including mid
-        // `check_once()` / `auto_apply_when_idle()` HTTP — so the whole body
-        // races the flag rather than checking it between iterations.
         tokio::select! {
             _ = shutdown.wait_for(|stop| *stop) => {}
             _ = async {
-                tokio::select! {
-                    _ = tokio::time::sleep(initial_delay) => {}
-                    _ = wakes.changed() => {}
-                }
+                wait_out_initial_delay(&mut wakes, &self.forced, initial_delay).await;
                 let mut schedule = Schedule::default();
                 let mut superseded = SupersededRestart::default();
                 loop {
@@ -1409,18 +1723,30 @@ impl Updater {
                         let ok = self.check_once().await;
                         schedule.record(SystemTime::now(), ok);
                         if ok
+                            && !self.boot_update.load(Ordering::SeqCst)
                             && self.status_tx.borrow().update_available
                             && matches!(*self.role, Role::Engine { .. })
                             && auto_update_enabled()
                             && let InstallKind::Managed { .. } = detect_install()
+                            && UpdateAbility::current().can_apply_remotely
+                            && !self.went_back_from_latest()
                         {
                             self.auto_apply_when_idle().await;
                         }
                     }
-                    if self.service.load(Ordering::SeqCst) {
+                    if self.service.load(Ordering::SeqCst) && !self.boot_update.load(Ordering::SeqCst) {
                         superseded.poll(|| self.quiescent_now());
                     }
-                    let wait = schedule.wait(SystemTime::now());
+                    let most = if self.follows_wakes.load(Ordering::SeqCst)
+                        && (!self.service.load(Ordering::SeqCst)
+                            || (self.follows_installs.load(Ordering::SeqCst)
+                                && !superseded.waiting))
+                    {
+                        CHECK_INTERVAL
+                    } else {
+                        SCHEDULE_TICK
+                    };
+                    let wait = schedule.wait(SystemTime::now(), most);
                     tokio::select! {
                         _ = tokio::time::sleep(wait) => {}
                         _ = wakes.changed() => {}
@@ -1430,11 +1756,6 @@ impl Updater {
         }
     }
 
-    /// Sessions must never die to an update: pre-stage the download now
-    /// (harmless while busy), wait for a quiet window (no live runs, no open
-    /// terminals), then apply — which re-fetches the manifest (so a long defer
-    /// lands on whatever is newest) and reuses the staged dir, keeping the
-    /// idle→restart gap to well under a second.
     async fn auto_apply_when_idle(&self) {
         if let InstallKind::Managed { app_root } = detect_install() {
             match fetch_latest(&self.edge_url).await {
@@ -1460,12 +1781,9 @@ impl Updater {
                 }
                 tokio::time::sleep(IDLE_RECHECK).await;
             }
-            // `apply_inner` fetches and stages again so a long defer lands on
-            // the newest release. Re-check quiescence immediately before the
-            // symlink swap: work can begin while that network/disk I/O runs.
             match self.apply_inner(true).await {
-                Ok(Some(version)) => {
-                    tracing::info!(%version, "auto-update applied; service restarting");
+                Ok(Some(applied)) => {
+                    tracing::info!(version = %applied.version, "auto-update accepted; service restarting");
                     return;
                 }
                 Ok(None) => {
@@ -1485,15 +1803,19 @@ impl Updater {
     }
 
     fn publish(&self, manifest: Manifest) {
-        // The desktop app's bundle carries the engine a switch must not go
-        // below; the engine's own report has no bundle of its own to weigh.
-        let running_engine = match (&*self.role, detect_install()) {
-            (Role::Desktop, InstallKind::MacApp { bundle }) => bundle_engine_version(&bundle),
+        let bundle = match detect_install() {
+            InstallKind::MacApp { bundle } => Some(bundle),
             _ => None,
+        };
+        let running_engine = bundle.as_deref().and_then(bundle_engine_version);
+        let app_version = bundle.as_deref().and_then(bundle_app_version);
+        let running = match &*self.role {
+            Role::Engine { .. } => app_version.as_deref().unwrap_or(&self.version),
+            Role::Desktop => &self.version,
         };
         let offer = offer(
             &manifest,
-            &self.version,
+            running,
             manifest.channel,
             running_engine.as_deref(),
             channel::macos_version(),
@@ -1510,6 +1832,20 @@ impl Updater {
                 _ => None,
             },
             switch: offer == Offer::Switch,
+            install: None,
+            can_apply_remotely: None,
+            cannot_apply_reason: None,
+            manual_command: None,
+            update: None,
+            app_version: None,
+        };
+        let status = match &*self.role {
+            Role::Engine { .. } => UpdateStatus {
+                update: channel::data_dir().and_then(transaction::report),
+                app_version,
+                ..status.with_ability(UpdateAbility::current())
+            },
+            Role::Desktop => status,
         };
         if status.update_available {
             tracing::info!(
@@ -1521,8 +1857,10 @@ impl Updater {
         self.status_tx.send_replace(status);
     }
 
-    /// One check; returns false on fetch failure (retry sooner).
     async fn check_once(&self) -> bool {
+        if let InstallKind::MacApp { bundle } = detect_install() {
+            prune_retired_mac_bundles(&bundle);
+        }
         match fetch_latest(&self.edge_url).await {
             Ok(manifest) => {
                 self.publish(manifest);
@@ -1537,50 +1875,476 @@ impl Updater {
         }
     }
 
-    /// Stage + apply the newest release on THIS device (managed installs only),
-    /// then restart the service after a short delay so the caller's RPC reply
-    /// flushes before systemd/launchd kills this process.
-    pub async fn apply(&self) -> anyhow::Result<String> {
+    fn went_back_from_latest(&self) -> bool {
+        let latest = self.status_tx.borrow().latest_version.clone();
+        channel::data_dir()
+            .and_then(transaction::read)
+            .is_some_and(|last| {
+                last.phase == transaction::Phase::RolledBack
+                    && !last.interrupted
+                    && latest.as_deref() == Some(last.target.as_str())
+            })
+    }
+
+    pub fn hold_background_updates(&self, hold: bool) {
+        self.boot_update.store(hold, Ordering::SeqCst);
+        if !hold {
+            self.poke();
+        }
+    }
+
+    pub async fn check_at_boot(&self) -> anyhow::Result<BootCheck> {
+        let manifest = fetch_latest(&self.edge_url).await?;
+        let data_dir = channel::data_dir().context("this engine has no data directory")?;
+        let last = transaction::read(data_dir);
+        let skip = read_boot_skip(data_dir);
+        let verdict = boot_verdict(
+            &manifest.version,
+            current_version(),
+            last.as_ref(),
+            skip.as_ref(),
+            now_ms(),
+        );
+        Ok(match verdict {
+            BootVerdict::Current => BootCheck::Current,
+            BootVerdict::Newer => BootCheck::Newer(manifest),
+            BootVerdict::Skip(why) => BootCheck::Skip { version: manifest.version, why },
+        })
+    }
+
+    pub async fn install_at_boot(
+        &self,
+        manifest: &Manifest,
+        limit: Duration,
+    ) -> anyhow::Result<PreparedBootUpdate> {
+        let InstallKind::Managed { app_root } = detect_install() else {
+            bail!("only a managed install updates itself at boot");
+        };
+        let data_dir = channel::data_dir()
+            .context("this engine has no data directory")?
+            .to_path_buf();
+        install_release_within(&self.edge_url, manifest, &app_root, &data_dir, limit).await?;
+        let from = installed_version(&InstallKind::Managed {
+            app_root: app_root.clone(),
+        })
+        .unwrap_or_else(|| current_version().to_owned());
+        Ok(PreparedBootUpdate {
+            version: manifest.version.clone(),
+            layout: (from != manifest.version).then_some(transaction::Layout::Versioned { app_root }),
+            from,
+        })
+    }
+
+    pub async fn restart_at_boot(
+        &self,
+        prepared: PreparedBootUpdate,
+        trial_base: Duration,
+    ) -> anyhow::Result<()> {
+        let data_dir = channel::data_dir()
+            .context("this engine has no data directory")?
+            .to_path_buf();
+        let requested = match prepared.layout {
+            None => None,
+            Some(layout) => Some(transaction::request_within(
+                &data_dir,
+                layout,
+                &prepared.from,
+                &prepared.version,
+                transaction::RestartMode::Service { unit: service_unit() },
+                trial_base,
+            )?),
+        };
+        self.refresh_update_report();
+        let restart = tokio::task::spawn_blocking(restart_service)
+            .await
+            .context("asking for the restart")?;
+        if let Err(err) = restart {
+            if let Some(requested) = &requested {
+                transaction::fail_request(
+                    &data_dir,
+                    &requested.id,
+                    "Zeron couldn't restart to install the update, so nothing changed.".into(),
+                );
+                self.refresh_update_report();
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn boot_restart_never_came(&self) {
+        let Some(data_dir) = channel::data_dir() else {
+            return;
+        };
+        if let Some(requested) = transaction::read(data_dir).filter(|t| t.phase == transaction::Phase::Requested) {
+            transaction::fail_request(
+                data_dir,
+                &requested.id,
+                "The restart to install the update never happened, so nothing changed.".into(),
+            );
+            self.refresh_update_report();
+        }
+    }
+
+    pub fn refresh_update_report(&self) {
+        let update = channel::data_dir().and_then(transaction::report);
+        let app_version = installed_app_version();
+        self.status_tx.send_modify(|status| {
+            status.update = update;
+            status.current_version = self.version.to_string();
+            status.app_version = app_version;
+        });
+    }
+
+    pub async fn apply(&self) -> anyhow::Result<AppliedUpdate> {
         self.apply_inner(false)
             .await?
             .ok_or_else(|| anyhow::anyhow!("update became busy before apply"))
     }
 
-    /// `require_quiescent` is used by automatic updates. It deliberately checks
-    /// after all network and staging I/O and directly before the destructive
-    /// swap/restart boundary; `None` tells the caller to wait and try again.
-    async fn apply_inner(&self, require_quiescent: bool) -> anyhow::Result<Option<String>> {
-        let InstallKind::Managed { app_root } = detect_install() else {
-            bail!(
-                "this install is not update-managed — the desktop app updates from its UI; \
-                 source builds update via git"
-            );
-        };
-        let manifest = fetch_latest(&self.edge_url).await?;
-        if !version_newer(&manifest.version, current_version()) {
-            bail!("already up to date ({})", current_version());
+    async fn apply_inner(&self, require_quiescent: bool) -> anyhow::Result<Option<AppliedUpdate>> {
+        let ability = UpdateAbility::current();
+        if !ability.can_apply_remotely {
+            bail!("{}", ability.cannot_apply_reason.unwrap_or_default());
         }
-        stage_headless(&self.edge_url, &manifest, &app_root).await?;
+        let data_dir = channel::data_dir()
+            .context("this engine has no data directory")?
+            .to_path_buf();
+        if transaction::read(&data_dir).is_some_and(|last| last.in_progress()) {
+            bail!("An update is already in progress on this device.");
+        }
+        let manifest = fetch_latest(&self.edge_url).await?;
+        let Some(prepared) =
+            prepare_this_install(&self.edge_url, &manifest, &data_dir).await?
+        else {
+            bail!("already up to date ({})", current_version());
+        };
         if require_quiescent && !self.quiescent_now() {
             return Ok(None);
         }
-        apply_headless(&app_root, &manifest.version)?;
-        tokio::spawn(async {
+        let update_id = match prepared.layout {
+            None => None,
+            Some(layout) => {
+                let requested = transaction::request(
+                    &data_dir,
+                    layout,
+                    &prepared.from,
+                    &manifest.version,
+                    if MANAGED_RESTART.get().is_some() {
+                        transaction::RestartMode::Relaunch
+                    } else {
+                        transaction::RestartMode::Service { unit: service_unit() }
+                    },
+                )?;
+                self.refresh_update_report();
+                Some(requested.id)
+            }
+        };
+        let updater = self.clone();
+        let restarting = update_id.clone();
+        tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(800)).await;
             if let Err(err) = restart_service() {
                 tracing::warn!(error = %err, "service restart failed — restart the engine to finish the update");
+                if let (Some(id), Some(data_dir)) = (&restarting, channel::data_dir()) {
+                    transaction::fail_request(
+                        data_dir,
+                        id,
+                        "Zeron couldn't restart to install the update, so nothing changed.".into(),
+                    );
+                    updater.refresh_update_report();
+                }
             }
         });
-        Ok(Some(manifest.version))
+        Ok(Some(AppliedUpdate {
+            version: manifest.version,
+            update_id,
+        }))
     }
 }
 
-/// Wall-clock check deadlines with failure backoff.
+fn installed_app_version() -> Option<String> {
+    match detect_install() {
+        InstallKind::MacApp { bundle } => bundle_app_version(&bundle),
+        _ => None,
+    }
+}
+
+struct PreparedInstall {
+    from: String,
+    layout: Option<transaction::Layout>,
+}
+
+async fn prepare_this_install(
+    edge_url: &str,
+    manifest: &Manifest,
+    data_dir: &Path,
+) -> anyhow::Result<Option<PreparedInstall>> {
+    match detect_install() {
+        InstallKind::Managed { app_root } => {
+            if !version_newer(&manifest.version, current_version()) {
+                return Ok(None);
+            }
+            prepare_install(edge_url, manifest, &app_root, data_dir).await?;
+            let from = installed_version(&InstallKind::Managed {
+                app_root: app_root.clone(),
+            })
+            .unwrap_or_else(|| current_version().to_owned());
+            Ok(Some(PreparedInstall {
+                layout: (from != manifest.version)
+                    .then_some(transaction::Layout::Versioned { app_root }),
+                from,
+            }))
+        }
+        InstallKind::MacApp { bundle } => {
+            let from = bundle_app_version(&bundle).context("reading the installed app's version")?;
+            match offer(
+                manifest,
+                &from,
+                manifest.channel,
+                bundle_engine_version(&bundle).as_deref(),
+                channel::macos_version(),
+            ) {
+                Offer::Newer | Offer::Switch => {}
+                Offer::Held(why) => bail!(why),
+                Offer::Current => return Ok(None),
+            }
+            let parent = bundle.parent().context("app bundle has no parent directory")?;
+            let download = artifact_size(edge_url, manifest, &mac_app_artifact(&manifest.version))
+                .await
+                .unwrap_or(transaction::UNKNOWN_ARTIFACT_BYTES);
+            if let Err(why) = transaction::ensure_room(data_dir, parent, download.saturating_mul(2)) {
+                bail!(why);
+            }
+            let staged = stage_mac_app(edge_url, manifest, data_dir).await?;
+            let name = bundle.file_name().context("app bundle has no name")?.to_string_lossy();
+            let incoming = parent.join(format!(".{name}.new-{}", transaction::new_id()));
+            if let Err(err) = run("ditto", &[&staged.to_string_lossy(), &incoming.to_string_lossy()]) {
+                let _ = std::fs::remove_dir_all(&incoming);
+                return Err(err).context("copying the new app into place");
+            }
+            if let Some(version_dir) = staged.parent()
+                && !process_runs_from(version_dir)
+            {
+                let _ = std::fs::remove_dir_all(version_dir);
+            }
+            Ok(Some(PreparedInstall {
+                from,
+                layout: Some(transaction::Layout::MacBundle { bundle, incoming }),
+            }))
+        }
+        #[cfg(windows)]
+        InstallKind::WindowsPortable { directory } => {
+            let from = windows::installed_version(&directory)
+                .unwrap_or_else(|| current_version().to_owned());
+            if !version_newer(&manifest.version, &from) {
+                return Ok(None);
+            }
+            let download = artifact_size(edge_url, manifest, &windows::artifact(&manifest.version))
+                .await
+                .unwrap_or(transaction::UNKNOWN_ARTIFACT_BYTES);
+            if let Err(why) = transaction::ensure_room(data_dir, &directory, download) {
+                bail!(why);
+            }
+            let incoming = windows::stage(edge_url, manifest, &directory).await?;
+            Ok(Some(PreparedInstall {
+                from,
+                layout: Some(transaction::Layout::WindowsFolder { directory, incoming }),
+            }))
+        }
+        InstallKind::Unmanaged => bail!("this install doesn't update itself"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BootCheck {
+    Current,
+    Newer(Manifest),
+    Skip { version: String, why: BootSkipReason },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootSkipReason {
+    WentBack,
+    Failed,
+    TriedRecently,
+    InProgress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BootVerdict {
+    Current,
+    Newer,
+    Skip(BootSkipReason),
+}
+
+fn boot_verdict(
+    latest: &str,
+    current: &str,
+    last: Option<&transaction::Transaction>,
+    skip: Option<&BootSkip>,
+    now: i64,
+) -> BootVerdict {
+    if !version_newer(latest, current) {
+        return BootVerdict::Current;
+    }
+    if let Some(last) = last {
+        if last.in_progress() {
+            return BootVerdict::Skip(BootSkipReason::InProgress);
+        }
+        if last.target == latest {
+            match last.phase {
+                transaction::Phase::RolledBack if !last.interrupted => {
+                    return BootVerdict::Skip(BootSkipReason::WentBack);
+                }
+                transaction::Phase::Failed => return BootVerdict::Skip(BootSkipReason::Failed),
+                _ => {}
+            }
+        }
+    }
+    if skip.is_some_and(|skip| skip.version == latest && now < skip.until) {
+        return BootVerdict::Skip(BootSkipReason::TriedRecently);
+    }
+    BootVerdict::Newer
+}
+
+pub fn boot_skip_reason(data_dir: &Path, latest: &str, current: &str) -> Option<BootSkipReason> {
+    let verdict = boot_verdict(
+        latest,
+        current,
+        transaction::read(data_dir).as_ref(),
+        read_boot_skip(data_dir).as_ref(),
+        now_ms(),
+    );
+    match verdict {
+        BootVerdict::Skip(why) => Some(why),
+        BootVerdict::Current | BootVerdict::Newer => None,
+    }
+}
+
+const BOOT_RETRY_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
+const BOOT_SKIP_FILE: &str = "update-boot-skip.json";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct BootSkip {
+    version: String,
+    until: i64,
+}
+
+fn read_boot_skip(data_dir: &Path) -> Option<BootSkip> {
+    serde_json::from_slice(&std::fs::read(data_dir.join(BOOT_SKIP_FILE)).ok()?).ok()
+}
+
+pub fn note_boot_update_failed(version: &str) {
+    let Some(data_dir) = channel::data_dir() else {
+        return;
+    };
+    write_boot_skip(data_dir, version, now_ms());
+}
+
+fn write_boot_skip(data_dir: &Path, version: &str, now: i64) {
+    let skip = BootSkip {
+        version: version.to_owned(),
+        until: now.saturating_add(BOOT_RETRY_AFTER.as_millis() as i64),
+    };
+    let written = serde_json::to_vec(&skip)
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| Ok(std::fs::write(data_dir.join(BOOT_SKIP_FILE), bytes)?));
+    if let Err(err) = written {
+        tracing::warn!(error = %format!("{err:#}"), "couldn't record the failed boot update");
+    }
+}
+
+#[derive(Debug)]
+pub struct PreparedBootUpdate {
+    version: String,
+    from: String,
+    layout: Option<transaction::Layout>,
+}
+
+async fn install_release_within(
+    edge_url: &str,
+    manifest: &Manifest,
+    app_root: &Path,
+    data_dir: &Path,
+    limit: Duration,
+) -> anyhow::Result<()> {
+    let task = {
+        let (edge_url, manifest) = (edge_url.to_owned(), manifest.clone());
+        let (app_root, data_dir) = (app_root.to_path_buf(), data_dir.to_path_buf());
+        tokio::spawn(async move { prepare_install(&edge_url, &manifest, &app_root, &data_dir).await })
+    };
+    let abort = task.abort_handle();
+    let mut task = task;
+    match tokio::time::timeout(limit, &mut task).await {
+        Ok(joined) => joined.context("installing the release")?,
+        Err(_) => {
+            abort.abort();
+            let stage = app_root.join(format!(".stage-{}-{}", manifest.version, std::process::id()));
+            tokio::spawn(async move {
+                let _ = task.await;
+                let _ = std::fs::remove_dir_all(&stage);
+            });
+            bail!("installing the release took longer than {}s", limit.as_secs())
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedUpdate {
+    pub version: String,
+    pub update_id: Option<String>,
+}
+
+pub async fn prepare_install(
+    edge_url: &str,
+    manifest: &Manifest,
+    app_root: &Path,
+    data_dir: &Path,
+) -> anyhow::Result<()> {
+    let download = if app_root.join(&manifest.version).join("zeron").exists() {
+        0
+    } else {
+        artifact_size(edge_url, manifest, &headless_artifact(&manifest.version))
+            .await
+            .unwrap_or(transaction::UNKNOWN_ARTIFACT_BYTES)
+    };
+    if let Err(why) = transaction::ensure_room(data_dir, app_root, download) {
+        bail!(why);
+    }
+    stage_headless(edge_url, manifest, app_root).await?;
+    Ok(())
+}
+
+async fn artifact_size(edge_url: &str, manifest: &Manifest, file: &str) -> Option<u64> {
+    let base = manifest.channel.base(&release_base(edge_url).ok()?);
+    let url = format!("{base}/{file}");
+    let response = http_client().ok()?.head(&url).send().await.ok()?;
+    response.status().is_success().then(|| response.content_length())?
+}
+
 #[derive(Debug, Default)]
 struct Schedule {
-    /// `None` until the first check: due immediately.
     next_due: Option<SystemTime>,
     failures: usize,
+}
+
+async fn wait_out_initial_delay(
+    wakes: &mut watch::Receiver<u64>,
+    forced: &AtomicBool,
+    delay: Duration,
+) {
+    let forced_check = async {
+        while !forced.load(Ordering::SeqCst) {
+            if wakes.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => {}
+        _ = forced_check => {}
+    }
 }
 
 impl Schedule {
@@ -1589,8 +2353,6 @@ impl Schedule {
             None => true,
             Some(due) => match due.duration_since(now) {
                 Err(_) => true,
-                // A deadline further out than any interval means the clock
-                // jumped backwards; don't wait for it to catch up.
                 Ok(remaining) => remaining.is_zero() || remaining > CHECK_INTERVAL,
             },
         }
@@ -1608,23 +2370,19 @@ impl Schedule {
         self.next_due = Some(now + delay);
     }
 
-    /// Monotonic sleep until the next look at the clock.
-    fn wait(&self, now: SystemTime) -> Duration {
+    fn wait(&self, now: SystemTime, most: Duration) -> Duration {
         self.next_due
             .and_then(|due| due.duration_since(now).ok())
             .unwrap_or(Duration::ZERO)
-            .clamp(Duration::from_secs(1), SCHEDULE_TICK)
+            .clamp(Duration::from_secs(1), most.max(Duration::from_secs(1)))
     }
 }
 
-/// Restarts a service daemon into a newer binary that is already installed
-/// (the desktop app swapped the bundle, `zeron update` flipped the symlink).
-/// Waits for quiescence, and tries at most once per installed version so a
-/// broken service manager cannot turn into a restart loop.
 #[derive(Debug, Default)]
 struct SupersededRestart {
     attempted: Option<String>,
     deferred_logged: bool,
+    waiting: bool,
 }
 
 impl SupersededRestart {
@@ -1648,9 +2406,11 @@ impl SupersededRestart {
         restart: impl FnOnce() -> anyhow::Result<()>,
     ) {
         if !version_newer(installed, running) || self.attempted.as_deref() == Some(installed) {
+            self.waiting = false;
             return;
         }
-        if !quiescent() {
+        self.waiting = !quiescent();
+        if self.waiting {
             if !self.deferred_logged {
                 self.deferred_logged = true;
                 tracing::info!(
@@ -1683,6 +2443,337 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn managed() -> InstallKind {
+        InstallKind::Managed {
+            app_root: PathBuf::from("/home/me/.zeron/app"),
+        }
+    }
+
+    #[test]
+    fn the_service_is_recognised_by_its_own_unit_only() {
+        let cgroups = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/zeron.service\n";
+        assert!(in_service_cgroup(cgroups, "zeron.service"));
+        assert!(!in_service_cgroup(cgroups, "zeron-test.service"));
+    }
+
+    fn transaction_of(target: &str, phase: &str) -> transaction::Transaction {
+        serde_json::from_value(serde_json::json!({
+            "id": "abc", "from": "1.0.0", "target": target,
+            "layout": {"versioned": {"app_root": "/nowhere"}},
+            "phase": phase,
+            "restart": "relaunch",
+            "requestedAt": 1, "deadlineSecs": 60,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_boot_tries_a_release_once_and_never_one_it_went_back_from() {
+        let verdict = |last: Option<&transaction::Transaction>, skip: Option<&BootSkip>| {
+            boot_verdict("2.0.0", "1.0.0", last, skip, 1_000)
+        };
+        assert_eq!(boot_verdict("1.0.0", "1.0.0", None, None, 0), BootVerdict::Current);
+        assert_eq!(boot_verdict("0.9.0", "1.0.0", None, None, 0), BootVerdict::Current);
+        assert_eq!(verdict(None, None), BootVerdict::Newer);
+
+        let back = transaction_of("2.0.0", "rolledBack");
+        assert_eq!(verdict(Some(&back), None), BootVerdict::Skip(BootSkipReason::WentBack));
+        let mut interrupted = transaction_of("2.0.0", "rolledBack");
+        interrupted.interrupted = true;
+        assert_eq!(verdict(Some(&interrupted), None), BootVerdict::Newer);
+        assert_eq!(
+            boot_verdict("2.0.1", "1.0.0", Some(&back), None, 0),
+            BootVerdict::Newer
+        );
+        assert_eq!(
+            verdict(Some(&transaction_of("2.0.0", "failed")), None),
+            BootVerdict::Skip(BootSkipReason::Failed)
+        );
+        for phase in ["requested", "trial", "restoring"] {
+            assert_eq!(
+                verdict(Some(&transaction_of("3.0.0", phase)), None),
+                BootVerdict::Skip(BootSkipReason::InProgress),
+                "{phase}"
+            );
+        }
+        assert_eq!(verdict(Some(&transaction_of("1.0.0", "updated")), None), BootVerdict::Newer);
+
+        let recent = BootSkip { version: "2.0.0".into(), until: 2_000 };
+        assert_eq!(verdict(None, Some(&recent)), BootVerdict::Skip(BootSkipReason::TriedRecently));
+        let expired = BootSkip { version: "2.0.0".into(), until: 1_000 };
+        assert_eq!(verdict(None, Some(&expired)), BootVerdict::Newer);
+        let other = BootSkip { version: "1.5.0".into(), until: 2_000 };
+        assert_eq!(verdict(None, Some(&other)), BootVerdict::Newer);
+    }
+
+    #[test]
+    fn a_failed_boot_update_is_left_alone_for_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_boot_skip(dir.path()), None);
+        write_boot_skip(dir.path(), "2.0.0", 5);
+        let skip = read_boot_skip(dir.path()).unwrap();
+        assert_eq!(skip.version, "2.0.0");
+        assert_eq!(skip.until, 5 + BOOT_RETRY_AFTER.as_millis() as i64);
+    }
+
+    #[tokio::test]
+    #[ignore = "benchmark"]
+    async fn bench_boot_check() {
+        let (base, server) = serve_forever(br#"{"version":"0.0.1","files":{}}"#.to_vec()).await;
+        let mut targets = vec![base];
+        if let Ok(edge) = std::env::var("ZERON_BENCH_EDGE") {
+            targets.push(edge);
+        }
+        for target in targets {
+            for run in 0..5 {
+                let started = std::time::Instant::now();
+                let found = fetch_latest(&target).await.map(|manifest| manifest.version);
+                println!("{target} run {run}: {:?} {found:?}", started.elapsed());
+            }
+        }
+        server.abort();
+    }
+
+    async fn serve_nothing() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        (base, server)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_that_hangs_is_cut_off_and_leaves_nothing_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app_root, data) = (tmp.path().join("app"), tmp.path().join("data"));
+        std::fs::create_dir_all(&app_root).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let (base, server) = serve_nothing().await;
+        let manifest = Manifest { version: "9.9.9".into(), ..Manifest::default() };
+        let started = std::time::Instant::now();
+        let error = install_release_within(&base, &manifest, &app_root, &data, Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("took longer"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        for _ in 0..200 {
+            if std::fs::read_dir(&app_root).unwrap().count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(std::fs::read_dir(&app_root).unwrap().count(), 0);
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_download_comes_back_as_an_error_and_a_good_one_is_staged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app_root, data) = (tmp.path().join("app"), tmp.path().join("data"));
+        std::fs::create_dir_all(&app_root).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let manifest = |bytes: &[u8]| Manifest {
+            version: "9.9.9".into(),
+            files: [(
+                headless_artifact("9.9.9"),
+                FileMeta { sha256: Some(format!("{:x}", Sha256::digest(bytes))) },
+            )]
+            .into(),
+            ..Manifest::default()
+        };
+        let limit = Duration::from_secs(30);
+        let good = fake_headless_tarball(&tmp.path().join("good"), "9.9.9");
+
+        let (base, server) = serve_forever(b"truncated".to_vec()).await;
+        assert!(install_release_within(&base, &manifest(&good), &app_root, &data, limit).await.is_err());
+        server.abort();
+        assert!(!app_root.join("9.9.9").exists());
+
+        assert!(install_release_within("http://127.0.0.1:1", &manifest(&good), &app_root, &data, limit).await.is_err());
+
+        let (base, server) = serve_forever(good.clone()).await;
+        install_release_within(&base, &manifest(&good), &app_root, &data, limit).await.unwrap();
+        server.abort();
+        assert!(app_root.join("9.9.9").join("zeron").is_file());
+    }
+
+    #[tokio::test]
+    async fn only_a_forced_check_cuts_the_first_checks_delay_short() {
+        let (tx, mut rx) = watch::channel(0u64);
+        let forced = AtomicBool::new(false);
+
+        tx.send_modify(|epoch| *epoch += 1);
+        let delay = Duration::from_millis(150);
+        let started = std::time::Instant::now();
+        wait_out_initial_delay(&mut rx, &forced, delay).await;
+        assert!(started.elapsed() >= delay, "a poke ended it after {:?}", started.elapsed());
+
+        forced.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        wait_out_initial_delay(&mut rx, &forced, Duration::from_secs(30)).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        forced.store(false, Ordering::SeqCst);
+        let forcing = std::sync::Arc::new(AtomicBool::new(false));
+        let waiter = forcing.clone();
+        let task = tokio::spawn(async move {
+            let mut rx = rx;
+            wait_out_initial_delay(&mut rx, &waiter, Duration::from_secs(30)).await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        forcing.store(true, Ordering::SeqCst);
+        tx.send_modify(|epoch| *epoch += 1);
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_cloud_machine_restarts_its_own_system_unit() {
+        let cloud = resolve_service_unit(None, Some("cloud"));
+        assert_eq!(cloud, CLOUD_SERVICE_UNIT);
+        assert_eq!(ServiceScope::of(&cloud), ServiceScope::System);
+        assert!(in_service_cgroup(
+            "0::/system.slice/zeron-cloud.service\n",
+            &cloud
+        ));
+
+        let action = systemctl_action(&cloud);
+        assert_eq!(action.get_program(), "sudo");
+        assert_eq!(
+            action.get_args().collect::<Vec<_>>(),
+            ["-n", "systemctl"],
+            "never --user: that's where it logged \"service restart failed\""
+        );
+        let query = systemctl_query(&cloud);
+        assert_eq!(query.get_program(), "systemctl");
+        assert_eq!(query.get_args().count(), 0);
+
+        let laptop = resolve_service_unit(None, None);
+        assert_eq!(laptop, "zeron.service");
+        assert_eq!(ServiceScope::of(&laptop), ServiceScope::User);
+        let action = systemctl_action(&laptop);
+        assert_eq!(action.get_program(), "systemctl");
+        assert_eq!(action.get_args().collect::<Vec<_>>(), ["--user"]);
+
+        assert_eq!(
+            resolve_service_unit(Some("zeron-test.service"), Some("cloud")),
+            "zeron-test.service"
+        );
+        assert_eq!(resolve_service_unit(Some("  "), None), "zeron.service");
+    }
+
+    #[test]
+    fn a_restart_that_kills_its_own_systemctl_still_counts() {
+        assert!(restart_outcome(None, b"").is_ok());
+        assert!(restart_outcome(Some(0), b"").is_ok());
+        let refused = restart_outcome(Some(1), b"Unit not found.").unwrap_err();
+        assert!(refused.to_string().contains("Unit not found."), "{refused}");
+    }
+
+    #[test]
+    fn a_linux_service_can_update_from_afar() {
+        let ability = UpdateAbility::decide(&managed(), "linux", true, true, None);
+        assert_eq!(ability.install, InstallMethod::LinuxService);
+        assert!(ability.can_apply_remotely);
+        assert_eq!(ability.cannot_apply_reason, None);
+        assert_eq!(ability.manual_command, None);
+        let app = UpdateAbility::decide(&managed(), "linux", true, false, None);
+        assert_eq!(app.install, InstallMethod::LinuxApp);
+        assert!(app.can_apply_remotely);
+    }
+
+    #[test]
+    fn what_cant_update_from_afar_says_why_and_what_to_run() {
+        let by_hand = UpdateAbility::decide(&managed(), "linux", false, false, None);
+        assert_eq!(by_hand.install, InstallMethod::StartedByHand);
+        assert!(!by_hand.can_apply_remotely);
+        assert_eq!(by_hand.manual_command.as_deref(), Some("zeron update"));
+
+        let read_only = UpdateAbility::decide(
+            &managed(),
+            "linux",
+            true,
+            true,
+            Some(UpdateBlocker::NotWritable(PathBuf::from("/opt/zeron"))),
+        );
+        assert_eq!(read_only.install, InstallMethod::LinuxService);
+        assert!(!read_only.can_apply_remotely);
+        assert!(read_only.cannot_apply_reason.unwrap().contains("/opt/zeron"));
+
+        let bundle = InstallKind::MacApp {
+            bundle: PathBuf::from("/Applications/Zeron.app"),
+        };
+        let mac = UpdateAbility::decide(&bundle, "macos", true, false, None);
+        assert_eq!(mac.install, InstallMethod::MacApp);
+        assert!(mac.can_apply_remotely, "the app's background engine can");
+        let mac_by_hand = UpdateAbility::decide(&bundle, "macos", false, false, None);
+        assert!(!mac_by_hand.can_apply_remotely);
+        assert!(mac_by_hand.cannot_apply_reason.unwrap().contains("Mac"));
+        let mac_translocated = UpdateAbility::decide(
+            &bundle,
+            "macos",
+            true,
+            false,
+            Some(UpdateBlocker::Translocated),
+        );
+        assert!(!mac_translocated.can_apply_remotely);
+        assert!(mac_translocated.cannot_apply_reason.unwrap().contains("Applications"));
+
+        let old_mac_service = UpdateAbility::decide(&managed(), "macos", true, true, None);
+        assert_eq!(old_mac_service.install, InstallMethod::Unmanaged);
+        assert!(!old_mac_service.can_apply_remotely);
+
+        let source = UpdateAbility::decide(&InstallKind::Unmanaged, "linux", false, false, None);
+        assert_eq!(source.install, InstallMethod::Unmanaged);
+        assert_eq!(source.manual_command.as_deref(), Some(LINUX_INSTALL_COMMAND));
+        let mac_source = UpdateAbility::decide(&InstallKind::Unmanaged, "macos", false, false, None);
+        assert_eq!(mac_source.manual_command, None);
+    }
+
+    #[test]
+    fn older_and_newer_engines_reports_still_read() {
+        let older: UpdateStatus = serde_json::from_value(serde_json::json!({
+            "currentVersion": "0.2.100",
+            "latestVersion": "0.2.136",
+            "updateAvailable": true,
+        }))
+        .unwrap();
+        assert_eq!(older.install, None);
+        assert_eq!(older.can_apply_remotely, None);
+        assert_eq!(older.cannot_apply_reason, None);
+        assert_eq!(older.manual_command, None);
+
+        let newer: UpdateStatus = serde_json::from_value(serde_json::json!({
+            "currentVersion": "0.2.200",
+            "install": "somethingNew",
+            "canApplyRemotely": false,
+        }))
+        .unwrap();
+        assert_eq!(newer.install, Some(InstallMethod::Unknown));
+        assert_eq!(newer.can_apply_remotely, Some(false));
+    }
+
+    #[test]
+    fn the_report_names_its_fields_for_clients() {
+        let status = UpdateStatus::initial("1.0.0").with_ability(UpdateAbility::decide(
+            &managed(),
+            "linux",
+            false,
+            false,
+            None,
+        ));
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(value["install"], "startedByHand");
+        assert_eq!(value["canApplyRemotely"], false);
+        assert_eq!(value["manualCommand"], "zeron update");
+        assert!(value["cannotApplyReason"].is_string());
+    }
 
     #[tokio::test]
     async fn stalled_update_headers_and_body_time_out_but_progressing_body_survives() {
@@ -1758,7 +2849,6 @@ mod tests {
         use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // Reject an advertised oversized body before buffering it.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1783,7 +2873,6 @@ mod tests {
         assert!(error.to_string().contains("exceeds 10 bytes"));
         server.await.unwrap();
 
-        // Enforce the same cap when Content-Length is absent.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1806,8 +2895,6 @@ mod tests {
         assert!(error.to_string().contains("exceeds 10 bytes"));
         server.await.unwrap();
 
-        // Progressing bytes stay below the client's inactivity timeout but
-        // must still obey the metadata operation's total deadline.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1885,7 +2972,6 @@ mod tests {
         assert!(version_newer("0.1.0.1", "0.1.0"));
         assert!(!version_newer("0.1.0", "0.1.0"));
         assert!(!version_newer("0.1.0", "0.1.1"));
-        // Garbage never counts as newer.
         assert!(!version_newer("", "0.1.0"));
         assert!(!version_newer("nightly", "0.1.0"));
     }
@@ -1912,7 +2998,6 @@ mod tests {
                 bundle: PathBuf::from("/Applications/Zeron.app")
             }
         );
-        // A path merely containing `.app` without the bundle layout is not a bundle.
         assert_eq!(
             detect_install_from_for_os(Path::new("/tmp/foo.app/zeron"), None, "macos"),
             InstallKind::Unmanaged
@@ -2030,14 +3115,132 @@ mod tests {
             std::fs::read_link(app_root.join("current")).unwrap(),
             app_root.join("0.1.0")
         );
-        // Swap over an existing symlink.
         apply_headless(&app_root, "0.1.1").unwrap();
         assert_eq!(
             std::fs::read_link(app_root.join("current")).unwrap(),
             app_root.join("0.1.1")
         );
-        // Unstaged version refuses.
         assert!(apply_headless(&app_root, "0.2.0").is_err());
+    }
+
+    #[cfg(unix)]
+    fn versions_installed(app_root: &Path, versions: &[&str]) {
+        for ver in versions {
+            std::fs::create_dir_all(app_root.join(ver)).unwrap();
+            std::fs::write(app_root.join(ver).join("zeron"), ver).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn folders(app_root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(app_root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_settled_install_keeps_current_and_the_one_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_root = tmp.path().join("app");
+        versions_installed(&app_root, &["0.2.9", "0.2.10", "0.2.11", "0.2.12", "0.2.13"]);
+        std::fs::create_dir_all(app_root.join("notes")).unwrap();
+        std::fs::write(app_root.join("README"), "hi").unwrap();
+        apply_headless(&app_root, "0.2.12").unwrap();
+
+        let removed = prune_installed_versions(&app_root, 1, None);
+
+        assert_eq!(removed.len(), 2, "{removed:?}");
+        assert_eq!(folders(&app_root), ["0.2.11", "0.2.12", "0.2.13", "README", "current", "notes"]);
+        assert_eq!(std::fs::read_link(app_root.join("current")).unwrap(), app_root.join("0.2.12"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cloud_machine_keeps_only_the_version_it_runs() {
+        assert_eq!(older_versions_kept_on(Some("cloud")), 0);
+        assert_eq!(older_versions_kept_on(Some("linux")), 1);
+        assert_eq!(older_versions_kept_on(None), 1);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let app_root = tmp.path().join("app");
+        versions_installed(&app_root, &["0.2.155", "0.2.156", "0.2.157", "0.2.158"]);
+        apply_headless(&app_root, "0.2.158").unwrap();
+
+        prune_installed_versions(&app_root, older_versions_kept_on(Some("cloud")), None);
+
+        assert_eq!(folders(&app_root), ["0.2.158", "current"]);
+        assert!(prune_installed_versions(&app_root, 0, None).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_version_an_update_gave_up_on_goes_but_current_never_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_root = tmp.path().join("app");
+        versions_installed(&app_root, &["0.2.10", "0.2.11"]);
+        apply_headless(&app_root, "0.2.10").unwrap();
+
+        assert_eq!(prune_installed_versions(&app_root, 1, Some("0.2.11")), ["0.2.11"]);
+        assert_eq!(folders(&app_root), ["0.2.10", "current"]);
+        assert!(prune_installed_versions(&app_root, 0, Some("0.2.10")).is_empty());
+        assert_eq!(folders(&app_root), ["0.2.10", "current"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_a_working_current_nothing_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_root = tmp.path().join("app");
+        versions_installed(&app_root, &["0.2.10", "0.2.11"]);
+        assert!(prune_installed_versions(&app_root, 0, None).is_empty());
+        std::fs::create_dir_all(app_root.join("0.2.12")).unwrap();
+        std::os::unix::fs::symlink(app_root.join("0.2.12"), app_root.join("current")).unwrap();
+        assert!(prune_installed_versions(&app_root, 0, None).is_empty());
+        assert_eq!(folders(&app_root), ["0.2.10", "0.2.11", "0.2.12", "current"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cloud_machine_keeps_the_engine_its_headless_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_root = tmp.path().join("app");
+        versions_installed(&app_root, &["0.2.10", "0.2.11"]);
+        for ver in ["0.2.10", "0.2.11"] {
+            std::fs::write(app_root.join(ver).join("zeron-engine"), "desktop").unwrap();
+        }
+        std::fs::create_dir_all(app_root.join("notes")).unwrap();
+        std::fs::write(app_root.join("notes").join("zeron-engine"), "not a version").unwrap();
+        apply_headless(&app_root, "0.2.11").unwrap();
+
+        strip_unused_from_versions(&app_root);
+
+        for ver in ["0.2.10", "0.2.11"] {
+            assert!(app_root.join(ver).join("zeron-engine").exists(), "{ver}");
+            assert!(app_root.join(ver).join("zeron").exists(), "{ver}");
+        }
+        assert!(app_root.join("notes").join("zeron-engine").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_download_whose_process_is_gone_is_cleared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_root = tmp.path().join("app");
+        versions_installed(&app_root, &["0.2.10"]);
+        apply_headless(&app_root, "0.2.10").unwrap();
+        let gone = app_root.join(".stage-0.2.11-4194305");
+        let live = app_root.join(format!(".stage-0.2.11-{}", std::process::id()));
+        for stage in [&gone, &live] {
+            std::fs::create_dir_all(stage.join("unpacked")).unwrap();
+        }
+        prune_installed_versions(&app_root, 0, None);
+        assert!(!gone.exists());
+        assert!(live.exists());
     }
     #[test]
     fn schedule_is_wall_clock_with_failure_backoff() {
@@ -2047,11 +3250,9 @@ mod tests {
 
         schedule.record(start, true);
         assert!(!schedule.due(start + Duration::from_secs(59 * 60)));
-        // A machine that slept through the deadline is due the moment it
-        // looks at the clock again — no monotonic remainder to wait out.
         assert!(schedule.due(start + Duration::from_secs(9 * 60 * 60)));
-        assert_eq!(schedule.wait(start), SCHEDULE_TICK);
-        // A clock that jumped backwards does not postpone checks.
+        assert_eq!(schedule.wait(start, SCHEDULE_TICK), SCHEDULE_TICK);
+        assert_eq!(schedule.wait(start, CHECK_INTERVAL), CHECK_INTERVAL);
         assert!(schedule.due(start - Duration::from_secs(24 * 60 * 60)));
 
         let mut backoff = Vec::new();
@@ -2082,19 +3283,32 @@ mod tests {
             Ok(())
         };
         let mut superseded = SupersededRestart::default();
-        // Same or older installed versions never restart.
         superseded.poll_installed("0.2.0", "0.2.0", || true, restart);
         superseded.poll_installed("0.1.9", "0.2.0", || true, restart);
         assert_eq!(restarts.get(), 0);
-        // Busy: deferred, not attempted.
         superseded.poll_installed("0.2.1", "0.2.0", || false, restart);
         assert_eq!(restarts.get(), 0);
-        // Quiet: exactly one attempt per installed version.
         superseded.poll_installed("0.2.1", "0.2.0", || true, restart);
         superseded.poll_installed("0.2.1", "0.2.0", || true, restart);
         assert_eq!(restarts.get(), 1);
         superseded.poll_installed("0.2.2", "0.2.0", || true, restart);
         assert_eq!(restarts.get(), 2);
+    }
+
+    #[test]
+    fn an_engine_restarts_into_the_next_beta_and_the_stable_it_becomes() {
+        let attempts = |installed: &str, running: &str| {
+            let restarts = std::cell::Cell::new(0);
+            SupersededRestart::default().poll_installed(installed, running, || true, || {
+                restarts.set(restarts.get() + 1);
+                Ok(())
+            });
+            restarts.get()
+        };
+        assert_eq!(attempts("0.2.137-beta.19", "0.2.137-beta.18"), 1);
+        assert_eq!(attempts("0.2.137", "0.2.137-beta.19"), 1);
+        assert_eq!(attempts("0.2.137-beta.18", "0.2.137-beta.18"), 0);
+        assert_eq!(attempts("0.2.137", "0.2.137"), 0);
     }
 
     #[test]
@@ -2118,7 +3332,6 @@ mod tests {
         let template = include_str!("../../../dist/macos/Info.plist");
         let plist = template.replace("__VERSION__", "0.3.1");
         assert_eq!(plist_string(&plist, "CFBundleShortVersionString").as_deref(), Some("0.3.1"));
-        // Packaging names the engine it bundles.
         assert_eq!(plist_string(&plist, "ZeronEngineVersion").as_deref(), Some("0.3.1"));
         assert_eq!(plist_string("<plist></plist>", "CFBundleShortVersionString"), None);
     }
@@ -2129,8 +3342,6 @@ mod tests {
         let bundle = tmp.path().join("Zeron.app");
         std::fs::create_dir_all(bundle.join("Contents")).unwrap();
         let write = |body: &str| std::fs::write(bundle.join("Contents/Info.plist"), body).unwrap();
-        // A beta: the app is 0.2.136-beta.1, its engine stable's 0.2.135. An
-        // engine weighing the app's version would restart forever.
         write(
             "<plist><dict><key>CFBundleShortVersionString</key><string>0.2.136</string>\
              <key>ZeronEngineVersion</key><string>0.2.135</string></dict></plist>",
@@ -2138,9 +3349,26 @@ mod tests {
         assert_eq!(bundle_engine_version(&bundle).as_deref(), Some("0.2.135"));
         let mac = InstallKind::MacApp { bundle: bundle.clone() };
         assert_eq!(installed_version(&mac).as_deref(), Some("0.2.135"));
-        // A bundle from before the key.
         write("<plist><dict><key>CFBundleShortVersionString</key><string>0.2.134</string></dict></plist>");
         assert_eq!(bundle_engine_version(&bundle).as_deref(), Some("0.2.134"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_beta_s_directory_tells_an_engine_nothing_was_installed() {
+        assert_eq!(managed_dir("0.2.137"), "0.2.137");
+        assert_eq!(managed_dir("0.2.137-beta.1"), "beta-0.2.137-beta.1");
+        assert!(parse_version(&managed_dir("0.2.137-beta.1")).is_none());
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["beta-0.2.137-beta.1", "0.2.136"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+            std::fs::write(root.path().join(dir).join("zeron"), "").unwrap();
+        }
+        let managed = InstallKind::Managed { app_root: root.path().to_path_buf() };
+        apply_headless(root.path(), "0.2.137-beta.1").unwrap();
+        assert_eq!(installed_version(&managed), None);
+        apply_headless(root.path(), "0.2.136").unwrap();
+        assert_eq!(installed_version(&managed).as_deref(), Some("0.2.136"));
     }
 
     #[test]
@@ -2152,12 +3380,10 @@ mod tests {
         }
         assert!(!version_newer("0.2.136-beta.1", "0.2.136-beta.1"));
         assert!(version_newer("v0.2.136-beta.1", "0.2.135"));
-        // Garbage never counts as newer.
         for bad in ["0.2.136-", "0.2.136-beta..1", "0.2.136+build", "beta", ""] {
             assert!(!version_newer(bad, "0.0.1"), "{bad}");
             assert!(parse_version(bad).is_none(), "{bad}");
         }
-        // The numeric compare is unchanged.
         assert!(version_newer("0.1.10", "0.1.9") && version_newer("0.1.0", "0.1"));
     }
 
@@ -2184,27 +3410,54 @@ mod tests {
     fn choosing_beta_on_stable_takes_only_a_newer_beta() {
         let beta = manifest_of("0.2.136-beta.1", Channel::Beta);
         assert_eq!(offer(&beta, "0.2.135", Channel::Beta, None, None), Offer::Newer);
-        // Stable moved past the last beta: wait for the next one.
         assert_eq!(offer(&beta, "0.2.136", Channel::Beta, None, None), Offer::Current);
     }
 
     #[test]
     fn leaving_beta_installs_stable_even_when_older() {
         let stable = manifest_of("0.2.135", Channel::Stable);
-        assert_eq!(offer(&stable, "0.2.136-beta.2", Channel::Stable, Some("0.2.135"), None), Offer::Switch);
-        // A stable that caught up is simply newer.
+        assert_eq!(offer_given(&stable, "0.2.136-beta.2", Channel::Stable, Some("0.2.135"), None, true), Offer::Switch);
         let caught_up = manifest_of("0.2.136", Channel::Stable);
-        assert_eq!(offer(&caught_up, "0.2.136-beta.2", Channel::Stable, Some("0.2.135"), None), Offer::Newer);
+        assert_eq!(offer_given(&caught_up, "0.2.136-beta.2", Channel::Stable, Some("0.2.135"), None, true), Offer::Newer);
+    }
+
+    #[test]
+    fn a_minor_version_is_newer_than_the_last_and_its_betas() {
+        for older in ["0.2.138", "0.2.139-beta.6", "0.2.139-beta.7", "0.2.999"] {
+            assert!(version_newer("0.3.0", older), "{older}");
+            assert!(!version_newer(older, "0.3.0"), "{older}");
+        }
+        assert!(version_newer("0.3.1", "0.3.0") && version_newer("0.3.1-beta.1", "0.3.0"));
+        let stable = manifest_of("0.3.0", Channel::Stable);
+        assert_eq!(offer_given(&stable, "0.2.138", Channel::Stable, Some("0.2.138"), None, false), Offer::Newer);
+        let beta_feed = manifest_of("0.3.0", Channel::Beta);
+        assert_eq!(offer_given(&beta_feed, "0.2.139-beta.6", Channel::Beta, Some("0.2.139-beta.6"), None, false), Offer::Newer);
+        assert_eq!(managed_dir("0.3.0"), "0.3.0");
+    }
+
+    #[test]
+    fn a_beta_never_goes_back_to_an_older_stable_unless_stable_was_chosen() {
+        let older = manifest_of("0.2.138", Channel::Stable);
+        assert_eq!(offer_given(&older, "0.2.139-beta.6", Channel::Stable, None, None, false), Offer::Current);
+        assert_eq!(offer_given(&older, "0.2.139-beta.6", Channel::Stable, None, None, true), Offer::Switch);
+        let caught_up = manifest_of("0.2.139", Channel::Stable);
+        assert_eq!(offer_given(&caught_up, "0.2.139-beta.6", Channel::Stable, None, None, false), Offer::Newer);
+        #[cfg(target_os = "linux")]
+        {
+            let unpacked = std::path::Path::new("/home/someone/Downloads/zeron-0.2.139-beta.6-linux-x86_64/zeron");
+            let home = std::path::Path::new("/home/someone");
+            assert_eq!(detect_install_from(unpacked, Some(home)), InstallKind::Unmanaged);
+            assert!(!InstallKind::Unmanaged.follows_channels());
+        }
     }
 
     #[test]
     fn leaving_beta_waits_when_stable_s_engine_is_older_than_the_beta_s() {
         let stable = manifest_of("0.2.135", Channel::Stable);
-        let held = offer(&stable, "0.2.136-beta.3", Channel::Stable, Some("0.2.136"), None);
+        let held = offer_given(&stable, "0.2.136-beta.3", Channel::Stable, Some("0.2.136"), None, true);
         assert!(matches!(&held, Offer::Held(why) if why.contains("catches up")), "{held:?}");
-        // A manifest naming its engine is weighed by that.
         let named = Manifest { engine_version: Some("0.2.136".into()), ..stable };
-        assert_eq!(offer(&named, "0.2.136-beta.3", Channel::Stable, Some("0.2.136"), None), Offer::Switch);
+        assert_eq!(offer_given(&named, "0.2.136-beta.3", Channel::Stable, Some("0.2.136"), None, true), Offer::Switch);
     }
 
     #[test]
@@ -2227,7 +3480,6 @@ mod tests {
         .unwrap();
         assert_eq!(manifest.engine_version.as_deref(), Some("0.2.135"));
         assert_eq!(manifest.minimum_macos.as_deref(), Some("14.0"));
-        // A stable manifest has neither.
         let stable: Manifest = serde_json::from_str(r#"{"version":"0.2.135","files":{}}"#).unwrap();
         assert_eq!((stable.engine_version, stable.minimum_macos), (None, None));
     }
@@ -2279,7 +3531,6 @@ mod tests {
             mac_bundle_blocker(Path::new("/Volumes/Zeron/Zeron.app"), read_only),
             Some(UpdateBlocker::DiskImage)
         );
-        // An external drive the user can write to updates in place.
         assert_eq!(
             mac_bundle_blocker(Path::new("/Volumes/Work/Zeron.app"), writable),
             None
@@ -2298,7 +3549,6 @@ mod tests {
         assert!(!dir_writable(&tmp.path().join("missing")));
     }
 
-    /// Serves `body` for every request until aborted.
     async fn serve_forever(body: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2338,7 +3588,6 @@ mod tests {
         server.abort();
     }
 
-    /// A headless tarball whose `zeron` reports `reported` from `--version`.
     #[cfg(unix)]
     fn fake_headless_tarball(dir: &Path, reported: &str) -> Vec<u8> {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2401,5 +3650,56 @@ mod tests {
         server.abort();
         assert_eq!(staged, app_root.join("9.9.9"));
         assert!(staged.join("zeron").is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cloud_machine_stages_a_release_with_its_engine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("pkg");
+        std::fs::create_dir_all(pkg.join("zeron-pkg")).unwrap();
+        std::fs::write(pkg.join("zeron-pkg").join("zeron-engine"), "desktop").unwrap();
+        let bytes = fake_headless_tarball(&pkg, "9.9.9");
+        let manifest = Manifest {
+            version: "9.9.9".into(),
+            files: [(
+                headless_artifact("9.9.9"),
+                FileMeta {
+                    sha256: Some(format!("{:x}", Sha256::digest(&bytes))),
+                },
+            )]
+            .into(),
+            ..Manifest::default()
+        };
+        for (cloud, kept) in [(true, true), (false, true)] {
+            let app_root = tmp.path().join(format!("app-{cloud}"));
+            std::fs::create_dir_all(&app_root).unwrap();
+            let (base, server) = serve_forever(bytes.clone()).await;
+            let staged = stage_headless_on(&base, &manifest, &app_root, cloud).await.unwrap();
+            server.abort();
+            assert!(staged.join("zeron").is_file(), "cloud {cloud}");
+            assert_eq!(staged.join("zeron-engine").exists(), kept, "cloud {cloud}");
+        }
+    }
+
+    #[test]
+    fn a_beta_bundle_says_its_beta_version_not_its_numeric_short_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = dir.path().join("Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        std::fs::write(
+            contents.join("Info.plist"),
+            "<plist><dict><key>CFBundleShortVersionString</key><string>0.2.137</string>\
+             <key>ZeronEngineVersion</key><string>0.2.136</string>\
+             <key>ZeronVersion</key><string>0.2.137-beta.16</string></dict></plist>",
+        )
+        .unwrap();
+        assert_eq!(bundle_app_version(dir.path()).as_deref(), Some("0.2.137-beta.16"));
+        std::fs::write(
+            contents.join("Info.plist"),
+            "<plist><dict><key>CFBundleShortVersionString</key><string>0.2.136</string></dict></plist>",
+        )
+        .unwrap();
+        assert_eq!(bundle_app_version(dir.path()).as_deref(), Some("0.2.136"));
     }
 }

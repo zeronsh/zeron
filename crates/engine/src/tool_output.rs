@@ -1,28 +1,6 @@
-//! `ReadToolOutput {chatId, toolId, offset}`: one command's whole output,
-//! read from the run journal of the device that ran it.
-//!
-//! The chat's doc keeps only a command's last few lines
-//! ([`zeron_doc::command_output_tail`]); the whole output never syncs
-//! (docs/chat2-sync.md A1). A reader who expands a command asks its host for
-//! the rest, and the host answers from its own journal:
-//!
-//! - only a command's (`ToolCall::Exec`) output, never another tool's (file
-//!   reads, searches, fetches and MCP results stay on the host);
-//! - made safe to leave the host exactly as the doc's tail is
-//!   ([`zeron_doc::command_output_end`]): redacted before it is cut, and a
-//!   command that prints secrets by nature answers only the withheld note;
-//! - its last [`TOOL_OUTPUT_MAX_BYTES`], from a line's start, `trimmed` when
-//!   earlier output was let go;
-//! - in [`TOOL_OUTPUT_CHUNK_BYTES`] pieces, each ending on a character,
-//!   asked for again from `nextOffset` until `done`.
-//!
-//! A subagent's doc (`{chat}--sub--{id}`) reads its root chat's journal,
-//! where the subagent's tools are recorded. A chat whose journal is gone (an
-//! old one, or one imported without it) answers [`ToolOutputError::NotAvailable`].
-
 use zeron_proto::{TOOL_OUTPUT_CHUNK_BYTES, TOOL_OUTPUT_MAX_BYTES, ToolCall, ToolOutputChunk};
 
-use crate::run_journal::{JournalError, RunJournal};
+use crate::run_journal::{JournalError, RunJournal, ToolOutputDecision};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ToolOutputError {
@@ -38,35 +16,43 @@ pub enum ToolOutputError {
     Journal(#[from] JournalError),
 }
 
-/// The chat whose journal records `doc_id`'s tools: a subagent's doc (and a
-/// nested one's) is named after its root chat.
 pub fn journal_chat(doc_id: &str) -> &str {
     doc_id
         .split_once("--sub--")
         .map_or(doc_id, |(chat, _)| chat)
 }
 
-/// One chunk of the whole output of tool `tool_id` in `doc_id`, from byte
-/// `offset` of the redacted text.
 pub fn read(
     journal: &RunJournal,
     doc_id: &str,
     tool_id: &str,
+    execution_key: &str,
     offset: u64,
 ) -> Result<ToolOutputChunk, ToolOutputError> {
+    if execution_key.is_empty() {
+        return Err(ToolOutputError::NotAvailable);
+    }
+    let chat = journal_chat(doc_id);
     let exchange = journal
-        .tool_exchange(journal_chat(doc_id), tool_id)?
+        .tool_exchange_for_key(chat, tool_id, execution_key)?
         .ok_or(ToolOutputError::NotAvailable)?;
     let ToolCall::Exec { command } = &exchange.call else {
         return Err(ToolOutputError::NotACommand);
     };
+    if zeron_proto::delegation::contains_zeron_cli_invocation(command) {
+        return Err(ToolOutputError::NotACommand);
+    }
     let result = exchange.result.ok_or(ToolOutputError::NotFinished)?;
+    match journal.tool_output_decision(chat, execution_key)? {
+        Some(ToolOutputDecision::Allowed) => {}
+        Some(ToolOutputDecision::Suppressed) => return Err(ToolOutputError::NotACommand),
+        None => return Err(ToolOutputError::NotAvailable),
+    }
     let whole = result.output.as_deref().and_then(|output| {
         zeron_doc::command_output_end(command, output, usize::MAX, TOOL_OUTPUT_MAX_BYTES)
     });
     let (text, lines, trimmed) = match whole {
         Some(end) => (end.text, end.lines, end.truncated),
-        // It printed nothing: an empty, finished answer.
         None => (String::new(), 0, false),
     };
     let start = usize::try_from(offset).map_err(|_| ToolOutputError::BadOffset)?;
@@ -115,26 +101,60 @@ mod tests {
             is_error: exit_code.is_some_and(|c| c != 0),
             output: Some(output.into()),
             diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
             exit_code,
         }
     }
 
-    fn journal(events: &[AgentEvent]) -> (tempfile::TempDir, RunJournal) {
+    fn key_for(tool_id: &str) -> String {
+        format!("exec-key-{tool_id}")
+    }
+
+    fn journal_raw(events: &[AgentEvent]) -> (tempfile::TempDir, RunJournal) {
         let dir = tempfile::tempdir().unwrap();
         let journal = RunJournal::open(dir.path()).unwrap();
         for event in events {
-            journal.append("chat-1", event).unwrap();
+            let mut inner = event;
+            while let AgentEvent::Subagent { event, .. } = inner {
+                inner = event;
+            }
+            let key = match inner {
+                AgentEvent::ToolCall { id, .. } | AgentEvent::ToolResult { id, .. } => {
+                    Some(key_for(id))
+                }
+                _ => None,
+            };
+            journal
+                .append_with_execution_key("chat-1", event, key.as_deref())
+                .unwrap();
         }
         (dir, journal)
     }
 
-    /// Every chunk from offset 0 until `done`, joined.
+    fn journal(events: &[AgentEvent]) -> (tempfile::TempDir, RunJournal) {
+        let (dir, journal) = journal_raw(events);
+        for event in events {
+            let mut inner = event;
+            while let AgentEvent::Subagent { event, .. } = inner {
+                inner = event;
+            }
+            if let AgentEvent::ToolResult { id, .. } = inner {
+                journal
+                    .record_tool_output_decision("chat-1", &key_for(id), ToolOutputDecision::Allowed)
+                    .unwrap();
+            }
+        }
+        (dir, journal)
+    }
+
     fn read_all(journal: &RunJournal, doc: &str, tool: &str) -> (String, ToolOutputChunk, usize) {
         let mut text = String::new();
         let mut offset = 0;
         let mut chunks = 0;
+        let key = key_for(tool);
         loop {
-            let chunk = read(journal, doc, tool, offset).unwrap();
+            let chunk = read(journal, doc, tool, &key, offset).unwrap();
             chunks += 1;
             text.push_str(&chunk.text);
             offset = chunk.next_offset;
@@ -170,7 +190,6 @@ mod tests {
         assert_eq!(last.bytes, text.len() as u64);
         assert_eq!(last.exit_code, Some(0));
         assert!(!last.trimmed);
-        // The doc kept ten of those lines and said how many there are.
         let tail = zeron_doc::command_output_tail("cargo test", &output).unwrap();
         assert_eq!(tail.text.lines().count(), zeron_doc::COMMAND_TAIL_MAX_LINES);
         assert_eq!(tail.lines, last.lines);
@@ -181,7 +200,6 @@ mod tests {
         let (_dir, journal) = journal(&[
             exec("t1", "make"),
             result("t1", "first", Some(2)),
-            // A harness refreshed the same call; the last record is its own.
             exec("t1", "make all"),
             result("t1", "second", Some(0)),
             AgentEvent::Subagent {
@@ -193,10 +211,9 @@ mod tests {
                 event: Box::new(result("s1", "a.rs\nb.rs\n", Some(0))),
             },
         ]);
-        let chunk = read(&journal, "chat-1", "t1", 0).unwrap();
+        let chunk = read(&journal, "chat-1", "t1", &key_for("t1"), 0).unwrap();
         assert_eq!((chunk.text.as_str(), chunk.exit_code), ("second", Some(0)));
-        // A subagent's doc reads its root chat's journal.
-        let chunk = read(&journal, "chat-1--sub--spawn", "s1", 0).unwrap();
+        let chunk = read(&journal, "chat-1--sub--spawn", "s1", &key_for("s1"), 0).unwrap();
         assert_eq!(chunk.text, "a.rs\nb.rs");
         assert_eq!(journal_chat("chat-1--sub--spawn--sub--x"), "chat-1");
     }
@@ -215,7 +232,6 @@ mod tests {
         }
         assert!(text.contains("[private key redacted]"), "{text}");
         assert!(text.ends_with("done"));
-        // Exactly what the doc's tail would keep of it.
         assert_eq!(
             text,
             zeron_proto::redact::redact_command_output(output).trim_end()
@@ -232,7 +248,7 @@ mod tests {
                 Some(0),
             ),
         ]);
-        let chunk = read(&journal, "chat-1", "t1", 0).unwrap();
+        let chunk = read(&journal, "chat-1", "t1", &key_for("t1"), 0).unwrap();
         assert_eq!(chunk.text, zeron_proto::redact::SECRET_OUTPUT_WITHHELD);
         assert!(chunk.done && !chunk.trimmed);
         assert_eq!(chunk.exit_code, Some(0));
@@ -250,18 +266,17 @@ mod tests {
             result("r1", "SECRET=1", None),
         ]);
         assert!(matches!(
-            read(&journal, "chat-1", "r1", 0),
+            read(&journal, "chat-1", "r1", &key_for("r1"), 0),
             Err(ToolOutputError::NotACommand)
         ));
     }
 
     #[test]
     fn a_big_output_comes_in_chunks_ending_on_characters_and_keeps_its_last_megabyte() {
-        // Multi-byte text, longer than the cap: its end, from a line's start.
         let line = format!("{}\n", "é ".repeat(60));
         let output = line.repeat(TOOL_OUTPUT_MAX_BYTES / line.len() + 500);
         let (_dir, journal) = journal(&[exec("t1", "yes é"), result("t1", &output, Some(0))]);
-        let first = read(&journal, "chat-1", "t1", 0).unwrap();
+        let first = read(&journal, "chat-1", "t1", &key_for("t1"), 0).unwrap();
         assert!(!first.done && first.text.len() <= TOOL_OUTPUT_CHUNK_BYTES);
         let (text, last, chunks) = read_all(&journal, "chat-1", "t1");
         assert!(last.trimmed);
@@ -270,13 +285,12 @@ mod tests {
         assert!(text.starts_with("é "), "starts on a whole line");
         assert!(output.trim_end().ends_with(&text));
         assert!(chunks >= text.len().div_ceil(TOOL_OUTPUT_CHUNK_BYTES));
-        // An offset inside a character, or past the end, is refused.
         assert!(matches!(
-            read(&journal, "chat-1", "t1", 1),
+            read(&journal, "chat-1", "t1", &key_for("t1"), 1),
             Err(ToolOutputError::BadOffset)
         ));
         assert!(matches!(
-            read(&journal, "chat-1", "t1", last.bytes + 1),
+            read(&journal, "chat-1", "t1", &key_for("t1"), last.bytes + 1),
             Err(ToolOutputError::BadOffset)
         ));
     }
@@ -284,17 +298,16 @@ mod tests {
     #[test]
     fn a_missing_journal_or_call_or_result_says_so() {
         let (_dir, journal) = journal(&[exec("t1", "sleep 100")]);
-        // An old chat whose journal is gone, or a tool it never recorded.
         assert!(matches!(
-            read(&journal, "old-chat", "t1", 0),
+            read(&journal, "old-chat", "t1", &key_for("t1"), 0),
             Err(ToolOutputError::NotAvailable)
         ));
         assert!(matches!(
-            read(&journal, "chat-1", "t9", 0),
+            read(&journal, "chat-1", "t9", &key_for("t9"), 0),
             Err(ToolOutputError::NotAvailable)
         ));
         assert!(matches!(
-            read(&journal, "chat-1", "t1", 0),
+            read(&journal, "chat-1", "t1", &key_for("t1"), 0),
             Err(ToolOutputError::NotFinished)
         ));
         assert_eq!(
@@ -306,8 +319,134 @@ mod tests {
     #[test]
     fn a_command_that_printed_nothing_answers_empty_and_done() {
         let (_dir, journal) = journal(&[exec("t1", "true"), result("t1", "  \n", Some(0))]);
-        let chunk = read(&journal, "chat-1", "t1", 0).unwrap();
+        let chunk = read(&journal, "chat-1", "t1", &key_for("t1"), 0).unwrap();
         assert!(chunk.text.is_empty() && chunk.done);
         assert_eq!((chunk.bytes, chunk.lines), (0, 0));
+    }
+
+    #[test]
+    fn zeron_cli_commands_refuse_full_output_reads() {
+        let (_dir, journal) = journal(&[
+            exec("t1", r#"zeron tool call send_message '{"chat":"c1","text":"SECRET"}'"#),
+            result("t1", "PRIVATE_OUTPUT", Some(0)),
+        ]);
+        assert!(matches!(
+            read(&journal, "chat-1", "t1", &key_for("t1"), 0),
+            Err(ToolOutputError::NotACommand)
+        ));
+    }
+
+    #[test]
+    fn pending_suppressed_and_corrupt_decisions_fail_closed() {
+        let (dir, journal) = journal_raw(&[
+            exec("t-pending", "./opaque-wrapper.sh"),
+            result("t-pending", "PRIVATE_WRAPPER_OUTPUT", Some(0)),
+        ]);
+        let k_pending = key_for("t-pending");
+        assert!(matches!(
+            read(&journal, "chat-1", "t-pending", &k_pending, 0),
+            Err(ToolOutputError::NotAvailable)
+        ));
+
+        journal
+            .record_tool_output_decision("chat-1", &k_pending, ToolOutputDecision::Suppressed)
+            .unwrap();
+        assert!(matches!(
+            read(&journal, "chat-1", "t-pending", &k_pending, 0),
+            Err(ToolOutputError::NotACommand)
+        ));
+
+        let k_mono = key_for("t-mono");
+        journal
+            .append_with_execution_key("chat-1", &exec("t-mono", "./earlier.sh"), Some(&k_mono))
+            .unwrap();
+        journal
+            .append_with_execution_key(
+                "chat-1",
+                &result("t-mono", "EARLIER_SECRET", Some(0)),
+                Some(&k_mono),
+            )
+            .unwrap();
+        journal
+            .record_tool_output_decision("chat-1", &k_mono, ToolOutputDecision::Allowed)
+            .unwrap();
+        assert!(read(&journal, "chat-1", "t-mono", &k_mono, 0).is_ok());
+        journal
+            .record_tool_output_decision("chat-1", &k_mono, ToolOutputDecision::Suppressed)
+            .unwrap();
+        assert!(matches!(
+            read(&journal, "chat-1", "t-mono", &k_mono, 0),
+            Err(ToolOutputError::NotACommand)
+        ));
+
+        std::fs::write(dir.path().join("chat-1.tool-policy"), "{corrupt\n").unwrap();
+        assert!(matches!(
+            read(&journal, "chat-1", "t-mono", &k_mono, 0),
+            Err(ToolOutputError::Journal(_))
+        ));
+    }
+
+    #[test]
+    fn reused_tool_id_across_subagents_and_runs_requires_matching_execution_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = RunJournal::open(dir.path()).unwrap();
+
+        journal
+            .append_with_execution_key(
+                "chat-1",
+                &AgentEvent::Subagent {
+                    parent_tool_use_id: "sub-a".into(),
+                    event: Box::new(exec("call_1", "echo from-sub-a")),
+                },
+                Some("key-sub-a"),
+            )
+            .unwrap();
+        journal
+            .append_with_execution_key(
+                "chat-1",
+                &AgentEvent::Subagent {
+                    parent_tool_use_id: "sub-a".into(),
+                    event: Box::new(result("call_1", "PUBLIC_SUB_A", Some(0))),
+                },
+                Some("key-sub-a"),
+            )
+            .unwrap();
+        journal
+            .record_tool_output_decision("chat-1", "key-sub-a", ToolOutputDecision::Allowed)
+            .unwrap();
+
+        journal
+            .append_with_execution_key(
+                "chat-1",
+                &AgentEvent::Subagent {
+                    parent_tool_use_id: "sub-b".into(),
+                    event: Box::new(exec("call_1", "./opaque-sub-b.sh")),
+                },
+                Some("key-sub-b"),
+            )
+            .unwrap();
+        journal
+            .append_with_execution_key(
+                "chat-1",
+                &AgentEvent::Subagent {
+                    parent_tool_use_id: "sub-b".into(),
+                    event: Box::new(result("call_1", "PRIVATE_SUB_B_SECRET", Some(0))),
+                },
+                Some("key-sub-b"),
+            )
+            .unwrap();
+
+        let chunk_a = read(&journal, "chat-1--sub--sub-a", "call_1", "key-sub-a", 0).unwrap();
+        assert_eq!(chunk_a.text, "PUBLIC_SUB_A");
+
+        assert!(matches!(
+            read(&journal, "chat-1--sub--sub-b", "call_1", "key-sub-b", 0),
+            Err(ToolOutputError::NotAvailable)
+        ));
+
+        assert!(matches!(
+            read(&journal, "chat-1--sub--sub-b", "call_1", "", 0),
+            Err(ToolOutputError::NotAvailable)
+        ));
     }
 }

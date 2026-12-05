@@ -1,24 +1,3 @@
-//! Meta's Muse Code agent, driven natively over the Muse Session Protocol
-//! (MSP): `muse serve` speaking newline-delimited JSON-RPC 2.0 on stdio —
-//! the protocol Muse's own SDK drives, with no adapter in between.
-//!
-//! - One host process per Zeron runtime, one session in it ([`session`]).
-//!   The session is resumed by id on the next runtime; one the host no
-//!   longer has starts fresh with a visible notice.
-//! - Turns end on the host's `turn/completed`, including the turns Muse
-//!   starts itself when background subagents finish, so the turn end is
-//!   deterministic. Steers ride `turn/start` with `ifBusy: "steer"`, a stop
-//!   is `turn/interrupt` and leaves the host (and its background agents)
-//!   running.
-//! - The model catalog and title generation run on a separate read-only
-//!   host (`--disable-shell --disable-write --no-session-log`).
-//! - Full access is `allowAll` with the `:unrestricted` profile outside the
-//!   sandbox; supervised is `promptUnmatched` with `:ask-me` in it, each
-//!   approval asked of the person. Either way every stage of a staged
-//!   approval (`a && b` is two) is answered: Muse does not carry `allowAll`
-//!   to workflow children, and each stage waits on its own decision.
-//! - The host's environment drops an inherited `META_API_KEY` (so the
-//!   user's own Muse login is used) and turns off Muse's self-update.
 pub mod account;
 mod catalog;
 mod host;
@@ -40,8 +19,6 @@ use zeron_proto::{
 use crate::{Harness, HarnessError, RunControls};
 use host::{Host, Mode};
 
-/// The Muse Code harness. Construct with [`MuseHarness::new`]; tests point it
-/// at a fake CLI with [`MuseHarness::with_executable`].
 pub struct MuseHarness {
     executable: Option<PathBuf>,
     models_cache: crate::catalog::Catalog,
@@ -65,14 +42,11 @@ impl MuseHarness {
         Self::default()
     }
 
-    /// Use a fixed CLI binary instead of PATH/known-location resolution.
     pub fn with_executable(mut self, path: impl Into<PathBuf>) -> Self {
         self.executable = Some(path.into());
         self
     }
 
-    /// Tune how long a teardown waits for Muse to confirm the stop, and the
-    /// SIGTERM→SIGKILL grace after it.
     pub fn with_graces(mut self, interrupt: Duration, kill: Duration) -> Self {
         self.interrupt_grace = interrupt;
         self.kill_grace = kill;
@@ -98,18 +72,18 @@ impl MuseHarness {
         )
         .ok_or_else(|| {
             HarnessError::NotInstalled(
-                "Muse Code CLI: install it (curl -fsSL https://dev.meta.ai/install.sh | sh) or \
+                "Muse Code CLI: install it (curl -fsSL https://dev.meta.ai/install.sh | bash) or \
                  set MUSE_EXECUTABLE"
                     .into(),
             )
         })
     }
 
-    /// `model/list` from a short-lived read-only host.
     async fn discover_models(&self) -> Result<Vec<Model>, HarnessError> {
         let exe = self.resolve_executable()?;
         let cwd = std::env::current_dir()?;
-        let mut host = Host::spawn(&exe, &cwd, Mode::ReadOnly, &Default::default())?;
+        let env = crate::catalog_env::get(HarnessId::Muse);
+        let mut host = Host::spawn(&exe, &cwd, Mode::ReadOnly, &env)?;
         let grace = self.kill_grace;
         let result = tokio::time::timeout(Duration::from_secs(20), async {
             host.initialize(true).await?;
@@ -127,7 +101,7 @@ impl MuseHarness {
         let models = catalog::models(&result?);
         if models.is_empty() {
             return Err(HarnessError::Protocol(
-                "Muse returned no models; run `muse` and sign in with /login".into(),
+                account::explain_no_models(&exe, &env, account::NO_MODELS).await,
             ));
         }
         Ok(models)
@@ -146,6 +120,7 @@ impl MuseHarness {
             Mode::Session {
                 sandbox: !full_access(&request)
                     && request.sandbox != zeron_proto::SandboxLevel::DangerFullAccess,
+                code_mode: request.code_mode,
             }
         };
         let host = Host::spawn(&exe, Path::new(&request.cwd), mode, &request.env)?;
@@ -154,7 +129,6 @@ impl MuseHarness {
         let interrupt_grace = self.interrupt_grace;
         tokio::spawn(async move {
             let mut runner = session::Runner::new(host, tx, request, read_only);
-            // The lease lives through shutdown even if the consumer drops its stream.
             let RunControls {
                 realtime: _,
                 execution_lease: _lease,
@@ -165,6 +139,7 @@ impl MuseHarness {
             } = controls;
             runner.input = Some(std::sync::Arc::from(request_input));
             runner.turn = turn;
+            runner.exe = Some(exe);
             let consumer = runner.tx.clone();
             let result = tokio::select! {
                 result = runner.run(&mut steering) => result,
@@ -172,10 +147,6 @@ impl MuseHarness {
                 _ = consumer.closed() => Ok(()),
             };
             if let Err(error) = result {
-                // The first symptom of a crash is usually the pipe's ("Muse
-                // stdout closed"), racing the exit itself: give the exit and
-                // the stderr tail a moment so the message names the crash (as
-                // the Pi driver does).
                 let status =
                     tokio::time::timeout(Duration::from_millis(250), runner.host.child.wait())
                         .await
@@ -203,22 +174,21 @@ impl Harness for MuseHarness {
     fn id(&self) -> HarnessId {
         HarnessId::Muse
     }
+    fn wakes_on_background(&self) -> bool {
+        true
+    }
     fn display_name(&self) -> &str {
         "Muse Code"
     }
     fn supports_steering(&self) -> bool {
         true
     }
-    /// `turn/steer` lands at the running turn's next model step.
     fn steering_mode(&self) -> SteeringMode {
         SteeringMode::StepBoundary
     }
-    /// Tiers are per model (`model/list` variants).
     fn reasoning_levels(&self) -> &[ReasoningLevel] {
         &[]
     }
-    /// Supervised asks for what Muse's policy does not already allow; full
-    /// access is `allowAll` outside the sandbox. Muse has no plan mode.
     fn access_modes(&self) -> &[AccessMode] {
         &[AccessMode::Supervised, AccessMode::FullAccess]
     }
@@ -234,8 +204,6 @@ impl Harness for MuseHarness {
     fn stops_turn_in_place(&self) -> bool {
         true
     }
-    /// The launch reads the sandbox and approval posture; the model moves
-    /// with `session/setModel` and the effort rides each turn.
     fn same_runtime(&self, live: &RunRequest, next: &RunRequest) -> bool {
         live.model == next.model
             && live.reasoning == next.reasoning
@@ -263,8 +231,10 @@ impl Harness for MuseHarness {
     }
     fn fallback_models(&self) -> Vec<Model> {
         vec![Model {
+            default: false,
             id: "muse-spark-1.2".into(),
             label: "Muse Spark 1.2".into(),
+            provider: None,
             description: Some("Muse Code's default coding model".into()),
             reasoning_levels: vec![
                 ReasoningLevel::Low,
@@ -276,13 +246,13 @@ impl Harness for MuseHarness {
             options: vec![],
         }]
     }
-    /// A read-only session (no shell, no writes, approvals denied) asked
-    /// for the title as quoted data.
     async fn run_title(
         &self,
-        request: RunRequest,
+        mut request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        request.system_instructions = None;
+        request.disable_native_subagents = false;
         self.start(request, controls, true)
     }
     async fn run(
@@ -294,7 +264,6 @@ impl Harness for MuseHarness {
     }
 }
 
-/// Whether `request` runs without asking: allow everything, unsandboxed.
 pub(super) fn full_access(request: &RunRequest) -> bool {
     request.auto_approve || request.access.is_full_access()
 }
@@ -303,6 +272,7 @@ fn launch_matches(live: &RunRequest, next: &RunRequest) -> bool {
     live.cwd == next.cwd
         && full_access(live) == full_access(next)
         && live.sandbox == next.sandbox
+        && live.code_mode == next.code_mode
         && live.env == next.env
         && live.mcp == next.mcp
         && live.extra_mcp == next.extra_mcp

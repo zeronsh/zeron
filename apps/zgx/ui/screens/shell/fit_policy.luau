@@ -1,23 +1,36 @@
--- Zeron's panel fit, the policy alone (no state): its widths and which
--- columns a window has room for. screens/shell/fit holds the window's and
--- reads it; see there. (crates/ui settings.rs, shell/panel_layout.rs
--- `horizontal_panel_fit`, shell.rs `content_split`, `right_pane_max_width`,
--- `right_pane_takeover_width`.)
+-- Zeron's panel fit, the policy alone (no state): its widths and which columns a window has room for.
 
 local M = {}
 
--- Zeron's widths (crates/ui settings.rs), in points.
-M.SIDEBAR_MIN, M.SIDEBAR_MAX, M.SIDEBAR_DEFAULT = 242, 400, 256
+M.SIDEBAR_MIN, M.SIDEBAR_MAX, M.SIDEBAR_DEFAULT = 242, 400, 272
 M.FILES_PANEL_MIN, M.FILES_PANEL_DEFAULT, M.FILES_PANEL_MAX = 220, 286, 440
 M.RIGHT_PANE_MIN, M.RIGHT_PANE_DEFAULT = 360, 520
 M.CHAT_PANEL_MIN = 300
+M.PANE_MIN = 288
+M.PAGE_EDGES = 18
 
 export type Column = { open: boolean, at: number }
 export type Fit = { sidebar: boolean, right: boolean, files: boolean, sidebar_limit: number }
 
--- The policy: which of the columns show in a window `viewport` wide, the
--- sidebar preferring `sidebar_width`, the panel expanded or not. (`files_min`:
--- Files' least, Zeron's unless an app's Files column is wider.)
+function M.page_floor(across: number, gap: number): number
+	if across <= 1 then
+		return M.CHAT_PANEL_MIN
+	end
+	return M.PAGE_EDGES + across * M.PANE_MIN + (across - 1) * gap
+end
+
+function M.page_comfort(page_floor: number): number
+	if page_floor <= M.CHAT_PANEL_MIN then
+		return page_floor
+	end
+	local across = math.round((page_floor - M.PAGE_EDGES) / M.PANE_MIN - 0.02)
+	return page_floor + across * (M.RIGHT_PANE_MIN - M.PANE_MIN)
+end
+
+function M.panes_fit(viewport: number, page_floor: number, sidebar: number, panel: number): boolean
+	return page_floor + sidebar + panel <= viewport
+end
+
 function M.panels(
 	viewport: number,
 	sidebar_width: number,
@@ -32,9 +45,6 @@ function M.panels(
 	local open = { sidebar.open, right.open, files.open }
 	local at = { sidebar.at, right.at, files.at }
 	viewport = math.max(viewport, 0)
-	-- Expanded spends only the chat's width on the panel: the other columns
-	-- fit as ever. Below the chat's and the panel's least, the panel alone
-	-- may still take over.
 	local narrow_takeover = expanded and right.open and viewport < M.CHAT_PANEL_MIN + M.RIGHT_PANE_MIN
 	if narrow_takeover then
 		open[1], open[3] = false, false
@@ -61,7 +71,6 @@ function M.panels(
 					else 0,
 			}
 		end
-		-- The least recently opened goes; an expanded panel after the rest.
 		local victim: number? = nil
 		local best: { number }? = nil
 		for i = 1, 3 do
@@ -79,19 +88,18 @@ function M.panels(
 	end
 end
 
--- The panel's share of `available` (what the tools leave the chat and the
--- panel): half, the panel keeping its least and the chat as much of its own
--- as fits.
-function M.content_split(available: number): number
-	return math.min(math.max(available / 2, M.RIGHT_PANE_MIN), math.max(available - M.CHAT_PANEL_MIN, M.RIGHT_PANE_MIN))
+function M.content_split(available: number, page_floor: number?): number
+	return math.min(math.max(available / 2, M.RIGHT_PANE_MIN), math.max(available - (page_floor or M.CHAT_PANEL_MIN), M.RIGHT_PANE_MIN))
 end
 
--- The widest the panel may be dragged: the chat keeps its least.
+function M.panel_room(viewport: number, sidebar: number, tree: number, page_floor: number): number
+	return math.max(viewport - sidebar - tree - page_floor, M.RIGHT_PANE_MIN - tree)
+end
+
 function M.right_pane_max_width(viewport: number, sidebar: number, chat_floor: number): number
 	return math.max(viewport - sidebar - chat_floor, 0)
 end
 
--- The panel expanded: all of the chat's room.
 function M.right_pane_takeover_width(viewport: number, sidebar: number): number
 	return math.max(viewport - sidebar, 0)
 end

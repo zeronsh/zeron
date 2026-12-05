@@ -1,5 +1,9 @@
-//! Explicit, user-requested CLI installation. Catalog probes never call this module's executor.
-use std::{path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+    time::Duration,
+};
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 use zeron_proto::HarnessId;
@@ -38,28 +42,17 @@ enum Method {
     Brew,
 }
 
-// Commands verified against these vendor pages with curl -fsSL on 2026-09-21.
-// https://code.claude.com/docs/en/setup
-// https://github.com/openai/codex/blob/main/README.md
-// https://cursor.com/docs/cli/installation
-// https://opencode.ai/docs/
-// https://pi.dev/docs/latest
-// https://docs.x.ai/developers/release-notes and https://docs.x.ai/build/enterprise
-// https://hermes-agent.nousresearch.com/docs/getting-started/installation
-// https://cli.devin.ai/
 fn methods(id: HarnessId, platform: Platform) -> Vec<Method> {
     use HarnessId::*;
     use Method::*;
     let windows = platform == Platform::Windows;
     match id {
-        // A registry agent installs from its registry entry
-        // (`crate::acp_registry`), never through a vendor script.
         Mock | Registry(_) => vec![],
         Fx if windows => vec![],
         Fx => vec![Shell("curl -fsSL https://fx.sh/setup.sh | bash", "bash")],
         Antigravity => vec![Archive],
         Muse if windows => vec![PowerShell("irm https://dev.meta.ai/install.ps1 | iex")],
-        Muse => vec![Shell("curl -fsSL https://dev.meta.ai/install.sh | sh", "sh")],
+        Muse => vec![Shell("curl -fsSL https://dev.meta.ai/install.sh | bash", "bash")],
         ClaudeCode if windows => vec![PowerShell("irm https://claude.ai/install.ps1 | iex")],
         ClaudeCode => vec![Shell(
             "curl -fsSL https://claude.ai/install.sh | bash",
@@ -152,7 +145,6 @@ pub fn can_install(id: HarnessId) -> bool {
     selected(id).is_some()
 }
 
-/// Portable documented fallback for viewers of a device without installer prerequisites.
 pub fn manual_command(id: HarnessId) -> Option<&'static str> {
     use HarnessId::*;
     Some(match id {
@@ -164,7 +156,7 @@ pub fn manual_command(id: HarnessId) -> Option<&'static str> {
         Grok => "npm install -g @xai-official/grok",
         Hermes => "curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash",
         Devin => "curl -fsSL https://cli.devin.ai/install.sh | bash",
-        Muse => "curl -fsSL https://dev.meta.ai/install.sh | sh",
+        Muse => "curl -fsSL https://dev.meta.ai/install.sh | bash",
         Fx => "curl -fsSL https://fx.sh/setup.sh | bash",
         Antigravity | Mock | Registry(_) => return None,
     })
@@ -227,6 +219,27 @@ fn post_install(id: HarnessId) -> Result<(), HarnessError> {
     )))
 }
 
+fn hide_stand_ins(command: &mut Command, cli: &str) {
+    let std = command.as_std_mut();
+    let path = std
+        .get_envs()
+        .find(|(key, _)| *key == "PATH")
+        .and_then(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
+        .or_else(|| std::env::var_os("PATH"));
+    let Some(path) = path else { return };
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let kept: Vec<&PathBuf> = dirs
+        .iter()
+        .filter(|dir| !crate::executable::is_lazy_installer(&dir.join(cli)))
+        .collect();
+    if kept.len() == dirs.len() {
+        return;
+    }
+    if let Ok(joined) = std::env::join_paths(kept) {
+        std.env("PATH", joined);
+    }
+}
+
 fn configure(command: &mut Command) {
     crate::acp::child::configure(command);
     for (key, _) in std::env::vars_os() {
@@ -234,14 +247,18 @@ fn configure(command: &mut Command) {
             command.env_remove(key);
         }
     }
-    // Preserve explicit PATH additions and include the user's login-shell toolchains.
-    let mut paths: Vec<_> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
+    let mut paths: Vec<_> = crate::preferred_node_dir()
+        .map(std::path::Path::to_path_buf)
+        .into_iter()
+        .collect();
+    paths.extend(
+        std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .unwrap_or_default(),
+    );
     if let Some(path) = crate::shell_env::user_path() {
         paths.extend(std::env::split_paths(&path));
     }
-    // npm can be found in a managed toolchain even when shell startup was disabled.
     if let Some(npm) =
         crate::adapter_install::find_npm().and_then(|p| p.parent().map(PathBuf::from))
     {
@@ -307,8 +324,28 @@ fn shell_command(script: &str) -> Result<Command, HarnessError> {
     Ok(cmd)
 }
 
-/// Only the explicit Install RPC may call this; dropping the future also kills its process group.
+fn install_lock(id: HarnessId) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<HarnessId, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(id)
+        .or_default()
+        .clone()
+}
+
 pub async fn install_harness(id: HarnessId, cancel: CancellationToken) -> Result<(), HarnessError> {
+    let lock = install_lock(id);
+    let waited = lock.try_lock().is_err();
+    let _held = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(HarnessError::Install("installation cancelled".into())),
+        held = lock.lock() => held,
+    };
+    if waited && installed(id) {
+        return Ok(());
+    }
     let method = selected(id).ok_or_else(|| {
         HarnessError::Install(
             "No supported installer or required tools available on this device".into(),
@@ -321,14 +358,15 @@ pub async fn install_harness(id: HarnessId, cancel: CancellationToken) -> Result
             result = tokio::time::timeout(DEADLINE, crate::acp::install_harness(id)) => result.unwrap_or_else(|_| Err(HarnessError::Install("installation timed out after 15 minutes".into()))),
         }
     } else {
-        run(command(method)?, cancel, DEADLINE).await
+        let mut command = command(method)?;
+        hide_stand_ins(&mut command, cli_and_dir(id).0);
+        run(command, cancel, DEADLINE).await
     };
     invalidate_versions(id);
     result?;
     post_install(id)
 }
 
-/// Injection seam for integration tests; unavailable in production builds.
 #[cfg(feature = "installer-fixture")]
 pub async fn install_with_command(
     id: HarnessId,
@@ -344,9 +382,6 @@ pub async fn install_with_command(
 }
 
 async fn capture(mut pipe: impl AsyncRead + Unpin, tail: StderrTail) {
-    // Fixed-size chunks also bound memory for installers emitting an enormous line.
-    // Retain a partial line until newline, and discard overflow until that newline so
-    // a credential split across reads can never leak as an unmarked continuation.
     let mut chunk = [0; 1024];
     let mut line = Vec::new();
     loop {
@@ -418,6 +453,71 @@ mod tests {
         HarnessId::Antigravity,
         HarnessId::Mock,
     ];
+
+    #[cfg(unix)]
+    #[test]
+    fn an_installer_never_sees_an_images_stand_in_for_its_agent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image-bin");
+        let tools = dir.path().join("tools");
+        std::fs::create_dir_all(&image).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        let shim = image.join("pi");
+        std::fs::write(&shim, "#!/bin/sh\n# ascii-harness-shim\nexec lazy pi \"$@\"\n").unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([&tools, &image]).unwrap();
+        let mut command = Command::new("sh");
+        command.env("PATH", &path);
+        hide_stand_ins(&mut command, "pi");
+        let kept = command
+            .as_std_mut()
+            .get_envs()
+            .find(|(k, _)| *k == "PATH")
+            .and_then(|(_, v)| v.map(|v| v.to_os_string()))
+            .unwrap();
+        assert_eq!(std::env::split_paths(&kept).collect::<Vec<_>>(), vec![tools.clone()]);
+        let mut other = Command::new("sh");
+        other.env("PATH", &path);
+        hide_stand_ins(&mut other, "opencode");
+        let kept = other.as_std_mut().get_envs().find(|(k, _)| *k == "PATH").and_then(|(_, v)| v.map(|v| v.to_os_string())).unwrap();
+        assert_eq!(kept, path);
+    }
+
+    #[test]
+    fn each_script_is_piped_to_the_shell_it_requires() {
+        for id in IDS {
+            for platform in [Platform::Unix, Platform::Mac] {
+                for method in methods(id, platform) {
+                    if let Method::Shell(script, shell) = method {
+                        assert!(script.ends_with(&format!("| {shell}")), "{id:?}: `{script}` isn't run by {shell}");
+                        let posix = matches!(id, HarnessId::Codex | HarnessId::Pi);
+                        assert_eq!(shell, if posix { "sh" } else { "bash" }, "{id:?}");
+                    }
+                }
+            }
+            if let Some(manual) = manual_command(id)
+                && manual.starts_with("curl")
+                && let Some(Method::Shell(script, _)) = methods(id, Platform::Unix).first()
+            {
+                assert_eq!(manual, *script, "{id:?}: the command shown is the one run");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn one_install_of_an_agent_at_a_time() {
+        let id = HarnessId::Fx;
+        let held = install_lock(id).lock_owned().await;
+        let cancel = CancellationToken::new();
+        let waiting = tokio::spawn(install_harness(id, cancel.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "waits while another installs");
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
+        assert!(matches!(result, Err(HarnessError::Install(ref m)) if m.contains("cancelled")), "{result:?}");
+        drop(held);
+    }
 
     #[test]
     fn platform_and_prerequisite_matrix() {

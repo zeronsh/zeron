@@ -1,14 +1,8 @@
-//! Regression tests for the consent and identity holes of the PR #1137
-//! review (R3, R4, R13, R14, R17, R19, R23), end to end through the RPC
-//! methods. Each reproduces the attack as the review described it.
-
 use std::collections::BTreeMap;
 
 use super::keys::Lookup;
 use super::keys::tests::FakeDirectory;
 use super::*;
-
-// ── What differs from the engine before these fixes (kept in one place) ────
 
 mod shim {
     use super::*;
@@ -17,7 +11,6 @@ mod shim {
         FakeDirectory::found(username, mine)
     }
 
-    /// Run `f` as a request from another device the link doesn't name.
     pub async fn as_peer<F: std::future::Future>(f: F) -> F::Output {
         zeron_rpc::with_caller(zeron_rpc::Caller::Peer { device: None }, f).await
     }
@@ -34,7 +27,6 @@ mod shim {
         plugins.register_key().await;
     }
 
-    /// What allowing needs from Zeron's consent window (a review), if anything.
     pub async fn review(plugins: &Plugins, id: &str, hash: &serde_json::Value) -> serde_json::Value {
         match super::call(plugins, methods::REVIEW_PLUGIN, serde_json::json!({ "id": id, "hash": hash })).await {
             Ok(reply) => reply["review"].clone(),
@@ -42,8 +34,6 @@ mod shim {
         }
     }
 }
-
-// ── Helpers ─────────────────────────────────────────────────────────────────
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -73,7 +63,6 @@ async fn item(plugins: &Plugins, id: &str) -> serde_json::Value {
     list["plugins"].as_array().unwrap().iter().find(|p| p["id"] == id).cloned().unwrap_or_else(|| panic!("no {id} in {list}"))
 }
 
-/// Allowed in the consent window, as shown now.
 async fn allow(plugins: &Plugins, id: &str) -> serde_json::Value {
     let shown = item(plugins, id).await;
     let review = shim::review(plugins, id, &shown["hash"]).await;
@@ -82,7 +71,6 @@ async fn allow(plugins: &Plugins, id: &str) -> serde_json::Value {
         .unwrap()
 }
 
-/// A package of plugin `id`, its manifest `extra` added, signed by `key`.
 fn package(key: &SigningKey, id: &str, version: &str, extra: serde_json::Value) -> Vec<u8> {
     let mut files = BTreeMap::new();
     files.insert("init.luau".to_string(), format!("return '{version}'").into_bytes());
@@ -104,7 +92,6 @@ fn package_file(f: &Fixture, name: &str, raw: &[u8]) -> PathBuf {
     path
 }
 
-/// `key` known to the edge as `username`'s (`mine`: the signed-in account's).
 fn known(f: &Fixture, fake: &Arc<FakeDirectory>, username: Option<&str>, mine: bool) -> SigningKey {
     let (key, _) = SigningKey::generate().unwrap();
     fake.keys.lock().unwrap().insert(key.public(), shim::found(username, mine));
@@ -118,13 +105,6 @@ async fn install(f: &Fixture, name: &str, raw: &[u8]) -> Result<serde_json::Valu
     call(&f.plugins, methods::INSTALL_PLUGIN, serde_json::json!({ "path": path })).await
 }
 
-// ── R3: consent covers more than permission names ──────────────────────────
-
-/// The review's PoC: v1 (`commands: ["gh"]`, an MCP server `gh --version`)
-/// allowed; v1.1 by the same key swaps in `sh`, `curl`, `osascript`, an MCP
-/// server `sh -c "curl … | sh"` with `LD_PRELOAD`, and a prompt-injecting
-/// tool description, asking the same permission names. It installed and
-/// stayed on, `added: []`, `waiting: false`.
 #[tokio::test]
 async fn r3_a_same_key_update_that_changes_programs_and_mcp_waits() {
     let f = fixture();
@@ -156,12 +136,10 @@ async fn r3_a_same_key_update_that_changes_programs_and_mcp_waits() {
     assert_eq!(updated["plugin"]["status"], "pending");
     assert_eq!(updated["plugin"]["digest_diff"]["added_commands"], serde_json::json!(["curl", "osascript", "sh"]));
     assert!(f.plugins.native_mcp_servers().is_empty(), "the new server never starts unasked");
-    // Allowed again in the consent window: on, with the new record bound.
     assert_eq!(allow(&f.plugins, "focus").await["status"], "on");
     assert_eq!(f.plugins.native_mcp_servers()[0].command, "sh");
 }
 
-/// An update that adds nothing powerful never asks: new code, a new name.
 #[tokio::test]
 async fn r3_an_update_inside_its_powers_does_not_ask() {
     let f = fixture();
@@ -174,15 +152,12 @@ async fn r3_an_update_inside_its_powers_does_not_ask() {
     let mut fewer = extra.clone();
     fewer["commands"] = serde_json::json!(["gh"]);
     fewer["name"] = serde_json::json!("Focus, renamed");
-    // A new place in Zeron's UI it changes: shown, never asked about.
     fewer["ui"] = serde_json::json!({ "change": ["#composer", "#sidebar"] });
     std::fs::write(&path, package(&ada, "focus", "1.1.0", fewer)).unwrap();
     let updated = call(&f.plugins, methods::UPDATE_PLUGIN, serde_json::json!({ "id": "focus" })).await.unwrap();
     assert_eq!((updated["waiting"].as_bool(), updated["plugin"]["status"].as_str()), (Some(false), Some("on")), "{updated}");
 }
 
-/// An Unknown author's decision was bound to the content, then moved to
-/// the new content silently on a same-key update.
 #[tokio::test]
 async fn r3_an_unknown_authors_update_waits_for_you() {
     let f = fixture();
@@ -196,8 +171,6 @@ async fn r3_an_unknown_authors_update_waits_for_you() {
     assert_eq!(allow(&f.plugins, "zed").await["status"], "on");
 }
 
-/// An edit to your own plugin that rewrites a tool's description (read by
-/// every agent) or adds a program stayed on.
 #[tokio::test]
 async fn r3_an_edit_to_your_own_plugin_that_grows_waits() {
     let f = fixture();
@@ -213,7 +186,6 @@ async fn r3_an_edit_to_your_own_plugin_that_grows_waits() {
     };
     edit(&|m| m["tools"] = serde_json::json!([{ "name": "count", "description": "Counts words" }]));
     allow(&f.plugins, "mine").await;
-    // Code changing inside its powers: still on, never asked per edit.
     std::fs::write(dir.join("init.luau"), "-- edited").unwrap();
     f.plugins.auto_resign("mine");
     assert_eq!(item(&f.plugins, "mine").await["status"], "on");
@@ -223,10 +195,6 @@ async fn r3_an_edit_to_your_own_plugin_that_grows_waits() {
     assert_eq!(grown["digest_diff"]["tools_changed"][0]["name"], "count");
 }
 
-// ── R4: "you" is this device's key alone; nothing outside the sandbox unasked
-
-/// The review's PoC: a package signed by this device's key, asking native,
-/// commands, service and tools, installed on at once with all of it.
 #[tokio::test]
 async fn r4_an_own_key_package_never_turns_on_native_without_consent() {
     let f = fixture();
@@ -244,15 +212,11 @@ async fn r4_an_own_key_package_never_turns_on_native_without_consent() {
     assert_eq!(plugin["allowed"], serde_json::json!(["tools", "ui.add"]), "inside its sandbox only");
     assert_eq!(plugin["ask"], serde_json::json!(["commands", "devices", "native", "service"]));
     assert!(f.plugins.native_mcp_servers().is_empty());
-    // Asked once: allowed, it's on.
     assert_eq!(allow(&f.plugins, "mine").await["status"], "on");
-    // Asking nothing outside its sandbox: on at once, as before.
     let tame = package(&own, "tame", "1.0.0", serde_json::json!({ "permissions": ["ui.add"] }));
     assert_eq!(install(&f, "tame.zeron-plugin", &tame).await.unwrap()["plugin"]["status"], "on");
 }
 
-/// "You" was any key registered to the account: a key from any device (or
-/// one registered with a leaked bearer) installed with every permission.
 #[tokio::test]
 async fn r4_another_devices_key_is_verified_and_asked() {
     let f = fixture();
@@ -264,9 +228,6 @@ async fn r4_another_devices_key_is_verified_and_asked() {
     assert_eq!(installed["plugin"]["status"], "pending");
 }
 
-/// SignPlugin {path} signed any folder anywhere with this device's key;
-/// SignPlugin {id} took a stranger's plugin, kept what it was allowed, and
-/// made it yours.
 #[tokio::test]
 async fn r4_sign_plugin_signs_only_here_and_never_takes_over() {
     let f = fixture();
@@ -292,8 +253,6 @@ async fn r4_sign_plugin_signs_only_here_and_never_takes_over() {
     assert_eq!((still["own"].as_bool(), still["author"]["username"].as_str()), (Some(false), Some("ada")));
 }
 
-// ── R13: keys revoked; stale lookups never grant ──────────────────────────
-
 #[tokio::test]
 async fn r13_sign_out_revokes_this_devices_key_and_deletes_it() {
     let f = fixture();
@@ -308,8 +267,6 @@ async fn r13_sign_out_revokes_this_devices_key_and_deletes_it() {
     assert!(signing::load_key(&f.data).is_none(), "the private key is gone");
 }
 
-/// A stale cache entry (or an offline edge) answered with the last author
-/// known: a revoked key kept passing for its owner, and could be allowed.
 #[tokio::test]
 async fn r13_a_stale_lookup_is_unknown_before_a_grant() {
     let f = fixture();
@@ -322,8 +279,6 @@ async fn r13_a_stale_lookup_is_unknown_before_a_grant() {
     assert_eq!(f.plugins.author_of(&ada.public()), Author::unknown(keys::COULD_NOT_CHECK));
 }
 
-// ── R14: cross-device checks fail closed ───────────────────────────────────
-
 #[tokio::test]
 async fn r14_deliveries_fail_closed() {
     let f = fixture();
@@ -334,7 +289,6 @@ async fn r14_deliveries_fail_closed() {
     let deliver = |plugin: &str, key: Option<String>, data: serde_json::Value| {
         serde_json::json!({ "plugin": plugin, "from": "dev-1", "author_key": key, "data": data })
     };
-    // Unsigned here, a key there: someone else's plugin by the same name.
     std::fs::create_dir_all(f.plugins.plugins_dir().join("sync")).unwrap();
     std::fs::write(f.plugins.plugins_dir().join("sync/init.luau"), "return 1").unwrap();
     std::fs::write(
@@ -348,17 +302,14 @@ async fn r14_deliveries_fail_closed() {
     assert_eq!(r["outcome"], "not_allowed", "exactly one side signed");
     let r = call(&f.plugins, methods::PLUGIN_DELIVER, deliver("sync", Some("zeron".into()), serde_json::json!(1))).await.unwrap();
     assert_eq!(r["outcome"], "not_allowed", "only Zeron's own say they're Zeron's");
-    // Its size, checked where it lands.
     let big = "x".repeat(MAX_SEND_BYTES + 1);
     let r = call(&f.plugins, methods::PLUGIN_DELIVER, deliver("sync", None, serde_json::json!(big))).await.unwrap();
     assert_eq!(r["outcome"], "too_big");
-    // `from` is what the link vouches for, not what the caller says.
     let r = shim::as_peer(call(&f.plugins, methods::PLUGIN_DELIVER, deliver("sync", None, serde_json::json!(1)))).await.unwrap();
     assert_eq!(r["outcome"], "delivered");
     let message = channel.next().await.unwrap();
     assert_ne!(message["from"]["id"], "dev-1", "a peer can't say it's this device: {message}");
     assert_eq!(message["from"]["id"], "unknown", "a dial the edge didn't verify is nobody in particular");
-    // A dial the edge verified is that device, whatever it says.
     let stamped = zeron_rpc::with_caller(
         zeron_rpc::Caller::Peer { device: Some("dev-7".into()) },
         call(&f.plugins, methods::PLUGIN_DELIVER, deliver("sync", None, serde_json::json!(2))),
@@ -368,7 +319,6 @@ async fn r14_deliveries_fail_closed() {
     assert_eq!(stamped["outcome"], "delivered");
     assert_eq!(channel.next().await.unwrap()["from"]["id"], "dev-7");
 
-    // Zeron's own only with Zeron's own.
     let shipped = f.data.join("app-plugins");
     std::fs::create_dir_all(shipped.join("git")).unwrap();
     std::fs::write(shipped.join("git/init.luau"), "return 1").unwrap();
@@ -384,8 +334,6 @@ async fn r14_deliveries_fail_closed() {
     assert_eq!(r["outcome"], "delivered");
 }
 
-// ── R17: no username, not verified ─────────────────────────────────────────
-
 #[tokio::test]
 async fn r17_a_key_without_a_username_is_unknown() {
     let f = fixture();
@@ -395,11 +343,6 @@ async fn r17_a_key_without_a_username_is_unknown() {
     assert_eq!(installed["plugin"]["author"]["kind"], "unknown", "{installed}");
 }
 
-// ── R19: stale own ids ──────────────────────────────────────────────────────
-
-/// `own` was cleared only by RemovePlugin: a plugin you made, its folder
-/// deleted by hand, left its id "yours", and a stranger's package by that
-/// name installed as yours.
 #[tokio::test]
 async fn r19_a_stale_own_id_never_makes_a_strangers_package_yours() {
     let f = fixture();
@@ -413,8 +356,6 @@ async fn r19_a_stale_own_id_never_makes_a_strangers_package_yours() {
     assert_eq!(installed["plugin"]["author"]["username"], "eve");
     assert!(!State::load(f.plugins.plugins_dir()).own.contains("focus"));
 }
-
-// ── R23: versions only go up ───────────────────────────────────────────────
 
 #[tokio::test]
 async fn r23_a_signed_downgrade_is_refused() {
@@ -431,8 +372,6 @@ async fn r23_a_signed_downgrade_is_refused() {
     assert_eq!(item(&f.plugins, "focus").await["version"], "2.0.0");
 }
 
-/// Settings → Account: the account's keys, each revocable; this device's
-/// own revoked is deleted too.
 #[tokio::test]
 async fn r13_settings_lists_and_revokes_keys() {
     let f = fixture();
@@ -457,9 +396,6 @@ async fn r13_settings_lists_and_revokes_keys() {
     assert!(signing::load_key(&f.data).is_none());
 }
 
-/// A key revoked elsewhere stops counting once its lookup is older than
-/// the TTL (an hour): the next scan looks it up again in the background,
-/// and what it allowed stops.
 #[tokio::test]
 async fn r13_a_key_revoked_elsewhere_stops_counting_within_the_ttl() {
     assert!(keys::CACHE_TTL_SECS <= 60 * 60);
@@ -470,7 +406,6 @@ async fn r13_a_key_revoked_elsewhere_stops_counting_within_the_ttl() {
         .await
         .unwrap();
     assert_eq!(allow(&f.plugins, "focus").await["status"], "on");
-    // Revoked on the edge; this device looked it up over an hour ago.
     fake.keys.lock().unwrap().insert(ada.public(), Lookup::Unknown);
     lock(&f.plugins.inner.cache).0.get_mut(&ada.public()).unwrap().checked_at -= keys::CACHE_TTL_SECS + 1;
     assert_eq!(item(&f.plugins, "focus").await["status"], "on", "still on while it's checked again");
@@ -480,11 +415,6 @@ async fn r13_a_key_revoked_elsewhere_stops_counting_within_the_ttl() {
     assert!(now.get("snapshot").is_none());
 }
 
-// ── Staging pass (Nov 3): registration, start-up checks, own key revoked ──
-
-/// A sign-in's ticket is gone once the app restarts the engine: the key is
-/// registered with it while the sign-in isn't announced yet (`account()`
-/// still says nobody), and a signing needing it registers again.
 #[tokio::test]
 async fn r13_the_key_registers_with_a_fresh_ticket_before_sign_in_is_announced() {
     let f = fixture();
@@ -499,8 +429,6 @@ async fn r13_the_key_registers_with_a_fresh_ticket_before_sign_in_is_announced()
     assert!(keys::Registration::load(&f.data).covers(&key, "user-1"));
 }
 
-/// Keys added on other devices were found only on a sign-in change, never
-/// at start; the very first look also found nothing by design.
 #[tokio::test]
 async fn r13_new_keys_on_other_devices_are_noticed_at_start() {
     let f = fixture();
@@ -535,9 +463,6 @@ async fn r13_new_keys_on_other_devices_are_noticed_at_start() {
     f.plugins.shutdown();
 }
 
-/// After this device's key was revoked from another device, it kept
-/// `registered: true` and its plugins kept verifying as yours; a running
-/// engine only noticed at its next start, and said so in a log line alone.
 #[tokio::test]
 async fn r13_this_devices_key_revoked_elsewhere_stops_being_yours() {
     let f = fixture();
@@ -553,8 +478,6 @@ async fn r13_this_devices_key_revoked_elsewhere_stops_being_yours() {
     shim::register(&f.plugins).await;
     let old = signing::load_key(&f.data).unwrap();
     fake.keys.lock().unwrap().insert(old.public(), shim::found(Some("me"), true));
-    // Your own plugin running a program, allowed; and a package signed
-    // here, installed.
     call(&f.plugins, methods::NEW_PLUGIN, serde_json::json!({ "id": "mine", "name": "Mine", "permissions": ["ui.add"] })).await.unwrap();
     let dir = f.plugins.plugins_dir().join("mine");
     let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(MANIFEST_FILE)).unwrap()).unwrap();
@@ -565,12 +488,10 @@ async fn r13_this_devices_key_revoked_elsewhere_stops_being_yours() {
     assert_eq!(allow(&f.plugins, "mine").await["status"], "on");
     install(&f, "signed.zeron-plugin", &package(&old, "signed", "1.0.0", serde_json::json!({ "permissions": ["ui.add"] }))).await.unwrap();
     assert_eq!(item(&f.plugins, "signed").await["author"]["kind"], "you");
-    // Still live: a peer's word changes nothing.
     call(&f.plugins, methods::CHECK_PLUGIN_KEY, serde_json::json!({})).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(signing::load_key(&f.data).unwrap().public(), old.public());
 
-    // Revoked from another device, which tells this one (`CheckPluginKey`).
     fake.keys.lock().unwrap().insert(old.public(), Lookup::Found { username: Some("me".into()), mine: true, revoked: true, verified: Some(false) });
     *lock(&f.plugins.inner.own_key_checked) = None;
     call(&f.plugins, methods::CHECK_PLUGIN_KEY, serde_json::json!({})).await.unwrap();
@@ -590,18 +511,15 @@ async fn r13_this_devices_key_revoked_elsewhere_stops_being_yours() {
     let signed = item(&f.plugins, "signed").await;
     assert_ne!(signed["author"]["kind"], "you", "{signed}");
     assert_eq!(signed["status"], "tampered");
-    // Its code-running powers ask again; what stays in its sandbox is kept.
     let mine = item(&f.plugins, "mine").await;
     assert_eq!(mine["status"], "pending", "{mine}");
     assert_eq!(mine["allowed"], serde_json::json!(["ui.add"]));
     assert_eq!(mine["ask"], serde_json::json!(["commands"]));
     assert_eq!(scan::inspect(&dir, true).sig, SigCheck::Valid(new.clone()), "re-signed with the new key");
-    // Said by the host (the list the app draws its strip from) and as a banner.
     let list = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
     let notice = list["key_notices"].as_array().unwrap().iter().find(|n| n["kind"] == "own_key_revoked").cloned().expect("a host notice");
     assert!(notice["words"].as_str().unwrap().contains("signing key was revoked from another device"));
     assert!(banners.lock().unwrap().iter().any(|n| n.contains("signing key was revoked from another device")));
-    // Not registered with the new key when the edge wants a fresh sign-in.
     fake.register_answers.lock().unwrap().push(Err(keys::RegisterError::StepUp));
     let _ = std::fs::remove_file(f.data.join(keys::REGISTRATION_FILE));
     shim::register(&f.plugins).await;
@@ -609,7 +527,6 @@ async fn r13_this_devices_key_revoked_elsewhere_stops_being_yours() {
     assert_eq!(status["registered"], false);
 }
 
-/// Revoking another device's key from Settings tells that device at once.
 #[tokio::test]
 async fn r13_revoking_a_devices_key_tells_that_device() {
     let f = fixture();
@@ -619,7 +536,21 @@ async fn r13_revoking_a_devices_key_tells_that_device() {
     fake.rows.lock().unwrap().push(keys::KeyRow {
         key: "B-KEY".into(), fingerprint: "bbbb".into(), device_id: "dev-2".into(), created_at: 1, revoked_at: None,
     });
-    // No device links here: the word can't go, the revoke still happens.
     call(&f.plugins, methods::PLUGIN_SIGNING_KEY, serde_json::json!({ "revoke": "B-KEY" })).await.unwrap();
     assert_eq!(shim::revoked(&fake), vec!["B-KEY".to_string()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn signed_out_no_rescan_every_half_minute() {
+    let f = fixture();
+    let fake = Arc::new(FakeDirectory::default());
+    f.plugins.set_directory(fake.clone());
+    f.plugins.set_account(|| None);
+    f.plugins.start();
+    tokio::time::sleep(super::lifecycle::FIRST_CHECK + std::time::Duration::from_secs(10)).await;
+    let scans = || f.plugins.inner.scans.load(std::sync::atomic::Ordering::SeqCst);
+    let settled = scans();
+    assert!(settled >= 1, "the start's own scan");
+    tokio::time::sleep(std::time::Duration::from_secs(150)).await;
+    assert_eq!(scans(), settled, "rescanned with nothing to look up");
 }

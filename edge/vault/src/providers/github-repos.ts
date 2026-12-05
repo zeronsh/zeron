@@ -1,29 +1,36 @@
-/**
- * The repositories a user's GitHub connection can reach, for the "add a
- * GitHub project" flow on Cloud. The vault makes these calls itself so the
- * token never leaves it; callers get repository metadata only.
- *
- * Source of truth is the GitHub App's installations (`/user/installations`,
- * then each installation's repositories). A user with no installation gets an
- * empty list: Cloud sessions can only reach installed repositories, so
- * listing others (`/user/repos`) would offer projects that can't be cloned
- * or pushed. Every list follows `Link: rel="next"`,
- * but ONLY to `https://api.github.com` — a next link anywhere else would
- * carry the bearer token off-site — and stops at `MAX_REPOS` repositories or
- * `MAX_REQUESTS` calls, whichever comes first (one DO call must stay well
- * inside the Workers subrequest budget).
- */
 import type { GithubRepoView } from "../api";
 import { isObject, nonEmptyString, upstream, type FetchFn } from "./types";
+
+export interface FoundInstallation {
+  readonly id: number;
+  readonly target?: string;
+  readonly targetType?: string;
+}
+
+export const toInstallation = (item: unknown): (FoundInstallation & { readonly suspended: boolean }) | undefined => {
+  if (!isObject(item) || typeof item.id !== "number") return undefined;
+  const account = isObject(item.account) ? item.account : {};
+  return {
+    id: item.id,
+    ...(typeof account.login === "string" ? { target: account.login } : {}),
+    ...(typeof account.type === "string" ? { targetType: account.type } : {}),
+    suspended: !!item.suspended_at
+  };
+};
 
 export const GITHUB_API = "https://api.github.com";
 export const MAX_REPOS = 1000;
 const MAX_REQUESTS = 30;
 const PAGE = "per_page=100";
 
+export interface ListedRepo {
+  readonly repo: GithubRepoView;
+  readonly installationId: number;
+  readonly push: boolean;
+}
+
 export type RepoListing =
-  | { readonly kind: "ok"; readonly repos: GithubRepoView[] }
-  /** GitHub answered 401: the stored token is dead. */
+  | { readonly kind: "ok"; readonly repos: ListedRepo[]; readonly installations: FoundInstallation[] }
   | { readonly kind: "unauthorized" }
   | { readonly kind: "failed"; readonly reason: string };
 
@@ -36,7 +43,6 @@ const isGithubApi = (url: string): boolean => {
   }
 };
 
-/** The `rel="next"` target of a Link header, if it stays on api.github.com. */
 export const nextPage = (link: string | null): string | undefined => {
   if (!link) return undefined;
   for (const part of link.split(",")) {
@@ -60,7 +66,6 @@ export const toRepoView = (value: unknown): GithubRepoView | undefined => {
   };
 };
 
-/** Case-insensitive substring filter on `fullName`; most recently pushed first. */
 export const filterRepos = (repos: readonly GithubRepoView[], query?: string): GithubRepoView[] => {
   const needle = query?.trim().toLowerCase() ?? "";
   return repos
@@ -76,9 +81,8 @@ export const listGithubRepos = async (accessToken: string, fetchFn: FetchFn): Pr
     "x-github-api-version": "2022-11-28"
   };
   let requests = 0;
-  const repos = new Map<string, GithubRepoView>();
+  const repos = new Map<string, ListedRepo>();
 
-  /** Walk one paginated list; `take` returns false to stop early. */
   const walk = async (
     first: string,
     items: (body: unknown) => unknown[] | undefined,
@@ -98,45 +102,71 @@ export const listGithubRepos = async (accessToken: string, fetchFn: FetchFn): Pr
     }
     return undefined;
   };
-  const addRepo = (item: unknown): boolean => {
+  const addRepo = (installationId: number) => (item: unknown): boolean => {
     const repo = toRepoView(item);
-    if (repo && !repos.has(repo.fullName)) repos.set(repo.fullName, repo);
+    if (repo && !repos.has(repo.fullName)) {
+      repos.set(repo.fullName, { repo, installationId, push: canPush(item) });
+    }
     return repos.size < MAX_REPOS;
   };
 
-  const installations: number[] = [];
+  const installations: FoundInstallation[] = [];
   const listed = await walk(
     `${GITHUB_API}/user/installations?${PAGE}`,
     (body) => (isObject(body) && Array.isArray(body.installations) ? body.installations : undefined),
     (item) => {
-      if (isObject(item) && typeof item.id === "number") installations.push(item.id);
+      const found = toInstallation(item);
+      if (found && !found.suspended) installations.push(found);
       return true;
     }
   );
   if (listed) return listed;
 
-  for (const id of installations) {
+  for (const { id } of installations) {
     if (repos.size >= MAX_REPOS) break;
     const failed = await walk(
       `${GITHUB_API}/user/installations/${id}/repositories?${PAGE}`,
       (body) => (isObject(body) && Array.isArray(body.repositories) ? body.repositories : undefined),
-      addRepo
+      addRepo(id)
     );
     if (failed) return failed;
   }
-  return { kind: "ok", repos: [...repos.values()] };
+  return { kind: "ok", repos: [...repos.values()], installations };
+};
+
+const canPush = (item: unknown): boolean => {
+  const permissions = isObject(item) && isObject(item.permissions) ? item.permissions : undefined;
+  return !permissions || permissions.push === true || permissions.admin === true || permissions.maintain === true;
+};
+
+export const mergeListings = (
+  listings: readonly { readonly account?: string; readonly repos: readonly ListedRepo[] }[]
+): GithubRepoView[] => {
+  const merged = new Map<string, { first: ListedRepo; push: string[]; read: string[] }>();
+  for (const { account, repos } of listings) {
+    for (const listed of repos) {
+      const key = listed.repo.fullName.toLowerCase();
+      const entry = merged.get(key) ?? { first: listed, push: [], read: [] };
+      merged.set(key, entry);
+      if (account) (listed.push ? entry.push : entry.read).push(account);
+    }
+  }
+  return [...merged.values()].map(({ first, push, read }) => {
+    const accounts = [...push, ...read];
+    return {
+      ...first.repo,
+      installationId: first.installationId,
+      ...(accounts[0] ? { account: accounts[0], accounts } : {})
+    };
+  });
 };
 
 export type BranchListing =
   | { readonly kind: "ok"; readonly branches: string[] }
   | { readonly kind: "unauthorized" }
-  /** 404: no such repository, or the connection can't see it. */
   | { readonly kind: "not_found" }
   | { readonly kind: "failed"; readonly reason: string };
 
-/** Branch names of `owner/name` as the user token sees them (the composer's
- * base-branch picker for a new Cloud session). Same pagination rules as the
- * repository listing. */
 export const listGithubBranches = async (
   accessToken: string,
   repo: string,

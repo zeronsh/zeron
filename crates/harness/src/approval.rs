@@ -1,34 +1,25 @@
-//! Approvals asked of the person. A run that is not in full access asks
-//! before what its [`AccessMode`] does not cover; every driver asks the same
-//! way — a yes/no question through [`crate::RunControls::request_input`] —
-//! so an approval reads alike whichever agent raised it.
 use zeron_proto::{AccessMode, UserInputAnswer, UserInputQuestion};
 
 pub const ALLOW: &str = "Yes";
 pub const DENY: &str = "No";
 
-/// What an agent wants to do, for deciding whether its mode covers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Write, edit or delete files.
     Edit,
-    /// Anything else: a shell command, network, an MCP or unknown tool.
     Other,
 }
 
-/// Whether `access` lets the agent go ahead with `action` without asking.
 pub fn allowed_without_asking(access: AccessMode, action: Action) -> bool {
     match access {
         AccessMode::FullAccess => true,
         AccessMode::AutoAcceptEdits => action == Action::Edit,
-        AccessMode::Supervised => false,
+        AccessMode::Auto | AccessMode::Supervised => false,
     }
 }
 
-/// A yes/no approval question: `header` names the kind ("Approve command"),
-/// `question` says what and ends asking ("… Allow it?").
 pub fn question(header: impl Into<String>, question: impl Into<String>) -> UserInputQuestion {
     UserInputQuestion {
+        note: None,
         id: uuid::Uuid::new_v4().to_string(),
         header: header.into(),
         question: question.into(),
@@ -39,16 +30,12 @@ pub fn question(header: impl Into<String>, question: impl Into<String>) -> UserI
     }
 }
 
-/// Whether `answers` approve `question`. Anything but an explicit yes —
-/// a no, free text, or the questions closed unanswered — is a refusal, so
-/// the agent is never allowed silently.
 pub fn approved(question: &UserInputQuestion, answers: &[UserInputAnswer]) -> bool {
     answers.iter().any(|a| {
         a.question_id == question.id && a.labels.iter().any(|l| l.eq_ignore_ascii_case(ALLOW))
     })
 }
 
-/// "`agent` wants to run `command`. Allow it?"
 pub fn command(agent: &str, command: &str) -> UserInputQuestion {
     let command = command.trim();
     question(
@@ -61,7 +48,6 @@ pub fn command(agent: &str, command: &str) -> UserInputQuestion {
     )
 }
 
-/// "`agent` wants to modify a, b. Allow it?"
 pub fn edit(agent: &str, paths: &[&str]) -> UserInputQuestion {
     question(
         "Approve file change",
@@ -73,7 +59,6 @@ pub fn edit(agent: &str, paths: &[&str]) -> UserInputQuestion {
     )
 }
 
-/// "`agent` wants to use `tool`. Allow it?", with what it says it is for.
 pub fn tool(agent: &str, tool: &str, detail: Option<&str>) -> UserInputQuestion {
     let detail = detail
         .map(str::trim)

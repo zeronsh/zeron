@@ -1,7 +1,3 @@
--- Setup, the last step: the organization is made. What was set up, in
--- three lines (its name and address, who was invited, where its chats
--- live), and the way into it. Nothing to go back to.
-
 local ds = require("@ds")
 local kit = require("@demos/example_kit")
 

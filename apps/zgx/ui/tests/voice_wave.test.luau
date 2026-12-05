@@ -1,0 +1,48 @@
+local function bar(app: any, i: number): (number, number, number)
+	local line = string.match(app:tree("#voice-wave"), `#voice%-bar%-{i} [^\n]*`)
+	expect(line ~= nil).to_be(true)
+	local x, w, h = string.match(line, "(%-?[%d.]+),%-?[%d.]+ ([%d.]+)x([%d.]+)")
+	return tonumber(x) :: number, tonumber(w) :: number, tonumber(h) :: number
+end
+
+local function listening(): any
+	local app = mount("dictation_fixture.luau")
+	app:resize(960, 700)
+	app:frames(30)
+	app:command("listen")
+	app:frames(30)
+	return app
+end
+
+test("the bars follow the host's levels, newest at the trailing edge", function()
+	local app = listening()
+	local _, w, h = bar(app, 1)
+	expect(w).to_be(3)
+	expect(h).to_be(3)
+	app:command("levels")
+	app:frames(3)
+	local x1, _, h1 = bar(app, 1)
+	local x2, _, h2 = bar(app, 2)
+	local x3, _, h3 = bar(app, 3)
+	expect(h1).to_be(16)
+	expect(math.abs(h2 - 8.64) < 0.5).to_be(true)
+	expect(h3).to_be(3)
+	expect(x1 - x2).to_be(6)
+	expect(x2 - x3).to_be(6)
+	expect(app:error()).to_be(nil)
+end)
+
+test("finalizing holds the bars; starting is the baseline alone", function()
+	local app = listening()
+	app:command("levels")
+	app:frames(3)
+	app:command("finalizing")
+	app:frames(5)
+	local _, _, h = bar(app, 1)
+	expect(h).to_be(16)
+	app:command("starting")
+	app:frames(5)
+	expect(app:has("#voice-wave")).to_be(true)
+	expect(app:has("#voice-bar-1")).to_be(false)
+	expect(app:error()).to_be(nil)
+end)

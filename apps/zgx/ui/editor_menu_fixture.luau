@@ -1,9 +1,3 @@
--- Editors with the design system's text menu (ds/editor_menu), for
--- tests/editor_menu.test.luau. The host's part (src/editor_menu.rs: what the
--- editor at the click can do, and doing it) is stubbed here: the editor's
--- state is what the test sets in `test_editor_state`, and each action asked
--- for is noted in `test_editor_calls`.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()

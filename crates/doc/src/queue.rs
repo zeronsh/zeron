@@ -1,59 +1,28 @@
-//! The pending-message queue on a session doc.
-//!
-//! What you typed while the agent was busy, held where every device can see it
-//! (and edit it) until the host has somewhere to put it. Distinct from the
-//! `commands` ledger next door: commands are append-only and immutable by
-//! design (rule 1), and a queue whose rows can be retyped, reordered and
-//! dropped is the opposite of that. So it gets its own container.
-//!
-//! `queue` is a **LoroMovableList** rather than the plain `LoroList` the rest
-//! of the doc uses. A plain list has no move: reordering means delete+insert,
-//! which two devices doing it at once resolve into duplicated or lost rows.
-//! MovableList carries a real move op, so concurrent reorders converge on one
-//! order with every row still present exactly once.
-//!
-//! Writers: any device (unlike `messages`, which is host-only). The host is
-//! the only one that *takes* from the queue — see `DocHost::drain_queue`.
-
 use loro::ToJson;
 use serde::{Deserialize, Serialize};
+use zeron_proto::ChatConfig;
 
 use crate::schema::{DocError, SessionDoc};
 
-/// One unsent message waiting its turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueuedMessage {
-    /// Stable through promotion: the host uses this as the transcript user
-    /// message id when the row is finally dispatched.
     pub id: String,
-    /// What the user typed. Never empty — emptying it deletes the row.
     pub text: String,
-    /// Committed upload paths, staged at queue time so the row never points at
-    /// files that only exist on the device that typed it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
-    /// Do not automatically steer this row into a live turn. The row remains
-    /// visible until turn end or an explicit Steer now / Send now action.
     #[serde(default, skip_serializing_if = "is_false")]
     pub hold_for_turn_end: bool,
-    /// Device that queued it.
     pub issued_by: String,
-    /// Epoch millis.
     pub issued_at: i64,
-    /// Epoch millis of the last text edit, when there has been one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edited_at: Option<i64>,
-    /// Host-authoritative barrier preventing this row from reaching the
-    /// agent while a client has an edit open. Expired edits fail closed into
-    /// `ReviewRequired`; they never silently become sendable again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_gate: Option<QueueDeliveryGate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<ChatConfig>,
 }
 
-/// Why a queued row is not currently eligible for automatic or explicit
-/// delivery. Kept on the row so moves preserve it and deleting the row cannot
-/// leave an orphaned lease behind.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -96,12 +65,12 @@ impl QueuedMessage {
             issued_at: 0,
             edited_at: None,
             delivery_gate: None,
+            config: None,
         }
     }
 }
 
 impl SessionDoc {
-    /// The queue in send order. Malformed rows skip rather than poison the read.
     pub fn read_queue(&self) -> Result<Vec<QueuedMessage>, DocError> {
         let raw = self
             .doc()
@@ -115,7 +84,6 @@ impl SessionDoc {
         Ok(items.into_iter().filter_map(queued_from_json).collect())
     }
 
-    /// Append to the back of the queue.
     pub fn push_queued(&self, item: &QueuedMessage) -> Result<(), DocError> {
         if item.id.trim().is_empty() {
             return Err(DocError::Schema("queued message id required".into()));
@@ -123,17 +91,20 @@ impl SessionDoc {
         if item.text.trim().is_empty() {
             return Err(DocError::Schema("queued message text required".into()));
         }
+        let _row = self.queue_row_guard();
         let queue = self.doc().get_movable_list("queue");
         let map = queue.push_container(loro::LoroMap::new())?;
         write_queued_map(&map, item)?;
-        self.doc().commit();
+        self.commit();
         Ok(())
     }
 
-    /// Put a row back at `index` (clamped). The host's undo for a send that
-    /// failed after the row was taken: it goes back where it was rather than to
-    /// the back of the queue, so a failed "send now" doesn't demote the message
-    /// the user just called urgent.
+    fn queue_row_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.queue_rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn insert_queued(&self, index: usize, item: &QueuedMessage) -> Result<(), DocError> {
         if item.id.trim().is_empty() {
             return Err(DocError::Schema("queued message id required".into()));
@@ -142,15 +113,13 @@ impl SessionDoc {
             return Err(DocError::Schema("queued message text required".into()));
         }
         let queue = self.doc().get_movable_list("queue");
+        let _row = self.queue_row_guard();
         let map = queue.insert_container(index.min(queue.len()), loro::LoroMap::new())?;
         write_queued_map(&map, item)?;
-        self.doc().commit();
+        self.commit();
         Ok(())
     }
 
-    /// Retype one row. Empty text means "I don't want to send this after all",
-    /// so the row goes — that is the delete gesture, not an error.
-    /// `false` when there is no such row, or the text is unchanged.
     pub fn set_queued_text(&self, id: &str, text: &str, now_ms: i64) -> Result<bool, DocError> {
         if text.trim().is_empty() {
             return self.remove_queued(id);
@@ -172,12 +141,10 @@ impl SessionDoc {
         }
         map.insert("text", text)?;
         map.insert("editedAt", now_ms)?;
-        self.doc().commit();
+        self.commit();
         Ok(true)
     }
 
-    /// Install, replace or clear a host-authoritative delivery barrier.
-    /// Callers serialize this with the host's queue drain lock.
     pub fn set_queued_delivery_gate(
         &self,
         id: &str,
@@ -200,16 +167,10 @@ impl SessionDoc {
                 map.delete("deliveryGate")?;
             }
         }
-        self.doc().commit();
+        self.commit();
         Ok(true)
     }
 
-    /// Resolve an edit in one document commit. `None` cancels and preserves
-    /// the old text; an empty replacement discards the row; any other value
-    /// updates the text and clears the delivery gate atomically.
-    ///
-    /// Lease ownership is deliberately checked by `DocHost` while holding
-    /// its drain lock immediately before this method is called.
     pub fn finish_queued_edit(
         &self,
         id: &str,
@@ -219,9 +180,6 @@ impl SessionDoc {
         self.finish_queued_edit_with_attachments(id, replacement, None, now_ms)
     }
 
-    /// Replace text and optional attachment paths in the same CRDT commit
-    /// that releases the row. `None` preserves attachments for older clients;
-    /// an empty slice explicitly removes all attachments.
     pub fn finish_queued_edit_with_attachments(
         &self,
         id: &str,
@@ -259,12 +217,10 @@ impl SessionDoc {
             map.insert("editedAt", now_ms)?;
         }
         map.delete("deliveryGate")?;
-        self.doc().commit();
+        self.commit();
         Ok(true)
     }
 
-    /// Move a row to `to` (clamped to the queue's bounds). `false` when the row
-    /// is missing or already sits there.
     pub fn move_queued(&self, id: &str, to: usize) -> Result<bool, DocError> {
         let queue = self.doc().get_movable_list("queue");
         let Some(from) = index_of(&queue, id) else {
@@ -275,33 +231,27 @@ impl SessionDoc {
             return Ok(false);
         }
         queue.mov(from, to)?;
-        self.doc().commit();
+        self.commit();
         Ok(true)
     }
 
-    /// Drop a row. `false` when it was already gone (another device took it).
     pub fn remove_queued(&self, id: &str) -> Result<bool, DocError> {
         let queue = self.doc().get_movable_list("queue");
         let Some(index) = index_of(&queue, id) else {
             return Ok(false);
         };
         queue.delete(index, 1)?;
-        self.doc().commit();
+        self.commit();
         Ok(true)
     }
 
-    /// Remove a row and hand it back — the host's "send this one" path.
-    /// `None` when it is already gone, which is the race we want: two devices
-    /// popping the same row means exactly one of them gets it.
     pub fn take_queued(&self, id: &str) -> Result<Option<QueuedMessage>, DocError> {
+        let _row = self.queue_row_guard();
         let queue = self.doc().get_movable_list("queue");
         let Some(index) = index_of(&queue, id) else {
             return Ok(None);
         };
         let item = self.read_queue()?.into_iter().find(|item| item.id == id);
-        // Delivery gates are a model invariant, not merely a UI/engine
-        // convention. This keeps future take call sites from accidentally
-        // sending a row that is being edited or awaiting review.
         if item
             .as_ref()
             .is_some_and(|item| item.delivery_gate.is_some())
@@ -309,11 +259,10 @@ impl SessionDoc {
             return Ok(None);
         }
         queue.delete(index, 1)?;
-        self.doc().commit();
+        self.commit();
         Ok(item)
     }
 
-    /// Remove and return the head — the host's turn-end flush.
     pub fn take_queue_head(&self) -> Result<Option<QueuedMessage>, DocError> {
         let Some(head) = self.read_queue()?.into_iter().next() else {
             return Ok(None);
@@ -359,6 +308,12 @@ fn write_queued_map(map: &loro::LoroMap, item: &QueuedMessage) -> Result<(), Doc
             crate::schema::loro_value_from_json(&serde_json::to_value(gate)?),
         )?;
     }
+    if let Some(config) = &item.config {
+        map.insert(
+            "config",
+            crate::schema::loro_value_from_json(&serde_json::to_value(config)?),
+        )?;
+    }
     Ok(())
 }
 
@@ -392,8 +347,6 @@ fn queued_from_json(v: serde_json::Value) -> Option<QueuedMessage> {
         delivery_gate: match v.get("deliveryGate") {
             None | Some(serde_json::Value::Null) => None,
             Some(gate) => serde_json::from_value(gate.clone()).ok().or_else(|| {
-                // A future gate kind must fail closed on an older host. Treat
-                // it as review-required instead of silently sending the row.
                 Some(QueueDeliveryGate::ReviewRequired {
                     previous_lease_id: String::new(),
                     owner_device_id: String::new(),
@@ -402,6 +355,10 @@ fn queued_from_json(v: serde_json::Value) -> Option<QueuedMessage> {
                 })
             }),
         },
+        config: v
+            .get("config")
+            .filter(|c| !c.is_null())
+            .and_then(|c| serde_json::from_value(c.clone()).ok()),
     })
 }
 
@@ -411,6 +368,35 @@ mod tests {
 
     fn doc() -> SessionDoc {
         SessionDoc::init("chat-1").unwrap()
+    }
+
+    #[test]
+    fn a_row_is_whole_the_moment_anything_can_take_it() {
+        const ROWS: usize = 400;
+        let doc = doc();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        std::thread::scope(|scope| {
+            let taker = scope.spawn(|| {
+                let mut taken = 0;
+                while taken < ROWS {
+                    assert!(std::time::Instant::now() < deadline, "rows went missing: {taken} of {ROWS}");
+                    for row in doc.read_queue().unwrap() {
+                        if let Some(got) = doc.take_queued(&row.id).unwrap() {
+                            assert!(got.hold_for_turn_end, "taken half written: {got:?}");
+                            assert_eq!(got.attachments, ["a.png"], "taken half written");
+                            taken += 1;
+                        }
+                    }
+                }
+            });
+            for n in 0..ROWS {
+                let mut row = item(&format!("row-{n}"), "text");
+                row.hold_for_turn_end = true;
+                row.attachments = vec!["a.png".into()];
+                doc.push_queued(&row).unwrap();
+            }
+            taker.join().unwrap();
+        });
     }
 
     fn item(id: &str, text: &str) -> QueuedMessage {
@@ -423,6 +409,7 @@ mod tests {
             issued_at: 1_000,
             edited_at: None,
             delivery_gate: None,
+            config: None,
         }
     }
 
@@ -434,8 +421,6 @@ mod tests {
             .collect()
     }
 
-    /// A send that fails after the row was taken puts it back where it was,
-    /// not at the end: the queue is an order the user chose.
     #[test]
     fn insert_restores_a_taken_row_at_the_head() {
         let doc = doc();
@@ -585,12 +570,10 @@ mod tests {
         assert_eq!(rows[0].text, "edited");
         assert_eq!(rows[0].edited_at, Some(2_000));
 
-        // Same text again is not a write.
         assert!(!doc.set_queued_text("q1", "edited", 3_000).unwrap());
 
         assert!(doc.set_queued_text("q1", "   ", 3_000).unwrap());
         assert_eq!(texts(&doc), vec!["second"]);
-        // Editing a row that is already gone is a no-op, not an error.
         assert!(!doc.set_queued_text("q1", "again", 4_000).unwrap());
     }
 
@@ -602,10 +585,8 @@ mod tests {
         }
         assert!(doc.move_queued("q3", 0).unwrap());
         assert_eq!(texts(&doc), vec!["c", "a", "b"]);
-        // Past the end clamps to the back rather than failing.
         assert!(doc.move_queued("q3", 99).unwrap());
         assert_eq!(texts(&doc), vec!["a", "b", "c"]);
-        // Already there, and unknown ids: no write.
         assert!(!doc.move_queued("q3", 2).unwrap());
         assert!(!doc.move_queued("nope", 0).unwrap());
     }
@@ -656,7 +637,6 @@ mod tests {
             SessionDoc::from_doc(forked)
         };
 
-        // Two devices reorder at once, and one of them also retypes a row.
         a.move_queued("q3", 0).unwrap();
         b.move_queued("q1", 2).unwrap();
         b.set_queued_text("q2", "b-edited", 5_000).unwrap();
@@ -677,5 +657,37 @@ mod tests {
             "every row survives exactly once"
         );
         assert!(left.iter().any(|i| i.text == "b-edited"));
+    }
+
+    #[test]
+    fn queued_config_round_trips_through_moves_and_edits() {
+        let d = doc();
+        let cfg = ChatConfig {
+            harness: zeron_proto::HarnessId::Antigravity,
+            model: Some("gemini-4-neon".into()),
+            reasoning: Some(zeron_proto::ReasoningLevel::High),
+            model_options: serde_json::Map::new(),
+            sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+            access: zeron_proto::AccessMode::FullAccess,
+            plan: false,
+        };
+        let mut switched = item("q-switch", "try neon");
+        switched.config = Some(cfg.clone());
+        d.push_queued(&item("q-plain", "plain")).unwrap();
+        d.push_queued(&switched).unwrap();
+
+        d.move_queued("q-switch", 0).unwrap();
+        d.set_queued_text("q-switch", "try neon edited", 2_000).unwrap();
+
+        let rows = d.read_queue().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, "q-switch");
+        assert_eq!(rows[0].text, "try neon edited");
+        assert_eq!(rows[0].config.as_ref(), Some(&cfg));
+        assert_eq!(rows[1].id, "q-plain");
+        assert_eq!(rows[1].config, None);
+
+        let taken = d.take_queued("q-switch").unwrap().unwrap();
+        assert_eq!(taken.config.as_ref(), Some(&cfg));
     }
 }

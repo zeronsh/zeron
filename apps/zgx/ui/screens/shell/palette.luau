@@ -1,12 +1,4 @@
--- The command palette (⌘K, or the sidebar's Search): the design system's
--- (ds.CommandPalette) over the main window, finding any session across
--- your projects (archived ones too, marked so), what you can do (a new
--- chat, in a project of your choosing), where you can go (settings' pages)
--- and what you can flip (the look, the sidebar, the template in use). With
--- nothing typed,
--- pinned sessions and what you used lately come first.
---
--- `Palette()`: placed once in the window.
+-- The command palette (⌘K, or the sidebar's Search): the design system's (ds.CommandPalette) over the main window, finding any session across your projects (archi
 
 local CommandPalette = require("@ds/command_palette")
 local material = require("@ds/material")
@@ -26,13 +18,10 @@ local themes = require("@app/screens/themes/state")
 local keys = require("@app/screens/shell/keys")
 local host = require("@app/screens/settings/host")
 
--- What was used lately, by id, the latest first (kept across launches).
 local recent = ui.persist("shell_palette_recent", {} :: { string })
 
 type Item = any
 
--- A chat as the palette lists it: its glyph, state, project, branch and
--- where it runs, as the sidebar's regular row says it.
 local function session_items(): { Item }
 	local now = sessions.now:get()
 	local projects: { [string]: sessions.Project } = {}
@@ -59,6 +48,7 @@ local function session_items(): { Item }
 				time = c.updated,
 				agent = c.agent,
 				project = if p then p.name else nil,
+				project_id = if p then p.id else nil,
 				hue = if p then (route.look(p.id) or { hue = route.hue(p.id) }).hue else nil,
 				src = if p then (route.look(p.id) or {}).src else nil,
 				emoji = if p then (route.look(p.id) or {}).emoji else nil,
@@ -90,7 +80,6 @@ local function session_items(): { Item }
 	return out
 end
 
--- A new chat in one of your projects (or none).
 local function projects_page(): any
 	return {
 		id = "projects",
@@ -98,11 +87,12 @@ local function projects_page(): any
 		placeholder = locale.s("shell.palette.search_projects"),
 		items = function(): { Item }
 			local out: { Item } = {}
-			for _, p in sessions.now:get().projects do
+			for _, p in sessions.projects:get() do
 				table.insert(out, {
 					id = `project:{p.id}`,
 					label = p.name,
 					section = locale.s("shell.palette.projects"),
+					project = p.id,
 					hue = (route.look(p.id) or { hue = route.hue(p.id) }).hue,
 					src = (route.look(p.id) or {}).src,
 					emoji = (route.look(p.id) or {}).emoji,
@@ -129,7 +119,6 @@ local function projects_page(): any
 	}
 end
 
--- The colour scheme, one of three.
 local function theme_page(): any
 	local items: { Item } = {}
 	local schemes: { { value: onboarding_state.Appearance, label: string } } = {
@@ -154,9 +143,6 @@ local function theme_page(): any
 	return { id = "theme", title = locale.s("shell.palette.theme"), items = items }
 end
 
--- The templates you can run Zeron in, Zeron's own first: picking one uses it
--- as the Templates page's Use does (the engine's UseTemplate), live. The
--- one in use is checked.
 local function template_items(): { Item }
 	local out: { Item } = {}
 	for _, t in templates.list:get() do
@@ -185,9 +171,6 @@ local function template_items(): { Item }
 	return out
 end
 
--- Every theme Zeron can wear, Zeron's first: picking one wears it for each
--- scheme it has, as the Themes page's Use does. One worn for every scheme
--- it can be is checked.
 local function theme_items(): { Item }
 	local out: { Item } = {}
 	for _, e in themes.entries:get() do
@@ -223,7 +206,41 @@ local function theme_items(): { Item }
 	return out
 end
 
--- The files the session's panel has open, the one last in front first.
+local menu_commands = ui.shared("app.menu_commands", {} :: { any })
+local LISTED: { [string]: boolean } = {
+	["shell.new_chat"] = true,
+	["shell.new_project"] = true,
+	["shell.archive"] = true,
+	["shell.toggle_sidebar"] = true,
+	["shell.settings"] = true,
+	["shell.reload"] = true,
+	["shell.reload_interface"] = true,
+	["shell.palette"] = true,
+}
+local DEFAULT_INTERFACE = "zeron.use-zeron-template"
+local function command_items(): { Item }
+	local out: { Item } = {}
+	for _, c in menu_commands:get() do
+		local id = c.id :: string
+		if not LISTED[id] then
+			local default = id == DEFAULT_INTERFACE
+			table.insert(out, {
+				id = `menu:{id}`,
+				label = if default then locale.s("shell.palette.default_interface") else c.title,
+				section = locale.s(if default then "shell.palette.templates" else "shell.palette.commands"),
+				icon = if default then "gallery" else nil,
+				shortcut = c.key,
+				keywords = if default then "template interface safe revert" else c.menu,
+				verb = locale.s("shell.palette.run"),
+				run = function()
+					host.invoke("app.run_menu_command", id)
+				end,
+			})
+		end
+	end
+	return out
+end
+
 local function opened_files(session: any, project: any): { string }
 	local state: any = boundary.load("@app/screens/panel/state")
 	local files: any = boundary.load("@app/screens/files")
@@ -258,11 +275,6 @@ local function opened_files(session: any, project: any): { string }
 	return out
 end
 
--- The open session's files, found by name, the workspace's own search
--- (Zeron's palette Files): a promise of rows, best first; a file opens in
--- the session's panel. Nothing typed: its recent files, those its panel
--- has open first, then what the workspace changed lately (the search's
--- answer to nothing), each once. No session open: none.
 local function search_files(query: string): any
 	local project, session = route.project:peek(), route.session:peek()
 	local target = if session then paths.target_of(project, session) else nil
@@ -277,8 +289,6 @@ local function search_files(query: string): any
 		end
 	end
 	return {
-		-- (Told again as more comes: the names at once, then what's in the
-		-- files, as Zeron's palette fills its In Files.)
 		after = function(_, ok: (any) -> (), fail: ((any) -> ())?)
 			local names: { Item } = {}
 			local inside: { Item } = {}
@@ -316,7 +326,6 @@ local function search_files(query: string): any
 					end
 				end
 				for _, f in (if type(found) == "table" then found else {}) do
-					-- (Files: a folder isn't something it opens.)
 					if not f.dir and type(f.path) == "string" then
 						add(f.path :: string)
 					end
@@ -327,8 +336,6 @@ local function search_files(query: string): any
 					fail(err)
 				end
 			end)
-			-- What's in the files (Zeron's In Files: up to three lines a file),
-			-- looked again while the engine is still indexing them.
 			if recent or not files_api.search_content then
 				return
 			end
@@ -367,8 +374,6 @@ local function search_files(query: string): any
 	}
 end
 
--- A settings page's title in the locale shown: settings' own word for it
--- where it says one (`title_of`), else its title.
 local function page_title(id: string, title: string): string
 	local of = (settings :: any).title_of
 	return if type(of) == "function" then of(id, title) else title
@@ -395,8 +400,6 @@ local function root(): { Item }
 			icon = "folder",
 			shortcut = "cmd+shift+n",
 			keywords = "add folder repository clone",
-			-- Its steps a page of this palette, as "New chat in…": it slides
-			-- there, and Back comes back.
 			page = function(): any
 				local add: any = boundary.load("@app/screens/shell/add_project")
 				return if add then add.page() else nil
@@ -409,12 +412,10 @@ local function root(): { Item }
 			icon = "list",
 			shortcut = "cmd+b",
 			run = function()
-				-- (As ⌘B: hidden for room, it comes back.)
 				fit.toggle_sidebar()
 			end,
 		},
 	}
-	-- The session open archived (as ⌘⇧A; not while its agent works).
 	local open = route.current:get()
 	if open.name == "session" and open.session then
 		local id = open.session :: string
@@ -437,10 +438,6 @@ local function root(): { Item }
 			end
 		end
 	end
-	-- The app itself, for when something has left it in a bad state:
-	-- relaunched whole (the engine keeps running, the chat open comes back),
-	-- or its interface's scripts evaluated again in place. (Their keys, if
-	-- Settings → Shortcuts gave them any.)
 	local function key_of(id: string): string?
 		local combo = keys.combo(id)
 		return if combo ~= "" then combo else nil
@@ -467,7 +464,6 @@ local function root(): { Item }
 			host.invoke("app.reload_interface")
 		end,
 	})
-	-- Where settings go: each of its pages.
 	for _, id in settings.pages:get() do
 		local page = settings.page(id)
 		if page then
@@ -496,6 +492,9 @@ local function root(): { Item }
 	for _, t in theme_items() do
 		table.insert(out, t)
 	end
+	for _, c in command_items() do
+		table.insert(out, c)
+	end
 	for _, s in session_items() do
 		table.insert(out, s)
 	end
@@ -509,7 +508,6 @@ return function(): Node
 		CommandPalette {
 			open = view.palette,
 			recent = recent,
-			-- (Its placeholder read as it's drawn: the locale shown then.)
 			root = setmetatable({ id = "root", title = "Zeron", items = root, search = search_files, scopes = true }, {
 				__index = function(_, field: string): any
 					return if field == "placeholder" then locale.s("shell.palette.search") else nil

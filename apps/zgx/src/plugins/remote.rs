@@ -1,19 +1,3 @@
-//! Another of your devices' plugins, for Settings → Plugins' device
-//! switcher. Plugins are per device (what each runs, what each allowed), and
-//! the engine forwards their calls to the device they name
-//! (`targetDeviceId`). What the chosen device lists is watched while it's
-//! shown and published as `plugins.remote`, never as `plugins` (that is what
-//! this window loads, and another device's list must never load here):
-//!
-//!   { device = id?, state = "idle" | "loading" | "ready" | "offline",
-//!     list = { PluginItem } }   (the engine's items: their `icon_svg` its own)
-//!
-//! `plugins.target(id | nil)` chooses it (nil: this device, the page's own
-//! list). Asked again for the same device, it looks again with the list
-//! kept (a visit, the device coming back online). Every action the page takes
-//! names its device itself (`device`), so a dialog confirmed after a switch
-//! still acts where it was opened.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -29,7 +13,6 @@ pub struct Remote {
     state: Cell<&'static str>,
     items: RefCell<Vec<Item>>,
     watch: RefCell<Option<Watch>>,
-    /// Bumped each time it's asked to look: answers to an older ask go.
     generation: Cell<u64>,
 }
 
@@ -44,8 +27,6 @@ fn value(device: Option<&str>, state: &str, items: &[Item]) -> Value {
     Value::record(fields)
 }
 
-/// An engine error that says the device can't be reached (its link, or
-/// this Mac's engine), not that the call itself failed.
 pub fn unreachable(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     engine::outcome(error) == "offline" || lower.contains("cannot reach") || lower.contains("timed out") || lower.contains("timeout")
@@ -71,7 +52,6 @@ impl Remote {
         self.target.borrow().clone()
     }
 
-    /// Plugin `id` as the device shown lists it.
     pub fn item(&self, device: &str, id: &str) -> Option<Item> {
         if self.target.borrow().as_deref() != Some(device) {
             return None;
@@ -83,8 +63,6 @@ impl Remote {
         self.shared.set(value(self.target.borrow().as_deref(), self.state.get(), &self.items.borrow()));
     }
 
-    /// The device's list (`{ dirs, plugins }`), in name order as this
-    /// device's is.
     fn heard(&self, frame: &Json) {
         let mut list: Vec<Item> = frame["plugins"]
             .as_array()
@@ -97,8 +75,6 @@ impl Remote {
         self.state.set("ready");
     }
 
-    /// A call to `device` failed: when it couldn't reach it and that's the
-    /// device shown, the page says it's offline.
     pub fn failed(&self, device: &str, error: &str) {
         if self.target.borrow().as_deref() == Some(device) && unreachable(error) {
             self.watch.borrow_mut().take();
@@ -108,8 +84,6 @@ impl Remote {
     }
 }
 
-/// Shows `target`'s plugins (none: this device's, and the watch stops). The
-/// same device again looks again, its list kept meanwhile.
 pub fn retarget(bridge: &Rc<Bridge>, target: Option<String>) {
     let r = &bridge.remote;
     let same = *r.target.borrow() == target;
@@ -127,8 +101,6 @@ pub fn retarget(bridge: &Rc<Bridge>, target: Option<String>) {
     load(bridge);
 }
 
-/// Asks the device shown for its list, then watches it (again on each new
-/// connection to the engine).
 pub fn load(bridge: &Rc<Bridge>) {
     let Some(device) = bridge.remote.target() else { return };
     let run = bridge.remote.generation.get();
@@ -174,7 +146,37 @@ fn watch(bridge: &Rc<Bridge>, device: &str, run: u64) {
     *bridge.remote.watch.borrow_mut() = Some(handle);
 }
 
-/// `params` addressed to `device` (none: this one's engine).
+pub const PIECE: usize = 384 << 10;
+const MAX_FILE: u64 = 64 << 20;
+
+pub async fn send_file<F, Fut>(path: &str, stage: F) -> Result<String, String>
+where
+    F: Fn(Json) -> Fut,
+    Fut: std::future::Future<Output = Result<Json, String>>,
+{
+    use base64::Engine as _;
+    let meta = std::fs::metadata(path).map_err(|_| "That file can't be found.".to_string())?;
+    if !meta.is_file() {
+        return Err("That isn't a file.".into());
+    }
+    if meta.len() > MAX_FILE {
+        return Err("That plugin file is too big".into());
+    }
+    let raw = std::fs::read(path).map_err(|e| format!("Couldn't read it: {e}"))?;
+    let mut upload = Json::Null;
+    let pieces: Vec<&[u8]> = if raw.is_empty() { vec![&[][..]] } else { raw.chunks(PIECE).collect() };
+    for piece in pieces {
+        let staged = stage(json!({ "upload": upload, "data": base64::engine::general_purpose::STANDARD.encode(piece) })).await?;
+        upload = staged["upload"].clone();
+    }
+    upload.as_str().map(str::to_owned).ok_or_else(|| "The other device didn't take the file".into())
+}
+
+pub fn install_sent(path: &str, upload: &str) -> Json {
+    let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    json!({ "upload": upload, "name": name })
+}
+
 pub fn addressed(device: Option<&str>, mut params: Json) -> Json {
     if let (Some(device), Some(object)) = (device, params.as_object_mut()) {
         object.insert("targetDeviceId".into(), json!(device));
@@ -182,12 +184,10 @@ pub fn addressed(device: Option<&str>, mut params: Json) -> Json {
     params
 }
 
-/// The device an action names (`{ device = id }`), if it names one.
 pub fn device_of(arg: &Value) -> Option<String> {
     arg.field("device").map(crate::auth::text).filter(|d| !d.is_empty())
 }
 
-/// An action's plugin and device: `id`, or `{ id, device? }`.
 pub fn id_and_device(arg: &Value) -> (String, Option<String>) {
     match arg.field("id") {
         Some(id) => (crate::auth::text(id), device_of(arg)),
@@ -214,11 +214,45 @@ mod tests {
         assert_eq!(id_and_device(&here), ("focus".into(), None));
     }
 
+    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(future)
+    }
+
+    #[test]
+    fn a_file_goes_to_another_device_in_pieces() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("focus.zeron-plugin");
+        let raw: Vec<u8> = (0..(PIECE * 2 + 10)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &raw).unwrap();
+        let sent = RefCell::new(Vec::<Json>::new());
+        let upload = block_on(send_file(path.to_str().unwrap(), |piece| {
+            sent.borrow_mut().push(piece);
+            async { Ok(json!({ "upload": "u1" })) }
+        }))
+        .unwrap();
+        assert_eq!(upload, "u1");
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0]["upload"], Json::Null, "a new upload");
+        assert!(sent[1..].iter().all(|p| p["upload"] == "u1"), "then added to");
+        let back: Vec<u8> = sent
+            .iter()
+            .flat_map(|p| base64::engine::general_purpose::STANDARD.decode(p["data"].as_str().unwrap()).unwrap())
+            .collect();
+        assert_eq!(back, raw);
+        assert_eq!(
+            install_sent(path.to_str().unwrap(), "u1"),
+            json!({ "upload": "u1", "name": "focus.zeron-plugin" })
+        );
+        let refused = block_on(send_file(path.to_str().unwrap(), |_| async { Err("offline".to_string()) }));
+        assert_eq!(refused, Err("offline".into()));
+    }
+
     #[test]
     fn a_device_out_of_reach_reads_as_offline() {
         assert!(unreachable("cannot reach device d1: remote routing unavailable (offline)"));
         assert!(unreachable("offline"));
-        // (As the engine says it, the two-engine rig's device-z.)
         assert!(unreachable("transport: peer device-z: unreachable (backing off after 1 failed dials; retrying in ~4s)"));
         assert!(!unreachable("Another device installs a plugin from a link (url), not a file on this one"));
     }

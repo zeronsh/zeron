@@ -1,7 +1,3 @@
-//! Host RPCs over the device-room relay (`zeron_rpc::LinkCache`: one cached,
-//! self-evicting link per target device, dark-peer fast-fail, dial cooldown),
-//! plus the multi-call transfers built on it and the PR-status watches.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -17,17 +13,12 @@ use crate::error::{ClientError, Result};
 use crate::rpc::ProgressFn;
 use crate::{lock, now_ms};
 
-/// Default unary deadline (engine forward DEFAULT); long ones below.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// Raw bytes per UploadChunk slice (≈680k base64 chars — under Cloudflare's
-/// 1 MiB WS message cap with envelope headroom; a multiple of 3 so slices
-/// encode independently).
 const UPLOAD_SLICE_BYTES: usize = 510_000;
 const UPLOAD_PARALLEL: usize = 3;
-/// A device with presence older than this reads Dark (no dial) once the
-/// registry has been live long enough to have heard its beats.
 const DARK_AFTER_MS: i64 = 5 * 60_000;
 const LIVENESS_WARMUP_MS: i64 = 60_000;
+const WATCH_RETRY_MIN: Duration = Duration::from_millis(500);
 
 pub(crate) fn deadline(method: &str) -> Duration {
     match method {
@@ -52,8 +43,7 @@ fn map_rpc(device_id: &str, method: &str, err: RpcError) -> ClientError {
 pub(crate) struct Relay {
     links: Arc<LinkCache>,
     watches: Mutex<HashMap<WatchKey, CancellationToken>>,
-    /// Devices whose engine lacks WatchCheckoutChangeRequest (cleared on
-    /// registry reconnect).
+    alive: tokio::sync::watch::Sender<u64>,
     unsupported: Mutex<HashSet<String>>,
 }
 
@@ -112,8 +102,14 @@ impl Relay {
         Self {
             links,
             watches: Mutex::new(HashMap::new()),
+            alive: tokio::sync::watch::Sender::new(0),
             unsupported: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub(crate) fn release(&self) {
+        self.stop_watches();
+        self.links.close_all();
     }
 
     pub(crate) fn shutdown(&self) {
@@ -123,13 +119,11 @@ impl Relay {
         }
     }
 
-    /// Presence says `device_id` is alive again: dial immediately next time.
     pub(crate) fn peer_alive(&self, device_id: &str) {
         self.links.reset_cooldown(device_id);
+        self.alive.send_modify(|beats| *beats = beats.wrapping_add(1));
     }
 
-    /// One unary call with a deadline; a stale cached link is retried once
-    /// on a fresh dial.
     pub(crate) async fn call(&self, device_id: &str, method: &str, params: Value) -> Result<Value> {
         let timeout = deadline(method);
         for attempt in 0..2 {
@@ -158,9 +152,6 @@ impl Relay {
         unreachable!("the second attempt always returns")
     }
 
-    /// Open a host stream (terminal output, a subagent's transcript). The
-    /// subscription cancels host-side when dropped; a stale cached link is
-    /// dropped so the caller's retry dials fresh.
     pub(crate) async fn subscribe(
         &self,
         device_id: &str,
@@ -189,8 +180,6 @@ impl Relay {
         }
     }
 
-    /// Chunked upload (`UploadChunk` ×N with `seq`, then `UploadCommit`).
-    /// Returns the durable host path. Idempotent per `upload_id`.
     pub(crate) async fn upload(
         &self,
         device_id: &str,
@@ -276,7 +265,6 @@ impl Relay {
             .ok_or_else(|| ClientError::HostError("UploadCommit returned no path".into()))
     }
 
-    /// `ReadAttachmentChunk` until done.
     pub(crate) async fn read_attachment(&self, device_id: &str, path: &str) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         let mut offset: u64 = 0;
@@ -317,7 +305,6 @@ impl Relay {
         lock(&self.unsupported).clear();
     }
 
-    /// Converge the running PR-status streams onto `targets`.
     pub(crate) fn reconcile_watches(&self, inner: &Arc<ClientInner>, targets: HashSet<WatchKey>) {
         let unsupported = lock(&self.unsupported).clone();
         let mut watches = lock(&self.watches);
@@ -345,12 +332,15 @@ impl Relay {
     }
 }
 
-/// One `WatchCheckoutChangeRequest` stream, retried 0.5s→5s forever (last
-/// snapshot kept through gaps); an engine without the method marks the
-/// device unsupported.
+const WATCH_RETRY_MAX: Duration = Duration::from_secs(120);
+
+fn next_watch_retry(wait: Duration) -> Duration {
+    (wait * 2).min(WATCH_RETRY_MAX)
+}
+
 fn spawn_watch(weak: Weak<ClientInner>, key: WatchKey, cancel: CancellationToken) {
     crate::runtime::shared().spawn(async move {
-        let mut backoff = Duration::from_millis(500);
+        let mut backoff = WATCH_RETRY_MIN;
         loop {
             if cancel.is_cancelled() {
                 return;
@@ -358,7 +348,16 @@ fn spawn_watch(weak: Weak<ClientInner>, key: WatchKey, cancel: CancellationToken
             let Some(inner) = weak.upgrade() else { return };
             let Some(live) = inner.live() else { return };
             let links = live.relay.links.clone();
+            let mut alive = live.relay.alive.subscribe();
+            let fresh = inner.presence_fresh(&key.device_id);
             drop(inner);
+            if !fresh {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = alive.changed() => backoff = WATCH_RETRY_MIN,
+                }
+                continue;
+            }
             let result = async {
                 let client = links.client(&key.device_id).await?;
                 client
@@ -386,7 +385,7 @@ fn spawn_watch(weak: Weak<ClientInner>, key: WatchKey, cancel: CancellationToken
                     if status.device_id != key.device_id || status.cwd != key.cwd {
                         continue;
                     }
-                    backoff = Duration::from_millis(500);
+                    backoff = WATCH_RETRY_MIN;
                     let Some(inner) = weak.upgrade() else { return };
                     inner.workspace.put_change_request(status);
                     inner.recompute_workspace();
@@ -405,8 +404,27 @@ fn spawn_watch(weak: Weak<ClientInner>, key: WatchKey, cancel: CancellationToken
             tokio::select! {
                 _ = cancel.cancelled() => return,
                 _ = tokio::time::sleep(backoff) => {}
+                _ = alive.changed() => backoff = WATCH_RETRY_MIN / 2,
             }
-            backoff = (backoff * 2).min(Duration::from_secs(5));
+            backoff = next_watch_retry(backoff);
         }
     });
+}
+
+#[cfg(test)]
+mod watch_retry_tests {
+    use super::*;
+
+    #[test]
+    fn a_host_thats_away_is_retried_ever_more_slowly() {
+        let mut wait = Duration::from_millis(500);
+        let mut waits = Vec::new();
+        for _ in 0..10 {
+            wait = next_watch_retry(wait);
+            waits.push(wait);
+        }
+        assert_eq!(waits[0], Duration::from_secs(1));
+        assert_eq!(*waits.last().unwrap(), WATCH_RETRY_MAX);
+        assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
 }

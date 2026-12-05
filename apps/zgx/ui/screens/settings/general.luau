@@ -1,12 +1,4 @@
--- Settings → General: how the composer and conversations behave, where
--- pull requests open, which model names threads, and this Mac's git
--- settings: the shipping app's General (crates/ui settings/shortcuts.rs's
--- page, thread_naming.rs, worktrees.rs), in the gallery's Settings parts.
---
--- The composer's and the links' are this Mac's preferences (prefs.luau),
--- read where they apply. Thread naming, commit credit and the worktree
--- folder are the engine's (`settings.engine`): asked once a visit, each
--- change shown at once and put back if the engine refuses it.
+-- Settings → General: how the composer and conversations behave, where pull requests open, which model names threads, and this Mac's git settings: the shipping ap
 
 local host = require("@app/screens/settings/host")
 local ds = require("@ds")
@@ -28,14 +20,15 @@ search.index(M.ID, ui.t("settings.general.title"), ui.t("settings.general.terms"
 	{ key = "compact_mode", title = ui.t("settings.general.compact_mode.label"), terms = ui.t("settings.general.compact_mode.terms") },
 	{ key = "escape_stops", title = ui.t("settings.general.escape_stops.label"), terms = ui.t("settings.general.escape_stops.terms") },
 	{ key = "close_panel", title = ui.t("settings.general.close_panel.label"), terms = ui.t("settings.general.close_panel.terms") },
+	{ key = "keep_running", title = ui.t("settings.general.keep_running.label"), terms = ui.t("settings.general.keep_running.terms") },
 	{ key = "hide_emails", title = ui.t("settings.general.hide_emails.label"), section = ui.t("settings.general.privacy"), terms = ui.t("settings.general.hide_emails.terms") },
-	{ key = "pull_requests", title = ui.t("settings.general.pull_requests.label"), section = ui.t("settings.general.links"), terms = ui.t("settings.general.pull_requests.terms") },
+	{ key = "keep_chats_local", title = ui.t("settings.general.keep_chats_local.label"), section = ui.t("settings.general.privacy"), terms = ui.t("settings.general.keep_chats_local.terms") },
 	{ key = "thread_naming", title = ui.t("settings.general.thread_naming.label"), terms = ui.t("settings.general.thread_naming.terms") },
+	{ key = "async_delegation", title = ui.t("settings.general.async_delegation.label"), terms = ui.t("settings.general.async_delegation.terms") },
 	{ key = "worktrees", title = ui.t("settings.general.worktrees.label"), section = ui.t("settings.general.git"), terms = ui.t("settings.general.worktrees.terms") },
 	{ key = "commit_credit", title = ui.t("settings.general.commit_credit.label"), section = ui.t("settings.general.git"), terms = ui.t("settings.general.commit_credit.terms") },
 })
 
--- The engine's settings for this Mac, as last heard: nil until asked.
 type Credit = { enabled: boolean, cloud: boolean? }
 type Worktrees = {
 	settings: { useCustomDirectory: boolean?, customDirectory: string? },
@@ -44,10 +37,12 @@ type Worktrees = {
 	environmentOverride: string?,
 }
 type Titles = { harness: string?, model: string? }
+local delegation = ui.state("settings_async_delegation", nil :: { enabled: boolean, chosen: boolean }?)
 local credit = ui.state("settings_commit_credit", nil :: Credit?)
 local worktrees = ui.state("settings_worktrees", nil :: Worktrees?)
 local titles = ui.state("settings_titles", nil :: Titles?)
--- Why one couldn't be had (an outcome word), by name.
+type Background = { keepRunningAfterQuit: boolean }
+local background = ui.state("settings_background", nil :: Background?)
 local failed = ui.state("settings_engine_failed", {} :: { [string]: string })
 
 local function engine(method: string, params: { [string]: any }?): any
@@ -72,13 +67,28 @@ local function load(name: string, method: string, into: State<any>)
 	end)
 end
 
-local function load_all()
-	load("credit", "GetCommitCredit", credit)
-	load("worktrees", "GetWorktreeSettings", worktrees)
-	load("titles", "GetTitleSettings", titles)
+local keep_local = ui.state("settings_keep_chats_local", nil :: boolean?)
+
+local function set_keep_local(on: boolean)
+	local before = keep_local:peek()
+	keep_local:set(on)
+	host.call("account.keep_chats_local", on):after(function() end, function(err: any)
+		keep_local:set(before)
+		toast.show { title = ui.t("settings.engine.couldnt_save"):get(), body = says(err.message):get(), tone = "danger" }
+	end)
 end
 
--- A change to the engine's: shown now, back as it was if refused.
+local function load_all()
+	host.call("account.keeps_chats_local"):after(function(on: any)
+		keep_local:set(on == true)
+	end, function() end)
+	load("credit", "GetCommitCredit", credit)
+	load("delegation", "GetAsyncDelegation", delegation)
+	load("worktrees", "GetWorktreeSettings", worktrees)
+	load("titles", "GetTitleSettings", titles)
+	load("background", "GetBackgroundSettings", background)
+end
+
 local function change(name: string, into: State<any>, next: any, method: string, params: { [string]: any })
 	local before = into:peek()
 	into:set(next)
@@ -92,8 +102,6 @@ local function change(name: string, into: State<any>, next: any, method: string,
 	end)
 end
 
--- A switch on the engine's setting: it follows what the engine says, and
--- a flip goes to it.
 local function engine_switch(label: Message, read: () -> boolean?, write: (on: boolean) -> (), disabled: (() -> boolean)?): Node
 	return ui.component(function(): Node
 		local on = ui.use_state(read() or false)
@@ -114,7 +122,6 @@ local function engine_switch(label: Message, read: () -> boolean?, write: (on: b
 				value = on,
 				label = label,
 				on_change = function(v: boolean)
-					-- (Not this Mac's to change: it stays as the engine says.)
 					if disabled and disabled() then
 						on:set(not v)
 						return
@@ -126,7 +133,6 @@ local function engine_switch(label: Message, read: () -> boolean?, write: (on: b
 	end)({})
 end
 
--- Thread naming: the session's own agent, or one model for every title.
 local AUTO = "auto"
 local function title_value(): string
 	local t = titles:get()
@@ -136,8 +142,6 @@ local function title_value(): string
 	return AUTO
 end
 local function naming(): Node
-	-- (The choices are the models offered, followed as they arrive: built
-	-- once.)
 	local function options(): { any }
 		local out: { any } = { { value = AUTO, label = ui.t("settings.general.thread_naming.session_agent"):get() } }
 		local catalog = chat.catalog:get()
@@ -178,8 +182,6 @@ local function naming(): Node
 	end)()
 end
 
--- The worktree folder: off, worktrees go where Zeron puts them; on, under
--- the folder typed (kept even while it's off).
 local folder = ui.state("settings_worktree_folder", "")
 local function custom(): boolean
 	local w = worktrees:get()
@@ -225,7 +227,6 @@ function M.view(): Node
 							then ui.t("settings.general.language.system"):get()
 							else ui.t("settings.general.language.chosen"):get()
 					end,
-					-- (Its own id: its name is in whichever language it shows.)
 					control = ui.div {
 						id = "settings-language",
 						ds.Select { value = language.chosen, name = ui.t("settings.general.language.label"), w = 180, options = language.options },
@@ -255,6 +256,26 @@ function M.view(): Node
 					description = ui.t("settings.general.close_panel.description"),
 					control = ds.Switch { value = prefs.close_panel_with_last_tab, label = ui.t("settings.general.close_panel.label") },
 				}),
+				row("keep_running", {
+					label = ui.t("settings.general.keep_running.label"),
+					description = function()
+						if failed:get().background then
+							return says(failed:get().background):get()
+						end
+						local b = background:get()
+						return if b == nil or b.keepRunningAfterQuit
+							then ui.t("settings.general.keep_running.on"):get()
+							else ui.t("settings.general.keep_running.off"):get()
+					end,
+					control = engine_switch(ui.t("settings.general.keep_running.label"), function()
+						local b = background:get()
+						return if b then b.keepRunningAfterQuit else nil
+					end, function(on: boolean)
+						change("background", background, { keepRunningAfterQuit = on }, "SetBackgroundSettings", { keepRunningAfterQuit = on })
+					end, function()
+						return background:get() == nil
+					end),
+				}),
 			},
 		},
 		ds.Settings.Section {
@@ -265,24 +286,12 @@ function M.view(): Node
 					description = ui.t("settings.general.hide_emails.description"),
 					control = ds.Switch { value = prefs.hide_emails, label = ui.t("settings.general.hide_emails.label") },
 				}),
-			},
-		},
-		ds.Settings.Section {
-			title = ui.t("settings.general.links"),
-			ds.Settings.Group {
-				-- (Web links' "Open links in" is Settings → Browser's.)
-				row("pull_requests", {
-					label = ui.t("settings.general.pull_requests.label"),
-					description = function()
-						local v = prefs.pull_requests:get()
-						if v == "browser" then
-							return ui.t("settings.general.links_in.tab"):get()
-						elseif v == "external" then
-							return ui.t("settings.general.links_in.external"):get()
-						end
-						return ui.t("settings.general.pull_requests.native"):get()
-					end,
-					control = ds.Select { value = prefs.pull_requests, name = ui.t("settings.general.pull_requests.label"), w = 180, options = prefs.PULL_REQUESTS },
+				row("keep_chats_local", {
+					label = ui.t("settings.general.keep_chats_local.label"),
+					description = ui.t("settings.general.keep_chats_local.description"),
+					control = engine_switch(ui.t("settings.general.keep_chats_local.label"), function(): boolean?
+						return keep_local:get()
+					end, set_keep_local),
 				}),
 			},
 		},
@@ -300,18 +309,31 @@ function M.view(): Node
 					end,
 					control = naming(),
 				}),
+				row("async_delegation", {
+					label = ui.t("settings.general.async_delegation.label"),
+					description = function()
+						if failed:get().delegation then
+							return says(failed:get().delegation):get()
+						end
+						return ui.t("settings.general.async_delegation.description"):get()
+					end,
+					control = engine_switch(ui.t("settings.general.async_delegation.label"), function()
+						local d = delegation:get()
+						return if d then d.enabled else nil
+					end, function(on: boolean)
+						change("delegation", delegation, { enabled = on, chosen = true }, "SetAsyncDelegation", { enabled = on })
+					end, function()
+						return delegation:get() == nil
+					end),
+				}),
 			},
 		},
 		ds.Settings.Section {
 			title = ui.t("settings.general.git"),
 			description = ui.t("settings.general.git_description"),
 			ds.Settings.Group {
-				-- The switch, and the folder under it while it's on (one
-				-- row of the card: the rule between them comes and goes
-				-- with the folder).
 				ui.column { w_full = true, row("worktrees", {
 					label = ui.t("settings.general.worktrees.label"),
-					-- (A folder's path runs long: it fades, the switch stays.)
 					truncate = true,
 					description = function()
 						if failed:get().worktrees then

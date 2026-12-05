@@ -1,4 +1,3 @@
-# Luau checks its asserts unless NDEBUG is defined (about a fifth slower);
-# zgx sets this in its own workspace, and an app built elsewhere repeats it.
 [env]
 LUAU_CXXFLAGS = "-DNDEBUG"
+CFLAGS_aarch64_apple_darwin = "-DMI_ARENA_SLICE_SHIFT=14 -DMI_ENABLE_LARGE_PAGES=0"

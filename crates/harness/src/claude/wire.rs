@@ -1,13 +1,6 @@
-//! Claude CLI stream-json wire frames (stdout JSONL + stdin lines).
-//!
-//! Tolerant by construction: every field defaults, unknown frame types map to
-//! [`Frame::Other`], so a newer CLI never breaks parsing — we only read the
-//! fields the normalizer needs (spec: docs/research/harness.md).
-
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// One parsed stdout line.
 #[derive(Debug)]
 pub(crate) enum Frame {
     System(SystemFrame),
@@ -17,11 +10,8 @@ pub(crate) enum Frame {
     RateLimit(RateLimitFrame),
     Result(ResultFrame),
     ControlRequest(ControlRequestFrame),
-    /// The CLI's answer to one of our control requests.
     ControlResponse(ControlResponseFrame),
-    /// Where the CLI has taken one of our stdin user messages.
     CommandLifecycle(CommandLifecycleFrame),
-    /// control_cancel_request / anything unknown.
     Other,
 }
 
@@ -35,16 +25,13 @@ pub(crate) struct ControlResponseFrame {
 pub(crate) struct ControlResponseBody {
     #[serde(default)]
     pub request_id: String,
-    /// `success` or `error`.
     #[serde(default)]
     pub subtype: String,
-    /// Why an `error` response failed (a string on every CLI seen so far).
     #[serde(default)]
     pub error: Option<Value>,
 }
 
 impl ControlResponseBody {
-    /// The failure text of an `error` response; `None` for a success.
     pub fn error_message(&self) -> Option<String> {
         if self.subtype != "error" {
             return None;
@@ -61,12 +48,6 @@ impl ControlResponseBody {
     }
 }
 
-/// `{"type":"command_lifecycle","command_uuid":…,"state":…}` — emitted for
-/// every stdin user message carrying a `uuid` (verified live against CLI
-/// 2.1.286): `queued` when read, `started` when a turn takes it up (a `next`
-/// steer starts mid-turn, at the step boundary it folds into), then
-/// `completed` or `cancelled` (its turn was aborted by a later `now` steer
-/// or an interrupt). Background-task wake turns carry no command at all.
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct CommandLifecycleFrame {
     #[serde(default)]
@@ -87,50 +68,32 @@ pub(crate) struct SystemFrame {
     pub cwd: String,
     #[serde(default)]
     pub session_id: String,
-    /// `task_notification`: the spawning Agent tool's id, or the latest
-    /// SendMessage id after a resume. Stop notifications may omit it.
     #[serde(default, alias = "toolUseId")]
     pub tool_use_id: Option<String>,
-    /// `task_notification` terminal status (`completed`/`failed`/`killed`…).
     #[serde(default)]
     pub status: Option<String>,
-    /// `task_started` / `task_notification`: stable agent/task id
-    /// (`SendMessage`'s `to:` address), used to retain spawn identity.
     #[serde(default, alias = "taskId")]
     pub task_id: Option<String>,
-    /// `task_started`: present only for AGENT tasks (a subagent spawning),
-    /// absent on subagent-owned background shell tasks.
     #[serde(default)]
     pub subagent_type: Option<String>,
-    /// `task_started`: the task's one-line name, `/<skill>` for a forked
-    /// skill (live-verified 2.1.310).
     #[serde(default)]
     pub description: Option<String>,
-    /// `task_started`: the subagent's opening prompt, a forked skill's body.
-    /// A `Value`: a shape we don't expect must not cost the frame.
     #[serde(default)]
     pub prompt: Option<Value>,
-    /// `background_tasks_changed`: every background task the session holds
-    /// now (agents and shells) — the authoritative set, not a delta.
     #[serde(default)]
     pub tasks: Option<Vec<Value>>,
-    /// `api_retry`: which retry this is, of how many, and the wait before it.
     #[serde(default)]
     pub attempt: Option<u64>,
     #[serde(default)]
     pub max_retries: Option<u64>,
     #[serde(default)]
     pub retry_delay_ms: Option<f64>,
-    /// `api_retry`: the HTTP status and a terse error kind (`rate_limit`, …).
     #[serde(default)]
     pub error_status: Option<u64>,
     #[serde(default)]
     pub error: Option<Value>,
-    /// `compact_boundary`: `{trigger, pre_tokens, post_tokens}`.
     #[serde(default)]
     pub compact_metadata: Option<Value>,
-    /// `init` and `status`: the permission mode the CLI is in now. A `status`
-    /// follows every change, ours or its own (leaving plan mode).
     #[serde(default, rename = "permissionMode")]
     pub permission_mode: Option<String>,
 }
@@ -161,7 +124,6 @@ pub(crate) struct Delta {
     pub thinking: String,
 }
 
-/// An `assistant` or `user` frame (an Anthropic API message envelope).
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct MessageFrame {
     #[serde(default)]
@@ -170,9 +132,12 @@ pub(crate) struct MessageFrame {
     pub parent_tool_use_id: Option<String>,
     #[serde(default)]
     pub message: MessageBody,
-    /// Terse assistant-level error code (`rate_limit`, `billing_error`, …).
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default, rename = "isMeta", alias = "is_meta")]
+    pub is_meta: bool,
+    #[serde(default, rename = "toolUseResult", alias = "tool_use_result")]
+    pub tool_use_result: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -181,7 +146,6 @@ pub(crate) struct MessageBody {
     pub model: Option<String>,
     #[serde(default)]
     pub usage: Option<Value>,
-    /// Either a plain string or an array of content blocks.
     #[serde(default)]
     pub content: Value,
 }
@@ -203,7 +167,6 @@ pub(crate) struct ContentBlock {
     pub kind: String,
     #[serde(default)]
     pub text: String,
-    /// A `thinking` block's (summarized) text.
     #[serde(default)]
     pub thinking: String,
     #[serde(default)]
@@ -216,7 +179,6 @@ pub(crate) struct ContentBlock {
     pub tool_use_id: String,
     #[serde(default)]
     pub is_error: Option<bool>,
-    /// A `tool_result`'s content: a string, or an array of content blocks.
     #[serde(default)]
     pub content: Value,
 }
@@ -233,8 +195,6 @@ pub(crate) struct RateLimitInfo {
     pub status: String,
     #[serde(rename = "rateLimitType", default)]
     pub rate_limit_type: Option<String>,
-    /// `allowed`/`allowed_warning` when the account may spend provisioned
-    /// overage past a rejected window.
     #[serde(rename = "overageStatus", default)]
     pub overage_status: Option<String>,
     #[serde(rename = "isUsingOverage", default)]
@@ -244,8 +204,6 @@ pub(crate) struct RateLimitInfo {
 }
 
 impl RateLimitInfo {
-    /// A rejected window that actually blocks the turn: an account spending
-    /// provisioned overage keeps running despite the reject.
     pub fn blocks(&self) -> bool {
         self.status == "rejected"
             && !matches!(
@@ -271,26 +229,17 @@ pub(crate) struct ResultFrame {
     pub usage: UsageBody,
     #[serde(default)]
     pub session_id: Option<String>,
-    /// Set on API failures the CLI still files under `subtype: "success"`
-    /// (an invalid key, an overloaded or rate-limited API): the turn did no
-    /// real work.
     #[serde(default)]
     pub is_error: bool,
-    /// Why the turn ended (`completed`, `aborted_streaming`, `api_error`,
-    /// `prompt_too_long`, …).
     #[serde(default)]
     pub terminal_reason: Option<String>,
     #[serde(default)]
     pub api_error_status: Option<u64>,
-    /// Not a CLI field: the line said it was a result but could not be read
-    /// (see [`parse_frame`]).
     #[serde(skip)]
     pub unreadable: bool,
 }
 
 impl ResultFrame {
-    /// Stands in for a `result` line that would not parse. Dropping it would
-    /// leave the turn open forever: the CLI's result is the only turn end.
     fn unreadable(line: &str) -> Self {
         Self {
             is_error: line.contains("\"is_error\":true"),
@@ -308,7 +257,6 @@ pub(crate) struct UsageBody {
     pub output_tokens: u64,
 }
 
-/// A CLI→client control request (`can_use_tool` is the one we act on).
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct ControlRequestFrame {
     #[serde(default)]
@@ -323,8 +271,6 @@ pub(crate) struct ControlRequestBody {
     pub subtype: String,
     #[serde(default)]
     pub tool_name: String,
-    /// `can_use_tool`: the tool's name as shown to people (an MCP tool's
-    /// own), and what the model says the call is for.
     #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]
@@ -333,14 +279,6 @@ pub(crate) struct ControlRequestBody {
     pub input: Value,
 }
 
-/// Parse one stdout JSONL line. `Err` = not JSON; unknown types = `Other`.
-///
-/// Two repairs before giving up on a line. Node's `JSON.stringify` writes a
-/// string cut through a surrogate pair as a lone `\uD83D` escape, which
-/// serde_json rejects: those become U+FFFD. An explicit `null` where a field
-/// is normally present fails its typed parse: nulls read as absent. A
-/// `result` line that still won't parse becomes an unreadable result rather
-/// than an error, so the turn it ends still ends.
 pub(crate) fn parse_frame(line: &str) -> Result<Frame, serde_json::Error> {
     let error = match parse_value(line).and_then(typed_frame) {
         Ok(frame) => return Ok(frame),
@@ -358,9 +296,6 @@ pub(crate) fn parse_frame(line: &str) -> Result<Frame, serde_json::Error> {
     Err(error)
 }
 
-/// The `type` of a JSON object line, read at its top level alone however
-/// torn the rest is: a `"type":"result"` nested in some other frame (a
-/// tool's output, a message's content) must not end the turn.
 fn top_level_type(line: &str) -> Option<&str> {
     let bytes = line.as_bytes();
     let mut depth = 0usize;
@@ -389,7 +324,6 @@ fn top_level_type(line: &str) -> Option<&str> {
     None
 }
 
-/// Index of the quote closing a JSON string whose contents start at `start`.
 fn string_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start;
     while i < bytes.len() {
@@ -426,7 +360,6 @@ fn typed_frame(value: Value) -> Result<Frame, serde_json::Error> {
     Ok(frame)
 }
 
-/// Drop every `null` object entry, so it reads as the absent field it means.
 fn strip_nulls(value: &mut Value) {
     match value {
         Value::Object(map) => {
@@ -438,9 +371,6 @@ fn strip_nulls(value: &mut Value) {
     }
 }
 
-/// `line` with every unpaired `\uD800`–`\uDFFF` escape replaced by
-/// `\uFFFD`; `None` when there are none. Backslashes only occur inside JSON
-/// strings, so escapes can be walked without tracking string boundaries.
 fn repair_lone_surrogates(line: &str) -> Option<String> {
     fn unit(bytes: &[u8], at: usize) -> Option<u16> {
         if bytes.get(at..at + 2)? != b"\\u" {
@@ -460,7 +390,6 @@ fn repair_lone_surrogates(line: &str) -> Option<String> {
             continue;
         }
         let Some(u) = unit(bytes, at) else {
-            // Any other escape: skip the escaped character with it.
             at += 2;
             continue;
         };
@@ -481,8 +410,6 @@ fn repair_lone_surrogates(line: &str) -> Option<String> {
     })
 }
 
-/// A stdin user turn: `{"type":"user","message":{...},"parent_tool_use_id":null}`.
-/// Steering = another such line mid-run (consumed at a step boundary).
 #[cfg(test)]
 pub(crate) fn user_message_line(text: &str) -> String {
     json!({
@@ -493,20 +420,11 @@ pub(crate) fn user_message_line(text: &str) -> String {
     .to_string()
 }
 
-/// Fold this input into the next model step without aborting tools or tasks.
-/// A steer line. `immediate` → `priority: "now"`: streaming text/thinking
-/// stops at once and the steer is answered next (verified against CLI
-/// 2.1.280). But `now` also aborts an in-flight MCP tool call ("The tool call
-/// was interrupted before a result was received"), so while any tool is open
-/// the steer goes as `next`: the tool finishes and the steer lands right after
-/// its result, in the same turn. An interrupted turn still emits a `result`.
 #[cfg(test)]
 pub(crate) fn steer_message_line(text: &str, id: &str, immediate: bool) -> String {
     steer_message_line_with_images(text, id, immediate, &[])
 }
 
-/// [`steer_message_line`] carrying inline images ahead of the text, in the
-/// same block shape as [`user_message_line_with_images`].
 pub(crate) fn steer_message_line_with_images(
     text: &str,
     id: &str,
@@ -523,21 +441,11 @@ pub(crate) fn steer_message_line_with_images(
     .to_string()
 }
 
-/// One inline image for a stdin user turn (Anthropic base64 image source).
 pub(crate) struct ImageBlock {
-    /// One of the API-supported media types (png/jpeg/gif/webp).
     pub media_type: String,
-    /// Raw base64 (no data-URL prefix).
     pub data: String,
 }
 
-/// A stdin user turn whose content is an array of blocks: the attached images
-/// first, then the text — the standard Anthropic image+text message shape
-/// (verified against the real CLI: `--input-format stream-json` accepts image
-/// content blocks in user frames). Empty `images` degrades to the plain line.
-/// The run's opening prompt, tagged with `id` so its `command_lifecycle`
-/// frames can be told apart from a steer's. Images precede the text, as in
-/// [`user_message_line_with_images`].
 pub(crate) fn prompt_line(text: &str, id: &str, images: &[ImageBlock]) -> String {
     let content = if images.is_empty() {
         Value::String(text.to_owned())
@@ -584,11 +492,6 @@ fn content_blocks(text: &str, images: &[ImageBlock]) -> Vec<Value> {
     blocks
 }
 
-/// The run's opening control request. `perTaskStopAffordance` tells the CLI
-/// this host stops tasks individually, so an interrupt ends the turn and
-/// spares background agents — without it the CLI stops every background
-/// agent on interrupt (verified live against 2.1.285; background shells
-/// survive either way).
 pub(crate) fn initialize_request_line(request_id: &str) -> String {
     json!({
         "type": "control_request",
@@ -598,7 +501,6 @@ pub(crate) fn initialize_request_line(request_id: &str) -> String {
     .to_string()
 }
 
-/// Switch the live process's model (`None` = the user's default model).
 pub(crate) fn set_model_request_line(request_id: &str, model: Option<&str>) -> String {
     json!({
         "type": "control_request",
@@ -608,7 +510,6 @@ pub(crate) fn set_model_request_line(request_id: &str, model: Option<&str>) -> S
     .to_string()
 }
 
-/// Replace the live process's flag-layer settings (effort, fast mode, …).
 pub(crate) fn apply_flag_settings_line(request_id: &str, settings: Value) -> String {
     json!({
         "type": "control_request",
@@ -618,9 +519,6 @@ pub(crate) fn apply_flag_settings_line(request_id: &str, settings: Value) -> Str
     .to_string()
 }
 
-/// Switch the live process's permission mode. `bypassPermissions` only
-/// works on a process launched with one of the skip-permissions flags
-/// (verified live against 2.1.311).
 pub(crate) fn set_permission_mode_line(request_id: &str, mode: &str) -> String {
     json!({
         "type": "control_request",
@@ -630,8 +528,6 @@ pub(crate) fn set_permission_mode_line(request_id: &str, mode: &str) -> String {
     .to_string()
 }
 
-/// Stop the in-flight turn only. `cancel_queued` drops steers the CLI has
-/// queued but not yet consumed: a stopped turn never continues into them.
 pub(crate) fn stop_turn_request_line(request_id: &str) -> String {
     json!({
         "type": "control_request",
@@ -641,8 +537,6 @@ pub(crate) fn stop_turn_request_line(request_id: &str) -> String {
     .to_string()
 }
 
-/// Stop one background task (`stop_task`): the CLI kills it, then reports
-/// it `stopped` and the roster without it.
 pub(crate) fn stop_task_request_line(request_id: &str, task_id: &str) -> String {
     json!({
         "type": "control_request",
@@ -652,7 +546,6 @@ pub(crate) fn stop_task_request_line(request_id: &str, task_id: &str) -> String 
     .to_string()
 }
 
-/// Success reply to a CLI control request (`can_use_tool` allow/deny payloads).
 pub(crate) fn control_response_line(request_id: &str, response: Value) -> String {
     json!({
         "type": "control_response",
@@ -665,8 +558,6 @@ pub(crate) fn control_response_line(request_id: &str, response: Value) -> String
     .to_string()
 }
 
-/// Error reply to a CLI control request we cannot serve. The CLI waits for
-/// an answer to every request it sends; silence would stall it.
 pub(crate) fn control_error_line(request_id: &str, error: &str) -> String {
     json!({
         "type": "control_response",
@@ -679,13 +570,10 @@ pub(crate) fn control_error_line(request_id: &str, error: &str) -> String {
     .to_string()
 }
 
-/// `can_use_tool` allow payload with the (possibly updated) tool input.
 pub(crate) fn allow_response(updated_input: Value) -> Value {
     json!({ "behavior": "allow", "updatedInput": updated_input })
 }
 
-/// `can_use_tool` allow for `ExitPlanMode` that leaves plan mode for `mode`.
-/// Without it the CLI drops to `default` (verified live against 2.1.311).
 pub(crate) fn exit_plan_response(updated_input: Value, mode: &str) -> Value {
     json!({
         "behavior": "allow",
@@ -694,12 +582,10 @@ pub(crate) fn exit_plan_response(updated_input: Value, mode: &str) -> Value {
     })
 }
 
-/// `can_use_tool` deny payload: the model reads `message` as the result.
 pub(crate) fn deny_response(message: &str) -> Value {
     json!({ "behavior": "deny", "message": message })
 }
 
-/// Client→CLI interrupt control request.
 pub(crate) fn interrupt_request_line(request_id: &str) -> String {
     json!({
         "type": "control_request",
@@ -743,13 +629,10 @@ mod tests {
 
     #[test]
     fn lone_surrogate_escapes_are_repaired() {
-        // A text delta cut through an emoji's surrogate pair.
         let line = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"a\ud83d b \ude00 \\ud83d 😀"}}}"#;
         assert!(serde_json::from_str::<Value>(line).is_err());
         match parse_frame(line).expect("repaired") {
             Frame::StreamEvent(f) => {
-                // Lone halves become U+FFFD; an escaped backslash and a real
-                // pair are left alone.
                 assert_eq!(f.event.delta.text, "a\u{FFFD} b \u{FFFD} \\ud83d 😀");
             }
             other => panic!("unexpected frame: {other:?}"),
@@ -776,7 +659,6 @@ mod tests {
 
     #[test]
     fn an_unreadable_result_still_ends_the_turn() {
-        // A wrong-typed field fails the typed parse; a torn line fails JSON.
         for line in [
             r#"{"type":"result","subtype":"success","usage":{"input_tokens":"many"}}"#,
             r#"{"type":"result","subtype":"success","is_error":true,"result":"tor"#,
@@ -789,10 +671,7 @@ mod tests {
                 other => panic!("unexpected frame: {other:?}"),
             }
         }
-        // Anything else torn stays an error.
         assert!(parse_frame(r#"{"type":"assistant","message":"#).is_err());
-        // Only the line's own type counts: a result nested in another frame
-        // is no result, while a result whose type comes later still is.
         for line in [
             r#"{"type":"user","message":{"content":[{"type":"result","text":"tor"#,
             r#"{"type":"system","subtype":"init","session_id":5,"x":{"type":"result"}}"#,
@@ -854,7 +733,6 @@ mod tests {
         assert_eq!(content[0]["source"]["data"], "QUJD");
         assert_eq!(content[1]["type"], "text");
         assert_eq!(content[1]["text"], "what is this?");
-        // No images ⇒ identical to the plain string line.
         assert_eq!(
             user_message_line_with_images("hi", &[]),
             user_message_line("hi")

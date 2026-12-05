@@ -1,5 +1,3 @@
-//! Cross-platform executable discovery shared by native and ACP harnesses.
-
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -23,7 +21,6 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     home_dir_with(&|key| std::env::var_os(key), Platform::current())
 }
 
-/// Resolve a portable user base directory without assuming Unix's `/` exists.
 pub(crate) fn home_or_current_dir() -> PathBuf {
     home_or_current_dir_with(
         &|key| std::env::var_os(key),
@@ -42,10 +39,6 @@ fn home_or_current_dir_with(
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Accept a launchable executable override: native images anywhere, plus the
-/// `.cmd`/`.bat` shims npm installs on Windows (the process module launches
-/// those through `cmd.exe` with per-argument escaping). The path must exist,
-/// so `installed()` and the launch path agree on what an override means.
 pub(crate) fn validate_native_override(path: &Path) -> Result<PathBuf, crate::HarnessError> {
     validate_native_override_with(path, Platform::current())
 }
@@ -106,11 +99,6 @@ pub(crate) fn binary_hint(path: &Path) -> String {
     )
 }
 
-/// What a failed agent launch reports. A working directory that is gone
-/// fails the spawn with `NotFound` on Unix too, which must not read as a
-/// missing binary; `binary` names the binary when it really is missing.
-/// Everything else stays [`HarnessError::Io`], kind intact (the engine
-/// retries the transient kinds).
 pub(crate) fn spawn_error(
     error: std::io::Error,
     cwd: Option<&Path>,
@@ -137,11 +125,27 @@ fn runnable(path: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         path.metadata()
             .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+            && !is_lazy_installer(path)
     }
     #[cfg(not(unix))]
     {
         path.is_file()
     }
+}
+
+pub(crate) fn is_lazy_installer(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0_u8; 256];
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let read = file.read(&mut head).unwrap_or(0);
+    let head = &head[..read];
+    if !head.starts_with(b"#!") {
+        return false;
+    }
+    let text = String::from_utf8_lossy(head);
+    text.contains("# ascii-harness-shim") || text.contains("# ascii-lazy-harness")
 }
 
 fn newest_candidate(candidates: Vec<PathBuf>) -> Option<PathBuf> {
@@ -173,26 +177,17 @@ type VersionKey = (PathBuf, Option<std::time::SystemTime>, u64);
 struct VersionEntry {
     version: Option<semver::Version>,
     aliases: std::collections::HashSet<String>,
-    /// Set for anything but a version: a probe that could not finish
-    /// (timeout, transient spawn failure) is retried soon, a definite
-    /// failure a little later; only an answer is kept for the binary's life.
     expires: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
 struct VersionCache {
     entries: std::collections::HashMap<VersionKey, VersionEntry>,
-    /// One lock per executable being probed, so concurrent callers for the
-    /// same binary share one `--version` while other binaries probe freely.
     probing: std::collections::HashMap<VersionKey, std::sync::Arc<std::sync::Mutex<()>>>,
-    /// Per name, how often [`invalidate_versions`] cleared it: a probe whose
-    /// names were cleared while it ran may have run the replaced wrapper, so
-    /// its answer is not cached.
     invalidated: std::collections::HashMap<String, u64>,
 }
 
 impl VersionCache {
-    /// A stamp over `names` that changes whenever any of them is invalidated.
     fn invalidation_stamp<'a>(&self, names: impl IntoIterator<Item = &'a String>) -> u64 {
         names
             .into_iter()
@@ -204,25 +199,17 @@ impl VersionCache {
 static VERSION_CACHE: std::sync::OnceLock<std::sync::Mutex<VersionCache>> =
     std::sync::OnceLock::new();
 
-/// A freshly installed or updated CLI's first exec waits on the OS malware
-/// scan, and an npm `.cmd` shim starts node before the CLI itself does.
 const VERSION_PROBE_TIMEOUT: std::time::Duration = if cfg!(windows) {
     std::time::Duration::from_secs(10)
 } else {
     std::time::Duration::from_secs(5)
 };
 
-/// How long an inconclusive probe is trusted before the binary is asked again.
 const INCONCLUSIVE_VERSION_TTL: std::time::Duration = std::time::Duration::from_secs(30);
-/// How long a definite failure (non-zero exit, no version in the output) is
-/// trusted: a busy machine or a half-finished update heals.
 const VERSION_FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 enum Probe {
-    /// The binary answered: a version, or a definite failure (non-zero exit,
-    /// unparseable output). Cached for the executable's identity.
     Answered(Option<semver::Version>),
-    /// The probe could not finish; cached only briefly.
     Inconclusive,
 }
 
@@ -233,8 +220,6 @@ fn version_cache() -> std::sync::MutexGuard<'static, VersionCache> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// An explicit install may replace wrappers without changing their metadata.
-/// Clear all candidates, including canonical paths behind vendor symlinks.
 pub(crate) fn invalidate_versions(names: &[&str]) {
     if VERSION_CACHE.get().is_some() {
         let mut cache = version_cache();
@@ -247,10 +232,6 @@ pub(crate) fn invalidate_versions(names: &[&str]) {
     }
 }
 
-/// Probe once per executable identity. A version is cached until the file
-/// changes; a failure is retried after [`VERSION_FAILURE_TTL`], and a probe
-/// that timed out after [`INCONCLUSIVE_VERSION_TTL`], so one cold first exec
-/// cannot pin an older install for the life of the process.
 pub fn binary_version(path: &Path) -> Option<semver::Version> {
     binary_version_with(path, VERSION_PROBE_TIMEOUT)
 }
@@ -282,10 +263,7 @@ fn binary_version_with(path: &Path, timeout: std::time::Duration) -> Option<semv
         }
         cache.probing.entry(key.clone()).or_default().clone()
     };
-    // The global lock is released while probing: a slow binary must not
-    // stall every other harness's resolution behind it.
     let _probing = slot.lock().unwrap_or_else(|e| e.into_inner());
-    // The names this binary is known by: what an invalidation would match.
     let (names, stamp) = {
         let mut cache = version_cache();
         if let Some(version) = cached(&mut cache) {
@@ -308,8 +286,6 @@ fn binary_version_with(path: &Path, timeout: std::time::Duration) -> Option<semv
     };
     let mut cache = version_cache();
     if cache.invalidation_stamp(&names) != stamp {
-        // An install replaced wrappers while this probe ran: its answer may
-        // be the old one's, so the next caller asks again.
         if cache
             .probing
             .get(&key)
@@ -320,7 +296,6 @@ fn binary_version_with(path: &Path, timeout: std::time::Duration) -> Option<semv
         return version;
     }
     let mut aliases: std::collections::HashSet<String> = [alias].into_iter().collect();
-    // An inconclusive retry keeps the aliases earlier callers registered.
     if let Some(previous) = cache.entries.get(&key) {
         aliases.extend(previous.aliases.iter().cloned());
     }
@@ -360,7 +335,6 @@ fn probe_version(path: &Path, timeout: std::time::Duration) -> Probe {
             command.process_group(0);
         }
         let Ok(mut child) = command.spawn() else {
-            // ETXTBSY while an updater is still writing the file, EAGAIN, …
             return Probe::Inconclusive;
         };
         fn reader(pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
@@ -416,8 +390,6 @@ fn probe_version(path: &Path, timeout: std::time::Duration) -> Probe {
     #[cfg(windows)]
     let probe = || -> Probe {
         let path = path.to_path_buf();
-        // Use the native launcher for npm .cmd/.bat shims and job-tree cleanup.
-        // A separate runtime is safe even when descriptors run inside Tokio.
         std::thread::spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -438,7 +410,6 @@ fn probe_version(path: &Path, timeout: std::time::Duration) -> Probe {
                     Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                         return Probe::Answered(None);
                     }
-                    // Timed out, or a spawn the AV scanner held up.
                     _ => return Probe::Inconclusive,
                 };
                 if !output.status.success() {
@@ -467,11 +438,6 @@ pub(crate) fn parse_version(bytes: &[u8]) -> Option<semver::Version> {
         })
 }
 
-/// The user's home as the agent CLIs see it. On Windows that is USERPROFILE
-/// (Node's `os.homedir()`), not HOME: Git for Windows and MSYS shells export
-/// HOME, sometimes as a POSIX path like `/home/ada`, and trusting it would put
-/// transcripts, config and installs somewhere the CLIs never look. HOME is
-/// only a fallback there, and only when it is an existing absolute path.
 fn home_dir_with(env: &impl Fn(&str) -> Option<OsString>, platform: Platform) -> Option<PathBuf> {
     if platform == Platform::Windows {
         return env_path(env, "USERPROFILE").or_else(|| {
@@ -481,7 +447,6 @@ fn home_dir_with(env: &impl Fn(&str) -> Option<OsString>, platform: Platform) ->
     env_path(env, "HOME")
 }
 
-/// `C:\…` or `\\server\share\…`, judged lexically so it holds on any host.
 fn is_windows_absolute(path: &Path) -> bool {
     let text = path.to_string_lossy();
     let bytes = text.as_bytes();
@@ -490,6 +455,13 @@ fn is_windows_absolute(path: &Path) -> bool {
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/');
     drive || text.starts_with(r"\\")
+}
+
+pub fn node_manager_bins() -> Vec<PathBuf> {
+    node_version_manager_bins_with(&|key| std::env::var_os(key), Platform::current())
+        .into_iter()
+        .filter(|dir| dir.is_dir())
+        .collect()
 }
 
 fn node_version_manager_bins_with(
@@ -548,10 +520,6 @@ fn node_version_manager_bins_with(
         if let Some(dir) = env_path(env, "PNPM_HOME") {
             dirs.push(dir);
         }
-        // GUI-launched processes inherit the shell-less PATH: backfill the
-        // default global install locations of the common Node ecosystems
-        // (npm's global bin, pnpm's default home, scoop, and the per-user
-        // ~/.local/bin and ~/.bun/bin used by native installers).
         let local = env_path(env, "LOCALAPPDATA").or_else(|| {
             env_path(env, "USERPROFILE").map(|profile| profile.join("AppData").join("Local"))
         });
@@ -589,9 +557,6 @@ fn node_version_manager_bins_with(
     dirs
 }
 
-/// The node-manager and global-install directories discovery searches that
-/// exist on this machine, for agent children's PATH: a CLI found through
-/// them shells out to `node`/`npx` (MCP servers) from the same place.
 #[cfg(windows)]
 pub(crate) fn node_manager_dirs() -> Vec<PathBuf> {
     node_version_manager_bins_with(&|key| std::env::var_os(key), Platform::current())
@@ -600,9 +565,6 @@ pub(crate) fn node_manager_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Expand `%NAME%` references the way Windows expands REG_EXPAND_SZ values:
-/// names resolve through `lookup`, an unknown reference stays literal, and a
-/// lone `%` is kept.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn expand_windows_vars(value: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(value.len());
@@ -639,15 +601,8 @@ fn env_path(env: &impl Fn(&str) -> Option<OsString>, key: &str) -> Option<PathBu
         .map(PathBuf::from)
 }
 
-/// Extensions the spawner can launch on Windows: the PATHEXT subset that maps
-/// to a native image (`com`/`exe`) or a script the Windows process module
-/// launches through `cmd.exe` (`bat`/`cmd`). Everything else on a user's
-/// PATHEXT (`.VBS`, `.MSC`, …) stays undiscoverable — we cannot spawn it.
 const LAUNCHABLE_WINDOWS_EXTENSIONS: [&str; 4] = ["com", "exe", "bat", "cmd"];
 
-/// The name variants to probe for `exe` on `platform`, in search order. On
-/// Windows the PATHEXT order (defaulting to `.COM;.EXE;.BAT;.CMD`) decides,
-/// so a directory's `foo.exe` beats its `foo.cmd` exactly like `cmd.exe`.
 fn candidate_names(
     exe: &str,
     env: &impl Fn(&str) -> Option<OsString>,
@@ -695,8 +650,6 @@ fn candidate_names(
         .collect()
 }
 
-/// Extensionless extra locations resolve through the same name variants as
-/// PATH directories; an explicit extension is taken as given.
 fn extra_variants(path: PathBuf, names: &[OsString], platform: Platform) -> Vec<PathBuf> {
     if platform != Platform::Windows || path.extension().is_some() {
         return vec![path];
@@ -720,8 +673,6 @@ fn is_runnable_candidate(path: &Path, platform: Platform) -> bool {
     path.is_file()
 }
 
-/// Directories of a bare system PATH: launchd's for a Dock/Finder launch,
-/// systemd's default for a service, and macOS's path_helper additions.
 const SYSTEM_PATH_DIRS: &[&str] = &[
     "/usr/local/sbin",
     "/usr/local/bin",
@@ -736,11 +687,6 @@ const SYSTEM_PATH_DIRS: &[&str] = &[
     "/Library/Apple/usr/bin",
 ];
 
-/// Whether a Unix process PATH is only the system's: what a GUI launch or a
-/// service without its own PATH inherits. Only then does the login shell's
-/// PATH (the user's Homebrew, nvm, …) go first; a PATH the user or a unit
-/// set up — a venv, nix, direnv, nvm in the launching terminal — keeps
-/// precedence, for the child's PATH and for resolving the agent binary alike.
 pub(crate) fn is_bare_system_path(path: Option<&OsStr>) -> bool {
     path.is_none_or(|path| {
         std::env::split_paths(path).all(|dir| {
@@ -784,7 +730,6 @@ pub(crate) fn find_on_paths_matching_with(
     let login_first = platform == Platform::Unix && is_bare_system_path(own_path.as_deref());
     let own = own_path.map(from_path).unwrap_or_default();
     let shell = login_shell_path.map(from_path).unwrap_or_default();
-    // The same precedence as the child's PATH (see `child_path_entries`).
     let mut candidates = if login_first {
         [shell, own].concat()
     } else {
@@ -800,9 +745,6 @@ pub(crate) fn find_on_paths_matching_with(
             .into_iter()
             .flat_map(variants),
     );
-    // npm exposes CLIs as `name.cmd` shims on Windows; those are discoverable
-    // and launchable through the PATHEXT variants above, so no per-agent
-    // node_modules payload special-casing belongs here.
 
     candidates
         .into_iter()
@@ -812,10 +754,27 @@ pub(crate) fn find_on_paths_matching_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sandbox_images_lazy_installer_is_never_the_agents_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let shim = write("hermes", "#!/bin/sh\n# ascii-harness-shim\nexec /usr/local/lib/ascii-harnesses/bin/hermes \"$@\"\n");
+        let lazy = write("pi", "#!/bin/sh\n# ascii-lazy-harness pi\nexec lazy-run pi \"$@\"\n");
+        let real = write("opencode", "#!/bin/sh\necho opencode 1.0\n");
+        assert!(is_lazy_installer(&shim) && !runnable(&shim));
+        assert!(is_lazy_installer(&lazy) && !runnable(&lazy));
+        assert!(!is_lazy_installer(&real) && runnable(&real));
+    }
     use std::collections::HashMap;
 
-    /// Resolution walks the PATHs in the child PATH's order: the login shell
-    /// first only behind a bare system PATH.
     #[cfg(unix)]
     #[test]
     fn resolution_prefers_a_deliberate_process_path_like_the_child_path() {
@@ -997,8 +956,6 @@ mod tests {
         }
     }
 
-    /// A first exec slower than the probe budget (an AV scan of a fresh
-    /// install) must not pin "unknown version" for the process lifetime.
     #[cfg(unix)]
     #[test]
     fn timed_out_probe_is_retried_after_its_ttl_but_answers_are_kept() {
@@ -1018,9 +975,7 @@ mod tests {
         let short = std::time::Duration::from_millis(500);
         assert_eq!(binary_version_with(&path, short), None);
         std::fs::write(&warm, "").unwrap();
-        // Still inside the TTL: the inconclusive result is reused, not re-run.
         assert_eq!(binary_version_with(&path, short), None);
-        // Age the entry past its TTL.
         let canonical = path.canonicalize().unwrap();
         for entry in version_cache()
             .entries
@@ -1059,7 +1014,6 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(binary_version(&path), None);
-        // The binary itself is unchanged, so its identity (and cache key) is too.
         std::fs::write(&answer, "flaky-cli 1.2.3\n").unwrap();
         assert_eq!(binary_version(&path), None, "a fresh failure is cached");
         let canonical = path.canonicalize().unwrap();
@@ -1075,9 +1029,6 @@ mod tests {
         assert_eq!(binary_version(&path), Some(semver::Version::new(1, 2, 3)));
     }
 
-    /// An install that replaces a wrapper in place (same metadata) while it
-    /// is being probed: the probe's answer, from the old wrapper, is not
-    /// cached over the invalidation.
     #[cfg(unix)]
     #[test]
     fn a_probe_racing_an_invalidation_does_not_cache_its_answer() {
@@ -1114,7 +1065,6 @@ mod tests {
                 .any(|(p, _, _)| p == &canonical),
             "the stale answer was cached"
         );
-        // The next caller probes again.
         assert_eq!(
             binary_version_with(&path, budget),
             Some(semver::Version::new(1, 0, 0))
@@ -1122,8 +1072,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&calls).unwrap(), "x\nx\n");
     }
 
-    /// Concurrent callers for one binary share a probe, and a slow binary
-    /// does not hold up probes of another.
     #[cfg(unix)]
     #[test]
     fn concurrent_probes_coalesce_per_binary_without_a_global_wait() {
@@ -1143,8 +1091,6 @@ mod tests {
         for path in [&slow, &fast] {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        // A budget far past the slow binary's 3s: on a loaded machine the
-        // default one could time it out, which is not what this tests.
         let budget = std::time::Duration::from_secs(30);
         let slow_callers: Vec<_> = (0..4)
             .map(|_| {
@@ -1184,7 +1130,6 @@ mod tests {
             home_dir_with(&lookup, Platform::Unix),
             Some(PathBuf::from("/home/ada"))
         );
-        // Without USERPROFILE, a POSIX-style HOME is not a Windows home.
         let msys_only = env(&[("HOME", OsString::from("/home/ada"))]);
         assert_eq!(home_dir_with(&msys_only, Platform::Windows), None);
         assert!(is_windows_absolute(Path::new(r"D:\Users\ada")));
@@ -1241,11 +1186,8 @@ mod tests {
         std::fs::create_dir_all(&both).unwrap();
         std::fs::create_dir_all(directory.join("agent.exe")).unwrap();
         std::fs::create_dir_all(&later).unwrap();
-        // An extensionless file is not a launchable candidate.
         std::fs::write(extensionless.join("agent"), b"shim").unwrap();
-        // npm's shim layout: `agent.cmd` alone is discoverable.
         std::fs::write(shim.join("agent.cmd"), b"@echo off").unwrap();
-        // Within one directory, PATHEXT order prefers .exe over .cmd.
         std::fs::write(both.join("agent.cmd"), b"@echo off").unwrap();
         std::fs::write(both.join("agent.exe"), b"MZ").unwrap();
         std::fs::write(later.join("agent.exe"), b"MZ").unwrap();
@@ -1258,8 +1200,6 @@ mod tests {
             &directory,
             &later,
         ]);
-        // Directory order wins across directories: the bare .cmd shim in an
-        // earlier directory beats the .exe in a later one, like cmd.exe.
         let found = find_on_paths_with(
             "agent",
             Vec::new(),
@@ -1268,8 +1208,6 @@ mod tests {
             Platform::Windows,
         );
         assert_eq!(found, Some(shim.join("agent.cmd")));
-        // Once the shim directory is gone, the mixed directory resolves its
-        // .exe first, and a directory-shaped candidate is never a match.
         std::fs::remove_dir_all(&shim).unwrap();
         let found = find_on_paths_with(
             "agent",
@@ -1290,7 +1228,6 @@ mod tests {
         std::fs::write(dir.join("agent.exe"), b"MZ").unwrap();
         let path = joined(&[&dir]);
 
-        // Default order: .exe before .cmd.
         assert_eq!(
             find_on_paths_with(
                 "agent",
@@ -1301,9 +1238,6 @@ mod tests {
             ),
             Some(dir.join("agent.exe"))
         );
-        // A reordered PATHEXT is honored, but non-launchable entries are ignored.
-        // The on-disk name matches PATHEXT's casing: Windows would also match
-        // `.CMD`, but this test runs on case-sensitive filesystems too.
         let reordered = env(&[
             ("PATH", path),
             ("PATHEXT", OsString::from(".cmd;.VBS;.EXE")),
@@ -1324,11 +1258,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        // Written with the exact casing the extra names below: Windows would
-        // also match `tool.cmd`, but this test runs on case-sensitive
-        // filesystems too.
         std::fs::write(bin.join("tool.CmD"), b"@echo off").unwrap();
-        // Extras are file candidates: an explicit extension is taken as given.
         assert_eq!(
             find_on_paths_with(
                 "tool",
@@ -1339,9 +1269,6 @@ mod tests {
             ),
             Some(bin.join("tool.CmD")),
         );
-        // Extensionless extras (e.g. `~/.local/bin/grok`) resolve through the
-        // same name variants as PATH directories — a variant that does not
-        // exist on disk is not a match merely by being named.
         assert_eq!(
             find_on_paths_with(
                 "grok",
@@ -1425,7 +1352,6 @@ mod tests {
             ("FNM_MULTISHELL_PATH", active.into_os_string()),
             ("FNM_DIR", explicit.into_os_string()),
         ]);
-        // Exercise selection, including fallback after a stale active link.
         for dir in defaults {
             assert_eq!(
                 find_on_paths_with("node", vec![], &lookup, None, Platform::Windows),
@@ -1476,7 +1402,6 @@ mod tests {
             let bin = home.join(relative);
             std::fs::create_dir_all(&bin).unwrap();
             std::fs::write(bin.join("pi"), "fixture").unwrap();
-            // Pi supplies ~/.local/bin as an explicit npm fallback.
             let extra = vec![home.join(".local/bin/pi")];
             assert_eq!(
                 find_on_paths_with("pi", extra, &lookup, None, Platform::Unix),
@@ -1510,8 +1435,6 @@ mod tests {
     #[test]
     fn windows_native_overrides_accept_batch_shims_and_reject_the_unlaunchable() {
         let temp = tempfile::tempdir().unwrap();
-        // Batch shims are valid overrides (launched through cmd.exe), and the
-        // extension check is case-insensitive.
         for name in [
             "agent.cmd",
             "agent.CmD",
@@ -1526,16 +1449,13 @@ mod tests {
                 path
             );
         }
-        // Extensions the spawner cannot launch are rejected…
         let script = temp.path().join("agent.ps1");
         std::fs::write(&script, b"exit 0").unwrap();
         let error = validate_native_override_with(&script, Platform::Windows).unwrap_err();
         assert!(error.to_string().contains("launchable"), "{error}");
-        // …and so are overrides that do not exist.
         let missing = temp.path().join("missing.exe");
         let error = validate_native_override_with(&missing, Platform::Windows).unwrap_err();
         assert!(error.to_string().contains("does not exist"), "{error}");
-        // Unix keeps extension-free judgment and still checks existence.
         let unix_script = temp.path().join("agent.sh");
         std::fs::write(&unix_script, b"#!/bin/sh\n").unwrap();
         assert_eq!(

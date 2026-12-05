@@ -1,14 +1,6 @@
-//! `zeron update` — check for and apply a newer release, natively (the same
-//! flow `edge/src/install.sh` performs: download → verify → symlink swap →
-//! service restart). macOS app bundles swap the bundle instead; source builds
-//! are report-only.
-
 use anyhow::bail;
 use zeron_update::{InstallKind, Offer};
 
-/// `--check` prints the verdict and exits (nonzero when an update is available,
-/// so scripts can gate on it). A macOS app follows its release channel
-/// (`update-channel.json` in the data dir), as the app's own updater does.
 pub async fn update(edge_url: &str, check_only: bool) -> anyhow::Result<()> {
     zeron_update::channel::set_data_dir(&super::paths::data_dir());
     let manifest = zeron_update::fetch_latest(edge_url).await?;
@@ -47,6 +39,37 @@ pub async fn update(edge_url: &str, check_only: bool) -> anyhow::Result<()> {
         bail!("{blocker}");
     }
     match install {
+        InstallKind::Managed { app_root } if service_running() => {
+            println!(
+                "downloading {}…",
+                zeron_update::headless_artifact(&manifest.version)
+            );
+            let data_dir = super::paths::data_dir();
+            zeron_update::prepare_install(edge_url, &manifest, &app_root, &data_dir).await?;
+            let from = zeron_update::installed_version(&InstallKind::Managed {
+                app_root: app_root.clone(),
+            })
+            .unwrap_or_else(|| zeron_update::current_version().to_owned());
+            let requested = zeron_update::transaction::request(
+                &data_dir,
+                zeron_update::transaction::Layout::Versioned { app_root: app_root.clone() },
+                &from,
+                &manifest.version,
+                zeron_update::transaction::RestartMode::Service {
+                    unit: zeron_update::service_unit(),
+                },
+            )?;
+            if let Err(err) = zeron_update::restart_service() {
+                zeron_update::transaction::fail_request(
+                    &data_dir,
+                    &requested.id,
+                    "Zeron couldn't restart to install the update, so nothing changed.".into(),
+                );
+                bail!("couldn't restart the engine service: {err:#}");
+            }
+            println!("engine service restarting; waiting for {} to prove it's ready…", manifest.version);
+            wait_for_outcome(&data_dir, &requested).await
+        }
         InstallKind::Managed { app_root } => {
             println!(
                 "downloading {}…",
@@ -56,7 +79,7 @@ pub async fn update(edge_url: &str, check_only: bool) -> anyhow::Result<()> {
             zeron_update::apply_headless(&app_root, &manifest.version)?;
             println!(
                 "installed {} (current → {})",
-                app_root.join(&manifest.version).display(),
+                app_root.join(zeron_update::managed_dir(&manifest.version)).display(),
                 manifest.version
             );
             match zeron_update::restart_service() {
@@ -98,4 +121,40 @@ pub async fn update(edge_url: &str, check_only: bool) -> anyhow::Result<()> {
             )
         }
     }
+}
+
+fn service_running() -> bool {
+    let unit = zeron_update::service_unit();
+    cfg!(target_os = "linux")
+        && zeron_update::systemctl_query(&unit)
+            .args(["--quiet", "is-active", &unit])
+            .status()
+            .is_ok_and(|status| status.success())
+}
+
+async fn wait_for_outcome(
+    data_dir: &std::path::Path,
+    requested: &zeron_update::transaction::Transaction,
+) -> anyhow::Result<()> {
+    use zeron_update::UpdateState;
+    let limit = std::time::Duration::from_secs(requested.deadline_secs + 120);
+    let started = std::time::Instant::now();
+    while started.elapsed() < limit {
+        let report = zeron_update::transaction::report(data_dir).filter(|r| r.id == requested.id);
+        match report.as_ref().map(|report| report.state) {
+            Some(UpdateState::Updated) => {
+                println!("updated to {}.", requested.target);
+                return Ok(());
+            }
+            Some(UpdateState::RolledBack | UpdateState::Failed) => {
+                let reason = report.and_then(|report| report.reason).unwrap_or_default();
+                bail!("the update didn't go through. {reason}");
+            }
+            _ => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
+        }
+    }
+    bail!(
+        "the update hasn't finished after {} min. Check `zeron daemon status`.",
+        limit.as_secs() / 60
+    )
 }

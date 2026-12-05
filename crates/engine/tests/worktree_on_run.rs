@@ -1,10 +1,3 @@
-//! Host-side worktree materialization: a Run command carrying a
-//! `WorktreeSpec` creates the isolated worktree on the HOST at drain time
-//! (the durable replacement for the composer's old blocking CreateWorktree
-//! relay RPC), runs there, and stamps the chat row's cwd + `zeron/<name>`
-//! branch. A second spec-carrying Run for the same chat REUSES the checkout
-//! instead of minting another.
-
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -24,7 +17,6 @@ use zeron_proto::{
 
 const CHAT: &str = "chat-worktree-run";
 
-/// Completes a one-line turn and records the cwd each run spawned with.
 struct RecordingHarness {
     cwds: Arc<Mutex<Vec<String>>>,
 }
@@ -114,12 +106,13 @@ fn run_payload(message_id: &str, repo_path: &str, space_id: Option<&str>) -> Ses
             model: None,
             reasoning: None,
             model_options: Default::default(),
-            // Fallback for hosts that predate the spec: the repo's own folder.
             cwd: repo_path.into(),
             sandbox: SandboxLevel::WorkspaceWrite,
             auto_approve: true,
             access: Default::default(),
             plan: false,
+            code_mode: false,
+            zeron_mcp_only: false,
             attachments: Vec::new(),
             resume: None,
             worktree: Some(WorktreeSpec {
@@ -129,6 +122,8 @@ fn run_payload(message_id: &str, repo_path: &str, space_id: Option<&str>) -> Ses
             }),
             env: Default::default(),
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         },
         message_id: message_id.into(),
     }
@@ -161,8 +156,6 @@ async fn worktree_location_supports_native_path_aliases() {
 
 async fn check_worktree_setup_and_reuse(use_project_symlink: bool, test_setup: bool) {
     let tmp = tempfile::tempdir().unwrap();
-    // Canonicalize: git records canonical paths in worktree gitdir links, and
-    // macOS tempdirs live behind the /var → /private/var symlink.
     let tmp_path = tmp.path().canonicalize().unwrap();
     let worktrees_root = tmp_path.join("Worktrees con espacios 日本語");
 
@@ -211,8 +204,6 @@ async fn check_worktree_setup_and_reuse(use_project_symlink: bool, test_setup: b
             true,
         )
         .expect("create project");
-    // Save through the same RPC as the editor: the Space may use an alias
-    // while the queued WorktreeSpec carries the canonical repository path.
     let client = zeron_rpc::memory_client(core.rpc_service());
     client
         .call(
@@ -242,8 +233,6 @@ async fn check_worktree_setup_and_reuse(use_project_symlink: bool, test_setup: b
         .expect("save setup Action");
     }
 
-    // Mirror the composer: createChat lands first (cwd-less; the engine
-    // resolves the project folder), then the queued Run carries the spec.
     client
         .call(
             zeron_rpc::methods::MUTATE,
@@ -255,7 +244,6 @@ async fn check_worktree_setup_and_reuse(use_project_symlink: bool, test_setup: b
         )
         .await
         .expect("createChat");
-    // Pre-title so the auto-titler's harness request stays out of the flow.
     core.workspace
         .rename_chat(CHAT, "Pre-titled")
         .expect("rename chat");
@@ -303,14 +291,11 @@ async fn check_worktree_setup_and_reuse(use_project_symlink: bool, test_setup: b
             std::fs::read_to_string(first.join("setup-worktree-path")).unwrap(),
             first_cwd
         );
-        // Reusing this checkout must not execute setup a second time.
         std::fs::remove_file(first.join("setup-marker")).unwrap();
     } else {
         assert!(setup.setup_action.is_none());
     }
 
-    // The chat row follows: cwd repointed at the worktree, branch stamped
-    // with the actual zeron/<name> (the composer only knew the base).
     let chat = core
         .workspace
         .chat(CHAT)
@@ -323,8 +308,6 @@ async fn check_worktree_setup_and_reuse(use_project_symlink: bool, test_setup: b
         "stamped branch is the worktree's own: {branch}"
     );
 
-    // Changing the destination only affects future worktrees. A duplicate
-    // spec-carrying Run (client retry) still REUSES the chat's old checkout.
     let next_root = tmp_path.join("new-worktree-location");
     client
         .call(
@@ -336,8 +319,6 @@ async fn check_worktree_setup_and_reuse(use_project_symlink: bool, test_setup: b
         )
         .await
         .expect("change destination while the old chat exists");
-    // Exercise identity across different spellings, including Windows verbatim
-    // versus Git-style paths. Avoid lowercasing names on case-sensitive volumes.
     #[cfg(windows)]
     let retry_path = repo_path
         .strip_prefix(r"\\?\")
@@ -371,7 +352,6 @@ async fn check_worktree_setup_and_reuse(use_project_symlink: bool, test_setup: b
     assert!(!first.join("setup-marker").exists());
 
     assert_eq!(std::fs::read_dir(&next_root).unwrap().count(), 0);
-    // The browser must be able to descend from the canonical saved location.
     let nested =
         zeron_proto::device_paths::child_folder(&next_root.to_string_lossy(), "Carpeta 日本語");
     std::fs::create_dir(&nested).unwrap();
@@ -446,8 +426,6 @@ async fn check_worktree_setup_and_reuse(use_project_symlink: bool, test_setup: b
     core.shutdown().await;
 }
 
-/// Long file paths are supported inside a checkout whose working directory
-/// fits Win32's process-start limit, regardless of global Git configuration.
 #[cfg(windows)]
 #[tokio::test]
 async fn worktree_location_supports_long_windows_files() {
@@ -473,7 +451,6 @@ async fn worktree_location_supports_long_windows_files() {
     )
     .unwrap();
     git(&repo, &["config", "core.longpaths", "false"]);
-    // Exercise a launchable checkout above Git's separate GIT_DIR limit.
     let destination = root.join("a".repeat(210 - root.to_string_lossy().encode_utf16().count()));
     let repos = zeron_engine::Repos::with_worktrees_root(
         &root.join("settings"),
@@ -563,8 +540,6 @@ async fn worktree_location_rejects_unlaunchable_windows_destinations() {
     assert!(!destination.exists(), "reject before creating the folder");
     assert_eq!(repos.worktree_settings(), previous);
 
-    // A saved root can fit while root/repository/generated-name exceeds the
-    // limit. Validate the final checkout before creating any directory/branch.
     let repo = root.join("repo");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-b", "main"]);

@@ -1,29 +1,4 @@
 --!strict
--- The right panel's home: its page while no tab is in front (it was "Open a
--- tab"). For a session it says, as the shipping app's session card does
--- (crates/ui shell/session_info.rs), where the session runs: its device
--- (away, when it can't be reached), its project and its branch, with what
--- the branch adds over its base (`+N −M`, opening the branch's changes in
--- the Git tab); then the project's run actions (shell/actions_ui.rs: a row
--- runs one in a terminal tab of its own, its gear edits it, a zeron.json
--- action not yet added imports, Add action adds one). Then what can open
--- here, each with the one key that opens it: Browser B, File viewer F,
--- Terminal T, Side chat S, Fork chat K (plugins' rows after them,
--- `hook:panel.empty`; C and H are the Git plugin's). Last, the session's
--- side chats and forks, and its subagents: each a part that folds (folded
--- or not kept per session), a list that builds only the rows in view, a
--- row opening its lane's tab. A part with nothing in it isn't shown: New
--- side chat and Fork chat are above it, and subagents come from the agent.
---
---   Home.Page { key, session, open_kind, open_plugin_tab, open_action,
---               showing }
---   Home.key(e)   a key nothing else took (the panel's, the window's): the
---                 home's letter, while it shows and no text field has the
---                 keyboard. Whether it took it.
---
--- A letter the home has no row for is passed on, for plugins' rows:
--- `panel_key`, provided on the page, a state of `{ key, n }` (`n` moves
--- with each press).
 
 local ds = require("@ds")
 local locale = require("@ds/locale")
@@ -35,20 +10,16 @@ local sessions = require("@account/sessions")
 local route = require("@app/screens/shell/route")
 local boundary = require("@app/screens/shell/boundary")
 local store = require("@app/screens/chat/store")
+local Dock = require("@app/screens/chat/dock")
 local api = require("@app/screens/panel/home_api")
 local Previews = require("@app/screens/panel/previews")
--- Which finished lanes you've seen (their tabs in front).
 local lanes_seen = require("@app/screens/panel/lanes_seen")
 
 local M = {}
 
--- The home showing now (one panel shows at a time): its letters, whether
--- it shows, and where a letter it has no row for goes.
 type Live = { letters: { [string]: () -> () }, showing: () -> boolean, pass: (letter: string) -> () }
 local live: Live? = nil
 
--- Each press of a letter the home has no row for (kept outside the views:
--- a reload's rows see the press they saw last as seen).
 local passed = ui.state("panel_home_key", { key = "", n = 0 } :: { key: string, n: number })
 
 function M.key(e: any): boolean
@@ -73,18 +44,11 @@ function M.key(e: any): boolean
 	return false
 end
 
--- The sidebar's view options, as the shell's sidebar publishes them
--- (screens/shell/sidebar): the side chats' and subagents' rows follow them.
 local sidebar_view = ui.shared("sidebar.view", {} :: { [string]: any })
--- Folded or not, per session and part (open unless folded).
 local folds = ui.persist("panel_home_folds", {} :: { [string]: boolean })
--- Shown whole ("Show less") or not, per session and part (its first few
--- unless shown whole), as the sidebar's groups keep theirs.
+local working_first = ui.persist("panel_home_working_first", false)
 local whole = ui.state("panel_home_whole", {} :: { [string]: boolean })
 
--- Each project's actions, by device and project: { state = "loading" |
--- "ready" | "saving" | "failed" | "unsupported", snapshot?, message? }
--- (`message` the engine's words; ours are drawn from the state).
 local actions_by = ui.state("panel_home_actions", {} :: { [string]: any })
 
 local ACTION_ICONS = { "play", "test", "lint", "configure", "build", "debug" }
@@ -101,7 +65,6 @@ local function trim(s: string?): string
 	return string.match(s or "", "^%s*(.-)%s*$") or ""
 end
 
--- The session's row in the sidebar's list, its device and its project.
 local function chat_of(id: string?): sessions.Chat?
 	if not id then
 		return nil
@@ -114,7 +77,7 @@ local function chat_of(id: string?): sessions.Chat?
 	return nil
 end
 local function device_of(id: string?): sessions.Device?
-	for _, d in sessions.now:get().devices do
+	for _, d in sessions.devices:get() do
 		if d.id == id then
 			return d
 		end
@@ -125,7 +88,7 @@ local function project_of(id: string?): sessions.Project?
 	if not id then
 		return nil
 	end
-	for _, p in sessions.now:get().projects do
+	for _, p in sessions.projects:get() do
 		if p.id == id then
 			return p
 		end
@@ -133,8 +96,6 @@ local function project_of(id: string?): sessions.Project?
 	return nil
 end
 
--- A device's glyph: a Cloud machine's cloud, this Mac's laptop, a devbox's
--- server, another computer's screen.
 local function device_icon(d: sessions.Device?): Icon.Name
 	if not d then
 		return "monitor"
@@ -151,27 +112,21 @@ local function device_icon(d: sessions.Device?): Icon.Name
 end
 
 export type Props = {
-	-- The panel's key ("chat:<id>", a project's, a page's) and the session
-	-- it's for (none on a project's or a page's panel).
 	key: string,
 	session: string?,
 	open_kind: (kind: string) -> (),
 	open_plugin_tab: (session: string, tab: { [string]: any }) -> (),
-	-- An action run in a terminal tab of its own (its name, and what runs it).
 	open_action: (title: string, run: { [string]: any }) -> (),
-	new_side_chat: ((session: string) -> ())?,
+	new_side_chat: ((session: string, at: { project: string?, device: string? }?) -> ())?,
 	fork: ((session: string) -> ())?,
 	side: ((session: string) -> { any })?,
 	subagents: (() -> { any })?,
 	open_side: ((session: string, child: any) -> ())?,
 	open_subagent: ((session: string, sub: any) -> ())?,
-	-- A web address in a browser tab of the session's panel (a port's).
 	open_url: ((session: string, url: string) -> ())?,
 	showing: () -> boolean,
+	above: number?,
 }
-
--- ---------------------------------------------------------------------------
--- Where it runs.
 
 local function info(sid: string): Node
 	local function chat(): sessions.Chat?
@@ -194,13 +149,6 @@ local function info(sid: string): Node
 		return d ~= nil and not d.here and d.online == false
 	end
 
-	-- The branch as plugins read it in its row's slot (`panel_branch`, and
-	-- `panel_details` under the panel's details): the session, by its id
-	-- alone, while it has a branch. The SDK finds its device, branch and
-	-- folder in the plugin's records, as far as its grants reach
-	-- ("sessions.read", "files.read"): a place gives ids, never records.
-	-- Git puts what the branch adds over its base there. Core says nothing
-	-- of git past the branch's name.
 	local branch_info = ui.state(`panel_home_branch.{sid}`, nil :: any)
 	ui.effect(function()
 		local c = chat()
@@ -263,6 +211,7 @@ local function info(sid: string): Node
 						return if l then l.emoji else nil
 					end,
 					size = 16,
+					project = id,
 				},
 				label = function(): string
 					local now = project_of(id)
@@ -283,9 +232,6 @@ local function info(sid: string): Node
 				icon = "git-branch",
 				label = branch,
 				tooltip = branch,
-				-- Plugins' part of the row (the Git plugin's +N −M), after its
-				-- name: a slot no plugin can offer, under Zeron's own name, given
-				-- the branch.
 				trail = ui.row {
 					id = "panel-home-branch-slot",
 					shrink = 0,
@@ -294,9 +240,6 @@ local function info(sid: string): Node
 					ui.slot("zeron.panel.branch", { direction = "row", items = "center" }),
 				},
 			},
-			-- Plugins' rows of their own under the branch (GitHub's pull
-			-- request), given the branch: no room of its own while empty
-			-- (a row added brings its own gap over it), so nothing moves.
 			ui.column {
 				id = "panel-home-details",
 				w_full = true,
@@ -307,11 +250,7 @@ local function info(sid: string): Node
 	}
 end
 
--- ---------------------------------------------------------------------------
--- The project's run actions.
-
 local function actions(props: Props, sid: string): Node
-	-- Whose: the session's project, when it's on the session's device.
 	local function context(): { space: string, device: string, slot: string }?
 		local c = chat_of(sid)
 		if not c then
@@ -346,8 +285,6 @@ local function actions(props: Props, sid: string): Node
 			})
 		end)
 	end
-	-- Loaded once for a project (kept, as the shipping app's cache);
-	-- Retry loads it again.
 	ui.effect(function()
 		local slot = ctx:get()
 		if not slot or actions_by:peek()[slot] then
@@ -359,7 +296,6 @@ local function actions(props: Props, sid: string): Node
 		end
 	end)
 
-	-- The editor: adding (or importing) one, or editing one.
 	local editing = ui.use_state(false)
 	local deleting = ui.use_state(false)
 	local edit_id = ui.use_state(nil :: string?)
@@ -435,7 +371,6 @@ local function actions(props: Props, sid: string): Node
 		props.open_action(a.name, { space = c.space, device = c.device, chat = sid, action = a.id })
 	end
 
-	-- A row each: the snapshot's actions (keyed by id), then its imports.
 	local list = ui.computed(function(): { any }
 		local s = now()
 		local snap = if s then s.snapshot else nil
@@ -452,8 +387,6 @@ local function actions(props: Props, sid: string): Node
 	end
 	local function action_row(_a: any, _i: State<number>, a: State<any>): Node
 		local gear_ring = PanelHome.inner(6)
-		-- Its gear, as the shipping app's: there under the pointer, or with
-		-- the keyboard on it.
 		local hovered = ui.use_state(false)
 		local gear_focused = ui.use_state(false)
 		return ui.row {
@@ -610,7 +543,6 @@ local function actions(props: Props, sid: string): Node
 		}
 	end
 
-	-- The editor's icon choice: the shipping app's six, one chosen.
 	local function icon_choice(n: string): Node
 		local function on(): boolean
 			return icon:get() == n
@@ -776,9 +708,6 @@ local function actions(props: Props, sid: string): Node
 	})
 end
 
--- ---------------------------------------------------------------------------
--- The session's lanes.
-
 local function lanes(props: Props, sid: string): Node
 	local function fold(part: string): () -> boolean
 		return function(): boolean
@@ -791,8 +720,6 @@ local function lanes(props: Props, sid: string): Node
 			folds:set_key(k, if folds:peek()[k] == true then nil else true)
 		end
 	end
-	-- A group's fold and whether it's shown whole, per session, part and
-	-- group (as the sidebar keeps its groups').
 	local function group_open(part: string): (key: string) -> boolean
 		return function(key: string): boolean
 			return folds:get()[`{sid}/{part}/g/{key}`] ~= true
@@ -814,15 +741,10 @@ local function lanes(props: Props, sid: string): Node
 			whole:set_key(`{sid}/{part}/{key}`, if on then true else nil)
 		end
 	end
-	-- How the sidebar's view groups sessions (its Organize), and the group a
-	-- lane would stand in there: its project's (a side chat's is its
-	-- session's), its device's, or none (one list).
 	local function view(): { [string]: any }
 		local v = sidebar_view:get()
 		return if type(v) == "table" then v else {}
 	end
-	-- A lane's project and device as the lists read them (their group,
-	-- second line and title's tile, ds/panel_home, as the view shows them).
 	local function project_data(id: string?): any
 		local p = project_of(id)
 		local l = if p then route.look(p.id) else nil
@@ -831,12 +753,16 @@ local function lanes(props: Props, sid: string): Node
 	local function device_data(id: string?): any
 		local d = device_of(id)
 		if d then
+			if d.cloud or d.platform == "cloud" then
+				return { id = "cloud", name = d.name, here = false, cloud = true }
+			end
 			return { id = d.id, name = d.name, here = d.here }
 		end
-		return if id then { id = id, name = locale.s("ds.sidebar.unknown_device") } else nil
+		if id and (id == "cloud" or string.sub(id, 1, 6) == "cloud-") then
+			return { id = "cloud", name = locale.s("settings.projects.cloud"), here = false, cloud = true }
+		end
+		return if id then { id = "none", name = locale.s("ds.sidebar.unknown_device") } else nil
 	end
-	-- A finished lane's state shows until it's seen (screens/panel/
-	-- lanes_seen: its tab in front), then its time, as the sidebar's.
 	local function showing(id: string, status: string?, at: number?): string?
 		if (status == "done" or status == "failed") and not lanes_seen.unseen({ id = id, status = status, at = at }) then
 			return nil
@@ -856,22 +782,17 @@ local function lanes(props: Props, sid: string): Node
 				at = c.updated,
 				created = c.created,
 				child = c,
-				-- (A side chat is its session's project's, on its own device.)
 				project = project_data(project),
 				device = device_data(c.device),
 			})
 		end
 		return out
 	end)
-	-- Subagents, as the view sorts sessions (by when each was spawned).
 	local subs = ui.computed(function(): { any }
 		local s = store.session:get()
 		if not s or s.id ~= sid or not props.subagents then
 			return {}
 		end
-		-- (A subagent runs on its session's harness: its mark, where it has
-		-- none of its own. And in its session's project, on its device,
-		-- always: one list, never grouped.)
 		local parent = chat_of(sid)
 		local harness = if parent then parent.agent else nil
 		local project = project_data(if parent then parent.project else nil)
@@ -892,8 +813,6 @@ local function lanes(props: Props, sid: string): Node
 		end
 		return out
 	end)
-	-- A side chat's menu: the sidebar's own session menu (screens/shell/
-	-- sidebar `session_menu`), where the sidebar's there.
 	local function side_menu(l: any): { any }?
 		local sidebar: any = boundary.load("@app/screens/shell/sidebar")
 		if sidebar and sidebar.session_menu then
@@ -901,19 +820,88 @@ local function lanes(props: Props, sid: string): Node
 		end
 		return nil
 	end
-	-- (`extra`: a part of something else than sessions, ports: its rows'
-	-- glyph, always leading.)
-	-- A side chat archived from its corner, as the sidebar's rows do.
 	local function side_archive(l: any)
 		local sidebar: any = boundary.load("@app/screens/shell/sidebar")
 		if sidebar and sidebar.archive then
 			sidebar.archive(l.id)
 		end
 	end
-	-- (`extra`: a part of something else than sessions, ports: its rows'
-	-- glyph, always leading. `flat`: never grouped. `archive`: its rows'
-	-- corner action. `tooltip`: its rows'.)
-	local function part(id: string, list: string, label: string, key: string, items: () -> { any }, name: (any) -> string, on_open: (any) -> (), menu: ((any) -> { any }?)?, extra: { icon: (any) -> string? }?, flat: boolean?, archive: ((any) -> ())?, tooltip: ((any) -> string)?): Node
+	local function unread(): { any }
+		local out = {}
+		for _, list in { side:get(), subs:get() } do
+			for _, l in list do
+				if l.status == "done" or l.status == "failed" then
+					table.insert(out, { id = l.id, at = l.at })
+				end
+			end
+		end
+		return out
+	end
+	local function lanes_options(): { any }
+		local waiting = unread()
+		return {
+			{
+				label = locale.s("panel.home.working_first"),
+				icon = "status-working",
+				checked = function(): boolean
+					return working_first:get()
+				end,
+				keep_open = true,
+				on_select = function()
+					working_first:set(not working_first:peek())
+				end,
+			},
+			{ separator = true },
+			{
+				label = locale.s("panel.home.mark_all_read"),
+				icon = "check-circle",
+				disabled = #waiting == 0,
+				on_select = function()
+					lanes_seen.mark_all(waiting)
+				end,
+			},
+		}
+	end
+	local function new_in(groups: { any })
+		local new_side = props.new_side_chat
+		if not new_side then
+			return
+		end
+		local parent = chat_of(sid)
+		local project: string? = if parent then parent.project else nil
+		local device: string? = nil
+		for _, g in groups do
+			if g.kind == "project" then
+				local id = string.match(g.key, "project:([^/]+)$")
+				project = if id == "none" then "none" else id
+			elseif g.kind == "device" then
+				local id = string.match(g.key, "device:([^/]+)$")
+				if id and id ~= "none" and id ~= "cloud" then
+					device = id
+				end
+			end
+		end
+		local p = project_of(project)
+		if device and p and p.device ~= device then
+			local same: string? = nil
+			for _, other in sessions.now:peek().projects do
+				if other.device == device and (other.name == p.name or other.path == p.path) then
+					same = other.id
+				end
+			end
+			project = same
+		elseif not device and p then
+			device = p.device
+		end
+		new_side(sid, { project = project, device = device })
+	end
+	local function new_label(g: any): string
+		if g.kind == "device" then
+			return locale.s("panel.home.new_side_on", { name = g.name })
+		end
+		return locale.s("panel.home.new_side_in", { name = g.name })
+	end
+	local function part(id: string, list: string, label: string, key: string, items: () -> { any }, name: (any) -> string, on_open: (any) -> (), menu: ((any) -> { any }?)?, extra: { icon: (any) -> string? }?, flat: boolean?, archive: ((any) -> ())?, tooltip: ((any) -> string)?, lanes_part: boolean?): Node
 		return ui.show(
 			function(): boolean
 				return #items() > 0
@@ -928,7 +916,6 @@ local function lanes(props: Props, sid: string): Node
 				on_group_toggle = group_toggle(key),
 				expanded = shown_whole(key),
 				on_expand = show_whole(key),
-				-- The sidebar's view, whole: as it draws sessions.
 				view = view :: any,
 				flat = flat,
 				on_archive = archive,
@@ -938,17 +925,17 @@ local function lanes(props: Props, sid: string): Node
 				items = items,
 				name = name,
 				on_open = on_open,
+				working_first = if lanes_part
+					then function(): boolean
+						return working_first:get()
+					end
+					else nil,
+				options = if lanes_part then lanes_options :: any else nil,
+				on_new = if id == "panel-home-side" and props.new_side_chat then new_in :: any else nil,
+				new_label = new_label :: any,
 			}
 		)
 	end
-	-- Its ports: the dev servers running for it (the engine's previews,
-	-- watched while the home shows, screens/panel/previews), as the shipping
-	-- app's session card lists them (shell/session_info.rs `render_session_ports`):
-	-- the process serving each (its command line in its tooltip) and its
-	-- port, opening it in a browser tab of the panel; its menu opens it
-	-- there or in the default browser, or copies its address. Held as
-	-- `Previews.hold` holds them: a test's server, open a moment, never
-	-- shows; one closed stays a while, faded.
 	ui.effect(function()
 		if props.showing() then
 			ui.on_cleanup(Previews.use(sid))
@@ -965,7 +952,6 @@ local function lanes(props: Props, sid: string): Node
 			local process = if type(sv.process) == "string" and sv.process ~= "" then sv.process else nil
 			table.insert(out, {
 				id = `port:{sv.id}:{sv.port}`,
-				-- (What runs it; else what the engine makes of it, "HTTP server".)
 				title = process or name,
 				corner = `:{sv.port}`,
 				detail = if sv.remote and sv.device and sv.device ~= "" then `{sv.device} · {host}` else host,
@@ -992,9 +978,6 @@ local function lanes(props: Props, sid: string): Node
 			end
 		end)
 	end
-	-- Local previews that can't open now (the engine's proxy): one plain
-	-- line, its why only in its tooltip; only while a port's open (one kept
-	-- a while, closed, has nothing to open).
 	local trouble = ui.computed(function(): string?
 		for _, l in ports:get() do
 			if not l.closed then
@@ -1055,7 +1038,7 @@ local function lanes(props: Props, sid: string): Node
 			if props.open_side then
 				props.open_side(sid, l.child)
 			end
-		end, side_menu, nil, false, side_archive),
+		end, side_menu, nil, false, side_archive, nil, true),
 		part("panel-home-subagents", "panel-home-subagent-list", "panel.home.subagents", "subagents", function(): { any }
 			return subs:get()
 		end, function(l: any): string
@@ -1065,19 +1048,15 @@ local function lanes(props: Props, sid: string): Node
 				props.open_subagent(sid, l.sub)
 			end
 		end, function(l: any): { any }?
-			-- A subagent's: only opening it (it has no chat of its own to
-			-- rename, archive or link to).
 			return M.subagent_menu(function()
 				if props.open_subagent then
 					props.open_subagent(sid, l.sub)
 				end
 			end)
-		end, nil, true),
+		end, nil, true, nil, nil, true),
 	}
 end
 
--- A port row's menu, on a secondary click: open it in the panel's browser,
--- or in the default browser; copy its address.
 function M.port_menu(url: string, open: () -> ()): { any }
 	return {
 		{ label = locale.s("common.open"), icon = "global", on_select = open },
@@ -1099,20 +1078,15 @@ function M.port_menu(url: string, open: () -> ()): { any }
 	}
 end
 
--- A subagent row's menu, on a secondary click: open it.
 function M.subagent_menu(open: () -> ()): { any }
-	return { { label = locale.s("common.open"), icon = "bot", on_select = open } }
+	return { { label = locale.s("common.open"), icon = "side-chat", on_select = open } }
 end
-
--- ---------------------------------------------------------------------------
--- The page.
 
 type Choice = { id: string, icon: Icon.Name, label: string, key: string, run: () -> () }
 
 M.Page = ui.component(function(props: Props): Node
 	local sid = props.session
 	local choices: { Choice } = {
-		-- (Browser first, as the shipping app's picker lists them.)
 		{ id = "panel-open-browser", icon = "global", label = "panel.empty.browser", key = "B", run = function()
 			props.open_kind("browser")
 		end },
@@ -1123,6 +1097,9 @@ M.Page = ui.component(function(props: Props): Node
 			props.open_kind("terminal")
 		end },
 	}
+	if props.key == "no-project" then
+		table.remove(choices, 2)
+	end
 	if sid and props.new_side_chat and props.fork then
 		local new_side, fork = props.new_side_chat, props.fork
 		table.insert(choices, { id = "panel-open-side-chat", icon = "side-chat", label = "panel.empty.side_chat", key = "S", run = function()
@@ -1138,7 +1115,6 @@ M.Page = ui.component(function(props: Props): Node
 		letters[c.key] = c.run
 		table.insert(rows, PanelHome.Choice { id = c.id, icon = c.icon, label = locale.t(c.label), key = c.key, on_click = c.run })
 	end
-	-- Its letters heard while it's here (one home at a time: the last made).
 	local mine: Live = {
 		letters = letters,
 		showing = props.showing,
@@ -1177,10 +1153,14 @@ M.Page = ui.component(function(props: Props): Node
 		table.insert(parts, lanes(props, sid))
 	end
 
-	-- Where it stands: at its top, level with the transcript's first
-	-- message beside it, so a part opening or closing grows it downward and
-	-- nothing above moves. Taller than the panel, it scrolls.
 	local view = ui.ref()
+	local block = ui.ref()
+	local room = ui.use_state(0)
+	local lift = (props.above or 0) / 2 - Dock.hero_offset()
+	local function under(): number
+		local spare = room:get() - (block.height or 0)
+		return ui.raw(math.clamp(2 * lift, 0, math.max(spare, 0)), "the composer's lift, as room under the block")
+	end
 	return ui.scroll {
 		ref = view,
 		id = "panel-empty",
@@ -1189,23 +1169,33 @@ M.Page = ui.component(function(props: Props): Node
 		w_full = true,
 		grow = 1,
 		min_h = 0,
-		items = "center",
 		overscroll = "contain",
-		-- (Its edges fade where there's more to scroll to, as the sidebar's
-		-- and Settings' lists do.)
 		fade = { 24, 24 },
 		fade_overflow = true,
-		-- (What plugins' rows on it read: the session, and the letters it
-		-- passes on.)
 		provide = { session = sid, panel_key = passed },
+		on_resize = function(size: { w: number, h: number })
+			if room:peek() ~= size.h then
+				room:set(size.h)
+			end
+		end,
 		ui.column {
 			w_full = true,
-			max_w = 380,
-			px = "$space.4",
-			pt = ui.raw(16, "the transcript's own gap over its first message (ds/transcript TURN_GAP), so the two start level"),
-			pb = "$space.6",
-			gap = "$space.5",
-			table.unpack(parts),
+			min_h = function(): number
+				return room:get()
+			end,
+			justify = "center",
+			items = "center",
+			pb = under,
+			ui.column {
+				id = "panel-home-block",
+				ref = block,
+				w_full = true,
+				max_w = ui.theme.get("zeron.form.list") :: number?,
+				px = "$space.4",
+				py = "$space.6",
+				gap = "$space.5",
+				table.unpack(parts),
+			},
 		},
 	}
 end)

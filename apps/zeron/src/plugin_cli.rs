@@ -1,12 +1,8 @@
-//! `zeron plugin …`: make, sign, check and list plugins through the running
-//! Zeron (the same local connection `zeron mcp` uses). `zeron template …`
-//! does the same for templates (whole replacements of Zeron's interface).
-
 use serde_json::{Value, json};
 use zeron_cli::{PluginCommand, TemplateCommand};
 use zeron_rpc::methods;
 
-async fn connect(
+pub(crate) async fn connect(
     ipc_port: u16,
     data_dir: &std::path::Path,
 ) -> anyhow::Result<zeron_rpc::RpcClient> {
@@ -34,8 +30,6 @@ pub async fn run_template(
     data_dir: &std::path::Path,
 ) -> anyhow::Result<()> {
     use zeron_engine::plugins::{TEMPLATES_DIR, templates};
-    // The escape hatch: putting Zeron's own back needs no running Zeron and
-    // nothing set up; the app picks up `.active` when it next starts.
     let client = match connect(ipc_port, data_dir).await {
         Ok(client) => client,
         Err(_) if matches!(&command, TemplateCommand::Use { id } if id.trim() == templates::ZERON) =>
@@ -120,7 +114,6 @@ pub async fn run_template(
     Ok(())
 }
 
-/// `midnight  Midnight 1.0.0  in use  errors (ds/tokens.luau: …)`.
 fn template_line(item: &Value) -> String {
     let mut line = format!(
         "{}  {} {}",
@@ -218,8 +211,30 @@ pub async fn run(
                 println!("{}", line(item));
             }
         }
+        PluginCommand::Export { id, to } => {
+            let mut params = json!({ "id": id });
+            if let Some(to) = to {
+                params["to"] = json!(to.display().to_string());
+            }
+            let reply = call(methods::EXPORT_PLUGIN, params).await?;
+            println!(
+                "Saved {id} to {} ({}).",
+                str_of(&reply, "path"),
+                size(reply["bytes"].as_u64().unwrap_or(0))
+            );
+            println!("Share that file: anyone installs it from the file or a link to it.");
+        }
     }
     Ok(())
+}
+
+fn size(bytes: u64) -> String {
+    match bytes {
+        1 => "1 byte".into(),
+        0..1024 => format!("{bytes} bytes"),
+        1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.0),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+    }
 }
 
 fn looks_like_id(text: &str) -> bool {
@@ -233,7 +248,6 @@ fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-/// `you`, `@ada`, or `someone unknown`.
 fn author(author: &Value) -> String {
     match str_of(author, "kind") {
         "you" => "you".into(),
@@ -245,7 +259,6 @@ fn author(author: &Value) -> String {
     }
 }
 
-/// `focus 1.2.0  by @ada  on`.
 fn line(item: &Value) -> String {
     let status = str_of(item, "status");
     let mut line = format!(
@@ -272,7 +285,6 @@ fn line(item: &Value) -> String {
     line
 }
 
-/// The engine's message, without transport wrapping.
 fn plain(error: zeron_rpc::RpcError) -> String {
     match error {
         zeron_rpc::RpcError::Failed(message) => message,
@@ -280,5 +292,18 @@ fn plain(error: zeron_rpc::RpcError) -> String {
             "This Zeron is too old for plugins. Update it first.".into()
         }
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::size;
+
+    #[test]
+    fn sizes_read_in_plain_words() {
+        assert_eq!(size(1), "1 byte");
+        assert_eq!(size(512), "512 bytes");
+        assert_eq!(size(12_595), "12.3 KB");
+        assert_eq!(size(4_299_161), "4.1 MB");
     }
 }

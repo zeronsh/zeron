@@ -1,5 +1,3 @@
-//! Real Codex adapter + engine persistence + ChatClient over a loopback relay.
-//! Faults are injected only in temporary profiles and the test relay.
 use futures::{SinkExt, StreamExt, future::BoxFuture};
 use loro::{ExportMode, LoroDoc};
 use std::collections::HashMap;
@@ -220,7 +218,6 @@ fn assemble(profile: &EngineProfile, live: bool) -> EngineCore {
     };
     let registry = Arc::new(HarnessRegistry::new());
     registry.register(Arc::new(harness));
-    // The closed port guarantees no bytes escape to a production relay.
     EngineCore::assemble_with_profile(
         profile.clone(),
         registry,
@@ -258,11 +255,15 @@ async fn turn(core: &EngineCore, cwd: &std::path::Path, live: bool, second: bool
                 auto_approve: true,
                 access: Default::default(),
                 plan: false,
+                code_mode: false,
+                zeron_mcp_only: false,
                 attachments: vec![],
                 worktree: None,
                 resume: None,
                 env: Default::default(),
                 extra_mcp: Vec::new(),
+                system_instructions: None,
+                disable_native_subagents: false,
             },
             Some(if second { "second-user" } else { "first-user" }.into()),
         )
@@ -300,7 +301,6 @@ async fn regression(live: bool) {
     let old = store.load_snapshot(CHAT).unwrap().unwrap();
     let old_doc = LoroDoc::new();
     old_doc.import(&old).unwrap();
-    // The incident's predecessor shape: cleanup after a completed assistant.
     for i in 0..136 {
         old_doc
             .get_map("cleanup")
@@ -310,7 +310,6 @@ async fn regression(live: bool) {
     }
     let orphan_snapshot = old_doc.export(ExportMode::Snapshot).unwrap();
     let before_continue = old_doc.oplog_vv();
-    // Emulate a pre-upgrade snapshot whose memory-only outbox was lost.
     store.delete_snapshot(CHAT).unwrap();
     store
         .save_snapshot_with_cursor(CHAT, &orphan_snapshot, 42, 2)
@@ -458,7 +457,6 @@ async fn disconnected_cleanup_is_durable_before_snapshot_debounce() {
     drop(handle);
     host.shutdown_workers().await;
     drop(host);
-    // Crash shape: the durable update journal is newer than the last snapshot.
     store
         .save_snapshot_with_cursor(CHAT, &before, 42, 2)
         .unwrap();
@@ -581,8 +579,6 @@ async fn rejected_update_retries_failed_checkpoint_and_retires_only_after_succes
         },
     );
     let handle = host.open(CHAT).unwrap();
-    // Incompressible single map value exceeds the relay row cap. Its operation
-    // cannot be split; checkpoint retry is the durable fallback.
     let mut state = 0x123456789abcdefu64;
     let text: String = (0..2_000_000)
         .map(|_| {

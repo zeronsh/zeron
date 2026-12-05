@@ -1,45 +1,3 @@
--- What a tool row opens to under its call, as Zeron's transcript does
--- (crates/ui transcript.rs `tool_detail`, `blob_detail` and the chip's
--- affordance): an edit's diff, or each file's lines added and removed; a
--- command's output, a read's or a search's result.
---
--- An output is shown as a terminal would leave it: its escapes (colours,
--- cursor moves, a title) taken out, a line a carriage return rewrote as its
--- last write, tabs to their stops, in mono on the code's wash, each line
--- whole (a long one scrolls sideways, as a code block's does). Its first
--- ten lines show, fading at their foot, with "Show all N lines" under them
--- (the thought's button, ds/fold_button), "Show fewer lines" once open; the
--- fold is kept by the tool's id. A command that failed says its exit code
--- under its output, the block's edge in the danger's tone. A huge output
--- keeps its last 32 KB, 400 lines at most, "… earlier output trimmed" over
--- them. While the command runs, what it has written so far shows, and
--- grows in place.
---
--- A command's output the chat cut to its last ten lines (`output_truncated`)
--- shows them at once, its exit code under them, and "Show all N lines" (N
--- the whole output's, `output_lines`): that asks the device that ran it for
--- the whole output (`chat.tool_output`, by the doc it is in, `chat`),
--- "Loading all N lines…" while it comes, then shows it as any output, kept
--- by the tool's id; "Show fewer lines" folds back to the ten. When it can't
--- come, a quiet line under the output says why (that device offline, too
--- old, or it didn't keep the output) and the button asks again.
---
--- The chat keeps little of a tool: its output as the harness gave it (or a
--- summary of it), each file's counts, and refs to the whole output and the
--- whole diff, which come only when asked for. The whole output comes as
--- the row opens; a diff, from a line under the detail: "Show full diff",
--- while it comes "Loading full diff…", failed "Couldn't load full diff —
--- tap to retry". Fetched, the whole of it shows (a diff up to 600 lines, an
--- output up to 400) in the detail's place; with both fetched, the one asked
--- for last shows and the line offers the other. What was fetched is kept by
--- its ref (a reload, the row scrolled back, nothing fetched again).
---
--- A diff is the git pages' (ds/git): a hunk's header, then its
--- lines, each with its old and new numbers and its sign, added lines on the
--- success's wash and removed on the danger's, in mono.
---
---   ToolDetail { tool = function() return tool end }
-
 local locale = require("@self/locale")
 local FoldButton = require("@self/fold_button")
 
@@ -49,16 +7,14 @@ export type Line = { kind: string, old: number?, new: number?, text: string }
 export type Diff = { kind: "diff", path: string?, lines: { Line }, added: number?, removed: number?, more: number? }
 export type Output = { kind: "output", lines: { string }, more: number? }
 export type Stat = { path: string, added: number, removed: number }
--- What of a tool the detail reads (ds/activity's Tool has these).
 export type Tool = {
 	id: string,
 	output: string?,
 	exit_code: number?,
-	-- `output` is the end of a longer command output, of `output_lines`
-	-- lines, whose whole the host of doc `chat` serves.
 	output_truncated: boolean?,
 	output_lines: number?,
 	chat: string?,
+	execution_key: string?,
 	failed: boolean?,
 	output_ref: string?,
 	output_bytes: number?,
@@ -66,43 +22,28 @@ export type Tool = {
 	stats: { Stat }?,
 	diff: Diff?,
 }
--- An output as it shows: its lines, whether earlier ones were let go, and
--- the exit code its text led with (Claude Code's "Exit code 1").
 export type Clean = { lines: { string }, earlier: boolean, exit_code: number? }
--- (`error`: a failed whole output's word, from `chat.tool_output`.)
 type Blob = { state: "loading" | "ready" | "failed", value: any?, order: number?, error: string? }
 
--- The lines an output shows folded, before "Show all N lines".
 M.FOLD_LINES = 10
--- What of an output is kept, from its end: bytes, then lines; and the
--- characters kept of one line.
 M.KEEP_BYTES = 32 * 1024
 M.KEEP_LINES = 400
 local LINE_CHARS = 2000
--- A tab's stops, as a terminal's.
 local TAB = 8
--- The folded lines' fade, in lines, as a thought's.
 local FADE_LINES = 1.5
--- A diff line's height, and its gutter: two numbers and the sign.
 local LINE = 20
 local NUM, SIGN = 36, 16
 
--- What was fetched, by ref, and the order things were asked for.
 local BLOBS = ui.state("tool_blobs", {} :: { [string]: Blob })
--- Outputs the reader opened past their fold, by tool id.
 local OUTPUT_OPEN = ui.state("tool_output_open", {} :: { [string]: boolean })
 local asked = 0
 
--- How a ref is fetched: the host's action (a test or the gallery brings its
--- own).
 M.fetch = function(blob_ref: string): any
 	return ui.call("chat.tool_blob", { ref = blob_ref })
 end
 
--- How a command's whole output is read from the device that ran it, by the
--- doc it is in and its id (a test brings its own).
-M.fetch_output = function(chat: string, id: string): any
-	return ui.call("chat.tool_output", { chat = chat, id = id })
+M.fetch_output = function(chat: string, id: string, execution_key: string?): any
+	return ui.call("chat.tool_output", { chat = chat, id = id, execution_key = execution_key })
 end
 
 local function put(blob_ref: string, blob: Blob)
@@ -111,13 +52,10 @@ local function put(blob_ref: string, blob: Blob)
 	BLOBS:set(now)
 end
 
--- A failure's word: an error's message, or what it is.
 local function word(err: any): string
 	return if type(err) == "table" and err.message then tostring(err.message) else tostring(err)
 end
 
--- Fetches `blob_ref` (again, if it failed) through `fetch` (the sidecar's,
--- by default); fetched already, it just comes to the front.
 local function request(blob_ref: string, fetch: (() -> any)?)
 	asked += 1
 	local was = BLOBS:peek()[blob_ref]
@@ -148,7 +86,6 @@ local function kb(bytes: number): string
 	return if bytes < 1024 then `{bytes} B` else `{math.ceil(bytes / 1024)} KB`
 end
 
--- Which of the tool's fetched refs shows (the one asked for last).
 local function shown_ref(t: Tool, blobs: { [string]: Blob }): string?
 	local best: string? = nil
 	local best_order = -1
@@ -161,14 +98,10 @@ local function shown_ref(t: Tool, blobs: { [string]: Blob }): string?
 	return best
 end
 
--- The whole output comes as the row opens, for a tool with nothing else to
--- show (a command, a read): an edit's diff stays a click away.
 local function fetches_output(t: Tool): boolean
 	return t.output_ref ~= nil and t.diff_ref == nil and t.diff == nil and not (t.stats and #t.stats > 0)
 end
 
--- The end of `text`: its last KEEP_BYTES, from a line's start (or, in one
--- long line, a character's), and whether anything was let go.
 local function tail(text: string): (string, boolean)
 	if #text <= M.KEEP_BYTES then
 		return text, false
@@ -185,9 +118,6 @@ local function tail(text: string): (string, boolean)
 	return string.sub(s, i), true
 end
 
--- A terminal's escapes out of `s`: OSC (a title, a link) to its BEL or ST,
--- CSI (colours, cursor moves, erasing), a charset's pick, any other
--- two-byte escape, then a stray ESC.
 local function strip_escapes(s: string): string
 	if not string.find(s, "\27", 1, true) then
 		return s
@@ -235,10 +165,6 @@ local function blank(line: string): boolean
 	return string.match(line, "^%s*$") ~= nil
 end
 
--- An output as it shows (see the top): its escapes out, carriage returns
--- and tabs as a terminal leaves them, its blank lines at either end gone,
--- an "Exit code N" it leads with taken out as its code, and only its end
--- kept when it's huge.
 function M.clean(text: string): Clean
 	local kept, earlier = tail(text)
 	kept = strip_escapes(kept)
@@ -246,7 +172,6 @@ function M.clean(text: string): Clean
 	for _, raw in string.split(kept, "\n") do
 		local l = raw
 		if string.find(l, "\r", 1, true) then
-			-- (What a carriage return wrote over: the last write shows.)
 			local parts = string.split(l, "\r")
 			l = ""
 			for i = #parts, 1, -1 do
@@ -285,20 +210,18 @@ function M.clean(text: string): Clean
 	return { lines = out, earlier = earlier, exit_code = exit_code }
 end
 
--- What an output view shows: the output's text, how many lines past it
--- weren't sent (a fetched output's cut), and whether its host let earlier
--- output go.
 type Source = { text: string, more: number, earlier: boolean? }
 
--- Where a command's whole output is kept here once read from its host.
 local function whole_key(t: Tool): string?
 	if t.output_truncated and t.chat then
+		if t.execution_key and t.execution_key ~= "" then
+			return `output:{t.chat}/{t.id}#{t.execution_key}`
+		end
 		return `output:{t.chat}/{t.id}`
 	end
 	return nil
 end
 
--- Why a whole output didn't come, for the line under it.
 local WHY = {
 	offline = "ds.tool_detail.whole_offline",
 	update = "ds.tool_detail.whole_update",
@@ -318,15 +241,11 @@ local function mono_note(text: () -> string, color: string): Node
 	}
 end
 
--- An output (see the top). `id`: the tool's, keeping its fold; `source`
--- follows the tool, so a running command's output grows in place.
 local function output_view(id: string, source: () -> Source, tool: () -> Tool): Node
 	local cleaned = ui.computed(function(): Clean
 		return M.clean(source().text)
 	end)
 	local line = (ui.theme.get("font.line.xs") :: number?) or 14
-	-- The whole output, on the device that ran it (its key here), when
-	-- the chat kept only its end.
 	local function whole(): string?
 		return whole_key(tool())
 	end
@@ -334,11 +253,17 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 		local k = whole()
 		return if k then BLOBS:get()[k] else nil
 	end
+	local function open_key(): string
+		local t = tool()
+		if t.execution_key and t.execution_key ~= "" then
+			return `{id}#{t.execution_key}`
+		end
+		return id
+	end
 	local function is_open(): boolean
-		if OUTPUT_OPEN:get()[id] ~= true then
+		if OUTPUT_OPEN:get()[open_key()] ~= true then
 			return false
 		end
-		-- (Asked for from its host: open once it came.)
 		local b = blob()
 		return whole() == nil or (b ~= nil and b.state == "ready")
 	end
@@ -348,8 +273,6 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 	local function folded(): boolean
 		return long() and not is_open()
 	end
-	-- The lines "Show all" counts: the whole output's, when the chat kept
-	-- its end.
 	local function all_lines(): number
 		local t = tool()
 		if whole() and t.output_lines and not is_open() then
@@ -359,9 +282,8 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 	end
 	local function loading(): boolean
 		local b = blob()
-		return OUTPUT_OPEN:get()[id] == true and b ~= nil and b.state == "loading"
+		return OUTPUT_OPEN:get()[open_key()] == true and b ~= nil and b.state == "loading"
 	end
-	-- Why the whole output didn't come, or nil.
 	local function trouble(): string?
 		local b = blob()
 		if not b or b.state ~= "failed" then
@@ -421,13 +343,9 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 				ui.column {
 					w_full = true,
 					min_w = 0,
-					-- (Only a cut that hides lines below fades: the chat's
-					-- end of an output is its end.)
 					fade = function(): { number }
 						return if folded() and #cleaned:get().lines > M.FOLD_LINES then { 0, line * FADE_LINES } else { 0, 0 }
 					end,
-					-- (Each line whole: a long one scrolls sideways, as a code
-					-- block's, fading at the edge it runs past.)
 					ui.scroll_x {
 						w_full = true,
 						fade_x = { 16, 32 },
@@ -493,13 +411,13 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 					end
 					local opening = not is_open()
 					local all = table.clone(OUTPUT_OPEN:peek())
-					all[id] = if opening then true else nil
+					all[open_key()] = if opening then true else nil
 					OUTPUT_OPEN:set(all)
 					local k, t = whole(), tool()
 					if opening and k and t.chat then
 						local chat = t.chat
 						request(k, function(): any
-							return M.fetch_output(chat, t.id)
+							return M.fetch_output(chat, t.id, t.execution_key)
 						end)
 					end
 				end,
@@ -509,7 +427,6 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 	}
 end
 
--- "… N more lines", under what was cut.
 local function more_line(n: number?): Node?
 	if not n or n <= 0 then
 		return nil
@@ -527,7 +444,6 @@ local function more_line(n: number?): Node?
 	}
 end
 
--- A diff's line, the gallery's look.
 local function diff_line(l: Line): Node
 	if l.kind == "hunk" then
 		return ui.text {
@@ -592,7 +508,6 @@ local function diff_view(d: Diff): Node
 	}
 end
 
--- Each file's lines added and removed (an edit as the chat keeps it).
 local function stats_view(stats: { Stat }): Node
 	local rows: { Node } = {}
 	for _, s in stats do
@@ -616,8 +531,6 @@ local function stats_view(stats: { Stat }): Node
 	}
 end
 
--- Whether a tool has an output of its own to show: words, or a failed
--- command's code.
 local function has_output(t: Tool): boolean
 	return (t.output ~= nil and not blank(t.output)) or (t.exit_code ~= nil and t.exit_code ~= 0)
 end
@@ -626,9 +539,6 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
 	local function now(): Tool
 		return props.tool()
 	end
-	-- What shows: the fetched one asked for last, else what the chat keeps
-	-- (an older doc's diff, then the files' counts, then the summary), as a
-	-- kind and the value, so the view is made again only when it changes.
 	local shown = ui.computed(function(): any
 		local t = now()
 		local blobs = BLOBS:get()
@@ -647,8 +557,6 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
 		end
 		return { key = "none" }
 	end)
-	-- The whole output, for a tool with nothing else to show, as the row
-	-- opens (once: what was fetched is kept by its ref, a reload too).
 	ui.effect(function()
 		local t = now()
 		local r = t.output_ref
@@ -656,9 +564,6 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
 			request(r)
 		end
 	end)
-	-- The line that asks for more: the diff first (the richer), then the
-	-- output; one already showing gives its place to the other. (An output
-	-- that comes as the row opens is offered again only if it failed.)
 	local function affordance(): (string?, string?)
 		local t = now()
 		local blobs = BLOBS:get()
@@ -702,9 +607,6 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
 			elseif key == "stats" then
 				return stats_view(s.value)
 			elseif key == "output" then
-				-- (It follows its tool, in place: a running command's grows.
-				-- Opened, a command the chat kept the end of shows its whole
-				-- output, once its host sent it.)
 				return output_view(now().id, function(): Source
 					local t = now()
 					local k = whole_key(t)
@@ -719,7 +621,6 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
 			if v.kind == "diff" then
 				return diff_view(v)
 			end
-			-- A fetched output: its lines as the host cut them.
 			local fetched: Source = { text = table.concat(v.lines or {}, "\n"), more = v.more or 0 }
 			return output_view(now().id, function(): Source
 				return fetched
@@ -762,12 +663,10 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
 	}
 end)
 
--- Whether a tool has anything for its row to open to beyond its call.
 function M.has(t: Tool): boolean
 	return has_output(t) or t.diff ~= nil or t.output_ref ~= nil or t.diff_ref ~= nil or (t.stats ~= nil and #t.stats > 0)
 end
 
--- Forgets what was fetched (a test's fresh start).
 function M.forget()
 	BLOBS:set({})
 	OUTPUT_OPEN:set({})

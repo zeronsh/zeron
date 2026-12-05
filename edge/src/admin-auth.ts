@@ -1,0 +1,416 @@
+import type { Env } from "./env";
+import { exchange, listOrgs, WorkOsAuthFailed } from "./workos";
+
+const adminBearerMatches = async (request: Request, adminToken: string): Promise<boolean> => {
+  const header = request.headers.get("authorization") ?? "";
+  const token = header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : "";
+  if (!token) return false;
+  const enc = new TextEncoder();
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(token)),
+    crypto.subtle.digest("SHA-256", enc.encode(adminToken))
+  ]);
+  const av = new Uint8Array(a);
+  const bv = new Uint8Array(b);
+  let diff = av.length ^ bv.length;
+  for (let i = 0; i < av.length; i++) diff |= av[i]! ^ bv[i]!;
+  return diff === 0;
+};
+
+export interface AdminSession {
+  readonly v: 1;
+  readonly userId: string;
+  readonly email: string;
+  readonly name: string | null;
+  readonly orgIds: readonly string[];
+  readonly exp: number;
+}
+
+export interface AdminActor {
+  readonly via: "workos" | "token";
+  readonly userId: string;
+  readonly email: string;
+  readonly name: string | null;
+}
+
+export type AdminAuthResult =
+  | { readonly ok: true; readonly actor: AdminActor }
+  | { readonly ok: false; readonly status: 401 | 403; readonly reason: "unauthenticated" | "forbidden"; readonly email?: string; readonly userId?: string };
+
+const SESSION_TTL_SECONDS = 12 * 60 * 60;
+const STATE_TTL_SECONDS = 10 * 60;
+const WORKOS_AUTHORIZE_URL = "https://api.workos.com/user_management/authorize";
+
+const b64urlEncode = (bytes: Uint8Array): string => {
+  let binary = "";
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
+
+const b64urlDecode = (str: string): Uint8Array | undefined => {
+  try {
+    const padded = str.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (str.length % 4)) % 4);
+    const binary = atob(padded);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+    return out;
+  } catch {
+    return undefined;
+  }
+};
+
+const randomToken = (bytes = 32): string => {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return b64urlEncode(buf);
+};
+
+const signingSecret = (env: Pick<Env, "ADMIN_SESSION_SECRET" | "WORKOS_API_KEY" | "ADMIN_TOKEN" | "AUTH_MODE">): string | undefined => {
+  if (env.ADMIN_SESSION_SECRET?.trim()) return `explicit:${env.ADMIN_SESSION_SECRET.trim()}`;
+  if (env.WORKOS_API_KEY?.trim()) return `workos-derived-admin-session-v1:${env.WORKOS_API_KEY.trim()}`;
+  if (env.ADMIN_TOKEN?.trim()) return `token-derived-admin-session-v1:${env.ADMIN_TOKEN.trim()}`;
+  if (env.AUTH_MODE === "dev") return "dev-only-admin-session-key-v1";
+  return undefined;
+};
+
+const hmacKey = async (secret: string): Promise<CryptoKey> =>
+  crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"]
+  );
+
+export const signCookiePayload = async (secret: string, payload: unknown): Promise<string> => {
+  const encoded = b64urlEncode(new TextEncoder().encode(JSON.stringify(payload)));
+  const sig = await crypto.subtle.sign("HMAC", await hmacKey(secret), new TextEncoder().encode(encoded));
+  return `${encoded}.${b64urlEncode(new Uint8Array(sig))}`;
+};
+
+export const verifyCookiePayload = async <T>(secret: string, raw: string | undefined): Promise<T | undefined> => {
+  if (!raw) return undefined;
+  const dot = raw.indexOf(".");
+  if (dot <= 0 || dot !== raw.lastIndexOf(".")) return undefined;
+  const encoded = raw.slice(0, dot);
+  const sigBytes = b64urlDecode(raw.slice(dot + 1));
+  if (!sigBytes) return undefined;
+  const valid = await crypto.subtle.verify("HMAC", await hmacKey(secret), sigBytes, new TextEncoder().encode(encoded));
+  if (!valid) return undefined;
+  const jsonBytes = b64urlDecode(encoded);
+  if (!jsonBytes) return undefined;
+  try {
+    return JSON.parse(new TextDecoder().decode(jsonBytes)) as T;
+  } catch {
+    return undefined;
+  }
+};
+
+export const parseCookies = (header: string | null): Record<string, string> => {
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const name = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    if (name) out[name] = val;
+  }
+  return out;
+};
+
+const isHttps = (url: URL): boolean => url.protocol === "https:";
+export const sessionCookieName = (url: URL): string => (isHttps(url) ? "__Host-zeron_admin" : "zeron_admin");
+export const stateCookieName = (url: URL): string => (isHttps(url) ? "__Host-zeron_admin_state" : "zeron_admin_state");
+
+const formatCookie = (name: string, value: string, url: URL, maxAgeSeconds: number): string => {
+  const parts = [`${name}=${value}`, "Path=/", "HttpOnly", "SameSite=Lax", `Max-Age=${maxAgeSeconds}`];
+  if (isHttps(url)) parts.push("Secure");
+  return parts.join("; ");
+};
+
+const clearCookie = (name: string, url: URL): string => formatCookie(name, "", url, 0);
+
+export const parseAdminAccess = (raw: string | undefined): string[] =>
+  (raw ?? "")
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+export const adminAccessUsesOrgs = (raw: string | undefined): boolean =>
+  parseAdminAccess(raw).some((entry) => entry.startsWith("org_"));
+
+export const isAdminAllowed = (
+  env: Pick<Env, "ADMIN_ACCESS" | "AUTH_MODE">,
+  identity: { readonly userId: string; readonly email: string; readonly orgIds?: readonly string[] }
+): boolean => {
+  const entries = parseAdminAccess(env.ADMIN_ACCESS);
+  if (entries.length === 0) return env.AUTH_MODE === "dev";
+  const emailLower = identity.email.trim().toLowerCase();
+  const orgs = new Set(identity.orgIds ?? []);
+  for (const entry of entries) {
+    if (entry === "*") return true;
+    if (entry.startsWith("user_") && entry === identity.userId) return true;
+    if (entry.startsWith("org_") && orgs.has(entry)) return true;
+    if (entry.startsWith("@") && emailLower.endsWith(entry.toLowerCase()) && emailLower.length > entry.length) {
+      return true;
+    }
+    if (entry.includes("@") && !entry.startsWith("@") && entry.toLowerCase() === emailLower) return true;
+  }
+  return false;
+};
+
+export const resolveAdminAuth = async (
+  request: Request,
+  env: Env,
+  url: URL,
+  nowMs = Date.now()
+): Promise<AdminAuthResult> => {
+  if (env.ADMIN_TOKEN && (await adminBearerMatches(request, env.ADMIN_TOKEN))) {
+    return {
+      ok: true,
+      actor: { via: "token", userId: "admin-token", email: "operator@token", name: "Operator Token" }
+    };
+  }
+  const secret = signingSecret(env);
+  if (!secret) return { ok: false, status: 401, reason: "unauthenticated" };
+  const cookies = parseCookies(request.headers.get("cookie"));
+  const raw = cookies[sessionCookieName(url)];
+  const session = await verifyCookiePayload<AdminSession>(secret, raw);
+  if (!session || session.v !== 1 || typeof session.exp !== "number" || session.exp <= nowMs) {
+    return { ok: false, status: 401, reason: "unauthenticated" };
+  }
+  if (!isAdminAllowed(env, session)) {
+    return {
+      ok: false,
+      status: 403,
+      reason: "forbidden",
+      email: session.email,
+      userId: session.userId
+    };
+  }
+  return {
+    ok: true,
+    actor: {
+      via: "workos",
+      userId: session.userId,
+      email: session.email,
+      name: session.name
+    }
+  };
+};
+
+export const checkAdminCsrf = (request: Request, url: URL, actor: AdminActor): boolean => {
+  if (actor.via === "token") return true;
+  if (request.method === "GET" || request.method === "HEAD") return true;
+  const origin = request.headers.get("origin");
+  if (origin && origin === url.origin) return true;
+  if (request.headers.get("x-zeron-admin") === "1") return true;
+  return false;
+};
+
+const escapeHtml = (value: string): string =>
+  value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+
+const errorPage = (title: string, detail: string, status: number, extraHtml = "", headers: HeadersInit = {}): Response => {
+  const h = new Headers({
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "x-frame-options": "DENY",
+    "x-content-type-options": "nosniff",
+    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'"
+  });
+  for (const [k, v] of new Headers(headers).entries()) h.append(k, v);
+  const body = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeHtml(title)} — Zeron Admin</title>
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0c10;color:#e6e8ef;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif}
+  .card{max-width:460px;width:calc(100% - 32px);background:#12141b;border:1px solid #242836;border-radius:14px;padding:28px;box-shadow:0 16px 40px rgba(0,0,0,.45)}
+  h1{margin:0 0 10px;font-size:18px;font-weight:600}
+  p{margin:0 0 16px;color:#9aa1b2;font-size:14px;line-height:1.5}
+  code{background:#1b1f2a;border:1px solid #2a3040;border-radius:6px;padding:2px 6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#d6dcf0}
+  .meta{background:#0e1016;border:1px solid #202432;border-radius:10px;padding:12px 14px;margin:0 0 18px;font-size:12.5px;color:#b8bfd0;line-height:1.6}
+  a.btn{display:inline-block;padding:9px 16px;border-radius:8px;background:#262b3a;color:#fff;text-decoration:none;font-size:13px;font-weight:500}
+  a.btn:hover{background:#32384b}
+</style></head>
+<body><div class="card">
+  <h1>${escapeHtml(title)}</h1>
+  <p>${escapeHtml(detail)}</p>
+  ${extraHtml}
+  <a class="btn" href="/auth/logout">Back to sign in</a>
+</div></body></html>`;
+  return new Response(body, { status, headers: h });
+};
+
+export const handleAdminAuthRoute = async (
+  request: Request,
+  env: Env,
+  url: URL,
+  nowMs = Date.now()
+): Promise<Response | undefined> => {
+  if (url.pathname === "/auth/login" && request.method === "GET") {
+    const secret = signingSecret(env);
+    if (!secret) {
+      return errorPage("Admin auth not configured", "Set WORKOS_API_KEY and ADMIN_ACCESS on the Cloudflare Worker.", 503);
+    }
+
+    if (env.AUTH_MODE === "dev" && !env.WORKOS_API_KEY) {
+      const email = url.searchParams.get("email")?.trim() || "dev@zeron.sh";
+      const userId = url.searchParams.get("userId")?.trim() || "user_dev_admin";
+      const orgId = url.searchParams.get("orgId")?.trim();
+      const orgIds = orgId ? [orgId] : [];
+      if (!isAdminAllowed(env, { userId, email, orgIds })) {
+        return errorPage(
+          "Access denied",
+          "Your dev account is not listed in ADMIN_ACCESS.",
+          403,
+          `<div class="meta">Email: <code>${escapeHtml(email)}</code><br>User ID: <code>${escapeHtml(userId)}</code></div>`
+        );
+      }
+      const session: AdminSession = {
+        v: 1,
+        userId,
+        email,
+        name: "Dev Admin",
+        orgIds,
+        exp: nowMs + SESSION_TTL_SECONDS * 1000
+      };
+      const cookieVal = await signCookiePayload(secret, session);
+      const headers = new Headers({ location: "/", "cache-control": "no-store" });
+      headers.append("set-cookie", formatCookie(sessionCookieName(url), cookieVal, url, SESSION_TTL_SECONDS));
+      return new Response(null, { status: 302, headers });
+    }
+
+    if (!env.WORKOS_API_KEY || !env.WORKOS_CLIENT_ID) {
+      return errorPage("WorkOS not configured", "WORKOS_CLIENT_ID and WORKOS_API_KEY must be configured on the Worker.", 503);
+    }
+
+    const state = randomToken(24);
+    const stateCookie = await signCookiePayload(secret, {
+      state,
+      exp: nowMs + STATE_TTL_SECONDS * 1000
+    });
+    const redirectUri = `${url.origin}/auth/callback`;
+    const authorize = new URL(WORKOS_AUTHORIZE_URL);
+    authorize.searchParams.set("response_type", "code");
+    authorize.searchParams.set("client_id", env.WORKOS_CLIENT_ID);
+    authorize.searchParams.set("redirect_uri", redirectUri);
+    authorize.searchParams.set("provider", "authkit");
+    authorize.searchParams.set("state", state);
+
+    const headers = new Headers({ location: authorize.toString(), "cache-control": "no-store" });
+    headers.append("set-cookie", formatCookie(stateCookieName(url), stateCookie, url, STATE_TTL_SECONDS));
+    return new Response(null, { status: 302, headers });
+  }
+
+  if (url.pathname === "/auth/callback" && request.method === "GET") {
+    const secret = signingSecret(env);
+    if (!secret || !env.WORKOS_API_KEY) {
+      return errorPage("WorkOS not configured", "WORKOS_API_KEY is not set on this Worker.", 503);
+    }
+    const errParam = url.searchParams.get("error");
+    if (errParam) {
+      const desc = url.searchParams.get("error_description") ?? errParam;
+      return errorPage("Sign-in cancelled", desc, 400, "", { "set-cookie": clearCookie(stateCookieName(url), url) });
+    }
+    const code = url.searchParams.get("code");
+    const state = url.searchParams.get("state");
+    const cookies = parseCookies(request.headers.get("cookie"));
+    const saved = await verifyCookiePayload<{ state?: string; exp?: number }>(secret, cookies[stateCookieName(url)]);
+    if (!code || !state || !saved?.state || saved.state !== state || !saved.exp || saved.exp <= nowMs) {
+      return errorPage("Sign-in expired", "The login state was missing or expired. Please try signing in again.", 400, "", {
+        "set-cookie": clearCookie(stateCookieName(url), url)
+      });
+    }
+
+    let exchanged: Awaited<ReturnType<typeof exchange>>;
+    try {
+      exchanged = await exchange(env, env.WORKOS_API_KEY, code);
+    } catch (e) {
+      const msg = e instanceof WorkOsAuthFailed ? e.message : "Could not complete WorkOS sign-in.";
+      return errorPage("Sign-in failed", msg, 401, "", { "set-cookie": clearCookie(stateCookieName(url), url) });
+    }
+
+    let orgIds: string[] = [];
+    if (adminAccessUsesOrgs(env.ADMIN_ACCESS)) {
+      try {
+        const orgs = await listOrgs(env.WORKOS_API_KEY, exchanged.user.id);
+        orgIds = orgs.map((o) => o.organizationId);
+      } catch (e) {
+        console.warn("admin/auth: listOrgs failed", e instanceof Error ? e.message : String(e));
+      }
+    }
+
+    const identity = {
+      userId: exchanged.user.id,
+      email: exchanged.user.email,
+      orgIds
+    };
+    if (!isAdminAllowed(env, identity)) {
+      const headers = new Headers();
+      headers.append("set-cookie", clearCookie(stateCookieName(url), url));
+      headers.append("set-cookie", clearCookie(sessionCookieName(url), url));
+      return errorPage(
+        "Access denied",
+        "Your WorkOS account is not authorized to view the Zeron admin dashboard. An operator can grant access by adding your WorkOS user ID, email, or org ID to ADMIN_ACCESS in Cloudflare.",
+        403,
+        `<div class="meta">Email: <code>${escapeHtml(exchanged.user.email)}</code><br>User ID: <code>${escapeHtml(exchanged.user.id)}</code></div>`,
+        headers
+      );
+    }
+
+    const fullName = [exchanged.user.firstName, exchanged.user.lastName].filter(Boolean).join(" ").trim() || null;
+    const session: AdminSession = {
+      v: 1,
+      userId: exchanged.user.id,
+      email: exchanged.user.email,
+      name: fullName,
+      orgIds,
+      exp: nowMs + SESSION_TTL_SECONDS * 1000
+    };
+    const cookieVal = await signCookiePayload(secret, session);
+    const headers = new Headers({ location: "/", "cache-control": "no-store" });
+    headers.append("set-cookie", clearCookie(stateCookieName(url), url));
+    headers.append("set-cookie", formatCookie(sessionCookieName(url), cookieVal, url, SESSION_TTL_SECONDS));
+    return new Response(null, { status: 302, headers });
+  }
+
+  if (url.pathname === "/auth/logout" && (request.method === "GET" || request.method === "POST")) {
+    const headers = new Headers({ location: "/", "cache-control": "no-store" });
+    headers.append("set-cookie", clearCookie(sessionCookieName(url), url));
+    headers.append("set-cookie", clearCookie(stateCookieName(url), url));
+    return new Response(null, { status: 302, headers });
+  }
+
+  if (url.pathname === "/api/me" && request.method === "GET") {
+    const auth = await resolveAdminAuth(request, env, url, nowMs);
+    if (!auth.ok) {
+      return new Response(
+        JSON.stringify({
+          authenticated: false,
+          reason: auth.reason,
+          ...(auth.email ? { email: auth.email } : {}),
+          ...(auth.userId ? { userId: auth.userId } : {}),
+          dbConfigured: Boolean(env.ERRORS_DB)
+        }),
+        { status: auth.status, headers: { "content-type": "application/json", "cache-control": "no-store" } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        authenticated: true,
+        user: auth.actor,
+        dbConfigured: Boolean(env.ERRORS_DB)
+      }),
+      { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store" } }
+    );
+  }
+
+  return undefined;
+};

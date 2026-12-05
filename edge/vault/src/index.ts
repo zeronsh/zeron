@@ -1,29 +1,30 @@
-/**
- * zeron-vault — the credential vault Worker (docs/design/cloud-device.md,
- * "Credential vault"). Holds users' provider credentials encrypted under a
- * KEK kept in Worker secrets (crypto.ts) and hands out short-lived grants
- * (access tokens, never refresh tokens) to enrolled, authorized devices.
- *
- * There is deliberately no HTTP surface: `fetch` is a constant 404 and the
- * Worker has no routes or workers.dev URL. The main edge Worker reaches it
- * through the `VAULT` service binding (`entrypoint: "VaultApi"`), passing the
- * identity it already verified; `VaultApi` implements `VaultRpc` (api.ts).
- */
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type {
+  ConnectionGrant,
+  ConnectionGrantManyReply,
+  ConnectionGrantManyRequest,
+  ConnectionGrantRequest,
   EnrollDeviceRequest,
   GithubDevicePoll,
   GithubDeviceStart,
+  GithubListingView,
   GithubRepoView,
   Grant,
+  GrantManyReply,
+  GrantManyRequest,
   GrantRequest,
+  PutConnectionRequest,
   PutCredentialRequest,
+  UpdateConnectionRequest,
+  VaultAccountView,
   VaultCaller,
+  VaultConnectionKind,
+  VaultConnectionsView,
+  VaultConnectionView,
   VaultProviderId,
   VaultResult,
   VaultRpc,
   VaultStatusView,
-  VaultAccountView,
   VaultUsageView
 } from "./api";
 import { runCanary } from "./canary";
@@ -31,6 +32,7 @@ import type { Env } from "./env";
 import { Vault } from "./vault";
 
 export { VaultAccount } from "./account";
+export { VaultConnections } from "./connections";
 export { VaultDevices } from "./devices";
 
 export class VaultApi extends WorkerEntrypoint<Env> implements VaultRpc {
@@ -78,6 +80,10 @@ export class VaultApi extends WorkerEntrypoint<Env> implements VaultRpc {
     return this.vault().grant(caller, request);
   }
 
+  grantMany(caller: VaultCaller, request: GrantManyRequest): Promise<VaultResult<GrantManyReply>> {
+    return this.vault().grantMany(caller, request);
+  }
+
   githubDeviceStart(caller: VaultCaller, authorizedDevices: readonly string[]): Promise<VaultResult<GithubDeviceStart>> {
     return this.vault().githubDeviceStart(caller, authorizedDevices);
   }
@@ -88,6 +94,10 @@ export class VaultApi extends WorkerEntrypoint<Env> implements VaultRpc {
 
   githubRepos(caller: VaultCaller, query?: string): Promise<VaultResult<readonly GithubRepoView[]>> {
     return this.vault().githubRepos(caller, query);
+  }
+
+  githubListing(caller: VaultCaller, query?: string): Promise<VaultResult<GithubListingView>> {
+    return this.vault().githubListing(caller, query);
   }
 
   githubBranches(caller: VaultCaller, repo: string): Promise<VaultResult<readonly string[]>> {
@@ -112,6 +122,45 @@ export class VaultApi extends WorkerEntrypoint<Env> implements VaultRpc {
 
   accountUsage(caller: VaultCaller, provider: VaultProviderId, slot: string): Promise<VaultResult<VaultUsageView>> {
     return this.vault().accountUsage(caller, provider, slot);
+  }
+
+  listConnections(caller: VaultCaller, kind?: VaultConnectionKind): Promise<VaultResult<VaultConnectionsView>> {
+    return this.vault().listConnections(caller, kind);
+  }
+
+  putConnection(
+    caller: VaultCaller,
+    id: string,
+    request: PutConnectionRequest
+  ): Promise<VaultResult<VaultConnectionView>> {
+    return this.vault().putConnection(caller, id, request);
+  }
+
+  updateConnection(
+    caller: VaultCaller,
+    id: string,
+    patch: UpdateConnectionRequest
+  ): Promise<VaultResult<VaultConnectionView>> {
+    return this.vault().updateConnection(caller, id, patch);
+  }
+
+  deleteConnection(caller: VaultCaller, id: string): Promise<VaultResult<{ readonly deleted: boolean }>> {
+    return this.vault().deleteConnection(caller, id);
+  }
+
+  disconnectConnectionAuth(caller: VaultCaller, id: string): Promise<VaultResult<VaultConnectionView>> {
+    return this.vault().disconnectConnectionAuth(caller, id);
+  }
+
+  grantConnection(caller: VaultCaller, request: ConnectionGrantRequest): Promise<VaultResult<ConnectionGrant>> {
+    return this.vault().grantConnection(caller, request);
+  }
+
+  grantConnections(
+    caller: VaultCaller,
+    request: ConnectionGrantManyRequest
+  ): Promise<VaultResult<ConnectionGrantManyReply>> {
+    return this.vault().grantConnections(caller, request);
   }
 }
 

@@ -1,34 +1,3 @@
--- A reply's markdown, set for reading, from what Zeron's transcript draws
--- (crates/ui/src/markdown/render.rs) and a step past it.
---
--- `Markdown { text }`: `text` a string, or a function of the text as it
--- grows. With `key`, a reply streaming in parses only its new end
--- (`ui.markdown`'s `key`): its earlier blocks stay the very tables they
--- were, so only the block being written is built again, and a marker left
--- open (`**bold`, a link half there) shows closed until it closes, so the
--- text doesn't restyle and reflow as it arrives. `breaks`: single newlines
--- break lines (what a person typed).
---
--- The rhythm:
--- - Blocks sit a paragraph's gap apart (16, two thirds of a line).
--- - A heading has more room above it than below: it belongs to what it
---   heads. Three steps of size, all semibold, the largest a touch tight.
--- - List items sit closer than paragraphs; their markers hang in a gutter
---   of their own (a small dot, or the number in figures one width), so the
---   items' text lines up on its left edge, wrapped lines too.
--- - Inline code is a chip of the code wash in mono at the prose's x-height;
---   links are the text's own ink, underlined clear of descenders.
--- - A code block is a quiet panel: its language and Copy in a strip that
---   shares its fill (no rule under it), comfortable padding, lines that
---   never wrap (a long one scrolls sideways, fading at the edge it runs
---   past).
--- - A table sits in a hairline frame, its header quieter than its cells,
---   its columns as wide as their widest cell; wide, it scrolls sideways.
--- - A quote is set back by a soft bar, in the secondary ink.
---
--- The text is selectable through whatever holds it (a transcript puts
--- `selectable` on its list): this draws it, nothing more.
-
 local control = require("@self/control")
 local token = require("@self/token")
 local Icon = require("@self/icon")
@@ -37,73 +6,37 @@ local ReplyPicture = require("@self/reply_picture")
 local Checkbox = require("@self/checkbox")
 local ToggleButton = require("@self/toggle_button")
 local Syntax = require("@self/syntax")
--- (By the alias the shell uses too: a module is one instance per resolved
--- path, and the opener the shell sets must be the one markdown reads.)
+local Motion = require("@self/motion")
 local Links = require("@ds/links")
+local Rail = require("@self/rail")
 local FileIcon = require("@self/file_icons")
--- LaTeX math: `$$…$$` and `$…$` read before markdown is (ds/math).
 local Math = require("@self/math")
+local Mermaid = require("@self/mermaid")
 local MarkdownFind = require("@self/markdown_find")
+local AttachmentMentions = require("@self/attachment_mentions")
 local locale = require("@self/locale")
+local look = require("@self/look")
 
--- A link's context menu entry (ds/links, ds/context_menu's).
 export type LinkEntry = Links.Entry
 export type Props = {
+	veil: boolean?,
+	veil_seed: boolean?,
 	text: string | () -> string,
 	key: string?,
 	breaks: boolean?,
-	-- Told each top-level block's box (a paragraph, a list, a code block)
-	-- as it is made, and given back what lets it go: for a reader keeping
-	-- its place by the block it is on (a transcript as its width changes).
 	track: ((block: Ref) -> () -> ())?,
-	-- A document's own (a file's preview): what a picture's `src` shows
-	-- from (a file `ui.image` loads), or nil while it can't (its alt text
-	-- shows); a picture opens in the lightbox. Without it, pictures are
-	-- their alt text (a reply's).
 	image: ((src: string) -> string?)?,
-	-- The size a picture is asked to show at, in points (an HTML `<img>`'s
-	-- width and height, a 2x picture's half): never larger than that, the
-	-- column still the limit. Without it, a picture's own size.
 	image_size: ((src: string) -> (number?, number?))?,
-	-- A link that isn't the web's (a path in the document's folder, `#a`):
-	-- what opens it, or nil to leave it styled only.
 	open: ((target: string) -> ())?,
-	-- A link's context menu where it isn't the web's (a file, a chat): its
-	-- entries (ds/links `file`, `chat`), asked as the menu opens; nil for
-	-- the kind's own (a web link's: Open, the other place, Copy link; any
-	-- other: Open with `open`, Copy link).
 	link_menu: ((target: string) -> { Links.Entry }?)?,
-	-- A task list's box ticked or cleared: the `k`th task in the text (in
-	-- the order they're written, from 1), and whether it's done now. With
-	-- it, tasks are boxes; without, their ☐ and ☑.
+	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
+	attached: { [string]: { kind: string, icon: string? } }?,
 	task: ((k: number, done: boolean) -> ())?,
-	-- Windowed (a long reply in a transcript): each top-level block built
-	-- only while it's near the view, held at its last height (or a guess)
-	-- while it's away, so a reply of hundreds of blocks costs what shows of
-	-- it. `key` names the text (its blocks' heights are kept by it), `view`
-	-- is the scroll it shows in, `offset` its scroll: a block above the
-	-- view's top that comes in at another height than it was held at moves
-	-- the scroll by the difference, so what shows stays put.
-	-- (`live`: whether the text is being written, its last run then always
-	-- built; `at_end`: whether the view rests at its end, which it then
-	-- holds rather than a returning run's place.)
-	window: { key: string, view: Ref, offset: State<number>, live: (() -> boolean)?, at_end: State<boolean>? }?,
-	-- A reply's own pictures (screens/chat/reply_images): each drawn as
-	-- Zeron's reply image row (ds/reply_picture), read as it is asked for;
-	-- `group` names the reply, whose pictures open together in the
-	-- lightbox (← →).
+	window: { key: string, view: Ref, offset: State<number>, live: (() -> boolean)?, at_end: State<boolean>?, row: Ref? }?,
 	pictures: ReplyPicture.Pictures?,
 	group: string?,
-	-- A find over the text (a chat's): its matches marked, the current one
-	-- strongly, as the editor's find marks them. `key` names this text
-	-- among the chat's; the current match is the `k`th in its top-level
-	-- block (ds/markdown_find counts them the same way). The block holding
-	-- it is built (if windowed) and handed to `reveal` once laid out.
 	find: Find?,
-	-- A step smaller (a thought's words in the work tree): the prose's small
-	-- size and line, headings at it too, blocks a little closer.
 	small: boolean?,
-	-- Its words' ink, where not the primary (a thought's, in the secondary).
 	ink: string?,
 }
 export type FindAt = { key: string, block: number, k: number }
@@ -114,29 +47,250 @@ export type Find = {
 	reveal: ((block: Ref) -> ())?,
 }
 
--- What a document's links and pictures resolve by (Props' `image`, `open`).
--- (`tasks`: each task item's place among them, from the latest parse.)
+local VEIL_MIN, VEIL_MAX, VEIL_EMA_SEED, VEIL_GAP_MAX = 120, 400, 160, 1000
+local VEIL_SETTLE = 50
+type VeilChunk = { from: number, to: number, started: number, ms: number, boost: number }
+type VeilElem = { text: string, chunks: { VeilChunk }, ema: number, last: number? }
+type Veil = {
+	elems: { [string]: VeilElem },
+	seeding: boolean,
+	tick: State<number>?,
+	ticking: any,
+	clocks: number?,
+	ends: number?,
+}
+local VEIL_MOST = 400
+local veils_now: { [string]: Veil } = {}
+local veils_old: { [string]: Veil } = {}
+local veil_count = 0
+local function veil_of(key: string, seeding: boolean): Veil
+	local v = veils_now[key]
+	if v then
+		return v
+	end
+	v = veils_old[key]
+	if not v then
+		v = { elems = {}, seeding = seeding, ticking = nil } :: any
+	end
+	if veil_count >= VEIL_MOST then
+		veils_now, veils_old, veil_count = {}, veils_now, 0
+	end
+	veil_count += 1
+	veils_now[key] = v
+	return v
+end
+local function veil_tick(v: Veil)
+	local tick = v.tick
+	if not tick then
+		return
+	end
+	if v.ticking then
+		v.ticking:cancel()
+	end
+	local clock = (v.clocks or 0) + 1
+	v.clocks = clock
+	v.ticking = anime.animate(tick, {
+		value = tick:peek() + 1,
+		duration = math.max((v.ends or 0) - ui.now(), 0) + VEIL_SETTLE,
+		ease = "linear",
+		onComplete = function()
+			if v.clocks ~= clock then
+				return
+			end
+			v.ticking = nil
+			if ui.now() < (v.ends or 0) then
+				veil_tick(v)
+			end
+		end,
+	})
+end
+local function is_md_syntax(b: number): boolean
+	return b == 42 or b == 95 or b == 126 or b == 96 or b == 91 or b == 93 or b == 92
+end
+local function syntax_covered(old: string, new: string, p: number): number?
+	local i, j = p + 1, p + 1
+	local olen, nlen = #old, #new
+	while i <= olen and j <= nlen do
+		if string.byte(old, i) == string.byte(new, j) then
+			i += 1
+			j += 1
+		else
+			local skipped = 0
+			while skipped < 4 and j + skipped <= nlen and is_md_syntax(string.byte(new, j + skipped)) do
+				skipped += 1
+			end
+			if skipped > 0 and (j + skipped > nlen or string.byte(old, i) == string.byte(new, j + skipped)) then
+				j += skipped
+			else
+				local removed = 0
+				while removed < 4 and i + removed <= olen and is_md_syntax(string.byte(old, i + removed)) do
+					removed += 1
+				end
+				if removed > 0 and (i + removed > olen or string.byte(old, i + removed) == string.byte(new, j)) then
+					i += removed
+				else
+					return nil
+				end
+			end
+		end
+	end
+	while i <= olen and is_md_syntax(string.byte(old, i)) do
+		i += 1
+	end
+	if i <= olen then
+		return nil
+	end
+	local covered = j - 1
+	while covered > 0 and covered < nlen and bit32.band(string.byte(new, covered + 1), 0xC0) == 0x80 do
+		covered -= 1
+	end
+	return covered
+end
+local function veil_chunks(v: Veil, id: string, text: string, seed: boolean?): { VeilChunk }
+	local e = v.elems[id]
+	if not e then
+		e = { text = if v.seeding or seed then text else "", chunks = {}, ema = VEIL_EMA_SEED, last = nil } :: any
+		v.elems[id] = e
+	end
+	local now = ui.now()
+	if text ~= e.text then
+		local p = 0
+		local most = math.min(#text, #e.text)
+		while p < most and string.byte(text, p + 1) == string.byte(e.text, p + 1) do
+			p += 1
+		end
+		while p > 0 and p < #text and bit32.band(string.byte(text, p + 1), 0xC0) == 0x80 do
+			p -= 1
+		end
+		local covered = p
+		local shifted = false
+		if p < #e.text then
+			local repaired = syntax_covered(e.text, text, p)
+			if repaired then
+				covered = repaired
+				shifted = true
+			end
+		end
+		local kept: { VeilChunk } = {}
+		if shifted then
+			local delta = covered - #e.text
+			for _, c in e.chunks do
+				if c.to <= p then
+					table.insert(kept, c)
+				elseif c.from < p then
+					c.to = math.clamp(c.to + delta, p, covered)
+					if c.from < c.to then
+						table.insert(kept, c)
+					end
+				else
+					c.from = math.clamp(c.from + delta, p, covered)
+					c.to = math.clamp(c.to + delta, p, covered)
+					if c.from < c.to then
+						table.insert(kept, c)
+					end
+				end
+			end
+		else
+			for _, c in e.chunks do
+				if c.from < p then
+					c.to = math.min(c.to, p)
+					table.insert(kept, c)
+				end
+			end
+		end
+		e.chunks = kept
+		if #text > covered then
+			if e.last then
+				e.ema = e.ema * 0.7 + math.min(now - e.last, VEIL_GAP_MAX) * 0.3
+			end
+			e.last = now
+			table.insert(e.chunks, { from = covered, to = #text, started = now, ms = math.clamp(e.ema * 3, VEIL_MIN, VEIL_MAX), boost = 1 })
+		end
+		e.text = text
+	end
+	local going: { VeilChunk } = {}
+	for _, c in e.chunks do
+		if (now - c.started) * c.boost < c.ms then
+			table.insert(going, c)
+		end
+	end
+	e.chunks = going
+	local boost = 1 + 0.3 * math.max(#going - 2, 0)
+	local longest = 0
+	for _, c in going do
+		if boost > c.boost then
+			c.boost = boost
+		end
+		local left = c.ms / c.boost - (now - c.started)
+		if left > longest then
+			longest = left
+		end
+	end
+	if v.tick and longest > 0 then
+		v.ends = math.max(v.ends or 0, now + longest)
+		veil_tick(v)
+	end
+	return going
+end
+local accented_ink = look.accented_ink
+
+local function veil_color(v: Veil, color: any, c: VeilChunk): any
+	local shown = if type(color) == "function" then color() else color
+	local plain = if type(shown) == "string" and string.sub(shown, 1, 1) == "$" then ui.theme.get(string.sub(shown, 2)) else shown
+	local r, g, b, a = string.match(tostring(plain), "^#(%x%x)(%x%x)(%x%x)(%x?%x?)$")
+	if not r then
+		return color
+	end
+	local most = if a ~= "" then (tonumber(a, 16) :: number) / 255 else 1
+	return function(): any
+		local p = (ui.now() - c.started) * c.boost / c.ms
+		if p >= 1 then
+			return if type(color) == "function" then color() else color
+		end
+		if v.tick then
+			v.tick:get()
+		end
+		local alpha = most * (1 - (1 - math.max(p, 0)) ^ 1.6)
+		return string.format("#%s%s%s%02x", r :: string, g :: string, b :: string, math.floor(alpha * 255 + 0.5))
+	end
+end
+local function veil_pieces(fading: { VeilChunk }, from: number, to: number, piece: (s: number, e: number, c: VeilChunk?) -> ())
+	local at = from
+	for _, c in fading do
+		local s, e = math.max(c.from + 1, from), math.min(c.to, to)
+		if s <= e then
+			if s > at then
+				piece(at, s - 1, nil)
+			end
+			piece(s, e, c)
+			at = e + 1
+		end
+	end
+	if at <= to then
+		piece(at, to, nil)
+	end
+end
+
 type Ctx = {
+	veil: Veil?,
+	veil_seed: boolean?,
 	image: ((src: string) -> string?)?,
 	image_size: ((src: string) -> (number?, number?))?,
 	open: ((target: string) -> ())?,
 	link_menu: ((target: string) -> { Links.Entry }?)?,
+	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
+	attached: { [string]: { kind: string, icon: string? } }?,
 	task: ((k: number, done: boolean) -> ())?,
 	tasks: { [any]: number },
 	pictures: ReplyPicture.Pictures?,
 	group: string?,
-	-- A find marking this block (`q` lower case): the current match's place
-	-- in it (0: none), and how many it has counted so far.
 	find: { q: string, cur: number, n: number }?,
-	-- Set a step smaller (Props' `small`).
 	small: boolean?,
+	source: (() -> string)?,
 }
 
--- A reply's pictures in the order it wrote them, by its group (each of its
--- blocks a Markdown of its own): the set its lightbox pages through.
 local orders: { [string]: { ReplyPicture.Entry } } = {}
 
--- `b` (a picture) among its reply's, in the order written.
 local function enlist(group: string, b: { src: string, alt: string })
 	local order = orders[group] or {}
 	orders[group] = order
@@ -148,17 +302,12 @@ local function enlist(group: string, b: { src: string, alt: string })
 	table.insert(order, { src = b.src, alt = b.alt })
 end
 
--- A text parsed as it's drawn: by ds/markdown_find's parse (its math read
--- first, pictures together one block), so a find counts the blocks drawn.
 local function parse(text: string, opts: MarkdownOptions): { MarkdownBlock }
 	return MarkdownFind.parse(text, opts)
 end
 
--- What ui.markdown makes of a task's `[ ]` and `[x]`: its text's start.
 local OPEN_BOX, DONE_BOX = "☐ ", "☑ "
 
--- Whether a list item is a task, and done: its first paragraph starts with
--- the parser's box.
 local function task_of(item: { MarkdownBlock }): boolean?
 	local first = item[1]
 	if not first or first.t ~= "p" or not first.s[1] then
@@ -173,7 +322,6 @@ local function task_of(item: { MarkdownBlock }): boolean?
 	return nil
 end
 
--- The item without its box: the paragraph's first run cut.
 local function without_box(item: { MarkdownBlock }): { MarkdownBlock }
 	local first = item[1] :: any
 	local runs_ = table.clone(first.s)
@@ -191,7 +339,6 @@ local function without_box(item: { MarkdownBlock }): { MarkdownBlock }
 	return out
 end
 
--- Each task item's place among the text's tasks, in the order written.
 local function number_tasks(list: { MarkdownBlock }, into: { [any]: number })
 	local n = 0
 	local function walk(bs: { MarkdownBlock })
@@ -215,11 +362,9 @@ end
 
 local SIZE = "$zeron.prose.size"
 local LINE = "$zeron.prose.line"
--- The small setting's (`small`).
 local SMALL_SIZE = "$zeron.prose.small.size"
 local SMALL_LINE = "$zeron.prose.small.line"
 
--- The text's size and line as the context sets them.
 local function size_of(ctx: Ctx?): (string, string)
 	if ctx and ctx.small then
 		return SMALL_SIZE, SMALL_LINE
@@ -227,40 +372,125 @@ local function size_of(ctx: Ctx?): (string, string)
 	return SIZE, LINE
 end
 
--- A web link opens; anything else (a path, a link still arriving) is only
--- styled as one.
 local function opens(a: string): boolean
 	return string.match(a, "^https?://") ~= nil or string.match(a, "^mailto:") ~= nil
 end
 
--- A mention in a prompt (Zeron's `[name](zeron-file:path)`, a chat's
--- `zeron-chat:`): a chip in the line, as Zeron's sent bubble draws it
--- (transcript.rs `user_bubble_text`, composer/chip.rs `paint_chip`): its
--- name in the body's ink on the composer chip's wash, corner 5, its file's
--- icon (or a chat's) before it. Its click is the document's `open`.
+local CHIP_PADDING = { 2, 7, 2 }
+local CHIP_PADDING_TIGHT = { 2, 7, 3 }
+local CHIP_RADIUS = ui.raw(5, "Zeron's inline chip corner (chip.rs)")
+local function chip_padding(span: { [any]: any }): { number }
+	return if span.text_size ~= nil then CHIP_PADDING_TIGHT else CHIP_PADDING
+end
+local function chip_icon(icon: { [string]: any }): { [string]: any }
+	icon.size = 13
+	icon.gap = 2
+	icon.bg = "$zeron.chip.well"
+	icon.radius = 3
+	icon.pad = 2
+	return icon
+end
+
 local function mention_chip(span: { [any]: any }, target: string, name: string)
 	local chat = string.match(target, "^zeron%-chat:") ~= nil
 	local dir = string.sub(target, -1) == "/"
+	local file = string.match(string.match(target, "^[^#]*") or target, "([^/]+)/?$") or name
+	file = string.match(file, "^(.-):%d") or file
+	span.color = nil
 	local set = if string.find(ui.theme.kind(), "dark", 1, true) then "dark" else "light"
-	-- (One pill, zgx d6582b32: icon, gap, name and padding on one wash,
-	-- not underlined at rest; its text is the name alone, so a selection
-	-- across it copies the name.)
 	span.underline = false
 	span.underline_offset = nil
-	span.hover = nil
-	span.bg = "$zeron.composer.chip.bg"
+	span.hover = {}
+	span.bg = "$zeron.chip.bg"
 	span[1] = name
-	span.padding = { 2, 2 }
-	span.radius = ui.raw(5, "Zeron's inline chip corner (chip.rs)")
+	span.padding = chip_padding(span)
+	span.radius = CHIP_RADIUS
 	span.icon = if chat
-		then { src = "assets/icons/ui/chat-round-line.svg", size = 14, gap = 3, tint = "currentColor" }
-		else { src = `assets/icons/files/{set}/{FileIcon.of(name, dir)}.svg`, size = 14, gap = 3 }
+		then chip_icon { src = "assets/icons/ui/side-chat.svg", tint = "$zeron.chip.glyph" }
+		else chip_icon { src = `assets/icons/files/{set}/{FileIcon.of(if string.find(file, ".", 1, true) or dir then file else name, dir)}.svg` }
 end
 
--- A web address written bare in a run's words (not in code, not a link
--- already): a link of its own, as GitHub's autolinks make one, keeping the
--- run's bold, italic and strike. Punctuation that ends the sentence stays
--- out of it, and a closing bracket too unless the address opened one.
+local ATTACHED = "%(attachment: ([^%)\n]+)%)"
+local function attached_runs(list: { MarkdownRun }, ctx: Ctx?): { MarkdownRun }
+	local carried = if ctx then ctx.attached else nil
+	if not carried then
+		return list
+	end
+	local out: { MarkdownRun }? = nil
+	for i, r in list do
+		local pieces: { MarkdownRun }? = nil
+		if not r.a and not r.c and not r.img and type(r.x) == "string" and string.find(r.x, "(attachment: ", 1, true) then
+			local at, copied = 1, 1
+			while true do
+				local s, e, name = string.find(r.x, ATTACHED, at)
+				if not s or not e then
+					break
+				end
+				if carried[name] then
+					pieces = pieces or {}
+					if s > copied then
+						local before = table.clone(r)
+						before.x = string.sub(r.x, copied, s - 1)
+						table.insert(pieces :: any, before)
+					end
+					local chip = table.clone(r) :: any
+					chip.x = string.sub(r.x, s, e)
+					chip.attached = name
+					table.insert(pieces :: any, chip)
+					copied = e + 1
+				end
+				at = e + 1
+			end
+			if pieces and copied <= #r.x then
+				local rest = table.clone(r)
+				rest.x = string.sub(r.x, copied)
+				table.insert(pieces :: any, rest)
+			end
+		end
+		if pieces and not out then
+			out = table.move(list, 1, i - 1, 1, {})
+		end
+		if out then
+			for _, p in pieces or { r } do
+				table.insert(out :: any, p)
+			end
+		end
+	end
+	return out or list
+end
+
+local function attachment_chip(span: { [any]: any }, name: string, item: { kind: string, icon: string? })
+	local set = if string.find(ui.theme.kind(), "dark", 1, true) then "dark" else "light"
+	span.underline = false
+	span.underline_offset = nil
+	span.hover = {}
+	span.color = nil
+	span.bg = "$zeron.chip.bg"
+	span[1] = name
+	span.padding = chip_padding(span)
+	span.radius = CHIP_RADIUS
+	local glyph = if item.kind == "chat" then "side-chat" elseif item.kind == "image" then "gallery" else item.icon
+	span.icon = if glyph
+		then chip_icon { src = `assets/icons/ui/{glyph}.svg`, tint = "$zeron.chip.glyph" }
+		else chip_icon { src = `assets/icons/files/{set}/{FileIcon.of(name, false)}.svg` }
+end
+
+local function invocation_chip(span: { [any]: any }, name: string)
+	local glyph = if string.sub(name, 1, 1) == "/" then "command" else "magic-stick"
+	if string.sub(name, 1, 1) == "$" then
+		name = string.sub(name, 2)
+	end
+	span.color = nil
+	span.underline = false
+	span.underline_offset = nil
+	span.hover = {}
+	span.bg = "$zeron.chip.bg"
+	span[1] = name
+	span.padding = chip_padding(span)
+	span.radius = CHIP_RADIUS
+	span.icon = chip_icon { src = `assets/icons/ui/{glyph}.svg`, tint = "$zeron.chip.glyph" }
+end
+
 local URL = "https?://[%w%-%._~:/%?#%[%]@!%$&'%(%)%*%+,;=%%]+"
 local function trimmed(url: string): string
 	while true do
@@ -280,8 +510,6 @@ local function autolinked(list: { MarkdownRun }): { MarkdownRun }
 		local pieces: { MarkdownRun }? = nil
 		if not r.a and not r.c and not r.img and type(r.x) == "string" and string.find(r.x, "https?://") then
 			pieces = {}
-			-- (`at`: where the search goes on; `copied`: words before it
-			-- already in a piece.)
 			local at, copied = 1, 1
 			while true do
 				local s, e = string.find(r.x, URL, at)
@@ -327,10 +555,10 @@ local function autolinked(list: { MarkdownRun }): { MarkdownRun }
 	return out or list
 end
 
--- A paragraph's runs as one paragraph of spans; `style` sets the
--- paragraph's own (a heading's size, a quote's ink).
-local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?): Node
-	list = autolinked(list)
+local PENDING_LINK = "zgx:pending-link"
+
+local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?, veil_id: string?): Node
+	list = attached_runs(autolinked(list), ctx)
 	local size, line = size_of(ctx)
 	local props: { [any]: any } = {
 		wrap = true,
@@ -344,8 +572,6 @@ local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?)
 		end
 	end
 	local inline = ui.theme.get("zeron.prose.code.inline")
-	-- A find's matches in the paragraph's words, numbered on from the
-	-- block's count so far; each span cut where one starts or ends.
 	local f = if ctx then ctx.find else nil
 	local marks: { { number } } = if f then MarkdownFind.occurrences(MarkdownFind.words(list), f.q) else {}
 	local base = if f then f.n else 0
@@ -354,9 +580,38 @@ local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?)
 		f.n += #marks
 	end
 	local pos = 0
+	local veil = if ctx then ctx.veil else nil
+	local fading: { VeilChunk } = {}
+	if veil and veil_id then
+		local flat: { string } = {}
+		for _, run in list do
+			table.insert(flat, if run.img then MarkdownFind.PICTURE else run.x)
+		end
+		fading = veil_chunks(veil, veil_id, table.concat(flat), if ctx then ctx.veil_seed else nil)
+	end
 	local function emit(span: { [any]: any }, text: string)
 		local from, to = pos + 1, pos + #text
 		pos = to
+		if span.icon then
+			for i, m in marks do
+				if m[1] <= to and m[2] >= from then
+					span.bg = if base + i == cur then "$zeron.editor.match_current" else "$zeron.editor.match"
+				end
+			end
+			table.insert(props, ui.span(span))
+			return
+		end
+		if #fading > 0 and #marks == 0 and span[1] == text and veil then
+			veil_pieces(fading, from, to, function(s: number, e: number, c: VeilChunk?)
+				local piece = table.clone(span)
+				piece[1] = string.sub(text, s - from + 1, e - from + 1)
+				if c then
+					piece.color = veil_color(veil, span.color or props.color, c)
+				end
+				table.insert(props, ui.span(piece))
+			end)
+			return
+		end
 		if #marks == 0 or span[1] ~= text then
 			table.insert(props, ui.span(span))
 			return
@@ -384,10 +639,6 @@ local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?)
 		end
 	end
 	for _, run in list do
-		-- A picture among the words, not drawn as one (a reply's that it can
-		-- show are: `block`'s paragraph): the link it is, by its alt or its
-		-- file's name, as Zeron's markdown keeps a picture the host won't
-		-- draw. (One byte to a find: ds/markdown_find `words`.)
 		local r = run
 		if run.img then
 			r = table.clone(run)
@@ -396,7 +647,6 @@ local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?)
 		end
 		local span: { [any]: any } = { r.x, literal = true }
 		if r.b then
-			-- (A number: a span's `weight` takes no token.)
 			span.weight = ui.raw(600, "semibold; a span's weight takes no token")
 		end
 		if r.i then
@@ -406,50 +656,70 @@ local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?)
 			span.strike = true
 		end
 		if r.c then
-			span.font = "mono"
-			span.bg = "$zeron.code.wash"
+			span.font = look.code_family()
+			span.bg = "$zeron.prose.code_wash"
+			span.color = accented_ink(span.color)
 			span.padding = { 4, 1 }
-			-- Zeron's inline code corner (markdown/render.rs's 4.5), each
-			-- line's piece of a wrapped span rounded on its own.
 			span.radius = ui.raw(4.5, "Zeron's inline code corner")
 			span.text_size = inline
 		end
-		if r.a then
+		local pending = r.a == PENDING_LINK
+		local chip = if r.a and not pending and ctx and ctx.link_chip and not opens(r.a) then ctx.link_chip(r.a) else nil
+		local named = (r :: any).attached
+		if named and ctx and ctx.attached and ctx.attached[named] then
+			attachment_chip(span, named, ctx.attached[named])
+		elseif r.a and string.match(r.a, "^zeron%-invoke:") then
+			invocation_chip(span, r.x)
+		elseif r.a and (string.match(r.a, "^zeron%-image:%d+$") or string.match(r.a, "^zeron%-attachment:%d+$")) then
+			local is_image = string.match(r.a, "^zeron%-image:") ~= nil
+				or AttachmentMentions.is_image_name(r.x)
+				or (ctx ~= nil and ctx.attached ~= nil and ctx.attached[r.x] ~= nil and ctx.attached[r.x].kind == "image")
+			attachment_chip(span, r.x, { kind = if is_image then "image" else "file" })
+		elseif r.a and string.match(r.a, "^zeron%-annotation:") then
+			attachment_chip(span, r.x, { kind = "file", icon = "cursor" })
+		elseif chip and chip.skill then
+			invocation_chip(span, "$" .. chip.skill)
+		elseif r.a then
+			span.color = accented_ink(span.color)
 			span.underline = true
 			span.underline_offset = 4
 			span.hover = { underline = true, color = "$accent" }
-			if string.match(r.a, "^zeron%-file:") or string.match(r.a, "^zeron%-chat:") then
-				mention_chip(span, r.a, r.x)
-			end
-			local target = r.a
-			local open = if ctx then ctx.open else nil
-			local asked = if ctx then ctx.link_menu else nil
-			if opens(target) then
-				-- A link of its own (its cursor, role and menu); the app's
-				-- opener takes its click where it takes links (ds/links: its
-				-- browser tab), which keeps the href from opening outside.
-				span.href = target
-				span.on_click = function(): boolean
-					return Links.take(target)
+			if not pending then
+				if
+					string.match(r.a, "^zeron%-file:")
+					or string.match(r.a, "^zeron%-chat:")
+					or (chip and chip.file)
+				then
+					mention_chip(span, r.a, r.x)
 				end
-			elseif open then
-				span.on_click = function()
-					open(target)
-				end
-			end
-			-- Its menu, by its kind (ds/links), built as it opens.
-			if opens(target) or open or asked then
-				span.context_menu = Links.menu_for(target, function(): { Links.Entry }?
-					local own = if asked then asked(target) else nil
-					if own ~= nil or opens(target) then
-						return own
+				local target = r.a
+				local open = if ctx then ctx.open else nil
+				local asked = if ctx then ctx.link_menu else nil
+				if opens(target) then
+					span.href = target
+					span.on_click = function(): boolean
+						return Links.take(target)
 					end
-					return Links.other(target, if open
-						then function()
-							open(target)
+				elseif open then
+					span.href = target
+					span.on_click = function(): boolean
+						open(target)
+						return true
+					end
+				end
+				if opens(target) or open or asked then
+					span.context_menu = Links.menu_for(target, function(): { Links.Entry }?
+						local own = if asked then asked(target) else nil
+						if own ~= nil or opens(target) then
+							return own
 						end
-						else nil)
-				end)
+						return Links.other(target, if open
+							then function()
+								open(target)
+							end
+							else nil)
+					end)
+				end
 			end
 		end
 		if r.img then
@@ -462,19 +732,197 @@ local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?)
 	return ui.rich(props)
 end
 
--- A code block's lines, coloured by the design system's highlighter
--- (`ds/syntax`, as Files colours a file) when its fence names a language it
--- knows: one paragraph of runs, a line a break, so it lays out and selects
--- as one text and copies as the code.
--- Code blocks fitted to their width, long lines wrapping, rather than
--- scrolling sideways: one choice for them all, kept (the shipping app's
--- `code_fences_fit_content`, render.rs's Fit content).
+local TABLE_SHORT = 20
+local TABLE_FLOOR = 144
+local TABLE_SHARE = 40
+
+local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?, veil_id: string?): Node
+	local asked = if ctx then ctx.link_chip else nil
+	if not asked then
+		return runs_now(list, style, ctx, veil_id)
+	end
+	local targets: { string } = {}
+	for _, r in list do
+		if r.a and r.a ~= PENDING_LINK and not opens(r.a) and not string.match(r.a, "^zeron%-") then
+			table.insert(targets, r.a)
+		end
+	end
+	if #targets == 0 then
+		return runs_now(list, style, ctx, veil_id)
+	end
+	return ui.presence(function(): string
+		local says: { string } = {}
+		for _, target in targets do
+			local chip = asked(target)
+			table.insert(says, if chip == nil then "-" elseif chip.skill then `s:{chip.skill}` else "f")
+		end
+		return table.concat(says, "|")
+	end, function(): Node
+		return runs_now(list, style, ctx, veil_id)
+	end)
+end
+
+local function cell_text(cell: { MarkdownRun }): string
+	local flat: { string } = {}
+	for _, run in cell do
+		table.insert(flat, run.x)
+	end
+	return table.concat(flat)
+end
+
+local function is_number(text: string): boolean
+	local body = string.match(text, "^%s*[~≈<>+%-−$€£]*([%d.,]*%d[%d.,]*)%s*[%a%%/°]*%s*$")
+	if not body then
+		return false
+	end
+	local unit = string.match(text, "([%a%%/°]*)%s*$") :: string
+	return #unit <= 4
+end
+
+local TABLE_WIDTHS_MAX = 256
+local table_widths: { [string]: number } = {}
+local table_widths_n = 0
+
+local TableBlock = ui.component(function(props: { b: any, ctx: Ctx?, veil_id: string? }): Node
+	local b, ctx, veil_id = props.b, props.ctx, props.veil_id
+	local count = #b.head
+	local tracks: { string } = {}
+	local aligns: { string } = {}
+	local any_long = false
+	local long: { boolean } = {}
+	local heads: { string } = {}
+	for c, head in b.head do
+		local htext = cell_text(head)
+		heads[c] = htext
+		local longest = #htext
+		local numbers, filled = true, 0
+		for _, row in b.rows do
+			local text = cell_text(row[c] or {})
+			longest = math.max(longest, #text)
+			if text ~= "" then
+				filled += 1
+				numbers = numbers and is_number(text)
+			end
+		end
+		local said = if b.align then b.align[c] else nil
+		aligns[c] = if said and said ~= "" then said elseif numbers and filled > 0 then "end" else "start"
+		if longest <= TABLE_SHORT or (numbers and filled > 0) then
+			tracks[c] = "max-content"
+		else
+			tracks[c] = `minmax(min-content, {math.clamp(longest, TABLE_SHORT, TABLE_SHARE)}fr)`
+			long[c] = true
+			any_long = true
+		end
+	end
+	local key = table.concat(heads, "\31")
+	if not any_long then
+		tracks[count] = "minmax(max-content, 1fr)"
+	end
+	local function cell(content: { MarkdownRun }, c: number, head: boolean, last_row: boolean, cell_id: string?): Node
+		local text: { [string]: any } = {
+			class = "md-text",
+			wrap = long[c] == true,
+			text_size = "$zeron.prose.small.size",
+			line_height = "$zeron.prose.small.line",
+		}
+		if head then
+			text.weight = "$font.weight.medium"
+			text.color = "$text.secondary"
+		end
+		return ui.column {
+			class = "md-cell",
+			min_w = if head and long[c] then ui.raw(TABLE_FLOOR, "a long column's least width") else nil,
+			items = aligns[c],
+			pl = if c == 1 then "$space.4" else "$space.3",
+			pr = if c == count then "$space.4" else "$space.3",
+			py = "$space.2",
+			border_sides = { 0, 0, if last_row then 0 else 1, 0 },
+			border_color = if head then "$border" else "$border.subtle",
+			runs(content, text, ctx, cell_id),
+		}
+	end
+	local cells: { Node } = {}
+	for c, head in b.head do
+		table.insert(cells, cell(head, c, true, #b.rows == 0, if veil_id then `{veil_id}.h{c}` else nil))
+	end
+	for r, row in b.rows do
+		for c = 1, count do
+			table.insert(cells, cell(row[c] or {}, c, false, r == #b.rows, if veil_id then `{veil_id}.r{r}.{c}` else nil))
+		end
+	end
+	local box, content = ui.ref(), ui.ref()
+	local offset = ui.use_state(0)
+	local over = ui.use_state(false)
+	return ui.column {
+		relative = true,
+		w_full = true,
+		on_hover = function(inside: boolean)
+			over:set(inside)
+		end,
+		ui.scroll_x {
+			class = "md-table",
+			ref = box,
+			offset = offset,
+			w_full = true,
+			wheel_across = true,
+			rounded = "$radius.xl",
+			border = 1,
+			border_color = "$border",
+			fade_x = function(): { number }
+				local at = offset:get()
+				local more = (content.width or 0) - math.max(0, (box.width or 0) - 2) - at
+				return { math.clamp(at, 0, 24), math.clamp(more, 0, 40) }
+			end,
+			ui.div {
+				ref = content,
+				grid = true,
+				cols = function(): string
+					local width = box.width
+					if width and width > 2 then
+						if table_widths[key] ~= width then
+							if table_widths[key] == nil then
+								if table_widths_n >= TABLE_WIDTHS_MAX then
+									table_widths, table_widths_n = {}, 0
+								end
+								table_widths_n += 1
+							end
+							table_widths[key] = width
+						end
+					else
+						width = table_widths[key]
+					end
+					return if width and width > 2 then `minmax(min-content, {width - 2})` else "max-content"
+				end,
+				ui.div {
+					class = "md-table-grid",
+					grid = true,
+					justify = "stretch",
+					cols = table.concat(tracks, " "),
+					cells,
+				},
+			},
+		},
+		Rail {
+			horizontal = true,
+			offset = offset,
+			extent = function(): number
+				return content.width or 0
+			end,
+			view = function(): number
+				return math.max(0, (box.width or 0) - 2)
+			end,
+			hint = function(): boolean
+				return over:get()
+			end,
+		},
+	}
+end)
+
 local fit = ui.persist("markdown_code_fit", false)
 
--- (`find`: a find's matches to mark in it, numbered on from `from`, the
--- current one `cur`.)
 type CodeFind = { q: string, from: number, cur: number }
-local function code_text(text: string, lang: string, wrap: boolean?, find: CodeFind?): Node
+type CodeVeil = { veil: Veil, fading: { VeilChunk } }
+local function code_text(text: string, lang: string, wrap: boolean?, find: CodeFind?, veil: CodeVeil?): Node
 	local props: { [any]: any } = {
 		wrap = wrap,
 		font = "$font.mono",
@@ -489,13 +937,13 @@ local function code_text(text: string, lang: string, wrap: boolean?, find: CodeF
 	local marks = if find then MarkdownFind.occurrences(text, find.q) else {}
 	local base = if find then find.from else 0
 	local cur = if find then find.cur else 0
-	if Syntax.highlighter(lang) == nil and #marks == 0 then
+	local fading = if veil then veil.fading else {}
+	if Syntax.highlighter(lang) == nil and #marks == 0 and #fading == 0 then
 		props[1] = text
 		return ui.text(props)
 	end
-	-- Each piece of the text, cut where a match starts or ends.
 	local pos = 0
-	local function piece(t: string, color: string?)
+	local function cut(t: string, color: any)
 		local from, to = pos + 1, pos + #t
 		pos = to
 		local at = from
@@ -518,6 +966,16 @@ local function code_text(text: string, lang: string, wrap: boolean?, find: CodeF
 			table.insert(props, ui.span { string.sub(t, at - from + 1), color = color, literal = true })
 		end
 	end
+	local function piece(t: string, color: string?)
+		if #fading == 0 or not veil then
+			cut(t, color)
+			return
+		end
+		local from = pos + 1
+		veil_pieces(fading, from, pos + #t, function(s: number, e: number, c: VeilChunk?)
+			cut(string.sub(t, s - from + 1, e - from + 1), if c then veil_color(veil.veil, color or props.color, c) else color)
+		end)
+	end
 	if Syntax.highlighter(lang) == nil then
 		piece(text)
 		return ui.rich(props)
@@ -533,16 +991,15 @@ local function code_text(text: string, lang: string, wrap: boolean?, find: CodeF
 	return ui.rich(props)
 end
 
--- A code block: a strip with its language and Copy over its lines, one
--- quiet panel.
--- (`class` and `provide`: what plugins place it by, and read where they
--- do; `block` gives them.)
-local CodeBlock = ui.component(function(props: { lang: string, text: string, class: string?, provide: { [string]: any }?, find: CodeFind? }): Node
+local function code_shown(text: string): string
+	local shown = string.gsub(string.gsub(text, "\n$", ""), "\t", "    ")
+	return shown
+end
+
+local CodeBlock = ui.component(function(props: { lang: string, text: string, class: string?, provide: { [string]: any }?, find: CodeFind?, veil: CodeVeil? }): Node
 	local copied = ui.use_state(false)
 	local stop: (() -> ())? = nil
-	-- Without its trailing newline (a paste into a terminal shouldn't run
-	-- it), tabs as four spaces (a tab's eight read as a gap).
-	local text = string.gsub(string.gsub(props.text, "\n$", ""), "\t", "    ")
+	local text = code_shown(props.text)
 	local function copy()
 		ui.clipboard.write(text)
 		copied:set(true)
@@ -566,17 +1023,12 @@ local CodeBlock = ui.component(function(props: { lang: string, text: string, cla
 		ui.row {
 			h = 34,
 			pl = "$space.4",
-			-- Copy as far from the end as from the top and foot.
 			pr = ui.raw(5, "even with Copy's room in the 34 strip"),
 			items = "center",
 			gap = "$space.1",
 			selectable = false,
-			-- (Fit and Copy one Tab stop, ← → between them: a reply of many
-			-- blocks isn't two stops each.)
 			focus_group = "horizontal",
 			ui.text {
-				-- The language by its name ("Rust", "TypeScript"), or the
-				-- fence's own tag for one the highlighter doesn't know.
 				if Syntax.highlighter(props.lang) then Syntax.name(props.lang) elseif props.lang == "" then "text" else props.lang,
 				literal = true,
 				text_size = "$font.size.xs",
@@ -621,23 +1073,18 @@ local CodeBlock = ui.component(function(props: { lang: string, text: string, cla
 			return fit:get()
 		end, function(fitted: boolean): Node
 			if fitted then
-				return ui.column { w_full = true, min_w = 0, code_text(text, props.lang, true, props.find) }
+				return ui.column { w_full = true, min_w = 0, code_text(text, props.lang, true, props.find, props.veil) }
 			end
 			return ui.scroll_x {
 				w_full = true,
 				fade_x = { 16, 32 },
 				fade_overflow = true,
-				code_text(text, props.lang, nil, props.find),
+				code_text(text, props.lang, nil, props.find, props.veil),
 			}
 		end, { w_full = true, min_w = 0 }),
 	}
 end)
 
--- A document's picture: its own size, never wider than the column (its
--- height following), and a click looks at it whole in the lightbox. Its
--- size is its file's header's (`ui.image_size`); a picture from the web
--- says it as it loads (`on_load`, a point-sized stand-in), and zgx asks
--- for one that failed again by itself.
 local Picture = ui.component(function(props: { src: string, name: string, w: number?, h: number? }): Node
 	local ok, iw, ih = pcall(ui.image_size, props.src)
 	local header = ok and type(iw) == "number" and type(ih) == "number" and iw > 0 and ih > 0
@@ -677,8 +1124,6 @@ local Picture = ui.component(function(props: { src: string, name: string, w: num
 				w_full = true,
 				max_w = function(): number
 					local n = natural:get()
-					-- (The width it was asked to show at; or the height's, at
-					-- its own proportions.)
 					if props.w then
 						return props.w
 					elseif props.h and n.h > 0 then
@@ -691,9 +1136,6 @@ local Picture = ui.component(function(props: { src: string, name: string, w: num
 					return if n.h > 0 then n.w / n.h else 1
 				end,
 				cursor = "zoom_in",
-				-- (A button by the keys too, Enter or Space, and to
-				-- assistive technology: what it does, the picture's name in
-				-- it. The lightbox gives the keyboard back here.)
 				role = "button",
 				label = locale.t("ds.markdown.view_named", { name = props.name }),
 				focusable = true,
@@ -715,9 +1157,8 @@ local Picture = ui.component(function(props: { src: string, name: string, w: num
 	}
 end)
 
-local blocks: (list: { MarkdownBlock }, ink: string?, ctx: Ctx?) -> { Node }
+local blocks: (list: { MarkdownBlock }, ink: string?, ctx: Ctx?, prefix: string?) -> { Node }
 
--- A list item's marker, hanging in its gutter, on the first line's middle.
 local function marker(ordered: boolean, n: number, ctx: Ctx?): Node
 	local size, line = size_of(ctx)
 	if ordered then
@@ -729,7 +1170,7 @@ local function marker(ordered: boolean, n: number, ctx: Ctx?): Node
 			tabular = true,
 			text_size = size,
 			line_height = line,
-			color = "$text.tertiary",
+			color = "$zeron.prose.marker",
 		}
 	end
 	return ui.row {
@@ -739,14 +1180,10 @@ local function marker(ordered: boolean, n: number, ctx: Ctx?): Node
 		shrink = 0,
 		items = "center",
 		pl = "$space.1",
-		ui.div { w = 5, h = 5, rounded = "$radius.full", bg = "$text.tertiary" },
+		ui.div { w = 5, h = 5, rounded = "$radius.full", bg = "$zeron.prose.marker" },
 	}
 end
 
--- A block ui.markdown hasn't parsed yet (`lazy`: a long text that landed
--- whole is parsed over the next frames, its end first): how tall it will
--- likely be, by what its first line says it is (`hint`), its source lines
--- and its bytes.
 local function pending_height(b: any): number
 	local lines = math.max(1, b.lines or 1)
 	local hint = b.hint
@@ -765,25 +1202,25 @@ local function pending_height(b: any): number
 	return lines * 22
 end
 
--- One block, by its kind; `ink`, its text's colour where not the primary (a
--- quote's).
-local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?): Node
+local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?, veil_id: string?): Node
 	if (b :: any).t == "pending" then
-		-- (Its place, held until it's parsed: a frame or two.)
 		return ui.div { w_full = true, h = pending_height(b) }
 	end
 	if b.t == "p" then
 		local style = if ink then { color = ink } else nil
-		-- Pictures among a reply's words that it can show: drawn, the words
-		-- around them lines of their own above and below, as Zeron's
-		-- markdown draws a picture its host takes (render.rs
-		-- `text_element`); those with only spaces between on one tray. One
-		-- it won't show stays its link (`runs`).
 		local pictures = if ctx then ctx.pictures else nil
 		if pictures then
 			local pieces: { Node } = {}
 			local words: { MarkdownRun } = {}
 			local shown: { any } = {}
+			local part = 0
+			local function part_id(): string?
+				if not veil_id then
+					return nil
+				end
+				part += 1
+				return if part == 1 then veil_id else `{veil_id}.p{part}`
+			end
 			local function worded(): boolean
 				for _, w in words do
 					if w.img or string.find(w.x, "%S") then
@@ -794,9 +1231,9 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?): Node
 			end
 			local function show()
 				if #shown == 1 then
-					table.insert(pieces, block(shown[1], ink, ctx))
+					table.insert(pieces, block(shown[1], ink, ctx, nil))
 				elseif #shown > 1 then
-					table.insert(pieces, block({ t = "pics", list = shown } :: any, ink, ctx))
+					table.insert(pieces, block({ t = "pics", list = shown } :: any, ink, ctx, nil))
 				end
 				shown = {}
 			end
@@ -804,7 +1241,7 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?): Node
 				if r.img and pictures.resolve(r.img) ~= nil then
 					if worded() then
 						show()
-						table.insert(pieces, runs(words, style, ctx))
+						table.insert(pieces, runs(words, style, ctx, part_id()))
 					end
 					words = {}
 					table.insert(shown, { t = "img", src = r.img, alt = r.x })
@@ -815,7 +1252,7 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?): Node
 			if #pieces > 0 or #shown > 0 then
 				show()
 				if worded() then
-					table.insert(pieces, runs(words, style, ctx))
+					table.insert(pieces, runs(words, style, ctx, part_id()))
 				end
 				return ui.column {
 					w_full = true,
@@ -825,12 +1262,10 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?): Node
 				}
 			end
 		end
-		return runs(b.s, style, ctx)
+		return runs(b.s, style, ctx, veil_id)
 	elseif b.t == "h" then
 		local level = math.min(b.l, 3)
 		local key = `zeron.prose.h{level}`
-		-- (Set small, a heading keeps the prose's size: a thought's heading
-		-- is a title in the margin, not a chapter's.)
 		local small = ctx ~= nil and ctx.small == true
 		return runs(b.s, {
 			heading = b.l,
@@ -839,18 +1274,11 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?): Node
 			line_height = if small then SMALL_LINE else `${key}.line`,
 			letter_spacing = if level == 1 then -0.3 else nil,
 			color = ink,
-			-- More room above than the blocks keep, less below: a heading
-			-- belongs to what follows it.
 			pt = if level < 3 then "$space.3" else "$space.1",
 			mb = ui.raw(-6, "a heading sits closer to what it heads"),
 			class = "md-heading",
-		}, ctx)
+		}, ctx, veil_id)
 	elseif b.t == "code" and b.lang == "math" then
-		-- Display math (`$$…$$`, or a ```math fence): the formula, else its
-		-- source as the code block it is.
-		-- (What it gives is above it: a plugin replacing `.md-math` reads
-		-- `tex` there, where the node it replaces stood; as a token, read
-		-- through what the plugin may read, ds/token.)
 		return ui.div {
 			provide = { tex = token.block(b.text) },
 			w_full = true,
@@ -860,17 +1288,35 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?): Node
 			end),
 		}
 	elseif b.t == "code" then
-		-- Plugins place by `.md-code` and `.md-code.lang-<language>` (a
-		-- renderer of its own: `.md-code.lang-mermaid`), reading `code`.
-		-- (What it gives is above it, so a plugin replacing the block reads
-		-- it where the block stood.)
 		local lang = string.gsub(string.lower(b.lang or ""), "[^%w_-]", "-")
-		-- (A find's matches in its lines, numbered on from the block's.)
 		local f = if ctx then ctx.find else nil
 		local find: CodeFind? = nil
 		if f then
 			find = { q = f.q, from = f.n, cur = f.cur }
 			f.n += #MarkdownFind.occurrences(b.text, f.q)
+		end
+		local veil = if ctx then ctx.veil else nil
+		local code_veil = if veil and veil_id then { veil = veil, fading = veil_chunks(veil, veil_id, code_shown(b.text), if ctx then ctx.veil_seed else nil) } else nil
+		if lang == "mermaid" then
+			local source = if ctx then ctx.source else nil
+			local code = b.text
+			return ui.div {
+				provide = { code = token.block({ lang = b.lang or "", source = b.text }) },
+				w_full = true,
+				min_w = 0,
+				Mermaid.Diagram {
+					text = b.text,
+					lang = b.lang,
+					writing = if source
+						then function(): boolean
+							return Mermaid.writing(source(), code)
+						end
+						else nil,
+					code = function(): Node
+						return CodeBlock { lang = b.lang, text = b.text, find = find, veil = code_veil, class = `md-code lang-{lang}` }
+					end,
+				},
+			}
 		end
 		return ui.div {
 			provide = { code = token.block({ lang = b.lang or "", source = b.text }) },
@@ -880,6 +1326,7 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?): Node
 				lang = b.lang,
 				text = b.text,
 				find = find,
+				veil = code_veil,
 				class = if lang ~= "" then `md-code lang-{lang}` else "md-code",
 			},
 		}
@@ -888,8 +1335,6 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?): Node
 		local ordered = b.t == "ol"
 		local start = if b.t == "ol" then b.start else 1
 		for i, item in b.items do
-			-- A task (a document's, where its box can be ticked): the box in
-			-- the marker's gutter.
 			local done = if ctx and ctx.task then task_of(item) else nil
 			local k = if done ~= nil and ctx then ctx.tasks[item] else nil
 			local lead = marker(ordered, start + i - 1, ctx)
@@ -921,7 +1366,7 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?): Node
 					w_full = true,
 					items = "start",
 					lead,
-					ui.column { grow = 1, min_w = 0, gap = "$space.2", blocks(body, ink, ctx) },
+					ui.column { grow = 1, min_w = 0, gap = "$space.2", blocks(body, ink, ctx, if veil_id then `{veil_id}.i{i}` else nil) },
 				}
 			)
 		end
@@ -931,59 +1376,14 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?): Node
 			class = "md-quote",
 			w_full = true,
 			gap = "$space.4",
-			ui.div { w = 2, shrink = 0, rounded = "$radius.full", bg = "$border.strong" },
-			ui.column { grow = 1, min_w = 0, gap = "$space.3", blocks(b.b, "$text.secondary", ctx) },
+			ui.div { w = 2, shrink = 0, rounded = "$radius.full", bg = "$zeron.prose.quote_rail" },
+			ui.column { grow = 1, min_w = 0, gap = "$space.3", blocks(b.b, "$text.secondary", ctx, if veil_id then `{veil_id}.q` else nil) },
 		}
 	elseif b.t == "hr" then
 		return ui.div { w_full = true, h = 1, my = "$space.2", bg = "$border" }
 	elseif b.t == "table" then
-		-- Column by column, so each is as wide as its widest cell; cells keep
-		-- to one line (one height a row), and the last column takes what's
-		-- left of the frame.
-		local box = ui.ref()
-		local cell = {
-			wrap = false,
-			h = 36,
-			px = "$space.4",
-			text_size = "$zeron.prose.small.size",
-			line_height = 36,
-		}
-		local cols: { Node } = {}
-		for c, head in b.head do
-			local head_style = table.clone(cell) :: { [string]: any }
-			head_style.weight = "$font.weight.medium"
-			head_style.color = "$text.secondary"
-			head_style.border_sides = { 0, 0, 1, 0 }
-			head_style.border_color = "$border"
-			local cells: { Node } = { runs(head, head_style, ctx) }
-			for r, row in b.rows do
-				local style = table.clone(cell) :: { [string]: any }
-				style.border_sides = { 0, 0, if r < #b.rows then 1 else 0, 0 }
-				style.border_color = "$border.subtle"
-				table.insert(cells, runs(row[c] or {}, style, ctx))
-			end
-			table.insert(cols, ui.column { shrink = 0, grow = if c == #b.head then 1 else 0, cells })
-		end
-		return ui.scroll_x {
-			class = "md-table",
-			ref = box,
-			w_full = true,
-			rounded = "$radius.xl",
-			border = 1,
-			border_color = "$border",
-			fade_x = { 16, 32 },
-			fade_overflow = true,
-			ui.row {
-				min_w = function(): number
-					return math.max(0, (box.width or 0) - 2)
-				end,
-				cols,
-			},
-		}
+		return TableBlock { b = b, ctx = ctx, veil_id = veil_id }
 	elseif (b.t == "img" or b.t == "pics") and ctx and ctx.pictures then
-		-- A reply's pictures (ds/reply_picture): one alone, or several that
-		-- follow one another together on a tray. One it won't draw (a URL, a
-		-- home path, a GIF) is the link the reply wrote, as Zeron keeps it.
 		local pictures = ctx.pictures :: ReplyPicture.Pictures
 		local group = ctx.group or "reply"
 		local function set(): { ReplyPicture.Entry }
@@ -1010,14 +1410,14 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?): Node
 			end
 			run = {}
 		end
-		for _, it in members do
+		for idx, it in members do
 			if pictures.resolve(it.src) ~= nil then
 				enlist(group, it)
 				table.insert(run, { src = it.src, alt = it.alt })
 			else
 				flush()
 				local words = if it.alt ~= "" then it.alt else (string.match(it.src, "([^/]+)$") or it.src)
-				table.insert(out, ui.div { class = "md-image", min_w = 0, runs({ { x = words, a = it.src } :: any }, nil, ctx) })
+				table.insert(out, ui.div { class = "md-image", min_w = 0, runs({ { x = words, a = it.src } :: any }, nil, ctx, if veil_id then `{veil_id}.m{idx}` else nil) })
 			end
 		end
 		flush()
@@ -1026,11 +1426,9 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?): Node
 		end
 		return ui.column { w_full = true, min_w = 0, gap = "$space.3", out }
 	elseif b.t == "pics" then
-		-- (Pictures together where a text has none of a reply's: each as a
-		-- document's, one under another.)
 		local out: { Node } = {}
 		for _, it in (b :: any).list do
-			table.insert(out, block(it, ink, ctx))
+			table.insert(out, block(it, ink, ctx, nil))
 		end
 		return ui.column { w_full = true, min_w = 0, gap = "$space.3", out }
 	elseif b.t == "img" then
@@ -1038,8 +1436,6 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?): Node
 		if not (ctx and ctx.image) then
 			return alt
 		end
-		-- A document's picture: at its own size, never past the column; a
-		-- click looks at it whole.
 		local resolve, wanted = ctx.image, b.src
 		return ui.div {
 			class = "md-image",
@@ -1062,32 +1458,60 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?): Node
 	return ui.div {}
 end
 
-function blocks(list: { MarkdownBlock }, ink: string?, ctx: Ctx?): { Node }
+function blocks(list: { MarkdownBlock }, ink: string?, ctx: Ctx?, prefix: string?): { Node }
 	local out: { Node } = {}
-	for _, b in list do
-		table.insert(out, block(b, ink, ctx))
+	local has_veil = ctx ~= nil and ctx.veil ~= nil
+	for i, b in list do
+		local id = if has_veil then (if prefix then `{prefix}.{i}` else tostring(i)) else nil
+		table.insert(out, block(b, ink, ctx, id))
 	end
 	return out
 end
 
--- A windowed text's blocks' heights, as last laid out, by the text's key
--- and the block's place in it: a reply scrolled back holds each block at
--- the height it had, not a guess.
--- (Kept in keyed state, a key at a time: a reload keeps them, so a view
--- made again lays out exactly as it was.)
-local HEIGHTS = ui.state("markdown_window_heights", {} :: { [string]: number })
--- Whether each run was built (near the view) when last judged: a reload
--- builds the same runs, so nothing moves.
-local NEAR = ui.state("markdown_window_near", {} :: { [string]: boolean })
--- How far past the view a windowed block is built ahead of coming in.
+local KEPT_MOST = 8192
+local function kept<T>(key: string): { get: (string) -> T?, set: (string, T) -> () }
+	local carried = ui.state(key, {} :: { [string]: T })
+	local now: { [string]: T } = table.clone(carried:peek())
+	local older: { [string]: T } = {}
+	local count = 0
+	for _ in now do
+		count += 1
+	end
+	local function set(k: string, value: T)
+		if now[k] == nil then
+			if count >= KEPT_MOST then
+				now, older, count = {}, now, 0
+			end
+			count += 1
+		end
+		now[k] = value
+	end
+	ui.on_cleanup(function()
+		local all = table.clone(older)
+		for k, value in now do
+			all[k] = value
+		end
+		carried:set(all)
+	end)
+	return {
+		get = function(k: string): T?
+			local value = now[k]
+			if value == nil then
+				value = older[k]
+				if value ~= nil then
+					set(k, value)
+				end
+			end
+			return value
+		end,
+		set = set,
+	}
+end
+local HEIGHTS = kept("markdown_window_heights") :: { get: (string) -> number?, set: (string, number) -> () }
+local NEAR = kept("markdown_window_near") :: { get: (string) -> boolean?, set: (string, boolean) -> () }
 local OVERSCAN = 600
--- How many blocks a windowed run holds (a long reply away from the view
--- is a box a run, not a box a block).
 local CHUNK = 16
 
--- How tall a block will likely be, before it has been laid out: its words
--- at a reply's width (about 85 characters a line), a code block by its
--- lines, a list by its items.
 local function estimate(b: any): number
 	local function chars(runs: any): number
 		local n = 0
@@ -1124,9 +1548,16 @@ local function estimate(b: any): number
 		end
 		return math.max(h, 22)
 	elseif t == "table" then
-		return (#(b.rows or {}) + 1) * 36
+		local h = 37
+		for _, row in b.rows or {} do
+			local longest = 0
+			for _, cell in row do
+				longest = math.max(longest, #cell_text(cell))
+			end
+			h += 17 + 20 * math.max(1, math.ceil(longest / 64))
+		end
+		return h
 	elseif t == "img" then
-		-- (A picture held at its placeholder's height: the column at 16:10.)
 		return 412
 	elseif t == "pics" then
 		return 240 * math.ceil(#((b :: any).list or {}) / 3)
@@ -1134,16 +1565,43 @@ local function estimate(b: any): number
 	return 24
 end
 
+local top_lists = 0
+local function own_list(): State<{ any }>
+	local ok, made = pcall(function(): State<{ any }>
+		return ui.use_state({} :: { any })
+	end)
+	if ok then
+		return made
+	end
+	top_lists += 1
+	local list = ui.state(`markdown_blocks_{top_lists}`, {} :: { any })
+	list:set({})
+	return list
+end
+
 return function(props: Props): Node
 	local text = props.text
 	local opts: MarkdownOptions = { key = props.key, breaks = props.breaks }
-	local ctx: Ctx? = if props.image or props.open or props.link_menu or props.task or props.pictures or props.small
-		then { image = props.image, image_size = props.image_size, open = props.open, link_menu = props.link_menu, task = props.task, tasks = {}, pictures = props.pictures, group = props.group, small = props.small }
+	local ctx: Ctx? = if props.image or props.open or props.link_menu or props.link_chip or props.attached or props.task or props.pictures or props.small
+		then { image = props.image, image_size = props.image_size, open = props.open, link_menu = props.link_menu, link_chip = props.link_chip, attached = props.attached, task = props.task, tasks = {}, pictures = props.pictures, group = props.group, small = props.small }
 		else nil
-	-- Its words' ink, where the caller sets it (a thought's secondary).
+	if type(text) == "function" then
+		ctx = ctx or { tasks = {} }
+		;(ctx :: Ctx).source = text
+	end
+	if props.veil and props.key and not Motion.reduced_now() then
+		local v = veil_of(props.key, props.veil_seed == true)
+		v.tick = ui.use_state(0)
+		if v.seeding then
+			ui.after(0, function()
+				v.seeding = false
+			end)
+		end
+		ctx = ctx or ({ tasks = {} } :: any)
+		;(ctx :: any).veil = v
+	end
 	local ink = props.ink
 	local column: { [any]: any } = { w_full = true, min_w = 0, gap = if props.small then "$space.3" else "$space.4" }
-	-- A block, in a box its tracker is told of (when there is one).
 	local track = props.track
 	local function boxed(node: Node): Node
 		if not track then
@@ -1153,21 +1611,21 @@ return function(props: Props): Node
 		ui.on_cleanup(track(r))
 		return ui.div { ref = r, w_full = true, min_w = 0, node }
 	end
-	-- A top-level block, the `n`th: with a find, made again as its matches
-	-- change (the query, or the current match coming or going), its marks
-	-- numbered from its first part; holding the current match, handed to
-	-- `reveal` once laid out.
 	local find = props.find
-	-- A top-level block, the `n`th, with a find's marks (`q`: the query, ""
-	-- for none; `k`: the current match's place in it, 0 if it's elsewhere).
-	-- Holding the current match, it's handed to `reveal` once laid out.
-	local function marked(b: MarkdownBlock, n: number, q: string?, k: number): Node
-		if not find or not q or q == "" then
-			return boxed(block(b, ink,ctx))
+	local function marked(b: MarkdownBlock, n: number, q: string?, k: number, seed: boolean?): Node
+		local id = if ctx and ctx.veil then tostring(n) else nil
+		local use_ctx = ctx
+		if seed and ctx and ctx.veil then
+			local seeded = table.clone(ctx)
+			seeded.veil_seed = true
+			use_ctx = seeded
 		end
-		local mine: Ctx = if ctx then table.clone(ctx) else { tasks = {} }
+		if not find or not q or q == "" then
+			return boxed(block(b, ink, use_ctx, id))
+		end
+		local mine: Ctx = if use_ctx then table.clone(use_ctx) else { tasks = {} }
 		mine.find = { q = string.lower(q), cur = k, n = 0 }
-		local node = block(b, ink,mine)
+		local node = block(b, ink, mine, id)
 		local reveal = (find :: Find).reveal
 		if k == 0 or not reveal then
 			return boxed(node)
@@ -1184,9 +1642,6 @@ return function(props: Props): Node
 			node,
 		})
 	end
-	-- A windowed run's find, as its key: "" without one, else
-	-- `|<block>:<k>|<query>` (the current match's block and place, if it's in
-	-- this run, else 0:0).
 	local function run_find(at: number): string
 		if not find then
 			return ""
@@ -1203,8 +1658,9 @@ return function(props: Props): Node
 		return `|0:0|{q}`
 	end
 	local function top(b: MarkdownBlock, n: number): Node
+		local id = if ctx and ctx.veil then tostring(n) else nil
 		if not find then
-			return boxed(block(b, ink,ctx))
+			return boxed(block(b, ink, ctx, id))
 		end
 		local f = find :: Find
 		local r = ui.ref()
@@ -1212,8 +1668,6 @@ return function(props: Props): Node
 			ref = r,
 			w_full = true,
 			min_w = 0,
-			-- (A heading's pull toward what it heads, which its own margin
-			-- gives it only as the column's child.)
 			mb = if b.t == "h" then ui.raw(-6, "a heading sits closer to what it heads") else nil,
 			ui.presence(function(): string
 				local q = f.query()
@@ -1233,36 +1687,12 @@ return function(props: Props): Node
 						reveal(r)
 					end)
 				end
-				return block(b, ink,mine)
+				return block(b, ink, mine, id)
 			end, { w_full = true, min_w = 0 }),
 		})
 	end
-	-- Windowed (`window`): the blocks in runs of CHUNK, each run built while
-	-- its reach (the run and OVERSCAN either side) touches the view; away, a
-	-- box of its last height. Inside a run each block is drawn once and kept
-	-- while its table is the same, so the one being written rebuilds alone.
 	local window = props.window
-	-- Each run's judge, by its place (registered as it's made): a scroll
-	-- runs them in order, once, rather than a timer for every run. Each
-	-- says whether its box starts past the view's foot (and the overscan),
-	-- and whether it's built now. (A run past the foot that isn't built
-	-- needs no judging until the view comes near.)
-	local judges: { [number]: () -> (boolean, boolean) } = {}
-	-- Its runs judged a tick on (once laid out), all at once: as runs mount
-	-- and resize, one timer for the text, not one a run.
-	local looking = false
-	local function look_soon()
-		if looking then
-			return
-		end
-		looking = true
-		ui.after(0, function()
-			looking = false
-			for _, j in judges do
-				j()
-			end
-		end)
-	end
+	local judges: { [number]: () -> boolean } = {}
 	local function windowed(run: State<{ MarkdownBlock }>, at: number, after: () -> number): Node
 		local w = window :: {
 			key: string,
@@ -1270,17 +1700,14 @@ return function(props: Props): Node
 			offset: State<number>,
 			live: (() -> boolean)?,
 			at_end: State<boolean>?,
+			row: Ref?,
 		}
 		local k = `{w.key}:{at}`
-		-- Built as it was last judged. One never judged is built if it's
-		-- among the text's last runs (where a transcript opens: its end),
-		-- else held at a guess and built a tick on if it's near. (Built all
-		-- at first, a long reply cost its whole height once, and the memory
-		-- it took stayed.)
 		local function last(): boolean
 			return after() == 0
 		end
-		local near = ui.use_state(if NEAR:peek()[k] ~= nil then NEAR:peek()[k] else after() < 1)
+		local was_near = NEAR.get(k)
+		local near = ui.use_state(if was_near ~= nil then was_near else after() < 1)
 		local function guess(): number
 			local h = 0
 			for _, b in run:peek() do
@@ -1288,59 +1715,44 @@ return function(props: Props): Node
 			end
 			return h
 		end
-		local held = ui.use_state(HEIGHTS:peek()[k] or guess())
+		local held = ui.use_state(HEIGHTS.get(k) or guess())
 		local r = ui.ref()
-		-- Built again after being held: its first layout may come in at
-		-- another height than it was held at (the width changed meanwhile).
-		-- Only then does the scroll make up the difference; a rewrap of a
-		-- run already built is the reading place's to keep (ds/transcript).
 		local returning = false
-		-- Near the view: its box within OVERSCAN of the view's, judged as the
-		-- view scrolls (a tick on, once the scroll has laid out) and as it's
-		-- laid out. (zgx's visibility event looks again only when layout
-		-- changes, not as a scroll alone moves what shows.)
-		local function judge(): (boolean, boolean)
-			local el, view = r:peek(), w.view:peek()
-			if not el or not view or el.y == nil or view.y == nil or el.height == nil or view.height == nil then
-				return false, near:peek()
+		local seen: boolean? = nil
+		local function judge(): boolean
+			if seen == nil then
+				return near:peek()
 			end
-			local y, top = el.y :: number, view.y :: number
-			-- (While the text is written its last run is always built: where
-			-- the words arrive, and the end the view holds to.)
 			local live = w.live
-			-- (And the run holding a find's current match, so it can show.)
 			local c = if find then find.current() else nil
 			local holds = c ~= nil and find ~= nil and c.key == w.key and (c.block - 1) // CHUNK + 1 == at
-			local shows = (live ~= nil and live() and last())
-				or holds
-				or (y < top + (view.height :: number) + OVERSCAN and y + (el.height :: number) > top - OVERSCAN)
-			if NEAR:peek()[k] ~= shows then
-				NEAR:set_key(k, shows)
+			local shows = (live ~= nil and live() and last()) or holds or seen :: boolean
+			if NEAR.get(k) ~= shows then
+				NEAR.set(k, shows)
 			end
 			if near:peek() ~= shows then
 				returning = shows
 				near:set(shows)
 			end
-			return y >= top + (view.height :: number) + OVERSCAN, shows
+			return shows
 		end
 		judges[at] = judge
-		local look = look_soon
 		return ui.div {
 			ref = r,
 			w_full = true,
 			min_w = 0,
-			on_mount = look,
+			visible_margin = OVERSCAN,
+			on_visible = function(visible: boolean)
+				seen = visible
+				judge()
+			end,
 			on_resize = function(size: { w: number, h: number })
-				look()
-				if not near:peek() then
-					return
-				end
 				local was = held:peek()
 				local back = returning
 				returning = false
-				local kept = HEIGHTS:peek()[k]
-				if kept == nil or math.abs(size.h - kept) >= 0.5 then
-					HEIGHTS:set_key(k, size.h)
+				local last_height = HEIGHTS.get(k)
+				if last_height == nil or math.abs(size.h - last_height) >= 0.5 then
+					HEIGHTS.set(k, size.h)
 				end
 				if math.abs(size.h - was) < 0.5 then
 					return
@@ -1349,21 +1761,25 @@ return function(props: Props): Node
 				if not back or (w.at_end and w.at_end:peek()) then
 					return
 				end
-				-- Above the view's top (it came in from there): the view moves
-				-- with it, so what shows doesn't.
 				local el, view = r:peek(), w.view:peek()
-				if el and view and el.y and view.y and (el.y :: number) < (view.y :: number) then
+				local row = if w.row then w.row:peek() else nil
+				local row_above = row ~= nil
+					and view ~= nil
+					and row.y ~= nil
+					and row.height ~= nil
+					and view.y ~= nil
+					and (row.y :: number) + (row.height :: number) <= (view.y :: number)
+				if el and view and el.y and view.y and (el.y :: number) < (view.y :: number) and not row_above then
 					w.offset:set(math.max(0, w.offset:peek() + size.h - was))
 				end
 			end,
-			-- (Built, it's made again as a find's marks in it change: the
-			-- query, or the current match coming into it or leaving.)
 			ui.presence(function(): string
 				return if near:get() then "built" .. run_find(at) else "held"
 			end, function(kind: string): Node
 				if string.sub(kind, 1, 5) == "built" then
 					local cb, ck, q = string.match(kind, "^built|(%d+):(%d+)|(.*)$")
 					local cur_block, cur_k = tonumber(cb) or 0, tonumber(ck) or 0
+					local settled_run = after() > 0 or (w.live ~= nil and not w.live())
 					return ui.column {
 						w_full = true,
 						min_w = 0,
@@ -1372,7 +1788,7 @@ return function(props: Props): Node
 							return run:get()
 						end), function(b: MarkdownBlock, i: number)
 							local n = (at - 1) * CHUNK + i
-							return marked(b, n, q, if n == cur_block then cur_k else 0)
+							return marked(b, n, q, if n == cur_block then cur_k else 0, settled_run)
 						end),
 					}
 				end
@@ -1386,20 +1802,15 @@ return function(props: Props): Node
 		}
 	end
 
-	-- A windowed text (a reply in a transcript) is parsed lazily: one that
-	-- lands whole and long comes back at once, its blocks not parsed yet
-	-- held in place (`pending`) and parsed over the next frames, its end
-	-- first, so no frame parses all of it. (By a key, which lazy parsing
-	-- needs: the caller's, else the window's.) A find's current match in
-	-- it has its block parsed first.
 	if window and type(text) == "function" then
 		opts.key = opts.key or `md:{window.key}`
 		opts.lazy = true
 	end
 	if type(text) == "function" then
-		-- A text that changes: its blocks as a state, each drawn once and kept
-		-- while its table is the same (all but the one being written).
-		local parsed = ui.computed(function(): { MarkdownBlock }
+		local items = own_list()
+		local shown: { any } = {}
+		local shown_blocks: { MarkdownBlock } = {}
+		ui.effect(function()
 			if window and find then
 				local c = find.current()
 				opts.first = if c and c.key == window.key then c.block else nil
@@ -1409,77 +1820,72 @@ return function(props: Props): Node
 				ctx.tasks = {}
 				number_tasks(list, ctx.tasks)
 			end
-			return list
-		end)
-		if window then
-			-- The blocks in runs of CHUNK, each run a row of its own.
-			local runs = ui.computed(function(): { { at: number, blocks: { MarkdownBlock } } }
-				local out = {}
-				for n, b in parsed:get() do
-					local at = (n - 1) // CHUNK + 1
-					if not out[at] then
-						out[at] = { at = at, blocks = {} }
+			local from = math.min(MarkdownFind.settled(list), #shown_blocks) + 1
+			if from > 1 and shown_blocks[from - 1] ~= list[from - 1] then
+				from = 1
+			end
+			while from <= #list and shown_blocks[from] == list[from] do
+				from += 1
+			end
+			local wanted: { any } = if window then {} else list
+			local first = from
+			if window then
+				local at = (from - 1) // CHUNK + 1
+				first = at
+				for n = (at - 1) * CHUNK + 1, #list do
+					local r = (n - 1) // CHUNK + 1
+					if not wanted[r] then
+						wanted[r] = { at = r, blocks = {} }
 					end
-					table.insert(out[at].blocks, b)
-				end
-				return out
-			end)
-			-- As the view scrolls (a tick on, once the scroll has laid out): the
-			-- runs judged from the top, stopping at the first past the view's
-			-- foot once none further on is built.
-			local w = window :: { offset: State<number> }
-			-- All the runs judged, from the top, stopping at the first past the
-			-- view's foot once none further on is built.
-			local judged_at = -math.huge
-			local function judge_all()
-				judged_at = ui.now()
-				local count = #runs:peek()
-				-- (A find's current match further on: its run is judged,
-				-- so it's built, however far past the view it is.)
-				local c = if find then find.current() else nil
-				local target = if c and c.key == (window :: any).key then (c.block - 1) // CHUNK + 1 else 0
-				for at = 1, count do
-					local j = judges[at]
-					if j then
-						local below = j()
-						if below and at >= target then
-							local more = false
-							for later = at + 1, count do
-								if NEAR:peek()[`{(window :: any).key}:{later}`] ~= false then
-									more = true
-									break
-								end
-							end
-							if not more then
-								break
-							end
-						end
-					end
+					table.insert(wanted[r].blocks, list[n])
 				end
 			end
+			local count = if window then (#list + CHUNK - 1) // CHUNK else #list
+			if first > count and #shown == count then
+				shown_blocks = list
+				return
+			end
+			ui.batch(function()
+				for i = first, count do
+					local item = wanted[i]
+					if i <= #shown then
+						if shown[i] ~= item then
+							items:set_key(i, item)
+						end
+					else
+						items:push(item)
+					end
+					shown[i] = item
+				end
+				for i = #shown, count + 1, -1 do
+					items:remove(i)
+					shown[i] = nil
+				end
+			end)
+			shown_blocks = list
+		end)
+		if window then
+			local runs = items
+			local live = (window :: any).live :: (() -> boolean)?
 			ui.effect(function()
-				w.offset:get()
-				-- (A find stepping to another match: its run may need building.)
 				if find then
 					find.current()
 				end
-				-- While the view moves every frame (a wheel's fling, its momentum),
-				-- each move runs this again before the tick below comes, and that
-				-- tick goes with it: judged only once the view stopped, the runs
-				-- coming in stayed held and the transcript showed blank through a
-				-- fling. So a pass now as well, a frame apart at most (the boxes as
-				-- last laid out, a frame behind: well within OVERSCAN), and the tick
-				-- for where the view comes to rest.
-				if ui.now() - judged_at >= 8 then
-					judge_all()
+				if live then
+					live()
 				end
-				ui.after(0, judge_all)
+				for at = 1, runs:len() do
+					local j = judges[at]
+					if j then
+						j()
+					end
+				end
 			end)
 			column[1] = ui.each(runs, function(run: any, _i: any, row: State<any>)
 				return windowed(ui.computed(function(): { MarkdownBlock }
 					return row:get().blocks
 				end) :: any, run.at, function(): number
-					return #runs:peek() - run.at
+					return runs:len() - run.at
 				end)
 			end, {
 				key = function(run: any): string
@@ -1487,7 +1893,7 @@ return function(props: Props): Node
 				end,
 			})
 		else
-			column[1] = ui.each(parsed, function(b: MarkdownBlock, i: number)
+			column[1] = ui.each(items, function(b: MarkdownBlock, i: number)
 				return top(b, i)
 			end)
 		end

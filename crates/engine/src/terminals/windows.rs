@@ -1,6 +1,3 @@
-//! ConPTY launch with atomic job membership. portable-pty's Windows launcher
-//! runs the child before returning, so assigning its returned child is too late
-//! to contain processes created by shell startup scripts.
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
@@ -12,6 +9,7 @@ use portable_pty::{Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, Pt
 use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
+    SetConsoleCtrlHandler,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
@@ -21,8 +19,6 @@ use windows_sys::Win32::System::Threading::{
 };
 use zeron_harness::windows_process::{Attributes, Job};
 
-/// One teardown operation shared by natural exit, close, and shutdown. Empty
-/// resource slots mean ownership moved, not that ConPTY and its reader closed.
 pub(super) struct Cleanup {
     result: Mutex<Option<bool>>,
     ready: std::sync::Condvar,
@@ -43,8 +39,6 @@ impl Cleanup {
         let writer = session.writer.take();
         let reader = session.reader_thread.take();
         let completion = cleanup.clone();
-        // Independent of Tokio: synchronous close/final-owner destruction can
-        // wait even on a current-thread runtime. Keep reading during ConPTY close.
         if std::thread::Builder::new()
             .name("pty-close".into())
             .spawn(move || {
@@ -91,7 +85,6 @@ impl Cleanup {
 struct Console(HPCON);
 impl Drop for Console {
     fn drop(&mut self) {
-        // SAFETY: this is the unique owner of a live pseudoconsole.
         unsafe { ClosePseudoConsole(self.0) };
     }
 }
@@ -172,9 +165,6 @@ impl Child for Process {
         self.wait_for(0)
     }
     fn wait(&mut self) -> io::Result<ExitStatus> {
-        // Terminals starts the output reader before scheduling this wait. Even
-        // shell startup output is therefore drained, and earlier setup failures
-        // can drop a never-started process without blocking ClosePseudoConsole.
         if let Some(thread) = self.thread.take() {
             if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
                 return Err(io::Error::last_os_error());
@@ -216,17 +206,12 @@ fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
 }
 fn pipe() -> io::Result<(File, File)> {
     let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
-    // SAFETY: output pointers are valid; null attributes disable inheritance.
     if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: CreatePipe returned two distinct owned handles.
     Ok(unsafe { (File::from_raw_handle(read), File::from_raw_handle(write)) })
 }
 
-// Resolve before CreateProcessW: a partial lpApplicationName is completed
-// against the current directory. A missing PATH entry must not select a
-// workspace-planted shell. See Microsoft CreateProcessW documentation.
 fn resolve_shell(shell: &str, path: Option<&OsStr>) -> io::Result<std::path::PathBuf> {
     let named = std::path::Path::new(shell);
     let candidate = if named.is_absolute() || named.components().count() > 1 {
@@ -258,12 +243,6 @@ fn resolve_shell(shell: &str, path: Option<&OsStr>) -> io::Result<std::path::Pat
     std::path::absolute(candidate)
 }
 
-/// CreateProcessW current directories do not accept `\\?\`-prefixed verbatim
-/// paths: cmd.exe treats them as UNC and silently falls back to the Windows
-/// directory. Canonicalized drive and UNC paths (checkout resolution in the
-/// RPC layer) must be de-verbatimed so terminal sessions actually start in the
-/// checkout. Reject every other verbatim namespace instead of reinterpreting
-/// a validated device/volume path as a relative path.
 fn plain_current_dir(cwd: &str) -> io::Result<String> {
     if cwd.starts_with(r"\\.\") || cwd.starts_with(r"\??\") {
         return Err(io::Error::new(
@@ -376,17 +355,17 @@ pub(super) fn open(
     size: PtySize,
     overrides: &std::collections::HashMap<String, String>,
 ) -> anyhow::Result<(Box<dyn MasterPty + Send>, Box<dyn Child + Send + Sync>)> {
-    // Only an executable name is accepted, matching Terminals::open_with_shell.
-    // Quotes cannot occur in a Windows file name; reject instead of interpreting.
     anyhow::ensure!(!shell.contains('"'), "invalid shell executable name");
-    // Retain portable-pty's registry-refreshed Windows environment, including
-    // PATH updates made after Zeron started.
     let builder = CommandBuilder::new(shell);
     let executable = resolve_shell(shell, builder.get_env("PATH"))?;
     let executable = wide(executable.as_os_str())?;
     let mut command = vec![b'"' as u16];
     command.extend_from_slice(&executable[..executable.len() - 1]);
-    command.extend([b'"' as u16, 0]);
+    command.push(b'"' as u16);
+    if super::is_powershell(shell) {
+        command.extend(" -NoLogo".encode_utf16());
+    }
+    command.push(0);
     let cwd = wide(OsStr::new(&plain_current_dir(cwd)?))?;
     let mut environment = std::collections::BTreeMap::new();
     let env_key = |key: &OsStr| -> OsString {
@@ -448,10 +427,7 @@ pub(super) fn open(
     startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
     startup.lpAttributeList = attrs.ptr();
     let mut info = PROCESS_INFORMATION::default();
-    // SAFETY: all buffers and the initialized attribute list remain alive through
-    // CreateProcessW. Job membership is established as part of creation, even
-    // if the owner exits before this call returns. Suspension is only for the
-    // output-reader startup ordering, not job assignment.
+    unsafe { SetConsoleCtrlHandler(None, 0) };
     if unsafe {
         CreateProcessW(
             executable.as_ptr(),
@@ -469,7 +445,6 @@ pub(super) fn open(
     {
         return Err(io::Error::last_os_error().into());
     }
-    // SAFETY: these two handles are newly owned on successful CreateProcessW.
     let handle = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
     let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread) };
     let child = Process {
@@ -478,7 +453,7 @@ pub(super) fn open(
         pid: info.dwProcessId,
         job,
     };
-    drop(attrs); // Process creation has finished borrowing the console and job list.
+    drop(attrs);
     Ok((
         Box::new(Master {
             console,

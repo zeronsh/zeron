@@ -1,52 +1,25 @@
--- A browser annotation: an element (or a region) picked on a page in the
--- panel's browser, carried with a message. It rides the prompt as the
--- shipping app's token, `[Annotation N](zeron-annotation:<hex JSON>)`
--- (crates/proto/src/annotation.rs): the engine swaps each for
--- `[Annotation N]` and appends one text block per element (page, selector,
--- path, box, styles, a fenced HTML excerpt) for every harness, so nothing
--- past the composer has to know the shape. The engine takes a token only
--- when it is byte for byte what it would write itself, so `token` writes
--- the JSON as serde does: the struct's fields in order, every one present,
--- the same limits applied first (`bounded`), the same escapes.
---
---   Annotation.chip(pick, id, extra)      the composer's cargo item for a pick
---   Annotation.token(a)                   its token for the prompt
---   Annotation.with_annotations(text, items)   the prompt's words, the tokens
---                                          after them (a note after its token)
---   Annotation.shown(items)               the chips a sent message shows for them
-
 local M = {}
 
 export type Annotation = {
 	index: number,
 	url: string,
 	title: string,
-	-- CSS shorthand ("button#save.btn.primary"), or a region's words.
 	element: string,
-	-- A selector that matched this element alone when it was picked.
 	selector: string,
-	-- Ancestors from body, at most eight, each in `element`'s form.
 	path: { string },
 	role: string,
-	-- Accessible name (aria-label, label text, alt, or visible text).
 	name: string,
 	text: string,
-	-- outerHTML with nested children collapsed and long values trimmed.
 	html: string,
-	-- Viewport CSS pixels: x, y, width, height.
 	rect: { number },
 	viewport: { number },
-	-- Non-default computed styles, { property, value }.
 	styles: { { string } },
 }
 
 M.SCHEME = "zeron-annotation:"
 
--- The field limits, the engine's (applied on capture and again on parse).
 local MAX_HTML, MAX_TEXT, MAX_SHORT, MAX_URL, MAX_PATH, MAX_STYLES = 2400, 240, 240, 2048, 8, 24
 
--- `s` cut to at most `max` bytes at a character boundary, an ellipsis after
--- the cut (serde's `clip`).
 local function clip(s: string, max: number): string
 	if #s <= max then
 		return s
@@ -75,7 +48,6 @@ local function ints(v: any, count: number): { number }
 	return out
 end
 
--- A pick as the page gave it, bounded (whatever shape it came in).
 function M.bounded(a: { [string]: any }): Annotation
 	local path = {}
 	if type(a.path) == "table" then
@@ -114,9 +86,6 @@ function M.bounded(a: { [string]: any }): Annotation
 	}
 end
 
--- A JSON string as serde_json writes one: `"` and `\` escaped, control
--- characters as \b \f \n \r \t or \u00xx (lowercase), DEL and everything
--- else as it is.
 local function quote(s: string): string
 	local out = string.gsub(s, '[%c"\\]', function(c: string): string
 		local b = string.byte(c)
@@ -154,7 +123,6 @@ local function numbers(ns: { number }): string
 	return list(out)
 end
 
--- The JSON, in the struct's field order.
 function M.json(a: Annotation): string
 	local path = {}
 	for _, step in a.path do
@@ -199,7 +167,6 @@ function M.label(index: number): string
 	return `Annotation {index}`
 end
 
--- The prompt's token.
 function M.token(a: { [string]: any }): string
 	local b = M.bounded(a)
 	local hex = string.gsub(M.json(b), ".", function(c: string): string
@@ -208,9 +175,6 @@ function M.token(a: { [string]: any }): string
 	return `[{M.label(b.index)}]({M.SCHEME}{hex})`
 end
 
--- What a pick's chip says of it: the start of the element's text; with
--- none, its accessible name; with none, its role (or tag) and a class
--- (`code`: set in the mono face).
 local LABEL = 40
 function M.label_of(a: Annotation): (string, boolean)
 	local text = string.gsub(string.gsub(a.text, "%s+", " "), "^ ", "")
@@ -230,10 +194,6 @@ function M.label_of(a: Annotation): (string, boolean)
 	return `{head}{class or ""}`, true
 end
 
--- The composer's cargo item for a pick (ds/composer_cargo's annotation
--- chip): its number and what it says of the element. `extra`: the panel
--- tab it was picked in and the page's marker for it, so the mark follows
--- the chip.
 function M.chip(pick: { [string]: any }, id: string, extra: { tab: string?, marker: number? }?): { [string]: any }
 	local a = M.bounded(pick)
 	local page = if a.title ~= "" then a.title else a.url
@@ -255,9 +215,6 @@ function M.chip(pick: { [string]: any }, id: string, extra: { tab: string?, mark
 	}
 end
 
--- The prompt: the words, then each annotation's token on a line of its
--- own, its note (the words typed for it) after a colon. The engine reads
--- the tokens wherever they stand.
 function M.with_annotations(text: string, items: { { [string]: any } }): string
 	if #items == 0 then
 		return text
@@ -275,8 +232,6 @@ function M.with_annotations(text: string, items: { { [string]: any } }): string
 	return if text == "" then block else `{text}\n\n{block}`
 end
 
--- What a sent message shows for them (ds/user_message's chips, as the
--- host's copy shows them: chat.rs `split_annotations`).
 function M.shown(items: { { [string]: any } }): { { [string]: any } }
 	local out: { { [string]: any } } = {}
 	for _, item in items do

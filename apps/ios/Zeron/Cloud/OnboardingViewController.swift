@@ -1,16 +1,9 @@
 import UIKit
 
-/// First run, in the desktop's steps: make it yours (a look and a new-chat
-/// wallpaper), sync (log in), connect GitHub, your agents (Settings →
-/// Providers itself, with its device switcher), then notifications — the
-/// phone's own — and "You're all set". The first two run signed out from the
-/// welcome page; the rest pick up after logging in. Everything can be
-/// changed later in Settings.
 final class OnboardingViewController: UIViewController {
     enum Step: Int, CaseIterable {
         case appearance, sync, github, agents, notifications, done
 
-        /// "2 of 5" (Done has no number).
         var number: Int? { self == .done ? nil : rawValue + 1 }
         static let total = 5
 
@@ -32,7 +25,6 @@ final class OnboardingViewController: UIViewController {
     private var loginError: String?
     private var cloudToken: AnyObject?
     private var wallpaperObserver: NSObjectProtocol?
-    /// Called when the flow ends; `startSession` asks for the new-session page.
     var onFinish: ((_ startSession: Bool) -> Void)?
 
     private let wallpaper = WallpaperView()
@@ -68,22 +60,14 @@ final class OnboardingViewController: UIViewController {
 
     @MainActor private var cloud: CloudStore { app.cloud }
 
-    /// The edge has answered that this account has no Cloud: its steps
-    /// (GitHub) and lines (Cloud agents) are left out. Unknown counts as
-    /// offered until the status arrives.
     @MainActor private var cloudWithheld: Bool { cloud.info != nil && !cloud.available }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = Palette.background
-        // The new-chat wallpaper behind every step, so picking one shows it.
         wallpaper.frame = view.bounds
         wallpaper.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(wallpaper)
-        // The page runs edge to edge on a phone, so it can't sit in a clear
-        // patch of the wallpaper as the desktop's column does: blur it to its
-        // colours instead, so text over it stays legible. The appearance step
-        // previews it sharp.
         wallpaper.softened = true
         progress.axis = .horizontal
         progress.spacing = 4
@@ -124,13 +108,9 @@ final class OnboardingViewController: UIViewController {
         render(animated: false)
     }
 
-    // MARK: Pages
-
-    /// Re-reads live state into the page in place (sign-ins, GitHub).
     private var refresher: (() -> Void)?
 
     private func refresh() {
-        // The status arrived while on a Cloud-only step: move past it.
         if step == .github, cloudWithheld { return go(.agents) }
         refresher?()
         renderFooter()
@@ -185,7 +165,6 @@ final class OnboardingViewController: UIViewController {
         }
     }
 
-    /// The desktop's progress: a short bar per step, then "2 of 5".
     private func renderProgress() {
         progress.arrangedSubviews.forEach { $0.removeFromSuperview() }
         guard let number = step.number else {
@@ -209,7 +188,6 @@ final class OnboardingViewController: UIViewController {
         progress.setCustomSpacing(10, after: progress.arrangedSubviews[Step.total - 1])
     }
 
-    /// Back on the left; Skip and the way forward on the right.
     private func renderFooter() {
         footer.arrangedSubviews.forEach { $0.removeFromSuperview() }
         guard step != .done else {
@@ -221,7 +199,6 @@ final class OnboardingViewController: UIViewController {
             if previous == .github, cloudWithheld { previous = .sync }
             footer.addArrangedSubview(ghost("Back") { [weak self] in self?.go(previous) })
         } else if !app.isSignedIn {
-            // Back to the welcome page.
             footer.addArrangedSubview(ghost("Back") { [weak self] in self?.dismiss(animated: true) })
         }
         footer.addArrangedSubview(UIView())
@@ -357,8 +334,6 @@ final class OnboardingViewController: UIViewController {
         return stack([header, CloudCard(rows: [row])])
     }
 
-    /// Settings → Providers itself under the heading: its device switcher,
-    /// switches and accounts.
     private func agentsPage() -> UIView {
         let header = heading("Your agents", "Looking for coding agents…")
         let detail = header.arrangedSubviews.last as? UILabel
@@ -383,8 +358,6 @@ final class OnboardingViewController: UIViewController {
         let holder = UIView()
         header.translatesAutoresizingMaskIntoConstraints = false
         providers.view.translatesAutoresizingMaskIntoConstraints = false
-        // The page's own backdrop (the wallpaper) shows through, and the list
-        // fades out above the footer rather than stopping at a hard edge.
         providers.view.backgroundColor = .clear
         let list = FadingBottomView()
         list.translatesAutoresizingMaskIntoConstraints = false
@@ -396,7 +369,6 @@ final class OnboardingViewController: UIViewController {
             header.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
             header.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
             list.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 4),
-            // The list's inset-grouped margins line up with the page's.
             list.leadingAnchor.constraint(equalTo: holder.leadingAnchor, constant: -20),
             list.trailingAnchor.constraint(equalTo: holder.trailingAnchor, constant: 20),
             list.bottomAnchor.constraint(equalTo: holder.bottomAnchor),
@@ -500,8 +472,6 @@ final class OnboardingViewController: UIViewController {
         return column
     }
 
-    // MARK: Pieces
-
     private func heading(_ title: String, _ detail: String) -> UIStackView {
         let t = UILabel()
         t.text = title
@@ -519,7 +489,6 @@ final class OnboardingViewController: UIViewController {
         return s
     }
 
-    /// A small muted label over its control.
     private func group(_ title: String, _ content: UIView) -> UIView {
         let label = UILabel()
         label.text = title
@@ -602,7 +571,6 @@ final class OnboardingViewController: UIViewController {
         return UIButton(configuration: c, primaryAction: UIAction { _ in action() })
     }
 
-    /// "Claude Code", "Claude Code and Codex", "A, B and C".
     static func join(_ names: [String]) -> String {
         switch names.count {
         case 0: return ""
@@ -611,8 +579,6 @@ final class OnboardingViewController: UIViewController {
         }
     }
 
-    // MARK: Actions
-
     private func logIn() {
         guard !loggingIn else { return }
         loggingIn = true
@@ -620,7 +586,6 @@ final class OnboardingViewController: UIViewController {
         renderFooter()
         Task { @MainActor in
             let error = await self.workos.run(app: self.app, from: self)
-            // Signed in, the shell takes over and this page goes with it.
             self.loggingIn = false
             self.loginError = error
             if self.view.window != nil { self.render(animated: false) }
@@ -638,8 +603,6 @@ final class OnboardingViewController: UIViewController {
     }
 }
 
-/// The wallpaper as a new chat shows it — effect and all — since the page
-/// behind onboarding only shows it blurred.
 private final class WallpaperPreview: UIView {
     private let imageView = UIImageView()
     private var observer: NSObjectProtocol?
@@ -672,7 +635,6 @@ private final class WallpaperPreview: UIView {
     }
 }
 
-/// Fades its content out over the bottom edge.
 private final class FadingBottomView: UIView {
     private let fade = CAGradientLayer()
 

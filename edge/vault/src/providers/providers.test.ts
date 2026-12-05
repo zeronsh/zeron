@@ -329,7 +329,6 @@ describe("claude", () => {
     );
     expect(parsed).toEqual({ ok: true, secret: oauth() });
     if (parsed.ok) expect(claudeAdapter.account(parsed.secret)).toBe("max");
-    // A label that is not a plain word is dropped, never echoed.
     const odd = parseClaudeUpload(
       { claudeAiOauth: { accessToken: "a", refreshToken: "r", expiresAt: NOW + HOUR, subscriptionType: "sk-ant-oat01 secret" } },
       NOW

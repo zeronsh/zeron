@@ -1,17 +1,3 @@
--- Picking the model an agent runs, as Zeron's compact picker does
--- (crates/ui/src/pickers.rs, render_harness_model_popover and
--- pickers/compact.rs): it opens folded on the chosen model, its options
--- (Devin Fusion's lead and sidekick, each a row opening its choices beside
--- the panel) under it, then its reasoning (an EffortSlider, its fill in
--- ASCII, Fast mode's bolt in its header). A press on the model opens the
--- list out: a tab for each agent along the top (its mark; the tab shown
--- wears an accent bar on the rule), a search scoped to the tab, the tab's
--- models. Devin Fusion's options (Lead, Sidekick) are rows like any
--- model's, under it once it's chosen: no card beside its row.
--- A dropdown underneath: its trigger, keys, search, list and panel.
---
--- `ModelPicker { model = state, effort = state, options = state, harnesses = { … }, models = { … } }`
-
 local control = require("@self/control")
 local Dropdown = require("@self/dropdown")
 local Mark = require("@self/mark")
@@ -23,60 +9,63 @@ local icon_button = require("@self/icon_button")
 local IconButton = icon_button.IconButton
 local Menu = require("@self/menu")
 local FadeText = require("@self/fade_text")
+local Tooltip = require("@self/tooltip")
+local PrivateText = require("@self/private_text")
+local context_usage = require("@self/context_usage")
 local locale = require("@self/locale")
 
--- An agent: a tab of its own.
--- (`icon`: an agent from the ACP registry's one-ink SVG, in its mark's
--- place.)
-export type Harness = { id: string, label: string, mark: Mark.Name, icon: string? }
--- One of a model option's choices.
+export type Harness = { id: string, label: string, mark: Mark.Name, icon: string?, auto: boolean? }
 export type Choice = { id: string, label: string }
--- An option of a model (Devin Fusion's lead and sidekick): its choices and
--- the one it starts on (by id).
 export type Option = { id: string, label: string, default: string, choices: { Choice } }
--- A model: its agent, its reasoning levels (low to high) and the one it
--- starts on, whether it offers Fast mode, and its other options.
+export type Provider = { id: string, name: string }
 export type Model = {
 	value: string,
 	label: string,
 	harness: string,
+	provider: Provider?,
 	efforts: { EffortSlider.Level }?,
 	effort: string?,
 	fast: boolean?,
 	options: { Option }?,
+	default: boolean?,
 }
+export type Account = {
+	id: string,
+	email: string,
+	plan: string?,
+	used: number?,
+	detail: string,
+	active: boolean,
+	can_switch: boolean,
+}
+export type AccountGroup = { name: string, add: string?, on_add: (() -> ())? }
 export type Props = {
+	accounts: ((harness: string, model: string, provider: string?) -> { Account }?)?,
+	account_group: ((harness: string, provider: string?) -> AccountGroup?)?,
+	on_account: ((harness: string, id: string) -> ())?,
+	on_accounts_open: (() -> ())?,
 	model: State<string?>,
 	effort: State<string?>,
 	fast: State<boolean>?,
-	-- The choices made of the model's options (option id to choice id; one
-	-- left out is at its default), changed as they're picked.
 	options: State<{ [string]: string }>?,
-	-- The agents and their models: lists, or states or functions of them
-	-- (a catalog that arrives or changes, followed in place: the tabs and
-	-- rows come and go, the picker stays).
+	loading: (() -> boolean)?,
+	model_label: (() -> string?)?,
+	default_model: (() -> string?)?,
 	harnesses: { Harness } | State<{ Harness }> | () -> { Harness },
 	models: { Model } | State<{ Model }> | () -> { Model },
 	tone: Dropdown.Tone?,
 	label: string?,
 	placement: { side: string?, align: string?, offset: number? }?,
-	-- The panel read bottom up (opening above its trigger).
 	bottom_up: boolean?,
-	-- The models starred (by value), kept across launches unless given.
 	favorites: State<{ [string]: boolean }>?,
-	-- Bumped, it opens (a shortcut to it; Dropdown's `open_with`).
 	open_with: State<number>?,
-	-- Set to whether it is open (Dropdown's `showing`).
 	showing: State<boolean>?,
+	fold: (() -> number)?,
 }
 
--- Devin Fusion's lead (what runs), listed first among its options.
 local LEAD = "lead"
--- A choice list's width.
 local CHOICES_W = 232
 
--- A model's options, in order: the lead first (Zeron's `card_order`),
--- then the rest as the agent lists them.
 local function ordered(m: Model): { Option }
 	local out: { Option } = {}
 	for _, o in m.options or {} do
@@ -91,15 +80,10 @@ local function ordered(m: Model): { Option }
 	end
 	return out
 end
--- The starred tab's id (no agent's).
 local STARRED = "*starred"
 
--- The models starred (by value), kept across launches: one set every
--- picker shares (a star given in one shows in the rest), unless a picker
--- is given its own.
 local FAVORITES = ui.persist("model_favorites", {} :: { [string]: boolean })
 
--- A list, however it was given.
 local function read(given: any): any
 	if type(given) == "function" then
 		local call: () -> any = given
@@ -129,14 +113,57 @@ return ui.component(function(props: Props): Node
 		end
 		return out
 	end)
-	local function current(): Model?
-		return by_id:get()[props.model:get() or ""]
+	local function shown_id(): string?
+		local v = props.model:get()
+		if v == nil and props.default_model then
+			return props.default_model()
+		end
+		return v
 	end
-	-- Read bottom up (the tabs by the trigger, the list over them): see
-	-- Dropdown's `bottom_up`.
+	local function current(): Model?
+		return by_id:get()[shown_id() or ""]
+	end
+	local function chosen_agent(): Harness?
+		local m = current()
+		local id = if m then m.harness else string.match(shown_id() or "", "^([^/]+)/")
+		return if id then agents:get()[id] else nil
+	end
+	local function own_effort(m: Model): string?
+		if not m.efforts or #m.efforts == 0 then
+			return nil
+		end
+		return m.effort or m.efforts[math.ceil(#m.efforts / 2)].value
+	end
+	local function shown_effort(): string?
+		local e = props.effort:get()
+		if e == nil then
+			local m = current()
+			return if m then own_effort(m) else nil
+		end
+		return e
+	end
+	local shown_model = ui.use_state(shown_id())
+	local shown_level = ui.use_state(shown_effort())
+	ui.effect(function()
+		local v = shown_id()
+		if shown_model:peek() ~= v then
+			shown_model:set(v)
+		end
+	end)
+	ui.effect(function()
+		local e = shown_effort()
+		if shown_level:peek() ~= e then
+			shown_level:set(e)
+		end
+	end)
+	local function named(): string?
+		if current() ~= nil or not props.model_label then
+			return nil
+		end
+		local said = props.model_label()
+		return if said and said ~= "" then said else nil
+	end
 	local bottom_up = props.bottom_up == true
-	-- The choice made of a model's option: the pick, or the option's own
-	-- start (a pick the option doesn't offer reads as that too).
 	local function chosen(opt: Option): Choice
 		local picks = if props.options then props.options:get() else {}
 		local id = picks[opt.id] or opt.default
@@ -147,8 +174,6 @@ return ui.component(function(props: Props): Node
 		end
 		return opt.choices[1] or { id = opt.default, label = "" }
 	end
-	-- A choice picked: kept by option id; the option's own start is no pick
-	-- (Zeron leaves a default out of the chat's options).
 	local function pick(opt: Option, choice: string)
 		if not props.options then
 			return
@@ -166,24 +191,17 @@ return ui.component(function(props: Props): Node
 		now[value] = if now[value] then nil else true
 		favorites:set(now)
 	end
-	-- The tab shown: the one picked since the panel opened, else the chosen
-	-- model's agent.
 	local tab = ui.use_state(nil :: string?)
-	-- Opened out (the tabs, the search, every model) or folded to the chosen
-	-- model over its reasoning: it opens folded, opens out around the chosen
-	-- model on a click, and folds back around the pick (or on Escape).
 	local expanded = ui.use_state(false)
 	local function viewed(): string
 		local t = tab:get()
 		if t then
 			return t
 		end
-		local m = current()
-		if m then
-			return m.harness
+		local agent = chosen_agent()
+		if agent then
+			return agent.id
 		end
-		-- No model chosen: the first agent's tab; with none (a catalog
-		-- still coming), the starred one.
 		local first = harness_list()[1]
 		return if first then first.id else STARRED
 	end
@@ -192,10 +210,9 @@ return ui.component(function(props: Props): Node
 		return if m and m.efforts then m.efforts else {}
 	end
 
-	-- A model moved to keeps the effort when it has it, else takes its own.
 	ui.effect(function()
 		local m = current()
-		if not m or not m.efforts or #m.efforts == 0 then
+		if not m or not m.efforts or #m.efforts == 0 or props.model:get() == nil then
 			return
 		end
 		local e = props.effort:peek()
@@ -204,14 +221,14 @@ return ui.component(function(props: Props): Node
 				return
 			end
 		end
-		props.effort:set(m.effort or m.efforts[math.ceil(#m.efforts / 2)].value)
+		props.effort:set(own_effort(m))
 	end)
 
-	-- The models as the dropdown's items, each in its agent's mark.
 	local items = ui.computed(function(): { Dropdown.Item }
 		local out: { Dropdown.Item } = {}
 		local by_agent = agents:get()
-		for _, m in read(props.models) :: { Model } do
+		local models = read(props.models) :: { Model }
+		for _, m in models do
 			local agent = by_agent[m.harness]
 			table.insert(out, {
 				value = m.value,
@@ -219,14 +236,13 @@ return ui.component(function(props: Props): Node
 				mark = if agent then agent.mark else nil,
 				svg = if agent then agent.icon else nil,
 				svg_seed = m.harness,
+				hint = if m.provider then m.provider.name else nil,
+				hint_when_found = nil,
 			})
 		end
 		return out
 	end)
 
-	-- The tabs: the starred models, then an agent's mark each; the shown
-	-- one bright, with its bar on the rule below.
-	-- The corner of what sits against the panel's edge.
 	local corner = control.nest("$radius.lg", 1, "$space.1")
 	local function tab_of(id: string, label: Label, glyph: Node): Node
 		local shown = function(): boolean
@@ -241,7 +257,6 @@ return ui.component(function(props: Props): Node
 			relative = true,
 			items = "center",
 			justify = "center",
-			-- A button's corner, as the icon buttons beside it.
 			rounded = "$zeron.icon_button.radius",
 			bg = "#00000000",
 			color = function()
@@ -259,8 +274,6 @@ return ui.component(function(props: Props): Node
 					absolute = true,
 					left = 8,
 					right = 8,
-					-- On the rule between the tabs and the list: under
-					-- them, or over them when the panel reads bottom up.
 					top = if bottom_up then -4 else nil,
 					bottom = if bottom_up then nil else -4,
 					h = 2,
@@ -280,7 +293,6 @@ return ui.component(function(props: Props): Node
 			size = 16,
 		}
 	)
-	-- An agent's tab each, following the agents as they come and go.
 	local agent_tabs = ui.each(ui.computed(harness_list), function(h: Harness): Node
 		return tab_of(h.id, h.label, AgentMark { label = h.label, seed = h.id, mark = if h.icon then nil else h.mark, icon = h.icon, size = 16, bare = true })
 	end, {
@@ -289,20 +301,15 @@ return ui.component(function(props: Props): Node
 		end,
 	})
 
-	-- A row's star: shown under the pointer (or the keys), and always on a
-	-- starred model; a click stars it or takes the star off.
 	local function star(item: Dropdown.Item, lit: () -> boolean): Node
 		local button: icon_button.Props = {
-			-- (Followed as it's starred and unstarred.)
 			label = function(): string
 				return locale.s(if starred(item.value) then "ds.model_picker.unstar" else "ds.model_picker.star")
 			end,
-			-- (No tooltip: the row's own star says it.)
 			tooltip = false,
 			size = "sm",
 			tone = "quiet",
 			self = "center",
-			-- Starred, the full ink.
 			color = function()
 				return if starred(item.value) then "$text.primary" else "$text.tertiary"
 			end,
@@ -318,9 +325,6 @@ return ui.component(function(props: Props): Node
 		end, IconButton(button))
 	end
 
-	-- Fast mode as Zeron's picker shows it beside the reasoning: a bare
-	-- bolt (a plate only under the pointer), filling as it turns on, the
-	-- glyph's colour the state.
 	local fast = props.fast
 	local function bolt(): Node?
 		if not fast then
@@ -335,7 +339,6 @@ return ui.component(function(props: Props): Node
 			checked = on,
 			size = "lg",
 			tone = "quiet",
-			-- On, the accent.
 			color = function()
 				return if on:get() then "$accent" else "$text.tertiary"
 			end,
@@ -354,11 +357,6 @@ return ui.component(function(props: Props): Node
 		}
 	end
 
-	-- An option's row (Zeron's setting row): its name, the choice made
-	-- (quiet) and a chevron, opening its choices beside the panel as the
-	-- composer's Where rows do: a dropdown whose trigger is the row, the
-	-- chosen one in the selected state, the option's start tagged. `before`
-	-- runs ahead of a pick (a card's: picking its model first).
 	local function option_row(opt: Option, before: (() -> ())?): Node
 		local value = ui.use_state(chosen(opt).id :: string?)
 		ui.effect(function()
@@ -377,8 +375,6 @@ return ui.component(function(props: Props): Node
 			label = opt.label,
 			search = false,
 			width = CHOICES_W,
-			-- Close beside the panel, as a submenu sits: 2 from its edge (the
-			-- row it opens from sits 5 inside it, its inset and border).
 			placement = { side = "right", align = "start", offset = 7 },
 			on_choose = function(c: string)
 				if before then
@@ -394,7 +390,6 @@ return ui.component(function(props: Props): Node
 					end,
 					on_click = menu.toggle,
 					ui.text { opt.label, text_size = "$font.size.md", color = "$text.primary", grow = 1 },
-					-- The choice, quiet, held to a width (fading past it).
 					FadeText {
 						function(): string
 							return chosen(opt).label
@@ -411,8 +406,191 @@ return ui.component(function(props: Props): Node
 		}
 	end
 
-	-- Fast mode's switch row (a model with Fast mode and no reasoning has
-	-- it under its options; a card has it last).
+	local function provider_of(m: Model?): string?
+		return if m and m.provider then m.provider.id else nil
+	end
+	local function accounts(): { Account }
+		local m = current()
+		return (if m and props.accounts then props.accounts(m.harness, m.value, provider_of(m)) else nil) or {}
+	end
+	local function group(): AccountGroup?
+		local m = current()
+		return if m and props.account_group then props.account_group(m.harness, provider_of(m)) else nil
+	end
+	local function has_account_row(): boolean
+		if #accounts() > 0 then
+			return true
+		end
+		local g = group()
+		return g ~= nil and g.add ~= nil
+	end
+	local function account_label(): string
+		local g = group()
+		return if g then locale.s("ds.model_picker.account_of", { name = g.name }) else locale.s("ds.model_picker.account")
+	end
+	local function account_by_id(id: string?): Account?
+		for _, a in accounts() do
+			if a.id == id then
+				return a
+			end
+		end
+		return nil
+	end
+	local function in_use(): Account?
+		for _, a in accounts() do
+			if a.active then
+				return a
+			end
+		end
+		return nil
+	end
+	local function used(a: Account?): number
+		return if a and a.used then a.used else 0
+	end
+	local function percent(f: number): string
+		return locale.s("ds.composer.context.percent", { n = math.floor(f * 100 + 0.5) })
+	end
+
+	local function account_row(): Node
+		local value = ui.use_state(nil :: string?)
+		local function sync()
+			local a = in_use()
+			value:set(if a then a.id else nil)
+		end
+		ui.effect(sync)
+		return Dropdown {
+			value = value,
+			items = function(): { Dropdown.Item }
+				local out: { Dropdown.Item } = {}
+				for _, a in accounts() do
+					local words = { a.plan or "", a.detail }
+					table.insert(out, {
+						value = a.id,
+						label = a.email,
+						private = true,
+						disabled = not a.active and not a.can_switch,
+						description = if words[1] ~= "" and words[2] ~= ""
+							then `{words[1]} · {words[2]}`
+							else words[1] .. words[2],
+					})
+				end
+				return out
+			end,
+			label = account_label,
+			search = false,
+			width = 300,
+			placement = { side = "right", align = "start", offset = 7 },
+			on_open = sync,
+			actions = {
+				{
+					label = function(): string
+						local g = group()
+						return if g and g.add then g.add else ""
+					end,
+					icon = "plus",
+					shown = function(): boolean
+						local g = group()
+						return g ~= nil and g.add ~= nil and g.on_add ~= nil
+					end,
+					on_click = function()
+						local g = group()
+						if g and g.on_add then
+							g.on_add()
+						end
+					end,
+				},
+			},
+			trailing_item = function(item: Dropdown.Item): Node?
+				return ui.show(function(): boolean
+					local a = account_by_id(item.value)
+					return a ~= nil and a.used ~= nil
+				end, ui.div {
+					self = "center",
+					shrink = 0,
+					context_usage.Ring {
+						ink = context_usage.usage_ink,
+						fraction = function(): number
+							return used(account_by_id(item.value))
+						end,
+					},
+				})
+			end,
+			on_choose = function(id: string)
+				local m = current()
+				if m and props.on_account then
+					props.on_account(m.harness, id)
+				end
+			end,
+			trigger = function(menu: Dropdown.Menu): Node
+				local row: ContainerProps = {
+					id = "model-picker-account",
+					label = account_label,
+					bg = function()
+						return if menu.open:get() then "$hover" else "#00000000"
+					end,
+					on_click = menu.toggle,
+					ui.text { account_label, text_size = "$font.size.md", color = "$text.primary", grow = 1, min_w = 0, truncate = true },
+					ui.show(function(): boolean
+						return in_use() == nil
+					end, ui.text { locale.t("ds.model_picker.no_account"), shrink = 0, text_size = "$font.size.md", color = "$text.tertiary" }),
+					PrivateText {
+						function(): string
+							local a = in_use()
+							return if a then a.email else ""
+						end,
+						reveal = false,
+						truncate = true,
+						text_size = "$font.size.md",
+						color = "$text.tertiary",
+						max_w = 128,
+						shrink = 1,
+					},
+					ui.show(function(): boolean
+						local a = in_use()
+						return a ~= nil and a.used ~= nil
+					end, ui.text {
+						function(): string
+							return percent(used(in_use()))
+						end,
+						tabular = true,
+						shrink = 0,
+						text_size = "$font.size.md",
+						color = function(): string
+							local f = used(in_use())
+							return if f >= 0.8 then context_usage.usage_ink(f) else "$text.tertiary"
+						end,
+					}),
+					Menu.chevron(),
+				}
+				Menu.look(row)
+				return ui.row(row)
+			end,
+		}
+	end
+
+	local function usage_ring(): Node
+		return ui.show(function(): boolean
+			local a = in_use()
+			return a ~= nil and a.used ~= nil and (props.fold == nil or props.fold() < 2)
+		end, ui.div {
+			id = "model-picker-usage",
+			self = "center",
+			shrink = 0,
+			tooltip = Tooltip {
+				function(): string
+					local a = in_use()
+					return if a then a.detail else ""
+				end,
+			},
+			context_usage.Ring {
+				ink = context_usage.usage_ink,
+				fraction = function(): number
+					return used(in_use())
+				end,
+			},
+		})
+	end
+
 	local function fast_row(before: (() -> ())?): Node?
 		if not fast then
 			return nil
@@ -440,13 +618,6 @@ return ui.component(function(props: Props): Node
 		return ui.row(row)
 	end
 
-	-- Under the list, Zeron's tray: the chosen model's options (each a row),
-	-- then its reasoning (Fast mode's bolt in its header); a model with Fast
-	-- mode and no reasoning has its switch row. One slider while the model
-	-- has levels, following the model as it changes (its levels, its bolt),
-	-- so moving between models moves its thumb rather than making it again.
-	-- The rows follow the model too, each keyed by its model and option: a
-	-- model's own rows come and go with it.
 	local function has_fast(): boolean
 		local m = current()
 		return m ~= nil and m.fast == true
@@ -462,26 +633,36 @@ return ui.component(function(props: Props): Node
 		return out
 	end)
 	local foot: { Node } = {
-		ui.each(owned, function(it: Owned): Node
-			return option_row(it.option)
-		end, {
-			key = function(it: Owned): string
-				return `{it.model.value}/{it.option.id}`
+		ui.show(has_account_row, account_row()),
+		ui.show(
+			function(): boolean
+				return #owned:get() > 0
 			end,
-			w_full = true,
-			gap = "$zeron.list.gap",
-		}),
+			ui.column {
+				w_full = true,
+				ui.each(owned, function(it: Owned): Node
+					return option_row(it.option)
+				end, {
+					key = function(it: Owned): string
+						return `{it.model.value}/{it.option.id}`
+					end,
+					w_full = true,
+					gap = "$zeron.list.gap",
+				}),
+			}
+		),
 		ui.show(
 			function(): boolean
 				return #levels() > 0
 			end,
 			ui.div {
 				w_full = true,
-				-- The groove as wide as a row's wash above it (the foot's own
-				-- inset); room above and below.
 				py = "$space.1",
 				EffortSlider {
-					value = props.effort,
+					value = shown_level,
+					on_change = function(v: string)
+						props.effort:set(v)
+					end,
 					levels = levels,
 					title = locale.t("ds.model_picker.reasoning"),
 					accessory = if accessory then ui.show(has_fast, accessory) else nil,
@@ -501,12 +682,23 @@ return ui.component(function(props: Props): Node
 	end
 
 	return Dropdown {
-		value = props.model,
+		fold = props.fold,
+		loading = if props.loading
+			then function(): boolean
+				return (props.loading :: () -> boolean)() and current() == nil and named() == nil
+			end
+			else nil,
+		say = named,
+		say_mark = function(): Mark.Name?
+			local agent = chosen_agent()
+			return if agent and not agent.icon then agent.mark else nil
+		end,
+		value = shown_model,
 		items = items :: any,
 		tone = props.tone or "chip",
 		mark = true,
 		detail = function(): string
-			local e = props.effort:get()
+			local e = shown_effort()
 			for _, l in levels() do
 				if l.value == e then
 					return l.label
@@ -514,7 +706,8 @@ return ui.component(function(props: Props): Node
 			end
 			return ""
 		end,
-		-- (Dropdown hands its label on, as the trigger's name.)
+		trail = usage_ring(),
+		roll_in_panel = true,
 		label = props.label or locale.t("ds.model_picker.model") :: any,
 		search = function(): string
 			if viewed() == STARRED then
@@ -531,8 +724,6 @@ return ui.component(function(props: Props): Node
 			return m ~= nil and m.harness == viewed()
 		end,
 		trailing_item = star,
-		-- Starred and nothing starred: how to star one. A search that finds
-		-- nothing: what it looked for, and where.
 		empty = function(q: string): Dropdown.Empty
 			local agent = agents:get()[viewed()]
 			if q == "" then
@@ -553,21 +744,23 @@ return ui.component(function(props: Props): Node
 		on_open = function()
 			tab:set(nil)
 			expanded:set(false)
+			if props.on_accounts_open then
+				props.on_accounts_open()
+			end
 		end,
 		expanded = function(): boolean
-			return expanded:get()
+			return expanded:get() or current() == nil
 		end,
 		on_expand = function()
 			expanded:set(true)
 		end,
 		keep_open = true,
-		on_choose = function()
+		on_choose = function(v: string)
+			props.model:set(v)
 			expanded:set(false)
 			tab:set(nil)
 		end,
 		on_escape = function(): boolean
-			-- Opened out, Escape folds it back (onto the chosen model, its
-			-- agent's tab, as a pick folds it); folded, it closes.
 			if expanded:peek() then
 				ui.batch(function()
 					expanded:set(false)
@@ -580,11 +773,7 @@ return ui.component(function(props: Props): Node
 		width = 300,
 		open_with = props.open_with,
 		showing = props.showing,
-		-- The tabs scroll across when there are more than fit, each edge
-		-- fading only where more runs past it. (36 tall, 4 into the head's
-		-- inset by the list: the shown tab's bar meets the rule.)
 		head = ui.scroll_x {
-			-- Its tabs and buttons sit in the panel's corner: concentric with it.
 			theme = { zeron = { icon_button = { radius = corner } } },
 			w_full = true,
 			h = 36,
@@ -592,26 +781,25 @@ return ui.component(function(props: Props): Node
 			mb = if bottom_up then nil else ui.raw(-4, "the tab bar meets the rule"),
 			fade_x = { 20, 20 },
 			fade_overflow = true,
+			wheel_across = true,
 			ui.row {
 				h = 36,
 				gap = "$zeron.space.hair",
-				-- Its tabs to the side away from the list, so the bar (4 past
-				-- them, on the rule by the list) stays inside the strip's clip.
 				items = if bottom_up then "end" else "start",
 				starred_tab,
 				agent_tabs,
 			},
 		},
-		-- (The slider's groove in the panel's foot corners, its fill 2 inside.)
 		extra = ui.column {
 			w_full = true,
+			gap = "$zeron.list.gap",
 			theme = { radius = { md = corner, sm = control.nest(corner, "$zeron.space.hair") } },
 			table.unpack(foot),
 		},
 		extra_when = function(): boolean
 			local m = current()
 			return m ~= nil
-				and ((m.efforts ~= nil and #m.efforts > 0) or (m.fast == true and fast ~= nil) or #ordered(m) > 0)
+				and ((m.efforts ~= nil and #m.efforts > 0) or (m.fast == true and fast ~= nil) or #ordered(m) > 0 or has_account_row())
 		end,
 		placement = props.placement,
 		bottom_up = bottom_up,

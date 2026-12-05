@@ -1,9 +1,3 @@
-//! antigravity's localharness hands background-task wakeups to the model as
-//! `<SYSTEM_MESSAGE>\n[Message] timestamp=… sender=… priority=… content=…\n</SYSTEM_MESSAGE>`
-//! context. the acp bridge never forwards those steps, but the model sometimes
-//! parrots the whole block back as its own reply text (verified against
-//! agy_acp_server 1.1.1), which would otherwise land verbatim in the chat.
-
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use zeron_proto::AgentEvent;
@@ -12,13 +6,8 @@ use crate::HarnessError;
 
 const OPEN_TAG: &str = "<SYSTEM_MESSAGE>";
 const CLOSE_TAG: &str = "</SYSTEM_MESSAGE>";
-// only wakeup-shaped blocks are stripped, so a reply that merely mentions the
-// tag (e.g. explaining it inside backticks) streams through untouched.
 const WAKEUP_MARKER: &str = "[Message]";
 
-/// streaming stripper for one delta channel: blocks and their tags can be split
-/// across arbitrary chunk boundaries, so a possible tag prefix is held back
-/// until the next chunk decides it.
 #[derive(Default)]
 struct EchoStrip {
     pending: String,
@@ -62,8 +51,6 @@ impl EchoStrip {
         }
     }
 
-    /// an unterminated block is dropped: its content is the echoed wakeup, not
-    /// reply prose.
     fn finish(&mut self) -> String {
         let inside_block = std::mem::take(&mut self.inside_block);
         let pending = std::mem::take(&mut self.pending);
@@ -71,8 +58,6 @@ impl EchoStrip {
     }
 }
 
-/// length of the longest proper prefix of `tag` that `text` ends with. tags are
-/// ascii, so the split point is always a char boundary.
 fn partial_tag_suffix(text: &str, tag: &str) -> usize {
     (1..tag.len())
         .rev()
@@ -87,8 +72,6 @@ pub(crate) struct SystemMessageEchoFilter {
 }
 
 impl SystemMessageEchoFilter {
-    /// metadata and tool updates can interleave with chunks of the same
-    /// message, so only message boundaries reset the filters.
     pub(crate) fn apply(&mut self, event: AgentEvent) -> Vec<AgentEvent> {
         match event {
             AgentEvent::TextDelta { text } => text_delta(self.text.push(&text)),
@@ -266,6 +249,8 @@ mod tests {
                 is_error: false,
                 output: None,
                 diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
                 exit_code: None,
             },
         ];

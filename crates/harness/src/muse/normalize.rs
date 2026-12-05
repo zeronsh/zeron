@@ -1,46 +1,28 @@
-//! Muse view items → [`AgentEvent`]s.
-//!
-//! A turn's work arrives as items, each re-sent whole on `item/started`,
-//! `item/updated` and `item/completed` with a rising `revision`, plus
-//! `item/delta` appends to one field (`text`, `summary.<n>`, `output`).
-//! Text is emitted as the suffix past what was already sent, so a full
-//! re-send after deltas never duplicates. Items Zeron does not show:
-//! `userMessage` (the prompt itself), `reminderChild` (Muse's per-step
-//! housekeeping agents) and `compaction`.
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use zeron_proto::{AgentEvent, DoneStatus, TodoItem, TodoStatus, ToolCall, ToolDiff};
 
-/// Tools whose own item carries the work (subagents, the todo list, a
-/// question): their tool row would only duplicate it.
 const SHADOWED_TOOLS: &[&str] = &["subagent_spawn", "request_user_input"];
 
 #[derive(Default)]
 pub(super) struct Normalizer {
     revisions: HashMap<String, i64>,
     kinds: HashMap<String, String>,
-    /// What was emitted of each text-bearing item (message text or
-    /// reasoning summary), to emit only new suffixes.
     emitted: HashMap<String, String>,
-    /// Whether any assistant text went out this turn (later messages are
-    /// separated from it by a blank line).
     wrote_text: bool,
     last_message: Option<String>,
     announced: HashSet<String>,
     finished: HashSet<String>,
-    /// Subagents still running: background work the runtime holds.
     pub running_subagents: HashSet<String>,
 }
 
 impl Normalizer {
-    /// A new turn: item bookkeeping restarts, running subagents carry over.
     pub fn reset(&mut self) {
         let running = std::mem::take(&mut self.running_subagents);
         *self = Self::default();
         self.running_subagents = running;
     }
 
-    /// One `item/*` notification's item.
     pub fn item(&mut self, item: &Value) -> Vec<AgentEvent> {
         let id = string(item, "itemId");
         if id.is_empty() {
@@ -68,7 +50,6 @@ impl Normalizer {
         }
     }
 
-    /// One `item/delta`: `field` names what grows.
     pub fn delta(&mut self, params: &Value) -> Vec<AgentEvent> {
         let id = string(params, "itemId");
         let kind = self.kinds.get(id).map(String::as_str);
@@ -85,7 +66,6 @@ impl Normalizer {
         };
         let mut so_far = self.emitted.get(id).cloned().unwrap_or_default();
         if reasoning && field.starts_with("summary.") && !so_far.is_empty() {
-            // Summary parts are separate paragraphs; a new index starts one.
             let index: usize = field[8..].parse().unwrap_or(0);
             let parts = so_far.split("\n\n").count();
             if index >= parts {
@@ -99,7 +79,6 @@ impl Normalizer {
     fn text(&mut self, id: &str, text: &str, reasoning: bool) -> Vec<AgentEvent> {
         let previous = self.emitted.entry(id.into()).or_default();
         let Some(suffix) = text.strip_prefix(previous.as_str()) else {
-            // A rewrite, not a growth: what went out stands.
             return vec![];
         };
         if suffix.is_empty() {
@@ -128,8 +107,6 @@ impl Normalizer {
         }
         let args = arguments(item);
         let mut events = Vec::new();
-        // Arguments stream as model-authored JSON: announce once they parse,
-        // or at the latest when the call ends.
         if !self.announced.contains(id) && (args.is_some() || status != "inProgress") {
             self.announced.insert(id.into());
             let call = if string(item, "kind") == "userShell" {
@@ -159,15 +136,14 @@ impl Normalizer {
                     || item["exitCode"].as_i64().is_some_and(|c| c != 0),
                 output,
                 diff,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
                 exit_code: None,
             });
         }
         events
     }
 
-    /// A subagent is shown as its spawn chip, `Agent: <objective>`; its
-    /// result ends the chip. Muse runs it as a child session the host
-    /// cannot address, so its own transcript is not streamed.
     fn subagent(&mut self, id: &str, item: &Value) -> Vec<AgentEvent> {
         let status = string(item, "status");
         let mut events = Vec::new();
@@ -202,6 +178,8 @@ impl Normalizer {
                     is_error: status != "completed",
                     output,
                     diff: None,
+                    preview_paths: Vec::new(),
+                    image_payloads: Vec::new(),
                     exit_code: None,
                 });
             }
@@ -235,6 +213,8 @@ impl Normalizer {
                         .or_else(|| item["failureReason"].as_str())
                         .map(|text| cap(text, 16384)),
                     diff: None,
+                    preview_paths: Vec::new(),
+                    image_payloads: Vec::new(),
                     exit_code: None,
                 });
             }
@@ -243,7 +223,6 @@ impl Normalizer {
     }
 }
 
-/// How a `turn/completed` terminal reads: `(status, error)`.
 pub(super) fn terminal(params: &Value, interrupted: bool) -> (DoneStatus, Option<String>) {
     let reason = params["error"]["message"]
         .as_str()
@@ -344,7 +323,6 @@ fn tool_call(tool: &str, args: &Value) -> ToolCall {
             input: Some(args.clone()),
         },
         name => match name.split_once("__") {
-            // MCP tools arrive as `<server>__<tool>`.
             Some((server, tool)) if !server.is_empty() && !tool.is_empty() => ToolCall::Mcp {
                 server: server.into(),
                 tool: tool.into(),
@@ -418,7 +396,6 @@ mod tests {
         let events = n.delta(&json!({"itemId":"m","field":"text","delta":"Hel"}));
         assert!(matches!(&events[..], [AgentEvent::TextDelta { text }] if text == "Hel"));
         n.delta(&json!({"itemId":"m","field":"text","delta":"lo"}));
-        // The completed re-send adds only what deltas did not carry.
         let events = n.item(&item(
             "m",
             "agentMessage",
@@ -427,7 +404,6 @@ mod tests {
             json!({"text":"Hello!"}),
         ));
         assert!(matches!(&events[..], [AgentEvent::TextDelta { text }] if text == "!"));
-        // A stale revision is ignored.
         assert!(
             n.item(&item(
                 "m",
@@ -438,7 +414,6 @@ mod tests {
             ))
             .is_empty()
         );
-        // A second message is its own paragraph.
         let events = n.item(&item(
             "m2",
             "agentMessage",
@@ -493,7 +468,6 @@ mod tests {
             matches!(&done[..], [AgentEvent::ToolResult { id, is_error: false, output: Some(o), .. }]
             if id == "t" && o == "ok")
         );
-        // A failed edit reports its reason, and no diff.
         let edit = r#"{"file_path":"a.rs","old_string":"a","new_string":"b"}"#;
         n.item(&item(
             "e",
@@ -513,7 +487,6 @@ mod tests {
             matches!(&failed[..], [AgentEvent::ToolResult { is_error: true, output: Some(o), diff: None, .. }]
             if o == "denied")
         );
-        // A completed edit carries its diff.
         n.item(&item(
             "e2",
             "toolCall",
@@ -536,7 +509,6 @@ mod tests {
     #[test]
     fn subagents_are_spawn_chips_and_background_work() {
         let mut n = Normalizer::default();
-        // The spawn tool's own row is shadowed by the subagent item.
         assert!(
             n.item(&item(
                 "s",

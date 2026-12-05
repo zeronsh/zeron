@@ -1,21 +1,8 @@
-//! Live mode: the edge transports behind [`crate::Client`].
-//!
-//! - registry: `RegistryClient` over the shared [`zeron_doc::RegistryDoc`]
-//!   (WS + HTTPS pull/push), persisted in the docs store, presence beats,
-//!   sidebar-pin reconciliation once synced;
-//! - rooms ([`room`]): one chat2 `ChatClient` per open session;
-//! - relay ([`relay`]): host RPCs over the device room (`LinkCache`),
-//!   chunked uploads / attachment reads, PR-status watches;
-//! - escorts ([`escort`]): `pending://` attachment bytes pushed to the host.
-//!
-//! Every loop here retries forever with bounded backoff that event wakes
-//! (system resume, any successful dial, OS path restored, token change) cut
-//! short — the legacy client's one-shot chat join left chats dark until a
-//! relaunch.
-
 pub(crate) mod delivery;
 pub(crate) mod direct;
 pub(crate) mod escort;
+pub(crate) mod held;
+pub(crate) mod path_gate;
 pub(crate) mod relay;
 pub(crate) mod room;
 pub(crate) mod urls;
@@ -38,19 +25,12 @@ use crate::client::ClientInner;
 use crate::error::{ClientError, Result};
 use crate::{lock, now_ms};
 
-/// First-join retry curve (engine workspace_host JOIN_RETRY_*).
 pub(crate) const JOIN_RETRY_BASE: Duration = Duration::from_millis(500);
 pub(crate) const JOIN_RETRY_CAP: Duration = Duration::from_secs(16);
-/// This device's presence beat cadence.
 const PRESENCE_INTERVAL: Duration = Duration::from_secs(15);
-/// Registry snapshot debounce.
 const REGISTRY_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
-/// While the OS says there is no path, backoffs park at least this long
-/// (any online event still cuts them short).
 const OFFLINE_PARK: Duration = Duration::from_secs(30);
 
-/// Sleep `wait` (jittered), cut short by wake/online events. `false` when
-/// cancelled.
 pub(crate) async fn wait_backoff(cancel: &CancellationToken, wait: Duration) -> bool {
     let mut wake = zeron_sync::wake::subscribe();
     let mut online = zeron_sync::wake::subscribe_online();
@@ -62,14 +42,17 @@ pub(crate) async fn wait_backoff(cancel: &CancellationToken, wait: Duration) -> 
         wait + jitter
     };
     tokio::select! {
+        _ = cancel.cancelled() => return false,
+        _ = tokio::time::sleep(wait) => {}
+        _ = wake.recv() => {}
+        _ = online.recv() => {}
+    }
+    tokio::select! {
         _ = cancel.cancelled() => false,
-        _ = tokio::time::sleep(wait) => true,
-        _ = wake.recv() => true,
-        _ = online.recv() => true,
+        _ = zeron_sync::wake::until_awake() => true,
     }
 }
 
-/// Fresh bearer for every dial/request, from the client's token provider.
 #[derive(Clone)]
 pub(crate) struct Bearer(pub(crate) Weak<ClientInner>);
 
@@ -121,12 +104,12 @@ impl UrlProvider for RegistryUrl {
     }
 }
 
-/// HTTPS pull (doubles as a presence beat) / push.
 struct RegistryHttp {
     bearer: Bearer,
     edge: String,
     org_id: String,
     device_id: String,
+    relay: bool,
 }
 
 fn http_err(err: reqwest::Error) -> SyncError {
@@ -136,7 +119,7 @@ fn http_err(err: reqwest::Error) -> SyncError {
 impl RegistryTransport for RegistryHttp {
     fn fetch(&self, since: u64) -> BoxFuture<'static, std::result::Result<String, SyncError>> {
         let bearer = self.bearer.clone();
-        let url = urls::registry_rows(&self.edge, &self.org_id, &self.device_id, since);
+        let url = urls::registry_rows(&self.edge, &self.org_id, &self.device_id, since, self.relay);
         Box::pin(async move {
             let token = bearer.get().await?;
             let response = crate::auth::http()
@@ -168,18 +151,24 @@ impl RegistryTransport for RegistryHttp {
                 .send()
                 .await
                 .map_err(http_err)?;
-            if !response.status().is_success() {
-                return Err(SyncError::Protocol(format!(
-                    "registry push http {}",
-                    response.status()
-                )));
+            let status = response.status();
+            if matches!(status.as_u16(), 400 | 413) {
+                // The room refused this batch; the body says why.
+                let body = response.text().await.unwrap_or_default();
+                return Err(SyncError::Refused(if body.is_empty() {
+                    format!("registry push http {status}")
+                } else {
+                    body
+                }));
+            }
+            if !status.is_success() {
+                return Err(SyncError::Protocol(format!("registry push http {status}")));
             }
             response.text().await.map_err(http_err)
         })
     }
 }
 
-/// Raw registry posture sampled by the connectivity recompute.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RegistryPosture {
     pub connected: bool,
@@ -192,7 +181,6 @@ pub(crate) struct LiveBackend {
     pub(crate) edge: String,
     pub(crate) store: Arc<DocsStore>,
     registry: Mutex<Option<RegistryClient>>,
-    /// First-join retry deadline while the registry has never joined.
     registry_retry_at: AtomicI64,
     registry_failure: Mutex<Option<String>>,
     registry_save: Arc<Notify>,
@@ -200,15 +188,14 @@ pub(crate) struct LiveBackend {
     registry_dirty: Arc<AtomicBool>,
     last_liveness_probe: AtomicI64,
     pub(crate) relay: relay::Relay,
-    /// Direct peer connections (terminals), started with the backend.
     pub(crate) direct: std::sync::OnceLock<Option<zeron_preview::viewer::ViewerPeers>>,
     pub(crate) escorts: escort::Escorts,
+    pub(crate) held: held::HeldSends,
     pub(crate) delivery_wake: Arc<Notify>,
     cancel: CancellationToken,
 }
 
 impl LiveBackend {
-    /// Open the docs store and restore the registry replica (instant, local).
     pub(crate) fn open(
         data_dir: &std::path::Path,
         device_id: &str,
@@ -233,6 +220,7 @@ impl LiveBackend {
             relay: relay::Relay::new(inner, &edge, bearer),
             direct: std::sync::OnceLock::new(),
             escorts: escort::Escorts::new(&inner.config.data_dir),
+            held: held::HeldSends::default(),
             delivery_wake: Arc::new(Notify::new()),
             edge,
             store,
@@ -251,19 +239,27 @@ impl LiveBackend {
         Bearer(Arc::downgrade(inner))
     }
 
-    /// Spawn the registry join/event loop, the presence beat, and the
-    /// registry saver.
     pub(crate) fn start(&self, inner: &Arc<ClientInner>) {
-        // Signaling first: pairing with a host can then start the moment a
-        // terminal wants it.
-        let _ = self.direct.set(direct::start(inner));
+        let path = inner.path_gate();
+        let weak = Arc::downgrade(inner);
+        let cancel = self.cancel.clone();
+        crate::runtime::shared().spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = path.ready() => {}
+            }
+            let Some(inner) = weak.upgrade() else { return };
+            if let Some(live) = inner.live() {
+                let _ = live.direct.set(direct::start(&inner));
+            }
+        });
         self.spawn_registry(inner);
         self.spawn_registry_saver(inner);
         self.escorts.respawn(inner);
+        self.held.resume(inner);
         delivery::start(inner, self.delivery_wake.clone(), self.cancel.clone());
     }
 
-    /// The direct peers, when they started.
     pub(crate) fn direct(&self) -> Option<&zeron_preview::viewer::ViewerPeers> {
         self.direct.get().and_then(Option::as_ref)
     }
@@ -304,12 +300,10 @@ impl LiveBackend {
         }
     }
 
-    /// Remote devices' live presence (within the registry's TTL).
     pub(crate) fn presence(&self) -> Option<HashMap<String, i64>> {
         lock(&self.registry).as_ref().map(RegistryClient::presence)
     }
 
-    /// Local registry write landed: push now, persist soon.
     pub(crate) fn registry_written(&self) {
         if let Some(client) = lock(&self.registry).as_ref() {
             client.nudge();
@@ -322,8 +316,6 @@ impl LiveBackend {
         self.registry_save.notify_one();
     }
 
-    /// Cheap edge reachability check (`GET /health`, 3s): a 200 un-parks
-    /// every backoff in the process at once (legacy `probeEdgeHealth`).
     pub(crate) fn probe_health(&self) {
         let url = urls::health(&self.edge);
         crate::runtime::shared().spawn(async move {
@@ -339,9 +331,6 @@ impl LiveBackend {
         });
     }
 
-    /// Deaf-socket guard (called from the 1 Hz tick): a connected registry
-    /// that hasn't PUSHED anything for a minute — while other devices beat
-    /// every 15s — gets a deadline-checked probe (≤ one per minute).
     pub(crate) fn check_registry_liveness(&self, peers_known: bool) {
         if !peers_known {
             return;
@@ -361,7 +350,6 @@ impl LiveBackend {
         }
     }
 
-    /// Foreground / network restored: probe the registry now.
     pub(crate) fn kick(&self) {
         if let Some(client) = lock(&self.registry).as_ref() {
             if client.stats().connected {
@@ -384,8 +372,6 @@ impl LiveBackend {
         }
     }
 
-    /// Serialize export and save, so a debounced older export cannot overwrite
-    /// a new chat row persisted before its first command.
     pub(crate) fn persist_registry(&self, inner: &ClientInner) -> Result<()> {
         let _gate = lock(&self.registry_save_gate);
         let bytes = inner.workspace.mutate(|doc| doc.to_bytes())?;
@@ -394,7 +380,6 @@ impl LiveBackend {
             .map_err(|err| ClientError::Storage(err.to_string()))
     }
 
-    /// Persist the registry now (backgrounding).
     pub(crate) fn flush_registry(&self, inner: &ClientInner) {
         self.flush_registry_now_with(Some(inner));
     }
@@ -406,7 +391,6 @@ impl LiveBackend {
         let dirty = self.registry_dirty.clone();
         crate::runtime::shared().spawn(async move {
             loop {
-                // Register before checking so a notify can't slip by.
                 let wait = wake.notified();
                 if !dirty.load(Ordering::Acquire) {
                     tokio::select! {
@@ -450,12 +434,18 @@ impl LiveBackend {
             edge: self.edge.clone(),
             org_id: inner.credentials.org_id().to_owned(),
             device_id: inner.config.device_id.clone(),
+            relay: inner.config.relay_layer,
         });
         let doc = inner.workspace.doc().clone();
         let device_id = inner.config.device_id.clone();
+        let path = inner.path_gate();
         crate::runtime::shared().spawn(async move {
             let mut backoff = JOIN_RETRY_BASE;
             let client = loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = path.ready() => {}
+                }
                 let attempt = RegistryClient::connect_via_transport(
                     provider.clone(),
                     doc.clone(),
@@ -505,7 +495,8 @@ impl LiveBackend {
                     _ = cancel.cancelled() => return,
                     _ = beat.tick() => {
                         let Some(inner) = weak.upgrade() else { return };
-                        if let Some(live) = inner.live()
+                        if inner.is_foreground()
+                            && let Some(live) = inner.live()
                             && let Some(client) = lock(&live.registry).as_ref()
                         {
                             client.set_presence(now_ms());
@@ -528,7 +519,6 @@ impl LiveBackend {
     }
 }
 
-/// Minimal standard base64 (chunked uploads / attachment reads).
 pub(crate) mod b64 {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 

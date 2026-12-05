@@ -1,37 +1,28 @@
 import UIKit
 
-/// What a new session will be created with.
 struct NewSessionDraft: Equatable, Codable {
     var projectId: String?
-    /// Projectless sessions run on an explicit host.
     var hostId: String?
     var branch: String?
     var worktree = false
     var harness = "claude-code"
     var model: String?
     var effort: String?
-    /// Run on its own Cloud machine (optional: drafts saved before Cloud).
     var cloud: Bool?
 }
 
-/// Options the pickers offer (from the core's workspace + host catalogs).
 struct ProjectOption: Equatable {
     let id: String
     let name: String
     let path: String
     let device: String
-    /// Display name of `device` (never show the id).
     let deviceName: String
     let online: Bool
     let git: Bool
-    /// Shared by every checkout of one repository, on any device; with
-    /// `groupName` and `colorIndex` they read as one project.
     let groupKey: String
     let groupName: String
     let colorIndex: Int
-    /// Lives on Cloud alone.
     var isCloud = false
-    /// `owner/name` of its GitHub repository, when known.
     var githubRepo: String?
 }
 
@@ -50,9 +41,6 @@ struct ModelChoice: Equatable {
     var detail: String? = nil
 }
 
-/// "Ask anything" → a composer-first canvas. Context is set with native menus
-/// (project, branch/worktree, model, effort) that load lazily; the composer is
-/// focused immediately so the common case is: tap, type, send.
 final class NewSessionViewController: UIViewController, UIGestureRecognizerDelegate {
     private let app: AppModel
     private let onCreated: (String, DraftHandoff?) -> Void
@@ -60,10 +48,10 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
     private let hero = UILabel()
     private let wallpaper = WallpaperView()
     private let mark = UIImageView()
+    private let heroStack = UIStackView()
     private var draft: NewSessionDraft
     private var models: [ModelChoice] = []
 
-    /// Embedded in the iPad split's main column (no sheet chrome).
     private let embedded: Bool
     private var composerRest: NSLayoutConstraint?
     private var backgroundObserver: NSObjectProtocol?
@@ -71,8 +59,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
     deinit {
         if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
     }
-    /// Take the keyboard on appearing. The sheet always does; the iPad column
-    /// only when opened on purpose (not the launch page).
     var focusOnAppear: Bool
 
     init(app: AppModel, prompt: String?, embedded: Bool = false, onCreated: @escaping (String, DraftHandoff?) -> Void) {
@@ -82,19 +68,15 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         self.onCreated = onCreated
         self.draft = app.lastDraft
         super.init(nibName: nil, bundle: nil)
-        // Pick up where the page was left (closed without sending).
         composer.text = prompt ?? app.newSessionText
         composer.images = app.newSessionImages
     }
 
-    /// A session was created from this page: nothing to keep.
     private var created = false
     fileprivate var cloudStarting = false
     fileprivate func markCreated() { created = true }
     fileprivate var onCreatedHandler: (String, DraftHandoff?) -> Void { onCreated }
 
-    /// Closed (swipe down, ✕, or replaced in the iPad column) without
-    /// sending: keep what was typed and picked for next time.
     private func rememberDraft() {
         guard !created else { return }
         app.lastDraft = draft
@@ -111,11 +93,9 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        // The app can be killed in the background: keep the draft first.
         backgroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             self?.rememberDraft()
         }
-        // Tapping the canvas puts the keyboard away (the card stays open here).
         let dismissTap = UITapGestureRecognizer(target: self, action: #selector(dismissKeyboard))
         dismissTap.cancelsTouchesInView = false
         dismissTap.delegate = self
@@ -136,7 +116,8 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         hero.font = Fonts.ui(.sansSemibold, 22)
         hero.textColor = Palette.text
         hero.textAlignment = .center
-        let heroStack = UIStackView(arrangedSubviews: [mark, hero])
+        heroStack.addArrangedSubview(mark)
+        heroStack.addArrangedSubview(hero)
         heroStack.axis = .vertical
         heroStack.spacing = 14
         heroStack.alignment = .center
@@ -151,7 +132,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
             guard let self else { return UIMenu() }
             return AttachmentPicker.menu(host: self, limit: 8 - self.composer.images.count) { [weak self] in self?.composer.addImages($0) }
         }
-        // The model chip opens the picker sheet (tabs per provider).
         composer.onChipTap = { [weak self] id, _ in
             guard let self, id == "model" else { return }
             self.present(self.modelPicker(), animated: true)
@@ -165,10 +145,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         }
         view.addSubview(composer)
         heroStack.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 24).isActive = true
-        // The headline lives in the free space above the composer — from the
-        // top of the page to the composer's top edge — centered there, so
-        // it's always above the composer (keyboard up or down, one line or
-        // two). On iPad the composer keeps the transcript's reading width.
         let free = UILayoutGuide()
         view.addLayoutGuide(free)
         heroStack.setContentCompressionResistancePriority(.required, for: .vertical)
@@ -179,8 +155,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
             free.bottomAnchor.constraint(equalTo: composer.topAnchor, constant: -20),
             free.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             free.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            // Safe area, not view: insets can differ side to side (the
-            // iPhone Duo's camera and status bar sit on one edge).
             heroStack.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
             heroStack.centerYAnchor.constraint(equalTo: free.centerYAnchor),
             heroStack.topAnchor.constraint(greaterThanOrEqualTo: free.topAnchor),
@@ -193,11 +167,9 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         composerRest = pinAboveKeyboard(composer)
         if draft.projectId == nil, draft.hostId == nil { draft.projectId = app.projectOptions.first?.id }
         if draft.projectId == nil, draft.hostId == nil {
-            // No projects yet: run on the first reachable host.
             draft.hostId = app.hostOptions.first(where: \.online)?.id ?? app.hostOptions.first?.id
         }
         #if DEBUG
-        // `-cloud-draft`: open on Cloud for the first project Cloud can run.
         if ProcessInfo.processInfo.arguments.contains("-cloud-draft"),
            let p = app.projectOptions.first(where: { $0.isCloud || $0.githubRepo != nil }) {
             draft.projectId = p.id
@@ -212,33 +184,25 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
 
     private var cloudToken: AnyObject?
 
-    /// The session will run on its own Cloud machine: a Cloud project, or
-    /// Cloud picked for a project whose repository Cloud reaches.
     private var runsOnCloud: Bool {
         guard let p = project else { return false }
         return p.isCloud || (draft.cloud == true && app.cloud.reaches(p.githubRepo))
     }
 
-    /// Cloud can run this project's sessions.
     private var cloudOffered: Bool {
         guard let p = project, app.cloud.available else { return false }
         return p.isCloud || app.cloud.reaches(p.githubRepo)
     }
 
-    /// The last catalog each host reported, so the chip opens on a real model
-    /// name while a fresh one comes back over the relay.
     private static var modelCache: [String: [ModelChoice]] = [:]
     private var modelsDevice: String?
 
-    /// Models for the draft's host: cached (or the built-in catalog) at once,
-    /// then the host's own list.
     private func loadModels() {
         let device = runsOnCloud ? Self.cloudModelsKey : deviceId
         guard device != modelsDevice else { return refreshChips() }
         modelsDevice = device
         let cloud = device == Self.cloudModelsKey
         if cloud {
-            // Cloud runs the agents it has accounts for: Claude Code, Codex.
             models = Self.modelCache[device] ?? Self.catalogModels().filter { AppModel.cloudHarnesses.contains($0.harness) }
             if !models.contains(where: { $0.harness == draft.harness }), let first = models.first {
                 draft.harness = first.harness
@@ -280,10 +244,19 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        // Desktop hero: from the top, 72% of the viewport (≤ 760pt), the
-        // artwork softened behind the composer.
         wallpaper.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: min(view.bounds.height * 0.72, 760))
         wallpaper.cutout = composer.convert(composer.bounds, to: wallpaper)
+        fitHero()
+    }
+
+    private func fitHero() {
+        let room = composer.frame.minY - 20 - view.safeAreaInsets.top
+        let width = max(0, view.safeAreaLayoutGuide.layoutFrame.width - 48)
+        let line = hero.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        let showMark = room >= line + heroStack.spacing + mark.intrinsicContentSize.height
+        if mark.isHidden == showMark { mark.isHidden = !showMark }
+        let alpha: CGFloat = room >= line ? 1 : 0
+        if heroStack.alpha != alpha { heroStack.alpha = alpha }
     }
 
     @objc private func dismissKeyboard() {
@@ -297,7 +270,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
     private var project: ProjectOption? { app.projectOptions.first { $0.id == draft.projectId } }
     private var deviceId: String { project?.device ?? draft.hostId ?? "" }
 
-    /// Checkouts of the picked project, one per row of the host menu.
     private var checkouts: [ProjectOption] {
         guard let p = project else { return [] }
         return app.projectOptions
@@ -308,12 +280,10 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
     private func refreshChips() {
         var chips: [ComposerChip] = []
         if let p = project, runsOnCloud {
-            // On its own Cloud machine, from a branch of the repository.
             chips.append(ComposerChip(id: "project", title: p.groupName, symbol: nil, icon: ProjectTile.image(name: p.groupName, colorIndex: p.colorIndex)))
             chips.append(ComposerChip(id: "host", title: "Cloud", symbol: "cloud"))
             chips.append(ComposerChip(id: "branch", title: draft.branch.map { "From \($0)" } ?? "Default branch", symbol: nil, icon: BranchIcon.sized()))
         } else if let p = project {
-            // The project, then the host it runs on.
             chips.append(ComposerChip(id: "project", title: p.groupName, symbol: nil, icon: ProjectTile.image(name: p.groupName, colorIndex: p.colorIndex)))
             chips.append(ComposerChip(id: "host", title: p.deviceName, symbol: "desktopcomputer"))
             if p.git {
@@ -325,8 +295,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
             chips.append(ComposerChip(id: "host", title: host?.name ?? "Choose host", symbol: "desktopcomputer"))
         }
         let model = draftModel
-        // Never the harness name in place of a model: a model this host
-        // hasn't listed still gets its catalog label.
         let modelTitle = model?.label ?? draft.model.map { modelLabel(harness: draft.harness, model: $0) } ?? fallbackModels(harness: draft.harness).first?.label ?? HarnessNames.label(draft.harness)
         chips.append(ComposerChip(id: "model", title: modelTitle, symbol: nil, icon: BrandMarks.image(for: draft.harness, side: 13)))
         if let efforts = model?.efforts, !efforts.isEmpty {
@@ -342,8 +310,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         mark.image = BrandMarks.image(for: draft.harness, side: 34)
     }
 
-    /// One entry per project — checkouts of one repository, on any device,
-    /// are one entry listing their hosts; the host chip then picks which.
     private func projectMenu() -> UIMenu {
         var groups: [[ProjectOption]] = []
         for p in app.projectOptions {
@@ -397,8 +363,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         return UIMenu(title: "Project", children: sections)
     }
 
-    /// Keep the host when it has a checkout of the project, else the first
-    /// reachable one.
     private func pickProject(_ members: [ProjectOption]) {
         let pick = members.first { $0.id == draft.projectId }
             ?? members.first { $0.device == deviceId }
@@ -415,7 +379,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         loadModels()
     }
 
-    /// Run the picked project's session on Cloud.
     private func pickCloud() {
         draft.cloud = true
         draft.branch = nil
@@ -423,9 +386,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         loadModels()
     }
 
-    /// With a project: its checkouts, by host (the path tells apart several
-    /// on one host). Without: every host — project-less sessions run in its
-    /// home.
     private func hostMenu() -> UIMenu {
         let checkouts = self.checkouts.filter { !$0.isCloud }
         if !checkouts.isEmpty || project != nil {
@@ -455,7 +415,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
 
     private func branchMenu() -> UIMenu {
         if runsOnCloud, let repo = project?.githubRepo {
-            // The machine clones the repository: pick the branch it starts from.
             return UIMenu(title: "Start from", children: [UIDeferredMenuElement { [weak self] done in
                 guard let self else { return done([]) }
                 Task { @MainActor in
@@ -492,8 +451,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         ])
     }
 
-    /// A tab per provider the target runs (the draft's first), each listing
-    /// the models already loaded for it.
     private func modelPicker() -> UIViewController {
         var order: [String] = [draft.harness]
         for m in models where !order.contains(m.harness) { order.append(m.harness) }
@@ -513,9 +470,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         }
     }
 
-    /// The draft's own model when it names one (even one this list lacks:
-    /// it's what gets sent, so its label and efforts are its own); the
-    /// provider's default only when it names none.
     private var draftModel: ModelChoice? {
         draft.model == nil
             ? models.first { $0.harness == draft.harness }
@@ -532,7 +486,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         })
     }
 
-    /// False when the session couldn't be created (the prompt stays put).
     private func create(text: String, images: [StagedImage]) -> Bool {
         app.lastDraft = draft
         if runsOnCloud {
@@ -549,16 +502,12 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         PushNotifications.shared.askAfterFirstSession()
         app.newSessionText = ""
         app.newSessionImages = []
-        // Lift the draft out (page + composer + typed text) so the chat can
-        // take over in one motion.
         onCreated(chatId, DraftHandoff.capture(from: self, composer: composer, text: text))
         return true
     }
 }
 
 extension NewSessionViewController {
-    /// Cloud: the edge mints the machine first (a moment), then the chat
-    /// takes over as for any session; the text stays put until then.
     fileprivate func createOnCloud(text: String, images: [StagedImage]) {
         guard !cloudStarting else { return }
         if app.cloud.outOfCredits {
@@ -595,7 +544,6 @@ extension NewSessionViewController {
     }
 }
 
-/// "Starting on Cloud…" above the composer while the machine is minted.
 final class CloudStartingHUD: UIView {
     func show(over anchor: UIView) {
         guard let host = anchor.superview else { return }
@@ -631,6 +579,5 @@ final class CloudStartingHUD: UIView {
 }
 
 enum HarnessNames {
-    /// The core's harness catalog label (same table as desktop).
     static func label(_ id: String) -> String { harnessLabel(harness: id) }
 }

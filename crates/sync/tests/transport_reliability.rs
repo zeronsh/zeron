@@ -1,7 +1,3 @@
-//! Real TCP/WebSocket impairment test. All listeners are loopback-only.
-//! This models delayed bytes, a temporary blackout and a connection reset;
-//! it does not claim to reproduce TCP packet loss or an airline network.
-
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -38,8 +34,6 @@ async fn forward<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         if n == 0 {
             return Ok(());
         }
-        // Conservative store-and-forward model: 600 ms per chunk plus
-        // serialization at 150,000 bytes/s (1.2 Mbit/s ceiling).
         tokio::time::sleep(
             Duration::from_millis(600) + Duration::from_secs_f64(n as f64 / 150_000.0),
         )
@@ -151,8 +145,6 @@ async fn delayed_registry_survives_blackout_and_reset_without_losing_writes() {
         0,
         "blackout must actually block delivery"
     );
-    // Discard the old TCP stream and its in-flight bytes, then restore the
-    // path. Recovery must replay the pending batches through a new socket.
     proxy.reset.send(()).unwrap();
     proxy.pause.send(false).unwrap();
     until(

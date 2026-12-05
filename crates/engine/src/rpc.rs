@@ -1,65 +1,6 @@
-//! EngineRpc — the engine-side `RpcService`: sessions + docs + the workspace-doc
-//! entity surface.
-//!
-//! Methods (feature-inventory §2):
-//! - `ListHarnesses` → `[HarnessDescriptor]`
-//! - `ListModels {harness}` → `[Model]`
-//! - `QueueCommand {chatId, command}` → `{commandId}` (durable doc command)
-//! - `WatchDocMessages {chatId}` → stream of joined `SessionMessageEntry[]`,
-//!   re-emitted on every doc change
-//! - `WatchChats` / `WatchDevices` → streams of the workspace doc's entity rows
-//! - `WatchSessions` → stream of `Session[]`: this engine's live statuses merged with
-//!   remote devices' workspace session rows
-//! - `Mutate {op, …}` → `{ok}` — workspace entity mutations (createChat, renameChat,
-//!   setChatArchived, deleteChat, renameDevice, markChatSeen)
-//! - `EngineInfo` → `{deviceId, workspaceScope}` — this runtime's fixed identity
-//!   and data boundary (never forwarded)
-//! - `LocalDevice` → `{deviceId}` — legacy engine identity (never forwarded)
-//! - AuthRpc (feature-inventory §2): `AuthStatus` (stream), `SignIn`/`SignInHeadless` →
-//!   `{url}`, `CompleteSignIn {code}`, `SignOut`, `ListOrgs`, `CreateOrg {name}`,
-//!   `SelectOrg {organizationId}`
-//! - Repos (§3.5): `ListRepos`, `AddRepo {path}`, `CloneRepo {url}`,
-//!   `CreateRepo {name}`, `ListBranches {repoPath}` (default branch first),
-//!   `ListFolders {path?}`, `CreateWorktree {repoPath, branch}`, `DeleteWorktree
-//!   {repoPath, worktreePath}`; `WatchCheckoutDiffs` → stream of `CheckoutDiff[]`
-//! - Workspace files: lazy directory listing, recursive path search, bounded text
-//!   reads, hash-guarded writes, and a checkout-scoped filesystem change stream.
-//! - Terminals (§3.4): `OpenTerminal {chatId, cols, rows, cwd?}` → `TerminalSession`,
-//!   `SubscribeTerminal {terminalId, afterSeq?}` → stream of `TerminalEvent`
-//!   (replay then live tail), `WriteTerminal {terminalId, data}`, `ResizeTerminal`,
-//!   `CloseTerminal`. M5 is single-user local: per-user owner checks land with
-//!   real multi-account auth in M6.
-//! - Agent accounts (§3.7): `ListAgentAccounts {forceUsage?}` →
-//!   `AgentAccountsSnapshot`, `ActivateAgentAccount`/`ForgetAgentAccount`
-//!   `{harness, accountId}` → snapshot, `StartAgentLogin {harness}` →
-//!   `{loginId, url, mode}`, `CompleteAgentLogin {loginId, code}` → snapshot,
-//!   `PollAgentLogin {loginId}`, `CancelAgentLogin {loginId}`.
-//! - Uploads (§3.7): `UploadChunk {uploadId, data, seq?}`,
-//!   `UploadCommit {uploadId, fileName}` → `{path}`,
-//!   `ReadAttachmentChunk {path, offset}` → `{name, mimeType, data, nextOffset,
-//!   done}` (path-jailed to the uploads dir + workspace-known chat cwds),
-//!   `ReadChatImageChunk {chatId, path, offset}` → the same reply, for an image
-//!   a reply names in Markdown (jailed to that one chat's working folder, no
-//!   link followed).
-//! - Tool outputs: `ReadToolOutput {chatId, toolId, offset}` → `ToolOutputChunk`
-//!   (`{text, nextOffset, done, bytes, lines, trimmed, exitCode?}`): one command's
-//!   whole output from this host's run journal, redacted as the doc's tail is
-//!   ([`crate::tool_output`]). Answered only by the chat's host; a command it
-//!   has no record of fails `tool_output.unavailable`, one still running
-//!   `tool_output.not_finished` (capability error codes).
-//!
-//! ## Device-addressed routing (`targetDeviceId`, feature-inventory §2.1)
-//!
-//! ControlRpc methods are relay-forwardable: params may carry `targetDeviceId`. When it
-//! names another device, the call is forwarded verbatim over that device's relay DO via
-//! the [`LinkCache`] — the remote engine sees its own id and handles locally, so the
-//! forward can never loop. Streaming methods are proxied by re-subscribing remotely and
-//! piping items. To make another method device-addressable, nothing per-method is needed
-//! beyond listing it in [`forwardable`] (and [`is_stream_method`] if it streams);
-//! handlers stay transport-agnostic. This includes the workspace file surface,
-//! whose checkout always lives on the routed target device.
-
 mod agent_gate;
+mod device_stats;
+mod remote_plugins;
 mod voice_chat;
 mod voice_remote;
 use async_trait::async_trait;
@@ -155,9 +96,6 @@ struct SetHarnessUpdatePolicyParams {
 struct QueueCommandParams {
     chat_id: String,
     command: SessionCommandPayload,
-    /// Queued attachments (bytes already committed locally as `pending://`
-    /// refs) the engine delivers to a remote host AFTER the command is
-    /// durably queued — never as a gate in front of it.
     #[serde(default)]
     transfers: Vec<crate::uploads::AttachmentTransfer>,
 }
@@ -166,8 +104,6 @@ struct QueueCommandParams {
 #[serde(rename_all = "camelCase")]
 struct RelayCommandParams {
     chat_id: String,
-    /// The full command entry, client-minted id included — the exactly-once
-    /// key the host claims in its processed ledger before executing.
     entry: zeron_doc::SessionCommandEntry,
 }
 
@@ -185,10 +121,12 @@ struct QueueMessageParams {
     text: String,
     #[serde(default)]
     attachments: Vec<String>,
-    /// Keep this row visible during the current turn even when the harness
-    /// supports mid-turn steering.
     #[serde(default)]
     hold_for_turn_end: bool,
+    #[serde(default)]
+    transfers: Vec<crate::uploads::AttachmentTransfer>,
+    #[serde(default)]
+    config: Option<ChatConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -196,10 +134,8 @@ struct QueueMessageParams {
 struct QueuedMessageParams {
     chat_id: String,
     id: String,
-    /// Present for UpdateQueuedMessage only; empty text deletes the row.
     #[serde(default)]
     text: String,
-    /// Present for MoveQueuedMessage only.
     #[serde(default)]
     to_index: usize,
 }
@@ -248,7 +184,6 @@ struct FinishQueuedMessageEditParams {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RepoPathParams {
-    /// `repoPath` per §3.5 (the §2.1 shorthand `repo` is accepted as an alias).
     #[serde(alias = "repo")]
     repo_path: String,
 }
@@ -264,7 +199,6 @@ struct CheckoutChangeRequestParams {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SwitchRefParams {
-    /// The checkout to switch — a session's cwd (main folder or worktree).
     repo_path: String,
     ref_name: String,
 }
@@ -327,6 +261,57 @@ struct BackgroundTaskParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct AwaitBackgroundParams {
+    chat_id: String,
+    task_ids: Vec<String>,
+    #[serde(default)]
+    waiting: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StopWaitingParams {
+    chat_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisterDelegatedParams {
+    chat_id: String,
+    child_chat_id: String,
+    message_id: String,
+    mode: Option<zeron_proto::DelegationMode>,
+    completion_wake: Option<zeron_proto::CompletionWake>,
+    title: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateDelegatedParams {
+    chat_id: String,
+    task_id: String,
+    action: String,
+    status: Option<zeron_proto::DelegatedStatus>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoteHandedParams {
+    chat_id: String,
+    index: usize,
+    handed_chat_id: String,
+    title: Option<String>,
+    #[serde(default)]
+    message: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AsyncDelegationParams {
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RunProjectActionParams {
     space_id: String,
     chat_id: String,
@@ -350,8 +335,6 @@ struct FileSearchParams {
     chat_id: Option<String>,
     #[serde(default)]
     space_id: Option<String>,
-    /// Existing linked worktree selected for a new chat. The engine accepts it
-    /// only after verifying it against the space repository's worktree list.
     #[serde(default)]
     path: Option<String>,
 }
@@ -378,23 +361,12 @@ struct OpenTerminalParams {
     chat_id: String,
     cols: u16,
     rows: u16,
-    /// Explicit working directory (new-chat canvas: the selected project
-    /// folder, or `~`). When omitted, the chat row's cwd is used, then the
-    /// space named by a `space-canvas:{spaceId}` chat id.
     #[serde(default)]
     cwd: Option<String>,
 }
 
-/// Matches the UI canvas panel key (`AppState::panel_session_key`).
 const CANVAS_TERMINAL_PREFIX: &str = "space-canvas:";
 
-/// The folder a chat with this `cwd` may show reply images from (see
-/// `chat_image_root`), as configured: the jail matches a reply's path against
-/// it raw or canonical. Fails closed: no folder of its own (a legacy
-/// projectless chat runs in home), a relative or missing folder, and any
-/// folder that is `home` or above it, or holds one of `data` (Zeron's own
-/// dirs), are refused, comparing canonical forms. A scratch folder is
-/// resolved under `scratch_root`, never created: only a run creates it.
 fn chat_image_folder(
     cwd: Option<&str>,
     scratch_root: &std::path::Path,
@@ -427,7 +399,6 @@ fn chat_image_folder(
     Ok(folder)
 }
 
-/// A cwd the user (or a project-less chat) meant as "host home", not a folder.
 fn meaningful_cwd(cwd: Option<String>) -> Option<String> {
     cwd.filter(|cwd| {
         let trimmed = cwd.trim();
@@ -435,18 +406,12 @@ fn meaningful_cwd(cwd: Option<String>) -> Option<String> {
     })
 }
 
-/// Space id encoded in a new-chat canvas terminal key, if any.
 fn canvas_space_id(chat_id: &str) -> Option<&str> {
     chat_id
         .strip_prefix(CANVAS_TERMINAL_PREFIX)
         .filter(|id| !id.is_empty())
 }
 
-/// Resolve the PTY cwd: a real explicit path wins, then the chat row, then
-/// the project folder named by `space-canvas:{spaceId}`, then `~`.
-/// The portable `~` marker is a fallback, not an override — otherwise a
-/// canvas OpenTerminal that still says `~` (spaces watch not landed in the
-/// UI) would ignore the selected project encoded in `chatId`.
 fn resolve_open_terminal_cwd(
     explicit: Option<String>,
     chat_cwd: Option<String>,
@@ -462,6 +427,28 @@ fn resolve_open_terminal_cwd(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RunCommandParams {
+    command: String,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    chat_id: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    background: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommandIdParams {
+    id: String,
+    #[serde(default)]
+    tail: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct TerminalIdParams {
     terminal_id: String,
 }
@@ -472,8 +459,6 @@ struct SubscribeTerminalParams {
     terminal_id: String,
     #[serde(default)]
     after_seq: Option<u64>,
-    /// The viewer leaves terminal queries to the host
-    /// (`TerminalSession::host_replies`); older viewers answer them itself.
     #[serde(default)]
     host_replies: bool,
 }
@@ -482,10 +467,7 @@ struct SubscribeTerminalParams {
 #[serde(rename_all = "camelCase")]
 struct WriteTerminalParams {
     terminal_id: String,
-    /// Base64 input bytes (plain UTF-8 accepted leniently).
     data: String,
-    /// Remote viewers number their input so a replay after a path change
-    /// is applied once ([`Terminals::write_sequenced`]).
     #[serde(default)]
     client_id: Option<String>,
     #[serde(default)]
@@ -514,6 +496,26 @@ struct AgentAccountParams {
     account_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddAgentApiKeyParams {
+    harness: HarnessId,
+    provider: String,
+    key: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    target_device_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenameAgentAccountParams {
+    harness: HarnessId,
+    account_id: String,
+    name: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ConsumeCodexResetCreditParams {
@@ -526,13 +528,8 @@ struct ConsumeCodexResetCreditParams {
 #[serde(rename_all = "camelCase")]
 struct StartAgentLoginParams {
     harness: HarnessId,
-    /// Stamped by the requesting engine when it forwards the start: the
-    /// device whose browser finishes the sign-in. The login's callback port
-    /// is served over P2P to that device alone.
     #[serde(default)]
     requester_device_id: Option<String>,
-    /// For agents that keep a login per model provider (OpenCode, Pi,
-    /// Hermes): which provider to sign in to; `None` = the agent's default.
     #[serde(default)]
     provider: Option<String>,
 }
@@ -554,7 +551,6 @@ struct CompleteAgentLoginParams {
 #[serde(rename_all = "camelCase")]
 struct UploadChunkParams {
     upload_id: String,
-    /// Base64 payload chunk.
     data: String,
     #[serde(default)]
     seq: Option<u64>,
@@ -578,9 +574,10 @@ struct ReadAttachmentChunkParams {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReadToolOutputParams {
-    /// The doc the tool part is in: a chat, or a subagent's doc in it.
     chat_id: String,
     tool_id: String,
+    #[serde(default)]
+    execution_key: Option<String>,
     #[serde(default)]
     offset: u64,
 }
@@ -607,7 +604,6 @@ struct PublishVisualParams {
     chat_id: String,
     title: String,
     script: String,
-    /// Files the script uses, base64 by name.
     #[serde(default)]
     assets: std::collections::BTreeMap<String, String>,
 }
@@ -616,9 +612,7 @@ struct PublishVisualParams {
 #[serde(rename_all = "camelCase")]
 struct PublishImageParams {
     chat_id: String,
-    /// The file name shown with the image.
     name: String,
-    /// The image file, base64.
     data: String,
 }
 
@@ -632,7 +626,6 @@ fn no_turn_for(tool: &str) -> RpcError {
     ))
 }
 
-/// Decode and bound a visual's assets.
 fn decode_visual_assets(
     assets: &std::collections::BTreeMap<String, String>,
 ) -> Result<Vec<(String, Vec<u8>)>, RpcError> {
@@ -652,7 +645,6 @@ fn decode_visual_assets(
                 "asset name '{name}' must be a plain file name"
             )));
         }
-        // Stored as files, and file systems often ignore case.
         if !seen.insert(name.to_ascii_lowercase()) {
             return Err(RpcError::BadParams(format!(
                 "asset names must differ by more than case ('{name}')"
@@ -677,60 +669,40 @@ fn decode_visual_assets(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FetchToolBlobParams {
-    /// Doc-resident sidecar ref (`{chatId}/{partId}` or `…​.diff`).
     blob_ref: String,
 }
 
-/// Where a Cloud chat runs: its session device and that machine's checkout.
 struct CloudHost {
     device_id: String,
     cwd: Option<String>,
-    /// The edge wrote the chat's row (a delegate started from a Cloud
-    /// machine, which may only write rows it hosts).
     row_written: bool,
 }
 
-/// The Mutate surface (feature-inventory §2 DataRpc), tagged by `op`.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum MutateParams {
     #[serde(rename_all = "camelCase")]
     CreateChat {
         chat_id: String,
-        /// The project the chat is created in — fixes host device + base cwd.
-        /// `None` mints a project-less chat: `deviceId` picks the host and the
-        /// cwd defaults to `~` (expanded on the host at run time).
         #[serde(default)]
         space_id: Option<String>,
-        /// Host device for a project-less chat; ignored when `spaceId` is set.
         #[serde(default)]
         device_id: Option<String>,
         #[serde(default)]
         config: Option<ChatConfig>,
-        /// The picked ref, named on the row from the first frame (the footer
-        /// read "Select ref" until the diff reconciler stamped it).
         #[serde(default)]
         branch: Option<String>,
-        /// Cwd override (isolated-worktree path); default = the space's folder.
         #[serde(default)]
         cwd: Option<String>,
-        /// The chat whose agent is creating this one (Zeron MCP); recorded
-        /// on the row as `parentChatId` for orchestration trees.
         #[serde(default)]
         parent_chat_id: Option<String>,
-        /// What the child is to its parent (`childKind`: `side` | `subagent`,
-        /// the Zeron MCP's `kind`): kept on the row only with a parent. An
-        /// unknown kind reads as none (a side chat).
         #[serde(default, deserialize_with = "zeron_proto::lenient_child_kind")]
         child_kind: Option<zeron_proto::ChildKind>,
-        /// Run on Cloud (the checkout picker's Cloud): the chat gets its own
-        /// Cloud machine, cloning the project's GitHub repository.
         #[serde(default)]
         cloud: bool,
+        #[serde(default)]
+        cloud_reach: Option<zeron_proto::CloudReach>,
     },
-    /// Create a space (device + folder pair). Idempotent by id; a live
-    /// duplicate `(deviceId, path)` no-ops. `gitDetected` is seeded from the
-    /// picker's FolderEntry — the owning device's SpacesSync re-verifies.
     #[serde(rename_all = "camelCase")]
     CreateSpace {
         space_id: String,
@@ -740,45 +712,29 @@ enum MutateParams {
         name: Option<String>,
         #[serde(default)]
         git_detected: bool,
-        /// A Cloud project (`deviceId` the logical Cloud device): the GitHub
-        /// repository (`owner/name`) its sessions clone. Ignored elsewhere —
-        /// a device stamps its own folders.
         #[serde(default)]
         github_repo: Option<String>,
     },
-    /// LWW display-name set; `name: None` clears back to basename(path).
     #[serde(rename_all = "camelCase")]
     RenameSpace {
         space_id: String,
         #[serde(default)]
         name: Option<String>,
     },
-    /// LWW picture set, whole; `icon: None` (or an empty one) clears back to
-    /// the default tile.
     #[serde(rename_all = "camelCase")]
     SetSpaceIcon {
         space_id: String,
         #[serde(default)]
         icon: Option<zeron_proto::SpaceIcon>,
     },
-    /// Hard delete: cascades to every chat (and session row) in the space.
-    /// Live runs hosted here are interrupted best-effort.
     #[serde(rename_all = "camelCase")]
     DeleteSpace { space_id: String },
     #[serde(rename_all = "camelCase")]
     RenameChat { chat_id: String, title: String },
-    /// Set the chat's checkout branch label — the sidebar's
-    /// "project · branch" sub-line.
     #[serde(rename_all = "camelCase")]
     SetChatBranch { chat_id: String, branch: String },
-    /// Retarget a chat onto another folder — mid-session switch to an
-    /// EXISTING worktree (the picked ref's checkout). Next run starts a
-    /// fresh harness conversation there (resume is cwd-scoped).
     #[serde(rename_all = "camelCase")]
     SetChatCwd { chat_id: String, cwd: String },
-    /// Backdate a chat's activity timestamps (epoch ms) — the sidebar's
-    /// relative-time column. Used by tooling/seeds; the doc fold sets these on
-    /// real message traffic.
     #[serde(rename_all = "camelCase")]
     SetChatActivity {
         chat_id: String,
@@ -787,33 +743,33 @@ enum MutateParams {
         #[serde(default)]
         created_at: Option<i64>,
     },
-    /// Re-home a chat to another device (tooling/seeds; device migration later).
     #[serde(rename_all = "camelCase")]
     SetChatHost { chat_id: String, device_id: String },
     #[serde(rename_all = "camelCase")]
     SetChatArchived { chat_id: String, archived: bool },
-    /// Change one pin without replacing another device's edits.
     #[serde(rename_all = "camelCase")]
     ChangeSidebarPin {
         change: zeron_proto::SidebarPinChange,
     },
-    /// Full-config replace on the chat row (zeron `SetChatConfig`): the
-    /// composer's mid-session model / reasoning / options changes, LWW-synced
-    /// so they survive restarts and reach every device.
     #[serde(rename_all = "camelCase")]
     SetChatConfig { chat_id: String, config: ChatConfig },
-    /// Tombstone: removes the chats-map row; the session doc remains.
     #[serde(rename_all = "camelCase")]
     DeleteChat { chat_id: String },
     #[serde(rename_all = "camelCase")]
     RenameDevice { device_id: String, name: String },
-    /// Synced seen marker (LWW + monotonic guard): clears the "completed"
-    /// badge on every device. `at` is epoch ms; default = now.
+    #[serde(rename_all = "camelCase")]
+    RemoveDevice { device_id: String },
     #[serde(rename_all = "camelCase")]
     MarkChatSeen {
         chat_id: String,
         #[serde(default)]
         at: Option<i64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    SetChatSleep {
+        chat_id: String,
+        #[serde(default)]
+        until: Option<i64>,
     },
 }
 
@@ -828,6 +784,7 @@ pub struct EngineRpc {
     workspace_files: crate::WorkspaceFiles,
     terminals: Terminals,
     remote_terminals: crate::remote_terminals::RemoteTerminals,
+    commands: crate::commands::Commands,
     project_actions: ProjectActionsStore,
     previews: Option<zeron_preview::PreviewService>,
     change_requests: CheckoutChangeRequests,
@@ -840,17 +797,15 @@ pub struct EngineRpc {
     updater: Option<zeron_update::Updater>,
     harness_updates: Option<crate::harness_updates::HarnessUpdateCoordinator>,
     local_import: Option<crate::local_import::LocalImporter>,
-    /// Cloud runner only: vault grants (ListGithubRepos, credentialed CloneRepo).
     credentials: Option<crate::credentials::CredentialBroker>,
-    /// Viewports' window focus, for desktop banners.
     viewport_focus: crate::desktop_notify::ViewportFocus,
-    /// The plugins service (absent in bare test assemblies).
     plugins: Option<crate::plugins::Plugins>,
+    mcp_servers: Option<std::sync::Arc<crate::mcp_servers::McpServers>>,
     engine_info: EngineInfo,
 }
 
 impl EngineRpc {
-    #[allow(clippy::too_many_arguments)] // engine assembly seam, not a public API
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         sessions: SessionsEngine,
         doc_host: DocHost,
@@ -892,6 +847,7 @@ impl EngineRpc {
             workspace_files,
             terminals,
             remote_terminals: Default::default(),
+            commands: Default::default(),
             project_actions,
             previews: None,
             change_requests,
@@ -907,13 +863,21 @@ impl EngineRpc {
             credentials: None,
             viewport_focus: Default::default(),
             plugins: None,
+            mcp_servers: None,
             engine_info,
         }
     }
 
-    /// Attach the plugins service (the Plugin* methods).
     pub fn with_plugins(mut self, plugins: crate::plugins::Plugins) -> Self {
         self.plugins = Some(plugins);
+        self
+    }
+
+    pub fn with_mcp_servers(
+        mut self,
+        mcp_servers: std::sync::Arc<crate::mcp_servers::McpServers>,
+    ) -> Self {
+        self.mcp_servers = Some(mcp_servers);
         self
     }
 
@@ -922,7 +886,11 @@ impl EngineRpc {
         self
     }
 
-    /// Share the engine-wide routing state for terminals on other devices.
+    pub fn with_commands(mut self, commands: crate::commands::Commands) -> Self {
+        self.commands = commands;
+        self
+    }
+
     pub fn with_remote_terminals(
         mut self,
         remote_terminals: crate::remote_terminals::RemoteTerminals,
@@ -931,25 +899,21 @@ impl EngineRpc {
         self
     }
 
-    /// Attach the auth service (AuthStatus + AuthRpc mutations).
     pub fn with_auth(mut self, auth: Auth) -> Self {
         self.auth = Some(auth);
         self
     }
 
-    /// Attach the peer link cache — enables `targetDeviceId` relay forwarding.
     pub fn with_links(mut self, links: std::sync::Arc<LinkCache>) -> Self {
         self.links = Some(links);
         self
     }
 
-    /// Attach the release checker (UpdateStatus stream + ApplyUpdate).
     pub fn with_updater(mut self, updater: zeron_update::Updater) -> Self {
         self.updater = Some(updater);
         self
     }
 
-    /// Share the core's viewport focus (`SetViewportFocus` writes it).
     pub fn with_viewport_focus(mut self, focus: crate::desktop_notify::ViewportFocus) -> Self {
         self.viewport_focus = focus;
         self
@@ -963,7 +927,6 @@ impl EngineRpc {
         self
     }
 
-    /// Attach the local→synced profile importer (synced runtimes only).
     pub fn with_local_import(mut self, importer: crate::local_import::LocalImporter) -> Self {
         self.local_import = Some(importer);
         self
@@ -975,7 +938,6 @@ impl EngineRpc {
         self
     }
 
-    /// Attach the Cloud runner's credential broker.
     pub fn with_credentials(mut self, broker: crate::credentials::CredentialBroker) -> Self {
         self.credentials = Some(broker);
         self
@@ -987,10 +949,6 @@ impl EngineRpc {
             .ok_or_else(|| RpcError::Failed("auth unavailable".into()))
     }
 
-    /// The edge client the IPC-only Cloud / vault methods act through, as the
-    /// signed-in user of this runtime's organization — or the unavailable
-    /// stand-in (local profile, development without an edge, signed out, no
-    /// organization), which answers without any network call.
     fn cloud(&self) -> crate::cloud_client::CloudClient {
         use crate::cloud_client::CloudClient;
         if self.engine_info.workspace_scope == WorkspaceScope::Local {
@@ -1007,14 +965,11 @@ impl EngineRpc {
                 } => org_id,
                 _ => return CloudClient::unavailable(),
             },
-            // Development bearer: the profile's org scopes every room.
             _ => self.workspace.org_id().to_string(),
         };
         CloudClient::new(edge.url.clone(), org_id, edge.token.clone())
     }
 
-    /// Whether the engine hosting `chat_id` can switch its provider: this one
-    /// can; a peer (a Cloud machine included) says so on its device row.
     fn host_switches_providers(&self, chat_id: &str) -> bool {
         let Some(device_id) = self
             .workspace
@@ -1034,11 +989,6 @@ impl EngineRpc {
             })
     }
 
-    /// A deleted Cloud chat takes its machine with it (and whatever is
-    /// uncommitted there): otherwise the sandbox outlives every way to reach
-    /// it. Best-effort and in the background — the chat is already gone. A
-    /// chat with no machine of its own (a side chat in its parent's) has no
-    /// session to delete, and the edge says so.
     fn delete_cloud_machines(&self, chat_ids: Vec<String>) {
         if chat_ids.is_empty() {
             return;
@@ -1056,8 +1006,6 @@ impl EngineRpc {
         });
     }
 
-    /// The logical Cloud device (no engine; the edge writes its row with the
-    /// `cloud-account` capability), as opposed to a session's device.
     fn is_cloud_account_device(&self, device_id: &str) -> bool {
         if crate::cloud_accounts::is_cloud_accounts_target(device_id) {
             return true;
@@ -1072,12 +1020,6 @@ impl EngineRpc {
         })
     }
 
-    /// Requests aimed at a Cloud device that this engine answers itself:
-    /// harness and model catalogs come from this engine's own catalog
-    /// restricted to Cloud's harnesses (every session machine has both CLIs),
-    /// so opening a composer never dials — let alone wakes — a sandbox. The
-    /// logical Cloud device has no engine: its skill/command catalogs are the
-    /// global ones, and anything else fails fast. `None` = forward as usual.
     async fn answer_for_cloud(
         &self,
         target: &str,
@@ -1096,8 +1038,6 @@ impl EngineRpc {
         };
         match method {
             methods::LIST_HARNESSES => {
-                // Enabled = Cloud has an account to run it with (unknown
-                // while the vault can't be read: then every one is).
                 let ready = crate::cloud_accounts::ready_harnesses(&self.cloud()).await;
                 let descriptors: Vec<_> = self
                     .registry
@@ -1118,9 +1058,23 @@ impl EngineRpc {
                     Err(e) => return Some(Err(e)),
                 };
                 if !crate::registry::CLOUD_HARNESS_IDS.contains(&p.harness) {
-                    return Some(Err(RpcError::Failed(
-                        "Cloud runs Codex and Claude Code only".into(),
-                    )));
+                    return Some(Err(RpcError::Failed(format!(
+                        "{} doesn't run on Cloud",
+                        zeron_proto::providers::provider_name(p.harness)
+                    ))));
+                }
+                if let Some(models) = self.cloud_models(p.harness).await {
+                    return Some(RpcReply::value(&models));
+                }
+                let fallback = self
+                    .registry
+                    .resolve(p.harness)
+                    .map(|harness| harness.fallback_models())
+                    .unwrap_or_default();
+                if !fallback.is_empty() {
+                    tracing::info!(harness = p.harness.as_str(),
+                        "Cloud models: fallback list until Cloud discovers one");
+                    return Some(RpcReply::value(&fallback));
                 }
                 Some(self.handle(method, local(&[])).await)
             }
@@ -1128,6 +1082,16 @@ impl EngineRpc {
                 self.handle(method, local(&["chatId", "spaceId", "path"]))
                     .await,
             ),
+            methods::GET_NATIVE_SUBAGENTS
+            | methods::SET_NATIVE_SUBAGENTS
+            | methods::GET_CODE_MODE
+            | methods::SET_CODE_MODE
+            | methods::GET_ZERON_MCP_ONLY
+            | methods::SET_ZERON_MCP_ONLY
+                if !crate::runner::is_cloud_platform() =>
+            {
+                Some(self.cloud_agent_settings(method, local(&[])))
+            }
             _ if account => Some(Err(RpcError::Failed(
                 crate::cloud_client::ACCOUNT_DEVICE_HAS_NO_ENGINE.into(),
             ))),
@@ -1135,9 +1099,85 @@ impl EngineRpc {
         }
     }
 
-    /// `ListCloudBranches {repo, defaultBranch?}`: the branches a Cloud
-    /// session of `repo` can start from — GitHub's, through the user's
-    /// connection — the default first and marked current.
+    fn cloud_agent_settings(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        use crate::registry::{CLOUD_HARNESS_IDS, CodeModeSettings, NativeSubagentSettings, ZeronMcpOnlySettings};
+        use zeron_doc::CloudAgentChoice;
+        let ws = &self.workspace;
+        let can = |supports: fn(HarnessId) -> bool| -> Vec<HarnessId> {
+            CLOUD_HARNESS_IDS.iter().copied().filter(|id| supports(*id)).collect()
+        };
+        let chosen = |of: &[HarnessId], choice: CloudAgentChoice, on: bool| -> Vec<HarnessId> {
+            of.iter().copied().filter(|id| ws.cloud_agent_choices(*id).get(choice) == Some(on)).collect()
+        };
+        let choice = match method {
+            methods::GET_NATIVE_SUBAGENTS | methods::SET_NATIVE_SUBAGENTS => CloudAgentChoice::NativeSubagents,
+            methods::GET_CODE_MODE | methods::SET_CODE_MODE => CloudAgentChoice::CodeMode,
+            _ => CloudAgentChoice::ZeronMcpOnly,
+        };
+        let supports: fn(HarnessId) -> bool = match choice {
+            CloudAgentChoice::NativeSubagents => zeron_harness::switches_native_subagents,
+            CloudAgentChoice::CodeMode => zeron_harness::supports_code_mode,
+            CloudAgentChoice::ZeronMcpOnly => zeron_harness::supports_zeron_mcp_only,
+        };
+        let agents = can(supports);
+        if matches!(method, methods::SET_NATIVE_SUBAGENTS | methods::SET_CODE_MODE | methods::SET_ZERON_MCP_ONLY) {
+            if !zeron_rpc::caller().is_local() {
+                return Err(RpcError::Failed(format!(
+                    "{method}: how agents run on Cloud is changed in Zeron's own window"
+                )));
+            }
+            let p: SetHarnessEnabledParams = parse_params(params)?;
+            if !agents.contains(&p.harness) {
+                return Err(RpcError::Failed(format!(
+                    "{} can't change that on Cloud",
+                    zeron_proto::providers::provider_name(p.harness)
+                )));
+            }
+            ws.set_cloud_agent_choice(p.harness, choice, p.enabled);
+        }
+        match choice {
+            CloudAgentChoice::NativeSubagents => RpcReply::value(&NativeSubagentSettings {
+                off: chosen(&agents, choice, false),
+                switchable: agents,
+            }),
+            CloudAgentChoice::CodeMode => RpcReply::value(&CodeModeSettings {
+                enabled: chosen(&agents, choice, true),
+                supported: agents,
+            }),
+            CloudAgentChoice::ZeronMcpOnly => RpcReply::value(&ZeronMcpOnlySettings {
+                on: chosen(&agents, choice, true),
+                supported: agents,
+            }),
+        }
+    }
+
+    async fn cloud_models(&self, harness: HarnessId) -> Option<Vec<zeron_proto::Model>> {
+        let key = serde_json::to_value(harness).ok()?.as_str()?.to_owned();
+        let path = self.repos.data_dir().join("cloud-models.json");
+        let cloud = self.cloud();
+        let (listed, accounts) = tokio::join!(
+            cloud.models(),
+            crate::cloud_accounts::active_accounts(&cloud, harness)
+        );
+        let listed = match listed {
+            Ok(listed) => {
+                if let Ok(bytes) = serde_json::to_vec(&listed) {
+                    if let Err(error) = std::fs::write(&path, bytes) {
+                        tracing::warn!(%error, "Could not keep Cloud's models");
+                    }
+                }
+                listed
+            }
+            Err(error) => {
+                tracing::debug!(%error, "Cloud's models: the last list kept");
+                let bytes = std::fs::read(&path).ok()?;
+                serde_json::from_slice::<crate::cloud_client::CloudModelLists>(&bytes).ok()?
+            }
+        };
+        let models = crate::cloud_client::cloud_models(listed.for_harness(&key, accounts.as_deref())?);
+        (!models.is_empty()).then_some(models)
+    }
+
     async fn cloud_branches(&self, params: serde_json::Value) -> Result<RpcReply, RpcError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -1169,28 +1209,29 @@ impl EngineRpc {
         RpcReply::value(&refs)
     }
 
-    /// Where a chat runs when it runs on Cloud: its own new session machine
-    /// (minted by the edge, idempotent per chat) cloning the project's GitHub
-    /// repository — or, for a side chat whose parent runs on a session
-    /// machine, that same machine (they share files). `None` = not Cloud;
-    /// create normally.
     async fn cloud_chat_host(
         &self,
         chat_id: &str,
         space_id: Option<&str>,
+        device_id: Option<&str>,
         parent_chat_id: Option<&str>,
+        child_kind: Option<zeron_proto::ChildKind>,
         branch: Option<&str>,
         cloud: bool,
+        reach: Option<zeron_proto::CloudReach>,
         config: Option<&ChatConfig>,
     ) -> Result<Option<CloudHost>, RpcError> {
         let failed = |e: crate::EngineError| RpcError::Failed(e.to_string());
         let on_cloud = |device_id: &str| device_id.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX);
-        // A side chat of a Cloud chat shares its machine (and files), unless
-        // it asks for a Cloud session of its own.
+        let elsewhere = |parent: &str| {
+            matches!(zeron_rpc::caller(), zeron_rpc::Caller::Agent { .. })
+                && device_id.is_some_and(|device| !device.is_empty() && device != parent)
+        };
         if !cloud
             && let Some(parent) = parent_chat_id
             && let Some(parent) = self.workspace.chat(parent).map_err(failed)?
             && on_cloud(&parent.device_id)
+            && !elsewhere(&parent.device_id)
         {
             return Ok(Some(CloudHost {
                 device_id: parent.device_id,
@@ -1207,13 +1248,9 @@ impl EngineRpc {
             return Ok(Some(CloudHost {
                 device_id: existing.device_id,
                 cwd: existing.cwd,
-                // A Cloud machine may not write a delegate's row (the edge did).
                 row_written: crate::runner::session().is_some(),
             }));
         }
-        // On a Cloud machine: a delegate of the chat this machine runs, on a
-        // machine of its own (the edge clones the parent's repository and
-        // writes the delegate's row — a machine writes only rows it hosts).
         if let Some(session) = crate::runner::session() {
             let parent = parent_chat_id.ok_or_else(|| {
                 RpcError::Failed(
@@ -1228,7 +1265,7 @@ impl EngineRpc {
             }
             let started = self
                 .cloud()
-                .create_child_session(chat_id, parent, branch, config)
+                .create_child_session(chat_id, parent, branch, config, child_kind)
                 .await
                 .map_err(|e| RpcError::Failed(format!("Couldn't start a Cloud session: {e}")))?;
             self.await_chat_row(chat_id).await?;
@@ -1261,7 +1298,7 @@ impl EngineRpc {
                 ))
             })?;
         let session = cloud_client
-            .create_session(chat_id, space_id, &repo, branch)
+            .create_session(chat_id, space_id, &repo, branch, reach)
             .await
             .map_err(|e| RpcError::Failed(format!("Couldn't start a Cloud session: {e}")))?;
         Ok(Some(CloudHost {
@@ -1271,9 +1308,6 @@ impl EngineRpc {
         }))
     }
 
-    /// Wait for a chat row written elsewhere (the edge, for a delegate) to
-    /// reach this engine's registry, so what follows — a first prompt, a
-    /// title — finds it.
     async fn await_chat_row(&self, chat_id: &str) -> Result<(), RpcError> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
@@ -1323,9 +1357,6 @@ impl EngineRpc {
         Ok(space)
     }
 
-    /// Resolve a mention-search root from synced workspace rows. A client may
-    /// name an existing linked worktree for a new chat, but it is verified
-    /// against the space repository before any filesystem walk begins.
     async fn file_search_root(&self, p: &FileSearchParams) -> Result<std::path::PathBuf, RpcError> {
         let target = zeron_proto::WorkspaceTarget {
             chat_id: p.chat_id.clone(),
@@ -1339,9 +1370,6 @@ impl EngineRpc {
             .map_err(Into::into)
     }
 
-    /// Catalogs also serve projectless sessions, which have no workspace space.
-    /// Keep workspace validation for project targets and use only a known local
-    /// chat's persisted cwd (or home) for a projectless conversation.
     async fn catalog_root(&self, p: &FileSearchParams) -> Result<std::path::PathBuf, RpcError> {
         if p.space_id.is_none() && p.path.is_none() {
             let Some(chat_id) = &p.chat_id else {
@@ -1365,11 +1393,6 @@ impl EngineRpc {
         self.file_search_root(p).await
     }
 
-    /// The one folder a chat's reply images (`![alt](path)`) may come from:
-    /// its working folder on this host. Refused, failing closed, when the chat
-    /// runs elsewhere, has no folder of its own, or works in the home folder,
-    /// above it, or around Zeron's own data — so a reply can never show an
-    /// image from all of home, or another chat's attachments.
     fn chat_image_root(&self, chat_id: &str) -> Result<std::path::PathBuf, RpcError> {
         let refused = |why: &str| RpcError::BadParams(why.into());
         let chat = self
@@ -1381,7 +1404,6 @@ impl EngineRpc {
             return Err(refused("chat belongs to another device"));
         }
         let home = session_home_dir().map_err(refused)?;
-        // The data dir always exists; uploads and scratch may live elsewhere.
         let data = [
             self.repos.data_dir().to_path_buf(),
             self.uploads.dir().to_path_buf(),
@@ -1396,15 +1418,6 @@ impl EngineRpc {
         .map_err(refused)
     }
 
-    /// Accept only a checkout already named by a local chat or contained in a
-    /// local space. Remote clients must not turn this RPC into an arbitrary path probe.
-    ///
-    /// Clients watch a chat's `sourceContext.repoRoot`, which the engine
-    /// captured from that chat's own checkout, so it is accepted like the
-    /// chat's cwd without asking git. That root is canonical (`\\?\C:\…` on
-    /// Windows) and never equals the cwd there, so before this every watch
-    /// ran `git worktree list` once per local space, and a chat outside every
-    /// space failed and was retried that way for as long as it stayed open.
     async fn change_request_root(&self, cwd: &str) -> Result<std::path::PathBuf, RpcError> {
         let requested = std::path::PathBuf::from(cwd);
         let unknown = || RpcError::BadParams("cwd is not a known checkout on this device".into());
@@ -1421,10 +1434,6 @@ impl EngineRpc {
                             std::path::Path::new(&source.repo_root) == requested.as_path()
                         }))
             }) {
-                // A removed worktree is still named by its chats; it has no
-                // checkout to resolve and no PR to watch. Checked only once a
-                // chat names the path, so an unknown path's answer never
-                // depends on whether it exists.
                 return if crate::repos::Repos::path_exists(&requested).await {
                     Ok(requested)
                 } else {
@@ -1438,8 +1447,6 @@ impl EngineRpc {
                 .filter(|space| space.device_id == local_device)
             {
                 let space_path = std::path::Path::new(&space.path);
-                // `git worktree list` in a plain folder walks every parent
-                // directory looking for a repository first.
                 if !space.git_detected {
                     if let Some(folder) = self.repos.same_folder(space_path, &requested).await {
                         return Ok(folder);
@@ -1464,10 +1471,6 @@ impl EngineRpc {
         Err(unknown())
     }
 
-    /// Most-recent-first paths the current chat actually touched, followed by
-    /// files still changed in its checkout. The search worker validates and
-    /// normalizes them against the resolved root before using them as ranking
-    /// hints, so stale or out-of-workspace tool paths simply disappear.
     fn featured_file_paths(&self, chat_id: &str) -> Vec<String> {
         let mut paths = Vec::new();
         let mut seen = HashSet::new();
@@ -1518,12 +1521,6 @@ impl EngineRpc {
         paths
     }
 
-    /// An agent login runs on `target`, but the browser that finishes it runs
-    /// HERE: while the login waits on a loopback callback, this device's same
-    /// port forwards to it over P2P ([`zeron_preview::login`]). The forwarder
-    /// opens when a reply first names the port and closes when the login
-    /// finishes, fails, is cancelled or its time runs out; a port taken here
-    /// fails the login with that reason instead of stranding the browser.
     async fn forward_agent_login(
         &self,
         target: &str,
@@ -1609,7 +1606,6 @@ impl EngineRpc {
                         }
                         reply
                     }
-                    // Done, failed, expired, or unreachable: the login is over.
                     _ => {
                         previews.close_login_tunnel(&login_id);
                         reply
@@ -1635,8 +1631,68 @@ impl EngineRpc {
         }
     }
 
-    /// Forward a device-addressed call over the target device's relay. On transport
-    /// failure the cached link is invalidated so the next call re-dials.
+    async fn follow_update_status(
+        &self,
+        target: String,
+        params: serde_json::Value,
+    ) -> Result<RpcReply, RpcError> {
+        const RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+        const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
+        let first = match self.forward(&target, methods::UPDATE_STATUS, params.clone()).await? {
+            RpcReply::Stream(stream) => stream,
+            value @ RpcReply::Value(_) => return Ok(value),
+        };
+        let rpc = self.clone();
+        let followed = (Some(first), None::<serde_json::Value>);
+        let stream = futures::stream::unfold(followed, move |(mut current, mut last)| {
+            let (rpc, target, params) = (rpc.clone(), target.clone(), params.clone());
+            async move {
+                loop {
+                    if let Some(stream) = current.as_mut() {
+                        match tokio::time::timeout(ASK_AGAIN, stream.next()).await {
+                            Ok(Some(item)) => {
+                                if last.as_ref() == Some(&item) {
+                                    continue;
+                                }
+                                last = Some(item.clone());
+                                return Some((item, (current, last)));
+                            }
+                            Ok(None) => {
+                                current = None;
+                                tokio::time::sleep(RETRY).await;
+                            }
+                            Err(_) => {}
+                        }
+                    } else {
+                        tokio::time::sleep(RETRY).await;
+                    }
+                    if let Ok(RpcReply::Stream(stream)) =
+                        rpc.forward(&target, methods::UPDATE_STATUS, params.clone()).await
+                    {
+                        current = Some(stream);
+                    }
+                }
+            }
+        });
+        Ok(RpcReply::Stream(stream.boxed()))
+    }
+
+    async fn forward_apply_update(
+        &self,
+        target: &str,
+        params: serde_json::Value,
+    ) -> Result<RpcReply, RpcError> {
+        if let Some(links) = &self.links
+            && let Err(err) = links.client(target).await
+        {
+            tracing::info!(%target, error = %err, "update asked of a device that can't be reached");
+            return Err(RpcError::Failed(
+                "That device can't be reached right now, so the update didn't start.".into(),
+            ));
+        }
+        self.forward(target, methods::APPLY_UPDATE, params).await
+    }
+
     async fn forward(
         &self,
         target: &str,
@@ -1650,8 +1706,6 @@ impl EngineRpc {
         };
         let client = links.client(target).await?;
         if is_stream_method(method) {
-            // Streams are unbounded by design (a quiet WATCH_* is healthy);
-            // only unary calls below get the reply deadline.
             if matches!(
                 method,
                 methods::OWN_VOICE_V2
@@ -1682,9 +1736,6 @@ impl EngineRpc {
                     return Err(err);
                 }
             };
-            // Pipe remote items; the held client keeps the link's RpcClient alive for
-            // the stream's lifetime. A remote error just ends the stream (the relay
-            // link-down path fails pending calls; stream receivers close).
             let stream = futures::stream::unfold((rx, client), |(mut rx, client)| async move {
                 rx.recv().await.map(|item| (item, (rx, client)))
             });
@@ -1699,13 +1750,12 @@ impl EngineRpc {
                 }
                 Err(err)
             }
+            Err(_) if method == methods::APPLY_HARNESS_UPDATE => {
+                Err(RpcError::Failed(
+                    "The update is still running on that device. Its row shows how it ends.".into(),
+                ))
+            }
             Err(_) => {
-                // No reply inside the deadline. The link may be a zombie — the
-                // relay's auto-pong keeps a dead host socket looking alive
-                // (ws3 auto-pong incident) — so drop it; the next call re-dials.
-                // NOTE: the remote may still complete the forwarded work; the
-                // caller sees a retryable failure instead of hanging forever
-                // (the "Sending…" wedge, 2026-08-18).
                 links.invalidate(target);
                 Err(RpcError::Transport(format!(
                     "no reply from device {target} for {method} within {}s",
@@ -1715,9 +1765,103 @@ impl EngineRpc {
         }
     }
 
-    /// Terminal I/O for a terminal on `target`: a direct link when the two
-    /// devices can reach each other, the relay otherwise
-    /// ([`crate::remote_terminals`]). Writes never wait on the network.
+    fn show_command(&self, device: Option<&str>, started: &serde_json::Value) {
+        let zeron_rpc::Caller::Agent { chat: Some(chat) } = zeron_rpc::caller() else {
+            return;
+        };
+        let Some(id) = started["id"].as_str() else {
+            return;
+        };
+        let name = device.and_then(|device| {
+            self.workspace
+                .read_devices()
+                .ok()?
+                .into_iter()
+                .find(|d| d.id == device)
+                .map(|d| d.name)
+        });
+        let task = crate::commands::CommandTask {
+            device: device.map(str::to_owned),
+            id: id.to_owned(),
+            task: zeron_proto::BackgroundTask {
+                id: match device {
+                    Some(device) => format!("{id}@{device}"),
+                    None => id.to_owned(),
+                },
+                command: started["command"].as_str().unwrap_or_default().to_owned(),
+                description: name.map(|name| format!("on {name}")),
+                started_at: chrono::Utc::now(),
+            },
+        };
+        let follower = self.clone();
+        let (chat_id, device) = (chat.clone(), task.device.clone());
+        self.commands.show(&self.sessions, &chat, task, move || {
+            tokio::spawn(follower.follow_commands(chat_id, device))
+        });
+    }
+
+    async fn follow_commands(self, chat: String, device: Option<String>) {
+        const COMMANDS_UNREACHABLE: Duration = Duration::from_secs(120);
+        const REDIAL: Duration = Duration::from_secs(3);
+        let heartbeat_every =
+            Duration::from_millis(zeron_proto::view::SESSION_HEARTBEAT_MS as u64 / 2);
+        let mut heartbeat = tokio::time::interval(heartbeat_every);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut lost_since: Option<tokio::time::Instant> = None;
+        loop {
+            let watched = match &device {
+                None => Ok(self.commands.watch(chat.clone())),
+                Some(target) => match self
+                    .forward(
+                        target,
+                        methods::WATCH_BACKGROUND_COMMANDS,
+                        serde_json::json!({ "chatId": chat }),
+                    )
+                    .await
+                {
+                    Ok(RpcReply::Stream(stream)) => Ok(stream),
+                    Ok(RpcReply::Value(_)) => Err(()),
+                    Err(error) => {
+                        tracing::debug!(%chat, %target, %error, "commands' device not followed yet");
+                        Err(())
+                    }
+                },
+            };
+            if let Ok(mut listed) = watched {
+                lost_since = None;
+                loop {
+                    tokio::select! {
+                        item = listed.next() => {
+                            let Some(item) = item else { break };
+                            let running: HashSet<String> = item
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter(|c| c["status"] == "running")
+                                .filter_map(|c| c["id"].as_str().map(str::to_owned))
+                                .collect();
+                            self.sessions.retain_commands(&chat, &device, |id| running.contains(id));
+                            if !self.commands.followed(&self.sessions, &chat, &device) {
+                                return;
+                            }
+                        }
+                        _ = heartbeat.tick() => self.sessions.heartbeat(&chat),
+                    }
+                }
+            }
+            let since = *lost_since.get_or_insert_with(tokio::time::Instant::now);
+            if since.elapsed() >= COMMANDS_UNREACHABLE {
+                tracing::info!(%chat, ?device, "commands' device out of reach: no longer shown");
+                self.sessions.retain_commands(&chat, &device, |_| false);
+            }
+            if !self.commands.followed(&self.sessions, &chat, &device) {
+                return;
+            }
+            self.sessions.heartbeat(&chat);
+            tokio::time::sleep(REDIAL).await;
+        }
+    }
+
     async fn remote_terminal(
         &self,
         target: &str,
@@ -1793,7 +1937,6 @@ impl EngineRpc {
         zeron_proto::voice::VoiceRejection,
     > {
         use zeron_proto::voice::VoiceRejection;
-        // Without Codex here a retry can never connect: ask for an install.
         if !self
             .registry
             .resolve(HarnessId::Codex)
@@ -1830,9 +1973,9 @@ impl EngineRpc {
                 parent_chat_id,
                 child_kind,
                 cloud: _,
+                cloud_reach: _,
             } => {
-                // A voice orchestrator is hidden, so the chats it creates are
-                // the user's top-level sessions rather than its side chats.
+                tracing::debug!(target: "first_word", chat = %chat_id, "create chat");
                 let parent_chat_id = parent_chat_id
                     .filter(|parent| !zeron_proto::voice::is_orchestrator_chat(parent));
                 self.workspace
@@ -1897,8 +2040,6 @@ impl EngineRpc {
                     })
                     .map(|chat| chat.id.clone())
                     .collect();
-                // Their children on Cloud with no project of their own (side
-                // chats on a deleted machine, delegates) go with them.
                 let orphans: Vec<String> = chats
                     .iter()
                     .filter(|chat| {
@@ -1920,9 +2061,6 @@ impl EngineRpc {
                 }
                 cloud_chats.extend(orphans);
                 self.delete_cloud_machines(cloud_chats);
-                // Best-effort teardown of live runs we host for the deleted chats
-                // (the doc rows are already tombstoned; a straggler run would only
-                // write into an orphaned session doc).
                 let sessions = self.sessions.clone();
                 let doc_host = self.doc_host.clone();
                 let chat_ids = deleted.chat_ids;
@@ -1978,12 +2116,7 @@ impl EngineRpc {
                 self.workspace.change_sidebar_pin(&change).map_err(failed)
             }
             MutateParams::SetChatConfig { chat_id, config } => {
-                // A chat may change provider between turns, never during one:
-                // the live run belongs to the old harness and would keep
-                // writing into the transcript the new one is about to read.
-                // (Only a hosting engine knows about the turn; on any other
-                // device the row simply syncs to the host, which turns the
-                // stale session away at dispatch.)
+                tracing::debug!(target: "first_word", chat = %chat_id, "set chat config");
                 let switching = self
                     .workspace
                     .chat(&chat_id)
@@ -2013,35 +2146,29 @@ impl EngineRpc {
                     .ok()
                     .flatten()
                     .is_some_and(|chat| zeron_proto::is_cloud_device(&chat.device_id, ""));
-                // A Cloud chat's children on Cloud go with it: its delegates
-                // (each on a machine of its own, which would otherwise outlive
-                // the parent) and its side chats (on its machine, now gone).
-                let children: Vec<String> = if on_cloud {
-                    self.workspace
-                        .read_chats()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|chat| {
-                            chat.parent_chat_id.as_deref() == Some(chat_id.as_str())
-                                && zeron_proto::is_cloud_device(&chat.device_id, "")
-                        })
-                        .map(|chat| chat.id)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let children = chat_descendants(
+                    &self.workspace.read_chats().unwrap_or_default(),
+                    &chat_id,
+                    on_cloud,
+                );
+                let cloud_children: Vec<String> = children
+                    .iter()
+                    .filter(|(_, cloud)| *cloud)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                let children: Vec<String> = children.into_iter().map(|(id, _)| id).collect();
                 self.voice.retire_chat(&chat_id);
                 self.workspace.delete_chat(&chat_id).map_err(failed)?;
                 self.doc_host.purge_chat(&chat_id);
                 for child in &children {
                     self.voice.retire_chat(child);
                     if let Err(err) = self.workspace.delete_chat(child) {
-                        tracing::warn!(chat = %child, error = %err, "deleting a Cloud chat's child failed");
+                        tracing::warn!(chat = %child, error = %err, "deleting a deleted chat's child failed");
                     }
                     self.doc_host.purge_chat(child);
                 }
                 if on_cloud {
-                    self.delete_cloud_machines(std::iter::once(chat_id).chain(children).collect());
+                    self.delete_cloud_machines(std::iter::once(chat_id).chain(cloud_children).collect());
                 }
                 Ok(())
             }
@@ -2050,6 +2177,47 @@ impl EngineRpc {
                 .rename_device(&device_id, &name)
                 .map_err(failed)
                 .map(drop),
+            MutateParams::RemoveDevice { device_id } => {
+                if device_id == self.workspace.device_id() {
+                    return Err(RpcError::BadParams("this_device".into()));
+                }
+                let row = self
+                    .workspace
+                    .read_devices()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|d| d.id == device_id);
+                let cloud = zeron_proto::is_cloud_device(&device_id, "")
+                    || row.as_ref().is_some_and(|d| {
+                        zeron_proto::is_cloud_device(&d.id, &d.platform)
+                            || d.capabilities.iter().any(|c| {
+                                c == zeron_proto::CLOUD_SESSION_CAPABILITY || c == zeron_proto::CLOUD_ACCOUNT_CAPABILITY
+                            })
+                    });
+                if cloud {
+                    return Err(RpcError::BadParams("cloud_device".into()));
+                }
+                if self.workspace.peer_liveness(&device_id) == zeron_rpc::PeerLiveness::Live {
+                    return Err(RpcError::Failed("device_online".into()));
+                }
+                self.workspace
+                    .delete_device(&device_id)
+                    .map_err(failed)
+                    .map(drop)
+            }
+            MutateParams::SetChatSleep { chat_id, until } => {
+                let until = match until {
+                    Some(ms) => Some(
+                        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+                            .ok_or_else(|| RpcError::BadParams("until is no time".into()))?,
+                    ),
+                    None => None,
+                };
+                self.workspace
+                    .set_chat_sleep(&chat_id, until)
+                    .map_err(failed)
+                    .map(drop)
+            }
             MutateParams::MarkChatSeen { chat_id, at } => {
                 let at = at
                     .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
@@ -2063,8 +2231,30 @@ impl EngineRpc {
     }
 }
 
-/// An RPC rejection is scoped to the requested capability. Only a broken
-/// transport means the shared device link itself cannot carry other calls.
+fn chat_descendants(
+    chats: &[zeron_proto::Chat],
+    root: &str,
+    root_on_cloud: bool,
+) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::from([root]);
+    let mut frontier: Vec<(&str, bool)> = vec![(root, root_on_cloud)];
+    while let Some((parent, parent_on_cloud)) = frontier.pop() {
+        for chat in chats {
+            if chat.parent_chat_id.as_deref() != Some(parent) {
+                continue;
+            }
+            let on_cloud = zeron_proto::is_cloud_device(&chat.device_id, "");
+            if (on_cloud && !parent_on_cloud) || !seen.insert(chat.id.as_str()) {
+                continue;
+            }
+            out.push((chat.id.clone(), on_cloud));
+            frontier.push((chat.id.as_str(), on_cloud));
+        }
+    }
+    out
+}
+
 fn should_invalidate_link(error: &RpcError) -> bool {
     matches!(error, RpcError::Closed | RpcError::Transport(_))
 }
@@ -2083,13 +2273,6 @@ fn change_request_rpc_error(error: ChangeRequestError) -> RpcError {
     RpcError::Capability(code.into())
 }
 
-/// Reply deadline for a relay-forwarded unary call. The relay is WebSocket
-/// frames through a DO: a dropped frame (host socket replaced mid-call, DO
-/// restart) loses the reply SILENTLY — the DO's auto-pong keeps the client
-/// socket looking healthy — and an unbounded await wedged callers forever
-/// (the composer's permanent "Sending…", 2026-08-18). Network-bound git and
-/// update methods get a long leash; worktree creation checks out a full tree;
-/// everything else is interactive and must fail fast.
 #[derive(Default)]
 pub(crate) struct Installations(
     std::sync::Mutex<std::collections::HashMap<HarnessId, zeron_harness::CancellationToken>>,
@@ -2157,8 +2340,6 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<(), zeron_harness::HarnessError>>,
 {
-    // A Cloud device registers only Codex + Claude Code; installing anything
-    // else would put a CLI on it that nothing may run (or probe).
     if !registry.is_registered(harness) {
         return Err(RpcError::Failed(format!(
             "{harness:?} is not available on this device"
@@ -2175,9 +2356,6 @@ where
     Ok(registry.descriptors())
 }
 
-/// Whether a client asked for the agents added from the ACP registry in a
-/// harness catalog (`includeRegistry`): older clients read harness ids
-/// strictly and would refuse a whole list over one they don't know.
 fn include_registry(params: &serde_json::Value) -> bool {
     params
         .get("includeRegistry")
@@ -2199,28 +2377,45 @@ fn forward_deadline(method: &str) -> std::time::Duration {
         }
         methods::INSTALL_HARNESS | methods::ADD_ACP_AGENT => Duration::from_secs(15 * 60),
         methods::LIST_ACP_REGISTRY => Duration::from_secs(60),
-        // An agent started, then asked for a session (its own timeouts).
         methods::GET_ACP_AGENT_SIGN_IN | methods::SIGN_OUT_ACP_AGENT => Duration::from_secs(90),
-        // A full fleet of enabled providers is checked two at a time; each
-        // provider may need both a CLI probe and a network request.
         methods::CHECK_HARNESS_UPDATES => Duration::from_secs(4 * 60),
-        // Leave headroom beyond the provider's 15-minute mutation timeout for
-        // queueing, verification, and the relayed response itself.
-        methods::APPLY_HARNESS_UPDATE => Duration::from_secs(20 * 60),
+        methods::APPLY_HARNESS_UPDATE => crate::harness_updates::APPLY_REPLY_DEADLINE,
         methods::CREATE_WORKTREE => Duration::from_secs(120),
-        // Allow the adapter discovery budget plus relay and shutdown overhead.
+        methods::RUN_COMMAND => crate::commands::MAX_TIMEOUT + Duration::from_secs(30),
         methods::LIST_MODELS | methods::LIST_COMMANDS => Duration::from_secs(100),
         _ => Duration::from_secs(30),
     }
 }
 
-/// How long this device forwards a remote login's callback at most — the
-/// running engine reaps an abandoned login after the same 15 minutes.
 const LOGIN_TUNNEL_TTL: Duration = Duration::from_secs(15 * 60);
 
-/// ControlRpc methods that honor `targetDeviceId` (feature-inventory §2.1). Extend this
-/// list (plus [`is_stream_method`] for streams) to make more of the surface
-/// device-addressable — the handlers themselves need no changes.
+fn warm_signed_out(
+    snapshot: Option<&zeron_proto::AgentAccountsSnapshot>,
+    harness: zeron_proto::HarnessId,
+    set: impl Fn(&str) -> bool,
+) -> bool {
+    use zeron_proto::HarnessId;
+    let env: &[&str] = match harness {
+        HarnessId::ClaudeCode => &[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+        ],
+        HarnessId::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+        _ => return false,
+    };
+    let Some(snapshot) = snapshot else {
+        return false;
+    };
+    !env.iter().any(|name| set(name))
+        && !snapshot
+            .accounts
+            .iter()
+            .any(|account| account.harness == harness && account.active)
+}
+
 fn forwardable(method: &str) -> bool {
     if voice_remote::handles(method) {
         return true;
@@ -2244,8 +2439,14 @@ fn forwardable(method: &str) -> bool {
             | methods::SET_TITLE_SETTINGS
             | methods::GET_COMMIT_CREDIT
             | methods::SET_COMMIT_CREDIT
+            | methods::GET_ASYNC_DELEGATION
+            | methods::SET_ASYNC_DELEGATION
             | methods::GET_NATIVE_SUBAGENTS
             | methods::SET_NATIVE_SUBAGENTS
+            | methods::GET_CODE_MODE
+            | methods::SET_CODE_MODE
+            | methods::GET_ZERON_MCP_ONLY
+            | methods::SET_ZERON_MCP_ONLY
             | methods::SET_HARNESS_ENABLED
             | methods::LIST_MODELS
             | methods::LIST_SKILLS
@@ -2253,8 +2454,6 @@ fn forwardable(method: &str) -> bool {
             | methods::QUEUE_COMMAND
             | methods::TAKE_PROJECT_ACTION_SETUP
             | methods::WATCH_DOC_MESSAGES
-            // The queue lives on the chat doc, and only its host may send from
-            // it — same addressing as the command ledger next door.
             | methods::WATCH_QUEUE
             | methods::QUEUE_MESSAGE
             | methods::UPDATE_QUEUED_MESSAGE
@@ -2265,11 +2464,9 @@ fn forwardable(method: &str) -> bool {
             | methods::REMOVE_QUEUED_MESSAGE
             | methods::SEND_QUEUED_MESSAGE_NOW
             | methods::STEER_QUEUED_MESSAGE_NOW
-            // Repos/worktrees/folders are device-local filesystem state.
             | methods::LIST_REPOS
             | methods::ADD_REPO
             | methods::CLONE_REPO
-            // Answered by the Cloud device, which holds the GitHub grant.
             | methods::LIST_GITHUB_REPOS
             | methods::CREATE_REPO
             | methods::LIST_BRANCHES
@@ -2299,15 +2496,14 @@ fn forwardable(method: &str) -> bool {
             | methods::WATCH_WORKSPACE_FILES
             | methods::CREATE_WORKTREE
             | methods::DELETE_WORKTREE
-            // Project Actions live in the owning engine's private profile store.
             | methods::LIST_PROJECT_ACTIONS
             | methods::UPSERT_PROJECT_ACTION
             | methods::DELETE_PROJECT_ACTION
             | methods::RUN_PROJECT_ACTION
-            // Background processes run in the chat host's runtime.
             | methods::STOP_BACKGROUND_TASK
             | methods::READ_BACKGROUND_TASK_OUTPUT
-            // Checkout diffs are produced on the device holding the checkout.
+            | methods::STOP_WAITING
+            | methods::LIST_DELEGATED_TASKS
             | methods::WATCH_CHECKOUT_DIFFS
             | methods::WATCH_WORKSPACE_GIT_STATUS
             | methods::WATCH_CHECKOUT_CHANGE_REQUEST
@@ -2322,33 +2518,32 @@ fn forwardable(method: &str) -> bool {
             | methods::GET_CHECKOUT_DIFF
             | methods::DISCARD_WORKING_TREE
             | methods::GET_CHECKOUT_FILE_DIFF_TEXT
-            // Terminals live on the chat's host device.
             | methods::OPEN_TERMINAL
             | methods::SUBSCRIBE_TERMINAL
             | methods::WRITE_TERMINAL
             | methods::RESIZE_TERMINAL
             | methods::CLOSE_TERMINAL
             | methods::TERMINAL_STATUS
-            // Agent accounts are per-device CLI logins (the device switcher
-            // retargets which device's logins are shown).
+            | methods::RUN_COMMAND
+            | methods::READ_COMMAND_OUTPUT
+            | methods::STOP_COMMAND
+            | methods::LIST_BACKGROUND_COMMANDS
+            | methods::WATCH_BACKGROUND_COMMANDS
             | methods::LIST_AGENT_ACCOUNTS
             | methods::ACTIVATE_AGENT_ACCOUNT
             | methods::FORGET_AGENT_ACCOUNT
+            | methods::RENAME_AGENT_ACCOUNT
             | methods::START_AGENT_LOGIN
             | methods::COMPLETE_AGENT_LOGIN
             | methods::POLL_AGENT_LOGIN
             | methods::CANCEL_AGENT_LOGIN
             | methods::RELAY_AGENT_LOGIN_CALLBACK
             | methods::CONSUME_CODEX_RESET_CREDIT
-            // Uploads/attachments target the chat's host device (the agent reads
-            // the committed file from that device's disk).
             | methods::UPLOAD_CHUNK
             | methods::UPLOAD_COMMIT
             | methods::READ_ATTACHMENT_CHUNK
             | methods::READ_CHAT_IMAGE_CHUNK
-            // A command's whole output lives in its host's run journal.
             | methods::READ_TOOL_OUTPUT
-            // Updates report/apply on the device whose binary they concern.
             | methods::UPDATE_STATUS
             | methods::APPLY_UPDATE
             | methods::WATCH_HARNESS_UPDATES
@@ -2357,24 +2552,23 @@ fn forwardable(method: &str) -> bool {
             | methods::CANCEL_HARNESS_UPDATE
             | methods::DISMISS_HARNESS_UPDATE
             | methods::SET_HARNESS_UPDATE_POLICY
-            // Plugins are per device (what it runs, what it allowed): Settings
-            // → Plugins' device switcher lists, declines, turns off, installs
-            // (from a link; it lands waiting there) and removes them on
-            // another of your devices from this one. Allowing stays with
-            // that device's own window (`zeron_rpc::peer_refused`, both ends).
             | methods::LIST_PLUGINS
             | methods::WATCH_PLUGINS
+            | methods::REVIEW_PLUGIN
             | methods::DECIDE_PLUGIN
             | methods::SET_PLUGIN_OFF
             | methods::REMOVE_PLUGIN
             | methods::INSTALL_PLUGIN
+            | methods::STAGE_PLUGIN_PACKAGE
             | methods::CHECK_PLUGIN_UPDATES
             | methods::UPDATE_PLUGIN
             | methods::PLUGIN_STATUS
+            | methods::LIST_MCP_SERVERS
+            | methods::WATCH_MCP_SERVERS
+            | methods::REFRESH_MCP_SERVERS
     )
 }
 
-/// Forwardable methods whose reply is a stream (proxied item-by-item).
 fn is_stream_method(method: &str) -> bool {
     if method == methods::OWN_VOICE_V2 {
         return true;
@@ -2384,6 +2578,7 @@ fn is_stream_method(method: &str) -> bool {
         methods::WATCH_DOC_MESSAGES
             | methods::WATCH_QUEUE
             | methods::SUBSCRIBE_TERMINAL
+            | methods::WATCH_BACKGROUND_COMMANDS
             | methods::WATCH_CHECKOUT_DIFFS
             | methods::WATCH_WORKSPACE_GIT_STATUS
             | methods::WATCH_CHECKOUT_CHANGE_REQUEST
@@ -2391,10 +2586,10 @@ fn is_stream_method(method: &str) -> bool {
             | methods::UPDATE_STATUS
             | methods::WATCH_HARNESS_UPDATES
             | methods::WATCH_PLUGINS
+            | methods::WATCH_MCP_SERVERS
     )
 }
 
-/// A watch receiver as a stream: current value first, then every change.
 fn watch_stream<T>(rx: watch::Receiver<T>) -> BoxStream<'static, serde_json::Value>
 where
     T: serde::Serialize + Clone + Send + Sync + 'static,
@@ -2412,33 +2607,98 @@ where
     .boxed()
 }
 
-/// The transcript watch as delta frames (`zeron_doc::transcript_delta`): a
-/// full `reset` first, then only changed entries per commit — the whole-Vec
-/// serialization here was the per-tick cost that scaled with transcript size.
+fn wants_changes(params: &serde_json::Value) -> bool {
+    params.get("changes").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+type SentRows = (Vec<String>, std::collections::HashMap<String, serde_json::Value>);
+
+fn keyed_changes_stream<T>(rx: watch::Receiver<Vec<T>>, key: &'static str) -> BoxStream<'static, serde_json::Value>
+where
+    T: serde::Serialize + Send + Sync + 'static,
+{
+    futures::stream::unfold((rx, None::<SentRows>), move |(mut rx, mut last)| async move {
+        loop {
+            if last.is_some() {
+                rx.changed().await.ok()?;
+            }
+            let rows: Vec<serde_json::Value> = {
+                let borrowed = rx.borrow_and_update();
+                borrowed.iter().filter_map(|row| serde_json::to_value(row).ok()).collect()
+            };
+            let (frame, sent) = keyed_frame(rows, key, last.take());
+            last = Some(sent);
+            if let Some(frame) = frame {
+                return Some((frame, (rx, last)));
+            }
+        }
+    })
+    .boxed()
+}
+
+fn keyed_frame(rows: Vec<serde_json::Value>, key: &str, last: Option<SentRows>) -> (Option<serde_json::Value>, SentRows) {
+    let keys: Vec<String> = rows
+        .iter()
+        .map(|row| row.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_owned())
+        .collect();
+    let Some((last_keys, mut last_rows)) = last else {
+        let by_key = keys.iter().cloned().zip(rows.iter().cloned()).collect();
+        return (Some(serde_json::Value::Array(rows)), (keys, by_key));
+    };
+    let mut changed = Vec::new();
+    let mut now_rows = std::collections::HashMap::with_capacity(rows.len());
+    for (k, row) in keys.iter().zip(rows) {
+        if last_rows.remove(k).as_ref() != Some(&row) {
+            changed.push(row.clone());
+        }
+        now_rows.insert(k.clone(), row);
+    }
+    let removed: Vec<&String> = last_keys.iter().filter(|k| !now_rows.contains_key(*k)).collect();
+    let kept = last_keys.iter().filter(|k| now_rows.contains_key(*k));
+    let was: std::collections::HashSet<&String> = last_keys.iter().collect();
+    let added = keys.iter().filter(|k| !was.contains(k));
+    let reordered = !kept.chain(added).eq(keys.iter());
+    if changed.is_empty() && removed.is_empty() && !reordered {
+        return (None, (keys, now_rows));
+    }
+    let mut frame = serde_json::json!({ "changed": changed, "removed": removed });
+    if reordered {
+        frame["order"] = serde_json::json!(keys);
+    }
+    (Some(frame), (keys, now_rows))
+}
+
 fn doc_messages_stream(
     rx: watch::Receiver<crate::doc_host::TranscriptSnapshot>,
     doc: std::sync::Arc<zeron_doc::SessionDoc>,
+    options: zeron_doc::DiffOptions,
 ) -> BoxStream<'static, serde_json::Value> {
-    use zeron_doc::transcript_delta::{TranscriptFrame, diff_transcript};
+    doc_messages_stream_from(rx, doc, options, None)
+}
+
+fn doc_messages_stream_from(
+    rx: watch::Receiver<crate::doc_host::TranscriptSnapshot>,
+    doc: std::sync::Arc<zeron_doc::SessionDoc>,
+    options: zeron_doc::DiffOptions,
+    start: Option<(crate::doc_host::TranscriptSnapshot, zeron_doc::TranscriptBaseline)>,
+) -> BoxStream<'static, serde_json::Value> {
+    use zeron_doc::transcript_delta::{TranscriptFrame, diff_transcript_with};
+    let (prev, baseline) = match start {
+        Some((snapshot, baseline)) => (Some(snapshot), baseline),
+        None => (None, zeron_doc::TranscriptBaseline::default()),
+    };
+    let usage = prev.as_ref().map(|_| doc.context_usage());
     futures::stream::unfold(
-        (
-            rx,
-            None::<crate::doc_host::TranscriptSnapshot>,
-            doc,
-            None,
-            zeron_doc::TranscriptBaseline::default(),
-        ),
-        |(mut rx, mut prev, doc, mut previous_usage, mut opening_baseline)| async move {
+        (rx, prev, doc, usage.flatten(), baseline),
+        move |(mut rx, mut prev, doc, mut previous_usage, mut opening_baseline)| async move {
             loop {
                 if prev.is_some() {
                     rx.changed().await.ok()?;
                 }
-                // Watchers retain the immutable published snapshot. Each
-                // connection used to deep-copy the entire transcript here.
                 let current = rx.borrow_and_update().clone();
                 let frame = match prev.as_ref() {
                     None => TranscriptFrame::reset(&current.entries),
-                    Some(prev) => diff_transcript(&prev.entries, &current.entries),
+                    Some(prev) => diff_transcript_with(&prev.entries, &current.entries, options),
                 };
                 let replay_baseline = match prev.as_ref() {
                     None => {
@@ -2451,11 +2711,6 @@ fn doc_messages_stream(
                             &current.replay_baseline,
                         ) =>
                     {
-                        // The tracker only observes changes after attach; its
-                        // baseline omits unchanged cached parts. Preserve this
-                        // subscription's opening cutoff without capturing live
-                        // appends or sharing another viewer's later cutoff.
-                        // Ordinary live updates never rebuild this metadata.
                         let mut baseline = (*current.replay_baseline).clone();
                         for (entry, parts) in &opening_baseline.entries {
                             let merged = baseline.entries.entry(entry.clone()).or_default();
@@ -2469,8 +2724,6 @@ fn doc_messages_stream(
                     _ => None,
                 };
                 prev = Some(current);
-                // No-op commits (a second watcher attaching, command-only
-                // changes) produce empty deltas — skip the frame entirely.
                 let usage = doc.context_usage();
                 if frame.is_empty_delta() && usage == previous_usage && replay_baseline.is_none() {
                     continue;
@@ -2489,11 +2742,149 @@ fn doc_messages_stream(
     .boxed()
 }
 
-/// First paint reads only the local tail; full history is deferred until the
-/// next stream poll. No network dependency or persisted truncation.
+async fn windowed_doc_messages_stream(
+    host: crate::doc_host::DocHost,
+    chat_id: String,
+    window: zeron_doc::TranscriptWindow,
+) -> Result<BoxStream<'static, serde_json::Value>, RpcError> {
+    use zeron_doc::transcript_delta::{TranscriptFrame, diff_transcript};
+    let (rx, doc) = tokio::task::spawn_blocking(move || {
+        let handle = host.open(&chat_id)?;
+        Ok::<_, crate::EngineError>((handle.watch_messages(), handle.doc_arc()))
+    })
+    .await
+    .map_err(|e| RpcError::Failed(e.to_string()))?
+    .map_err(|e| RpcError::Failed(e.to_string()))?;
+    Ok(futures::stream::unfold(
+        (rx, doc, window, None, None, None),
+        |(mut rx, doc, window, mut prev, mut prev_info, mut prev_usage)| async move {
+            loop {
+                let prev_slice: Option<&Vec<std::sync::Arc<zeron_doc::SessionMessageEntry>>> =
+                    prev.as_ref();
+                if prev_slice.is_some() {
+                    rx.changed().await.ok()?;
+                }
+                let current = rx.borrow_and_update().clone();
+                let (slice, info) = window.apply(&current.entries);
+                let frame = match prev.as_ref() {
+                    None => TranscriptFrame::reset(slice),
+                    Some(prev) => diff_transcript(prev, slice),
+                };
+                let usage = doc.context_usage();
+                let unchanged = frame.is_empty_delta()
+                    && prev_info.as_ref() == Some(&info)
+                    && prev_usage == Some(usage);
+                prev = Some(slice.to_vec());
+                if unchanged {
+                    continue;
+                }
+                let mut value = serde_json::to_value(zeron_doc::TranscriptUpdate {
+                    frame,
+                    context_usage: usage,
+                    replay_baseline: None,
+                })
+                .ok()?;
+                value["window"] = serde_json::to_value(&info).ok()?;
+                prev_info = Some(info);
+                prev_usage = Some(usage);
+                return Some((value, (rx, doc, window, prev, prev_info, prev_usage)));
+            }
+        },
+    )
+    .boxed())
+}
+
+const SINCE_TAIL_ENTRIES: usize = 48;
+const SINCE_TAIL_PARTS: usize = 2_048;
+
+async fn since_doc_messages_stream(
+    host: crate::doc_host::DocHost,
+    chat_id: String,
+    options: zeron_doc::DiffOptions,
+    known: Vec<(String, u64)>,
+) -> Result<BoxStream<'static, serde_json::Value>, RpcError> {
+    let (preview, handle, known) = match tokio::task::spawn_blocking(move || {
+        let handle = host.open(&chat_id)?;
+        let tail = match handle.transcript_is_long() {
+            true => handle.doc().read_newest_entries(SINCE_TAIL_ENTRIES, SINCE_TAIL_PARTS)?,
+            false => Vec::new(),
+        };
+        let (changed, holds) = zeron_doc::tail_since_known(&known, &tail);
+        if changed.is_empty() {
+            return since_stream(&handle, options, &known).map(Err);
+        }
+        let mut preview = serde_json::to_value(zeron_doc::TranscriptUpdate {
+            frame: zeron_doc::TranscriptFrame::reset(&changed),
+            context_usage: handle.doc().context_usage(),
+            replay_baseline: Some(zeron_doc::TranscriptBaseline::capture(&changed)),
+        })
+        .map_err(|e| crate::EngineError::Other(e.to_string()))?;
+        preview["historyPending"] = serde_json::Value::Bool(true);
+        Ok::<_, crate::EngineError>(Ok((preview, handle, holds)))
+    })
+    .await
+    .map_err(|e| RpcError::Failed(e.to_string()))?
+    .map_err(|e| RpcError::Failed(e.to_string()))?
+    {
+        Ok(first) => first,
+        Err(stream) => return Ok(stream),
+    };
+    let rest = futures::stream::once(async move {
+        match tokio::task::spawn_blocking(move || since_stream(&handle, options, &known)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "transcript since failed");
+                futures::stream::empty().boxed()
+            }
+            Err(error) => {
+                tracing::warn!(%error, "transcript since failed");
+                futures::stream::empty().boxed()
+            }
+        }
+    })
+    .flatten();
+    Ok(futures::stream::once(async move { preview }).chain(rest).boxed())
+}
+
+fn since_stream(
+    handle: &crate::doc_host::ChatDocHandle,
+    options: zeron_doc::DiffOptions,
+    known: &[(String, u64)],
+) -> Result<BoxStream<'static, serde_json::Value>, crate::EngineError> {
+    let (rx, doc, first, start) = {
+        let rx = handle.watch_messages();
+        handle.publish_messages();
+        let current = rx.borrow().clone();
+        let baseline = zeron_doc::TranscriptBaseline::capture(&current.entries);
+        let frame = zeron_doc::delta_from_known(known, &current.entries);
+        let sent = match &frame {
+            zeron_doc::TranscriptFrame::Delta { upsert, .. } => {
+                let entries: Vec<_> = upsert.iter().map(|u| u.entry.clone()).collect();
+                zeron_doc::TranscriptBaseline::capture(&entries)
+            }
+            _ => baseline.clone(),
+        };
+        let mut first = serde_json::to_value(zeron_doc::TranscriptUpdate {
+            frame,
+            context_usage: handle.doc().context_usage(),
+            replay_baseline: Some(sent),
+        })
+        .map_err(|e| crate::EngineError::Other(e.to_string()))?;
+        first["since"] = serde_json::Value::Bool(true);
+        first["orderSum"] = serde_json::json!(zeron_doc::order_sum(
+            current.entries.iter().map(|e| e.id.as_str())
+        ));
+        (rx, handle.doc_arc(), first, (current, baseline))
+    };
+    Ok(futures::stream::once(async move { first })
+        .chain(doc_messages_stream_from(rx, doc, options, Some(start)))
+        .boxed())
+}
+
 async fn opening_doc_messages_stream(
     host: crate::doc_host::DocHost,
     chat_id: String,
+    options: zeron_doc::DiffOptions,
 ) -> Result<BoxStream<'static, serde_json::Value>, RpcError> {
     let (handle, preview) = tokio::task::spawn_blocking(move || {
         let handle = host.open(&chat_id)?;
@@ -2510,13 +2901,10 @@ async fn opening_doc_messages_stream(
     .await
     .map_err(|e| RpcError::Failed(e.to_string()))?
     .map_err(|e| RpcError::Failed(e.to_string()))?;
-    // Do not build the full mirror before yielding the preview.
-    // The next poll attaches normally and begins with a complete
-    // authoritative reset; subsequent frames use normal deltas.
     let full = futures::stream::once(async move {
         match tokio::task::spawn_blocking(move || (handle.watch_messages(), handle.doc_arc())).await
         {
-            Ok((rx, doc)) => doc_messages_stream(rx, doc),
+            Ok((rx, doc)) => doc_messages_stream(rx, doc, options),
             Err(error) => {
                 tracing::warn!(%error, "transcript opening failed");
                 futures::stream::empty().boxed()
@@ -2529,10 +2917,6 @@ async fn opening_doc_messages_stream(
         .boxed())
 }
 
-/// Authentication-only RPC surface used while the headed app is waiting for a
-/// production WorkOS session. Keeping this independent from [`EngineRpc`] lets
-/// the UI show its sign-in and organization gates before identity-scoped Loro
-/// stores are opened.
 #[derive(Clone)]
 pub struct AuthRpc {
     auth: Auth,
@@ -2567,8 +2951,6 @@ impl RpcService for AuthRpc {
         match method {
             methods::AUTH_STATUS => Ok(RpcReply::Stream(watch_stream(self.auth.watch_state()))),
             methods::SIGN_IN => {
-                // `{screenHint?, fresh?}`; absent (the desktop app's `{}`),
-                // the hosted page opens as it always has.
                 let options: crate::auth::SignInOptions = if params.is_null() {
                     Default::default()
                 } else {
@@ -2582,7 +2964,6 @@ impl RpcService for AuthRpc {
                 RpcReply::value(&serde_json::json!({ "url": url }))
             }
             methods::ACCESS_TOKEN => {
-                // Local IPC only: the relay refuses it (`zeron_rpc::local_only`).
                 let (token, expires_at) = self
                     .auth
                     .access_token_with_expiry()
@@ -2590,9 +2971,6 @@ impl RpcService for AuthRpc {
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&serde_json::json!({ "token": token, "expiresAt": expires_at }))
             }
-            // Local IPC, the app's token only (agents and the relay are
-            // refused before here): a fresh interactive sign-in whose ticket
-            // stays in the engine, then the deletion it allows (R16).
             methods::STEP_UP => {
                 let url = self
                     .auth
@@ -2607,9 +2985,6 @@ impl RpcService for AuthRpc {
                     confirm: String,
                 }
                 let p: P = parse_params(params)?;
-                // Answered, not failed: `{ok: true}`, or `{ok: false, error:
-                // <code>, message, organization?}` with a stable code
-                // ([`crate::auth::DeleteAccountError::code`]).
                 match self.auth.delete_account(&p.confirm).await {
                     Ok(()) => RpcReply::value(&serde_json::json!({ "ok": true })),
                     Err(error) => {
@@ -2709,36 +3084,129 @@ impl crate::remote_terminals::Relay for EngineRpc {
     }
 }
 
+impl EngineRpc {
+    fn delegation(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        match method {
+            methods::REGISTER_DELEGATED_TASK => {
+                let p: RegisterDelegatedParams = parse_params(params)?;
+                let child = self
+                    .workspace
+                    .chat(&p.child_chat_id)
+                    .map_err(|e| RpcError::Failed(e.to_string()))?
+                    .filter(|child| child.parent_chat_id.as_deref() == Some(p.chat_id.as_str()))
+                    .ok_or_else(|| RpcError::Failed("That chat isn't a child of this one".into()))?;
+                let sessions = self.workspace.merged_sessions(&self.sessions.watch_sessions());
+                let title = [p.title.as_deref(), child.title.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .map(zeron_proto::view::single_line)
+                    .find(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| "Subagent".into());
+                let task = self
+                    .sessions
+                    .delegations()
+                    .register(crate::delegation::NewTask {
+                        parent_turn_id: crate::delegation::current_turn(&self.doc_host, &p.chat_id),
+                        parent_chat_id: p.chat_id,
+                        target_device_id: child.device_id.clone(),
+                        message_id: p.message_id,
+                        harness: child
+                            .config
+                            .as_ref()
+                            .map_or_else(|| self.doc_host.harness_for(&child.id), |c| c.harness),
+                        model: child.config.as_ref().and_then(|c| c.model.clone()),
+                        title: title.chars().take(120).collect(),
+                        mode: p.mode.unwrap_or_default(),
+                        completion_wake: p.completion_wake.unwrap_or_default(),
+                        baseline: crate::delegation::baseline_of(&sessions, &child),
+                        child_chat_id: child.id,
+                    })
+                    .map_err(RpcError::Failed)?;
+                RpcReply::value(&task)
+            }
+            methods::UPDATE_DELEGATED_TASK => {
+                let p: UpdateDelegatedParams = parse_params(params)?;
+                let tasks = self.sessions.delegations();
+                let ok = match p.action.as_str() {
+                    "cancel" => match tasks.cancel(&p.chat_id, &p.task_id) {
+                        Some(task) => {
+                            if task.is_open() {
+                                crate::delegation::interrupt(&self.doc_host, &task.child_chat_id);
+                            }
+                            true
+                        }
+                        None => false,
+                    },
+                    "acknowledge" => tasks.acknowledge(&p.chat_id, &p.task_id, p.status),
+                    "async" => tasks.make_async(&p.chat_id, &p.task_id),
+                    "discard" => tasks.discard(&p.chat_id, &p.task_id),
+                    other => return Err(RpcError::BadParams(format!("unknown action {other:?}"))),
+                };
+                RpcReply::value(&serde_json::json!({ "ok": ok }))
+            }
+            methods::NOTE_HANDED => {
+                let p: NoteHandedParams = parse_params(params)?;
+                let ok = self.sessions.note_handed(
+                    &p.chat_id,
+                    zeron_proto::AgentEvent::Handed {
+                        index: p.index,
+                        chat_id: p.handed_chat_id,
+                        title: p.title,
+                        message: p.message,
+                    },
+                );
+                RpcReply::value(&serde_json::json!({ "ok": ok }))
+            }
+            methods::LIST_DELEGATED_TASKS => {
+                let p: StopWaitingParams = parse_params(params)?;
+                let sessions = self.workspace.merged_sessions(&self.sessions.watch_sessions());
+                RpcReply::value(&self.sessions.delegations().views(&p.chat_id, &sessions))
+            }
+            methods::GET_ASYNC_DELEGATION => RpcReply::value(&self.sessions.async_delegation().status()),
+            methods::SET_ASYNC_DELEGATION => {
+                let p: AsyncDelegationParams = parse_params(params)?;
+                let setting = self.sessions.async_delegation();
+                setting.set(p.enabled);
+                RpcReply::value(&setting.status())
+            }
+            _ => Err(RpcError::UnknownMethod(method.to_owned())),
+        }
+    }
+}
+
 #[async_trait]
 impl RpcService for EngineRpc {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
-        // An agent's chats: capped at its own access, runs as the chat is
-        // set, attributed by Zeron (rpc/agent_gate.rs). Before forwarding.
         let params = self.agent_gate(method, params)?;
-        // Device-addressed routing: forward calls that target another device over its
-        // relay. The target compares the id to its own, so forwards cannot loop.
+        if method == methods::DEVICE_STATS {
+            return self.device_stats(params).await;
+        }
         if forwardable(method)
             && let Some(target) = params.get("targetDeviceId").and_then(|v| v.as_str())
             && target != self.doc_host.device_id()
         {
             let target = target.to_string();
-            // A file on this device can't be read there: another device
-            // installs from a link.
             if method == methods::INSTALL_PLUGIN && params.get("path").is_some_and(|p| !p.is_null()) {
                 return Err(RpcError::BadParams(
                     "Another device installs a plugin from a link (url), not a file on this one".into(),
                 ));
             }
-            // Allowing a plugin is that device's person's, in its own window
-            // (the receiving side refuses it too: `zeron_rpc::peer_refused`).
             if zeron_rpc::peer_refused(method, &params) {
                 return Err(RpcError::Failed(format!(
                     "{method}: only that device's own window can do that. It's waiting for you there."
                 )));
             }
-            // Settings → Providers' Cloud: its logins live in the vault.
-            if crate::cloud_accounts::is_cloud_accounts_target(&target)
-                && crate::cloud_accounts::handles(method)
+            if zeron_rpc::app_forward_only(method, &params) {
+                if !zeron_rpc::caller().is_local() {
+                    return Err(crate::plugins::reviews::needed("Allowing a plugin on another device"));
+                }
+                let reply = self.forward(&target, method, params).await;
+                return reply.map_err(|error| remote_plugins::older_engine(&target, method, error));
+            }
+            if crate::cloud_accounts::handles(method)
+                && (crate::cloud_accounts::is_cloud_accounts_target(&target)
+                    || (target.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX)
+                        && !crate::runner::is_cloud_platform()))
             {
                 return Box::pin(crate::cloud_accounts::dispatch(
                     self.cloud(),
@@ -2763,8 +3231,6 @@ impl RpcService for EngineRpc {
             ) {
                 return self.forward_agent_login(&target, method, params).await;
             }
-            // Pair while the open crosses the relay, so the terminal's
-            // stream usually starts on the direct link.
             if method == methods::OPEN_TERMINAL
                 && let Some(previews) = &self.previews
             {
@@ -2778,6 +3244,19 @@ impl RpcService for EngineRpc {
                     | methods::CLOSE_TERMINAL
             ) {
                 return self.remote_terminal(&target, method, params).await;
+            }
+            if method == methods::UPDATE_STATUS {
+                return self.follow_update_status(target, params).await;
+            }
+            if method == methods::APPLY_UPDATE {
+                return self.forward_apply_update(&target, params).await;
+            }
+            if method == methods::RUN_COMMAND && params["background"] == true {
+                let started = self.forward(&target, method, params).await?;
+                if let RpcReply::Value(started) = &started {
+                    self.show_command(Some(&target), started);
+                }
+                return Ok(started);
             }
             return self.forward(&target, method, params).await;
         }
@@ -2794,8 +3273,6 @@ impl RpcService for EngineRpc {
         if voice_remote::handles(method) {
             return self.voice_remote(method, params).await;
         }
-        // Signing out retires this device's plugin signing key first, while
-        // the session can still revoke it on the edge.
         if method == methods::SIGN_OUT
             && self.auth().is_ok_and(|auth| !auth.is_runner())
             && let Some(plugins) = self.plugins.clone()
@@ -2807,14 +3284,17 @@ impl RpcService for EngineRpc {
                 .handle(method, params)
                 .await;
         }
-        // Cloud device + credential vault: IPC-only (never in `forwardable`),
-        // acting for this runtime's signed-in user against the edge. Boxed so
-        // its state stays out of this dispatcher's already-large frame.
         if crate::plugins::handles(method) {
             let Some(plugins) = self.plugins.clone() else {
                 return Err(RpcError::Failed("Plugins aren't available here".into()));
             };
             return Box::pin(async move { plugins.dispatch(method, params).await }).await;
+        }
+        if crate::mcp_servers::handles(method) {
+            let Some(mcp_servers) = self.mcp_servers.clone() else {
+                return Err(RpcError::Failed("MCP servers aren't available here".into()));
+            };
+            return Box::pin(async move { mcp_servers.handle_rpc(method, params).await }).await;
         }
         if crate::acp_registry::handles(method) {
             return Box::pin(crate::acp_registry::dispatch(
@@ -2826,6 +3306,14 @@ impl RpcService for EngineRpc {
             .await;
         }
         if crate::cloud_client::handles(method) {
+            if matches!(
+                method,
+                methods::CLOUD_SESSION_WAKE | methods::CLOUD_SESSION_RETRY
+            ) && let Ok(p) = serde_json::from_value::<ChatParams>(params.clone())
+                && let Err(err) = self.doc_host.restart_waiting_clocks(&p.chat_id)
+            {
+                tracing::warn!(chat = %p.chat_id, %err, "waiting messages not restarted for a wake");
+            }
             return Box::pin(crate::cloud_client::dispatch(
                 self.cloud(),
                 &self.agent_accounts,
@@ -2893,6 +3381,22 @@ impl RpcService for EngineRpc {
                     .map_err(RpcError::Failed)?;
                 RpcReply::value(&self.registry.native_subagent_settings())
             }
+            methods::GET_CODE_MODE => RpcReply::value(&self.registry.code_mode_settings()),
+            methods::GET_ZERON_MCP_ONLY => RpcReply::value(&self.registry.zeron_mcp_only_settings()),
+            methods::SET_ZERON_MCP_ONLY => {
+                let p: SetHarnessEnabledParams = parse_params(params)?;
+                self.registry
+                    .set_zeron_mcp_only(p.harness, p.enabled)
+                    .map_err(RpcError::Failed)?;
+                RpcReply::value(&self.registry.zeron_mcp_only_settings())
+            }
+            methods::SET_CODE_MODE => {
+                let p: SetHarnessEnabledParams = parse_params(params)?;
+                self.registry
+                    .set_code_mode(p.harness, p.enabled)
+                    .map_err(RpcError::Failed)?;
+                RpcReply::value(&self.registry.code_mode_settings())
+            }
             methods::SET_HARNESS_ENABLED => {
                 let include = include_registry(&params);
                 let p: SetHarnessEnabledParams = parse_params(params)?;
@@ -2900,8 +3404,6 @@ impl RpcService for EngineRpc {
                 if let Some(coordinator) = &self.harness_updates {
                     coordinator.refresh_enabled();
                 }
-                // Fresh catalog in the reply: the page repaints from it in one
-                // round trip, and a refused/raced toggle self-corrects.
                 RpcReply::value(&self.registry.descriptors_for(include))
             }
             methods::LIST_MODELS => {
@@ -2919,6 +3421,9 @@ impl RpcService for EngineRpc {
                 )
                 .await
                 .map_err(|e| RpcError::Failed(e.to_string()))?;
+                if let Some(plugins) = &self.plugins {
+                    plugins.agents().observe_models(p.harness, &models);
+                }
                 RpcReply::value(&models)
             }
             methods::LIST_SKILLS => {
@@ -2985,6 +3490,48 @@ impl RpcService for EngineRpc {
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&serde_json::json!({ "commandId": command_id }))
             }
+            methods::WARM_START => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct WarmStartParams {
+                    chat_id: String,
+                    request: zeron_proto::RunRequest,
+                    #[serde(default)]
+                    typed: bool,
+                }
+                let p: WarmStartParams = parse_params(params.clone())?;
+                let Some(harness) = p.request.harness else {
+                    return Err(RpcError::BadParams("a warm start names its harness".into()));
+                };
+                if warm_signed_out(
+                    self.agent_accounts.watch_snapshots().borrow().as_ref(),
+                    harness,
+                    |name| std::env::var_os(name).is_some_and(|v| !v.is_empty()),
+                ) {
+                    self.sessions.warm_stop(&p.chat_id).await;
+                    return RpcReply::value(
+                        &serde_json::json!({ "outcome": crate::sessions::WarmOutcome::Unsupported }),
+                    );
+                }
+                if params
+                    .get("targetDeviceId")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|target| target != self.doc_host.device_id())
+                {
+                    return RpcReply::value(&serde_json::json!({ "outcome": crate::sessions::WarmOutcome::Unsupported }));
+                }
+                let outcome = self
+                    .sessions
+                    .warm_start(&p.chat_id, harness, p.request, p.typed)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&serde_json::json!({ "outcome": outcome }))
+            }
+            methods::WARM_STOP => {
+                let p: ChatParams = parse_params(params)?;
+                self.sessions.warm_stop(&p.chat_id).await;
+                RpcReply::value(&serde_json::json!({}))
+            }
             methods::TAKE_PROJECT_ACTION_SETUP => {
                 let p: TakeProjectActionSetupParams = parse_params(params)?;
                 let outcome = self
@@ -3021,9 +3568,6 @@ impl RpcService for EngineRpc {
                 struct ForkParams {
                     chat_id: String,
                     source_chat_id: String,
-                    /// Where the fork hangs in the tree. Defaults to the
-                    /// source; a side chat's own fork button passes the
-                    /// side chat's parent so the copy lists as a sibling.
                     #[serde(default)]
                     parent_chat_id: Option<String>,
                 }
@@ -3073,7 +3617,7 @@ impl RpcService for EngineRpc {
                 let mut chat = source.clone();
                 chat.id = p.chat_id;
                 chat.parent_chat_id = Some(parent_chat_id);
-                chat.title = None; // First side-chat turn receives its own generated title.
+                chat.title = None;
                 chat.archived = false;
                 chat.created_at = chrono::Utc::now();
                 chat.last_message_at = None;
@@ -3082,8 +3626,6 @@ impl RpcService for EngineRpc {
                 chat.harness_session_id = None;
                 chat.harness_session_cwd = None;
                 chat.room_gen = Some(2);
-                // Missing rows open on chat2. Persist history before publishing
-                // the registry row so a crash cannot leave a discoverable empty fork.
                 let target = self.doc_host.open(&chat.id).map_err(failed)?;
                 let existing = target
                     .doc()
@@ -3094,19 +3636,12 @@ impl RpcService for EngineRpc {
                     .filter(|entry| !existing.iter().any(|e| e.id == entry.id))
                 {
                     let mut entry = entry.clone();
-                    // Historical approvals belong to the source runtime; they
-                    // must never block or send answers from the new composer.
-                    // So does a subagent still running there: nothing in the
-                    // fork would ever settle its copied chip, so the copy
-                    // settles the chip `failed`, like run end and the restart
-                    // sweep; the subagent's doc stays the source's.
                     for part in &mut entry.parts {
                         match part {
                             zeron_doc::MessagePart::Input {
                                 resolved, answers, ..
                             } => {
                                 if !*resolved {
-                                    // Never answered in the source; closed here.
                                     *answers = Some(Vec::new());
                                 }
                                 *resolved = true;
@@ -3124,9 +3659,6 @@ impl RpcService for EngineRpc {
                         .push_message(&entry)
                         .map_err(|e| RpcError::Failed(e.to_string()))?;
                 }
-                // The seam: everything above came from the source. Its own
-                // entry (system role, complete) so the copied history and the
-                // fork's first turn never share a row.
                 let marker_id = format!("fork:{}", chat.id);
                 if !existing.iter().any(|e| e.id == marker_id) {
                     let source_title = source
@@ -3200,29 +3732,61 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&serde_json::json!({}))
             }
             methods::WATCH_DOC_MESSAGES => {
-                // Opt-in: older viewports retain the full-reset contract.
                 let opening_tail = params
                     .get("openingTail")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let options = zeron_doc::DiffOptions {
+                    part_patches: params
+                        .get("partPatches")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                };
+                let window = params
+                    .get("window")
+                    .filter(|v| !v.is_null())
+                    .map(|v| serde_json::from_value::<zeron_doc::TranscriptWindow>(v.clone()))
+                    .transpose()
+                    .map_err(|e| RpcError::BadParams(e.to_string()))?;
+                let known = params
+                    .get("known")
+                    .filter(|v| !v.is_null())
+                    .map(|v| serde_json::from_value::<Vec<(String, u64)>>(v.clone()))
+                    .transpose()
+                    .map_err(|e| RpcError::BadParams(e.to_string()))?;
                 let p: ChatParams = parse_params(params)?;
-                // An open transcript keeps its chat's checkout diff live (and
-                // discardable) even when the chat is archived; the guard lives
-                // exactly as long as the stream.
+                let viewer = (!matches!(zeron_rpc::caller(), zeron_rpc::Caller::Agent { .. }))
+                    .then(|| self.sessions.retain_viewer(&p.chat_id));
+                if let Some(window) = window {
+                    return windowed_doc_messages_stream(self.doc_host.clone(), p.chat_id, window)
+                        .await
+                        .map(|stream| {
+                            RpcReply::Stream(
+                                stream
+                                    .map(move |frame| {
+                                        let _held = &viewer;
+                                        frame
+                                    })
+                                    .boxed(),
+                            )
+                        });
+                }
                 let interest = self.diff_sync.retain_chat(&p.chat_id);
-                let stream = if opening_tail {
-                    opening_doc_messages_stream(self.doc_host.clone(), p.chat_id).await?
+                let stream = if let Some(known) = known {
+                    since_doc_messages_stream(self.doc_host.clone(), p.chat_id, options, known).await?
+                } else if opening_tail {
+                    opening_doc_messages_stream(self.doc_host.clone(), p.chat_id, options).await?
                 } else {
                     let handle = self
                         .doc_host
                         .open(&p.chat_id)
                         .map_err(|e| RpcError::Failed(e.to_string()))?;
-                    doc_messages_stream(handle.watch_messages(), handle.doc_arc())
+                    doc_messages_stream(handle.watch_messages(), handle.doc_arc(), options)
                 };
                 Ok(RpcReply::Stream(
                     stream
                         .map(move |frame| {
-                            let _held = &interest;
+                            let _held = (&interest, &viewer);
                             frame
                         })
                         .boxed(),
@@ -3249,13 +3813,28 @@ impl RpcService for EngineRpc {
             }
             methods::QUEUE_MESSAGE => {
                 let p: QueueMessageParams = parse_params(params)?;
+                if let Some(cfg) = &p.config {
+                    let switching = self
+                        .workspace
+                        .chat(&p.chat_id)
+                        .map_err(|e| RpcError::Failed(e.to_string()))?
+                        .and_then(|chat| chat.config)
+                        .is_some_and(|current| current.harness != cfg.harness);
+                    if switching && !self.host_switches_providers(&p.chat_id) {
+                        return Err(RpcError::Failed(
+                            "This chat's computer needs a newer Zeron to switch provider".into(),
+                        ));
+                    }
+                }
                 let id = self
                     .doc_host
-                    .queue_message_with_behavior(
+                    .queue_message_with_config(
                         &p.chat_id,
                         &p.text,
                         p.attachments,
                         p.hold_for_turn_end,
+                        p.transfers,
+                        p.config,
                     )
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&serde_json::json!({ "id": id }))
@@ -3347,11 +3926,81 @@ impl RpcService for EngineRpc {
             }
             methods::STOP_BACKGROUND_TASK => {
                 let p: BackgroundTaskParams = parse_params(params)?;
+                if let Some((id, device)) = crate::commands::CommandTask::parse(&p.task_id) {
+                    match device.filter(|d| d != self.doc_host.device_id()) {
+                        Some(device) => {
+                            self.forward(
+                                &device,
+                                methods::STOP_COMMAND,
+                                serde_json::json!({ "id": id }),
+                            )
+                            .await?;
+                        }
+                        None => {
+                            self.commands.stop(&id).await.map_err(RpcError::Failed)?;
+                        }
+                    }
+                    self.sessions.hide_command(&p.chat_id, &p.task_id);
+                    return RpcReply::value(&serde_json::json!({ "stopping": true }));
+                }
                 let stopping = self.sessions.stop_background_task(&p.chat_id, &p.task_id);
                 RpcReply::value(&serde_json::json!({ "stopping": stopping }))
             }
+            methods::AWAIT_BACKGROUND => {
+                let p: AwaitBackgroundParams = parse_params(params)?;
+                if p.task_ids.is_empty() || p.task_ids.len() > 20 {
+                    return Err(RpcError::BadParams("name 1 to 20 task ids".into()));
+                }
+                match self
+                    .sessions
+                    .await_background(&p.chat_id, &p.task_ids, p.waiting.unwrap_or(true))
+                {
+                    Ok(outcome) => RpcReply::value(&serde_json::json!({
+                        "matched": outcome.matched,
+                        "unmatched": outcome.unmatched,
+                    })),
+                    Err(crate::sessions::AwaitRefused::NoRun) => Err(RpcError::Failed(
+                        "This chat has no running agent here".into(),
+                    )),
+                    Err(crate::sessions::AwaitRefused::NoWake) => Err(RpcError::Failed(
+                        "This agent's runtime doesn't wake it when background work ends, so it \
+                         can't wait on it after its turn. Wait for the work inside your turn \
+                         (poll or read its output) before you finish."
+                            .into(),
+                    )),
+                }
+            }
+            methods::REGISTER_DELEGATED_TASK
+            | methods::UPDATE_DELEGATED_TASK
+            | methods::NOTE_HANDED
+            | methods::LIST_DELEGATED_TASKS
+            | methods::GET_ASYNC_DELEGATION
+            | methods::SET_ASYNC_DELEGATION => self.delegation(method, params),
+            methods::STOP_WAITING => {
+                let p: StopWaitingParams = parse_params(params)?;
+                let stopped = self.sessions.stop_waiting(&p.chat_id);
+                RpcReply::value(&serde_json::json!({ "stopped": stopped }))
+            }
             methods::READ_BACKGROUND_TASK_OUTPUT => {
                 let p: BackgroundTaskParams = parse_params(params)?;
+                if let Some((id, device)) = crate::commands::CommandTask::parse(&p.task_id) {
+                    let output = match device.filter(|d| d != self.doc_host.device_id()) {
+                        Some(device) => match self
+                            .forward(
+                                &device,
+                                methods::READ_COMMAND_OUTPUT,
+                                serde_json::json!({ "id": id, "tail": true }),
+                            )
+                            .await
+                        {
+                            Ok(RpcReply::Value(value)) => serde_json::from_value(value).ok(),
+                            _ => None,
+                        },
+                        None => self.commands.tail(&id).ok(),
+                    };
+                    let output: Option<zeron_proto::BackgroundTaskOutput> = output;
+                    return RpcReply::value(&output);
+                }
                 let output = self
                     .sessions
                     .background_task_output(&p.chat_id, &p.task_id)
@@ -3377,8 +4026,6 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&serde_json::json!({ "sent": sent }))
             }
             methods::PROBE_SYNC => {
-                // Focus probes remain cheap. An explicit Retry may also allow
-                // one fresh, shared auth attempt before its cooldown expires.
                 if params.get("retry").and_then(serde_json::Value::as_bool) == Some(true)
                     && let Some(auth) = &self.auth
                 {
@@ -3447,6 +4094,59 @@ impl RpcService for EngineRpc {
             methods::WATCH_TRANSFERS => Ok(RpcReply::Stream(watch_stream(
                 self.doc_host.watch_transfers(),
             ))),
+            methods::WATCH_HELD_SENDS => Ok(RpcReply::Stream(watch_stream(
+                self.doc_host.watch_held_sends(),
+            ))),
+            methods::REMOVE_HELD_SEND => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct RemoveHeldSendParams {
+                    chat_id: String,
+                    id: String,
+                }
+                let p: RemoveHeldSendParams = parse_params(params)?;
+                let removed = self
+                    .doc_host
+                    .remove_held_send(&p.chat_id, &p.id)
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&serde_json::json!({ "removed": removed }))
+            }
+            methods::WATCH_WAITING_MESSAGES => {
+                let p: ChatParams = parse_params(params)?;
+                let (changes, held) = self
+                    .doc_host
+                    .watch_waiting_messages(&p.chat_id)
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                let host = self.doc_host.clone();
+                let chat = p.chat_id;
+                Ok(RpcReply::Stream(
+                    futures::stream::unfold(
+                        (changes, held, true),
+                        move |(mut changes, mut held, first)| {
+                            let host = host.clone();
+                            let chat = chat.clone();
+                            async move {
+                                if !first {
+                                    tokio::select! {
+                                        changed = changes.changed() => changed.ok()?,
+                                        changed = held.changed() => changed.ok()?,
+                                    }
+                                }
+                                changes.borrow_and_update();
+                                held.borrow_and_update();
+                                let items = tokio::task::spawn_blocking(move || {
+                                    host.waiting_messages(&chat).unwrap_or_default()
+                                })
+                                .await
+                                .unwrap_or_default();
+                                let value = serde_json::json!({ "items": items });
+                                Some((value, (changes, held, false)))
+                            }
+                        },
+                    )
+                    .boxed(),
+                ))
+            }
             methods::WATCH_PREVIEWS => {
                 let p: zeron_proto::WatchPreviewsParams = parse_params(params)?;
                 if self
@@ -3465,8 +4165,6 @@ impl RpcService for EngineRpc {
                 let changes = catalog.subscribe();
                 let chats = self.workspace.watch_chats();
                 let workspace = self.workspace.clone();
-                // This subscription stays on the viewing device. A remote chat
-                // selects advertised services, but its URL uses our local proxy.
                 let stream = futures::stream::unfold(
                     (changes, chats, true, workspace, catalog, p.chat_id),
                     |(mut changes, mut chats, first, workspace, catalog, chat_id)| async move {
@@ -3498,9 +4196,6 @@ impl RpcService for EngineRpc {
                             .as_ref()
                             .and_then(|p| p.file_name())
                             .map(|s| s.to_string_lossy().into_owned());
-                        // Servers in this checkout, and any this chat's agent
-                        // or terminals started elsewhere. Only Zeron-started
-                        // ones: an older peer advertises every listener.
                         snapshot.services.retain(|service| {
                             service.device_id == device
                                 && service.zeron_owned
@@ -3515,12 +4210,18 @@ impl RpcService for EngineRpc {
                 );
                 Ok(RpcReply::Stream(Box::pin(stream)))
             }
+            methods::WATCH_CHATS if wants_changes(&params) => Ok(RpcReply::Stream(
+                keyed_changes_stream(self.workspace.watch_chats(), "id"),
+            )),
             methods::WATCH_CHATS => {
                 Ok(RpcReply::Stream(watch_stream(self.workspace.watch_chats())))
             }
             methods::WATCH_SIDEBAR_PREFERENCES => Ok(RpcReply::Stream(watch_stream(
                 self.workspace.watch_sidebar_preferences(),
             ))),
+            methods::WATCH_DEVICES if wants_changes(&params) => Ok(RpcReply::Stream(
+                keyed_changes_stream(self.workspace.watch_devices(), "id"),
+            )),
             methods::WATCH_DEVICES => Ok(RpcReply::Stream(watch_stream(
                 self.workspace.watch_devices(),
             ))),
@@ -3528,10 +4229,12 @@ impl RpcService for EngineRpc {
                 self.workspace.watch_spaces(),
             ))),
             methods::WATCH_SESSIONS => {
-                // Local live statuses merged with remote devices' workspace rows.
                 let merged = self
                     .workspace
                     .merged_sessions_watch(self.sessions.watch_sessions());
+                if wants_changes(&params) {
+                    return Ok(RpcReply::Stream(keyed_changes_stream(merged, "chatId")));
+                }
                 Ok(RpcReply::Stream(watch_stream(merged)))
             }
             methods::LOCAL_DEVICE => {
@@ -3547,9 +4250,6 @@ impl RpcService for EngineRpc {
             }
             methods::IMPORT_LOCAL_WORKSPACE => {
                 let importer = self.local_importer()?.clone();
-                // Progress rides an unbounded channel: the importer is
-                // blocking (sqlite + fs) and must never wedge on a slow
-                // viewer; items are tiny and bounded by the chat count.
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
                 tokio::task::spawn_blocking(move || {
                     let emit = |event: crate::local_import::ImportEvent| {
@@ -3567,7 +4267,6 @@ impl RpcService for EngineRpc {
                             "errors": [format!("{err}")],
                         }));
                     }
-                    // tx drops here — the stream ends after the summary item.
                 });
                 Ok(RpcReply::Stream(Box::pin(futures::stream::poll_fn(
                     move |cx| rx.poll_recv(cx),
@@ -3575,27 +4274,25 @@ impl RpcService for EngineRpc {
             }
             methods::UPDATE_STATUS => Ok(RpcReply::Stream(watch_stream(self.updater()?.watch()))),
             methods::APPLY_UPDATE => {
-                let version = self
+                let applied = self
                     .updater()?
                     .apply()
                     .await
                     .map_err(|e| RpcError::Failed(format!("{e:#}")))?;
-                RpcReply::value(&serde_json::json!({ "ok": true, "version": version }))
+                RpcReply::value(&serde_json::json!({
+                    "ok": true,
+                    "version": applied.version,
+                    "updateId": applied.update_id,
+                }))
             }
             methods::WATCH_HARNESS_UPDATES => {
                 let coordinator = self.harness_updates()?;
-                // A view of the rows just opened: re-check any CLI that
-                // changed on disk since its last check (stat-only otherwise).
                 coordinator.recheck_changed_binaries_soon();
                 Ok(RpcReply::Stream(watch_stream(coordinator.watch())))
             }
             methods::CHECK_HARNESS_UPDATES => {
                 let p: HarnessUpdateParams = parse_params(params)?;
                 let coordinator = self.harness_updates()?.clone();
-                // Provider checks are engine-owned once accepted. If a
-                // Settings view closes or a relay drops, the request future
-                // may disappear; detaching the work prevents a permanent
-                // `Checking` status and still publishes the result by watch.
                 let statuses = tokio::spawn(async move {
                     if let Some(harness) = p.harness {
                         coordinator.check_one(harness).await?;
@@ -3652,13 +4349,17 @@ impl RpcService for EngineRpc {
                     parent_chat_id,
                     child_kind,
                     cloud,
+                    cloud_reach,
                 } = &p
                     && let Some(host) = Box::pin(self.cloud_chat_host(
                         chat_id,
                         space_id.as_deref(),
+                        device_id.as_deref(),
                         parent_chat_id.as_deref(),
+                        *child_kind,
                         branch.as_deref().filter(|b| !b.is_empty()),
                         *cloud,
+                        cloud_reach.filter(|_| zeron_rpc::caller().is_local()),
                         config.as_ref(),
                     ))
                     .await?
@@ -3669,8 +4370,6 @@ impl RpcService for EngineRpc {
                         }));
                     }
                     let failed = |e: crate::EngineError| RpcError::Failed(e.to_string());
-                    // The machine's checkout, not the project's folder on the
-                    // computer it lives on.
                     let cwd = host.cwd.clone().or_else(|| cwd.clone());
                     self.workspace
                         .create_chat_hosted(
@@ -3703,14 +4402,27 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&serde_json::json!({ "ok": true }))
             }
             methods::WATCH_CHECKOUT_DIFFS => {
-                Ok(RpcReply::Stream(watch_stream(self.diff_sync.watch_diffs())))
+                let interest = params
+                    .get("chatId")
+                    .and_then(|chat_id| chat_id.as_str())
+                    .map(|chat_id| self.diff_sync.retain_chat(chat_id));
+                Ok(RpcReply::Stream(
+                    watch_stream(self.diff_sync.watch_diffs())
+                        .map(move |frame| {
+                            let _held = &interest;
+                            frame
+                        })
+                        .boxed(),
+                ))
             }
             methods::WATCH_WORKSPACE_GIT_STATUS => {
                 let request: zeron_proto::WatchWorkspaceFilesRequest = parse_params(params)?;
                 let workspace = self.workspace_files.resolve_target(&request.target).await?;
+                let interest = match request.target.chat_id.as_deref() {
+                    Some(chat_id) => vec![self.diff_sync.retain_chat(chat_id)],
+                    None => self.diff_sync.retain_checkout(&workspace.root),
+                };
                 let rx = self.diff_sync.watch_git_statuses();
-                // Only this authorized checkout crosses the connection. None means
-                // unavailable, including plain folders and initial/restarting engines.
                 let stream = futures::stream::unfold(
                     (rx, workspace.checkout_id, None, false),
                     |(mut rx, checkout_id, mut previous, mut emitted)| async move {
@@ -3736,7 +4448,14 @@ impl RpcService for EngineRpc {
                         }
                     },
                 );
-                Ok(RpcReply::Stream(stream.boxed()))
+                Ok(RpcReply::Stream(
+                    stream
+                        .map(move |frame| {
+                            let _held = &interest;
+                            frame
+                        })
+                        .boxed(),
+                ))
             }
             methods::WATCH_CHECKOUT_CHANGE_REQUEST => {
                 let p: CheckoutChangeRequestParams = parse_params(params)?;
@@ -3757,8 +4476,6 @@ impl RpcService for EngineRpc {
                     repository: Option<String>,
                 }
                 let p: P = parse_params(params)?;
-                // Only a chat or project checkout on this device: a caller
-                // never probes arbitrary directories for their remotes.
                 let cwd = self.change_request_root(&p.cwd).await?;
                 let cwd = cwd.as_path();
                 let resolver = crate::source_control::ChangeRequestResolver::new();
@@ -3782,7 +4499,6 @@ impl RpcService for EngineRpc {
                     after: Option<String>,
                     #[serde(default)]
                     refresh: bool,
-                    /// Serve the first page's on-disk copy when there is one.
                     #[serde(default)]
                     cached: bool,
                 }
@@ -3911,13 +4627,7 @@ impl RpcService for EngineRpc {
                     .map_err(change_request_rpc_error)?;
                 RpcReply::value(&value)
             }
-            // One-shot scoped capture for the Changes pane: `branch` diffs the
-            // working tree against merge-base(baseRef, HEAD); `turn` diffs the
-            // turn-start tree snapshot against the current tree; anything else
-            // is the plain working-tree capture.
             methods::GET_CHECKOUT_DIFF => {
-                // Keep the scoped-diff future off the dispatcher's stack. The
-                // per-commit path adds another nested git-capture future.
                 Box::pin(async move {
                     #[derive(Deserialize)]
                     #[serde(rename_all = "camelCase")]
@@ -3948,8 +4658,6 @@ impl RpcService for EngineRpc {
                             crate::diff_sync::capture_diff_against(&self.repos, root, Some(&base))
                                 .await
                         }
-                        // One commit's own changes (History → per-commit tab):
-                        // parent (or the empty tree) vs the commit itself.
                         "commit" => {
                             let sha = p
                                 .commit_sha
@@ -3989,9 +4697,6 @@ impl RpcService for EngineRpc {
                 .await
             }
             methods::DISCARD_WORKING_TREE => {
-                // This destructive branch performs several nested filesystem
-                // futures. Box it so unrelated RPC calls do not inherit that
-                // state in the already-large dispatcher stack frame.
                 Box::pin(async move {
                     let p: DiscardWorkingTreeParams = parse_params(params)?;
                     let chat = self
@@ -4017,9 +4722,6 @@ impl RpcService for EngineRpc {
                         ));
                     }
 
-                    // Refuse the mutation when any local chat on this exact
-                    // checkout has a live run. We never interrupt an agent as a
-                    // side effect of discarding files.
                     let chats = self.workspace.watch_chats().borrow().clone();
                     for candidate in chats {
                         if candidate.device_id != self.doc_host.device_id() {
@@ -4069,9 +4771,6 @@ impl RpcService for EngineRpc {
                 .await
             }
             methods::GET_CHECKOUT_FILE_DIFF_TEXT => {
-                // This branch contains several large nested async futures. Keep it
-                // behind an allocation so every unrelated RPC does not carry that
-                // state in `EngineRpc::handle`'s stack frame.
                 Box::pin(async move {
                     let p: zeron_proto::GetCheckoutFileDiffTextRequest = parse_params(params)?;
                     let identity =
@@ -4082,8 +4781,6 @@ impl RpcService for EngineRpc {
                         return Err(RpcError::Failed("checkoutId does not match cwd".into()));
                     }
                     let root = identity.root.as_path();
-                    // A turn's base tree lives in the snapshot's own object
-                    // store, so the snapshot rides along with its sha.
                     let mut turn_snapshot = None;
                     let (snapshot, base, target) = match p.mode.as_str() {
                         "branch" => {
@@ -4256,9 +4953,6 @@ impl RpcService for EngineRpc {
                 } else {
                     parse_params(params)?
                 };
-                // A session machine lists with its own grant; any other device
-                // asks the edge, whose vault calls GitHub without the token
-                // ever leaving it.
                 let repos = match &self.credentials {
                     Some(broker) => broker
                         .list_github_repos(p.query.as_deref())
@@ -4274,13 +4968,10 @@ impl RpcService for EngineRpc {
                 #[derive(Deserialize)]
                 struct P {
                     url: String,
-                    /// Clone into `<parent>/<name>`; default `{data_dir}/repos`.
                     #[serde(default)]
                     parent: Option<String>,
                 }
                 let p: P = parse_params(params)?;
-                // Cloud: wire the GitHub grant into git's credential helper
-                // first, so private repositories clone.
                 let no_credentials = match &self.credentials {
                     Some(broker) => broker.ensure_git_credentials().await.err(),
                     None => None,
@@ -4423,9 +5114,6 @@ impl RpcService for EngineRpc {
                     .fetch_all(std::path::Path::new(&p.repo_path))
                     .await
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
-                // Remote refs are repository state too. Force the checkout
-                // watchers to publish a fresh snapshot instead of waiting for
-                // the repair tick (some platforms do not report packed-refs).
                 self.diff_sync.sync_all();
                 RpcReply::value(&serde_json::json!({ "ok": true }))
             }
@@ -4714,8 +5402,6 @@ impl RpcService for EngineRpc {
                 let p: ListProjectActionsParams = parse_params(params)?;
                 let space = self.local_project_action_space(&p.space_id)?;
                 let actions = self.project_actions.clone();
-                // Snapshots discover repository files; keep all filesystem work
-                // (including mutation persistence below) off the async worker.
                 let snapshot = tokio::task::spawn_blocking(move || {
                     actions.snapshot(&space.id, std::path::Path::new(&space.path))
                 })
@@ -4805,20 +5491,19 @@ impl RpcService for EngineRpc {
             }
             methods::OPEN_TERMINAL => {
                 let p: OpenTerminalParams = parse_params(params)?;
-                // Prefer an explicit real path (new-chat canvas has no row
-                // yet). `space-canvas:{spaceId}` names the selected project
-                // so a missing/tilde cwd still lands in that folder.
-                let chat_cwd = self
+                let hosted = self
                     .workspace
                     .chat(&p.chat_id)
                     .ok()
                     .flatten()
-                    .and_then(|chat| chat.cwd);
+                    .filter(|chat| chat.device_id == self.doc_host.device_id());
+                let chat_cwd = hosted.as_ref().and_then(|chat| chat.cwd.clone());
                 let space_cwd = canvas_space_id(&p.chat_id).and_then(|space_id| {
                     self.workspace
                         .space(space_id)
                         .ok()
                         .flatten()
+                        .filter(|space| space.device_id == self.doc_host.device_id())
                         .map(|space| space.path)
                 });
                 let cwd = resolve_open_terminal_cwd(
@@ -4832,7 +5517,7 @@ impl RpcService for EngineRpc {
                     .terminals
                     .open(&cwd, p.cols, p.rows)
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
-                if self.workspace.chat(&p.chat_id).ok().flatten().is_some() {
+                if hosted.is_some() {
                     self.terminals
                         .associate_chat(&session.id, &p.chat_id)
                         .map_err(|e| RpcError::Failed(e.to_string()))?;
@@ -4882,6 +5567,60 @@ impl RpcService for EngineRpc {
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&serde_json::json!({ "ok": true }))
             }
+            methods::RUN_COMMAND => {
+                let p: RunCommandParams = parse_params(params)?;
+                let chat_cwd = p
+                    .chat_id
+                    .as_deref()
+                    .and_then(|chat| self.workspace.chat(chat).ok().flatten())
+                    .filter(|chat| chat.device_id == self.doc_host.device_id())
+                    .and_then(|chat| chat.cwd);
+                let cwd =
+                    resolve_open_terminal_cwd(p.cwd, chat_cwd, None, &self.repos.scratch_root())
+                        .map_err(RpcError::Failed)?;
+                if p.background {
+                    let started = self
+                        .commands
+                        .start(&cwd, &p.command, p.chat_id.as_deref())
+                        .map_err(RpcError::Failed)?;
+                    if let Ok(value) = serde_json::to_value(&started) {
+                        self.show_command(None, &value);
+                    }
+                    return RpcReply::value(&started);
+                }
+                let timeout = p
+                    .timeout_ms
+                    .map(Duration::from_millis)
+                    .unwrap_or(crate::commands::DEFAULT_TIMEOUT);
+                let outcome = self
+                    .commands
+                    .run(&cwd, &p.command, timeout)
+                    .await
+                    .map_err(RpcError::Failed)?;
+                RpcReply::value(&outcome)
+            }
+            methods::READ_COMMAND_OUTPUT => {
+                let p: CommandIdParams = parse_params(params)?;
+                if p.tail {
+                    return RpcReply::value(&self.commands.tail(&p.id).map_err(RpcError::Failed)?);
+                }
+                RpcReply::value(&self.commands.read(&p.id).map_err(RpcError::Failed)?)
+            }
+            methods::STOP_COMMAND => {
+                let p: CommandIdParams = parse_params(params)?;
+                RpcReply::value(&self.commands.stop(&p.id).await.map_err(RpcError::Failed)?)
+            }
+            methods::LIST_BACKGROUND_COMMANDS => {
+                let chat = params.get("chatId").and_then(|c| c.as_str());
+                RpcReply::value(&self.commands.list(chat))
+            }
+            methods::WATCH_BACKGROUND_COMMANDS => {
+                let chat = params
+                    .get("chatId")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or_default();
+                Ok(RpcReply::Stream(self.commands.watch(chat.to_owned())))
+            }
             methods::TERMINAL_STATUS => {
                 let p: TerminalIdParams = parse_params(params)?;
                 let status = self
@@ -4919,6 +5658,35 @@ impl RpcService for EngineRpc {
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&snapshot)
             }
+            methods::ADD_AGENT_API_KEY => {
+                let p: AddAgentApiKeyParams = serde_json::from_value(params)
+                    .map_err(|_| RpcError::BadParams("expected {harness, provider, key}".into()))?;
+                if p
+                    .target_device_id
+                    .as_deref()
+                    .is_some_and(|target| !target.is_empty() && target != self.doc_host.device_id())
+                {
+                    return Err(RpcError::Failed(
+                        "API keys are added on the device that runs the agent — open Zeron there."
+                            .into(),
+                    ));
+                }
+                let snapshot = self
+                    .agent_accounts
+                    .add_api_key(p.harness, &p.provider, &p.key, p.name.as_deref())
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&snapshot)
+            }
+            methods::RENAME_AGENT_ACCOUNT => {
+                let p: RenameAgentAccountParams = parse_params(params)?;
+                let snapshot = self
+                    .agent_accounts
+                    .rename_account(p.harness, &p.account_id, &p.name)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&snapshot)
+            }
             methods::CONSUME_CODEX_RESET_CREDIT => {
                 let p: ConsumeCodexResetCreditParams = parse_params(params)?;
                 let outcome = self
@@ -4930,9 +5698,6 @@ impl RpcService for EngineRpc {
             }
             methods::START_AGENT_LOGIN => {
                 let p: StartAgentLoginParams = parse_params(params)?;
-                // A requester naming this device is no remote login at all:
-                // publishing a callback route for ourselves would be a no-op
-                // at best, so never register one.
                 let own_id = self.doc_host.device_id();
                 let requester = p
                     .requester_device_id
@@ -4997,14 +5762,11 @@ impl RpcService for EngineRpc {
                     .uploads
                     .commit(&p.upload_id, &p.file_name)
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
-                // Bytes just landed on this device: any command deferred on
-                // them (queued-attachment refs) is executable NOW.
                 self.doc_host.kick_drains();
                 RpcReply::value(&serde_json::json!({ "path": path }))
             }
             methods::READ_ATTACHMENT_CHUNK => {
                 let p: ReadAttachmentChunkParams = parse_params(params)?;
-                // Path jail: the uploads dir plus every workspace-known chat cwd.
                 let roots: Vec<std::path::PathBuf> = self
                     .workspace
                     .read_chats()
@@ -5035,9 +5797,6 @@ impl RpcService for EngineRpc {
             }
             methods::READ_TOOL_OUTPUT => {
                 let p: ReadToolOutputParams = parse_params(params)?;
-                // Only the host has the journal; the same chat check as a
-                // reply's pictures (`chat_image_root`). A subagent's doc is
-                // its root chat's.
                 let chat_id = crate::tool_output::journal_chat(&p.chat_id);
                 let chat = self
                     .workspace
@@ -5050,11 +5809,10 @@ impl RpcService for EngineRpc {
                 use crate::tool_output::ToolOutputError as E;
                 let chunk = self
                     .sessions
-                    .read_tool_output(&p.chat_id, &p.tool_id, p.offset)
+                    .read_tool_output(&p.chat_id, &p.tool_id, p.execution_key.as_deref(), p.offset)
                     .await
                     .map_err(|e| match e {
                         E::NotACommand | E::BadOffset => RpcError::BadParams(e.to_string()),
-                        // Stable codes: a client words these for its reader.
                         E::NotAvailable => RpcError::Capability(
                             capability_errors::TOOL_OUTPUT_UNAVAILABLE.into(),
                         ),
@@ -5082,15 +5840,11 @@ impl RpcService for EngineRpc {
                         zeron_proto::VISUAL_MAX_BYTES
                     )));
                 }
-                // Before decoding and storing anything (checked again below).
                 if !self.sessions.has_run(&p.chat_id) {
                     return Err(no_turn_for_visual());
                 }
                 let id = format!("v:{}", crate::new_id());
                 let assets = decode_visual_assets(&p.assets)?;
-                // Run the script the way the desktop will (setup, render,
-                // every draw, every control) before anyone sees it, so the
-                // agent gets its errors with line numbers and can fix them.
                 let uploads = self.uploads.clone();
                 let (stored_id, script) = (id.clone(), p.script);
                 let (path, report) = tokio::task::spawn_blocking(move || {
@@ -5107,7 +5861,6 @@ impl RpcService for EngineRpc {
                     );
                     let report = checked
                         .map_err(|e| RpcError::BadParams(format!("visual script failed: {e}")))?;
-                    // Assets first: a script is only ever found with its files.
                     uploads
                         .store_visual_assets(&stored_id, &assets)
                         .map_err(|e| RpcError::Failed(e.to_string()))?;
@@ -5141,7 +5894,6 @@ impl RpcService for EngineRpc {
                 if !self.sessions.has_run(&p.chat_id) {
                     return Err(no_turn_for("show_image"));
                 }
-                // Bounded before decoding: base64 is 4 bytes per 3.
                 if p.data.len() > zeron_proto::IMAGE_MAX_BYTES.div_ceil(3) * 4 {
                     return Err(RpcError::BadParams(format!(
                         "an image is at most {} MB",
@@ -5194,6 +5946,89 @@ impl RpcService for EngineRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_chat_starts_early_only_for_an_agent_not_known_signed_out() {
+        use zeron_proto::HarnessId;
+        let snapshot = |accounts: serde_json::Value| -> zeron_proto::AgentAccountsSnapshot {
+            serde_json::from_value(serde_json::json!({ "accounts": accounts, "warnings": [] }))
+                .unwrap()
+        };
+        let none = |_: &str| false;
+        let signed_out = snapshot(serde_json::json!([]));
+        let claude_in =
+            snapshot(serde_json::json!([{ "id": "a", "harness": "claude-code", "active": true }]));
+        let claude_saved =
+            snapshot(serde_json::json!([{ "id": "a", "harness": "claude-code", "active": false }]));
+        assert!(warm_signed_out(Some(&signed_out), HarnessId::ClaudeCode, none));
+        assert!(warm_signed_out(Some(&signed_out), HarnessId::Codex, none));
+        assert!(warm_signed_out(Some(&claude_saved), HarnessId::ClaudeCode, none));
+        assert!(!warm_signed_out(Some(&claude_in), HarnessId::ClaudeCode, none));
+        assert!(!warm_signed_out(Some(&signed_out), HarnessId::ClaudeCode, |n| n
+            == "ANTHROPIC_API_KEY"));
+        assert!(!warm_signed_out(Some(&signed_out), HarnessId::Codex, |n| n == "OPENAI_API_KEY"));
+        assert!(!warm_signed_out(None, HarnessId::ClaudeCode, none));
+        assert!(!warm_signed_out(Some(&signed_out), HarnessId::Opencode, none));
+    }
+
+    fn apply_frame(list: &[serde_json::Value], frame: &serde_json::Value, key: &str) -> Vec<serde_json::Value> {
+        if let Some(whole) = frame.as_array() {
+            return whole.clone();
+        }
+        let id = |row: &serde_json::Value| row[key].as_str().unwrap_or_default().to_owned();
+        let removed: Vec<&str> = frame["removed"].as_array().unwrap().iter().filter_map(|k| k.as_str()).collect();
+        let mut rows: Vec<serde_json::Value> = list.iter().filter(|row| !removed.contains(&id(row).as_str())).cloned().collect();
+        for row in frame["changed"].as_array().unwrap() {
+            match rows.iter_mut().find(|r| id(r) == id(row)) {
+                Some(slot) => *slot = row.clone(),
+                None => rows.push(row.clone()),
+            }
+        }
+        if let Some(order) = frame["order"].as_array() {
+            rows = order.iter().filter_map(|k| rows.iter().find(|r| id(r) == k.as_str().unwrap()).cloned()).collect();
+        }
+        rows
+    }
+
+    #[test]
+    fn a_keyed_watch_sends_only_the_rows_that_changed() {
+        use serde_json::json;
+        let lists = [
+            json!([{ "id": "a", "seen": 1 }, { "id": "b", "seen": 1 }, { "id": "c", "seen": 1 }]),
+            json!([{ "id": "a", "seen": 1 }, { "id": "b", "seen": 2 }, { "id": "c", "seen": 1 }]),
+            json!([{ "id": "a", "seen": 1 }, { "id": "b", "seen": 2 }, { "id": "c", "seen": 1 }]),
+            json!([{ "id": "c", "seen": 1 }, { "id": "a", "seen": 1 }, { "id": "d", "seen": 0 }]),
+            json!([]),
+        ];
+        let mut sent = None;
+        let mut shown: Vec<serde_json::Value> = Vec::new();
+        let mut frames = Vec::new();
+        for list in &lists {
+            let rows = list.as_array().unwrap().clone();
+            let (frame, now) = keyed_frame(rows, "id", sent.take());
+            sent = Some(now);
+            if let Some(frame) = &frame {
+                shown = apply_frame(&shown, frame, "id");
+            }
+            assert_eq!(&serde_json::Value::Array(shown.clone()), list);
+            frames.push(frame);
+        }
+        assert!(frames[0].as_ref().unwrap().is_array(), "the whole list first");
+        assert_eq!(frames[1], Some(json!({ "changed": [{ "id": "b", "seen": 2 }], "removed": [] })));
+        assert_eq!(frames[2], None, "nothing changed: nothing sent");
+        assert_eq!(
+            frames[3],
+            Some(json!({ "changed": [{ "id": "d", "seen": 0 }], "removed": ["b"], "order": ["c", "a", "d"] }))
+        );
+        assert_eq!(frames[4], Some(json!({ "changed": [], "removed": ["c", "a", "d"] })));
+    }
+
+    #[test]
+    fn changes_are_opt_in() {
+        assert!(!wants_changes(&serde_json::json!({})));
+        assert!(!wants_changes(&serde_json::Value::Null));
+        assert!(wants_changes(&serde_json::json!({ "changes": true })));
+    }
 
     #[tokio::test]
     async fn voice_owner_is_shared_across_services_and_shutdown_retires_it() {
@@ -5264,10 +6099,8 @@ mod tests {
         for (chat, parent, kind, expected) in [
             ("sub", Some("main"), Some("subagent"), Some(ChildKind::Subagent)),
             ("side", Some("main"), Some("side"), Some(ChildKind::Side)),
-            // A person's side chat names none; a newer peer's kind reads as none.
             ("plain-side", Some("main"), None, None),
             ("future", Some("main"), Some("orbit"), None),
-            // Without a parent, no kind.
             ("top", None, Some("subagent"), None),
         ] {
             let mut params = serde_json::json!({"op":"createChat", "chatId":chat,
@@ -5308,8 +6141,6 @@ mod tests {
                 matches!(error, RpcError::Failed(ref message) if message == "cannot reach device remote: remote routing unavailable (offline)")
             );
         }
-        // Voice origin follows the same forwarding boundary as ordinary MCP
-        // calls; this fixture has no relay configured.
         rpc.handle(
             methods::MUTATE,
             serde_json::json!({"op":"createChat", "chatId":"remote-grok",
@@ -5325,7 +6156,6 @@ mod tests {
         core.sessions.shutdown().await;
     }
 
-    // Each subprocess has private HOME/PATH/overrides, avoiding process-global test races.
     #[cfg(unix)]
     async fn installer_rpc_fixture(mode: &str) {
         use std::{os::unix::fs::PermissionsExt, sync::Arc};
@@ -5407,7 +6237,6 @@ mod tests {
             })
             .await
             .unwrap();
-            // A second service for the same device must share the in-flight guard.
             let other = core.rpc_service();
             assert!(
                 matches!(other.handle(methods::INSTALL_HARNESS, params.clone()).await, Err(RpcError::Failed(e)) if e == "already installing")
@@ -5570,8 +6399,6 @@ mod tests {
         assert!(result[0].can_install);
         assert!(installed_entry(&pin).unwrap().is_file());
         server.await.unwrap();
-        // The verified marker makes another explicit install idempotent, even
-        // after the archive server has stopped.
         install_harness_with(&registry, HarnessId::Antigravity, || async {
             ensure_installed(pin, "Test adapter").await.map(|_| ())
         })
@@ -5589,6 +6416,52 @@ mod tests {
             forward_deadline(methods::INSTALL_HARNESS),
             std::time::Duration::from_secs(15 * 60)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reader_holding_the_transcript_gets_what_changed_since() {
+        use crate::doc_host::{DocHost, DocHostConfig};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(zeron_sync::DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store,
+            DocHostConfig { device_id: "viewer".into(), default_harness: zeron_proto::HarnessId::Mock, edge: None },
+        );
+        let handle = host.open("kept").unwrap();
+        for i in 0..300 {
+            handle.write_user_message(&format!("m{i}"), &format!("words {i}"), i).unwrap();
+        }
+        let mut whole = doc_messages_stream(handle.watch_messages(), handle.doc_arc(), Default::default());
+        let sent = whole.next().await.unwrap();
+        drop(whole);
+        let held: Vec<serde_json::Value> = sent["reset"].as_array().unwrap().clone();
+        let known: Vec<(String, u64)> = held
+            .iter()
+            .map(|e| (e["id"].as_str().unwrap().to_owned(), zeron_doc::entry_sum(e)))
+            .collect();
+        handle.write_user_message("away", "while away", 400).unwrap();
+        let mut stream = since_doc_messages_stream(host.clone(), "kept".into(), Default::default(), known)
+            .await
+            .unwrap();
+        let first = stream.next().await.unwrap();
+        assert_eq!(first["since"], true);
+        assert!(first.get("reset").is_none(), "a delta, not the whole copy");
+        let upserts = first["upsert"].as_array().unwrap();
+        assert_eq!(upserts.len(), 1);
+        assert_eq!(upserts[0]["entry"]["id"], "away");
+        assert_eq!(first["count"], 301);
+        let ids: Vec<String> = handle.doc().read_entries().unwrap().into_iter().map(|e| e.id).collect();
+        assert_eq!(
+            first["orderSum"].as_u64(),
+            Some(zeron_doc::order_sum(ids.iter().map(String::as_str))),
+            "the order the reader must hold its rows in"
+        );
+        assert!(serde_json::to_string(&first).unwrap().len() < 4_000);
+        handle.write_user_message("next", "after", 500).unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(5), stream.next()).await.unwrap().unwrap();
+        assert_eq!(next["upsert"][0]["entry"]["id"], "next");
+        assert_eq!(next["count"], 302);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5624,7 +6497,6 @@ mod tests {
                 duration_ms: None,
             })
             .unwrap();
-        // Hold publication blocked: the opening must not await the full mirror.
         let held = handle.clone();
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -5637,7 +6509,7 @@ mod tests {
         locked_rx.recv().unwrap();
         let opening = tokio::time::timeout(
             Duration::from_secs(2),
-            opening_doc_messages_stream(host.clone(), "whale".into()),
+            opening_doc_messages_stream(host.clone(), "whale".into(), Default::default()),
         )
         .await;
         release_tx.send(()).unwrap();
@@ -5649,7 +6521,6 @@ mod tests {
         assert_eq!(preview["historyPending"], true);
         assert_eq!(preview["reset"][0]["parts"].as_array().unwrap().len(), 128);
         assert_eq!(preview["reset"][0]["parts"][0]["id"], "part-372");
-        // Changes between preview and subscribe must appear in the full reset.
         handle
             .write_user_message("arrived", "new local message", 1)
             .unwrap();
@@ -5692,8 +6563,6 @@ mod tests {
         assert!(!registry.enabled_set().contains(&HarnessId::Antigravity));
     }
 
-    /// The UI's Switch/Forget calls send `{id, accountId, harness}` (+ optional
-    /// `targetDeviceId`); the extra fields must be tolerated, `accountId` wins.
     #[test]
     fn list_models_force_is_optional_and_backward_compatible() {
         let old: ListModelsParams =
@@ -5737,8 +6606,15 @@ mod tests {
         assert!(!forwardable(methods::FOCUS_CHAT));
         assert!(!forwardable(methods::ENGINE_INFO));
         assert!(!forwardable(methods::ENGINE_READY));
-        // The bearer is for local clients only, never a remote device's ask.
         assert!(!forwardable(methods::ACCESS_TOKEN));
+        assert!(!forwardable(methods::ADD_AGENT_API_KEY));
+        assert!(zeron_rpc::local_only(methods::ADD_AGENT_API_KEY));
+        assert!(zeron_rpc::peer_refused(methods::ADD_AGENT_API_KEY, &serde_json::json!({})));
+        assert!(!zeron_rpc::agent_allowed(methods::ADD_AGENT_API_KEY));
+        assert!(forwardable(methods::START_AGENT_LOGIN));
+        assert!(forwardable(methods::ACTIVATE_AGENT_ACCOUNT));
+        assert!(forwardable(methods::RENAME_AGENT_ACCOUNT));
+        assert!(!zeron_rpc::local_only(methods::RENAME_AGENT_ACCOUNT));
         assert!(forwardable(methods::QUEUE_COMMAND));
         assert!(forwardable(methods::SEARCH_FILES));
         assert!(forwardable(methods::SEARCH_GIT_HISTORY));
@@ -5792,9 +6668,6 @@ mod tests {
         assert!(!is_stream_method(methods::GET_CHANGE_REQUEST_DIFF));
     }
 
-    /// Every forwardable unary method gets a bounded reply deadline —
-    /// interactive calls fail fast, network-bound git/update calls get the
-    /// long leash, and nothing awaits forever (the "Sending…" wedge).
     #[test]
     fn forward_deadlines_are_tiered_and_bounded() {
         for method in [methods::LIST_MODELS, methods::LIST_COMMANDS] {
@@ -5812,9 +6685,9 @@ mod tests {
             forward_deadline(methods::CLONE_REPO),
             Duration::from_secs(15 * 60)
         );
-        assert_eq!(
-            forward_deadline(methods::APPLY_HARNESS_UPDATE),
-            Duration::from_secs(20 * 60)
+        assert!(
+            forward_deadline(methods::APPLY_HARNESS_UPDATE)
+                > crate::harness_updates::UPDATE_TIMEOUT
         );
         assert_eq!(
             forward_deadline(methods::CHECK_HARNESS_UPDATES),
@@ -5896,7 +6769,6 @@ mod tests {
         let missing = text(&home.path().join("gone"));
         let home_text = text(home.path());
         let above_home = text(home.path().parent().unwrap());
-        // `/`, or the drive (`C:\`) on Windows, where `/` isn't absolute.
         let root = text(home.path().ancestors().last().unwrap());
         let data_text = text(&data);
         let scratch_text = text(&scratch_root);
@@ -6042,7 +6914,7 @@ mod context_usage_tests {
         let handle = host.open("replay-chat").unwrap();
         let sink = crate::chat2_host::EngineChatSink::new(&handle.doc_arc(), store, "replay-chat")
             .with_handle(Arc::downgrade(&handle));
-        let mut stream = doc_messages_stream(handle.watch_messages(), handle.doc_arc());
+        let mut stream = doc_messages_stream(handle.watch_messages(), handle.doc_arc(), Default::default());
         let first: zeron_doc::TranscriptUpdate =
             serde_json::from_value(stream.next().await.unwrap()).unwrap();
         assert!(first.replay_baseline.unwrap().entries.is_empty());
@@ -6101,8 +6973,6 @@ mod context_usage_tests {
                 .unwrap(),
             2,
         );
-        // Neither the doc worker nor the RPC consumer ran between these
-        // imports. They must not flatten their different presentation origins.
         let update: zeron_doc::TranscriptUpdate = serde_json::from_value(
             tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
                 .await
@@ -6138,7 +7008,7 @@ mod context_usage_tests {
             update.replay_baseline.is_none(),
             "live updates must not resend the history watermark"
         );
-        let mut reopened = doc_messages_stream(handle.watch_messages(), handle.doc_arc());
+        let mut reopened = doc_messages_stream(handle.watch_messages(), handle.doc_arc(), Default::default());
         let opening: zeron_doc::TranscriptUpdate =
             serde_json::from_value(reopened.next().await.unwrap()).unwrap();
         assert_eq!(
@@ -6166,7 +7036,7 @@ mod context_usage_tests {
         let handle = host.open("interleaved").unwrap();
         let sink = crate::chat2_host::EngineChatSink::new(&handle.doc_arc(), store, "interleaved")
             .with_handle(Arc::downgrade(&handle));
-        let mut stream = doc_messages_stream(handle.watch_messages(), handle.doc_arc());
+        let mut stream = doc_messages_stream(handle.watch_messages(), handle.doc_arc(), Default::default());
         stream.next().await.unwrap();
         let source = zeron_doc::SessionDoc::init("interleaved").unwrap();
         sink.apply_checkpoint(&source.export_snapshot().unwrap(), 0)
@@ -6255,9 +7125,7 @@ mod context_usage_tests {
         writer.sync(&[cached.clone()]).unwrap();
         sink.apply_checkpoint(&source.export_snapshot().unwrap(), 0)
             .unwrap();
-        // Cached content exists before the first watcher and never enters
-        // the changed-parts tracker. It may not have been painted yet.
-        let mut first = doc_messages_stream(handle.watch_messages(), handle.doc_arc());
+        let mut first = doc_messages_stream(handle.watch_messages(), handle.doc_arc(), Default::default());
         let opening: zeron_doc::TranscriptUpdate =
             serde_json::from_value(first.next().await.unwrap()).unwrap();
         assert_eq!(
@@ -6276,9 +7144,7 @@ mod context_usage_tests {
         )
         .unwrap();
         assert!(update.replay_baseline.is_none());
-        // A later subscriber sees a longer historical prefix, but must not
-        // change the first subscriber's ongoing live animation.
-        let mut second = doc_messages_stream(handle.watch_messages(), handle.doc_arc());
+        let mut second = doc_messages_stream(handle.watch_messages(), handle.doc_arc(), Default::default());
         let opening: zeron_doc::TranscriptUpdate =
             serde_json::from_value(second.next().await.unwrap()).unwrap();
         assert_eq!(
@@ -6342,7 +7208,7 @@ mod context_usage_tests {
             id: "body".into(),
             text: text.into(),
         };
-        let mut stream = doc_messages_stream(handle.watch_messages(), handle.doc_arc());
+        let mut stream = doc_messages_stream(handle.watch_messages(), handle.doc_arc(), Default::default());
         stream.next().await.unwrap();
         writer.sync(&[part("live")]).unwrap();
         sink.apply_row(&source.export_snapshot().unwrap(), 1);
@@ -6352,8 +7218,7 @@ mod context_usage_tests {
                 .unwrap()
                 .unwrap();
         drop(stream);
-        // No unwatched commit clears provenance before the new attach.
-        let mut stream = doc_messages_stream(handle.watch_messages(), handle.doc_arc());
+        let mut stream = doc_messages_stream(handle.watch_messages(), handle.doc_arc(), Default::default());
         stream.next().await.unwrap();
         writer.sync(&[part("live plus recovered")]).unwrap();
         sink.apply_replay_row(&source.export_snapshot().unwrap(), 2);
@@ -6372,18 +7237,79 @@ mod context_usage_tests {
     }
 
     #[tokio::test]
+    async fn part_patches_carry_a_reply_s_changed_calls_alone_when_asked_for() {
+        use crate::doc_host::{DocHost, DocHostConfig};
+        use zeron_sync::chat_client::ChatDocSink;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(zeron_sync::DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "viewer".into(),
+                default_harness: zeron_proto::HarnessId::Mock,
+                edge: None,
+            },
+        );
+        let handle = host.open("parts").unwrap();
+        let sink = crate::chat2_host::EngineChatSink::new(&handle.doc_arc(), store, "parts")
+            .with_handle(Arc::downgrade(&handle));
+        let source = zeron_doc::SessionDoc::init("parts").unwrap();
+        let mut writer = zeron_doc::SegmentWriter::begin(&source, "reply", "host", 0).unwrap();
+        let call = |i: usize, output: Option<&str>| -> zeron_doc::MessagePart {
+            serde_json::from_value(serde_json::json!({
+                "kind": "tool", "id": format!("t{i}"),
+                "call": { "kind": "exec", "command": format!("echo {i}") },
+                "resolved": output.is_some(), "output": output,
+            }))
+            .unwrap()
+        };
+        let mut calls: Vec<_> = (0..40).map(|i| call(i, Some("ok"))).collect();
+        calls.push(call(40, None));
+        writer.sync(&calls).unwrap();
+        sink.apply_row(&source.export_snapshot().unwrap(), 1);
+        let options = zeron_doc::DiffOptions { part_patches: true };
+        let mut patched = doc_messages_stream(handle.watch_messages(), handle.doc_arc(), options);
+        let mut whole = doc_messages_stream(handle.watch_messages(), handle.doc_arc(), Default::default());
+        async fn next(stream: &mut BoxStream<'static, serde_json::Value>) -> serde_json::Value {
+            tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+        let read = |value: serde_json::Value| serde_json::from_value::<zeron_doc::TranscriptUpdate>(value).unwrap();
+        let (mut a, mut b) = (vec![], vec![]);
+        zeron_doc::apply_transcript_frame(&mut a, read(next(&mut patched).await).frame).unwrap();
+        zeron_doc::apply_transcript_frame(&mut b, read(next(&mut whole).await).frame).unwrap();
+        calls[40] = call(40, Some("done"));
+        calls.push(call(41, None));
+        writer.sync(&calls).unwrap();
+        sink.apply_row(&source.export_snapshot().unwrap(), 2);
+        let value = next(&mut patched).await;
+        assert!(value.get("upsert").is_none_or(|u| u.as_array().is_some_and(Vec::is_empty)), "{value}");
+        let ids: Vec<_> = value["parts"].as_array().unwrap().iter().map(|p| p["part"]["id"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(ids, ["t40", "t41"]);
+        zeron_doc::apply_transcript_frame(&mut a, read(value).frame).unwrap();
+        let value = next(&mut whole).await;
+        assert!(value.get("parts").is_none(), "{value}");
+        assert_eq!(value["upsert"].as_array().map(Vec::len), Some(1));
+        zeron_doc::apply_transcript_frame(&mut b, read(value).frame).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a[0].parts.len(), 42);
+        host.shutdown_workers().await;
+    }
+
+    #[tokio::test]
     async fn context_only_commits_reach_remote_watch_and_reconnect() {
         let host = zeron_doc::SessionDoc::init("context-chat").unwrap();
         host.update_context_usage(Some(42000), Some(200000))
             .unwrap();
-        // The viewing engine reads a replicated document, with no harness process.
         let remote = Arc::new(zeron_doc::SessionDoc::from_doc(loro::LoroDoc::new()));
         remote
             .doc()
             .import(&host.export_snapshot().unwrap())
             .unwrap();
         let (tx, rx) = watch::channel(crate::doc_host::TranscriptSnapshot::default());
-        let mut stream = doc_messages_stream(rx, remote.clone());
+        let mut stream = doc_messages_stream(rx, remote.clone(), Default::default());
         let first = stream.next().await.unwrap();
         assert_eq!(first["contextUsage"]["tokens"], 42000);
         assert!(first.get("reset").is_some());
@@ -6405,7 +7331,7 @@ mod context_usage_tests {
             .unwrap();
         assert_eq!(update["contextUsage"]["tokens"], 0);
         assert_eq!(update["contextUsage"]["window"], 200000);
-        let mut reconnect = doc_messages_stream(tx.subscribe(), remote.clone());
+        let mut reconnect = doc_messages_stream(tx.subscribe(), remote.clone(), Default::default());
         assert_eq!(
             reconnect.next().await.unwrap()["contextUsage"],
             update["contextUsage"]
@@ -6413,5 +7339,308 @@ mod context_usage_tests {
         remote.clear_context_usage().unwrap();
         tx.send_replace(crate::doc_host::TranscriptSnapshot::default());
         assert!(stream.next().await.unwrap()["contextUsage"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod cold_open_tests {
+    use super::*;
+    use crate::doc_host::{DocHost, DocHostConfig};
+    use futures::StreamExt;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use zeron_doc::{MessagePart, MessageRole, MessageStatus, SessionDoc, SessionMessageEntry};
+
+    struct Words(u64);
+    impl Words {
+        const VOCAB: &'static [&'static str] = &[
+            "the", "engine", "reads", "a", "chat", "document", "snapshot", "loro", "entry", "part",
+            "tool", "output", "transcript", "frame", "tail", "known", "since", "cold", "warm",
+            "cache", "import", "list", "container", "deep", "value", "json", "serialize", "hash",
+            "order", "count", "delta", "upsert", "remove", "append", "reply", "assistant", "user",
+            "prompt", "reasoning", "command", "cargo", "test", "build", "release", "window",
+            "viewport", "skeleton", "latency", "milliseconds", "budget", "thread", "blocking",
+        ];
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn text(&mut self, bytes: usize) -> String {
+            let mut out = String::with_capacity(bytes + 16);
+            while out.len() < bytes {
+                let word = Self::VOCAB[(self.next() % Self::VOCAB.len() as u64) as usize];
+                out.push_str(word);
+                if self.next().is_multiple_of(5) {
+                    out.push_str(&format!("{}", self.next() % 100_000));
+                }
+                out.push(if self.next().is_multiple_of(11) { '\n' } else { ' ' });
+            }
+            out
+        }
+    }
+
+    fn synthetic_entry(i: usize, words: &mut Words) -> SessionMessageEntry {
+        let id = format!("e{i:06}");
+        if i.is_multiple_of(2) {
+            return SessionMessageEntry {
+                id: id.clone(),
+                role: MessageRole::User,
+                parts: vec![MessagePart::Text { id: format!("{id}-t"), text: words.text(300) }],
+                created_at: i as i64,
+                device_id: "host".into(),
+                status: Some(MessageStatus::Complete),
+                continuation_of: None,
+                duration_ms: None,
+            };
+        }
+        let mut parts = vec![MessagePart::Reasoning { id: format!("{id}-r"), text: words.text(900) }];
+        parts.push(MessagePart::Text { id: format!("{id}-t0"), text: words.text(1200) });
+        for call in 0..6 {
+            parts.push(
+                serde_json::from_value(serde_json::json!({
+                    "kind": "tool",
+                    "id": format!("{id}-c{call}"),
+                    "call": { "kind": "exec", "command": words.text(60) },
+                    "resolved": true,
+                    "output": words.text(600),
+                }))
+                .unwrap(),
+            );
+        }
+        parts.push(MessagePart::Text { id: format!("{id}-t1"), text: words.text(800) });
+        SessionMessageEntry {
+            id,
+            role: MessageRole::Assistant,
+            parts,
+            created_at: i as i64,
+            device_id: "host".into(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: Some(1_000),
+        }
+    }
+
+    fn store_synthetic_chat(store: &zeron_sync::DocsStore, chat_id: &str, entries: usize) -> usize {
+        let doc = SessionDoc::init(chat_id).unwrap();
+        let mut words = Words(0x9e37_79b9_7f4a_7c15);
+        for i in 0..entries {
+            doc.push_message(&synthetic_entry(i, &mut words)).unwrap();
+        }
+        let bytes = doc.export_snapshot().unwrap();
+        store
+            .save_snapshot_with_cursor(chat_id, &bytes, 0, crate::chat2_host::CHAT2_DOC_EPOCH)
+            .unwrap();
+        bytes.len()
+    }
+
+    fn new_host(store: &Arc<zeron_sync::DocsStore>) -> DocHost {
+        DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "viewer".into(),
+                default_harness: zeron_proto::HarnessId::Mock,
+                edge: None,
+            },
+        )
+    }
+
+    fn known_of(entries: &[serde_json::Value]) -> Vec<(String, u64)> {
+        entries
+            .iter()
+            .map(|e| (e["id"].as_str().unwrap().to_owned(), zeron_doc::entry_sum(e)))
+            .collect()
+    }
+
+    async fn whole_transcript(store: &Arc<zeron_sync::DocsStore>, chat: &str) -> Vec<serde_json::Value> {
+        let host = new_host(store);
+        let handle = host.open(chat).unwrap();
+        let rx = handle.watch_messages();
+        let entries = rx.borrow().entries.clone();
+        drop(rx);
+        drop(handle);
+        host.shutdown_workers().await;
+        entries.iter().map(|e| serde_json::to_value(&**e).unwrap()).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reader_holding_rows_gets_a_cold_chats_newest_changes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(zeron_sync::DocsStore::open(dir.path()).unwrap());
+        let chat = "long";
+        assert!(store_synthetic_chat(&store, chat, 400) > 1 << 20);
+        let whole: Vec<SessionMessageEntry> = whole_transcript(&store, chat)
+            .await
+            .into_iter()
+            .map(|e| serde_json::from_value(e).unwrap())
+            .collect();
+        let n = whole.len();
+        let mut held = whole[..n - 3].to_vec();
+        for at in [11, n - 5] {
+            assert!(held[at].parts.len() > 1, "a reply");
+            held[at].parts.truncate(1);
+        }
+        let known: Vec<(String, u64)> =
+            held.iter().map(|e| (e.id.clone(), zeron_doc::entry_sum_of(e))).collect();
+
+        let host = new_host(&store);
+        let handle = host.open(chat).unwrap();
+        let blocked = handle.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = std::thread::spawn(move || {
+            blocked.import_transcript(|| {
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+        });
+        locked_rx.recv().unwrap();
+        let options = zeron_doc::DiffOptions { part_patches: true };
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(5),
+            since_doc_messages_stream(host.clone(), chat.into(), options, known.clone()),
+        )
+        .await
+        .expect("the first frame mustn't wait on the whole read")
+        .unwrap();
+        let preview = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("the first frame mustn't wait on the whole read")
+            .unwrap();
+        release_tx.send(()).unwrap();
+        blocker.join().unwrap();
+        assert_eq!(preview["historyPending"], true);
+        assert!(preview.get("since").is_none());
+        let ids: Vec<&str> =
+            preview["reset"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
+        let newest: Vec<&str> = [n - 5, n - 3, n - 2, n - 1].iter().map(|&i| whole[i].id.as_str()).collect();
+        assert_eq!(ids, newest, "of the newest entries, only what changed");
+        let mut rows = held.clone();
+        for entry in preview["reset"].as_array().unwrap() {
+            let entry: SessionMessageEntry = serde_json::from_value(entry.clone()).unwrap();
+            match rows.iter_mut().find(|e| e.id == entry.id) {
+                Some(row) => *row = entry,
+                None => rows.push(entry),
+            }
+        }
+        let since = stream.next().await.unwrap();
+        assert_eq!(since["since"], true);
+        let upserts: Vec<&str> =
+            since["upsert"].as_array().unwrap().iter().map(|u| u["entry"]["id"].as_str().unwrap()).collect();
+        assert_eq!(upserts, [whole[11].id.as_str()], "the older change, nothing of the tail again");
+        let order = since["orderSum"].as_u64();
+        let update: zeron_doc::TranscriptUpdate = serde_json::from_value(since).unwrap();
+        zeron_doc::apply_transcript_frame(&mut rows, update.frame).unwrap();
+        assert_eq!(rows, whole);
+        assert_eq!(order, Some(zeron_doc::order_sum(rows.iter().map(|e| e.id.as_str()))));
+        handle.write_user_message("live", "after", 1).unwrap();
+        let live = tokio::time::timeout(Duration::from_secs(5), stream.next()).await.unwrap().unwrap();
+        let update: zeron_doc::TranscriptUpdate = serde_json::from_value(live).unwrap();
+        zeron_doc::apply_transcript_frame(&mut rows, update.frame).unwrap();
+        assert_eq!(rows.len(), n + 1);
+        assert_eq!(rows.last().unwrap().id, "live");
+        drop(stream);
+
+        let mut known: Vec<(String, u64)> =
+            rows.iter().map(|e| (e.id.clone(), zeron_doc::entry_sum_of(e))).collect();
+        known[11].1 = 0;
+        let mut again = since_doc_messages_stream(host.clone(), chat.into(), options, known).await.unwrap();
+        let first = again.next().await.unwrap();
+        assert_eq!(first["since"], true);
+        assert!(first.get("historyPending").is_none());
+        assert_eq!(first["upsert"][0]["entry"]["id"], whole[11].id.as_str());
+        drop(again);
+        drop(handle);
+        host.shutdown_workers().await;
+    }
+
+    fn median(mut v: Vec<Duration>) -> Duration {
+        v.sort();
+        v[v.len() / 2]
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "benchmark: builds tens of MB of chat"]
+    async fn cold_open_first_frame_bench() {
+        const RUNS: usize = 7;
+        let sizes: Vec<usize> = std::env::var("ZERON_COLD_OPEN_ENTRIES")
+            .ok()
+            .map(|v| v.split(',').map(|n| n.parse().unwrap()).collect())
+            .unwrap_or_else(|| vec![4_000, 20_000]);
+        for entries in sizes {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(zeron_sync::DocsStore::open(dir.path()).unwrap());
+            let chat = "bench";
+            let built = Instant::now();
+            let snapshot = store_synthetic_chat(&store, chat, entries);
+            let whole = whole_transcript(&store, chat).await;
+            let json_bytes: usize = whole.iter().map(|e| e.to_string().len()).sum();
+            let known = known_of(&whole[..whole.len() - 3]);
+            eprintln!(
+                "\n{entries} entries: snapshot {:.1} MB, transcript JSON {:.1} MB (built in {:.1?})",
+                snapshot as f64 / 1e6,
+                json_bytes as f64 / 1e6,
+                built.elapsed()
+            );
+            let mut opens = Vec::new();
+            for _ in 0..RUNS {
+                let host = new_host(&store);
+                let start = Instant::now();
+                let handle = tokio::task::spawn_blocking({
+                    let host = host.clone();
+                    move || host.open(chat).unwrap()
+                })
+                .await
+                .unwrap();
+                opens.push(start.elapsed());
+                drop(handle);
+                host.shutdown_workers().await;
+            }
+            eprintln!("  open alone (load + import)  {:>8.1?}", median(opens));
+            let mut results = Vec::new();
+            for scenario in ["(a) opening tail, cold", "(b) known, cold", "(b) known, warm"] {
+                let (mut first, mut rest, mut bytes) = (Vec::new(), Vec::new(), (0, 0));
+                for _ in 0..RUNS {
+                    let host = new_host(&store);
+                    let options = zeron_doc::DiffOptions { part_patches: true };
+                    if scenario.ends_with("warm") {
+                        let mut viewed =
+                            since_doc_messages_stream(host.clone(), chat.into(), options, known.clone())
+                                .await
+                                .unwrap();
+                        while let Some(frame) = viewed.next().await {
+                            if frame.get("historyPending").is_none() {
+                                break;
+                            }
+                        }
+                    }
+                    let start = Instant::now();
+                    let mut stream = if scenario.starts_with("(a)") {
+                        opening_doc_messages_stream(host.clone(), chat.into(), options).await.unwrap()
+                    } else {
+                        since_doc_messages_stream(host.clone(), chat.into(), options, known.clone())
+                            .await
+                            .unwrap()
+                    };
+                    let frame = stream.next().await.unwrap();
+                    bytes.0 = serde_json::to_vec(&frame).unwrap().len();
+                    first.push(start.elapsed());
+                    if frame.get("historyPending").is_some() {
+                        let frame = stream.next().await.unwrap();
+                        bytes.1 = serde_json::to_vec(&frame).unwrap().len();
+                    }
+                    rest.push(start.elapsed());
+                    drop(stream);
+                    host.shutdown_workers().await;
+                }
+                results.push((scenario, median(first), median(rest), bytes));
+            }
+            for (scenario, first, rest, (first_bytes, rest_bytes)) in results {
+                eprintln!(
+                    "  {scenario:<24} first frame {first:>8.1?} ({first_bytes} B)   whole history {rest:>8.1?} ({rest_bytes} B)"
+                );
+            }
+        }
     }
 }

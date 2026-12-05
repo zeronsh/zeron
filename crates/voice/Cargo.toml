@@ -7,7 +7,6 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-parakeet-rs = "=0.3.8"
 cpal = "=0.17.3"
 rubato = "=0.16.2"
 reqwest.workspace = true
@@ -15,6 +14,12 @@ tokio.workspace = true
 sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sys-locale = "0.3.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+transcribe-cpp = { version = "=0.4.2", default-features = false, features = ["metal"] }
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+transcribe-cpp = { version = "=0.4.2", default-features = false }
 
 [dev-dependencies]
 hound = "3.5"

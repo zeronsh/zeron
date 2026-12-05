@@ -1,14 +1,7 @@
--- Setup's order, run inside a mounted app (the test VM has `ui` only
--- there): the scenarios of tests/onboarding_order.test.luau, and what
--- failed, one line each, in #result ("ok" when nothing did). Here, beside
--- app.luau, as a mounted script loads modules from its own directory down.
-
 local state = require("@screens/onboarding/state")
 local actions = require("@screens/onboarding/actions")
 local api = require("@account/api")
 
--- Zeron isn't here (a test host has no `account.*`): what setup tells it
--- goes nowhere.
 local function nowhere(): any
 	return { after = function() end }
 end
@@ -65,7 +58,6 @@ type Run = {
 	passed: { string }?,
 }
 
--- A run, as `signed_in` (or `skip_sign_in`) leaves it once Zeron answered.
 local function run(r: Run): string
 	state.path:set(r.path :: any)
 	state.name_done:set(r.name_done == true)
@@ -78,7 +70,6 @@ local function run(r: Run): string
 	return state.step:peek()
 end
 
--- Every step Continue visits from `from` up to done.
 local function forward(from: string): { string }
 	state.step:set(from :: any)
 	local seen = { from }
@@ -92,7 +83,6 @@ local function forward(from: string): { string }
 	return seen
 end
 
--- Every step Back visits from `from` until it stops.
 local function backward(from: string): { string }
 	state.step:set(from :: any)
 	local seen = { from }
@@ -114,7 +104,6 @@ end)
 
 test("a new account goes back past its username and organization, never to Sign in", function()
 	run { path = "signed_in" }
-	-- (Made in the run: what naming it leaves.)
 	actions.org_made("org_test", "Halcyon Labs")
 	expect(backward("done")).to_equal({ "done", "providers", "github", "invite", "card", "appearance" })
 end)
@@ -144,7 +133,6 @@ test("a member of someone else's organization passes over inviting", function()
 end)
 
 test("a returning account opens on its first page left, and Continue goes through every step from there", function()
-	-- (The card and inviting finished before: the user's case.)
 	local first = run {
 		path = "signed_in",
 		name_done = true,
@@ -157,7 +145,7 @@ test("a returning account opens on its first page left, and Continue goes throug
 	expect(forward("appearance")).to_equal({ "appearance", "card", "invite", "github", "providers", "done" })
 end)
 
-test("a page finished on this Mac counts at the start too", function()
+test("a page finished on this computer counts at the start too", function()
 	state.path:set("signed_in")
 	state.name_done:set(true)
 	state.org_done:set(true)
@@ -220,6 +208,22 @@ test("the dots count every step and never move", function()
 	expect(few).to_be(3)
 	local last = state.position("done")
 	expect(last).to_be(3)
+end)
+
+test("someone who already had Zeron is welcomed with only their username and card", function()
+	state.welcome = true
+	expect(run { path = "signed_in", passed = { "appearance", "org", "invite", "github", "providers" } }).to_be("username")
+	expect(forward("username")).to_equal({ "username", "card", "done" })
+	expect(backward("card")).to_equal({ "card" })
+	local _, count = state.position("username")
+	expect(count).to_be(3)
+	state.step:set("username")
+	actions.claimed_username({} :: any)
+	expect(state.step:peek()).to_be("card")
+	expect(run { path = "signed_in", name_done = true }).to_be("card")
+	expect(run { path = "signed_in", name_done = true, passed = { "card" } }).to_be("done")
+	expect(run { path = "skipped" }).to_be("appearance")
+	state.welcome = false
 end)
 
 return ui.text {

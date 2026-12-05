@@ -1,69 +1,24 @@
 --!strict
--- Each session's pull request, for the sidebar's badges, the hover card and
--- the notifications: the pull request of the branch the session works on,
--- from GitHub through gh, kept up to date by the plugin itself.
---
--- A session's repository is its folder's on this Mac (or its project's
--- folder's), found once and kept, and its pull request is that
--- repository's own from the session's branch: never one found by its
--- branch's name alone, since every repository has a `main`. A session whose
--- repository can't be told here (its folder elsewhere, no GitHub remote)
--- shows none from gh; the engine's watch, on the session's own device, may
--- still tell its. What was last heard is kept, so badges show at launch.
---
--- How often a session is asked depends on how much it matters now: one on
--- screen (its row, its card, its panel) or working, every half minute;
--- one touched in the last fortnight, every twelve minutes; older ones out
--- of sight, never. A repository asked for one of its sessions answers for
--- all of them, and one GraphQL ask covers many repositories (aliases), so
--- five hundred repositories are a handful of asks, not five hundred. As
--- GitHub's quota for the hour runs low (`rateLimit`, in every answer),
--- everything is asked less often; near its end, nothing until it resets.
--- A pull request the engine already watches for a session on screen
--- (`zeron.github.watch_pr`, Zeron's own sign-in) comes from there, pushed;
--- gh asks of it only at the slow pace.
---
---   watch.pr(session_id)   in a build function: a function reading that
---                          session's pull request as it changes (nil: none),
---                          the session asked often while the build stands.
---                          It follows that session alone: another's moving
---                          tells it nothing.
---   watch.on_change(fn)    `fn(session_id)` as a session's is heard to move
---   watch.current(id)      that session's as it stands (nil: none), unread
 
--- The watch's beat (seconds): what's due is asked on it. Between asks, in
--- beats: a session on screen or working; one touched lately; how lately
--- (days).
 local BEAT = 30
 local HOT = 1
 local WARM = 24
 local RECENT_DAYS = 14
--- One ask covers this many repositories, and branches, at most.
 local BATCH_REPOS, BATCH_BRANCHES = 50, 150
--- Repositories looked up (`gh repo view`) per round, at most: the rest the
--- next round, a moment later.
 local LOOKUPS = 8
--- After a failed ask, the next waits longer each time (a beat, doubling,
--- at most 15 minutes), as Zeron's own watcher does.
 local BACKOFF_FIRST, BACKOFF_MAX = 1, 30
--- Where what was last heard is kept. (`watch` was written while a session
--- whose repository wasn't known took any pull request of yours from a
--- branch of its name, in any repository: not read again.)
 local KEPT = "watch.v2"
 
--- What a badge and a notification read of a pull request.
 local FIELDS = [[number title url state isDraft reviewDecision baseRefName headRefName isCrossRepository
   reviewRequests(first: 10) { nodes { requestedReviewer { ... on User { login } } } }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }]]
 
--- Seconds since 1970 of GitHub's "2026-11-02T18:04:05Z" (UTC).
 local function epoch(iso: string?): number?
 	local y, mo, d, h, mi, s = string.match(iso or "", "^(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)")
 	if not y then
 		return nil
 	end
 	local year, month, day = tonumber(y) :: number, tonumber(mo) :: number, tonumber(d) :: number
-	-- (Days from the civil date: Howard Hinnant's.)
 	year -= if month <= 2 then 1 else 0
 	local era = (if year >= 0 then year else year - 399) // 400
 	local yoe = year - era * 400
@@ -75,10 +30,6 @@ end
 
 return function(zeron: any, pulls: any)
 	local M = {}
-	-- Each session's pull request (or false: none) as gh last told it: in
-	-- plain Lua for the watch's own work, and for what draws it in a state
-	-- of each session's own (`cell`), so one moving tells its own badge and
-	-- nothing else.
 	local known: { [string]: any } = {}
 	local cells: { [string]: any } = {}
 	local function cell(id: string): any
@@ -90,16 +41,12 @@ return function(zeron: any, pulls: any)
 		return c
 	end
 	local listeners: { (id: string) -> () } = {}
-	-- Each folder's repository (or false: none), and each session's.
 	local repos: { [string]: any } = {}
 	local viewer: string? = nil
-	-- What shows each session now (its badge, its card, its panel).
 	local shown: { [string]: number } = {}
-	-- The beat it is, and when each session was last asked of GitHub.
 	local beat = 0
 	local asked_at: { [string]: number } = {}
 
-	-- GitHub's pull request as a badge reads it.
 	local function record(pr: any): any
 		local state = string.lower(pr.state or "open")
 		if state == "open" and pr.isDraft then
@@ -129,8 +76,6 @@ return function(zeron: any, pulls: any)
 		}
 	end
 
-	-- The engine's pull request (github.rs `summary`) as a badge reads it;
-	-- a draft as gh last said, the engine not saying.
 	local function from_engine(e: any, mine: any?): any
 		local state = e.state
 		if state == "open" and type(mine) == "table" and mine.number == e.number and mine.state == "draft" then
@@ -158,8 +103,6 @@ return function(zeron: any, pulls: any)
 		resume_at = beat + math.min(BACKOFF_MAX, BACKOFF_FIRST * 2 ^ (failures - 1))
 	end
 
-	-- GitHub's quota for the hour, as its last answer said: how much
-	-- slower to ask (1: as usual), and until when nothing is asked.
 	local quota = { remaining = 5000, limit = 5000, reset = 0 }
 	local function slower(): number
 		local share = quota.remaining / math.max(1, quota.limit)
@@ -178,8 +121,6 @@ return function(zeron: any, pulls: any)
 		end
 		quota.remaining, quota.limit = rate.remaining, (rate.limit or quota.limit)
 		quota.reset = epoch(rate.resetAt) or quota.reset
-		-- (Near its end: nothing until it resets, a few left for what you
-		-- open yourself.)
 		if quota.remaining < math.max(20, quota.limit * 0.02) and quota.reset > os.time() then
 			resume_at = math.max(resume_at, beat + math.ceil((quota.reset - os.time()) / BEAT))
 		end
@@ -188,8 +129,6 @@ return function(zeron: any, pulls: any)
 	local function publish(changes: { [string]: any })
 		local moved: { string } = {}
 		for id, pr in changes do
-			-- (Never heard counts as moved: a session's state outlives a
-			-- reload, holding what was shown before it.)
 			if known[id] == nil or ui.json.encode(known[id]) ~= ui.json.encode(pr) then
 				known[id] = pr
 				if cells[id] then
@@ -211,30 +150,23 @@ return function(zeron: any, pulls: any)
 		end
 	end
 
-	-- The branch a session works on: the one its latest run started on,
-	-- else the one it was made on.
 	local function branch_of(s: any): string?
 		local b = s.source_branch or s.branch
 		return if type(b) == "string" and b ~= "" then b else nil
 	end
 
-	-- What the engine told of session `id` (a table), if anything.
 	local function engine_of(id: string): any
 		local ok, all = pcall(zeron.github.heard)
 		local e = ok and type(all) == "table" and all[id] or nil
 		return if type(e) == "table" then e else nil
 	end
-	-- Whether the engine watches session `id` and has told its pull request
-	-- (it shows: the engine watches what shows).
 	local function engine_has(id: string): boolean
 		return (shown[id] or 0) > 0 and engine_of(id) ~= nil
 	end
 
-	-- How often session `id` is asked (in beats), or nil: not at all.
 	local function every(id: string, s: any, now: number): number?
 		local on_screen = (shown[id] or 0) > 0
 		local working = s.status == "working" or s.status == "input"
-		-- (The engine watching it pushes it: gh only now and then.)
 		if (on_screen or working) and not engine_has(id) then
 			return HOT * (if slower() >= 4 then slower() / 2 else 1)
 		end
@@ -247,7 +179,6 @@ return function(zeron: any, pulls: any)
 
 	type Ask = { id: string, branch: string }
 
-	-- One ask for many repositories' branches: each session's pull request.
 	local function ask(batch: { { repo: string, sessions: { Ask } } }, done: () -> ())
 		local vars: { [string]: any } = {}
 		local defs: { string } = {}
@@ -274,8 +205,6 @@ return function(zeron: any, pulls: any)
 			for r, entry in batch do
 				local repository = data[`r{r}`] or {}
 				for k, s in entry.sessions do
-					-- Its own branch's: one opened from a fork's branch of the
-					-- same name (anyone's `main`) is someone else's.
 					local found = nil
 					for _, pr in pulls.nodes(repository[`b{r}_{k}`]) do
 						if not pr.isCrossRepository and pr.headRefName == s.branch then
@@ -283,8 +212,6 @@ return function(zeron: any, pulls: any)
 							break
 						end
 					end
-					-- (gh's own answer: what the engine tells is laid over it
-					-- where it's read, so the two never take turns.)
 					changes[s.id] = if found then record(found) else false
 				end
 			end
@@ -296,10 +223,7 @@ return function(zeron: any, pulls: any)
 		end)
 	end
 
-	-- The rounds: each asks what's due, on the beat and as something new
-	-- shows.
 	local round: () -> ()
-	-- (A burst of rows mounting, sessions arriving: one round after it.)
 	local soon_armed = false
 	local function soon()
 		if not soon_armed then
@@ -311,9 +235,6 @@ return function(zeron: any, pulls: any)
 		end
 	end
 
-	-- Session `id`'s repository, from its folder on this Mac or its
-	-- project's: "known" (now kept), "looking" (asked, or `start` false:
-	-- to ask later), or "none" here.
 	local looking: { [string]: boolean } = {}
 	local function lookup(id: string, s: any, start: boolean): string
 		local project = if s.project then zeron.context_of("project", s.project) else nil
@@ -350,16 +271,10 @@ return function(zeron: any, pulls: any)
 		if beat < resume_at then
 			return
 		end
-		-- Each repository's sessions worth asking, and which repositories
-		-- are due (a session of theirs is).
 		local by_repo: { [string]: { Ask } } = {}
-		-- (Each due repository's shortest period: while repositories are
-		-- still being found, only the often-asked go, the rest wait to go
-		-- together.)
 		local due: { [string]: number } = {}
 		local lookups = 0
 		local later = false
-		-- (Sessions whose repository isn't known here.)
 		local unknown: { [string]: any } = {}
 		for id, s in zeron.sessions() do
 			local branch = branch_of(s)
@@ -382,8 +297,6 @@ return function(zeron: any, pulls: any)
 				repo = repos[`session:{id}`]
 			end
 			if repo then
-				-- (What the engine tells isn't asked of gh too, unless it's
-				-- due itself.)
 				if at <= beat or not engine_has(id) then
 					by_repo[repo] = by_repo[repo] or {}
 					table.insert(by_repo[repo], { id = id, branch = branch :: string })
@@ -392,15 +305,12 @@ return function(zeron: any, pulls: any)
 					due[repo] = math.min(due[repo] or math.huge, period)
 				end
 			elseif known[id] ~= false then
-				-- No repository to tell here: none from gh, rather than a
-				-- guess from its branch's name.
 				unknown[id] = false
 			end
 		end
 		if next(unknown) then
 			publish(unknown)
 		end
-		-- The due repositories, a batch at a time.
 		local batches: { { { repo: string, sessions: { Ask } } } } = {}
 		local batch: { { repo: string, sessions: { Ask } } } = {}
 		local branches = 0
@@ -428,8 +338,6 @@ return function(zeron: any, pulls: any)
 			table.insert(batches, batch)
 		end
 		if #batches == 0 then
-			-- (Lookups on their way start a round as they come; those left
-			-- for later, a moment from now.)
 			if later and next(looking) == nil then
 				soon()
 			end
@@ -448,7 +356,6 @@ return function(zeron: any, pulls: any)
 		end
 	end
 
-	-- What was heard last time, at once; then GitHub.
 	pulls.cached(KEPT, function(value: any?)
 		if type(value) == "table" and next(known) == nil then
 			publish(value)
@@ -459,7 +366,6 @@ return function(zeron: any, pulls: any)
 		beat += 1
 		round()
 	end)
-	-- Asked again now (Zeron's menu bar: GitHub › Refresh pull requests).
 	ui.command {
 		id = "refresh",
 		title = zeron.s("command.refresh"),
@@ -469,7 +375,6 @@ return function(zeron: any, pulls: any)
 			round()
 		end,
 	}
-	-- A session arriving, or its branch moving, is asked soon.
 	local shape: { [string]: string } = {}
 	ui.effect(function()
 		local moved = false
@@ -488,8 +393,6 @@ return function(zeron: any, pulls: any)
 	end)
 
 	function M.pr(session: string): () -> any
-		-- (On screen while this build stands: asked often; seen at once
-		-- if it hadn't been lately. Plain counts: nothing is written.)
 		shown[session] = (shown[session] or 0) + 1
 		local first = shown[session] == 1
 		pcall(ui.on_cleanup, function()
@@ -499,9 +402,6 @@ return function(zeron: any, pulls: any)
 		if first and beat - (asked_at[session] or -math.huge) >= HOT then
 			soon()
 		end
-		-- Its own state, and what the engine says of it alone (where
-		-- Zeron's sign-in lets it watch, "github": pushed as it moves). The
-		-- engine's stands; gh adds a draft, which the engine doesn't say.
 		local mine = cell(session)
 		local ok, theirs = pcall(zeron.github.watch_pr, session)
 		local engine: (() -> any)? = if ok and type(theirs) == "function" then theirs :: any else nil
@@ -527,7 +427,6 @@ return function(zeron: any, pulls: any)
 		return if known[id] then known[id] else nil
 	end
 
-	-- (For the tests: how round would ask, and the quota as heard.)
 	M.epoch = epoch
 	M.slower = slower
 	M.quota = quota

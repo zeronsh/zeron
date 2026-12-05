@@ -144,6 +144,8 @@ impl Normalizer {
                     is_error: frame["isError"].as_bool().unwrap_or(false),
                     output: output.map(|s| cap(&s, 16384)),
                     diff,
+                    preview_paths: Vec::new(),
+                    image_payloads: Vec::new(),
                     exit_code: None,
                 });
             }
@@ -155,8 +157,6 @@ impl Normalizer {
                     });
                 }
             }
-            // A throwing extension handler is the extension's failure, not
-            // the turn's: the model run goes on, so it is shown, not fatal.
             "extension_error" => {
                 events.push(AgentEvent::Error {
                     message: format!("Pi extension: {}", string(frame, "error")),

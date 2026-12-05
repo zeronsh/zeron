@@ -1,10 +1,3 @@
--- Every link's context menu, by its kind (ds/links, screens/chat/link_menu),
--- shown by the window's one host (ds/menu_at); and a web link keeping its
--- href (its cursor, role and menu) while the app takes its click. On
--- ui/chat_fixture.luau's link turn: a prompt mentioning a file, a chat and
--- the web; a reply linking files (one outside the chat's /work/atlas) and
--- the web.
-
 local function setup(): any
 	local app = mount("chat_fixture.luau")
 	app:resize(900, 700)
@@ -16,17 +9,17 @@ local function setup(): any
 	return app
 end
 
--- (`has` sees a closed menu's rows too: what shows is read from the tree,
--- whose closed rows say `hidden`. The menu opens, and a choice acts, a
--- moment later: time passed for it, a frame's wait at a time.)
 local function item(name: string): string
 	return `menuitem "{name}"`
 end
 
--- The menu rows drawn now (a closed menu's are listed `hidden`).
 local function rows(app: any): { string }
 	local out = {}
-	for line in string.gmatch(app:tree(), "[^\n]+") do
+	local text = app:tree()
+	if app:has("role:menu") then
+		text ..= "\n" .. app:tree("role:menu")
+	end
+	for line in string.gmatch(text, "[^\n]+") do
 		if string.find(line, " menuitem ", 1, true) and not string.find(line, "hidden", 1, true) then
 			table.insert(out, line)
 		end
@@ -80,7 +73,6 @@ end
 
 test("a web link: Open where the setting says, the other place, Copy link", function()
 	local app = setup()
-	-- "Open links in" Zeron: Open is the panel's, the other place outside.
 	menu(app, 'role:link "the docs"')
 	expect(shows(app, "Open")).to_be(true)
 	expect(shows(app, "Open in default browser")).to_be(true)
@@ -97,7 +89,6 @@ test("a web link: Open where the setting says, the other place, Copy link", func
 	pick(app, "Open in default browser")
 	expect(app:state("links_last")).to_be("system:https://example.com/a.rs")
 
-	-- In the default browser: Open goes outside, the panel's the other place.
 	app:set_state("test_open_links", "external")
 	app:frames(5)
 	menu(app, 'role:link "the docs"')
@@ -111,7 +102,6 @@ test("a web link: Open where the setting says, the other place, Copy link", func
 	local _, after = string.gsub(app:state("calls"), "panel:https://example.com/a.rs", "")
 	expect(after).to_be(before + 1)
 
-	-- A prompt's link and an address written bare have the same menu.
 	menu(app, 'role:link "the site"')
 	expect(shows(app, "Open in browser panel")).to_be(true)
 	expect(shows(app, "Copy link")).to_be(true)
@@ -124,13 +114,11 @@ end)
 
 test("a web link keeps its href: the app takes the click, else zgx opens it", function()
 	local app = setup()
-	-- A link still (its role), whose click the panel took: nothing opened outside.
 	expect(app:has('role:link "the docs"')).to_be(true)
 	app:click('role:link "the docs"')
 	app:frames(5)
 	expect(app:state("calls")).to_contain("panel:https://example.com/a.rs")
 	expect(#app:opened()).to_be(0)
-	-- With links in the default browser, the href opens it.
 	app:set_state("test_open_links", "external")
 	app:frames(5)
 	app:click('role:link "the docs"')
@@ -139,7 +127,42 @@ test("a web link keeps its href: the app takes the click, else zgx opens it", fu
 	expect(app:state("links_last")).to_be("system:https://example.com/a.rs")
 end)
 
-test("a file link: Open, Reveal in Finder on this Mac, Copy path", function()
+test("external links bypass an internal opener, including pull requests", function()
+	local app = setup()
+	app:command("set_opener")
+	app:set_state("test_open_links", "external")
+	app:frames(5)
+	local url = "https://github.com/zeronsh/example/pull/1"
+	local target = `role:link "{url}"`
+	local before = app:state("calls")
+
+	app:click(target)
+	app:frames(5)
+	expect(app:opened()[1]).to_be(url)
+	expect(app:state("calls")).to_be(before)
+	expect(app:state("links_last")).to_be(`system:{url}`)
+
+	app:set_state("links_last", "")
+	menu(app, target)
+	expect(shows(app, "Open in browser panel")).to_be(true)
+	pick(app, "Open")
+	expect(app:state("calls")).to_be(before)
+	expect(app:state("links_last")).to_be(`system:{url}`)
+
+	menu(app, target)
+	pick(app, "Open in browser panel")
+	expect(app:state("calls")).to_contain(`panel:{url}`)
+
+	app:set_state("test_open_links", "zeron")
+	app:frames(5)
+	app:click(target)
+	app:frames(5)
+	expect(app:state("calls")).to_contain(`opener:{url}`)
+	expect(#app:opened()).to_be(1)
+	expect(app:error()).to_be(nil)
+end)
+
+test("a file link: Open, Reveal in Finder on this computer, Copy path", function()
 	local app = setup()
 	menu(app, 'role:link "the parser"')
 	expect(shows(app, "Open")).to_be(true)
@@ -153,17 +176,14 @@ test("a file link: Open, Reveal in Finder on this Mac, Copy path", function()
 	menu(app, 'role:link "the parser"')
 	pick(app, "Open")
 	expect(app:state("calls")).to_contain("open_file:s2:src/parse.rs")
-	-- A prompt's file mention, the same.
 	menu(app, 'role:link ~"chat.rs"')
 	pick(app, "Copy path")
 	expect(app:clipboard()).to_be("/work/atlas/src/chat.rs")
-	-- Outside the chat's folder: its path to copy, nothing to open.
 	menu(app, 'role:link "this one"')
 	expect(shows(app, "Copy path")).to_be(true)
 	expect(shows(app, "Open")).to_be(false)
 	expect(shows(app, "Reveal in Finder")).to_be(false)
 	shut(app)
-	-- On another device: no Finder to show it in.
 	app:command("session_on_box")
 	app:frames(10)
 	menu(app, 'role:link "the parser"')
@@ -204,7 +224,6 @@ test("a settings link (About's rows): Open, as its click, and Copy link", functi
 	app:frames(4)
 	menu(app, '#settings-page >> role:button "Website"')
 	expect(shows(app, "Open")).to_be(true)
-	-- Settings' own links always open outside: no other place to offer.
 	expect(shows(app, "Open in browser panel")).to_be(false)
 	expect(shows(app, "Open in default browser")).to_be(false)
 	pick(app, "Copy link")

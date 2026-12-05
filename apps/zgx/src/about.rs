@@ -1,34 +1,3 @@
-//! Settings → About & updates (ui/screens/settings/about.luau): which Zeron
-//! this is, and its updates.
-//!
-//! **The Zeron app** (this interface in Zeron.app's bundle: the beta) updates
-//! itself, as Zeron.app does (crates/update `desktop`, shared with the GPUI
-//! app's `app_update.rs`): its own checker follows the release channel this
-//! Mac chose (`update-channel.json`), a found release downloads in the
-//! background, "Restart to update" installs it and relaunches, and one
-//! nobody restarted for installs when the app quits ([`install_on_quit`]).
-//! "Get beta updates" chooses the channel; leaving beta installs Stable's
-//! release even when it's older. The engine follows the new bundle by
-//! itself once nothing runs.
-//!
-//! **A development build** has no bundle to update: the page shows the
-//! engine's updater (the engine on this Mac, which knows its version and the
-//! newest release and updates an install it manages), as before.
-//!
-//!   shared `about`   { app_version, app_build, engine_version?, engine_build?,
-//!                      latest?, available, checked_at?, error?,
-//!                      self_updating, channel?, channels, channel_note?,
-//!                      held?, switch, flow, flow_version?, flow_error?,
-//!                      blocker? }
-//!                    flow: "idle" | "downloading" | "ready" | "failed" |
-//!                    "installed"
-//!   about.check      the release feed asked now: { latest, available }
-//!   about.apply      the app: download, or with one ready, restart onto it;
-//!                    a development build: the engine updates itself.
-//!                    { version }; rejects with unmanaged, current, offline,
-//!                    held or failed
-//!   about.channel(beta)  get beta updates or not; rejects with why not
-
 use std::{
     cell::RefCell,
     path::PathBuf,
@@ -43,31 +12,25 @@ use zgx_script::{ScriptHost, Shared, Value};
 
 use crate::engine::{self, rpc::Watch};
 
-/// This app's version: a beta build's own (`0.2.136-beta.1`), else Zeron's.
 pub const APP_VERSION: &str = env!("ZERON_APP_VERSION");
 
 #[derive(Default)]
 struct About {
-    /// The engine's `UpdateStatus`, as last heard.
     status: RefCell<Json>,
-    /// The engine's build (`EngineInfo.build`).
     build: RefCell<Option<String>>,
-    /// The feed's newest version and when it was asked here (epoch ms).
     checked: RefCell<Option<(String, i64)>>,
     shared: RefCell<Vec<Shared>>,
     watch: RefCell<Option<Watch>>,
-    /// The app's own updates, in an app install.
     desktop: RefCell<Option<Rc<Desktop>>>,
-    /// To quit for "Restart to update".
     windows: RefCell<Option<WindowFactory>>,
 }
+
+const ENGINE_STOP_PATIENCE: std::time::Duration = std::time::Duration::from_secs(8);
 
 thread_local! {
     static ABOUT: Rc<About> = Rc::default();
 }
 
-/// The runtime crates/update's async work runs on (its checker, downloads):
-/// one worker, apart from the interface's thread.
 fn tokio() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
@@ -80,8 +43,6 @@ fn tokio() -> &'static tokio::runtime::Runtime {
     })
 }
 
-/// `work` on the update runtime, its answer awaited on this thread (None
-/// only if it panicked).
 async fn on_tokio<T: Send + 'static>(work: impl std::future::Future<Output = T> + Send + 'static) -> Option<T> {
     let (tx, mut rx) = zgx::task::latest();
     tokio().spawn(async move {
@@ -90,7 +51,6 @@ async fn on_tokio<T: Send + 'static>(work: impl std::future::Future<Output = T> 
     rx.recv().await
 }
 
-/// The app's download and install, as Zeron.app's (crates/ui app_update.rs).
 #[derive(Debug, Clone, PartialEq)]
 enum Flow {
     Idle,
@@ -103,20 +63,16 @@ enum Flow {
 struct Desktop {
     install: InstallKind,
     blocker: Option<UpdateBlocker>,
-    /// Background download and install on quit (`ZERON_AUTO_UPDATE` unset or on).
     automatic: bool,
     edge: String,
     data_dir: PathBuf,
     checker: Updater,
     status: RefCell<Option<UpdateStatus>>,
     flow: RefCell<Flow>,
-    /// Why "Get beta updates" couldn't turn on, after a try.
     note: RefCell<Option<String>>,
 }
 
 impl Desktop {
-    /// The app's own updater, in an install that updates itself (a macOS
-    /// app bundle); none in a development build.
     fn start() -> Option<Rc<Self>> {
         let install = zeron_update::detect_install();
         if !install.supports_desktop_update() {
@@ -125,13 +81,17 @@ impl Desktop {
         let data_dir = engine::data_dir()?;
         zeron_update::set_app_version(APP_VERSION);
         zeron_update::channel::set_data_dir(&data_dir);
-        // A beta's first launch puts this Mac on the beta channel (once per
-        // build: a later choice of Stable in it sticks).
         if zeron_update::Channel::of_version(APP_VERSION) == Channel::Beta {
             match zeron_update::channel::claim_for_beta_build(&data_dir, APP_VERSION) {
-                Ok(true) => eprintln!("zeron-zgx: updates: this Mac now gets beta updates"),
+                Ok(true) => eprintln!("zeron-zgx: updates: this computer now gets beta updates"),
                 Ok(false) => {}
                 Err(error) => eprintln!("zeron-zgx: updates: couldn't claim the beta channel: {error}"),
+            }
+        } else {
+            match zeron_update::channel::release_claim_for_stable_build(&data_dir) {
+                Ok(true) => eprintln!("zeron-zgx: updates: this computer now gets stable updates"),
+                Ok(false) => {}
+                Err(error) => eprintln!("zeron-zgx: updates: couldn't leave the beta channel: {error}"),
             }
         }
         let edge = crate::auth::endpoint().edge;
@@ -157,11 +117,17 @@ impl Desktop {
         self.blocker.is_none()
     }
 
-    /// The release the last check offers, if it installs here.
     fn available(&self) -> Option<String> {
         let status = self.status.borrow();
         let status = status.as_ref()?;
-        status.update_available.then(|| status.latest_version.clone()).flatten()
+        let latest = status.update_available.then(|| status.latest_version.clone()).flatten()?;
+        if let InstallKind::MacApp { bundle } = &self.install
+            && let Some(on_disk) = zeron_update::bundle_app_version(bundle)
+            && already_there(&on_disk, &latest, APP_VERSION)
+        {
+            return None;
+        }
+        Some(latest)
     }
 
     fn status_heard(self: &Rc<Self>, status: UpdateStatus) {
@@ -173,8 +139,6 @@ impl Desktop {
         publish();
     }
 
-    /// Start the background download unless the offer is downloading or
-    /// staged already.
     fn download_if_needed(self: &Rc<Self>) {
         if !self.self_updating() {
             return;
@@ -219,7 +183,6 @@ impl Desktop {
         });
     }
 
-    /// Install what's staged now and relaunch onto it; the caller quits.
     fn install_for_restart(&self) -> Result<String, String> {
         let Flow::Ready { version, staged } = self.flow.borrow().clone() else {
             return Err("nothing is ready to install".into());
@@ -256,9 +219,11 @@ impl Desktop {
         let status = status.as_ref();
         let channel = zeron_update::channel::read(&self.data_dir).channel;
         fields.push(("self_updating", Value::Bool(self.self_updating())));
-        fields.push(("channels", Value::Bool(matches!(self.install, InstallKind::MacApp { .. }))));
+        fields.push(("channels", Value::Bool(self.install.follows_channels())));
         fields.push(("channel", Value::from(channel.as_str())));
-        fields.push(("beta_minimum", Value::from(zeron_update::channel::BETA_MINIMUM_MACOS)));
+        if matches!(self.install, InstallKind::MacApp { .. }) {
+            fields.push(("beta_minimum", Value::from(zeron_update::channel::BETA_MINIMUM_MACOS)));
+        }
         if let Some(note) = self.note.borrow().as_deref() {
             fields.push(("channel_note", Value::from(note)));
         }
@@ -286,8 +251,6 @@ impl Desktop {
     }
 }
 
-/// The quit hook (src/main.rs, once the app's run ends): a staged update
-/// nobody restarted for installs now, so the next launch is current.
 pub fn install_on_quit() {
     if let Some(desktop) = ABOUT.with(|a| a.desktop.borrow().clone()) {
         desktop.install_on_quit();
@@ -302,8 +265,6 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     engine::install(cx);
     let about = ABOUT.with(Rc::clone);
     *about.windows.borrow_mut() = Some(cx.windows.clone());
-    // (The app's updater first: the window's first `about` says whether the
-    // app updates itself.)
     if about.shared.borrow().is_empty() {
         start(&about);
     }
@@ -324,8 +285,6 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                 desktop.status_heard(status);
                 return Ok(Value::record([("latest", Value::from(latest.as_str())), ("available", Value::Bool(available))]));
             }
-            // A development build: the public stable feed, beside the
-            // engine's own report.
             let manifest = on_tokio(async { zeron_update::fetch_latest_on(zeron_cli::DEFAULT_EDGE_URL, Channel::Stable).await })
                 .await
                 .ok_or("failed")?
@@ -346,6 +305,14 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                     eprintln!("zeron-zgx: updates: held: {why}");
                     return Err("held".to_string());
                 }
+                let moved_on = moved_on_to(&a.status.borrow(), APP_VERSION);
+                if let (Some(version), InstallKind::MacApp { bundle }) = (moved_on, &desktop.install) {
+                    zeron_update::relaunch_after_exit(std::path::Path::new("/usr/bin/open"), bundle);
+                    if let Some(windows) = a.windows.borrow().as_ref() {
+                        windows.quit();
+                    }
+                    return Ok(Value::record([("version", Value::from(version.as_str()))]));
+                }
                 if matches!(*desktop.flow.borrow(), Flow::Ready { .. }) {
                     let version = desktop.install_for_restart().map_err(|message| {
                         eprintln!("zeron-zgx: updates: install failed: {message}");
@@ -353,6 +320,21 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                         "failed".to_string()
                     })?;
                     publish();
+                    let engine = engine::get();
+                    if engine.config().is_some_and(|c| c.follows_bundle()) {
+                        let stopped = std::rc::Rc::new(std::cell::Cell::new(false));
+                        let done = stopped.clone();
+                        engine.spawn(async move {
+                            if let Err(error) = engine::get().stop().await {
+                                eprintln!("zeron-zgx: updates: the engine didn't stop: {error}");
+                            }
+                            done.set(true);
+                        });
+                        let started = std::time::Instant::now();
+                        while !stopped.get() && started.elapsed() < ENGINE_STOP_PATIENCE {
+                            zgx::timer::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    }
                     if let Some(windows) = a.windows.borrow().as_ref() {
                         windows.quit();
                     }
@@ -377,7 +359,6 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         *desktop.note.borrow_mut() = None;
         match zeron_update::desktop::choose_channel(&desktop.data_dir, beta.truthy()) {
             Ok(_) => {
-                // What's staged was the other channel's offer.
                 if matches!(*desktop.flow.borrow(), Flow::Ready { .. } | Flow::Failed { .. }) {
                     *desktop.flow.borrow_mut() = Flow::Idle;
                 }
@@ -390,8 +371,6 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     });
 }
 
-/// The first window's: the app's own updater (an app install), and the
-/// engine's report either way.
 fn start(about: &Rc<About>) {
     if let Some(desktop) = Desktop::start() {
         let mut statuses = desktop.checker.watch();
@@ -418,6 +397,9 @@ fn start(about: &Rc<About>) {
         let heard = Rc::downgrade(&about);
         let watch = rpc.watch("UpdateStatus", json!({}), move |item| {
             if let Some(about) = heard.upgrade() {
+                if let Some(version) = item["currentVersion"].as_str() {
+                    crate::errors::set_engine_version(Some(version.to_owned()));
+                }
                 *about.status.borrow_mut() = item;
                 about.publish();
             }
@@ -426,6 +408,9 @@ fn start(about: &Rc<About>) {
         let (me, rpc) = (about.clone(), rpc.clone());
         engine::get().spawn(async move {
             if let Ok(info) = rpc.call("EngineInfo", json!({})).await {
+                if let Some(version) = info["version"].as_str() {
+                    crate::errors::set_engine_version(Some(version.to_owned()));
+                }
                 *me.build.borrow_mut() = info["build"].as_str().map(Into::into);
                 me.publish();
             }
@@ -433,13 +418,22 @@ fn start(about: &Rc<About>) {
     });
 }
 
+fn already_there(on_disk: &str, offered: &str, open: &str) -> bool {
+    on_disk != open && !zeron_update::version_newer(offered, on_disk)
+}
+
+fn moved_on_to(status: &Json, app_version: &str) -> Option<String> {
+    let update = &status["update"];
+    let target = update["targetVersion"].as_str()?;
+    (update["state"].as_str() == Some("updated") && zeron_update::version_newer(target, app_version))
+        .then(|| target.to_owned())
+}
+
 impl About {
     fn engine_version(&self) -> Option<String> {
         self.status.borrow()["currentVersion"].as_str().map(Into::into)
     }
 
-    /// The newest version known: the app's own checker's (an app install),
-    /// else the engine's or this window's check, whichever is newer.
     fn latest(&self) -> Option<String> {
         if let Some(desktop) = self.desktop.borrow().as_ref() {
             return desktop.status.borrow().as_ref().and_then(|s| s.latest_version.clone());
@@ -473,7 +467,6 @@ impl About {
             None => {
                 let theirs = status["checkedAt"].as_i64();
                 let ours = self.checked.borrow().as_ref().map(|(_, at)| *at);
-                // The engine's last error, unless this window has checked since.
                 let error = status["error"]
                     .as_str()
                     .filter(|_| ours.is_none_or(|o| theirs.is_some_and(|t| t > o)))
@@ -494,6 +487,11 @@ impl About {
         if let Some(desktop) = &desktop {
             fields.retain(|(key, _)| !matches!(*key, "self_updating" | "channels" | "switch" | "flow"));
             desktop.fields(&mut fields);
+            if matches!(desktop.install, InstallKind::MacApp { .. })
+                && let Some(version) = moved_on_to(&status, APP_VERSION)
+            {
+                fields.push(("moved_on_to", Value::from(version.as_str())));
+            }
         }
         if let Some(v) = self.engine_version() {
             fields.push(("engine_version", Value::from(v.as_str())));
@@ -521,7 +519,6 @@ impl About {
     }
 }
 
-/// The engine's refusal, as what happened.
 fn apply_outcome(error: &str) -> &'static str {
     let lower = error.to_ascii_lowercase();
     if lower.contains("not update-managed") {
@@ -533,8 +530,6 @@ fn apply_outcome(error: &str) -> &'static str {
     }
 }
 
-/// A feed that couldn't be read, as what happened: `offline` when the
-/// network didn't answer, else `failed`.
 fn feed_outcome(error: &str) -> String {
     let lower = error.to_ascii_lowercase();
     if lower.contains("error sending request") || lower.contains("dns") || lower.contains("connect") || lower.contains("timed out") {
@@ -544,8 +539,6 @@ fn feed_outcome(error: &str) -> String {
     }
 }
 
-/// This app's build: when its executable was built (seconds since the
-/// epoch), as the engine says its own.
 fn app_build() -> String {
     std::env::current_exe()
         .and_then(std::fs::metadata)
@@ -584,8 +577,6 @@ mod tests {
         assert!(about.available());
     }
 
-    /// A development build has no app updater: the page shows the engine's,
-    /// and says the app doesn't update itself.
     #[test]
     fn a_development_build_reports_without_updating_itself() {
         let about = About::default();
@@ -593,5 +584,23 @@ mod tests {
         assert!(!value.field("self_updating").is_some_and(Value::truthy));
         assert!(!value.field("channels").is_some_and(Value::truthy));
         assert_eq!(value.field("app_version").map(|v| v.to_json()).as_deref(), Some(format!("\"{APP_VERSION}\"").as_str()));
+    }
+
+    #[test]
+    fn what_another_device_already_installed_isn_t_offered_again() {
+        assert!(already_there("0.3.0", "0.3.0", "0.2.0"));
+        assert!(!already_there("0.3.0", "0.4.0", "0.2.0"));
+        assert!(!already_there("0.2.0", "0.3.0", "0.2.0"));
+        assert!(!already_there("0.3.0-beta.2", "0.2.9", "0.3.0-beta.2"));
+    }
+
+    #[test]
+    fn an_app_is_behind_only_when_its_engine_finished_updating_past_it() {
+        let status = |state: &str, target: &str| json!({ "currentVersion": target, "update": { "state": state, "targetVersion": target } });
+        assert_eq!(moved_on_to(&status("updated", "0.3.0"), "0.2.0").as_deref(), Some("0.3.0"));
+        assert_eq!(moved_on_to(&status("updated", "0.3.0"), "0.3.0"), None);
+        assert_eq!(moved_on_to(&status("inProgress", "0.3.0"), "0.2.0"), None);
+        assert_eq!(moved_on_to(&status("rolledBack", "0.3.0"), "0.2.0"), None);
+        assert_eq!(moved_on_to(&json!({ "currentVersion": "0.3.0" }), "0.2.0"), None);
     }
 }

@@ -1,4 +1,3 @@
-//! Synthetic ACP peer. Exercises real native stdio/spawn without an agent account.
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
@@ -17,7 +16,6 @@ fn update(session: &str, text: String) {
 }
 
 fn main() {
-    // A broken test must not leave even a direct fixture process behind.
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(20));
         std::process::exit(99);
@@ -62,7 +60,6 @@ fn main() {
         std::io::stdout().flush().unwrap();
         let mut release = String::new();
         std::io::stdin().read_line(&mut release).unwrap();
-        // Bypass Rust destructors: emulate an application exiting abruptly.
         std::process::exit(0);
     }
     if args.get(1).is_some_and(|arg| arg == "--tree-leaf") {
@@ -156,7 +153,7 @@ fn tree_command() -> std::process::Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        command.creation_flags(0x08000000);
     }
     command
 }

@@ -1,14 +1,4 @@
--- The sessions' chimes, as the shipping app plays them (crates/ui
--- shell.rs, its one session detector): a chat turning done, waiting on you,
--- or failed plays its sound, if Settings → Notifications has it on. A
--- chat's first appearance only sets where it stands (a launch, a sync, a
--- hot reload never ring), and what it was is kept in state, so a reload
--- picks up where it was.
---
--- And the window's focus, told to the engine (`SetViewportFocus`), which
--- holds its banners while Zeron is the app in front if Notifications says
--- "Only when in the background". Told when it changes, then again every 20
--- seconds while it holds (the engine forgets a report that goes stale).
+-- The sessions' chimes, as the shipping app plays them (crates/ui shell.rs, its one session detector; crates/engine desktop_notify's `ping_since`): a chat waiting
 
 local host = require("@app/screens/settings/host")
 local sessions = require("@account/sessions")
@@ -16,15 +6,35 @@ local prefs = require("@app/screens/settings/prefs")
 
 local M = {}
 
--- Each chat's status as last seen, by id ("" for idle).
-local seen = ui.state("settings_chimes_seen", {} :: { [string]: string })
+type Seen = { status: string, turn: string? }
 
--- What a status turning on plays.
+local seen = ui.state("settings_chimes_seen_turns", {} :: { [string]: Seen })
+
+local settling = ui.state("settings_chimes_settling", {} :: { [string]: { turn: string, at: number } })
+
+local SETTLE = 2000
+
 local SOUND: { [string]: string } = {
-	done = "done",
 	input = "request",
 	failed = "attention",
 }
+
+local function busy(status: string): boolean
+	return status == "working" or status == "waiting" or status == "input" or status == "failed"
+end
+
+local function louder(ring: string?, sound: string): string
+	if ring == nil or sound == "attention" or (sound == "request" and ring == "done") then
+		return sound
+	end
+	return ring
+end
+
+local function play(ring: string?)
+	if ring and prefs.chimes(ring) then
+		host.invoke("sound.play", ring)
+	end
+end
 
 ui.effect(function()
 	local now = sessions.now:get()
@@ -32,27 +42,71 @@ ui.effect(function()
 		return
 	end
 	local before = seen:peek()
-	local after: { [string]: string } = {}
+	local after: { [string]: Seen } = {}
+	local waits = table.clone(settling:peek())
+	local moved = false
 	local ring: string? = nil
 	for _, c in now.chats do
 		local status = c.status or ""
-		after[c.id] = status
 		local was = before[c.id]
-		if was ~= nil and was ~= status and SOUND[status] then
-			-- (One chime for many at once: the most urgent.)
-			local sound = SOUND[status]
-			if ring == nil or sound == "attention" or (sound == "request" and ring == "done") then
-				ring = sound
+		after[c.id] = { status = status, turn = c.turn or (was and was.turn) }
+		if busy(status) and waits[c.id] then
+			waits[c.id] = nil
+			moved = true
+		end
+		if was ~= nil then
+			if was.status ~= status and SOUND[status] then
+				ring = louder(ring, SOUND[status])
+			end
+			if c.turn ~= nil and c.turn ~= was.turn and c.turn_fresh ~= false and not busy(status) then
+				waits[c.id] = { turn = c.turn, at = ui.now() + SETTLE }
+				moved = true
 			end
 		end
 	end
+	for id in waits do
+		if after[id] == nil then
+			waits[id] = nil
+			moved = true
+		end
+	end
 	seen:set(after)
-	if ring and prefs.chimes(ring) then
-		host.invoke("sound.play", ring)
+	if moved then
+		settling:set(waits)
+	end
+	play(ring)
+end)
+
+local function stand(upto: number)
+	local waits = settling:peek()
+	local left = {}
+	local ring: string? = nil
+	for id, w in waits do
+		if w.at <= upto then
+			local now = seen:peek()[id]
+			if now and now.turn == w.turn and not busy(now.status) then
+				ring = louder(ring, "done")
+			end
+		else
+			left[id] = w
+		end
+	end
+	settling:set(left)
+	play(ring)
+end
+ui.effect(function()
+	local soonest: number? = nil
+	for _, w in settling:get() do
+		soonest = if soonest then math.min(soonest, w.at) else w.at
+	end
+	if soonest then
+		local upto: number = soonest
+		ui.after(math.max(0, upto - ui.now()), function()
+			stand(upto)
+		end)
 	end
 end)
 
--- The window's focus, as last told (nil: not yet).
 local VIEWPORT = "zgx-main"
 local told = ui.state("settings_focus_told", nil :: boolean?)
 local function tell(focused: boolean)
@@ -65,10 +119,6 @@ ui.effect(function()
 	if active ~= told:peek() then
 		tell(active)
 	end
-	-- Focused, said again every 20 s: the engine lets a report go stale
-	-- (crates/engine/src/desktop_notify.rs, `TTL`). Only while focused (a
-	-- timer made in an effect stops as it runs again), so an unfocused
-	-- window has no timer at all.
 	if active then
 		ui.every(20000, function()
 			tell(true)

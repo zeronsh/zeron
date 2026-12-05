@@ -1,10 +1,6 @@
--- Written by tools/files_snapshot.py: this checkout's files, as the Files
--- demo shows them. Don't edit; run the script again.
-
 return {
 	root = "~/code/zeron",
 	name = "zeron",
-	-- A line a file: its path, its size in bytes, its git status.
 	files = [[
 .github/CODEOWNERS	959	
 .github/FUNDING.yml	16	
@@ -14886,7 +14882,7 @@ local function editor(id: string, value: State<string>): Node
 		line_numbers = true,
 		font = "$font.mono",
 		-- The textarea takes its type size as a number, not a token.
-		size = ui.theme.get("zeron.prose.code.size") :: number,
+		text_size = ui.theme.get("zeron.prose.code.size") :: number,
 		tab = "    ",
 		current_line = "$hover",
 		-- No inset on the scrolling sides: a textarea clips inside its padding.

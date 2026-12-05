@@ -31,16 +31,6 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
-/**
- * The call's app-wide side effects, composed once inside the themed root
- * (the iOS scene-level pieces): the microphone prompt the call's Prepare step
- * asks for, the screen kept awake while a call runs (like the phone app), and
- * the snackbar that explains a call ending while the stage isn't showing —
- * Retry calls again, Settings opens the microphone permission.
- *
- * Draw it last, over the app (it fills its parent but takes no touches);
- * [padding] lifts the snackbar above floating chrome.
- */
 @Composable
 fun VoiceHost(controller: VoiceController, modifier: Modifier = Modifier, padding: PaddingValues = PaddingValues(start = 16.dp, end = 16.dp, bottom = 176.dp)) {
     val s by controller.snapshot.collectAsState()
@@ -56,7 +46,6 @@ fun VoiceHost(controller: VoiceController, modifier: Modifier = Modifier, paddin
     }
     LaunchedEffect(request) {
         if (request == null) return@LaunchedEffect
-        // The call notification rides along with the microphone prompt; only the microphone is required.
         val permissions = buildList {
             add(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)

@@ -1,4 +1,3 @@
-//! Credential bytes are hashed locally and never included in diagnostics or disk catalogs.
 use crate::{HarnessError, ModelContext};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -70,6 +69,16 @@ pub(crate) fn context(
         HarnessId::Pi => {
             vec![root("PI_CODING_AGENT_DIR", home.join(".pi/agent")).join("auth.json")]
         }
+        HarnessId::Antigravity => match crate::acp::antigravity_home() {
+            Ok(root) => {
+                let acp = root.join("antigravity-acp");
+                vec![
+                    acp.join("acp_business_token.json"),
+                    acp.join("settings.json"),
+                ]
+            }
+            Err(_) => vec![],
+        },
         HarnessId::Devin => {
             let data = root("XDG_DATA_HOME", home.join(".local/share"));
             let mut files = vec![data.join("devin/credentials.toml")];
@@ -95,7 +104,6 @@ pub(crate) fn context(
         &mut hash,
         version.as_deref().unwrap_or("unknown").as_bytes(),
     );
-    // Unknown-version executables must still invalidate on replacement.
     if let Ok(metadata) = binary.metadata() {
         field(
             &mut hash,
@@ -103,6 +111,11 @@ pub(crate) fn context(
         );
     }
     hash_files(&mut hash, files.iter().chain(extra))?;
+    if id == HarnessId::Antigravity
+        && let Ok(root) = crate::acp::antigravity_home()
+    {
+        hash_antigravity_oauth(&mut hash, &root.join("antigravity-acp"))?;
+    }
     let prefixes: &[&str] = match id {
         HarnessId::Codex => &["CODEX_", "OPENAI_"],
         HarnessId::ClaudeCode => &["CLAUDE_", "ANTHROPIC_", "AWS_"],
@@ -128,6 +141,7 @@ pub(crate) fn context(
         field(&mut hash, key.as_encoded_bytes());
         field(&mut hash, value.as_encoded_bytes());
     }
+    crate::catalog_env::hash_into(&mut hash, id);
     Ok(ModelContext {
         hash: format!("{:x}", hash.finalize()),
         binary_path: binary,
@@ -145,17 +159,87 @@ fn hash_files<'a>(
 ) -> Result<(), HarnessError> {
     for path in files {
         field(hash, path.as_os_str().as_encoded_bytes());
-        match std::fs::read(path) {
+        match crate::bounded_file::read(path, MAX_HASHED_FILE) {
             Ok(bytes) => {
                 hash.update([1]);
                 field(hash, &bytes);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => hash.update([0]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::FileTooLarge
+                ) =>
+            {
+                hash.update([2]);
+            }
             Err(e) => return Err(e.into()),
         }
     }
     Ok(())
 }
+
+fn hash_antigravity_oauth(hash: &mut Sha256, acp_dir: &Path) -> Result<(), HarnessError> {
+    field(hash, b"antigravity-oauth-identity");
+    let candidates = [
+        acp_dir.join("antigravity-oauth-token"),
+        acp_dir.join("acp_token.json"),
+    ];
+    let mut fallback_raw: Option<Vec<u8>> = None;
+    for path in &candidates {
+        match crate::bounded_file::read(path, MAX_HASHED_FILE) {
+            Ok(bytes) => {
+                if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    let refresh = doc
+                        .pointer("/token/refresh_token")
+                        .or_else(|| doc.get("refresh_token"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty());
+                    if let Some(rt) = refresh {
+                        hash.update([1]);
+                        field(hash, b"rt");
+                        field(hash, rt.as_bytes());
+                        return Ok(());
+                    }
+                    let access = doc
+                        .pointer("/token/access_token")
+                        .or_else(|| doc.get("access_token"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty());
+                    if let Some(at) = access {
+                        hash.update([2]);
+                        field(hash, b"at");
+                        field(hash, at.as_bytes());
+                        return Ok(());
+                    }
+                }
+                if fallback_raw.is_none() {
+                    fallback_raw = Some(bytes);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::FileTooLarge
+                ) =>
+            {
+                hash.update([4]);
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if let Some(raw) = fallback_raw {
+        hash.update([3]);
+        field(hash, &raw);
+    } else {
+        hash.update([0]);
+    }
+    Ok(())
+}
+
+const MAX_HASHED_FILE: u64 = 16 * 1024 * 1024;
 
 impl ModelContext {
     pub(crate) fn key(&self) -> [u8; 32] {
@@ -187,5 +271,69 @@ mod tests {
         assert!(!first.contains("account"));
         std::fs::remove_file(&file).unwrap();
         assert_eq!(key(), missing);
+    }
+
+    #[test]
+    fn antigravity_oauth_hash_is_stable_across_migration_and_access_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = || {
+            let mut hash = Sha256::new();
+            hash_antigravity_oauth(&mut hash, dir.path()).unwrap();
+            format!("{:x}", hash.finalize())
+        };
+        let signed_out = key();
+
+        std::fs::write(
+            dir.path().join("acp_token.json"),
+            r#"{"refresh_token":"1//acct-a","access_token":"ya29.old","client_id":"cid"}"#,
+        )
+        .unwrap();
+        let legacy_a = key();
+        assert_ne!(legacy_a, signed_out);
+
+        std::fs::write(
+            dir.path().join("antigravity-oauth-token"),
+            r#"{"token":{"refresh_token":"1//acct-a","access_token":"expired","expiry":"2020-01-01T00:00:00Z"},"auth_method":"consumer"}"#,
+        )
+        .unwrap();
+        assert_eq!(key(), legacy_a, "migration must keep same account hash");
+
+        std::fs::write(
+            dir.path().join("antigravity-oauth-token"),
+            r#"{"token":{"refresh_token":"1//acct-a","access_token":"ya29.fresh","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer"}"#,
+        )
+        .unwrap();
+        assert_eq!(key(), legacy_a, "access_token refresh must keep same hash");
+
+        std::fs::write(
+            dir.path().join("antigravity-oauth-token"),
+            r#"{"token":{"refresh_token":"1//acct-b","access_token":"ya29.b","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer"}"#,
+        )
+        .unwrap();
+        assert_ne!(key(), legacy_a, "different refresh_token must invalidate");
+
+        std::fs::remove_file(dir.path().join("antigravity-oauth-token")).unwrap();
+        std::fs::remove_file(dir.path().join("acp_token.json")).unwrap();
+        assert_eq!(key(), signed_out);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_that_is_a_device_or_a_fifo_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let zero = dir.path().join("opencode.json");
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        let fifo = dir.path().join("opencode.jsonc");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut hash = Sha256::new();
+            let _ = tx.send(hash_files(&mut hash, [zero, fifo].iter()).is_ok());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("hashing the project's config hung")
+        );
     }
 }

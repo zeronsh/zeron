@@ -1,6 +1,3 @@
-//! Process-wide admission for chat data traffic. Registry/device control links
-//! deliberately remain outside this small budget. Permits cover the resource's
-//! entire lifetime, including response bodies and socket teardown.
 use crate::SyncError;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -24,6 +21,7 @@ pub struct Budget {
     paused_until: Mutex<Option<Instant>>,
     next_dial: Mutex<Option<Instant>>,
     socket_waiters: AtomicUsize,
+    socket_contention: tokio::sync::watch::Sender<u64>,
 }
 
 pub struct Permit {
@@ -58,6 +56,7 @@ impl Budget {
             paused_until: Mutex::new(None),
             next_dial: Mutex::new(None),
             socket_waiters: AtomicUsize::new(0),
+            socket_contention: tokio::sync::watch::Sender::new(0),
         })
     }
 
@@ -66,7 +65,15 @@ impl Budget {
         resource: &Arc<Semaphore>,
         background: bool,
     ) -> Result<Permit, SyncError> {
-        // Never allow callers to build an unbounded semaphore wait queue.
+        self.acquire_signalling(resource, background, None).await
+    }
+
+    async fn acquire_signalling(
+        &self,
+        resource: &Arc<Semaphore>,
+        background: bool,
+        waiting: Option<&tokio::sync::watch::Sender<u64>>,
+    ) -> Result<Permit, SyncError> {
         let _waiting =
             self.waiters.clone().try_acquire_owned().map_err(|_| {
                 SyncError::TemporarilyUnavailable("sync admission queue full".into())
@@ -82,11 +89,19 @@ impl Budget {
         } else {
             None
         };
-        let resource = resource
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| SyncError::Closed)?;
+        let resource = match resource.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                if let Some(waiting) = waiting {
+                    waiting.send_modify(|n| *n = n.wrapping_add(1));
+                }
+                resource
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| SyncError::Closed)?
+            }
+        };
         self.wait_for_resources().await;
         Ok(Permit {
             _resource: resource,
@@ -95,8 +110,6 @@ impl Budget {
     }
 
     pub async fn socket(&self) -> Result<Permit, SyncError> {
-        // Track socket contention separately from HTTP/dial pacing. Hosts can
-        // yield a transport to another profile even below their own local cap.
         struct Waiting<'a>(&'a AtomicUsize);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
@@ -105,7 +118,8 @@ impl Budget {
         }
         self.socket_waiters.fetch_add(1, Ordering::AcqRel);
         let _waiting = Waiting(&self.socket_waiters);
-        self.acquire(&self.sockets, false).await
+        self.acquire_signalling(&self.sockets, false, Some(&self.socket_contention))
+            .await
     }
     pub async fn dial(&self) -> Result<Permit, SyncError> {
         let permit = self.acquire(&self.dials, false).await?;
@@ -123,7 +137,6 @@ impl Budget {
         self.acquire(&self.http, matches!(priority, Priority::Background))
             .await
     }
-    /// Preserve OS error identity before transport layers stringify it.
     pub fn observe_error(&self, error: &(dyn std::error::Error + 'static)) {
         let mut current = Some(error);
         while let Some(error) = current {
@@ -153,6 +166,10 @@ impl Budget {
                 _ => return,
             }
         }
+    }
+
+    pub fn watch_socket_contention(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.socket_contention.subscribe()
     }
 
     pub fn stats(&self) -> BudgetStats {

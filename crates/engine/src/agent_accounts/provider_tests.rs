@@ -1,11 +1,8 @@
-//! Grok / Devin / OpenCode / Pi / Hermes accounts against fake credential
-//! stores in temp dirs, fake CLIs and a local mock of every provider
-//! endpoint — never a real login, token or network call.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::api_keys::key_rows;
 use super::stores::*;
 use super::usage::*;
 use super::*;
@@ -15,7 +12,6 @@ fn write(path: &Path, contents: &str) {
     std::fs::write(path, contents).unwrap();
 }
 
-/// A JWT whose payload is `claims` (unsigned — only claims are mined).
 fn jwt(claims: serde_json::Value) -> String {
     format!(
         "e30.{}.sig",
@@ -35,8 +31,6 @@ fn chatgpt_access(email: &str, account_id: &str, plan: &str) -> String {
 
 type Handler = dyn Fn(&str, &str, &str) -> (u16, String) + Send + Sync;
 
-/// A local stand-in for provider endpoints: `handler(method, path+query,
-/// body)` answers every request; `hits` records `"METHOD path"`.
 struct MockServer {
     base: String,
     hits: Arc<Mutex<Vec<String>>>,
@@ -89,7 +83,9 @@ impl MockServer {
                     let mut first = head.lines().next().unwrap_or("").split_whitespace();
                     let method = first.next().unwrap_or("").to_string();
                     let path = first.next().unwrap_or("").to_string();
-                    lock(&hits).push(format!("{method} {path}"));
+                    if method != "HEAD" {
+                        lock(&hits).push(format!("{method} {path}"));
+                    }
                     let (status, reply) = handler(&method, &path, &body);
                     let response = http_response(
                         &format!("{status} X"),
@@ -124,7 +120,6 @@ fn accounts_with(root: &Path, endpoints: ProbeEndpoints) -> (AgentAccounts, Agen
     )
 }
 
-/// Endpoints that all point at `base` (a mock), with slot refresh allowed.
 fn mocked(base: &str) -> ProbeEndpoints {
     ProbeEndpoints {
         claude_usage: format!("{base}/api/oauth/usage"),
@@ -137,9 +132,14 @@ fn mocked(base: &str) -> ProbeEndpoints {
         grok_usage: format!("{base}/v1/billing?format=credits"),
         github_api: base.to_string(),
         github_login: base.to_string(),
+        copilot_api: Some(base.to_string()),
+        api_key_check: Some(base.to_string()),
         openai_auth: base.to_string(),
         openai_port: 0,
         nous_portal: base.to_string(),
+        google_token: format!("{base}/google/token"),
+        google_userinfo: format!("{base}/google/userinfo"),
+        antigravity_api: base.to_string(),
         allow_slot_refresh: true,
         allow_loopback_http: true,
     }
@@ -191,8 +191,6 @@ fn query_param(url: &str, name: &str) -> String {
         .into_owned()
 }
 
-/// A fake CLI under `dir/bin` (the isolated config uses `dir/<agent>` as
-/// each agent's home).
 #[cfg(unix)]
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -208,8 +206,6 @@ fn mode(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
-
-// ── Grok ────────────────────────────────────────────────────────────────────
 
 fn grok_auth(user: &str, email: &str, key: &str) -> serde_json::Value {
     serde_json::json!({
@@ -238,7 +234,6 @@ fn grok_auth_prefers_auth_x_ai_and_keys_by_identity() {
     );
     let detected = parse_grok_auth(auth).unwrap();
     assert_eq!(detected.account_key, "user-1");
-    // The slot holds only the selected issuer's token set.
     assert_eq!(
         detected.store_key.as_deref(),
         Some("https://auth.x.ai::client-1")
@@ -251,8 +246,6 @@ fn grok_auth_prefers_auth_x_ai_and_keys_by_identity() {
     assert_eq!(detected.profile.plan.as_deref(), Some("SuperGrok Heavy"));
     assert!(detected.identity_known);
 
-    // No identity at all: keyed by the stable issuer::client map key, never
-    // the rotating access token.
     let bare = serde_json::json!({ "https://auth.x.ai::c": { "key": "rotating" } });
     let detected = parse_grok_auth(bare.clone()).unwrap();
     assert_eq!(detected.account_key, "oidc:https://auth.x.ai::c");
@@ -287,11 +280,21 @@ fn grok_usage_uses_the_grok_build_share_of_the_period() {
     assert_eq!(snapshot.windows[0].label, "Week");
     assert!((snapshot.windows[0].used_fraction - 0.45).abs() < 1e-6);
     assert!(snapshot.windows[0].resets_at.is_some());
-    // Blended percent when the product breakdown is missing.
     let blended = serde_json::json!({ "config": { "creditUsagePercent": 12.0 } });
     let snapshot = grok_usage_snapshot(&blended).unwrap();
     assert_eq!(snapshot.windows[0].label, "Period");
     assert!(grok_usage_snapshot(&serde_json::json!({ "config": {} })).is_none());
+    let unused = serde_json::json!({ "config": {
+        "currentPeriod": { "type": "USAGE_PERIOD_TYPE_WEEKLY", "start": "2026-11-17T09:46:58Z", "end": "2026-11-24T09:46:58Z" },
+        "onDemandCap": { "val": 0 },
+        "isUnifiedBillingUser": true,
+        "billingPeriodEnd": "2026-11-24T09:46:58Z",
+    }});
+    let snapshot = grok_usage_snapshot(&unused).unwrap();
+    assert_eq!((snapshot.windows[0].label.as_str(), snapshot.windows[0].used_fraction), ("Week", 0.0));
+    assert!(snapshot.windows[0].resets_at.is_some());
+    let unused_build = serde_json::json!({ "config": { "productUsage": [{ "product": "GrokBuild" }], "currentPeriod": {} } });
+    assert_eq!(grok_usage_snapshot(&unused_build).unwrap().windows[0].used_fraction, 0.0);
 }
 
 #[tokio::test]
@@ -307,7 +310,6 @@ async fn grok_logins_snapshot_swap_and_forget() {
     assert_eq!(grok[0].plan_label.as_deref(), Some("SuperGrok Heavy"));
     let a_id = grok[0].id.clone();
 
-    // The CLI signs in as someone else: both are kept, B is live.
     write(&live, &grok_auth("user-b", "b@x.ai", "key-b").to_string());
     let grok = rows(&accounts.list(false).await.unwrap(), HarnessId::Grok);
     assert_eq!(grok.len(), 2);
@@ -317,8 +319,6 @@ async fn grok_logins_snapshot_swap_and_forget() {
             .any(|a| a.email.as_deref() == Some("b@x.ai") && a.active)
     );
 
-    // Switching back rewrites the live store, 0600, and never leaves the
-    // lock file held.
     let snapshot = accounts.activate(HarnessId::Grok, &a_id).await.unwrap();
     assert!(
         rows(&snapshot, HarnessId::Grok)
@@ -331,7 +331,6 @@ async fn grok_logins_snapshot_swap_and_forget() {
     #[cfg(unix)]
     assert_eq!(mode(&live), 0o600);
 
-    // A saved login is just forgotten.
     let b_id = grok
         .iter()
         .find(|a| a.email.as_deref() == Some("b@x.ai"))
@@ -343,8 +342,6 @@ async fn grok_logins_snapshot_swap_and_forget() {
         HarnessId::Grok,
     );
     assert_eq!(grok.len(), 1);
-    // The live (and only) one signs grok out of that issuer, so it isn't
-    // re-detected — the only account stays removable (#546 parity).
     let grok = rows(
         &accounts.forget(HarnessId::Grok, &a_id).await.unwrap(),
         HarnessId::Grok,
@@ -355,9 +352,6 @@ async fn grok_logins_snapshot_swap_and_forget() {
     assert!(written.get("https://auth.x.ai::client-1").is_none());
 }
 
-/// Removing a per-provider agent's live login drops that store entry only:
-/// other issuers (Grok), other providers' logins and API keys (OpenCode)
-/// stay; Devin's key file goes.
 #[tokio::test]
 async fn forgetting_a_live_login_signs_out_only_that_login() {
     let tmp = tempfile::tempdir().unwrap();
@@ -381,17 +375,24 @@ async fn forgetting_a_live_login_signs_out_only_that_login() {
         &config.devin_credentials_file,
         "windsurf_api_key = \"devin-key-1234\"\n",
     );
+    let not_key = |a: &AgentAccount| a.auth_kind != Some(AgentAuthKind::ApiKey);
     let snapshot = accounts.list(false).await.unwrap();
     for harness in [HarnessId::Grok, HarnessId::Opencode, HarnessId::Devin] {
-        let live = rows(&snapshot, harness);
+        let live: Vec<_> = rows(&snapshot, harness).into_iter().filter(not_key).collect();
         assert_eq!(live.len(), 1, "{harness:?}");
         assert!(live[0].active);
-        let left = rows(
+        let left: Vec<_> = rows(
             &accounts.forget(harness, &live[0].id).await.unwrap(),
             harness,
-        );
+        )
+        .into_iter()
+        .filter(not_key)
+        .collect();
         assert!(left.is_empty(), "{harness:?}: {left:?}");
-        assert!(accounts.read_slots(harness).is_empty(), "{harness:?}");
+        assert!(
+            accounts.read_slots(harness).iter().all(|s| s.profile.auth_kind == AgentAuthKind::ApiKey),
+            "{harness:?}"
+        );
     }
     let grok: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&grok_file).unwrap()).unwrap();
@@ -406,10 +407,12 @@ async fn forgetting_a_live_login_signs_out_only_that_login() {
     assert!(opencode.get("openai").is_none());
     assert_eq!(opencode["anthropic"]["key"], "sk-ant-keep");
     assert!(!config.devin_credentials_file.exists());
-    // Nothing comes back on the next list.
     let snapshot = accounts.list(false).await.unwrap();
     for harness in [HarnessId::Grok, HarnessId::Opencode, HarnessId::Devin] {
-        assert!(rows(&snapshot, harness).is_empty(), "{harness:?}");
+        assert!(
+            rows(&snapshot, harness).into_iter().filter(not_key).next().is_none(),
+            "{harness:?}"
+        );
     }
 }
 
@@ -419,7 +422,6 @@ async fn a_rejected_saved_grok_token_refreshes_once_against_its_issuer() {
     let hits = issuer_hits.clone();
     let server = MockServer::start(move |method, path, body| match (method, path) {
         ("GET", p) if p.starts_with("/v1/billing") => {
-            // Only the refreshed token is accepted.
             (200, r#"{"config":{"creditUsagePercent":30}}"#.to_string())
         }
         ("POST", "/oauth2/token") => {
@@ -433,7 +435,6 @@ async fn a_rejected_saved_grok_token_refreshes_once_against_its_issuer() {
         _ => (404, String::new()),
     })
     .await;
-    // Billing rejects every token but "fresh".
     let billing = MockServer::start(|_, _, _| (401, String::new())).await;
     let tmp = tempfile::tempdir().unwrap();
     let mut endpoints = mocked(&server.base);
@@ -454,11 +455,9 @@ async fn a_rejected_saved_grok_token_refreshes_once_against_its_issuer() {
         store_key: detected.store_key,
     };
     accounts.write_slot(&slot).unwrap();
-    // The LIVE login is never refreshed by zeron.
     let live = accounts.grok_usage(&slot, true).await;
     assert!(matches!(live, Err(ProbeError::Unauthorized { .. })));
     assert_eq!(issuer_hits.load(Ordering::SeqCst), 0);
-    // A saved one is — once — and the rotated pair lands in its slot.
     let saved = accounts.grok_usage(&slot, false).await;
     assert_eq!(issuer_hits.load(Ordering::SeqCst), 1);
     assert!(
@@ -469,13 +468,93 @@ async fn a_rejected_saved_grok_token_refreshes_once_against_its_issuer() {
     assert_eq!(stored.credentials["key"], "fresh");
     assert_eq!(stored.credentials["refresh_token"], "rotated");
 
-    // An issuer outside xAI never receives the refresh token.
     let mut evil = slot.clone();
     evil.credentials["oidc_issuer"] = "https://auth.x.ai.evil.example".into();
     let before = issuer_hits.load(Ordering::SeqCst);
     let refused = accounts.grok_usage(&evil, false).await;
     assert_eq!(refused, Err(ProbeError::UntrustedEndpoint));
     assert_eq!(issuer_hits.load(Ordering::SeqCst), before);
+}
+
+#[tokio::test]
+async fn antigravity_usage_is_its_projects_limits_and_its_paid_plan() {
+    let server = MockServer::start(|method, path, body| match (method, path) {
+        ("POST", "/google/token") if body.contains("refresh_token=dead") => (400, r#"{"error":"invalid_grant"}"#.into()),
+        ("POST", "/google/token") => {
+            assert!(body.contains("client_secret=sec") || body.contains("refresh_token=grt-b"), "{body}");
+            (200, r#"{"access_token":"at-fresh","expires_in":3599}"#.into())
+        }
+        ("POST", "/v1internal:loadCodeAssist") => (
+            200,
+            serde_json::json!({
+                "cloudaicompanionProject": "proj-from-assist",
+                "currentTier": { "id": "free-tier", "name": "Antigravity" },
+                "paidTier": { "id": "g1-ultra-tier", "name": "Google AI Ultra" }
+            })
+            .to_string(),
+        ),
+        ("POST", "/v1internal:retrieveUserQuotaSummary") => {
+            let project = serde_json::from_str::<serde_json::Value>(body).unwrap()["project"].clone();
+            let left = if project == "proj-file" { 0.6 } else { 0.1 };
+            (
+                200,
+                serde_json::json!({ "groups": [{
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        { "window": "weekly", "remainingFraction": 1, "resetTime": "2026-11-26T21:17:50Z" },
+                        { "window": "5h", "remainingFraction": left, "resetTime": "2026-11-20T02:17:50Z" }
+                    ]
+                }] })
+                .to_string(),
+            )
+        }
+        _ => (404, String::new()),
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, _) = accounts_with(tmp.path(), mocked(&server.base));
+    let slot = |key: &str, credentials: serde_json::Value| Slot {
+        id: slot_id_for(HarnessId::Antigravity, key),
+        harness: HarnessId::Antigravity,
+        account_key: key.into(),
+        profile: SlotProfile {
+            email: "ada@gmail.com".into(),
+            display_name: None,
+            organization: None,
+            plan: None,
+            auth_kind: AgentAuthKind::Oauth,
+        },
+        credentials,
+        claude_config: None,
+        saved_at: 1,
+        created_at: None,
+        store_key: None,
+    };
+    let filed = slot(
+        "google:a",
+        serde_json::json!({ "refresh_token": "grt-a", "client_id": "cid", "client_secret": "sec", "project_id": "proj-file" }),
+    );
+    let usage = accounts.antigravity_usage(&filed).await.unwrap();
+    let labels: Vec<&str> = usage.windows.iter().map(|w| w.label.as_str()).collect();
+    assert_eq!(labels, ["Claude & GPT Session", "Claude & GPT Week"]);
+    assert!((usage.windows[0].used_fraction - 0.4).abs() < 1e-6, "{usage:?}");
+    assert_eq!(usage.plan_label.as_deref(), Some("Google AI Ultra"));
+    assert_eq!(server.hits("POST /v1internal:retrieveUserQuotaSummary"), 1);
+
+    let unfiled = slot("google:b", serde_json::json!({ "refresh_token": "grt-b", "client_id": "cid" }));
+    let usage = accounts.antigravity_usage(&unfiled).await.unwrap();
+    assert!((usage.windows[0].used_fraction - 0.9).abs() < 1e-6, "loadCodeAssist's project: {usage:?}");
+
+    let dead = slot("google:c", serde_json::json!({ "refresh_token": "dead", "client_id": "cid" }));
+    assert_eq!(accounts.antigravity_usage(&dead).await, Err(ProbeError::Unauthorized { status: 400 }));
+    let keychain = slot("google:d", serde_json::Value::Null);
+    assert!(matches!(accounts.antigravity_usage(&keychain).await, Err(ProbeError::NoCredentials { .. })));
+
+    accounts.write_slot(&filed).unwrap();
+    let listed = rows(&accounts.list(true).await.unwrap(), HarnessId::Antigravity);
+    let row = listed.iter().find(|a| a.email.as_deref() == Some("ada@gmail.com")).expect("listed");
+    assert_eq!(row.usage_windows.len(), 2, "{row:?}");
+    assert_eq!(row.plan_label.as_deref(), Some("Google AI Ultra"));
 }
 
 #[cfg(unix)]
@@ -510,12 +589,10 @@ sleep 30
             .iter()
             .any(|p| p.message.as_deref() == Some("Enter the code WXYZ-9876 when asked."))
     );
-    // No live login before: the new one is connected, and it's a slot.
     let grok = rows(&accounts.list(false).await.unwrap(), HarnessId::Grok);
     assert_eq!(grok.len(), 1);
     assert!(grok[0].active && grok[0].email.as_deref() == Some("new@x.ai"));
     assert!(config.grok_home.join("auth.json").exists());
-    // The throwaway home is reclaimed.
     let leftovers = std::fs::read_dir(config.data_dir.join("agent-accounts"))
         .unwrap()
         .flatten()
@@ -523,8 +600,6 @@ sleep 30
         .count();
     assert_eq!(leftovers, 0);
 }
-
-// ── Devin ───────────────────────────────────────────────────────────────────
 
 #[test]
 fn devin_credentials_round_trip_and_key_by_digest() {
@@ -614,7 +689,6 @@ async fn devin_swaps_and_learns_its_identity_from_the_usage_probe() {
     );
     assert!((devin[0].usage_windows[0].used_fraction - 0.5).abs() < 1e-6);
     let a_id = devin[0].id.clone();
-    // A later detection of the same key keeps the learned identity.
     let devin = rows(&accounts.list(false).await.unwrap(), HarnessId::Devin);
     assert_eq!(devin[0].email.as_deref(), Some("a@devin.ai"));
 
@@ -670,8 +744,6 @@ done
         AgentLoginStatus::Done,
         "{polls:?}"
     );
-    // The sign-in page (not the url in the handshake) reached the app, with
-    // its loopback port for the remote requester's tunnel.
     let page = polls
         .iter()
         .find_map(|p| p.url.clone())
@@ -682,7 +754,6 @@ done
         !routes.is_registered(&start.login_id),
         "route dropped once done"
     );
-    // No live login before → the fresh key is connected.
     let text = std::fs::read_to_string(&config.devin_credentials_file).unwrap();
     assert!(text.contains("fresh-devin-key-9999"));
     let devin = rows(&accounts.list(false).await.unwrap(), HarnessId::Devin);
@@ -690,7 +761,559 @@ done
     assert!(devin[0].active);
 }
 
-// ── OpenCode / Pi ───────────────────────────────────────────────────────────
+fn installer(
+    installed: Arc<std::sync::atomic::AtomicBool>,
+    takes: impl Fn() -> futures::future::BoxFuture<'static, Result<(), String>> + Send + Sync + 'static,
+) -> SignInInstaller {
+    let flag = installed.clone();
+    let takes = Arc::new(takes);
+    SignInInstaller {
+        installed: Arc::new(move |_| flag.load(Ordering::SeqCst)),
+        install: Arc::new(move |_| {
+            let (installed, takes) = (installed.clone(), takes.clone());
+            Box::pin(async move {
+                takes().await?;
+                installed.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        }),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_sign_in_installs_its_agent_first_then_relays_the_agents_own_sign_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), ProbeEndpoints::default());
+    let cli = script(
+        tmp.path(),
+        "hermes",
+        r#"#!/bin/sh
+printf '  1. Open this URL in your browser:\n     https://auth.openai.com/codex/device\n  2. Enter this code:\n     QRST-5678\n'
+sleep 1
+mkdir -p "$HERMES_HOME"
+printf '{"active_provider":"openai-codex","credential_pool":{"openai-codex":[{"id":"abc123","label":"new@example.com","auth_type":"oauth","priority":0,"source":"device_code","access_token":"x"}]}}' > "$HERMES_HOME/auth.json"
+"#,
+    );
+    accounts.override_cli(HarnessId::Hermes, cli);
+    let installed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    accounts.override_installer(installer(installed.clone(), || {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(())
+        })
+    }));
+    let start = accounts.start_login(HarnessId::Hermes).await.unwrap();
+    assert_eq!(start.url, "");
+    let first = accounts.poll_login(&start.login_id).await.unwrap();
+    assert_eq!(first.status, AgentLoginStatus::Pending);
+    assert_eq!(
+        first.message.as_deref(),
+        Some("Installing Hermes on this computer…")
+    );
+    let polls = settle(&accounts, &start.login_id).await;
+    assert_eq!(
+        polls.last().unwrap().status,
+        AgentLoginStatus::Done,
+        "{polls:?}"
+    );
+    assert!(installed.load(Ordering::SeqCst));
+    assert!(
+        polls
+            .iter()
+            .any(|p| p.url.as_deref() == Some("https://auth.openai.com/codex/device"))
+    );
+    assert!(
+        polls
+            .iter()
+            .any(|p| p.message.as_deref() == Some("Enter the code QRST-5678 when asked."))
+    );
+    assert!(config.hermes_home.join("auth.json").exists());
+    assert!(lock(&accounts.inner.flows).is_empty());
+}
+
+#[tokio::test]
+async fn a_sign_in_whose_agent_wont_install_says_why() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, _) = accounts_with(tmp.path(), ProbeEndpoints::default());
+    let installed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    accounts.override_installer(installer(installed, || {
+        Box::pin(async { Err("curl is missing".to_string()) })
+    }));
+    let start = accounts
+        .start_login_with(HarnessId::Hermes, Some("nous"), None)
+        .await
+        .unwrap();
+    let polls = settle(&accounts, &start.login_id).await;
+    let last = polls.last().unwrap();
+    assert_eq!(last.status, AgentLoginStatus::Error);
+    assert_eq!(
+        last.message.as_deref(),
+        Some(
+            "Couldn't install Hermes on this computer (curl is missing) — install it first, \
+             then sign in again."
+        )
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_sign_in_mid_install_stops_the_install() {
+    struct Dropped(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, _) = accounts_with(tmp.path(), ProbeEndpoints::default());
+    let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = dropped.clone();
+    accounts.override_installer(installer(
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        move || {
+            let guard = Dropped(counter.clone());
+            Box::pin(async move {
+                let _guard = guard;
+                futures::future::pending::<()>().await;
+                Ok(())
+            })
+        },
+    ));
+    let start = accounts.start_login(HarnessId::Grok).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    accounts.cancel_login(&start.login_id);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(dropped.load(Ordering::SeqCst), 1, "the install was dropped");
+    assert!(accounts.poll_login(&start.login_id).await.is_err());
+    let first = accounts.start_login(HarnessId::Grok).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let second = accounts.start_login(HarnessId::Grok).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(dropped.load(Ordering::SeqCst), 2);
+    assert!(accounts.poll_login(&first.login_id).await.is_err());
+    assert_eq!(
+        accounts.poll_login(&second.login_id).await.unwrap().status,
+        AgentLoginStatus::Pending
+    );
+    accounts.cancel_login(&second.login_id);
+}
+
+#[test]
+fn only_sign_ins_that_run_the_agents_cli_install_it() {
+    for harness in [
+        HarnessId::Codex,
+        HarnessId::Cursor,
+        HarnessId::Grok,
+        HarnessId::Devin,
+        HarnessId::Hermes,
+        HarnessId::Muse,
+        HarnessId::Antigravity,
+    ] {
+        assert!(sign_in_runs_cli(harness), "{harness:?}");
+    }
+    for harness in [HarnessId::ClaudeCode, HarnessId::Opencode, HarnessId::Pi] {
+        assert!(!sign_in_runs_cli(harness), "{harness:?}");
+    }
+}
+
+#[cfg(unix)]
+fn fake_agy(dir: &Path, refresh: &str) -> PathBuf {
+    script(
+        dir,
+        &format!("agy-{refresh}"),
+        &format!(
+            r#"#!/bin/sh
+while read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentInfo":{{"name":"antigravity-acp"}},"authMethods":[{{"id":"oauth-personal","name":"Sign in with Google"}},{{"id":"oauth-business","name":"Gemini Enterprise"}}]}}}}\n' "$id" ;;
+    *'"method":"authenticate"'*)
+      case "$line" in *'"methodId":"oauth-personal"'*) ;; *) exit 5 ;; esac
+      case "$GEMINI_HOME" in *".login-"*) ;; *) exit 6 ;; esac
+      [ "$AGY_ACP_FORCE_FILE_STORAGE" = 1 ] || exit 7
+      printf 'Please visit https://accounts.google.com/o/oauth2/auth?client_id=cid\n' >&2
+      sleep 1
+      mkdir -p "$GEMINI_HOME/antigravity-acp"
+      printf '{{"client_id":"cid","client_secret":"cs","refresh_token":"{refresh}","access_token":"at","token_uri":"https://oauth2.googleapis.com/token"}}' > "$GEMINI_HOME/antigravity-acp/acp_token.json"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+    *'"id":'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+  esac
+done
+"#
+        ),
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_signs_in_to_a_google_account_each_switchable_by_its_address() {
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let seen = lookups.clone();
+    let google = MockServer::start(move |_, path, body| match path {
+        "/google/token" => {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let who = if body.contains("refresh_token=grt-a") { "ada@gmail.com" } else { "bea@gmail.com" };
+            let claims = base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                serde_json::json!({ "email": who }).to_string(),
+            );
+            let id_token = format!("e30.{claims}.sig");
+            (200, serde_json::json!({ "access_token": "at", "id_token": id_token }).to_string())
+        }
+        _ => (404, String::new()),
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let endpoints = mocked(&google.base);
+    let (accounts, config) = accounts_with(tmp.path(), endpoints);
+    let gemini = config.antigravity_home.clone().unwrap();
+    write(
+        &gemini.join("antigravity-acp/settings.json"),
+        r#"{"theme": "dark"}"#,
+    );
+
+    accounts.override_cli(HarnessId::Antigravity, fake_agy(tmp.path(), "grt-a"));
+    let start = accounts.start_login(HarnessId::Antigravity).await.unwrap();
+    let polls = settle(&accounts, &start.login_id).await;
+    assert_eq!(
+        polls.last().unwrap().status,
+        AgentLoginStatus::Done,
+        "{polls:?}"
+    );
+    assert!(
+        polls
+            .iter()
+            .any(|p| p.url.as_deref() == Some("https://accounts.google.com/o/oauth2/auth?client_id=cid"))
+    );
+    let live = zeron_harness::acp::antigravity_token_file(&gemini);
+    let token: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&live).unwrap()).unwrap();
+    assert_eq!(token["refresh_token"], "grt-a");
+    assert_eq!(mode(&live), 0o600);
+    assert!(zeron_harness::acp::antigravity_reads_token_file(&gemini));
+    let settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(gemini.join("antigravity-acp/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings["auth"]["type"], "oauth-personal");
+    assert_eq!(settings["theme"], "dark");
+    assert!(
+        !std::fs::read_dir(config.root_dir())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".login-"))
+    );
+
+    accounts.override_cli(HarnessId::Antigravity, fake_agy(tmp.path(), "grt-b"));
+    let start = accounts.start_login(HarnessId::Antigravity).await.unwrap();
+    assert_eq!(
+        settle(&accounts, &start.login_id).await.last().unwrap().status,
+        AgentLoginStatus::Done
+    );
+    let listed = rows(&accounts.list(false).await.unwrap(), HarnessId::Antigravity);
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed.iter().all(|a| a.switchable));
+    let a = listed.iter().find(|a| a.active).expect("one live");
+    let b = listed.iter().find(|a| !a.active).unwrap();
+    assert_eq!(a.email.as_deref(), Some("ada@gmail.com"));
+    assert_eq!(b.email.as_deref(), Some("bea@gmail.com"));
+    assert_eq!(lookups.load(Ordering::SeqCst), 2);
+    let token: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&live).unwrap()).unwrap();
+    assert_eq!(token["refresh_token"], "grt-a");
+
+    let switched = accounts.activate(HarnessId::Antigravity, &b.id).await.unwrap();
+    let token: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&live).unwrap()).unwrap();
+    assert_eq!(token["refresh_token"], "grt-b");
+    let now = rows(&switched, HarnessId::Antigravity);
+    assert!(now.iter().find(|r| r.id == b.id).unwrap().active);
+    assert!(!now.iter().find(|r| r.id == a.id).unwrap().active);
+
+    let left = accounts.forget(HarnessId::Antigravity, &b.id).await.unwrap();
+    assert!(!live.exists());
+    assert!(!zeron_harness::acp::antigravity_reads_token_file(&gemini));
+    let left = rows(&left, HarnessId::Antigravity);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, a.id);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_set_to_another_method_keeps_its_servers_own_sign_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), ProbeEndpoints::default());
+    let gemini = config.antigravity_home.clone().unwrap();
+    let settings = gemini.join("antigravity-acp/settings.json");
+    write(&settings, r#"{"auth": {"type": "oauth-business"}}"#);
+    let agent = script(
+        tmp.path(),
+        "agy",
+        r#"#!/bin/sh
+while read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[{"id":"oauth-personal","name":"Google"},{"id":"oauth-business","name":"Gemini Enterprise"}]}}\n' "$id" ;;
+    *'"id":'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+  esac
+done
+"#,
+    );
+    accounts.override_cli(HarnessId::Antigravity, agent);
+    let start = accounts.start_login(HarnessId::Antigravity).await.unwrap();
+    let polls = settle(&accounts, &start.login_id).await;
+    let last = polls.last().unwrap();
+    assert_eq!(last.status, AgentLoginStatus::Error);
+    assert!(
+        last.message
+            .as_deref()
+            .is_some_and(|m| m.contains("no login was saved in")),
+        "{polls:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&settings).unwrap(),
+        r#"{"auth": {"type": "oauth-business"}}"#
+    );
+    assert!(!zeron_harness::acp::antigravity_token_file(&gemini).exists());
+}
+
+#[cfg(unix)]
+fn fake_unified_antigravity_cli(
+    dir: &Path,
+    subdir: &str,
+    refresh: &str,
+    initial_access: &str,
+    initial_expiry: &str,
+    refreshed_access: &str,
+) -> PathBuf {
+    let bin_dir = dir.join(subdir);
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    script(
+        &bin_dir,
+        "antigravity",
+        &format!(
+            r#"#!/bin/sh
+gemini_dir=""
+is_login=0
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--gemini-dir" ]; then
+    gemini_dir="$arg"
+    prev=""
+    continue
+  fi
+  case "$arg" in
+    --gemini-dir) prev="--gemini-dir" ;;
+    --login) is_login=1 ;;
+  esac
+done
+[ -n "$gemini_dir" ] || gemini_dir="$GEMINI_HOME"
+[ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "1" ] || exit 11
+[ -n "$SSH_CONNECTION" ] || exit 12
+if [ "$is_login" = "1" ]; then
+  printf 'Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=cid&redirect_uri=https%%3A%%2F%%2Fantigravity.google%%2Foauth-callback\n\nThen paste the authorization code:\n'
+  read -r pasted
+  [ -n "$pasted" ] || exit 13
+  mkdir -p "$gemini_dir/antigravity-acp"
+  printf '{{"token":{{"access_token":"{initial_access}","token_type":"Bearer","refresh_token":"{refresh}","expiry":"{initial_expiry}"}},"auth_method":"consumer"}}\n' > "$gemini_dir/antigravity-acp/antigravity-oauth-token"
+  exit 0
+fi
+while read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentInfo":{{"name":"antigravity"}}}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      mkdir -p "$gemini_dir/antigravity-acp"
+      printf '{{"token":{{"access_token":"{refreshed_access}","token_type":"Bearer","refresh_token":"{refresh}","expiry":"2099-01-01T00:00:00Z"}},"auth_method":"consumer"}}\n' > "$gemini_dir/antigravity-acp/antigravity-oauth-token"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"sess-refresh"}}}}\n' "$id" ;;
+    *'"id":'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+  esac
+done
+"#
+        ),
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_unified_cli_paste_login_switches_accounts_and_refreshes_usage() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let head_end = loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..head_end]);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let auth = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let (status, reply) = match path {
+                    "/google/userinfo" => match auth.as_str() {
+                        "Bearer ya29.fresh-a" | "Bearer ya29.refreshed-a" => {
+                            (200, serde_json::json!({ "email": "uni-a@gmail.com" }).to_string())
+                        }
+                        "Bearer ya29.fresh-b" => {
+                            (200, serde_json::json!({ "email": "uni-b@gmail.com" }).to_string())
+                        }
+                        _ => (401, String::new()),
+                    },
+                    "/v1internal:loadCodeAssist" => {
+                        if auth != "Bearer ya29.refreshed-a" {
+                            (401, String::new())
+                        } else {
+                            (
+                                200,
+                                serde_json::json!({
+                                    "cloudaicompanionProject": "proj-uni",
+                                    "paidTier": { "id": "g1-pro-tier", "name": "Google AI Pro" }
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }
+                    "/v1internal:retrieveUserQuotaSummary" => (
+                        200,
+                        serde_json::json!({
+                            "groups": [
+                                {
+                                    "displayName": "Gemini models",
+                                    "buckets": [
+                                        {
+                                            "window": "5h",
+                                            "remainingFraction": 0.75,
+                                            "resetTime": "2026-11-24T00:00:00Z"
+                                        }
+                                    ]
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    ),
+                    _ => (404, String::new()),
+                };
+                let response = http_response(
+                    &format!("{status} X"),
+                    &[("Content-Type", "application/json")],
+                    &reply,
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), mocked(&base));
+    let gemini = config.antigravity_home.clone().unwrap();
+
+    let cli_a = fake_unified_antigravity_cli(
+        tmp.path(),
+        "cli-a",
+        "1//uni-rt-a",
+        "ya29.fresh-a",
+        "2020-01-01T00:00:00Z",
+        "ya29.refreshed-a",
+    );
+    accounts.override_cli(HarnessId::Antigravity, cli_a.clone());
+
+    let start_a = accounts.start_login(HarnessId::Antigravity).await.unwrap();
+    assert_eq!(start_a.mode, AgentLoginMode::PasteCode);
+    assert!(
+        start_a.url.starts_with("https://accounts.google.com/o/oauth2/auth?"),
+        "unexpected paste-login url: {}",
+        start_a.url
+    );
+    assert!(accounts.complete_login(&start_a.login_id, "   ").await.is_err());
+
+    let snap_a = accounts
+        .complete_login(&start_a.login_id, "4/0A-code-a")
+        .await
+        .unwrap();
+    let rows_a = rows(&snap_a, HarnessId::Antigravity);
+    assert_eq!(rows_a.len(), 1);
+    assert!(rows_a[0].active);
+    assert_eq!(rows_a[0].email.as_deref(), Some("uni-a@gmail.com"));
+
+    let live_oauth = zeron_harness::acp::antigravity_oauth_token_file(&gemini);
+    assert!(live_oauth.is_file());
+    assert_eq!(mode(&live_oauth), 0o600);
+    assert!(zeron_harness::acp::antigravity_reads_token_file(&gemini));
+
+    let with_usage = rows(&accounts.list(true).await.unwrap(), HarnessId::Antigravity);
+    assert_eq!(with_usage.len(), 1);
+    assert_eq!(with_usage[0].plan_label.as_deref(), Some("Google AI Pro"));
+    assert!(
+        with_usage[0].usage_error.is_none(),
+        "unexpected usage error: {:?}",
+        with_usage[0].usage_error
+    );
+
+    let cli_b = fake_unified_antigravity_cli(
+        tmp.path(),
+        "cli-b",
+        "1//uni-rt-b",
+        "ya29.fresh-b",
+        "2099-01-01T00:00:00Z",
+        "ya29.fresh-b",
+    );
+    accounts.override_cli(HarnessId::Antigravity, cli_b);
+    let start_b = accounts.start_login(HarnessId::Antigravity).await.unwrap();
+    assert_eq!(start_b.mode, AgentLoginMode::PasteCode);
+    let snap_b = accounts
+        .complete_login(&start_b.login_id, "https://antigravity.google/oauth-callback?code=b")
+        .await
+        .unwrap();
+    let listed = rows(&snap_b, HarnessId::Antigravity);
+    assert_eq!(listed.len(), 2);
+    let b = listed.iter().find(|r| r.email.as_deref() == Some("uni-b@gmail.com")).unwrap();
+    assert!(!b.active);
+
+    let switched = accounts.activate(HarnessId::Antigravity, &b.id).await.unwrap();
+    assert!(
+        rows(&switched, HarnessId::Antigravity)
+            .iter()
+            .find(|r| r.id == b.id)
+            .unwrap()
+            .active
+    );
+    let live_doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&live_oauth).unwrap()).unwrap();
+    assert_eq!(live_doc["token"]["refresh_token"], "1//uni-rt-b");
+
+    let after_forget = accounts.forget(HarnessId::Antigravity, &b.id).await.unwrap();
+    assert!(!live_oauth.exists());
+    assert_eq!(rows(&after_forget, HarnessId::Antigravity).len(), 1);
+
+    accounts.override_cli(HarnessId::Antigravity, cli_a);
+    let abandoned = accounts.start_login(HarnessId::Antigravity).await.unwrap();
+    accounts.cancel_login(&abandoned.login_id);
+    assert!(accounts.complete_login(&abandoned.login_id, "late-code").await.is_err());
+    server_task.abort();
+}
 
 fn openai_entry(email: &str, account: &str) -> serde_json::Value {
     serde_json::json!({
@@ -716,18 +1339,25 @@ async fn opencode_swaps_one_provider_entry_and_leaves_the_rest() {
         .to_string()
     };
     write(file, &store(openai_entry("a@example.com", "acct-a")));
-    let rows_a = rows(&accounts.list(false).await.unwrap(), HarnessId::Opencode);
-    assert_eq!(rows_a.len(), 1, "API-key entries aren't accounts");
+    let rows_a: Vec<_> = rows(&accounts.list(false).await.unwrap(), HarnessId::Opencode)
+        .into_iter()
+        .filter(|a| a.provider.as_deref() == Some("openai"))
+        .collect();
+    assert_eq!(rows_a.len(), 1);
     assert_eq!(rows_a[0].provider.as_deref(), Some("openai"));
     assert_eq!(rows_a[0].plan_label.as_deref(), Some("ChatGPT Plus"));
     assert_eq!(rows_a[0].email.as_deref(), Some("a@example.com"));
     let a_id = rows_a[0].id.clone();
 
     write(file, &store(openai_entry("b@example.com", "acct-b")));
-    assert_eq!(
-        rows(&accounts.list(false).await.unwrap(), HarnessId::Opencode).len(),
-        2
-    );
+    let listed = rows(&accounts.list(false).await.unwrap(), HarnessId::Opencode);
+    assert_eq!(listed.len(), 3);
+    let key = listed
+        .iter()
+        .find(|a| a.provider.as_deref() == Some("anthropic"))
+        .unwrap();
+    assert_eq!(key.email.as_deref(), Some("API key ···keep"));
+    assert_eq!(key.auth_kind, Some(AgentAuthKind::ApiKey));
     accounts.activate(HarnessId::Opencode, &a_id).await.unwrap();
     let written: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
@@ -740,7 +1370,6 @@ async fn opencode_swaps_one_provider_entry_and_leaves_the_rest() {
     #[cfg(unix)]
     assert_eq!(mode(file), 0o600);
 
-    // A store that no longer parses is never overwritten.
     write(file, "{ not json");
     let err = accounts
         .write_keyed_entry(
@@ -779,8 +1408,6 @@ async fn pi_swaps_under_its_lockfile_and_groups_rows_per_provider() {
         "lock released"
     );
 
-    // A lock held by pi makes the swap wait, then give up — never write
-    // underneath it.
     std::fs::create_dir(config.pi_agent_dir.join("auth.json.lock")).unwrap();
     let blocked = accounts.write_keyed_entry(
         HarnessId::Pi,
@@ -824,10 +1451,8 @@ async fn an_opaque_pi_claude_token_is_identified_once_then_matched_by_token() {
     assert_eq!(pi[0].plan_label.as_deref(), Some("Claude Max 20×"));
     assert!(pi[0].active && pi[0].switchable);
     assert_eq!(server.hits("GET /api/oauth/profile"), 1);
-    // The same token again: matched to its slot, no network.
     accounts.list(false).await.unwrap();
     assert_eq!(server.hits("GET /api/oauth/profile"), 1);
-    // Pi refreshed (new pair): one more lookup, SAME account.
     write(&file, &entry("r2"));
     let pi = rows(&accounts.list(false).await.unwrap(), HarnessId::Pi);
     assert_eq!(pi.len(), 1);
@@ -851,9 +1476,7 @@ async fn an_unidentifiable_live_token_is_listed_but_not_switchable() {
     assert!(rows[0].active && !rows[0].switchable);
     assert_eq!(rows[0].email.as_deref(), Some("GitHub account"));
     assert_eq!(rows[0].provider.as_deref(), Some("github-copilot"));
-    // Nothing was snapshotted without an identity.
     assert!(accounts.read_slots(HarnessId::Opencode).is_empty());
-    // A failed lookup isn't retried on every list.
     accounts.list(false).await.unwrap();
     assert_eq!(server.hits("GET /user"), 1);
 }
@@ -891,7 +1514,6 @@ async fn chatgpt_sign_in_for_pi_lands_on_the_loopback_and_connects_the_first_log
             assert_eq!(loopback_port(&start.url), Some(port));
             assert_eq!(query_param(&start.url, "originator"), "pi");
             let state = query_param(&start.url, "state");
-            // A stray without our state neither finishes nor kills it.
             assert!(
                 browser_get(port, "/auth/callback?code=x&state=nope")
                     .await
@@ -917,7 +1539,6 @@ async fn chatgpt_sign_in_for_pi_lands_on_the_loopback_and_connects_the_first_log
         "first login connected"
     );
     assert_eq!(live["openai-codex"]["type"], "oauth");
-    // A second account is saved next to it — the live one stays.
     sign_in("good-code-second").await;
     let live: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -932,18 +1553,13 @@ async fn chatgpt_sign_in_for_pi_lands_on_the_loopback_and_connects_the_first_log
         pi.iter()
             .all(|a| a.plan_label.as_deref() == Some("ChatGPT Pro"))
     );
-    // Claude logins for Pi stay with pi.
     let refused = accounts
-        .start_login_with(HarnessId::Pi, Some("anthropic"), None)
+        .start_login_with(HarnessId::Opencode, Some("anthropic"), None)
         .await
         .unwrap_err();
-    assert!(refused.to_string().contains("/login"), "{refused}");
+    assert!(refused.to_string().contains("API key"), "{refused}");
 }
 
-/// Signing in again as the live account (its tokens dead or revoked) makes
-/// the fresh login live — otherwise the next list would snapshot the dead
-/// live tokens straight back over the fresh slot (#546, for per-provider
-/// stores too).
 #[tokio::test]
 async fn re_signing_in_the_live_chatgpt_account_replaces_its_dead_tokens() {
     let server = MockServer::start(|method, path, _| match (method, path) {
@@ -986,7 +1602,6 @@ async fn re_signing_in_the_live_chatgpt_account_replaces_its_dead_tokens() {
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(live["openai-codex"]["refresh"], "fresh-refresh");
     assert_eq!(live["anthropic"]["key"], "sk-ant-keep");
-    // A list afterwards keeps the fresh tokens in the slot.
     let pi = rows(&accounts.list(false).await.unwrap(), HarnessId::Pi);
     assert_eq!(pi.len(), 1);
     assert!(pi[0].active);
@@ -994,9 +1609,6 @@ async fn re_signing_in_the_live_chatgpt_account_replaces_its_dead_tokens() {
     assert_eq!(slot.credentials["refresh"], "fresh-refresh");
 }
 
-/// A live login zeron can't identify (an opaque token whose profile call
-/// failed) is never replaced by a new sign-in — it has no slot, so it would
-/// be lost.
 #[tokio::test]
 async fn a_new_login_never_replaces_an_unidentified_live_one() {
     let user_calls = Arc::new(AtomicUsize::new(0));
@@ -1009,7 +1621,6 @@ async fn a_new_login_never_replaces_an_unidentified_live_one() {
         ("POST", "/login/oauth/access_token") => {
             (200, r#"{"access_token":"gho_new","token_type":"bearer"}"#.into())
         }
-        // The live token's lookup fails; the new login's succeeds.
         ("GET", "/user") if calls.fetch_add(1, Ordering::SeqCst) == 0 => (401, String::new()),
         ("GET", "/user") => (200, r#"{"id":42,"login":"octo"}"#.into()),
         _ => (404, String::new()),
@@ -1203,8 +1814,6 @@ async fn keyed_logins_probe_the_vendor_behind_them() {
     assert!((usage.windows[0].used_fraction - 0.1).abs() < 1e-6);
 }
 
-// ── Hermes ──────────────────────────────────────────────────────────────────
-
 fn hermes_auth() -> serde_json::Value {
     serde_json::json!({
         "version": 1,
@@ -1218,13 +1827,15 @@ fn hermes_auth() -> serde_json::Value {
             ],
             "openai-codex": [
                 { "id": "c2", "label": "second@example.com", "auth_type": "oauth", "priority": 1,
+                  "source": "manual:device_code",
                   "access_token": chatgpt_access("second@example.com", "acct-2", "plus") },
                 { "id": "c1", "label": "first@example.com", "auth_type": "oauth", "priority": 0,
+                  "source": "device_code",
                   "access_token": chatgpt_access("first@example.com", "acct-1", "pro") },
             ],
             "openrouter": [
                 { "id": "k1", "label": "OPENROUTER_API_KEY", "auth_type": "api_key", "priority": 0,
-                  "access_token": "sk-or" },
+                  "source": "manual", "access_token": "sk-or" },
             ],
         }
     })
@@ -1251,7 +1862,6 @@ async fn hermes_lists_its_own_pool_read_only() {
     write(&file, &auth);
     let hermes = rows(&accounts.list(true).await.unwrap(), HarnessId::Hermes);
     let order: Vec<_> = hermes.iter().map(|a| a.email.clone().unwrap()).collect();
-    // The provider in use first, by priority; then the rest.
     assert_eq!(
         order,
         [
@@ -1261,7 +1871,12 @@ async fn hermes_lists_its_own_pool_read_only() {
             "OPENROUTER_API_KEY"
         ]
     );
-    assert!(hermes[0].active && !hermes[1].active && !hermes[2].active);
+    assert!(hermes[0].active && !hermes[1].active && hermes[2].active && hermes[3].active);
+    let groups: Vec<_> = hermes.iter().map(|a| a.provider.clone().unwrap()).collect();
+    assert_eq!(
+        groups,
+        ["openai-codex", "openai-codex", "nous", "openrouter"]
+    );
     assert!(hermes.iter().all(|a| !a.switchable && a.saved_at.is_none()));
     assert_eq!(hermes[0].plan_label.as_deref(), Some("ChatGPT Pro"));
     assert!((hermes[0].usage_windows[0].used_fraction - 0.1).abs() < 1e-6);
@@ -1272,7 +1887,6 @@ async fn hermes_lists_its_own_pool_read_only() {
         hermes[3].usage_error.as_deref(),
         Some("API keys have no plan usage")
     );
-    // zeron never writes Hermes' pool: no switch, no forget, no slot files.
     assert!(
         accounts
             .activate(HarnessId::Hermes, &hermes[1].id)
@@ -1303,7 +1917,7 @@ case "$HERMES_SHARED_AUTH_DIR" in *".login-"*) ;; *) exit 4 ;; esac
 printf 'To continue, follow these steps:\n\n  1. Open this URL in your browser:\n     \033[94mhttps://auth.openai.com/codex/device\033[0m\n\n  2. Enter this code:\n     \033[94mQRST-5678\033[0m\n\nWaiting for sign-in...\n'
 sleep 1
 mkdir -p "$HERMES_HOME"
-printf '{"active_provider":"openai-codex","credential_pool":{"openai-codex":[{"id":"abc123","label":"new@example.com","auth_type":"oauth","priority":0,"access_token":"x"}]}}' > "$HERMES_HOME/auth.json"
+printf '{"active_provider":"openai-codex","credential_pool":{"openai-codex":[{"id":"abc123","label":"new@example.com","auth_type":"oauth","priority":0,"source":"device_code","access_token":"x"}]}}' > "$HERMES_HOME/auth.json"
 echo 'Added openai-codex OAuth credential #1: "new@example.com"'
 "#,
     );
@@ -1325,7 +1939,6 @@ echo 'Added openai-codex OAuth credential #1: "new@example.com"'
     assert_eq!(hermes.len(), 1);
     assert_eq!(hermes[0].email.as_deref(), Some("new@example.com"));
     assert!(config.hermes_home.join("auth.json").exists());
-    // Only the device-code providers are offered.
     assert!(
         accounts
             .start_login_with(HarnessId::Hermes, Some("anthropic"), None)
@@ -1355,8 +1968,6 @@ async fn a_failed_cli_sign_in_reports_the_clis_last_words() {
     );
 }
 
-// ── output scanning + reasons ───────────────────────────────────────────────
-
 #[test]
 fn device_codes_and_urls_are_found_in_coloured_cli_output() {
     let hermes = "  1. Open: \u{1b}[94mhttps://portal.nousresearch.com/device?code=AB12-CD34\u{1b}[0m\n  2. If prompted, enter code: AB12-CD34\n";
@@ -1367,7 +1978,6 @@ fn device_codes_and_urls_are_found_in_coloured_cli_output() {
     );
     let codex_style = "2. Enter this code:\n     \u{1b}[94mQRST-5678\u{1b}[0m\n";
     assert_eq!(scan_device_code(codex_style).as_deref(), Some("QRST-5678"));
-    // A loopback login's output has no code; foreign hosts don't match.
     assert_eq!(
         scan_device_code("open https://auth.openai.com/oauth?x in your browser"),
         None
@@ -1380,8 +1990,6 @@ fn device_codes_and_urls_are_found_in_coloured_cli_output() {
         scan_https_url("see https://evil.example/x.ai", &["x.ai"]),
         None
     );
-    // Grok and Hermes pages: vendor host on a label boundary, https, no
-    // userinfo and no explicit port; a later good url is still found.
     for output in [
         "see https://evilx.ai/device",
         "see https://x.ai.evil.example/device",
@@ -1447,11 +2055,6 @@ fn usage_reasons_name_each_providers_vendor_and_cli() {
     );
 }
 
-// ── review hardening: grok entries, endpoints, the secret writer ────────────
-
-/// A multi-issuer `auth.json`: a switch merges only the slot's issuer entry
-/// back, leaving every other issuer's entry — including tokens refreshed
-/// after the snapshot — exactly as the CLI left them.
 #[tokio::test]
 async fn a_grok_switch_leaves_other_issuers_entries_alone() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1477,7 +2080,6 @@ async fn a_grok_switch_leaves_other_issuers_entries_alone() {
         &with_sso(grok_auth("user-b", "b@x.ai", "key-b"), "sso-1"),
     );
     accounts.list(false).await.unwrap();
-    // The CLI refreshes the other issuer after the snapshots were taken.
     write(
         &live,
         &with_sso(grok_auth("user-b", "b@x.ai", "key-b"), "sso-2-refreshed"),
@@ -1491,7 +2093,6 @@ async fn a_grok_switch_leaves_other_issuers_entries_alone() {
         "sso-2-refreshed"
     );
     assert_eq!(written.as_object().unwrap().len(), 2);
-    // Rows don't form per-issuer groups: one Grok login is live at a time.
     let grok = rows(&accounts.list(false).await.unwrap(), HarnessId::Grok);
     assert!(grok.iter().all(|a| a.provider.is_none()));
 }
@@ -1508,23 +2109,22 @@ fn credential_defined_endpoints_must_be_the_vendors_own_https_hosts() {
     assert!(ok("https://inference.codeium.com", DEVIN_SERVERS).is_some());
     assert!(ok("https://portal.nousresearch.com", NOUS_PORTALS).is_some());
     for raw in [
-        "http://auth.x.ai",               // not https
-        "https://auth.x.ai.evil.example", // look-alike suffix
-        "https://evilx.ai",               // not a subdomain
-        "https://user:pw@auth.x.ai",      // userinfo
-        "https://auth.x.ai?next=evil",    // query
-        "https://auth.x.ai#frag",         // fragment
-        "https://auth.x.ai/oauth2/token", // a path, not a base
-        "https://auth.x.ai:8443",         // explicit port
-        "https://1.2.3.4",                // IP literal
-        "auth.x.ai",                      // no scheme for a vendor url
+        "http://auth.x.ai",
+        "https://auth.x.ai.evil.example",
+        "https://evilx.ai",
+        "https://user:pw@auth.x.ai",
+        "https://auth.x.ai?next=evil",
+        "https://auth.x.ai#frag",
+        "https://auth.x.ai/oauth2/token",
+        "https://auth.x.ai:8443",
+        "https://1.2.3.4",
+        "auth.x.ai",
         "file:///etc/passwd",
-        "http://127.0.0.1:9", // loopback only in tests
+        "http://127.0.0.1:9",
     ] {
         assert_eq!(ok(raw, GROK_ISSUERS), None, "{raw}");
     }
     assert!(trusted_base("http://127.0.0.1:9", GROK_ISSUERS, true).is_some());
-    // GitHub Enterprise Cloud: `<tenant>.ghe.com` only, https only.
     let ghe = |raw: &str| {
         copilot_api_base(
             &serde_json::json!({ "enterpriseUrl": raw }),
@@ -1547,14 +2147,9 @@ fn credential_defined_endpoints_must_be_the_vendors_own_https_hosts() {
         "localhost",
         "company.ghe.com?x=1",
         "10.0.0.1",
-        // Any plain host outside ghe.com — the review's case: the file
-        // alone must never pick where the GitHub token goes.
         "evil.example",
         "https://evil.example",
-        // Self-hosted GHES: skipped (its REST root is /api/v3, and the
-        // host isn't one zeron can vouch for).
         "github.company.com",
-        // Look-alikes and nesting.
         "ghe.com",
         "company.ghe.com.evil.example",
         "a.b.ghe.com",
@@ -1567,8 +2162,6 @@ fn credential_defined_endpoints_must_be_the_vendors_own_https_hosts() {
     );
 }
 
-/// Devin's sign-in page is opened on the requesting device: only a
-/// Devin / Windsurf / Codeium https page of the expected shape qualifies.
 #[test]
 fn devin_sign_in_urls_must_be_devins_own_pages() {
     for url in [
@@ -1581,7 +2174,6 @@ fn devin_sign_in_urls_must_be_devins_own_pages() {
         assert!(devin_login_url(url), "{url}");
     }
     for url in [
-        // The review's case: any https host used to pass.
         "https://evil.example/auth/cli/?redirect_uri=http://localhost:1455/callback",
         "https://evildevin.ai/auth/cli/continue",
         "https://app.devin.ai.evil.example/auth/cli/continue",
@@ -1590,12 +2182,10 @@ fn devin_sign_in_urls_must_be_devins_own_pages() {
         "https://app.devin.ai:8443/auth/cli/continue",
         "http://app.devin.ai/auth/cli/continue",
         "https://1.2.3.4/auth/cli/continue",
-        // Wrong page shapes.
         "https://app.devin.ai/?redirect_uri=http://localhost:1455/callback",
         "https://app.devin.ai/settings",
         "https://app.devin.ai/editor/signinx",
         "https://app.devin.ai/x/auth/cli/continue",
-        // A redirect that isn't a loopback http callback.
         "https://app.devin.ai/auth/cli/continue?redirect_uri=https://evil.example/cb",
         "https://app.devin.ai/auth/cli/continue?redirect_uri=http://evil.example:1455/cb",
         "https://app.devin.ai/auth/cli/continue?redirect_uri=http://localhost/cb",
@@ -1604,7 +2194,6 @@ fn devin_sign_in_urls_must_be_devins_own_pages() {
     ] {
         assert!(!devin_login_url(url), "{url}");
     }
-    // The log fallback applies the same rule.
     let tmp = tempfile::tempdir().unwrap();
     let logs = tmp.path().join("logs");
     write(
@@ -1622,7 +2211,6 @@ fn devin_sign_in_urls_must_be_devins_own_pages() {
 async fn untrusted_endpoints_in_credentials_are_never_sent_a_secret() {
     let server = MockServer::start(|_, _, _| (200, "{}".into())).await;
     let tmp = tempfile::tempdir().unwrap();
-    // Production endpoints: a loopback url in a credential is NOT trusted.
     let (accounts, config) = accounts_with(tmp.path(), ProbeEndpoints::default());
     write(
         &config.devin_credentials_file,
@@ -1641,6 +2229,7 @@ async fn untrusted_endpoints_in_credentials_are_never_sent_a_secret() {
     );
     let hermes = serde_json::json!({ "active_provider": "nous", "credential_pool": { "nous": [
         { "id": "n1", "label": "n@example.com", "auth_type": "oauth", "priority": 0,
+          "source": "device_code",
           "access_token": "t", "portal_base_url": "https://portal.nousresearch.com.evil.example" },
     ]}});
     write(&config.hermes_home.join("auth.json"), &hermes.to_string());
@@ -1652,8 +2241,6 @@ async fn untrusted_endpoints_in_credentials_are_never_sent_a_secret() {
     );
     let hermes = rows(&snapshot, HarnessId::Hermes);
     assert_eq!(hermes[0].usage_error, devin[0].usage_error);
-    // The Copilot login is identified locally (no request to the host its
-    // file names): switchable, labelled by that host, usage skipped.
     let copilot = rows(&snapshot, HarnessId::Opencode);
     assert!(copilot[0].switchable && copilot[0].active);
     assert_eq!(
@@ -1668,10 +2255,6 @@ async fn untrusted_endpoints_in_credentials_are_never_sent_a_secret() {
     );
 }
 
-/// Throwaway sign-in homes hold whatever a CLI writes (fresh tokens, in
-/// modes the CLI picks): the accounts root and every login home are 0700
-/// before a CLI starts — an older, looser root included — and Devin's
-/// recording browser's url file is 0600.
 #[cfg(unix)]
 #[test]
 fn the_accounts_root_and_sign_in_homes_are_owner_only() {
@@ -1703,8 +2286,6 @@ fn the_accounts_root_and_sign_in_homes_are_owner_only() {
     assert_eq!(mode(&devin.url_file), 0o600);
     assert_eq!(std::fs::read_to_string(&devin.url_file).unwrap(), "");
 
-    // The recording browser appends to that file without loosening it, and
-    // creates a missing one owner-only too.
     let browser = ensure_recording_browser(&root).unwrap();
     let missing = devin.home.join("fresh-url");
     for file in [&devin.url_file, &missing] {
@@ -1721,14 +2302,10 @@ fn the_accounts_root_and_sign_in_homes_are_owner_only() {
         );
     }
 
-    // Slot dirs are owner-only too.
     let slots = accounts.slots_dir(HarnessId::Grok).unwrap();
     assert_eq!(mode(&slots), 0o700);
 }
 
-/// A self-hosted GHES Copilot login (a host zeron never sends the token to)
-/// still switches: keyed by a fingerprint of its token, snapshotted without
-/// any network call, and restored byte-for-byte after switching away.
 #[tokio::test]
 async fn a_self_hosted_ghes_login_switches_away_and_back_without_the_network() {
     let server = MockServer::start(|_, path, _| match path {
@@ -1753,7 +2330,6 @@ async fn a_self_hosted_ghes_login_switches_away_and_back_without_the_network() {
         serde_json::json!({ "github-copilot": copilot, "zen": { "type": "api", "key": "k" } })
             .to_string()
     };
-    // github.com login first (identified over the mocked API), then GHES.
     write(file, &store(&dotcom));
     let dotcom_id = rows(&accounts.list(false).await.unwrap(), HarnessId::Opencode)[0]
         .id
@@ -1770,7 +2346,6 @@ async fn a_self_hosted_ghes_login_switches_away_and_back_without_the_network() {
         Some("Usage skipped — this login names a server zeron doesn't recognize")
     );
     let ghes_id = ghes_row.id.clone();
-    // Keyed by a fingerprint — the token itself is never the account key.
     let slot = accounts.read_slot(HarnessId::Opencode, &ghes_id).unwrap();
     assert!(
         slot.account_key.starts_with("github-copilot:enterprise:"),
@@ -1779,7 +2354,6 @@ async fn a_self_hosted_ghes_login_switches_away_and_back_without_the_network() {
     );
     assert!(!slot.account_key.contains("ghes-github-token"));
 
-    // Switch away to the github.com login…
     accounts
         .activate(HarnessId::Opencode, &dotcom_id)
         .await
@@ -1788,7 +2362,6 @@ async fn a_self_hosted_ghes_login_switches_away_and_back_without_the_network() {
         serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     assert_eq!(written["github-copilot"]["refresh"], "gho_dotcom");
     assert_eq!(written["zen"]["key"], "k");
-    // …and back: the GHES entry is restored exactly.
     accounts
         .activate(HarnessId::Opencode, &ghes_id)
         .await
@@ -1796,11 +2369,12 @@ async fn a_self_hosted_ghes_login_switches_away_and_back_without_the_network() {
     let written: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     assert_eq!(written["github-copilot"], ghes);
-    let listed = rows(&accounts.list(false).await.unwrap(), HarnessId::Opencode);
+    let listed: Vec<_> = rows(&accounts.list(false).await.unwrap(), HarnessId::Opencode)
+        .into_iter()
+        .filter(|a| a.provider.as_deref() == Some("github-copilot"))
+        .collect();
     assert_eq!(listed.len(), 2);
     assert!(listed.iter().any(|a| a.id == ghes_id && a.active));
-    // Only the github.com login was ever looked up; no request carried the
-    // GHES token anywhere (its usage was skipped before any request).
     assert_eq!(server.hits("GET /user"), 1);
     let hits = lock(&server.hits).clone();
     assert!(
@@ -1810,9 +2384,6 @@ async fn a_self_hosted_ghes_login_switches_away_and_back_without_the_network() {
     );
 }
 
-/// The secret writer: random exclusive temp file, 0600 before any byte,
-/// renamed over the target (replacing a symlink rather than writing through
-/// it), and nothing left behind.
 #[cfg(unix)]
 #[test]
 fn secret_writes_are_exclusive_owner_only_and_never_follow_symlinks() {
@@ -1822,7 +2393,6 @@ fn secret_writes_are_exclusive_owner_only_and_never_follow_symlinks() {
     let target = dir.join("auth.json");
     std::fs::write(&target, "old").unwrap();
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
-    // The old predictable temp name, pre-planted by someone else.
     let planted = dir.join(format!("auth.tmp-{}", std::process::id()));
     std::fs::write(&planted, "planted").unwrap();
     std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o666)).unwrap();
@@ -1834,7 +2404,6 @@ fn secret_writes_are_exclusive_owner_only_and_never_follow_symlinks() {
         "narrowed even though the target was 0644"
     );
     assert_eq!(std::fs::read_to_string(&planted).unwrap(), "planted");
-    // A symlink at the target is replaced, never written through.
     let victim = dir.join("victim");
     std::fs::write(&victim, "keep").unwrap();
     let link = dir.join("link.json");
@@ -1848,14 +2417,12 @@ fn secret_writes_are_exclusive_owner_only_and_never_follow_symlinks() {
             .is_symlink()
     );
     assert_eq!(mode(&link), 0o600);
-    // No temp files survive a write.
     let names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
-    // Non-secret writes keep the target's mode.
     let config = dir.join("config.json");
     std::fs::write(&config, "{}").unwrap();
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o640)).unwrap();
@@ -1863,8 +2430,6 @@ fn secret_writes_are_exclusive_owner_only_and_never_follow_symlinks() {
     assert_eq!(mode(&config), 0o640);
 }
 
-/// OpenCode takes no lock of its own: zeron serialises its writers on a
-/// sidecar lock (released after the write) and never leaves it held.
 #[test]
 fn opencode_writes_hold_a_zeron_side_lock_only_while_writing() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1882,13 +2447,10 @@ fn opencode_writes_hold_a_zeron_side_lock_only_while_writing() {
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(written["other"]["key"], "k");
     assert_eq!(written["openai"]["access"], "a");
-    // Released: another writer can take it at once.
     let held = FileLock::acquire(&lock).unwrap();
     drop(held);
 }
 
-/// A failing CLI's last words reach the dialog without the authorize url's
-/// parameters, the device code or anything token-shaped.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_failed_sign_ins_output_is_redacted_before_the_ui_sees_it() {
@@ -1909,10 +2471,6 @@ async fn a_failed_sign_ins_output_is_redacted_before_the_ui_sees_it() {
     );
 }
 
-// ── Codex banked resets ─────────────────────────────────────────────────────
-
-/// Codex's `auth.json` for `account_id` (`tokens.account_id` and the
-/// id token's claim agree, as the CLI writes them).
 fn codex_auth(email: &str, account_id: &str) -> String {
     let id_token = jwt(serde_json::json!({
         "email": email,
@@ -1925,8 +2483,67 @@ fn codex_auth(email: &str, account_id: &str) -> String {
 }
 
 #[tokio::test]
+async fn codex_usage_loads_for_a_login_whose_key_carries_the_user_id() {
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/backend-api/wham/usage") => (
+            200,
+            serde_json::json!({
+                "account_id": "acct-team",
+                "plan_type": "plus",
+                "rate_limit": {
+                    "primary_window": { "used_percent": 12, "limit_window_seconds": 18000 },
+                    "secondary_window": { "used_percent": 40, "limit_window_seconds": 604800 },
+                },
+                "rate_limit_reset_credits": { "available_count": 1 },
+            })
+            .to_string(),
+        ),
+        ("GET", "/backend-api/wham/rate-limit-reset-credits") => (
+            200,
+            serde_json::json!({
+                "available_count": 1,
+                "credits": [
+                    { "id": "credit-1", "reset_type": "codex_rate_limits", "status": "available",
+                      "title": "Full reset (Weekly + 5 hr)", "expires_at": "2030-01-04T02:01:00Z" },
+                ]
+            })
+            .to_string(),
+        ),
+        _ => (404, String::new()),
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
+    let id_token = jwt(serde_json::json!({
+        "email": "ada@example.com",
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": "acct-team",
+            "chatgpt_user_id": "user-ada",
+            "chatgpt_plan_type": "plus",
+        },
+    }));
+    write(
+        &config.codex_home.join("auth.json"),
+        &serde_json::json!({
+            "tokens": { "id_token": id_token, "access_token": "codex-access", "account_id": "acct-team" }
+        })
+        .to_string(),
+    );
+
+    let codex = rows(&accounts.list(true).await.unwrap(), HarnessId::Codex);
+    assert_eq!(codex.len(), 1);
+    let fractions: Vec<f32> = codex[0].usage_windows.iter().map(|w| w.used_fraction).collect();
+    assert_eq!(fractions.len(), 2, "{:?}", codex[0].usage_windows);
+    assert!((fractions[0] - 0.12).abs() < 1e-6);
+    assert!((fractions[1] - 0.40).abs() < 1e-6);
+    assert_eq!(
+        codex[0].codex_reset_credits.as_ref().map(|c| c.available_count),
+        Some(1)
+    );
+}
+
+#[tokio::test]
 async fn codex_banked_resets_list_persist_and_redeem_against_the_mock() {
-    // Who the usage endpoint says the token belongs to (a mismatch: another).
     let answers_for = Arc::new(Mutex::new("acct-ada".to_string()));
     let consumed = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
     let (who, sent) = (answers_for.clone(), consumed.clone());
@@ -1965,7 +2582,6 @@ async fn codex_banked_resets_list_persist_and_redeem_against_the_mock() {
     let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
     write(&config.codex_home.join("auth.json"), &codex_auth("ada@example.com", "acct-ada"));
 
-    // The probe loads the credits alongside the usage.
     let codex = rows(&accounts.list(true).await.unwrap(), HarnessId::Codex);
     assert_eq!(codex.len(), 1);
     let credits = codex[0].codex_reset_credits.clone().expect("credits listed");
@@ -1974,13 +2590,10 @@ async fn codex_banked_resets_list_persist_and_redeem_against_the_mock() {
     assert!((codex[0].usage_windows[0].used_fraction - 1.0).abs() < 1e-6);
     let account = codex[0].id.clone();
 
-    // They're in the on-disk usage cache: a restarted engine shows them
-    // before it probes again.
     let (restarted, _) = accounts_with(tmp.path(), mocked(&server.base));
     let cold = rows(&restarted.list(false).await.unwrap(), HarnessId::Codex);
     assert_eq!(cold[0].codex_reset_credits.as_ref().map(|c| c.available_count), Some(2));
 
-    // Redeeming checks the account, then sends Codex's own request.
     let outcome = accounts
         .consume_codex_reset_credit(&account, "credit-1", "key-1")
         .await
@@ -1991,7 +2604,6 @@ async fn codex_banked_resets_list_persist_and_redeem_against_the_mock() {
         [serde_json::json!({ "redeem_request_id": "key-1", "credit_id": "credit-1" })]
     );
 
-    // The token answering for another account: no redemption is sent...
     *lock(&answers_for) = "acct-someone-else".into();
     let refused = accounts
         .consume_codex_reset_credit(&account, "credit-2", "key-2")
@@ -1999,7 +2611,6 @@ async fn codex_banked_resets_list_persist_and_redeem_against_the_mock() {
         .unwrap_err();
     assert!(refused.to_string().contains("different account"), "{refused}");
     assert_eq!(server.hits("POST /backend-api/wham/rate-limit-reset-credits/consume"), 1);
-    // ...and a fresh engine's probe shows no numbers for it.
     let fresh = tempfile::tempdir().unwrap();
     let (other, config) = accounts_with(fresh.path(), mocked(&server.base));
     write(&config.codex_home.join("auth.json"), &codex_auth("ada@example.com", "acct-ada"));
@@ -2007,7 +2618,841 @@ async fn codex_banked_resets_list_persist_and_redeem_against_the_mock() {
     assert!(refused[0].usage_windows.is_empty());
     assert!(refused[0].codex_reset_credits.is_none());
 
-    // Nothing to redeem with: refused before any request.
     assert!(accounts.consume_codex_reset_credit(&account, "", "key-3").await.is_err());
     assert!(accounts.consume_codex_reset_credit("no-such-account", "credit-2", "key-4").await.is_err());
+}
+
+fn copilot_entry(github_token: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "oauth",
+        "refresh": github_token,
+        "access": format!("tid=1;exp=9;proxy-ep=proxy.individual.githubcopilot.com;{github_token}"),
+        "expires": 1,
+    })
+}
+
+#[tokio::test]
+async fn copilot_device_sign_in_for_pi_exchanges_the_session_and_keeps_chatgpt() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polled = polls.clone();
+    let server = MockServer::start(move |method, path, body| match (method, path) {
+        ("POST", "/login/device/code") => {
+            assert!(body.contains("client_id=Iv1.b507a08c87ecfe98"), "{body}");
+            (
+                200,
+                r#"{"device_code":"dc","user_code":"WXYZ-0001","verification_uri":"https://github.com/login/device","interval":1,"expires_in":900}"#.into(),
+            )
+        }
+        ("POST", "/login/oauth/access_token") => {
+            if polled.fetch_add(1, Ordering::SeqCst) == 0 {
+                (200, r#"{"error":"authorization_pending"}"#.into())
+            } else {
+                (200, r#"{"access_token":"gho_pi","token_type":"bearer"}"#.into())
+            }
+        }
+        ("GET", "/copilot_internal/v2/token") => (
+            200,
+            r#"{"token":"tid=1;exp=2;proxy-ep=proxy.individual.githubcopilot.com;sig","expires_at":2000000000}"#.into(),
+        ),
+        ("GET", "/models") => (
+            200,
+            serde_json::json!({ "data": [
+                { "id": "gpt-6", "model_picker_enabled": true, "policy": { "state": "enabled" } },
+                { "id": "claude-opus-5", "model_picker_enabled": true, "policy": { "state": "unconfigured" } },
+                { "id": "o-old", "model_picker_enabled": true, "policy": { "state": "disabled" } },
+                { "id": "embed", "model_picker_enabled": false, "capabilities": { "supports": { "tool_calls": false } } },
+            ]})
+            .to_string(),
+        ),
+        ("POST", "/models/claude-opus-5/policy") => {
+            assert!(body.contains(r#""state":"enabled""#), "{body}");
+            (200, "{}".into())
+        }
+        ("GET", "/user") => (200, r#"{"id":7,"login":"pi-octo","name":"Pi Octo"}"#.into()),
+        _ => (404, String::new()),
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
+    let file = config.pi_agent_dir.join("auth.json");
+    let chatgpt = openai_entry("a@example.com", "acct-a");
+    write(
+        &file,
+        &serde_json::json!({
+            "openai-codex": chatgpt,
+            "openrouter": { "type": "api_key", "key": "sk-or-keep" },
+        })
+        .to_string(),
+    );
+    let start = accounts
+        .start_login_with(HarnessId::Pi, Some("github-copilot"), None)
+        .await
+        .unwrap();
+    assert_eq!(start.url, "https://github.com/login/device");
+    assert_eq!(start.callback_port, None, "a device code needs no tunnel");
+    let polls = settle(&accounts, &start.login_id).await;
+    assert_eq!(
+        polls.last().unwrap().status,
+        AgentLoginStatus::Done,
+        "{polls:?}"
+    );
+    assert_eq!(server.hits("POST /models/claude-opus-5/policy"), 1);
+    assert_eq!(server.hits("POST /models/gpt-6/policy"), 0);
+
+    let live: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let copilot = &live["github-copilot"];
+    assert_eq!(copilot["type"], "oauth");
+    assert_eq!(copilot["refresh"], "gho_pi");
+    assert!(copilot["access"].as_str().unwrap().contains("proxy-ep="));
+    assert_eq!(copilot["expires"], 2_000_000_000i64 * 1000 - 300_000);
+    assert_eq!(
+        copilot["availableModelIds"],
+        serde_json::json!(["gpt-6", "claude-opus-5"])
+    );
+    assert_eq!(live["openai-codex"], chatgpt);
+    assert_eq!(live["openrouter"]["key"], "sk-or-keep");
+
+    let pi = rows(&accounts.list(false).await.unwrap(), HarnessId::Pi);
+    let copilot_rows: Vec<_> = pi
+        .iter()
+        .filter(|a| a.provider.as_deref() == Some("github-copilot"))
+        .collect();
+    assert_eq!(copilot_rows.len(), 1);
+    assert_eq!(copilot_rows[0].email.as_deref(), Some("pi-octo"));
+    assert!(copilot_rows[0].active && copilot_rows[0].switchable);
+    assert!(
+        pi.iter()
+            .any(|a| a.provider.as_deref() == Some("openai-codex") && a.active),
+        "the ChatGPT login stays in use"
+    );
+}
+
+#[tokio::test]
+async fn a_copilot_sign_in_without_copilot_says_so_and_writes_nothing() {
+    let server = MockServer::start(|method, path, _| match (method, path) {
+        ("POST", "/login/device/code") => (
+            200,
+            r#"{"device_code":"dc","user_code":"NOPE-0000","verification_uri":"https://github.com/login/device","interval":1}"#.into(),
+        ),
+        ("POST", "/login/oauth/access_token") => (200, r#"{"access_token":"gho_none"}"#.into()),
+        ("GET", "/copilot_internal/v2/token") => (404, r#"{"message":"Not Found"}"#.into()),
+        _ => (404, String::new()),
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
+    let start = accounts
+        .start_login_with(HarnessId::Pi, Some("github-copilot"), None)
+        .await
+        .unwrap();
+    let polls = settle(&accounts, &start.login_id).await;
+    let last = polls.last().unwrap();
+    assert_eq!(last.status, AgentLoginStatus::Error);
+    assert!(
+        last.message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("no GitHub Copilot"),
+        "{last:?}"
+    );
+    assert!(!config.pi_agent_dir.join("auth.json").exists());
+    assert!(accounts.read_slots(HarnessId::Pi).is_empty());
+}
+
+#[tokio::test]
+async fn switching_one_providers_account_never_touches_another_providers_login() {
+    let server = MockServer::start(|_, path, _| match path {
+        "/user" => (200, r#"{"id":9,"login":"octo"}"#.into()),
+        _ => (404, String::new()),
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
+    let file = config.pi_agent_dir.join("auth.json");
+    let copilot = copilot_entry("gho_keep");
+    let store = |chatgpt: serde_json::Value| {
+        serde_json::json!({ "openai-codex": chatgpt, "github-copilot": copilot }).to_string()
+    };
+    write(&file, &store(openai_entry("a@example.com", "acct-a")));
+    accounts.list(false).await.unwrap();
+    write(&file, &store(openai_entry("b@example.com", "acct-b")));
+    let pi = rows(&accounts.list(false).await.unwrap(), HarnessId::Pi);
+    assert_eq!(pi.len(), 3);
+    let in_use = |rows: &[AgentAccount], provider: &str| -> Vec<String> {
+        rows.iter()
+            .filter(|a| a.provider.as_deref() == Some(provider) && a.active)
+            .map(|a| a.email.clone().unwrap())
+            .collect()
+    };
+    assert_eq!(in_use(&pi, "openai-codex"), ["b@example.com"]);
+    assert_eq!(in_use(&pi, "github-copilot"), ["octo"]);
+
+    let a = pi
+        .iter()
+        .find(|r| r.email.as_deref() == Some("a@example.com"))
+        .unwrap();
+    let after = rows(
+        &accounts.activate(HarnessId::Pi, &a.id).await.unwrap(),
+        HarnessId::Pi,
+    );
+    assert_eq!(in_use(&after, "openai-codex"), ["a@example.com"]);
+    assert_eq!(in_use(&after, "github-copilot"), ["octo"]);
+    let live: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(live["openai-codex"]["accountId"], "acct-a");
+    assert_eq!(live["github-copilot"], copilot, "byte for byte");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hermes_adds_an_xai_account_through_its_own_device_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, _config) = accounts_with(tmp.path(), ProbeEndpoints::default());
+    let cli = script(
+        tmp.path(),
+        "hermes",
+        r#"#!/bin/sh
+[ "$*" = "auth add xai-oauth --type oauth --no-browser" ] || { echo "bad args: $*" >&2; exit 3; }
+printf 'Open this URL to sign in:\n  https://accounts.x.ai/device?user_code=XAI-1234\nEnter this code: XAI-1234\nWaiting for approval (polling every 5s)...\n'
+sleep 1
+mkdir -p "$HERMES_HOME"
+printf '{"active_provider":"openai-codex","credential_pool":{"xai-oauth":[{"id":"x1","label":"grok@example.com","auth_type":"oauth","priority":0,"source":"device_code","access_token":"x"}]}}' > "$HERMES_HOME/auth.json"
+"#,
+    );
+    accounts.override_cli(HarnessId::Hermes, cli);
+    let start = accounts
+        .start_login_with(HarnessId::Hermes, Some("xai-oauth"), None)
+        .await
+        .unwrap();
+    assert_eq!(start.url, "https://accounts.x.ai/device?user_code=XAI-1234");
+    let polls = settle(&accounts, &start.login_id).await;
+    assert_eq!(
+        polls.last().unwrap().status,
+        AgentLoginStatus::Done,
+        "{polls:?}"
+    );
+    let hermes = rows(&accounts.list(false).await.unwrap(), HarnessId::Hermes);
+    assert_eq!(hermes.len(), 1);
+    assert_eq!(hermes[0].provider.as_deref(), Some("xai-oauth"));
+    assert!(hermes[0].active && !hermes[0].switchable);
+}
+
+#[test]
+fn copilot_sessions_name_their_own_api_and_models() {
+    assert_eq!(
+        oauth::copilot_api_from_token("tid=1;proxy-ep=proxy.business.githubcopilot.com;x")
+            .as_deref(),
+        Some("https://api.business.githubcopilot.com")
+    );
+    assert_eq!(
+        oauth::copilot_api_from_token("tid=1;exp=2").as_deref(),
+        Some("https://api.individual.githubcopilot.com")
+    );
+    assert_eq!(
+        oauth::copilot_api_from_token("proxy-ep=proxy.evil.example;x"),
+        None
+    );
+    assert_eq!(
+        oauth::copilot_api_from_token("proxy-ep=proxy.githubcopilot.com.evil.example"),
+        None
+    );
+
+    let catalog = serde_json::json!({ "data": [
+        { "id": "a", "model_picker_enabled": false, "policy": { "state": "enabled" } },
+        { "id": "b", "model_picker_enabled": false, "policy": { "state": "unconfigured" } },
+    ]});
+    let (available, enable) = oauth::copilot_model_choices(&catalog, true).unwrap();
+    assert_eq!(
+        (available, enable),
+        (vec!["a".to_string()], vec!["b".to_string()])
+    );
+    let (available, enable) = oauth::copilot_model_choices(&catalog, false).unwrap();
+    assert!(available.is_empty() && enable.is_empty());
+    assert!(oauth::copilot_model_choices(&serde_json::json!({}), true).is_none());
+}
+
+const OR_KEY: &str = "sk-or-v1-0123456789abcdefZEROTESTkeyWXYZ";
+
+async fn key_server() -> MockServer {
+    MockServer::start(|method, path, _| match (method, path) {
+        ("GET", "/api/v1/key") => (200, r#"{"data":{"label":"x"}}"#.into()),
+        _ => (404, String::new()),
+    })
+    .await
+}
+
+fn every_file(root: &Path) -> String {
+    fn walk(dir: &Path, out: &mut String) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                out.push_str(&path.display().to_string());
+                out.push('\n');
+                out.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+    }
+    let mut out = String::new();
+    walk(root, &mut out);
+    out
+}
+
+async fn logged<T>(run: impl std::future::Future<Output = T>) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let out = run.await;
+    let text = String::from_utf8_lossy(&lock(&sink.0)).to_string();
+    (out, text)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_pi_api_key_is_checked_then_stored_as_pi_stores_it_and_never_shown_or_logged() {
+    let server = key_server().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
+    let file = config.pi_agent_dir.join("auth.json");
+    let chatgpt = openai_entry("a@example.com", "acct-a");
+    write(&file, &serde_json::json!({ "openai-codex": chatgpt }).to_string());
+
+    let (snapshot, log) = logged(accounts.add_api_key(HarnessId::Pi, "openrouter", OR_KEY, None)).await;
+    let snapshot = snapshot.unwrap();
+    assert_eq!(server.hits("GET /api/v1/key"), 1);
+    let live: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(live["openrouter"], serde_json::json!({ "type": "api_key", "key": OR_KEY }));
+    assert_eq!(live["openai-codex"], chatgpt);
+    #[cfg(unix)]
+    assert_eq!(mode(&file), 0o600);
+    let key_row = rows(&snapshot, HarnessId::Pi)
+        .into_iter()
+        .find(|a| a.provider.as_deref() == Some("openrouter"))
+        .unwrap();
+    assert_eq!(key_row.email.as_deref(), Some("API key ···WXYZ"));
+    assert_eq!(key_row.plan_label.as_deref(), Some("OpenRouter"));
+    assert_eq!(key_row.auth_kind, Some(AgentAuthKind::ApiKey));
+    assert!(key_row.active && key_row.switchable);
+    let wire = serde_json::to_string(&snapshot).unwrap();
+    assert!(!wire.contains(OR_KEY) && !wire.contains("ZEROTESTkey"), "{wire}");
+    assert!(!log.contains(OR_KEY) && !log.contains("ZEROTESTkey"), "{log}");
+    let slot = accounts
+        .read_slots(HarnessId::Pi)
+        .into_iter()
+        .find(|s| s.store_key.as_deref() == Some("openrouter"))
+        .unwrap();
+    assert!(!slot.account_key.contains(OR_KEY));
+    #[cfg(unix)]
+    {
+        let slot_file = accounts.slots_dir(HarnessId::Pi).unwrap().join(format!("{}.json", slot.id));
+        assert_eq!(mode(&slot_file), 0o600);
+    }
+    accounts.list(true).await.unwrap();
+    assert_eq!(server.hits("GET /api/v1/key"), 1);
+    assert!(
+        lock(&server.hits).iter().all(|h| h == "GET /api/v1/key" || h == "GET /backend-api/wham/usage"),
+        "{:?}",
+        lock(&server.hits)
+    );
+    let left = rows(&accounts.forget(HarnessId::Pi, &key_row.id).await.unwrap(), HarnessId::Pi);
+    assert!(left.iter().all(|a| a.provider.as_deref() != Some("openrouter")));
+    let live: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert!(live.get("openrouter").is_none());
+    assert_eq!(live["openai-codex"], chatgpt);
+}
+
+#[tokio::test]
+async fn a_refused_or_malformed_key_is_never_stored_echoed_or_sent_on() {
+    let server = key_server().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
+    let wrong = "sk-or-v1-WRONGwrongWRONGwrong0000";
+    let mocked_refusal = MockServer::start(|_, _, _| (401, format!(r#"{{"error":"bad key {}"}}"#, "sk-or-v1-WRONGwrongWRONGwrong0000"))).await;
+    let (refusing, _) = accounts_with(tmp.path(), mocked(&mocked_refusal.base));
+    let err = refusing
+        .add_api_key(HarnessId::Pi, "openrouter", wrong, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("didn't accept that key"), "{err}");
+    assert!(!err.contains(wrong) && !err.contains("WRONG"), "{err}");
+    for bad in ["!rm -rf ~", "$OPENROUTER_API_KEY", "sk-or v1 two words", "short", "-sk-or-flaglike"] {
+        let err = accounts
+            .add_api_key(HarnessId::Pi, "openrouter", bad, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("doesn't look like"), "{bad}: {err}");
+    }
+    assert_eq!(server.hits("GET"), 0);
+    assert!(accounts.add_api_key(HarnessId::Pi, "acme", OR_KEY, None).await.is_err());
+    assert!(accounts.add_api_key(HarnessId::ClaudeCode, "anthropic", OR_KEY, None).await.is_err());
+    assert!(!config.pi_agent_dir.join("auth.json").exists());
+    assert!(accounts.read_slots(HarnessId::Pi).is_empty());
+    assert!(!every_file(tmp.path()).contains("WRONG"));
+}
+
+#[tokio::test]
+async fn opencode_keys_use_its_shape_and_opencode_2s_own_database_is_left_alone() {
+    let server = key_server().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
+    accounts
+        .add_api_key(HarnessId::Opencode, "openrouter", OR_KEY, None)
+        .await
+        .unwrap();
+    let live: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config.opencode_auth_file).unwrap())
+            .unwrap();
+    assert_eq!(live["openrouter"], serde_json::json!({ "type": "api", "key": OR_KEY }));
+    #[cfg(unix)]
+    assert_eq!(mode(&config.opencode_auth_file), 0o600);
+
+    let tmp2 = tempfile::tempdir().unwrap();
+    let (accounts2, config2) = accounts_with(tmp2.path(), mocked(&server.base));
+    let db = config2.opencode_auth_file.with_file_name("opencode.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE credential (id text PRIMARY KEY, integration_id text, label text NOT NULL, value text NOT NULL);")
+        .unwrap();
+    let err = accounts2
+        .add_api_key(HarnessId::Opencode, "openrouter", OR_KEY, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("opencode auth login"), "{err}");
+    assert!(!config2.opencode_auth_file.exists());
+    assert_eq!(server.hits("GET"), 1, "only the first add was checked");
+    let warned = accounts2.list(false).await.unwrap();
+    assert!(warned.warnings.iter().any(|w| w.harness == HarnessId::Opencode && w.message.contains("own database")));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hermes_key_goes_to_hermes_on_stdin_never_argv_env_or_a_terminal() {
+    let server = key_server().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
+    let seen = tmp.path().join("seen");
+    let cli = script(
+        tmp.path(),
+        "hermes",
+        &format!(
+            r#"#!/bin/sh
+[ "$*" = "auth add openrouter --type api-key" ] || {{ echo "bad args: $*" >&2; exit 3; }}
+case "$*" in *ZEROTEST*) echo "key in argv" >&2; exit 4 ;; esac
+env | grep -q ZEROTEST && {{ echo "key in env" >&2; exit 5; }}
+( exec 3</dev/tty ) 2>/dev/null && {{ echo "has a terminal" >&2; exit 6; }}
+IFS= read -r key
+printf '%s' "$key" > "{seen}"
+mkdir -p "$HERMES_HOME"
+printf '{{"credential_pool":{{"openrouter":[{{"id":"k9","label":"api-key-1","auth_type":"api_key","priority":0,"source":"manual","access_token":"%s"}}]}}}}' "$key" > "$HERMES_HOME/auth.json"
+echo 'Added openrouter credential #1: "api-key-1"'
+"#,
+            seen = seen.display()
+        ),
+    );
+    accounts.override_cli(HarnessId::Hermes, cli.clone());
+    let (snapshot, log) = logged(accounts.add_api_key(HarnessId::Hermes, "openrouter", OR_KEY, None)).await;
+    let snapshot = snapshot.unwrap();
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), OR_KEY, "read from stdin");
+    let hermes = rows(&snapshot, HarnessId::Hermes);
+    assert_eq!(hermes.len(), 1);
+    assert_eq!(hermes[0].email.as_deref(), Some("API key ···WXYZ"));
+    assert_eq!(hermes[0].plan_label.as_deref(), Some("OpenRouter"));
+    assert!(!hermes[0].switchable);
+    let wire = serde_json::to_string(&snapshot).unwrap();
+    assert!(!wire.contains(OR_KEY), "{wire}");
+    assert!(!log.contains(OR_KEY), "{log}");
+    assert!(accounts.read_slots(HarnessId::Hermes).is_empty());
+    assert!(!every_file(&config.data_dir).contains(OR_KEY));
+
+    let loud = script(
+        tmp.path(),
+        "hermes-loud",
+        r#"#!/bin/sh
+IFS= read -r key
+echo "Login failed: provider refused $key" >&2
+exit 1
+"#,
+    );
+    accounts.override_cli(HarnessId::Hermes, loud);
+    let err = accounts
+        .add_api_key(HarnessId::Hermes, "openrouter", OR_KEY, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("provider refused"), "{err}");
+    assert!(!err.contains(OR_KEY) && !err.contains("ZEROTEST"), "{err}");
+}
+
+#[tokio::test]
+async fn a_key_and_a_sign_in_of_one_provider_switch_between_each_other() {
+    let server = MockServer::start(|method, path, _| match (method, path) {
+        ("GET", "/v1/models") => (200, r#"{"data":[]}"#.into()),
+        ("GET", "/api/oauth/profile") => (
+            200,
+            r#"{"account":{"uuid":"u-1","email_address":"ada@claude.test"},"organization":{"organization_type":"claude_max"}}"#.into(),
+        ),
+        _ => (404, String::new()),
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
+    let file = config.pi_agent_dir.join("auth.json");
+    let claude = serde_json::json!({ "type": "oauth", "refresh": "rt-1", "access": "at-1", "expires": 1 });
+    write(&file, &serde_json::json!({ "anthropic": claude }).to_string());
+    let key = "sk-ant-api03-ZEROTESTanthropicKEYabcd";
+    let snapshot = accounts.add_api_key(HarnessId::Pi, "anthropic", key, None).await.unwrap();
+    let anthropic: Vec<_> = rows(&snapshot, HarnessId::Pi)
+        .into_iter()
+        .filter(|a| a.provider.as_deref() == Some("anthropic"))
+        .collect();
+    assert_eq!(anthropic.len(), 2);
+    let live: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(live["anthropic"], claude);
+    let key_row = anthropic.iter().find(|a| a.auth_kind == Some(AgentAuthKind::ApiKey)).unwrap();
+    assert!(!key_row.active);
+    accounts.activate(HarnessId::Pi, &key_row.id).await.unwrap();
+    let live: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(live["anthropic"], serde_json::json!({ "type": "api_key", "key": key }));
+    let claude_row = anthropic.iter().find(|a| a.auth_kind != Some(AgentAuthKind::ApiKey)).unwrap();
+    accounts.activate(HarnessId::Pi, &claude_row.id).await.unwrap();
+    let live: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(live["anthropic"]["refresh"], "rt-1");
+}
+
+#[tokio::test]
+async fn a_refresh_the_agent_made_since_the_last_list_is_kept_when_switching_away() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), ProbeEndpoints::default());
+    let file = config.pi_agent_dir.join("auth.json");
+    let a = openai_entry("a@example.com", "acct-a");
+    write(&file, &serde_json::json!({ "openai-codex": a }).to_string());
+    accounts.list(false).await.unwrap();
+    write(
+        &file,
+        &serde_json::json!({ "openai-codex": openai_entry("b@example.com", "acct-b") }).to_string(),
+    );
+    let pi = rows(&accounts.list(false).await.unwrap(), HarnessId::Pi);
+    let a_id = pi.iter().find(|r| r.email.as_deref() == Some("a@example.com")).unwrap().id.clone();
+    let mut rotated = openai_entry("b@example.com", "acct-b");
+    rotated["refresh"] = serde_json::json!("refresh-acct-b-ROTATED");
+    write(&file, &serde_json::json!({ "openai-codex": rotated }).to_string());
+    accounts.activate(HarnessId::Pi, &a_id).await.unwrap();
+    let b_slot = accounts
+        .read_slots(HarnessId::Pi)
+        .into_iter()
+        .find(|s| s.profile.email == "b@example.com")
+        .unwrap();
+    assert_eq!(b_slot.credentials["refresh"], "refresh-acct-b-ROTATED");
+}
+
+#[tokio::test]
+async fn claude_for_pi_signs_in_as_pis_own_login_on_this_device_or_for_another() {
+    let server = MockServer::start(|method, path, body| match (method, path) {
+        ("POST", "/v1/oauth/token") => {
+            assert!(body.contains(r#""grant_type":"authorization_code""#), "{body}");
+            assert!(body.contains(r#""client_id":"9d1c250a-e61b-44d9-88ed-5944d1962f5e""#), "{body}");
+            assert!(body.contains(r#""code_verifier""#), "{body}");
+            (
+                200,
+                r#"{"access_token":"at-pi","refresh_token":"rt-pi","expires_in":28800}"#.into(),
+            )
+        }
+        ("GET", "/api/oauth/profile") => (
+            200,
+            r#"{"account":{"uuid":"u-9","email_address":"ada@claude.test"},"organization":{"organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x"}}"#.into(),
+        ),
+        _ => (404, String::new()),
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let routes = zeron_preview::login::CallbackRoutes::default();
+    let config = AgentAccountsConfig::isolated(tmp.path());
+    let accounts = AgentAccounts::with_endpoints(config.clone(), mocked(&server.base), routes.clone());
+    let file = config.pi_agent_dir.join("auth.json");
+    let chatgpt = openai_entry("a@example.com", "acct-a");
+    write(&file, &serde_json::json!({ "openai-codex": chatgpt }).to_string());
+    let start = accounts
+        .start_login_with(HarnessId::Pi, Some("anthropic"), Some("device-a"))
+        .await
+        .unwrap();
+    assert!(start.url.starts_with("https://claude.ai/oauth/authorize?"), "{}", start.url);
+    let port = start.callback_port.expect("a loopback port");
+    assert_eq!(loopback_port(&start.url), Some(port));
+    assert!(routes.is_registered(&start.login_id));
+    let state = query_param(&start.url, "state");
+    let relayed = accounts
+        .relay_callback(&start.login_id, "device-a", &format!("/callback?code=c-1&state={state}"))
+        .await
+        .unwrap();
+    assert_eq!(relayed.status, 200);
+    let polls = settle(&accounts, &start.login_id).await;
+    assert_eq!(polls.last().unwrap().status, AgentLoginStatus::Done, "{polls:?}");
+    let live: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(live["anthropic"]["type"], "oauth");
+    assert_eq!(live["anthropic"]["refresh"], "rt-pi");
+    assert_eq!(live["anthropic"]["access"], "at-pi");
+    assert!(live["anthropic"]["expires"].as_i64().unwrap() > now_ms());
+    assert_eq!(live["openai-codex"], chatgpt);
+    let pi = rows(&accounts.list(false).await.unwrap(), HarnessId::Pi);
+    let claude = pi.iter().find(|a| a.provider.as_deref() == Some("anthropic")).unwrap();
+    assert_eq!(claude.email.as_deref(), Some("ada@claude.test"));
+    assert!(claude.active);
+    assert!(!routes.is_registered(&start.login_id) || accounts.relay_callback(&start.login_id, "device-b", "/callback").await.is_err());
+}
+
+#[tokio::test]
+async fn claude_for_pi_signs_in_when_the_profile_is_rate_limited() {
+    let server = MockServer::start(|method, path, _body| match (method, path) {
+        ("POST", "/v1/oauth/token") => (
+            200,
+            r#"{"access_token":"at-pi","refresh_token":"rt-pi","expires_in":28800,"account":{"uuid":"u-9","email_address":"ada@claude.test"},"organization":{"uuid":"o-1","name":"Ada's Org"}}"#.into(),
+        ),
+        ("GET", "/api/oauth/profile") => (429, r#"{"error":"rate_limited"}"#.into()),
+        _ => (404, String::new()),
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let routes = zeron_preview::login::CallbackRoutes::default();
+    let config = AgentAccountsConfig::isolated(tmp.path());
+    let accounts = AgentAccounts::with_endpoints(config.clone(), mocked(&server.base), routes.clone());
+    let start = accounts
+        .start_login_with(HarnessId::Pi, Some("anthropic"), Some("device-a"))
+        .await
+        .unwrap();
+    let state = query_param(&start.url, "state");
+    accounts
+        .relay_callback(&start.login_id, "device-a", &format!("/callback?code=c-1&state={state}"))
+        .await
+        .unwrap();
+    let polls = settle(&accounts, &start.login_id).await;
+    assert_eq!(polls.last().unwrap().status, AgentLoginStatus::Done, "{polls:?}");
+    let live: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(config.pi_agent_dir.join("auth.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(live["anthropic"]["refresh"], "rt-pi");
+    let pi = rows(&accounts.list(false).await.unwrap(), HarnessId::Pi);
+    let claude: Vec<_> = pi.iter().filter(|a| a.provider.as_deref() == Some("anthropic")).collect();
+    assert_eq!(claude.len(), 1, "{claude:?}");
+    assert_eq!(claude[0].email.as_deref(), Some("ada@claude.test"));
+    assert!(claude[0].active);
+}
+
+#[tokio::test]
+async fn keys_are_named_by_default_or_as_asked_renamed_and_two_keys_stay_two_rows() {
+    let server = key_server().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
+    let second = "sk-or-v1-9876543210fedcbaZEROTESTkeyA1B2";
+    accounts.add_api_key(HarnessId::Pi, "openrouter", OR_KEY, None).await.unwrap();
+    let snapshot = accounts
+        .add_api_key(HarnessId::Pi, "openrouter", second, Some("  Work  "))
+        .await
+        .unwrap();
+    let keys: Vec<_> = rows(&snapshot, HarnessId::Pi)
+        .into_iter()
+        .filter(|a| a.provider.as_deref() == Some("openrouter"))
+        .collect();
+    assert_eq!(keys.len(), 2, "two keys of one provider are two rows");
+    let first = keys.iter().find(|a| a.email.as_deref() == Some("API key ···WXYZ")).unwrap();
+    assert_eq!(first.plan_label.as_deref(), Some("OpenRouter"));
+    let work = keys.iter().find(|a| a.email.as_deref() == Some("Work")).unwrap();
+    assert_eq!(work.plan_label.as_deref(), Some("OpenRouter · API key"));
+    assert!(first.active && !work.active);
+    let live: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(config.pi_agent_dir.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(live["openrouter"]["key"], OR_KEY);
+
+    let renamed = accounts.rename_account(HarnessId::Pi, &first.id, "Personal").await.unwrap();
+    assert!(rows(&renamed, HarnessId::Pi).iter().any(|a| a.id == first.id && a.email.as_deref() == Some("Personal")));
+    let again = rows(&accounts.list(false).await.unwrap(), HarnessId::Pi);
+    assert!(again.iter().any(|a| a.id == first.id && a.email.as_deref() == Some("Personal")));
+    for keylike in ["my sk-or-v1-0123 key", "ZEROTESTkeyWXYZ0123456", OR_KEY, "AIzaSyB", "work xai-123"] {
+        let err = accounts.rename_account(HarnessId::Pi, &first.id, keylike).await.unwrap_err();
+        assert!(err.to_string().contains("looks like a key"), "{keylike}: {err}");
+    }
+    assert!(accounts.add_api_key(HarnessId::Pi, "openrouter", OR_KEY, Some("sk-or-test")).await.is_err());
+    for short in ["0123", "v1-0123", "WXYZ team"] {
+        accounts.rename_account(HarnessId::Pi, &first.id, short).await.unwrap();
+    }
+    let reset = accounts.rename_account(HarnessId::Pi, &first.id, "  ").await.unwrap();
+    assert!(rows(&reset, HarnessId::Pi).iter().any(|a| a.id == first.id
+        && a.email.as_deref() == Some("API key ···WXYZ")
+        && a.plan_label.as_deref() == Some("OpenRouter")));
+    write(
+        &config.pi_agent_dir.join("auth.json"),
+        &serde_json::json!({ "openai-codex": openai_entry("a@example.com", "acct-a"), "openrouter": { "type": "api_key", "key": OR_KEY } }).to_string(),
+    );
+    let pi = rows(&accounts.list(false).await.unwrap(), HarnessId::Pi);
+    let login = pi.iter().find(|a| a.provider.as_deref() == Some("openai-codex")).unwrap();
+    assert!(accounts.rename_account(HarnessId::Pi, &login.id, "Mine").await.is_err());
+    assert!(accounts.rename_account(HarnessId::Pi, "../../etc/passwd", "x").await.is_err());
+    let wire = serde_json::to_string(&accounts.list(false).await.unwrap()).unwrap();
+    assert!(!wire.contains("ZEROTESTkey"), "{wire}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hermes_key_is_named_by_hermes_own_label() {
+    let server = key_server().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, _config) = accounts_with(tmp.path(), mocked(&server.base));
+    let cli = script(
+        tmp.path(),
+        "hermes",
+        r#"#!/bin/sh
+[ "$*" = "auth add openrouter --type api-key --label=Work" ] || { echo "bad args: $*" >&2; exit 3; }
+IFS= read -r key
+mkdir -p "$HERMES_HOME"
+printf '{"credential_pool":{"openrouter":[{"id":"k9","label":"Work","auth_type":"api_key","priority":0,"source":"manual","access_token":"%s"}]}}' "$key" > "$HERMES_HOME/auth.json"
+"#,
+    );
+    accounts.override_cli(HarnessId::Hermes, cli);
+    let snapshot = accounts
+        .add_api_key(HarnessId::Hermes, "openrouter", OR_KEY, Some("Work"))
+        .await
+        .unwrap();
+    let hermes = rows(&snapshot, HarnessId::Hermes);
+    assert_eq!(hermes[0].email.as_deref(), Some("Work"));
+    assert!(accounts.rename_account(HarnessId::Hermes, &hermes[0].id, "Other").await.is_err());
+}
+
+#[tokio::test]
+async fn hermes_lists_only_what_hermes_itself_would_use() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), ProbeEndpoints::default());
+    write(
+        &config.hermes_home.join("auth.json"),
+        &serde_json::json!({
+            "active_provider": "openai-codex",
+            "credential_pool": {
+                "openai-codex": [
+                    { "id": "c1", "label": "first@example.com", "auth_type": "oauth", "priority": 0,
+                      "source": "device_code",
+                      "access_token": chatgpt_access("first@example.com", "acct-1", "pro") },
+                ],
+                "copilot": [
+                    { "id": "g1", "label": "gh auth token", "auth_type": "oauth", "priority": 0,
+                      "source": "gh_cli", "access_token": "gho_borrowed" },
+                ],
+                "deepseek": [
+                    { "id": "d1", "label": "DEEPSEEK_API_KEY", "auth_type": "api_key", "priority": 0,
+                      "source": "env:ZERON_TEST_HERMES_DEEPSEEK", "access_token": "sk-ds" },
+                ],
+                "xai": [
+                    { "id": "x1", "label": "XAI_API_KEY", "auth_type": "api_key", "priority": 0,
+                      "source": "env:ZERON_TEST_HERMES_GONE", "access_token": "xai-gone" },
+                ],
+            }
+        })
+        .to_string(),
+    );
+    write(&config.hermes_home.join(".env"), "ZERON_TEST_HERMES_DEEPSEEK=sk-live\nZERON_TEST_HERMES_GONE=\n");
+    let hermes = rows(&accounts.list(false).await.unwrap(), HarnessId::Hermes);
+    let providers: Vec<_> = hermes.iter().map(|a| a.provider.clone().unwrap()).collect();
+    assert_eq!(providers, ["openai-codex", "deepseek"]);
+    assert!(hermes.iter().all(|a| a.active && !a.switchable));
+}
+
+#[test]
+fn a_keys_last_four_show_once_and_an_environment_variable_never() {
+    let key = "sk-or-v1-0123456789abcdefWXYZ";
+    assert_eq!(
+        key_rows("OpenRouter", Some(key), None, false),
+        ("API key ···WXYZ".to_string(), "OpenRouter".to_string())
+    );
+    assert_eq!(
+        key_rows("OpenRouter", Some(key), Some("Work"), false),
+        ("Work".to_string(), "OpenRouter · API key".to_string())
+    );
+    assert_eq!(
+        key_rows("OpenRouter", Some(key), Some("OPENROUTER_API_KEY"), true),
+        ("API key ···WXYZ".to_string(), "OpenRouter · from environment".to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_hermes_key_from_the_environment_never_shows_its_variable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), ProbeEndpoints::default());
+    write(
+        &config.hermes_home.join("auth.json"),
+        &serde_json::json!({ "credential_pool": { "openrouter": [
+            { "id": "e1", "label": "OPENROUTER_API_KEY", "auth_type": "api_key", "priority": 0,
+              "source": "env:OPENROUTER_API_KEY", "access_token": "sk-or-v1-envKEY0000ab12" },
+        ]}})
+        .to_string(),
+    );
+    write(&config.hermes_home.join(".env"), "OPENROUTER_API_KEY=sk-or-v1-envKEY0000ab12\n");
+    let hermes = rows(&accounts.list(false).await.unwrap(), HarnessId::Hermes);
+    assert_eq!(hermes[0].email.as_deref(), Some("API key ···ab12"));
+    assert_eq!(hermes[0].plan_label.as_deref(), Some("OpenRouter · from environment"));
+}
+
+#[test]
+fn a_keys_name_is_judged_without_the_key() {
+    use super::api_keys::key_name;
+    assert_eq!(key_name("  Work ").unwrap().as_deref(), Some("Work"));
+    assert_eq!(key_name("").unwrap(), None);
+    for keylike in ["sk-ant-api03", "Personal SK-OR-xyz", "abcdefghijklmnop", "ghp_abc", "a_b-c_d-e_f-g_h-i"] {
+        assert!(key_name(keylike).is_err(), "{keylike}");
+    }
+    for fine in ["Work", "Personal 2", "OpenRouter team", "my-org/prod key"] {
+        assert!(key_name(fine).is_ok(), "{fine}");
+    }
+}
+
+#[tokio::test]
+async fn a_switch_over_a_login_it_cant_identify_is_refused_and_the_login_kept() {
+    let server = MockServer::start(|method, path, _| match (method, path) {
+        ("GET", "/v1/models") => (200, r#"{"data":[]}"#.into()),
+        ("GET", "/api/oauth/profile") => (429, r#"{"error":"rate_limited"}"#.into()),
+        _ => (404, String::new()),
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
+    let file = config.pi_agent_dir.join("auth.json");
+    let claude = serde_json::json!({ "type": "oauth", "refresh": "rt-only-here", "access": "at-1", "expires": 1 });
+    write(&file, &serde_json::json!({ "anthropic": claude }).to_string());
+    let snapshot = accounts
+        .add_api_key(HarnessId::Pi, "anthropic", "sk-ant-api03-ZEROTESTkeyLOCK0000", None)
+        .await
+        .unwrap();
+    let key_row = rows(&snapshot, HarnessId::Pi)
+        .into_iter()
+        .find(|a| a.auth_kind == Some(AgentAuthKind::ApiKey))
+        .unwrap();
+    let err = accounts.activate(HarnessId::Pi, &key_row.id).await.unwrap_err();
+    assert!(err.to_string().contains("Couldn't confirm the login in use"), "{err}");
+    let live: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(live["anthropic"], claude);
 }

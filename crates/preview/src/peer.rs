@@ -1,10 +1,9 @@
-//! Authenticated signaling supplies SDP/DTLS fingerprints. Preview bytes only
-//! use the resulting reliable, ordered DataChannel; there is no edge byte relay.
 use crate::mux::{Connector, Mux, PeerScoped, Stream, Transport};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    net::IpAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -17,7 +16,8 @@ use webrtc::{
     data_channel::{DataChannel, DataChannelEvent},
     peer_connection::{
         PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-        RTCIceCandidateType, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionIceEvent,
+        RTCIceCandidateInit, RTCIceCandidateType, RTCIceGatheringState, RTCIceServer,
+        RTCPeerConnectionIceEvent,
         RTCPeerConnectionState, RTCSessionDescription, SettingEngine,
     },
 };
@@ -43,6 +43,9 @@ struct Peer {
     stop: CancellationToken,
 }
 impl Peer {
+    fn is_open(&self) -> bool {
+        !self.stop.is_cancelled() && self.ready.borrow().as_ref().is_some_and(|mux| !mux.is_closed())
+    }
     async fn close(&self) {
         self.stop.cancel();
         let _ = self.pc.close().await;
@@ -57,15 +60,9 @@ struct Inner {
     changed: Arc<Notify>,
     stop: CancellationToken,
     ice_servers: Vec<RTCIceServer>,
-    /// Local sockets ICE gathers host candidates from.
     udp_addrs: Vec<String>,
 }
 const PAIR_INTERVAL: Duration = Duration::from_secs(10);
-/// Longest a description waits on STUN before going out with the
-/// candidates it has. Signaling is not trickled, so every pairing pays this
-/// on both sides when STUN doesn't answer (a network that blocks it): host
-/// candidates are ready at once, and a STUN answer that hasn't come in a
-/// second rarely comes at all.
 const GATHER_BUDGET: Duration = Duration::from_secs(1);
 #[derive(Clone)]
 pub struct Peers(Arc<Inner>);
@@ -97,8 +94,6 @@ impl Peers {
             receiver,
         )
     }
-    /// Replace STUN servers; an empty list pairs over host candidates only.
-    /// Must be called before the handle is shared.
     pub fn set_ice_servers(&mut self, urls: Vec<String>) -> anyhow::Result<()> {
         let inner = Arc::get_mut(&mut self.0).context("preview peers already shared")?;
         inner.ice_servers = if urls.is_empty() {
@@ -111,9 +106,6 @@ impl Peers {
         };
         Ok(())
     }
-    /// Bind ICE to these local addresses (default: every interface). Tests
-    /// pair over loopback, which a host firewall doesn't filter. Must be
-    /// called before the handle is shared.
     pub fn set_udp_addrs(&mut self, addrs: Vec<String>) -> anyhow::Result<()> {
         let inner = Arc::get_mut(&mut self.0).context("preview peers already shared")?;
         inner.udp_addrs = addrs;
@@ -136,8 +128,6 @@ impl Peers {
             ready,
             gathered,
             channel_claimed: AtomicBool::new(false),
-            // Streams this peer opens are attributed to its authenticated
-            // device (sign-in callbacks only serve the device that asked).
             connector: Arc::new(PeerScoped::new(device, self.0.connector.clone())),
             initiator,
             stop: stop.clone(),
@@ -181,12 +171,6 @@ impl Peers {
         };
         peer.pc.set_local_description(description).await?;
         tracing::debug!(offer, "gathering preview candidates");
-        // Include candidates gathered so far. Gathering counts as done at the
-        // first server-reflexive candidate (the address another network can
-        // reach; the other STUN servers would only repeat it) or when it
-        // completes. A STUN probe on an unreachable interface/server may
-        // never report Complete; that must not discard usable host or
-        // server-reflexive candidates from the other probes.
         let mut gathered = peer.gathered.clone();
         match tokio::time::timeout(GATHER_BUDGET, gathered.wait_for(|done| *done)).await {
             Ok(result) => {
@@ -208,14 +192,9 @@ impl Peers {
         );
         Ok(description)
     }
-    /// `requested` marks an offer made because the other device asked for one.
     async fn offer(&self, device: &str, session: String, requested: bool) -> anyhow::Result<()> {
         let mut peers = self.0.peers.lock().await;
         if let Some(existing) = peers.get(device) {
-            // A live peer is reused, unless the other device asked to pair
-            // under a new session: it has dropped its side, so ours is a
-            // zombie whose failure would only surface once ICE consent
-            // expires (~30s), stalling every request until then.
             if !existing.stop.is_cancelled() && (!requested || existing.session == session) {
                 return Ok(());
             }
@@ -247,7 +226,6 @@ impl Peers {
         }
         result
     }
-    /// Called only for messages stamped by the authenticated coordinator.
     pub async fn signal(&self, device: &str, signal: Signal) -> anyhow::Result<()> {
         anyhow::ensure!(
             device != self.0.device && !signal.session.is_empty() && signal.session.len() <= 128,
@@ -277,10 +255,28 @@ impl Peers {
                 }
                 drop(peers);
                 let result = async {
+                    let offer = signal.sdp.context("missing offer")?;
+                    let their_public = public_addresses(&offer.sdp);
+                    let (kept, held) = if their_public.is_empty() {
+                        (offer.sdp, Vec::new())
+                    } else {
+                        split_lan_candidates(&offer.sdp)
+                    };
                     peer.pc
-                        .set_remote_description(signal.sdp.context("missing offer")?)
+                        .set_remote_description(RTCSessionDescription::offer(kept)?)
                         .await?;
                     let sdp = self.description(&peer, false).await?;
+                    if lan_may_reach(&public_addresses(&sdp.sdp), &their_public) {
+                        for candidate in held {
+                            let candidate = RTCIceCandidateInit {
+                                candidate: candidate.trim_start_matches("a=").to_owned(),
+                                ..Default::default()
+                            };
+                            if let Err(error) = peer.pc.add_ice_candidate(candidate).await {
+                                tracing::debug!(%error, "preview LAN candidate refused");
+                            }
+                        }
+                    }
                     self.send(
                         device,
                         Signal {
@@ -311,9 +307,15 @@ impl Peers {
                     .cloned()
                     .context("unexpected preview answer")?;
                 anyhow::ensure!(peer.session == signal.session, "stale preview answer");
-                peer.pc
-                    .set_remote_description(signal.sdp.context("missing answer")?)
-                    .await?;
+                let mut answer = signal.sdp.context("missing answer")?;
+                let ours = peer.pc.local_description().await.map(|sdp| sdp.sdp);
+                if !lan_may_reach(
+                    &public_addresses(ours.as_deref().unwrap_or_default()),
+                    &public_addresses(&answer.sdp),
+                ) {
+                    answer = RTCSessionDescription::answer(split_lan_candidates(&answer.sdp).0)?;
+                }
+                peer.pc.set_remote_description(answer).await?;
             }
             _ => anyhow::bail!("unknown preview signaling message"),
         }
@@ -328,12 +330,9 @@ impl Peers {
     ) -> anyhow::Result<Stream> {
         self.connect(device).await?.open(service, websocket).await
     }
-    /// The live connection to `device`, pairing first when there is none.
     pub async fn connect(&self, device: &str) -> anyhow::Result<Mux> {
         let device = device.to_owned();
         let result = tokio::time::timeout(Duration::from_secs(30), async {
-            // A failed or transport-dead peer is closed here; the loop below
-            // pairs afresh.
             let stale = self.0.peers.lock().await.get(&device).cloned().filter(|p| {
                 p.stop.is_cancelled() || p.ready.borrow().as_ref().is_some_and(Mux::is_closed)
             });
@@ -341,9 +340,6 @@ impl Peers {
             loop {
                 let changed = self.0.changed.notified();
                 if let Some(mux) = self.ready(&device).await { return Ok(mux); }
-                // Pairing is re-attempted while waiting, so one lost signal or
-                // a stalled attempt costs at most the pacing interval rather
-                // than the whole timeout.
                 self.pair(&device).await?;
                 tokio::select! { _ = self.0.stop.cancelled() => anyhow::bail!("preview networking stopped"), _ = changed => {}, _ = tokio::time::sleep(Duration::from_millis(100)) => {} }
             }
@@ -353,7 +349,6 @@ impl Peers {
         }
         result.context("Could not connect directly to this device. Check that both devices are online and their networks allow WebRTC.")?
     }
-    /// The open connection to `device`, without pairing.
     pub async fn ready(&self, device: &str) -> Option<Mux> {
         let mux = self
             .0
@@ -364,8 +359,6 @@ impl Peers {
             .and_then(|peer| peer.ready.borrow().clone());
         mux.filter(|m| !m.is_closed())
     }
-    /// Starts (or asks the initiating device to start) a pairing attempt, at
-    /// most once per pacing interval per device. `remove` resets the pacing.
     async fn pair(&self, device: &str) -> anyhow::Result<()> {
         {
             let mut requested = self.0.requested.lock().await;
@@ -400,6 +393,36 @@ impl Peers {
         }
         self.0.changed.notify_waiters();
     }
+    pub async fn clear_unopened(&self) {
+        self.0.requested.lock().await.clear();
+        let unopened: Vec<_> = {
+            let mut peers = self.0.peers.lock().await;
+            let names: Vec<_> = peers
+                .iter()
+                .filter(|(_, peer)| !peer.is_open())
+                .map(|(name, _)| name.clone())
+                .collect();
+            names.iter().filter_map(|name| peers.remove(name)).collect()
+        };
+        for peer in unopened {
+            peer.close().await;
+        }
+        self.0.changed.notify_waiters();
+    }
+    pub async fn gone(&self, device: &str) {
+        let unopened = {
+            let mut peers = self.0.peers.lock().await;
+            if peers.get(device).is_some_and(|peer| !peer.is_open()) {
+                peers.remove(device)
+            } else {
+                None
+            }
+        };
+        if let Some(peer) = unopened {
+            peer.close().await;
+        }
+        self.0.changed.notify_waiters();
+    }
     pub async fn clear(&self) {
         self.0.requested.lock().await.clear();
         let peers = std::mem::take(&mut *self.0.peers.lock().await);
@@ -409,14 +432,41 @@ impl Peers {
         self.0.changed.notify_waiters();
     }
 }
-/// ICE tuned for pairing fast — a person is waiting on it (a terminal
-/// screen, a preview page):
-/// - checks every 50ms (RFC 8445's Ta; the library's default is 200ms),
-///   up to 20 per pair, so a lossy path still gets ~1s of attempts;
-/// - a working server-reflexive or peer-reflexive pair (a phone on cellular,
-///   another network) is nominated after 100ms / 150ms instead of 500ms /
-///   1s. Those waits only let a better pair win, and a host pair on a shared
-///   network answers in a millisecond or two.
+fn public_addresses(sdp: &str) -> HashSet<IpAddr> {
+    sdp.lines()
+        .filter_map(candidate_address)
+        .filter(|(_, kind)| *kind == "srflx")
+        .map(|(address, _)| address)
+        .collect()
+}
+
+fn candidate_address(line: &str) -> Option<(IpAddr, &str)> {
+    let mut fields = line.strip_prefix("a=candidate:")?.split_ascii_whitespace();
+    let address = fields.nth(4)?.parse().ok()?;
+    let kind = fields.nth(2)?;
+    Some((address, kind))
+}
+
+fn split_lan_candidates(sdp: &str) -> (String, Vec<String>) {
+    let mut kept = String::with_capacity(sdp.len());
+    let mut lan = Vec::new();
+    for line in sdp.split_inclusive('\n') {
+        let private = candidate_address(line.trim_end()).is_some_and(|(address, kind)| {
+            kind == "host" && matches!(address, IpAddr::V4(v4) if v4.is_private())
+        });
+        if private {
+            lan.push(line.trim_end().to_owned());
+        } else {
+            kept.push_str(line);
+        }
+    }
+    (kept, lan)
+}
+
+fn lan_may_reach(ours: &HashSet<IpAddr>, theirs: &HashSet<IpAddr>) -> bool {
+    ours.is_empty() || theirs.is_empty() || !ours.is_disjoint(theirs)
+}
+
 fn setting_engine() -> SettingEngine {
     let mut setting = SettingEngine::default();
     setting.set_ice_connection_attempts(Some(Duration::from_millis(50)), Some(20));
@@ -542,6 +592,43 @@ impl Transport for ChannelTransport {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const OFFICE: &str = "v=0\r\n\
+        a=candidate:1 1 udp 2130706431 192.168.1.202 57396 typ host\r\n\
+        a=candidate:2 1 udp 2130706431 100.95.236.38 54551 typ host\r\n\
+        a=candidate:3 1 udp 1694498815 154.20.139.229 2358 typ srflx raddr 0.0.0.0 rport 57396\r\n\
+        a=end-of-candidates\r\n";
+
+    fn addresses(list: &[&str]) -> HashSet<IpAddr> {
+        list.iter().map(|ip| ip.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_description_says_where_its_device_is() {
+        assert_eq!(public_addresses(OFFICE), addresses(&["154.20.139.229"]));
+        assert!(public_addresses("v=0\r\na=candidate:1 1 udp 1 10.0.0.2 5 typ host\r\n").is_empty());
+    }
+
+    #[test]
+    fn only_private_lan_addresses_are_split_off() {
+        let (kept, lan) = split_lan_candidates(OFFICE);
+        assert_eq!(lan, ["a=candidate:1 1 udp 2130706431 192.168.1.202 57396 typ host"]);
+        assert!(!kept.contains("192.168.1.202"));
+        assert!(kept.contains("100.95.236.38"), "a tailnet is routed");
+        assert!(kept.contains("154.20.139.229"));
+        assert!(kept.contains("a=end-of-candidates"));
+        assert!(kept.starts_with("v=0\r\n"));
+    }
+
+    #[test]
+    fn lan_addresses_count_only_for_a_possible_neighbour() {
+        let home = addresses(&["108.180.45.253"]);
+        let office = addresses(&["154.20.139.229"]);
+        assert!(!lan_may_reach(&home, &office), "two networks");
+        assert!(lan_may_reach(&home, &home), "behind the same NAT");
+        assert!(lan_may_reach(&HashSet::new(), &office), "STUN is blocked here");
+        assert!(lan_may_reach(&home, &HashSet::new()), "STUN is blocked there");
+    }
     struct Echo;
     #[async_trait::async_trait]
     impl Connector for Echo {
@@ -557,15 +644,10 @@ mod tests {
     }
     #[tokio::test]
     async fn unreachable_stun_does_not_block_usable_peer_candidates() {
-        // Accept UDP without answering: gathering cannot complete, although
-        // both peers have usable host candidates. This reproduces a laptop
-        // whose STUN requests time out while its remote host is reachable.
         let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let stop = CancellationToken::new();
         let (mut a, mut a_out) = Peers::new("a".into(), Arc::new(Echo), stop.clone());
         let (mut b, mut b_out) = Peers::new("b".into(), Arc::new(Echo), stop.clone());
-        // Loopback: a host firewall (macOS's blocks unsigned test binaries)
-        // never filters it.
         a.set_udp_addrs(vec!["127.0.0.1:0".into()]).unwrap();
         b.set_udp_addrs(vec!["127.0.0.1:0".into()]).unwrap();
         let servers = vec![RTCIceServer {
@@ -605,6 +687,63 @@ mod tests {
         forward_b.abort();
         result.expect("a failed STUN probe must not prevent peer setup");
     }
+    fn loopback_pair(stop: &CancellationToken) -> (Peers, Peers, [tokio::task::JoinHandle<()>; 2]) {
+        let (mut a, mut a_out) = Peers::new("a".into(), Arc::new(Echo), stop.clone());
+        let (mut b, mut b_out) = Peers::new("b".into(), Arc::new(Echo), stop.clone());
+        a.set_udp_addrs(vec!["127.0.0.1:0".into()]).unwrap();
+        b.set_udp_addrs(vec!["127.0.0.1:0".into()]).unwrap();
+        a.set_ice_servers(Vec::new()).unwrap();
+        b.set_ice_servers(Vec::new()).unwrap();
+        let peer_b = b.clone();
+        let forward_a = tokio::spawn(async move {
+            while let Some(message) = a_out.recv().await {
+                let _ = peer_b.signal("a", message.signal).await;
+            }
+        });
+        let peer_a = a.clone();
+        let forward_b = tokio::spawn(async move {
+            while let Some(message) = b_out.recv().await {
+                let _ = peer_a.signal("b", message.signal).await;
+            }
+        });
+        (a, b, [forward_a, forward_b])
+    }
+    #[tokio::test]
+    async fn an_open_connection_outlives_signaling_going_away() {
+        let stop = CancellationToken::new();
+        let (a, b, forwards) = loopback_pair(&stop);
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            echo_round(&b, "a").await;
+            let before = a.ready("b").await.expect("connected");
+            a.clear_unopened().await;
+            b.gone("a").await;
+            assert!(!before.is_closed(), "the same connection, not a new pairing");
+            assert!(a.ready("b").await.is_some());
+            echo_round(&b, "a").await;
+            echo_round(&a, "b").await;
+        })
+        .await;
+        stop.cancel();
+        a.clear().await;
+        b.clear().await;
+        forwards.iter().for_each(|forward| forward.abort());
+        result.expect("stalled");
+    }
+    #[tokio::test]
+    async fn a_device_that_left_is_not_offered_to_again_at_once() {
+        let stop = CancellationToken::new();
+        let (mut a, mut out) = Peers::new("a".into(), Arc::new(Echo), stop.clone());
+        a.set_udp_addrs(vec!["127.0.0.1:0".into()]).unwrap();
+        a.set_ice_servers(Vec::new()).unwrap();
+        a.pair("b").await.unwrap();
+        assert_eq!(out.recv().await.expect("an offer").signal.kind, "offer");
+        a.gone("b").await;
+        assert!(a.0.peers.lock().await.is_empty(), "a half-made peer has no one to answer it");
+        a.pair("b").await.unwrap();
+        assert!(out.try_recv().is_err(), "paced, not repeated");
+        stop.cancel();
+        a.clear().await;
+    }
     async fn echo_round(peers: &Peers, device: &str) {
         let mut stream = peers.open(device, "service", false).await.unwrap();
         stream.write_all(b"ping").await.unwrap();
@@ -615,14 +754,9 @@ mod tests {
     }
     #[tokio::test]
     async fn a_dropped_peer_pairs_again_without_waiting_for_ice_failure() {
-        // The device that drops its peer (sleep, network roam, coordinator
-        // lease reset) must be served promptly by the other side, whose own
-        // peer object still looks healthy until ICE consent expires.
         let stop = CancellationToken::new();
         let (mut a, mut a_out) = Peers::new("a".into(), Arc::new(Echo), stop.clone());
         let (mut b, mut b_out) = Peers::new("b".into(), Arc::new(Echo), stop.clone());
-        // Loopback: a host firewall (macOS's blocks unsigned test binaries)
-        // never filters it.
         a.set_udp_addrs(vec!["127.0.0.1:0".into()]).unwrap();
         b.set_udp_addrs(vec!["127.0.0.1:0".into()]).unwrap();
         a.set_ice_servers(Vec::new()).unwrap();
@@ -641,17 +775,14 @@ mod tests {
         });
         let result = tokio::time::timeout(Duration::from_secs(40), async {
             echo_round(&b, "a").await;
-            // Non-initiator drops: its connect request must replace a's peer.
             b.remove("a").await;
             tokio::time::timeout(Duration::from_secs(8), echo_round(&b, "a"))
                 .await
                 .expect("re-pair after the requester dropped its peer stalled");
-            // Initiator drops: it offers again and b replaces its peer.
             a.remove("b").await;
             tokio::time::timeout(Duration::from_secs(8), echo_round(&a, "b"))
                 .await
                 .expect("re-pair after the initiator dropped its peer stalled");
-            // Both directions still work over the final pair.
             echo_round(&b, "a").await;
         })
         .await;
@@ -667,8 +798,6 @@ mod tests {
         let stop = CancellationToken::new();
         let (mut a, mut a_out) = Peers::new("a".into(), Arc::new(Echo), stop.clone());
         let (mut b, mut b_out) = Peers::new("b".into(), Arc::new(Echo), stop.clone());
-        // Loopback: a host firewall (macOS's blocks unsigned test binaries)
-        // never filters it.
         a.set_udp_addrs(vec!["127.0.0.1:0".into()]).unwrap();
         b.set_udp_addrs(vec!["127.0.0.1:0".into()]).unwrap();
         Arc::get_mut(&mut a.0).unwrap().ice_servers.clear();
@@ -685,8 +814,6 @@ mod tests {
                 peer_a.signal("b", message.signal).await.unwrap();
             }
         });
-        // A page's initial burst must pair once, rather than flood signaling
-        // with one connection request per asset.
         futures::future::join_all((0..8).map(|_| async {
             let mut stream = b.open("a", "service", false).await.unwrap();
             stream.write_all(b"asset").await.unwrap();
@@ -724,8 +851,6 @@ mod tests {
         forward_b.abort();
     }
 
-    /// The same round trip with the answering peer in another process
-    /// (signals relayed over the child's stdin/stdout), as phone and host are.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "benchmark"]
     async fn bench_cross_process_round_trip() {
@@ -803,8 +928,6 @@ mod tests {
         stop.cancel();
     }
 
-    /// Round trips of one small frame over a real pair (loopback): what the
-    /// DataChannel itself adds to every keystroke.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "benchmark"]
     async fn bench_small_frame_round_trip() {
@@ -831,7 +954,6 @@ mod tests {
         let mut stream = b.open("a", "service", false).await.unwrap();
         eprintln!("PAIR+OPEN {:?}", paired.elapsed());
         let mut byte = [0u8; 1];
-        // Back to back, then with a typist's pauses between keys.
         for gap in [0u64, 120] {
             let mut times = Vec::new();
             for _ in 0..60 {

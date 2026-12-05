@@ -1,11 +1,3 @@
-//! Opt-in real-model checks of transcript order for every way a message can
-//! arrive while a turn is running: a plain send (the composer's Send before
-//! its busy state lands, or any remote client), the composer queue, and
-//! explicit steering (queue-row Steer / Send next, MCP `send_message` steer).
-//!
-//! ZERON_TEST_HARNESS=pi cargo test -p zeron-engine --test queue_order_live -- --ignored --nocapture
-//! ZERON_TEST_MODEL optionally pins the model; ZERON_TEST_SCENARIO runs one of
-//! `sends`, `queue`, `steer`.
 use std::{sync::Arc, time::Duration};
 use zeron_doc::{MessagePart, MessageRole, SessionCommandPayload, SessionMessageEntry};
 use zeron_engine::{EngineCore, HarnessRegistry};
@@ -132,11 +124,15 @@ impl Rig {
             auto_approve: true,
             access: Default::default(),
             plan: false,
+            code_mode: false,
+            zeron_mcp_only: false,
             attachments: vec![],
             worktree: None,
             resume: None,
             env: Default::default(),
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         }
     }
 
@@ -186,7 +182,6 @@ impl Rig {
         }
     }
 
-    /// Opening turn long enough that later sends land while it runs.
     async fn start_long_turn(&self) {
         self.run(
             "u0",
@@ -230,14 +225,9 @@ impl Rig {
                     .is_empty()
         })
         .await;
-        // Anything still in flight (a duplicate delivery, a late turn) shows
-        // up within a few seconds of the apparent settle.
         tokio::time::sleep(Duration::from_secs(8)).await;
     }
 
-    /// Every user message appears exactly once. Its ACK appears after it —
-    /// and for turn-boundary agents, where each message is its own turn,
-    /// before the next user message too (reply sits under its message).
     fn assert_order(&self, users: usize, strict: bool) {
         let entries = self.entries();
         let report = dump(&entries);
@@ -291,7 +281,6 @@ async fn scenario(name: &str, which: &str) {
     println!("{name}/{which}: mid-turn steering = {}", rig.mid_turn);
     rig.start_long_turn().await;
     match which {
-        // Plain sends while the turn runs, back to back.
         "sends" => {
             for i in 1..=3 {
                 rig.run(&format!("u{i}"), Rig::follow_up(i));
@@ -299,7 +288,6 @@ async fn scenario(name: &str, which: &str) {
             rig.settle(4, 4).await;
             rig.assert_order(4, !rig.mid_turn);
         }
-        // The composer's Queue mode: held rows, delivered one per turn.
         "queue" => {
             for i in 1..=2 {
                 rig.core
@@ -310,7 +298,6 @@ async fn scenario(name: &str, which: &str) {
             rig.settle(3, 3).await;
             rig.assert_order(3, true);
         }
-        // Queue-row Steer / Send next, then an MCP steer command.
         "steer" => {
             let row = rig
                 .core

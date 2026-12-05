@@ -16,9 +16,6 @@ runs:
   steps:
     - name: Disable Defender real-time scanning
       shell: pwsh
-      # Hosted runners are ephemeral and only build this repository; scanning
-      # every file rustc writes slows builds down. Best effort: warn and carry
-      # on if the runner image does not allow it.
       run: |
         try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop }
         catch { Write-Warning "Could not disable Defender real-time scanning: $_" }
@@ -34,13 +31,6 @@ runs:
         "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
     - name: Cheaper release profile for CI builds
       shell: pwsh
-      # CI only: the binaries built and tested here are NOT the shipped ones
-      # (release.yml still builds those with the committed profile). Thin LTO is
-      # off and the workspace's own crates are built at opt-level 0; third-party
-      # dependencies (gpui, tokio, ...) keep the release opt-level. Written to
-      # $CARGO_HOME/config.toml so Cargo.toml is untouched and every cargo
-      # invocation in the job, including the ones inside
-      # scripts/package-windows.ps1, picks it up.
       run: |
         $members = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages.name
         $config = @('[profile.release]', 'lto = false')
@@ -53,7 +43,6 @@ runs:
         Write-Host "opt-level 0 for $($members.Count) workspace crates: $($members -join ', ')"
     - name: Install cargo-nextest
       shell: pwsh
-      # Pinned release, verified against a checksum (as scripts/ci/install-nextest.sh on Linux).
       run: |
         $version = '0.9.146'
         $sha256 = '0fa689815c8157e4633225b6b173184b3d546eb6ffb754c3d0e6ea5973284a20'
@@ -63,14 +52,10 @@ runs:
         $bin = Join-Path $env:RUNNER_TEMP 'nextest-bin'
         Expand-Archive -LiteralPath $zip -DestinationPath $bin -Force
         $bin >> $env:GITHUB_PATH
-    # One cache for every Windows job (they build the same dependency graph with
-    # the same profile); the job given save-rust-cache writes it, on main only.
     - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       with:
         shared-key: windows
         add-job-id-key: false
         save-if: ${{ inputs.save-rust-cache == 'true' && github.ref == 'refs/heads/main' }}
         cache-on-failure: true
-        # Workspace crates are rebuilt on every change anyway and are cheap at
-        # opt-level 0, so keep them out of the cache.
         cache-workspace-crates: false

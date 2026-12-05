@@ -1,5 +1,3 @@
-//! Server side: dispatch loop over string frames + the WebSocket acceptor.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -14,16 +12,35 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use crate::ipc_auth::IpcTokens;
 use crate::{ClientFrame, RpcError, RpcReply, RpcService, ServerFrame};
 
-/// Serve one connection: read client frames from `inbound`, write server frames to `out`.
-/// Returns when `inbound` closes; all in-flight request tasks are aborted on exit.
+fn ordered(method: &str, params: &serde_json::Value) -> Option<String> {
+    matches!(
+        method,
+        crate::methods::WRITE_TERMINAL | crate::methods::RESIZE_TERMINAL
+    )
+    .then(|| params["terminalId"].as_str().unwrap_or_default().to_owned())
+}
+
+type Lane = mpsc::UnboundedSender<(u64, String, serde_json::Value)>;
+
+fn lane(service: Arc<dyn RpcService>, out: mpsc::Sender<String>) -> Lane {
+    let (lane, mut queued) = mpsc::unbounded_channel::<(u64, String, serde_json::Value)>();
+    tokio::spawn(async move {
+        while let Some((id, method, params)) = queued.recv().await {
+            let result = service.handle(&method, params).await;
+            tokio::spawn(respond(out.clone(), id, method, result));
+        }
+    });
+    lane
+}
+
 pub async fn serve_connection(
     service: Arc<dyn RpcService>,
     out: mpsc::Sender<String>,
     mut inbound: mpsc::Receiver<String>,
 ) {
     let mut running: HashMap<u64, tokio::task::AbortHandle> = HashMap::new();
+    let mut lanes: HashMap<String, Lane> = HashMap::new();
     while let Some(payload) = inbound.recv().await {
-        // ndjson: a transport may batch several frames per message.
         for line in payload.lines() {
             let line = line.trim();
             if line.is_empty() {
@@ -47,6 +64,13 @@ pub async fn serve_connection(
                 tracing::warn!(id = frame.id, "rpc: frame has neither method nor cancel");
                 continue;
             };
+            if let Some(terminal) = ordered(&method, &frame.params) {
+                let queue = lanes
+                    .entry(terminal)
+                    .or_insert_with(|| lane(service.clone(), out.clone()));
+                let _ = queue.send((frame.id, method, frame.params));
+                continue;
+            }
             let task = tokio::spawn(handle_request(
                 service.clone(),
                 out.clone(),
@@ -60,6 +84,7 @@ pub async fn serve_connection(
     for (_, task) in running {
         task.abort();
     }
+    drop(lanes);
 }
 
 async fn handle_request(
@@ -68,6 +93,16 @@ async fn handle_request(
     id: u64,
     method: String,
     params: serde_json::Value,
+) {
+    let result = service.handle(&method, params).await;
+    respond(out, id, method, result).await;
+}
+
+async fn respond(
+    out: mpsc::Sender<String>,
+    id: u64,
+    method: String,
+    result: Result<RpcReply, RpcError>,
 ) {
     let send = |frame: ServerFrame| {
         let out = out.clone();
@@ -81,7 +116,7 @@ async fn handle_request(
             }
         }
     };
-    match service.handle(&method, params).await {
+    match result {
         Ok(RpcReply::Value(value)) => {
             let _ = send(ServerFrame {
                 id,
@@ -91,9 +126,6 @@ async fn handle_request(
             .await;
         }
         Ok(RpcReply::Stream(mut stream)) => {
-            // Only the versioned checkout-PR stream uses an explicit readiness
-            // frame. Sending it for legacy streams would make older clients remove
-            // their pending stream as if it were a unary response.
             if method == crate::methods::WATCH_CHECKOUT_CHANGE_REQUEST
                 && send(ServerFrame {
                     id,
@@ -114,7 +146,7 @@ async fn handle_request(
                 .await
                 .is_err()
                 {
-                    return; // connection gone
+                    return;
                 }
             }
             let _ = send(ServerFrame {
@@ -135,16 +167,7 @@ async fn handle_request(
     }
 }
 
-/// Accept WebSocket connections forever, serving each with `service`.
-///
-/// Every handshake must present `Authorization: Bearer {token}` — the
-/// per-start secret the engine published at `{data_dir}/ipc-token`
-/// ([`crate::ipc_auth`]). Loopback alone is not an identity: any local
-/// process (another OS user, a sandboxed app, a container sharing the host
-/// network) can open this port, and the engine behind it can start agents and
-/// broker vault grants.
 pub async fn serve_ws_listener(listener: TcpListener, service: Arc<dyn RpcService>, token: String) {
-    // One full token; an agent token no one holds.
     let tokens = match crate::ipc_auth::generate_token() {
         Ok(agent) => IpcTokens { full: token, agent },
         Err(err) => {
@@ -155,10 +178,6 @@ pub async fn serve_ws_listener(listener: TcpListener, service: Arc<dyn RpcServic
     serve_ws_listener_scoped(listener, service, tokens).await
 }
 
-/// [`serve_ws_listener`] answering two tokens: the full one, and the
-/// agent-scoped one, whose connections reach only
-/// [`crate::agent_allowed`] methods and are served as
-/// [`crate::Caller::Agent`].
 pub async fn serve_ws_listener_scoped(listener: TcpListener, service: Arc<dyn RpcService>, tokens: IpcTokens) {
     let tokens = Arc::new(tokens);
     loop {
@@ -175,11 +194,28 @@ pub async fn serve_ws_listener_scoped(listener: TcpListener, service: Arc<dyn Rp
     }
 }
 
-/// An agent-token connection's view of the service: only what
-/// [`crate::agent_allowed`] lists, each served as [`crate::Caller::Agent`].
 pub(crate) struct AgentGuard {
     pub(crate) inner: Arc<dyn RpcService>,
     pub(crate) chat: Option<String>,
+    pub(crate) pinned: bool,
+}
+
+const CALLING_CHAT_METHODS: [&str; 7] = [
+    crate::methods::PUBLISH_VISUAL,
+    crate::methods::PUBLISH_IMAGE,
+    crate::methods::AWAIT_BACKGROUND,
+    crate::methods::REGISTER_DELEGATED_TASK,
+    crate::methods::UPDATE_DELEGATED_TASK,
+    crate::methods::NOTE_HANDED,
+    crate::methods::LIST_DELEGATED_TASKS,
+];
+
+pub fn agent_service(inner: Arc<dyn RpcService>, chat: String) -> Arc<dyn RpcService> {
+    Arc::new(AgentGuard {
+        inner,
+        chat: Some(chat),
+        pinned: true,
+    })
 }
 
 #[async_trait::async_trait]
@@ -191,28 +227,21 @@ impl RpcService for AgentGuard {
                 "{method} isn't open to agents: only the person can do that, in Zeron"
             )));
         }
+        if self.pinned
+            && CALLING_CHAT_METHODS.contains(&method)
+            && params.get("chatId").and_then(serde_json::Value::as_str) != self.chat.as_deref()
+        {
+            tracing::warn!(method, chat = ?self.chat, "rpc: refused an agent's call on another chat");
+            return Err(RpcError::Failed(format!(
+                "{method} acts on the calling chat only"
+            )));
+        }
         let caller = crate::Caller::Agent { chat: self.chat.clone() };
         crate::with_caller(caller, self.inner.handle(method, params)).await
     }
 }
 
 async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>, tokens: Arc<IpcTokens>) {
-    // Two independent gates, both required:
-    //
-    // 1. Origin. Native viewports dial this socket without an `Origin`
-    //    header. A browser always attaches `Origin` to a WebSocket handshake
-    //    and cannot forge or suppress it from script, and WebSockets are
-    //    exempt from the Same-Origin Policy — so only rejecting any handshake
-    //    that carries `Origin` keeps a page the user happens to visit from
-    //    reaching this local socket. Keep this check.
-    // 2. Bearer. Any local process can still dial without `Origin`; only one
-    //    that can read the owner-only `{data_dir}/ipc-token` knows the token.
-    //    Compared in constant time; the presented value is never logged.
-    //
-    // The large `Err` (ErrorResponse) is the shape tungstenite's Callback
-    // trait requires; it can't be boxed away here.
-    // Set by the handshake when the agent-scoped token was presented: the
-    // chat it says it serves.
     let scope: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
     #[allow(clippy::result_large_err)]
     let authorize = |req: &HandshakeRequest, resp: HandshakeResponse| {
@@ -250,8 +279,6 @@ async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>, tokens
         }
         Ok(resp)
     };
-    // Keystrokes and their echoes are tiny frames: Nagle would hold each one
-    // behind the peer's delayed ACK of the previous.
     let _ = stream.set_nodelay(true);
     let ws = match tokio_tungstenite::accept_hdr_async_with_config(
         stream,
@@ -269,7 +296,6 @@ async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>, tokens
     let (out_tx, out_rx) = mpsc::channel::<String>(256);
     let (in_tx, in_rx) = mpsc::channel::<String>(256);
 
-    // Pump: socket <-> string channels. Ends when either side closes.
     let pump = tokio::spawn(async move {
         if let Some(reason) = crate::ws::pump(ws, out_rx, in_tx).await {
             tracing::warn!(%reason, "rpc: lost a viewport connection");
@@ -277,9 +303,115 @@ async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>, tokens
     });
 
     let service: Arc<dyn RpcService> = match scope.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
-        Some(chat) => Arc::new(AgentGuard { inner: service, chat }),
+        Some(chat) => Arc::new(AgentGuard { inner: service, chat, pinned: false }),
         None => service,
     };
     serve_connection(service, out_tx, in_rx).await;
     pump.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct Recorder(Mutex<Vec<(String, u64)>>);
+
+    #[async_trait::async_trait]
+    impl RpcService for Recorder {
+        async fn handle(
+            &self,
+            _method: &str,
+            params: serde_json::Value,
+        ) -> Result<RpcReply, RpcError> {
+            let terminal = params["terminalId"].as_str().unwrap_or_default().to_owned();
+            if terminal == "stuck" {
+                std::future::pending::<()>().await;
+            }
+            tokio::task::yield_now().await;
+            let n = params["n"].as_u64().unwrap_or_default();
+            self.0.lock().unwrap().push((terminal, n));
+            Ok(RpcReply::Value(serde_json::json!({})))
+        }
+    }
+
+    fn connect() -> (Arc<Recorder>, mpsc::Sender<String>, mpsc::Receiver<String>) {
+        let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let (to_server, server_in) = mpsc::channel::<String>(4096);
+        let (server_out, from_server) = mpsc::channel::<String>(4096);
+        tokio::spawn(serve_connection(recorder.clone(), server_out, server_in));
+        (recorder, to_server, from_server)
+    }
+
+    fn call(id: u64, method: &str, terminal: &str, n: u64) -> String {
+        serde_json::json!({ "id": id, "method": method, "params": { "terminalId": terminal, "n": n } })
+            .to_string()
+    }
+
+    fn seen(recorder: &Recorder, terminal: &str) -> Vec<u64> {
+        let calls = recorder.0.lock().unwrap();
+        calls.iter().filter(|(t, _)| t == terminal).map(|(_, n)| *n).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_terminal_s_writes_and_resizes_arrive_in_the_order_sent() {
+        let (recorder, to_server, mut from_server) = connect();
+        const CALLS: u64 = 400;
+        for n in 0..CALLS {
+            let method = if n % 7 == 3 {
+                crate::methods::RESIZE_TERMINAL
+            } else {
+                crate::methods::WRITE_TERMINAL
+            };
+            let terminal = if n % 3 == 0 { "b" } else { "a" };
+            to_server.send(call(n + 1, method, terminal, n)).await.unwrap();
+        }
+        for _ in 0..CALLS {
+            tokio::time::timeout(Duration::from_secs(10), from_server.recv())
+                .await
+                .expect("every call answered")
+                .expect("connection up");
+        }
+        assert_eq!(seen(&recorder, "a"), (0..CALLS).filter(|n| n % 3 != 0).collect::<Vec<_>>());
+        assert_eq!(seen(&recorder, "b"), (0..CALLS).filter(|n| n % 3 == 0).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stuck_terminal_holds_back_no_other() {
+        let (recorder, to_server, mut from_server) = connect();
+        let write = crate::methods::WRITE_TERMINAL;
+        to_server.send(call(1, write, "stuck", 0)).await.unwrap();
+        to_server.send(call(2, write, "stuck", 1)).await.unwrap();
+        for n in 0..20 {
+            to_server.send(call(10 + n, write, "free", n)).await.unwrap();
+        }
+        for _ in 0..20 {
+            tokio::time::timeout(Duration::from_secs(10), from_server.recv())
+                .await
+                .expect("the free terminal's calls answered")
+                .expect("connection up");
+        }
+        assert_eq!(seen(&recorder, "free"), (0..20).collect::<Vec<_>>());
+        assert!(seen(&recorder, "stuck").is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn input_sent_before_the_connection_ends_still_goes_in() {
+        let (recorder, to_server, from_server) = connect();
+        for n in 0..50 {
+            to_server
+                .send(call(n + 1, crate::methods::WRITE_TERMINAL, "a", n))
+                .await
+                .unwrap();
+        }
+        drop(to_server);
+        drop(from_server);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while seen(&recorder, "a").len() < 50 {
+            assert!(tokio::time::Instant::now() < deadline, "{:?}", seen(&recorder, "a"));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(seen(&recorder, "a"), (0..50).collect::<Vec<_>>());
+    }
 }

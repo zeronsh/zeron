@@ -1,25 +1,3 @@
-//! Desktop banners, posted by the engine so they keep coming with the app's
-//! window closed: a run finished, an agent is waiting on you, a run failed,
-//! the connection went away, agent updates are ready.
-//!
-//! Only desktop engines post (the app's background engine and its
-//! in-process fallback call [`enable`]); a server or Cloud machine never
-//! does. The decision is the one the app used to make itself:
-//!
-//! - one baseline per session; a row's first appearance seeds it silently,
-//!   so a boot or replay never rings;
-//! - side chats keep their baselines current but never ring;
-//! - preferences come from the app's `ui-settings.json` (read when a banner
-//!   is due, so changes apply at once): `notificationsEnabled`,
-//!   `notificationsBackgroundOnly`, `agentUpdateNotifications`;
-//! - "background only" holds banners while any app window is focused, as
-//!   viewports report through `SetViewportFocus` (the app's chime covers
-//!   the foreground case).
-//!
-//! The app keeps the chimes; it uses [`SessionNotificationState`] and
-//! [`ConnectivityNotificationState`] for them, so sound and banner always
-//! agree on what happened.
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,8 +9,8 @@ use zeron_proto::{Chat, ConnectivityState, HarnessUpdatePhase, HarnessUpdateStat
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// This process shows desktop banners: engines assembled from now on post
-/// them (and advertise [`zeron_proto::capabilities::DESKTOP_NOTIFICATIONS_V1`]).
+const DONE_SETTLE: chrono::Duration = chrono::Duration::seconds(2);
+
 pub fn enable() {
     ENABLED.store(true, Ordering::SeqCst);
 }
@@ -41,19 +19,13 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::SeqCst)
 }
 
-/// What a transition calls for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ping {
-    /// A run finished.
     Done,
-    /// An agent is waiting on an answer.
     Request,
-    /// A run failed, or the connection went away.
     Attention,
 }
 
-/// Notification baseline is separate from the visual activity indicator:
-/// going idle can mean cancellation, expiry, or an internal handoff.
 #[derive(Debug, Clone)]
 pub struct SessionNotificationState {
     indicator: Indicator,
@@ -73,8 +45,6 @@ impl SessionNotificationState {
         }
     }
 
-    /// Call after saving the new baseline, including when delivery is pending
-    /// or outputs are disabled. Suppressed pings must never be replayed later.
     pub fn ping_since(&self, prev: &Self, send_pending: bool) -> Option<Ping> {
         if self.indicator == Indicator::Errored && prev.indicator != Indicator::Errored {
             return Some(Ping::Attention);
@@ -94,9 +64,6 @@ impl SessionNotificationState {
     }
 }
 
-/// The engine already holds raw transport degradation for four seconds before
-/// exposing `Offline` or `Reconnecting`. Notify once when that durable state is
-/// first crossed; booting into an outage is seeded silently.
 pub fn connectivity_ping_since(
     current: ConnectivityState,
     previous: ConnectivityState,
@@ -112,10 +79,6 @@ pub fn connectivity_ping_since(
     (degraded && !was_degraded).then_some(Ping::Attention)
 }
 
-/// A fresh observer can see `Connected` while the four-second degradation
-/// grace is still measuring an outage that predates it. Arm alerts only
-/// after a longer healthy observation, or after recovery from a boot-time
-/// outage. Runtime replacement resets the observation flag.
 #[derive(Debug, Default)]
 pub struct ConnectivityNotificationState {
     previous: Option<ConnectivityState>,
@@ -149,9 +112,6 @@ impl ConnectivityNotificationState {
     }
 }
 
-/// Which app windows are focused, as their viewports report. A report goes
-/// stale after [`Self::TTL`] — focused viewports repeat it — so a viewport
-/// that died focused never holds banners back for good.
 #[derive(Clone, Default)]
 pub struct ViewportFocus(Arc<Mutex<HashMap<String, Instant>>>);
 
@@ -174,7 +134,6 @@ impl ViewportFocus {
         }
     }
 
-    /// Some app window is focused.
     pub fn any(&self) -> bool {
         self.any_at(Instant::now())
     }
@@ -189,7 +148,6 @@ impl ViewportFocus {
     }
 }
 
-/// The app's banner preferences, from `{data_dir}/ui-settings.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Prefs {
     enabled: bool,
@@ -220,9 +178,12 @@ impl Prefs {
     }
 }
 
-/// What a banner asked for by something other than a session (a plugin's,
-/// through `PostNotification`) came to: shown, or why not.
-pub(crate) fn asked_outcome(prefs_enabled: bool, background_only: bool, focused: bool, desktop: bool) -> &'static str {
+pub(crate) fn asked_outcome(
+    prefs_enabled: bool,
+    background_only: bool,
+    focused: bool,
+    desktop: bool,
+) -> &'static str {
     if !desktop {
         "unavailable"
     } else if !prefs_enabled {
@@ -234,10 +195,13 @@ pub(crate) fn asked_outcome(prefs_enabled: bool, background_only: bool, focused:
     }
 }
 
-/// A banner asked for (a plugin's): shown as the engine's own are, under
-/// the same Settings (`notificationsEnabled`, "only when in the
-/// background"), clicking it opening `target` (a session). What it came to.
-pub(crate) fn post_asked(data_dir: &Path, focus: &ViewportFocus, title: &str, body: &str, target: Option<&str>) -> &'static str {
+pub(crate) fn post_asked(
+    data_dir: &Path,
+    focus: &ViewportFocus,
+    title: &str,
+    body: &str,
+    target: Option<&str>,
+) -> &'static str {
     let prefs = Prefs::read(data_dir);
     let outcome = asked_outcome(prefs.enabled, prefs.background_only, focus.any(), enabled());
     if outcome == "posted" {
@@ -246,9 +210,6 @@ pub(crate) fn post_asked(data_dir: &Path, focus: &ViewportFocus, title: &str, bo
     outcome
 }
 
-/// A banner a plugin asked for (`PostNotification`, a service's
-/// `zeron.notify`): its body cut to 500 characters, paced per `source` (a
-/// few a minute), then as [`post_asked`]. The outcome word.
 pub(crate) fn post_for(
     data_dir: &Path,
     focus: &ViewportFocus,
@@ -261,7 +222,9 @@ pub(crate) fn post_for(
         std::sync::LazyLock::new(Default::default);
     let body: String = body.chars().take(500).collect();
     let paced = {
-        let mut pace = PACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pace = PACE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         !asked_in_time(pace.entry(source.to_owned()).or_default(), Instant::now())
     };
     if paced {
@@ -271,13 +234,19 @@ pub(crate) fn post_for(
     post_asked(data_dir, focus, title, &body, target)
 }
 
-/// Whether one more banner from a source may show, given when its last
-/// ones did: at most [`ASKED_PER_MINUTE`] a minute, [`ASKED_APART`] apart.
-pub(crate) fn asked_in_time(history: &mut std::collections::VecDeque<Instant>, now: Instant) -> bool {
-    while history.front().is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60)) {
+pub(crate) fn asked_in_time(
+    history: &mut std::collections::VecDeque<Instant>,
+    now: Instant,
+) -> bool {
+    while history
+        .front()
+        .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
+    {
         history.pop_front();
     }
-    let apart = history.back().is_none_or(|at| now.duration_since(*at) >= ASKED_APART);
+    let apart = history
+        .back()
+        .is_none_or(|at| now.duration_since(*at) >= ASKED_APART);
     if apart && history.len() < ASKED_PER_MINUTE {
         history.push_back(now);
         return true;
@@ -285,7 +254,6 @@ pub(crate) fn asked_in_time(history: &mut std::collections::VecDeque<Instant>, n
     false
 }
 
-/// Banners a source (a plugin) may show a minute, and how far apart.
 pub(crate) const ASKED_PER_MINUTE: usize = 4;
 pub(crate) const ASKED_APART: Duration = Duration::from_secs(5);
 
@@ -295,8 +263,6 @@ fn versionless_key(device: &str, harness: zeron_proto::HarnessId) -> String {
     format!("{device}:{harness:?}:{VERSIONLESS}")
 }
 
-/// One banner per release: versioned releases deduplicate by version,
-/// versionless availability until the agent reports current again.
 fn update_key(device: &str, status: &HarnessUpdateStatus) -> Option<String> {
     if status.phase != HarnessUpdatePhase::Available {
         return None;
@@ -309,13 +275,13 @@ fn update_key(device: &str, status: &HarnessUpdateStatus) -> Option<String> {
 
 type Post = Box<dyn Fn(&str, &str, Option<&str>) + Send>;
 
-/// The decision state, separate from the watches so it can be driven by tests.
 struct Notifier {
     data_dir: PathBuf,
     device: String,
     focus: ViewportFocus,
     post: Post,
     baselines: HashMap<String, SessionNotificationState>,
+    settling: HashMap<String, (String, chrono::DateTime<chrono::Utc>)>,
     connectivity: ConnectivityNotificationState,
     updates_seen: HashSet<String>,
 }
@@ -328,12 +294,12 @@ impl Notifier {
             focus,
             post,
             baselines: HashMap::new(),
+            settling: HashMap::new(),
             connectivity: ConnectivityNotificationState::default(),
             updates_seen: HashSet::new(),
         }
     }
 
-    /// Whether a banner may show now (and its preferences, read fresh).
     fn allowed(&self) -> Option<Prefs> {
         let prefs = Prefs::read(&self.data_dir);
         (prefs.enabled && !(prefs.background_only && self.focus.any())).then_some(prefs)
@@ -352,9 +318,11 @@ impl Notifier {
             let prev = self
                 .baselines
                 .insert(session.chat_id.clone(), status.clone());
-            // Side chats keep their baselines current but never ring.
             if !chat.is_some_and(Chat::is_top_level) {
                 continue;
+            }
+            if status.indicator != Indicator::None {
+                self.settling.remove(&session.chat_id);
             }
             if let Some(prev) = prev
                 && let Some(ping) = status.ping_since(&prev, false)
@@ -362,9 +330,41 @@ impl Notifier {
                 let title = chat
                     .and_then(|chat| chat.title.clone())
                     .unwrap_or_else(|| "New session".into());
-                due.push((title, ping, session.chat_id.clone()));
+                match ping {
+                    Ping::Done if status.indicator == Indicator::Working => {}
+                    Ping::Done => {
+                        self.settling
+                            .insert(session.chat_id.clone(), (title, now + DONE_SETTLE));
+                    }
+                    _ => due.push((title, ping, session.chat_id.clone())),
+                }
             }
         }
+        self.post_due(due);
+    }
+
+    fn next_settled(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.settling.values().map(|(_, at)| *at).min()
+    }
+
+    fn flush(&mut self, now: chrono::DateTime<chrono::Utc>) {
+        let stood: Vec<String> = self
+            .settling
+            .iter()
+            .filter(|(_, (_, at))| *at <= now)
+            .map(|(chat, _)| chat.clone())
+            .collect();
+        let due = stood
+            .into_iter()
+            .filter_map(|chat| {
+                let (title, _) = self.settling.remove(&chat)?;
+                Some((title, Ping::Done, chat))
+            })
+            .collect();
+        self.post_due(due);
+    }
+
+    fn post_due(&mut self, due: Vec<(String, Ping, String)>) {
         if due.is_empty() || self.allowed().is_none() {
             return;
         }
@@ -390,8 +390,6 @@ impl Notifier {
         (self.post)("Connection unavailable", body, None);
     }
 
-    /// New releases not bannered yet (a confirmed current/updated status
-    /// re-arms versionless availability).
     fn unseen_updates(&mut self, statuses: &[HarnessUpdateStatus]) -> Vec<String> {
         for status in statuses {
             if matches!(
@@ -409,8 +407,6 @@ impl Notifier {
             .collect()
     }
 
-    /// Release discoveries finish independently, so the caller debounces and
-    /// this delivers one aggregate banner for everything new.
     fn updates(&mut self, statuses: &[HarnessUpdateStatus]) {
         let new = self.unseen_updates(statuses);
         if new.is_empty() {
@@ -437,8 +433,6 @@ impl Notifier {
     }
 }
 
-/// Watch this engine's sessions, connectivity and agent updates and post
-/// banners for them until the runtime shuts down.
 pub(crate) fn spawn(core: &crate::EngineCore, data_dir: PathBuf) -> tokio::task::JoinHandle<()> {
     let mut sessions = core
         .workspace
@@ -454,7 +448,6 @@ pub(crate) fn spawn(core: &crate::EngineCore, data_dir: PathBuf) -> tokio::task:
     );
     tokio::spawn(async move {
         const UPDATE_DEBOUNCE: Duration = Duration::from_secs(1);
-        // Seed every baseline silently.
         notifier.sessions(
             &sessions.borrow_and_update(),
             &chats.borrow_and_update(),
@@ -464,6 +457,7 @@ pub(crate) fn spawn(core: &crate::EngineCore, data_dir: PathBuf) -> tokio::task:
         let mut updates_due: Option<tokio::time::Instant> =
             Some(tokio::time::Instant::now() + UPDATE_DEBOUNCE);
         loop {
+            let settles_at = notifier.next_settled();
             tokio::select! {
                 changed = sessions.changed() => {
                     if changed.is_err() { break; }
@@ -486,6 +480,17 @@ pub(crate) fn spawn(core: &crate::EngineCore, data_dir: PathBuf) -> tokio::task:
                     updates_due.get_or_insert(tokio::time::Instant::now() + UPDATE_DEBOUNCE);
                 }
                 _ = async {
+                    match settles_at {
+                        Some(at) => {
+                            let wait = (at - chrono::Utc::now()).to_std().unwrap_or_default();
+                            tokio::time::sleep(wait).await;
+                        }
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    notifier.flush(chrono::Utc::now());
+                }
+                _ = async {
                     match updates_due {
                         Some(at) => tokio::time::sleep_until(at).await,
                         None => std::future::pending().await,
@@ -505,21 +510,38 @@ mod tests {
     #[test]
     fn a_plugin_s_banner_keeps_to_the_settings_and_its_pace() {
         assert_eq!(asked_outcome(true, false, true, true), "posted");
-        assert_eq!(asked_outcome(true, true, true, true), "held", "only when in the background, and a window is in front");
+        assert_eq!(
+            asked_outcome(true, true, true, true),
+            "held",
+            "only when in the background, and a window is in front"
+        );
         assert_eq!(asked_outcome(true, true, false, true), "posted");
         assert_eq!(asked_outcome(false, false, false, true), "off");
-        assert_eq!(asked_outcome(true, false, false, false), "unavailable", "a server never shows banners");
+        assert_eq!(
+            asked_outcome(true, false, false, false),
+            "unavailable",
+            "a server never shows banners"
+        );
         let mut history = std::collections::VecDeque::new();
         let t0 = Instant::now();
         assert!(asked_in_time(&mut history, t0));
-        assert!(!asked_in_time(&mut history, t0 + Duration::from_secs(1)), "too soon after the last");
+        assert!(
+            !asked_in_time(&mut history, t0 + Duration::from_secs(1)),
+            "too soon after the last"
+        );
         let mut at = t0;
         for _ in 1..ASKED_PER_MINUTE {
             at += ASKED_APART;
             assert!(asked_in_time(&mut history, at));
         }
-        assert!(!asked_in_time(&mut history, at + ASKED_APART), "a minute's worth");
-        assert!(asked_in_time(&mut history, t0 + Duration::from_secs(61)), "a minute on, one more");
+        assert!(
+            !asked_in_time(&mut history, at + ASKED_APART),
+            "a minute's worth"
+        );
+        assert!(
+            asked_in_time(&mut history, t0 + Duration::from_secs(61)),
+            "a minute on, one more"
+        );
     }
 
     use super::*;
@@ -538,7 +560,6 @@ mod tests {
         let working = baseline(Indicator::Working, Some("old"));
         let idle = baseline(Indicator::None, Some("old"));
         assert_eq!(idle.ping_since(&working, false), None);
-        // An older host without explicit completion metadata is silent too.
         assert_eq!(
             baseline(Indicator::None, None).ping_since(&baseline(Indicator::Working, None), false),
             None
@@ -616,7 +637,6 @@ mod tests {
         use zeron_proto::ConnectivityState as State;
         let t0 = Instant::now();
 
-        // Warm daemon: the first authoritative snapshot is already degraded.
         let mut warm = ConnectivityNotificationState::default();
         assert_eq!(warm.update(State::Disabled, false, t0), None);
         assert_eq!(warm.update(State::Offline, true, t0), None);
@@ -629,7 +649,6 @@ mod tests {
             Some(Ping::Attention)
         );
 
-        // Cold daemon: the engine's grace initially masks the existing outage.
         let mut cold = ConnectivityNotificationState::default();
         assert_eq!(cold.update(State::Connected, true, t0), None);
         assert_eq!(
@@ -645,8 +664,6 @@ mod tests {
             Some(Ping::Attention)
         );
 
-        // A quiet healthy boot may not publish another frame until the first
-        // genuine outage; elapsed time arms that transition itself.
         let mut healthy = ConnectivityNotificationState::default();
         assert_eq!(healthy.update(State::Connected, true, t0), None);
         assert_eq!(
@@ -654,8 +671,6 @@ mod tests {
             Some(Ping::Attention)
         );
 
-        // Replacing the runtime returns to bootstrap semantics even if the
-        // prior runtime had already armed alerts.
         assert_eq!(
             healthy.update(State::Disabled, false, t0 + Duration::from_secs(7)),
             None
@@ -673,7 +688,6 @@ mod tests {
         assert!(!focus.any_at(now));
         focus.set_at("window", true, now);
         assert!(focus.any_at(now + Duration::from_secs(10)));
-        // A viewport that died focused stops holding banners back.
         assert!(!focus.any_at(now + ViewportFocus::TTL + Duration::from_secs(1)));
         focus.set_at("window", true, now);
         focus.set_at("window", false, now);
@@ -763,7 +777,6 @@ mod tests {
             chat("a", "Fix the build", None),
             chat("side", "Side", Some("a")),
         ];
-        // First sight seeds silently.
         notifier.sessions(
             &[
                 session("a", Some("t1"), now),
@@ -773,7 +786,6 @@ mod tests {
             now,
         );
         assert!(posted.lock().unwrap().is_empty());
-        // A finished run on the top-level chat banners; the side chat doesn't.
         notifier.sessions(
             &[
                 session("a", Some("t2"), now),
@@ -782,6 +794,7 @@ mod tests {
             &chats,
             now,
         );
+        notifier.flush(now + DONE_SETTLE);
         assert_eq!(
             *posted.lock().unwrap(),
             vec![(
@@ -790,11 +803,10 @@ mod tests {
                 Some("a".into())
             )]
         );
-        // A focused window holds it back (background-only is the default).
         focus.set("window", true);
         notifier.sessions(&[session("a", Some("t3"), now)], &chats, now);
+        notifier.flush(now + DONE_SETTLE);
         assert_eq!(posted.lock().unwrap().len(), 1);
-        // Banners off: nothing, focused or not.
         focus.set("window", false);
         std::fs::write(
             dir.path().join("ui-settings.json"),
@@ -802,7 +814,57 @@ mod tests {
         )
         .unwrap();
         notifier.sessions(&[session("a", Some("t4"), now)], &chats, now);
+        notifier.flush(now + DONE_SETTLE);
         assert_eq!(posted.lock().unwrap().len(), 1);
+    }
+
+    fn working(chat_id: &str, turn: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> Session {
+        let mut row = session(chat_id, turn, now);
+        row.status = zeron_proto::SessionStatus::Working;
+        row.started_at = Some(now);
+        row
+    }
+
+    #[test]
+    fn a_send_steer_or_queued_send_never_rings_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut notifier, posted, _) = notifier(dir.path());
+        let chats = [chat("a", "Fix the build", None)];
+        let t0 = chrono::Utc::now();
+        let at = |ms: i64| t0 + chrono::Duration::milliseconds(ms);
+        notifier.sessions(&[session("a", Some("t1"), at(0))], &chats, at(0));
+
+        notifier.sessions(&[working("a", Some("t1"), at(10))], &chats, at(10));
+        notifier.flush(at(10_000));
+        notifier.sessions(&[working("a", Some("t2"), at(20))], &chats, at(20));
+        notifier.flush(at(10_000));
+        notifier.sessions(&[session("a", Some("t3"), at(30))], &chats, at(30));
+        notifier.sessions(&[working("a", Some("t3"), at(200))], &chats, at(200));
+        notifier.flush(at(10_000));
+        assert!(
+            posted.lock().unwrap().is_empty(),
+            "rang on a send: {:?}",
+            posted.lock().unwrap()
+        );
+
+        notifier.sessions(&[session("a", Some("t4"), at(20_000))], &chats, at(20_000));
+        notifier.flush(at(30_000));
+        notifier.flush(at(40_000));
+        assert_eq!(posted.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_question_or_failure_rings_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut notifier, posted, _) = notifier(dir.path());
+        let chats = [chat("a", "Fix the build", None)];
+        let now = chrono::Utc::now();
+        notifier.sessions(&[working("a", Some("t1"), now)], &chats, now);
+        let mut asking = working("a", Some("t1"), now);
+        asking.status = zeron_proto::SessionStatus::AwaitingInput;
+        notifier.sessions(&[asking], &chats, now);
+        assert_eq!(posted.lock().unwrap().len(), 1);
+        assert_eq!(posted.lock().unwrap()[0].1, "Waiting on your input");
     }
 
     #[test]
@@ -824,7 +886,6 @@ mod tests {
             posted.lock().unwrap()[0].2.as_deref(),
             Some(zeron_notify::AGENT_UPDATES_TARGET)
         );
-        // Versionless availability re-arms after the agent reports current.
         notifier.updates(&[status("available", None)]);
         notifier.updates(&[status("current", None)]);
         notifier.updates(&[status("available", None)]);

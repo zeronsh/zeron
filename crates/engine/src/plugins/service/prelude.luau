@@ -1,21 +1,11 @@
--- The service side of Zeron's plugin SDK: what `require("./zeron")(id)`
--- gives a plugin's service.luau. The engine runs it (plugins/service/vm.rs)
--- with `host`, its natives, and keeps `zeron_service` for zeron.luau to
--- hand out. Handlers, tools, timers and `after` callbacks each run as a
--- task (a coroutine), so they can `:await()` a promise.
-
 local host = ...
 
--- ── Tasks and promises ─────────────────────────────────────────────────────
-
--- The running tasks, by coroutine: each one's step (resumes it).
 local tasks: { [thread]: () -> () } = {}
 
 local function report(what: string, why: any)
 	host.log(`{what}: {tostring(why)}`)
 end
 
--- Run `fn(...)` as a task; `finish(ok, value)` once it ends.
 local function task(fn: (...any) -> any, finish: ((boolean, any) -> ())?, ...: any)
 	local co = coroutine.create(fn)
 	local function step(...: any)
@@ -57,7 +47,6 @@ local function settle(p: any, ok: boolean, value: any)
 	end
 end
 
--- `fn(value)` once it's done (as a task), `failed(why)` if it fails.
 function Promise.after(self: any, fn: ((any) -> ())?, failed: ((any) -> ())?): any
 	local function fire()
 		if self.state == "done" then
@@ -78,7 +67,6 @@ function Promise.after(self: any, fn: ((any) -> ())?, failed: ((any) -> ())?): a
 	return self
 end
 
--- Its value, waiting for it (in a task); a failure is raised.
 function Promise.await(self: any): any
 	if self.state == "pending" then
 		local co = coroutine.running()
@@ -95,7 +83,6 @@ function Promise.await(self: any): any
 	return self.value
 end
 
--- Host work in flight, by op id.
 local ops: { [number]: any } = {}
 
 local function op(kind: string, args: any): any
@@ -104,14 +91,12 @@ local function op(kind: string, args: any): any
 	return p
 end
 
--- ── What the service serves ────────────────────────────────────────────────
-
 local served: { [string]: { fn: (any, any) -> any, safe: boolean } } = {}
 local tools: { [string]: (any, any) -> any } = {}
 local timers: { { seconds: number, fn: (any) -> () } } = {}
 local stops: { () -> () } = {}
--- `zeron.watch`es, by id: each one's folders and listener.
 local watches: { [number]: { folders: { string }, fn: (any) -> () } } = {}
+local listeners: { { event: string, opts: any, fn: (any, any) -> () } } = {}
 
 local function dispatch(kind: string, name: string, args: any, call: any, reply: number)
 	local fn
@@ -122,6 +107,9 @@ local function dispatch(kind: string, name: string, args: any, call: any, reply:
 	elseif kind == "timer" then
 		local timer = timers[tonumber(string.sub(name, 2)) or 0]
 		fn = timer and timer.fn
+	elseif kind == "event" then
+		local listener = listeners[tonumber(string.sub(name, 2)) or 0]
+		fn = listener and listener.fn
 	end
 	if not fn then
 		host.unknown(reply)
@@ -145,7 +133,11 @@ local function describe(): any
 	for i, timer in timers do
 		table.insert(timer_list, { key = `#{i}`, seconds = timer.seconds })
 	end
-	return { methods = methods, tools = tool_names, timers = timer_list }
+	local listener_list = {}
+	for i, listener in listeners do
+		table.insert(listener_list, { key = `@{i}`, event = listener.event, opts = listener.opts })
+	end
+	return { methods = methods, tools = tool_names, timers = timer_list, listeners = listener_list }
 end
 
 local function done(id: number, ok: boolean, value: any)
@@ -156,7 +148,6 @@ local function done(id: number, ok: boolean, value: any)
 	end
 end
 
--- A watch's burst, by folder's place: its paths, or `true` (anything).
 local function heard(id: number, changed: { [number]: any })
 	local w = watches[id]
 	if not w then
@@ -181,8 +172,6 @@ local function stopping()
 	end
 end
 
--- ── The SDK ────────────────────────────────────────────────────────────────
-
 local made: { [string]: any } = {}
 
 local function service(id: string): any
@@ -197,10 +186,6 @@ local function service(id: string): any
 	M.json = host.json
 	M.null = host.null
 
-	-- A method callers reach with `zeron.service(device?):call(name, args)`.
-	-- `fn(args, call)` returns the answer (or awaits, then returns it);
-	-- error() fails the call. `safe = true`: running it twice does no harm,
-	-- so Zeron may run it again when the service stopped during the call.
 	function M.serve(name: string, fn: (any, any) -> any, opts: { safe: boolean? }?)
 		assert(type(name) == "string" and name ~= "", "zeron.serve: a method's name")
 		assert(type(fn) == "function", "zeron.serve: a function to answer it")
@@ -208,34 +193,21 @@ local function service(id: string): any
 		served[name] = { fn = fn, safe = (opts and opts.safe) == true }
 	end
 
-	-- A tool agents call (named in the manifest's "tools"), answered here
-	-- with no window open.
 	function M.tool(tool: { name: string, run: (any, any) -> any })
 		assert(type(tool) == "table" and type(tool.name) == "string", "zeron.tool { name, run }")
 		assert(type(tool.run) == "function", "zeron.tool { name, run }: run is a function")
 		tools[tool.name] = tool.run
 	end
 
-	-- Now and then, 30 seconds at least, even while nothing calls the
-	-- service (Zeron starts it to run `fn`). Register timers at the top
-	-- level, in the same order each time: they're known by their place.
 	function M.every(seconds: number, fn: (any) -> ())
 		assert(type(seconds) == "number" and type(fn) == "function", "zeron.every(seconds, fn)")
 		table.insert(timers, { seconds = math.max(30, seconds), fn = fn })
 	end
 
-	-- Told before the service stops (idle, an update, Zeron quitting).
 	function M.on_stop(fn: () -> ())
 		table.insert(stops, fn)
 	end
 
-	-- Changes under `folders` on this device, each all the way down
-	-- ("files.read"): `fn(changed)` once a burst of them has been quiet for
-	-- `quiet` ms (250 unless said), `changed` by folder: the paths that
-	-- changed in it (relative, `/`-separated), or `true` when anything may
-	-- have (as the watch starts, and when changes were too many or lost).
-	-- Reads aren't changes. Returns a function that stops watching. A
-	-- watch lasts while the service runs (5 minutes after its last call).
 	function M.watch(folders: { string }, fn: (any) -> (), opts: { quiet: number? }?): () -> ()
 		assert(type(folders) == "table" and #folders > 0, "zeron.watch(folders, fn)")
 		assert(type(fn) == "function", "zeron.watch(folders, fn)")
@@ -249,48 +221,102 @@ local function service(id: string): any
 		end
 	end
 
-	-- To this plugin's windows (on this device, and those watching it from
-	-- others): `zeron.service(device):on(event, fn)`.
 	function M.emit(event: string, data: any)
 		host.emit(event, data)
 	end
 
-	-- This device's chats' and projects' folders, whole paths ("sessions.read"):
-	-- a promise of a list. Where a service's work on them belongs.
 	function M.folders(): any
 		return op("folders", {})
 	end
 
-	-- A program its manifest names ("commands"), as you, on this device:
-	-- a promise of { status, stdout, stderr }.
 	function M.run(program: string, args: { string }?, opts: { cwd: string?, stdin: string?, timeout: number?, env: { [string]: string }? }?): any
 		local o = opts or {}
 		return op("run", { program = program, args = args or {}, cwd = o.cwd, stdin = o.stdin, timeout = o.timeout, env = o.env })
 	end
 
-	-- The internet ("network"): a promise of { status, headers, body }.
 	function M.fetch(url: string, opts: { method: string?, headers: { [string]: string }?, body: string?, timeout: number? }?): any
 		local o = opts or {}
 		return op("fetch", { url = url, method = o.method, headers = o.headers, body = o.body, timeout = o.timeout })
 	end
 
-	-- A notification, as Zeron's own ("notifications"): a promise of
-	-- "posted", "off", "held", "paced" or "unavailable".
 	function M.notify(n: { title: string, body: string?, session: string? }): any
 		return op("notify", { title = n.title, body = n.body, session = n.session })
 	end
 
-	-- A promise done after `seconds`.
+	function M.on(event: string, fn: (any, string) -> any, opts: { [string]: any }?)
+		assert(type(event) == "string" and event ~= "", "zeron.on(event, fn)")
+		assert(type(fn) == "function", "zeron.on(event, fn)")
+		table.insert(listeners, {
+			event = event,
+			opts = opts or {},
+			fn = function(data: any, call: any)
+				return fn(data, (call and call.event) or event)
+			end,
+		})
+	end
+
+	local function agents(name: string, args: { [string]: any }?): any
+		local a = table.clone(args or {})
+		a.op = name
+		return op("agents", a)
+	end
+
+	function M.usage(opts: { provider: string? }?): any
+		return agents("usage", opts)
+	end
+
+	function M.usage_refresh(): any
+		return agents("usage_refresh", {})
+	end
+
+	function M.accounts(opts: { provider: string? }?): any
+		return agents("accounts", opts)
+	end
+
+	function M.switch_account(s: { provider: string, account: string, when_idle: boolean? }): any
+		return agents("switch_account", s)
+	end
+
+	function M.pin_account(s: { provider: string, chat: string, account: string? }): any
+		return agents("pin_account", s)
+	end
+
+	function M.pins(opts: { provider: string? }?): any
+		return agents("pins", opts)
+	end
+
+	function M.models(harness: string): any
+		return agents("models", { harness = harness })
+	end
+
+	function M.chat_model(chat: string): any
+		return agents("chat_model", { chat = chat })
+	end
+
+	function M.set_model(s: { chat: string, model: string?, effort: string?, options: { [string]: string }? }): any
+		return agents("set_model", s)
+	end
+
+	function M.send_message(s: { chat: string, text: string, attachments: { string }?, mode: string? }): any
+		return agents("send_message", s)
+	end
+
+	function M.new_chat(s: { prompt: string, device: string?, project: string?, harness: string?, model: string?, effort: string?, cwd: string? }): any
+		return agents("new_chat", s)
+	end
+
+	function M.answer(s: { chat: string, answers: any, request: string? }): any
+		return agents("answer", s)
+	end
+
 	function M.sleep(seconds: number): any
 		return op("sleep", { seconds = seconds })
 	end
 
-	-- Run `fn` as a task of its own (so it can await).
 	function M.task(fn: () -> ())
 		task(fn)
 	end
 
-	-- What the service keeps between runs, on this device (1 MB at most).
 	function M.store(key: string, default: any): any
 		local box = {}
 		function box.get(_self: any): any

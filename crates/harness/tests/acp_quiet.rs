@@ -1,6 +1,3 @@
-//! Regression tests for #296: quiet output never relinquishes a pending prompt.
-//! The retired env knob stays set so reintroducing its old behavior fails fast.
-
 #![cfg(unix)]
 
 use std::path::PathBuf;
@@ -20,8 +17,6 @@ const QUIET_MS: u64 = 1200;
 fn init_env() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        // SAFETY: set before any harness runs in this test process; all
-        // tests in this binary share the one value.
         unsafe { std::env::set_var("ZERON_ACP_QUIET_SETTLE_MS", QUIET_MS.to_string()) };
     });
 }
@@ -52,11 +47,15 @@ fn request(prompt: &str) -> RunRequest {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         worktree: None,
         resume: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 
@@ -129,9 +128,6 @@ async fn delayed_turn(scenario: &str) {
     let (controls, steer, token) = controls();
     let mut stream = harness.run(request(scenario), controls).await.unwrap();
     let mut early = Vec::new();
-    // Observe the scenario before steering. Grok re-sends a prompt cancelled
-    // before any progress, so queuing immediately after run() races that path
-    // instead of exercising the intended text/tool/usage/reasoning state.
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let event = stream
@@ -159,7 +155,6 @@ async fn delayed_turn(scenario: &str) {
     })
     .await
     .expect("scenario must start before steering");
-    // Queue multiple follow-ups while the first prompt remains outstanding.
     steer
         .send(SteerMessage {
             message_id: None,
@@ -198,21 +193,16 @@ async fn delayed_turn(scenario: &str) {
             .any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "second\n\nthird"))
     };
     if scenario == "open-tool" {
-        // A running tool is never preempted: the prompt keeps its outcome,
-        // then both steers continue together as the next prompt.
         assert!(finished(&first), "premature Done: {first:?}");
         let next = collect_until_done(&mut stream).await;
         assert_done(&next, DoneStatus::Completed);
         assert_eq!(steered(&next), 2, "{next:?}");
         assert!(together(&next), "{next:?}");
     } else {
-        // Silence is not completion, but steers preempt the generation
-        // immediately and continue the same run together — one Done.
         assert!(!finished(&first), "steers must preempt: {first:?}");
         assert_eq!(steered(&first), 2, "{first:?}");
         assert!(together(&first), "{first:?}");
     }
-    // A fresh user message after completion also reuses the same session.
     steer
         .send(SteerMessage {
             message_id: None,

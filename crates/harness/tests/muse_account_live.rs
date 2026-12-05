@@ -1,6 +1,3 @@
-//! Against a real `muse` (opt-in): `MUSE_LIVE_BIN=/path/to/muse cargo test
-//! -p zeron-harness --test muse_account_live -- --ignored --nocapture`.
-//! Uses a throwaway, file-backed config root: never the user's own login.
 use std::collections::BTreeMap;
 use zeron_harness::muse::account;
 
@@ -39,12 +36,9 @@ async fn a_fresh_root_is_signed_out_and_a_device_login_hands_back_its_code() {
     assert!(login.verification_url.starts_with("https://"));
     assert!(!login.user_code.is_empty());
     drop(login);
-    // Nothing was stored for an unapproved login.
     assert!(!root.path().join("muse/auth.json").exists());
 }
 
-/// Signs in for real (approve the printed code within 15 min), runs a real
-/// turn on that account and steers a second one mid-flight, then signs out.
 #[tokio::test]
 #[ignore]
 async fn an_approved_device_login_runs_real_turns_and_signs_out() {
@@ -82,12 +76,16 @@ async fn an_approved_device_login_runs_real_turns_and_signs_out() {
         auto_approve: false,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         resume: None,
         attachments: vec![],
         worktree: None,
         mcp: None,
         env: env.clone(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     let (steer, steering) = tokio::sync::mpsc::channel(8);
     let controls = RunControls {
@@ -125,7 +123,6 @@ async fn an_approved_device_login_runs_real_turns_and_signs_out() {
                 if turns == 1 {
                     assert!(text.to_lowercase().contains("pong"), "{text}");
                     text.clear();
-                    // The next prompt starts a turn; a second one lands in it.
                     steer
                         .send(SteerMessage::text(
                             "Count from 1 to 40, one number per line, slowly.",
@@ -152,10 +149,6 @@ async fn an_approved_device_login_runs_real_turns_and_signs_out() {
     assert!(!out.signed_in());
 }
 
-/// One real turn on an account that is already signed in (a Zeron-kept
-/// root: `MUSE_LIVE_ROOT=<agent-accounts/muse-homes/<slot>/config>`), with the
-/// session opted into Muse's experimental surface: the turn completes and
-/// the subscription's usage arrives as `PlanUsage`.
 #[tokio::test]
 #[ignore]
 async fn a_real_turn_reports_the_subscriptions_usage() {
@@ -200,12 +193,16 @@ async fn a_real_turn_reports_the_subscriptions_usage() {
         auto_approve: false,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         resume: None,
         attachments: vec![],
         worktree: None,
         mcp: None,
         env,
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     let mut stream = MuseHarness::new()
         .with_executable(std::path::PathBuf::from(bin))

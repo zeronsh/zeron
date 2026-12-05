@@ -1,21 +1,3 @@
--- A window's title bar over its sidebar: the window's buttons, the
--- sidebar's toggle, back and forward, at Zeron's exact places (crates/ui/
--- src/shell.rs: `titlebar_cluster_start`, `TITLEBAR_*`; lib.rs: the
--- window's `traffic_light_position`), so a sidebar under it in a real window
--- lines up with the system's buttons.
---
--- Open, they sit flat on the sidebar's top. Collapsed, the sidebar no
--- longer runs under them: they stand over the page (its wallpaper, its
--- art), so an island of glass gathers behind them, as Zeron's does
--- (`titlebar_island_vertical_geometry`: growing from 28 to 32 points about
--- the controls' middle). They never move; only the island comes and goes.
---
--- `TitleBar { collapsed = state, on_back = …, can_forward = … }` (placed
--- over the window's top, the window's width). `lights = true` draws the
--- window's buttons too (a preview has no real ones). `actions`: the page's
--- own controls at the bar's other end (a files pane's toggle), on the same
--- line, at the same size (`TitleBar.control`).
-
 local Icon = require("@self/icon")
 local SidebarIcon = require("@self/sidebar_icon")
 local island = require("@self/island")
@@ -23,69 +5,175 @@ local IconButton = require("@self/icon_button").IconButton
 local motion = require("@self/motion")
 local locale = require("@self/locale")
 
--- (Read-only: a call through the module's `__call` checks its table
--- exactly otherwise.)
 export type Props = {
 	read collapsed: State<boolean>,
-	-- Its sidebar toggle pressed: the caller's (a sidebar hidden for room
-	-- comes back rather than closing). Else it flips `collapsed`.
 	read on_toggle: (() -> ())?,
 	read can_back: (() -> boolean)?,
 	read can_forward: (() -> boolean)?,
 	read on_back: (() -> ())?,
 	read on_forward: (() -> ())?,
 	read lights: boolean?,
-	-- When the island shows: Zeron's shows only while the controls stand
-	-- over artwork (the sidebar collapsed, on a new session's canvas, a
-	-- wallpaper set). By default, whenever the sidebar is collapsed.
 	read island: (() -> boolean)?,
-	-- At the bar's right end, centred on its line: the page's controls.
 	read actions: Node?,
-	-- Whether they stand over artwork (a new chat's wallpaper): then, while
-	-- they hold anything, an island of glass gathers behind them, as behind
-	-- the controls at its left, so they read on any picture.
 	read actions_island: (() -> boolean)?,
-	-- Where the actions' width is kept (a named state of the caller's, so it
-	-- outlives a reload of the scripts); its own otherwise.
+	read caption_over_art: boolean?,
 	read actions_width: State<number>?,
 }
 
--- Zeron's metrics. The bar: 38 tall, its row padded 4 at the top, so its
--- controls centre 21 down.
 local H, TOP_PAD = 38, 4
 local MIDDLE = (H + TOP_PAD) / 2
--- macOS's buttons, as macOS 26 draws them (measured off Zeron's window): 14
--- across, 23 apart, the first centred 21 in, so 21, 44 and 67.
 local LIGHT, LIGHT_FIRST, LIGHT_PITCH = 14, 21, 23
--- The toggle: 88 in (Zeron's `titlebar_cluster_start`). The controls, their
--- gaps and the island round them are the theme's island (`zeron.island`),
--- read as the bar is built; its row runs 10 past its last control (Zeron's
--- `TITLEBAR_CLUSTER_PAD`).
 local TOGGLE_IN, ROW_PAD = 88, 10
+local LIGHTS_GAP, FULL_SCREEN_IN = 16, 12
+local FULL_SCREEN_SLIDE = { duration = 200, ease = "cubicBezier(0, 0, 0.58, 1)" }
 
--- How far in from the window's right edge the window's own buttons reach:
--- Windows' caption buttons, and on Linux the buttons zgx draws where the
--- desktop's `button-layout` asks (GNOME's `appmenu:close`, close at the
--- right). 0 where they stand at the left (macOS's traffic lights, which
--- TOGGLE_IN already clears), are not reported, or there are none. A plugin
--- reads no `ui.window.controls`: 0.
-local function window_buttons_right(): number
-	local window = ui.window :: any
-	local area_state, controls_state = window.titlebar_area, window.controls
-	if area_state == nil or controls_state == nil then
-		return 0
+local function window_state(name: string): State<any>?
+	local window = (ui :: any).window
+	return if window then window[name] else nil
+end
+local function read(state: State<any>?, tracked: boolean): any
+	if state == nil then
+		return nil
 	end
-	local area, buttons = area_state:get(), controls_state:get()
-	if area and buttons and buttons.x >= area.x + area.width then
-		return buttons.width
-	end
-	return 0
+	return if tracked then state:get() else state:peek()
 end
 
--- A bar control: the design system's icon button at the island's size,
--- a quiet glyph, a wash under the pointer; when it can't (nothing to go
--- back or forward to), muted and still. Its tooltip hangs below it: above
--- is the window's edge.
+local function on_macos(): boolean
+	return locale.platform() == "macos"
+end
+local function on_windows(): boolean
+	return locale.platform() == "windows"
+end
+
+local function full_screen(): boolean
+	return read(window_state("full_screen"), true) == true
+end
+
+type Side = "left" | "right"
+local function window_buttons(tracked: boolean?): (Side?, any)
+	local area = read(window_state("titlebar_area"), tracked ~= false)
+	local buttons = read(window_state("controls"), tracked ~= false)
+	if not area or not buttons then
+		return nil, nil
+	end
+	return if buttons.x >= area.x + area.width then "right" else "left", buttons
+end
+
+local function toggle_in(full: boolean, tracked: boolean?): number
+	if not on_macos() then
+		local side, buttons = window_buttons(tracked)
+		if side == "right" then
+			return ROW_PAD
+		elseif side == "left" then
+			return math.max(TOGGLE_IN, buttons.x + buttons.width)
+		end
+		return TOGGLE_IN
+	end
+	if full then
+		return FULL_SCREEN_IN
+	end
+	local lights = read(window_state("controls"), tracked ~= false)
+	return if lights then lights.x + lights.width + LIGHTS_GAP else TOGGLE_IN
+end
+
+local function controls_tail(start: number): number
+	return if not on_macos() and start == ROW_PAD then ROW_PAD - island.metrics().inset else ROW_PAD
+end
+local function controls_w(start: number): number
+	local m = island.metrics()
+	return m.control + m.group + m.control + m.gap + m.control + controls_tail(start)
+end
+
+local function full_screen_now(): boolean
+	return read(window_state("full_screen"), false) == true
+end
+
+local function follow(target: any, at: { [string]: (full: boolean) -> number }, settle: { duration: number, ease: string }?)
+	local moving = window_state("full_screen_transition")
+	local last: { [string]: number }? = nil
+	local held = false
+	local function go(to: { [string]: number }, timing: { duration: number, ease: string }?)
+		local from = last :: { [string]: number }
+		last = to
+		if timing == nil or motion.reduced_now() then
+			anime.utils.set(target, to :: any)
+			return
+		end
+		local params: { [string]: any } = { duration = timing.duration, ease = timing.ease }
+		for prop, v in to do
+			params[prop] = { from[prop], v }
+		end
+		anime.animate(target, params :: any)
+	end
+	ui.effect(function()
+		local full = full_screen()
+		local now: { [string]: number } = {}
+		for prop, f in at do
+			now[prop] = f(full)
+		end
+		if last == nil then
+			last = now
+			return
+		end
+		if read(moving, true) ~= nil then
+			held = true
+			return
+		end
+		local changed = false
+		for prop, v in now do
+			if (last :: any)[prop] ~= v then
+				changed = true
+			end
+		end
+		if not changed then
+			return
+		end
+		if held then
+			ui.after(0.05, function()
+				held = false
+				go(now, FULL_SCREEN_SLIDE)
+			end)
+			return
+		end
+		go(now, settle)
+	end)
+end
+
+local function window_buttons_right(): number
+	local side, buttons = window_buttons()
+	return if side == "right" then buttons.width else 0
+end
+
+local CAPTION_GLYPH, CONTROL_INK = 10, 12
+
+local function actions_right(): number
+	local side, buttons = window_buttons()
+	if side == "right" and buttons.height >= H and not on_windows() then
+		return buttons.width + ROW_PAD
+	end
+	if side == "right" then
+		local pitch = buttons.width / 3
+		local ink_gap = pitch - CAPTION_GLYPH
+		local into_caption = (pitch - CAPTION_GLYPH) / 2
+		local into_control = (island.metrics().control - CONTROL_INK) / 2
+		return buttons.width + ink_gap - into_caption - into_control
+	end
+	return ROW_PAD
+end
+
+local LIGHTS_LINE = 20
+local function middle(tracked: boolean?): number
+	local side, buttons = window_buttons(tracked)
+	if side == "right" and buttons.height < H then
+		return math.max(buttons.y + buttons.height / 2, island.thickness() / 2)
+	end
+	if on_macos() then
+		return if side == "left" then buttons.y + buttons.height / 2 else LIGHTS_LINE
+	end
+	return MIDDLE
+end
+
+local ARROW = 21
 local function control(label: Label, glyph: Node, enabled: (() -> boolean)?, on_click: (() -> ())?): Node
 	local function able(): boolean
 		return enabled == nil or enabled()
@@ -95,6 +183,7 @@ local function control(label: Label, glyph: Node, enabled: (() -> boolean)?, on_
 		label = label,
 		w = size,
 		h = size,
+		tone = "bar",
 		tooltip_side = "bottom",
 		disabled = function(): boolean
 			return not able()
@@ -111,11 +200,11 @@ end
 local TitleBar = ui.component(function(props: Props): Node
 	local m = island.metrics()
 	local CONTROL, GROUP_GAP, CONTROL_GAP = m.control, m.group, m.gap
-	-- The island: from the window's inset to the control row's end; as tall
-	-- as an island (a control and its padding), a padding's worth less as it
-	-- comes (Zeron's 28 to 32).
 	local ISLAND_LEFT = m.inset
-	local ISLAND_RIGHT = TOGGLE_IN + CONTROL + GROUP_GAP + CONTROL + CONTROL_GAP + CONTROL + ROW_PAD
+	local function island_w(full: boolean, tracked: boolean?): number
+		local start = toggle_in(full, tracked)
+		return start + controls_w(start) - ISLAND_LEFT
+	end
 	local ISLAND_TO = island.thickness()
 	local ISLAND_FROM = ISLAND_TO - m.pad
 	local collapsed = props.collapsed
@@ -125,7 +214,6 @@ local TitleBar = ui.component(function(props: Props): Node
 	local here = ui.computed(function(): number
 		return if shown() then 1 else 0
 	end)
-	-- (Moves land at once with motion reduced: ds/motion.)
 	local island_h = motion.tween(ui.computed(function(): number
 		return if shown() then ISLAND_TO else ISLAND_FROM
 	end), motion.sidebar)
@@ -148,48 +236,52 @@ local TitleBar = ui.component(function(props: Props): Node
 	end
 	local bar: { [any]: any } = {
 		w_full = true,
-		-- (A strip of no height its controls hang from, each placed on the
-		-- bar's line: a box the bar's size, even one passing the pointer
-		-- through, stands in front of what's under it for the pointer's
-		-- cursor, and the panel's tabs, a split pane's ×, the top of a
-		-- resize edge showed none of theirs. The bar's room is `H`.)
 		h = 0,
 		overflow = "visible",
 		relative = true,
-		-- The bar lets the pointer through to what is under it, but for its
-		-- controls.
 		pointer_events = "none",
-		-- The island: glass behind the buttons and controls as the sidebar
-		-- goes, centred on them as it grows; gone as it comes back.
 	}
+	local island_ref = ui.ref()
 	local left_island: ContainerProps = {
+		id = "titlebar-island",
+		ref = island_ref,
 		absolute = true,
 		left = ISLAND_LEFT,
-		w = ISLAND_RIGHT - ISLAND_LEFT,
+		w = island_w(full_screen_now(), false),
 		top = motion.tween(ui.computed(function(): number
-			return MIDDLE - (if shown() then ISLAND_TO else ISLAND_FROM) / 2
+			return middle() - (if shown() then ISLAND_TO else ISLAND_FROM) / 2
 		end), motion.sidebar),
 		h = island_h,
 		opacity = ui.tween(here, { duration = 220, ease = "out(3)" }),
 	}
 	island.glass(left_island)
 	table.insert(bar, ui.div(left_island))
-	-- (Appended, not unpacked mid-table: Luau would keep only the first.)
 	for _, light in lights do
 		table.insert(bar, light)
 	end
-	-- (Its own controls first, then the page's: Tab reads the bar left to
-	-- right.)
+	local row_ref = ui.ref()
+	follow(row_ref, {
+		left = function(full: boolean): number
+			return toggle_in(full)
+		end,
+		top = function(): number
+			return middle() - CONTROL / 2
+		end,
+	})
+	follow(island_ref, {
+		w = function(full: boolean): number
+			return island_w(full)
+		end,
+	})
 	table.insert(
 		bar,
 		ui.row {
+			ref = row_ref,
 			absolute = true,
-			left = TOGGLE_IN,
-			top = MIDDLE - CONTROL / 2,
+			left = toggle_in(full_screen_now(), false),
+			top = middle(false) - CONTROL / 2,
 			items = "center",
 			pointer_events = "auto",
-			-- (Between its controls, the bar is still the window's to move:
-			-- they keep their presses, the gaps between them move it.)
 			window_drag = true,
 			control(
 				locale.t("ds.title_bar.toggle_sidebar"),
@@ -198,6 +290,7 @@ local TitleBar = ui.component(function(props: Props): Node
 						return not collapsed:get()
 					end) :: any,
 					size = 16,
+					ink = "$zeron.bar.ink",
 				},
 				nil,
 				function()
@@ -209,20 +302,13 @@ local TitleBar = ui.component(function(props: Props): Node
 				end
 			),
 			ui.div { w = GROUP_GAP, shrink = 0 },
-			control(locale.t("common.back"), Icon { name = "arrow-left", size = 16 }, props.can_back, props.on_back),
+			control(locale.t("common.back"), Icon { name = "arrow-left", size = ARROW, glyph_stroke = true }, props.can_back, props.on_back),
 			ui.div { w = CONTROL_GAP, shrink = 0 },
-			control(locale.t("ds.title_bar.forward"), Icon { name = "arrow-right", size = 16 }, props.can_forward, props.on_forward),
+			control(locale.t("ds.title_bar.forward"), Icon { name = "arrow-right", size = ARROW, glyph_stroke = true }, props.can_forward, props.on_forward),
 		}
 	)
 	if props.actions then
-		-- Over artwork, its island: the left island's glass and height,
-		-- round the row as far as the row stands in from the window's edge
-		-- (the island's inset from it, as at the left), there while the row
-		-- holds anything.
 		local row_ref = ui.ref()
-		-- (Its last width, kept across a reload when the caller keeps it: the
-		-- row is 0 wide until laid out again, and the island would fade in
-		-- anew.)
 		local kept_w = props.actions_width or ui.use_state(0)
 		local function row_w(): number
 			return row_ref.width or kept_w:get()
@@ -230,32 +316,51 @@ local TitleBar = ui.component(function(props: Props): Node
 		local function holds(): boolean
 			return row_w() > 1
 		end
+		local function caption(): any
+			local at, buttons = window_buttons()
+			return if at == "right" then buttons else nil
+		end
 		local on_art = ui.computed(function(): number
-			return if props.actions_island and props.actions_island() and holds() then 1 else 0
+			return if props.actions_island and props.actions_island() and (holds() or (props.caption_over_art == true and caption() ~= nil)) then 1 else 0
 		end)
 		local side = ROW_PAD - m.inset
+		local function hung(): any
+			return if caption() ~= nil then 0 else "$zeron.island.radius"
+		end
 		local actions_island: ContainerProps = {
 			id = "titlebar-actions-island",
 			absolute = true,
 			right = function(): number
-				return m.inset + window_buttons_right()
+				return if caption() ~= nil then 0 else m.inset
 			end,
 			w = function(): number
+				if caption() ~= nil then
+					return if holds() then actions_right() + row_w() + side else caption().width
+				end
 				return row_w() + side * 2
 			end,
 			top = motion.tween(ui.computed(function(): number
-				return MIDDLE - (if on_art:get() == 1 then ISLAND_TO else ISLAND_FROM) / 2
+				local buttons = caption()
+				if buttons then
+					return buttons.y
+				end
+				return middle() - (if on_art:get() == 1 then ISLAND_TO else ISLAND_FROM) / 2
 			end), { duration = 260, ease = "out(3)" }),
 			h = motion.tween(ui.computed(function(): number
+				local buttons = caption()
+				if buttons then
+					return buttons.height
+				end
 				return if on_art:get() == 1 then ISLAND_TO else ISLAND_FROM
 			end), { duration = 260, ease = "out(3)" }),
 			opacity = ui.tween(on_art, { duration = 220, ease = "out(3)" }),
 		}
 		island.glass(actions_island)
+		actions_island.rounded_tl = hung
+		actions_island.rounded_tr = hung
+		actions_island.rounded_br = hung
+		actions_island.rounded_bl = "$zeron.island.radius"
 		table.insert(bar, ui.div(actions_island))
-		-- The page's controls, as far in from the right as the row runs past
-		-- its last control at the left, and clear of the window's own
-		-- buttons where they stand at the right.
 		table.insert(
 			bar,
 			ui.row {
@@ -266,15 +371,14 @@ local TitleBar = ui.component(function(props: Props): Node
 					end
 				end,
 				absolute = true,
-				right = function(): number
-					return ROW_PAD + window_buttons_right()
+				right = actions_right,
+				top = function(): number
+					return middle() - CONTROL / 2
 				end,
-				top = MIDDLE - CONTROL / 2,
 				h = CONTROL,
 				items = "center",
 				gap = ui.raw(CONTROL_GAP, "the island's gap between its controls, counted in its width"),
 				pointer_events = "auto",
-				-- (Between its controls, the bar is still the window's to move.)
 				window_drag = true,
 				props.actions,
 			}
@@ -283,16 +387,26 @@ local TitleBar = ui.component(function(props: Props): Node
 	return ui.div(bar)
 end)
 
--- A control for the bar's `actions`: its size, a quiet glyph, its tooltip
--- below (`enabled`, `on_click` as the bar's own).
--- Where the bar's controls end, from the window's left (its island's
--- right edge): what lies on the title line beside them starts past it.
-local function controls_end(): number
-	local m = island.metrics()
-	return TOGGLE_IN + m.control + m.group + m.control + m.gap + m.control + ROW_PAD
+local function controls_end(full: boolean?, tracked: boolean?): number
+	local at = if full == nil then (if tracked == false then full_screen_now() else full_screen()) else full
+	local start = toggle_in(at, tracked ~= false)
+	return start + controls_w(start)
+end
+local function last_control_end(): number
+	local start = toggle_in(full_screen(), true)
+	return start + controls_w(start) - controls_tail(start)
 end
 
-local M = setmetatable({ control = control, controls_end = controls_end, window_buttons_right = window_buttons_right }, {
+local M = setmetatable({
+	control = control,
+	controls_end = controls_end,
+	last_control_end = last_control_end,
+	window_buttons_right = window_buttons_right,
+	actions_right = actions_right,
+	middle = middle,
+	follow = follow,
+	full_screen_now = full_screen_now,
+}, {
 	__call = function(_, props: Props): Node
 		return TitleBar(props)
 	end,

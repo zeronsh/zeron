@@ -1,14 +1,3 @@
-//! HostRelay + ClientLink end-to-end over an in-memory fake device room.
-//!
-//! The fake implements the `DeviceRoom` DO's relay semantics (edge/src/device-room.ts):
-//! route client frames to the single host socket with `from` stamped; route host frames
-//! by `to` (bounce `client_gone` when the target left); host supersede (a new host join
-//! closes the predecessor); `client_closed` on client disconnect; `host_closed` broadcast
-//! on host disconnect; `host_offline` bounce when a client sends with no host; nudge
-//! frames delivered to the host.
-
-// tungstenite's `accept_hdr_async` callback signature fixes the Err type as a full
-// `Response` — its size is not ours to shrink.
 #![allow(clippy::result_large_err)]
 
 use std::collections::HashMap;
@@ -34,10 +23,6 @@ use zeron_rpc::{
     device_room_ws_url, encode_device_frame, methods,
 };
 
-// ---------------------------------------------------------------------------
-// Fake relay (the DO semantics, in-memory)
-// ---------------------------------------------------------------------------
-
 enum Out {
     Frame(Vec<u8>),
     Close,
@@ -48,9 +33,8 @@ struct RelayState {
     nudge_acks: Vec<serde_json::Value>,
     host: Option<mpsc::UnboundedSender<Out>>,
     clients: HashMap<String, mpsc::UnboundedSender<Out>>,
-    /// Zombie-path simulation: the host stays "connected" (no bounce) but
-    /// client→host frames vanish — the 2026-08-19 dead edge↔host leg.
     blackhole_host_bound: bool,
+    largest_host_message: usize,
 }
 
 struct FakeRelay {
@@ -94,13 +78,10 @@ impl FakeRelay {
         wait_until(|| self.host_connected()).await;
     }
 
-    /// Swallow client→host frames while keeping the host registered — the
-    /// zombie relay path (client↔edge healthy, edge↔host dead).
     fn set_blackhole_host_bound(&self, on: bool) {
         self.state.lock().expect("lock").blackhole_host_bound = on;
     }
 
-    /// Deliver a nudge frame to the connected host (the DO's /nudge live path).
     fn nudge(&self, chat_id: &str) {
         self.nudge_receipt(chat_id, None);
     }
@@ -127,13 +108,21 @@ fn relay_error(code: &str) -> Vec<u8> {
 
 async fn handle_socket(stream: tokio::net::TcpStream, state: Arc<Mutex<RelayState>>) {
     let mut uri = String::new();
-    let ws =
-        match tokio_tungstenite::accept_hdr_async(stream, |req: &WsRequest, res: WsResponse| {
+    let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+        max_message_size: Some(1 << 30),
+        max_frame_size: Some(1 << 30),
+        ..Default::default()
+    };
+    let ws = match tokio_tungstenite::accept_hdr_async_with_config(
+        stream,
+        |req: &WsRequest, res: WsResponse| {
             uri = req.uri().to_string();
             Ok(res)
-        })
-        .await
-        {
+        },
+        Some(config),
+    )
+    .await
+    {
             Ok(ws) => ws,
             Err(_) => return,
         };
@@ -156,7 +145,6 @@ async fn handle_socket(stream: tokio::net::TcpStream, state: Arc<Mutex<RelayStat
     {
         let mut st = state.lock().expect("lock");
         if is_host {
-            // One live host socket: close any predecessor (backend restart / supersede).
             if let Some(old) = st.host.take() {
                 let _ = old.send(Out::Close);
             }
@@ -192,9 +180,12 @@ async fn handle_socket(stream: tokio::net::TcpStream, state: Arc<Mutex<RelayStat
             break;
         };
         let mut st = state.lock().expect("lock");
+        if is_host {
+            st.largest_host_message = st.largest_host_message.max(bytes.len());
+        }
         if !is_host {
             if st.blackhole_host_bound {
-                continue; // zombie path: frame vanishes, no bounce
+                continue;
             }
             match &st.host {
                 Some(host) => {
@@ -218,7 +209,6 @@ async fn handle_socket(stream: tokio::net::TcpStream, state: Arc<Mutex<RelayStat
                 .push(serde_json::from_slice(&payload).unwrap());
             continue;
         }
-        // Host frame: route by `to`.
         let Some(to) = header.to else { continue };
         match st.clients.get(&to) {
             Some(client) => {
@@ -236,7 +226,6 @@ async fn handle_socket(stream: tokio::net::TcpStream, state: Arc<Mutex<RelayStat
         }
     }
 
-    // Disconnect bookkeeping (mirrors DeviceRoom.webSocketClose).
     {
         let mut st = state.lock().expect("lock");
         if is_host {
@@ -262,10 +251,6 @@ async fn handle_socket(stream: tokio::net::TcpStream, state: Arc<Mutex<RelayStat
     }
     writer.abort();
 }
-
-// ---------------------------------------------------------------------------
-// Test service + helpers
-// ---------------------------------------------------------------------------
 
 struct TestService {
     label: String,
@@ -297,6 +282,10 @@ impl RpcService for TestService {
             "Echo" => Ok(RpcReply::Value(
                 serde_json::json!({ "host": self.label, "params": params }),
             )),
+            "Big" => {
+                let bytes = params.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                Ok(RpcReply::Value(serde_json::json!("é".repeat(bytes / 2))))
+            }
             "Count" => {
                 let n = params.get("n").and_then(|v| v.as_u64()).unwrap_or(0);
                 Ok(RpcReply::Stream(
@@ -405,16 +394,11 @@ impl TokenSource for RecoveringToken {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn token_recovery_wakes_a_signed_out_host_relay_immediately() {
     let relay = FakeRelay::start().await;
     let token = Arc::new(RecoveringToken::new(None));
     let mut config = HostRelayConfig::new(relay.edge_url(), "dev-a", token.clone());
-    // Without the token signal this test would remain asleep for two minutes.
     config.retry = Duration::from_secs(120);
     let _host = HostRelay::spawn(config, TestService::new("host-a"), noop_nudge());
     tokio::task::yield_now().await;
@@ -430,7 +414,6 @@ async fn sign_out_closes_a_live_host_relay_immediately() {
     let relay = FakeRelay::start().await;
     let token = Arc::new(RecoveringToken::new(Some("test-user")));
     let mut config = HostRelayConfig::new(relay.edge_url(), "dev-a", token.clone());
-    // A sign-out signal must close the authenticated socket, not wait for retry.
     config.retry = Duration::from_secs(120);
     let _host = HostRelay::spawn(config, TestService::new("host-a"), noop_nudge());
     relay.wait_host_connected().await;
@@ -559,7 +542,6 @@ async fn relay_serves_multiple_clients_end_to_end() {
     assert_eq!(echoed["host"], "host-a");
     assert_eq!(echoed["params"]["who"], "a");
 
-    // Streaming through the relay: items arrive in order, stream terminates.
     let mut items = b
         .subscribe("Count", serde_json::json!({ "n": 3 }))
         .await
@@ -577,7 +559,6 @@ async fn relay_serves_multiple_clients_end_to_end() {
         ]
     );
 
-    // Concurrent calls from the same cached link multiplex fine.
     let (x, y) = tokio::join!(
         a.call("Echo", serde_json::json!(1)),
         a.call("Echo", serde_json::json!(2))
@@ -603,8 +584,6 @@ async fn client_disconnect_tears_down_virtual_conn() {
         .expect("subscribe");
     wait_until(|| active.load(Ordering::SeqCst) == 1).await;
 
-    // Dropping the link closes the relay socket → the DO tells the host client_closed →
-    // the host drops the virtual conn, aborting the client's server-side streams.
     drop(link);
     wait_until(|| active.load(Ordering::SeqCst) == 0).await;
 }
@@ -614,8 +593,6 @@ async fn host_offline_fails_fast_and_cools_down() {
     let relay = FakeRelay::start().await;
     let links = cache(&relay.edge_url());
 
-    // No host connected: the readiness probe is bounced with host_offline → link-down →
-    // the dial fails quickly instead of hanging.
     let Err(err) = links.client("dev-a").await else {
         panic!("dial must fail with no host")
     };
@@ -625,13 +602,11 @@ async fn host_offline_fails_fast_and_cools_down() {
         "expected readiness failure, got: {message}"
     );
 
-    // Immediately after, the cooldown makes callers fail fast without redialing.
     let Err(err) = links.client("dev-a").await else {
         panic!("must fail fast while cooling")
     };
     assert!(err.to_string().contains("backing off"), "got: {err}");
 
-    // After the cooldown a host is up — dial succeeds and clears the slate.
     let service = TestService::new("host-a");
     let _host = HostRelay::spawn(relay_config(&relay.edge_url(), 100), service, noop_nudge());
     relay.wait_host_connected().await;
@@ -646,29 +621,22 @@ async fn host_offline_fails_fast_and_cools_down() {
     );
 }
 
-/// The data-driven cooldown reset (fresh workspace presence → peer is alive):
-/// with a long backoff engaged, `reset_cooldown` lets the next call dial
-/// immediately instead of waiting the window out.
 #[tokio::test]
 async fn presence_reset_clears_cooldown_immediately() {
     let relay = FakeRelay::start().await;
     let mut config =
         LinkCacheConfig::new(relay.edge_url(), Arc::new(StaticToken("test-user".into())));
-    // Long enough that only a reset (never elapsed time) can explain success.
     config.cooldown_base = Duration::from_secs(120);
     config.cooldown_max = Duration::from_secs(120);
     config.probe_timeout = Duration::from_millis(1_500);
     let links = LinkCache::new(config);
 
-    // No host: the dial fails and the two-minute cooldown engages.
     assert!(links.client("dev-a").await.is_err(), "no host: dial fails");
     let Err(err) = links.client("dev-a").await else {
         panic!("must fail fast while cooling")
     };
     assert!(err.to_string().contains("backing off"), "got: {err}");
 
-    // Host comes up and its presence heartbeat clears the backoff — the next
-    // call dials immediately.
     let service = TestService::new("host-a");
     let _host = HostRelay::spawn(relay_config(&relay.edge_url(), 100), service, noop_nudge());
     relay.wait_host_connected().await;
@@ -694,15 +662,10 @@ async fn host_supersede_drops_old_links_and_recovers() {
     let client = links.client("dev-a").await.expect("dials");
     assert!(client.call("Echo", serde_json::json!({})).await.is_ok());
 
-    // A rogue host joins: the relay closes the HostRelay's socket (supersede) and, when
-    // the rogue's socket later closes, clients see host_closed. The HostRelay backs off
-    // and reclaims the room; old links are down and the cache re-dials.
     let rogue_url = device_room_ws_url(&relay.edge_url(), "dev-a", "host", None, "t");
     let (rogue_ws, _) = tokio_tungstenite::connect_async(&rogue_url)
         .await
         .expect("rogue joins");
-    // Wait for the supersede to land, then let the rogue die: the HostRelay's reconnect
-    // supersedes it right back (proved by its socket closing).
     let (_, mut rogue_stream) = rogue_ws.split();
     loop {
         match rogue_stream.next().await {
@@ -712,7 +675,6 @@ async fn host_supersede_drops_old_links_and_recovers() {
     }
     relay.wait_host_connected().await;
 
-    // The pre-supersede link died; in-flight/new calls on it fail rather than hang.
     let err = client
         .call("Echo", serde_json::json!({}))
         .await
@@ -722,8 +684,6 @@ async fn host_supersede_drops_old_links_and_recovers() {
         "got: {err}"
     );
 
-    // The cache notices the dead link and re-dials the reclaimed host (allowing for a
-    // cooldown window if a re-dial raced the reclaim).
     let recovered = loop {
         match links.client("dev-a").await {
             Ok(c) => break c,
@@ -754,9 +714,6 @@ async fn nudges_reach_the_host_callback() {
     assert_eq!(got, "chat-42");
 }
 
-/// Live-edge variant: run the same host+client path through a real DeviceRoom DO.
-/// `ZERON_EDGE_WS=http://127.0.0.1:26640 cargo test -p zeron-rpc -- --ignored live_edge`
-/// (dev-mode edge; ZERON_EDGE_TOKEN defaults to a fixed dev user id).
 #[tokio::test]
 #[ignore = "needs a running edge (set ZERON_EDGE_WS)"]
 async fn live_edge_relay_round_trip() {
@@ -779,7 +736,6 @@ async fn live_edge_relay_round_trip() {
     cache_config.probe_timeout = Duration::from_secs(5);
     let links = LinkCache::new(cache_config);
 
-    // The host claims the room asynchronously; retry the dial until it answers.
     let client = loop {
         match links.client(&device_id).await {
             Ok(client) => break client,
@@ -799,11 +755,6 @@ async fn live_edge_relay_round_trip() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn zombie_relay_path_trips_the_echo_deadline() {
-    // 2026-08-19 incident shape: the client↔edge leg stays healthy (pongs
-    // flow), the edge↔host leg is dead — the link used to sit "open" for
-    // minutes, retrying frames into the void, until an unrelated host-session
-    // cycle exposed it. The app-level echo must rule the link dead within its
-    // deadline instead.
     zeron_rpc::device_room::set_client_liveness_for_tests(
         Duration::from_millis(100),
         Duration::from_millis(600),
@@ -815,7 +766,6 @@ async fn zombie_relay_path_trips_the_echo_deadline() {
 
     let url = device_room_ws_url(&relay.edge_url(), "dev-a", "client", Some("c-echo"), "tok");
     let link = DeviceLink::connect(&url).await.expect("client link dials");
-    // Healthy phase: echoes flow, the deadline never trips.
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(!link.is_closed(), "echoing link must stay open");
 
@@ -826,7 +776,6 @@ async fn zombie_relay_path_trips_the_echo_deadline() {
         Some("host echo silent"),
         "the zombie path must be ruled dead by the echo deadline"
     );
-    // Restore the production clocks for the rest of the process's tests.
     zeron_rpc::device_room::set_client_liveness_for_tests(Duration::ZERO, Duration::ZERO);
 }
 
@@ -864,4 +813,158 @@ async fn nudge_ack_requires_durable_acceptance_and_echoes_the_exact_token() {
         relay.state.lock().unwrap().nudge_acks[0],
         serde_json::json!({"chatId":"chat","token":"receipt-v2"})
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_huge_reply_crosses_the_relay_in_pieces() {
+    let relay = FakeRelay::start().await;
+    let _host = HostRelay::spawn(
+        relay_config(&relay.edge_url(), 100),
+        TestService::new("host"),
+        noop_nudge(),
+    );
+    relay.wait_host_connected().await;
+    let links = cache(&relay.edge_url());
+    let client = links.client("dev-a").await.expect("dial");
+
+    let bytes = 40usize << 20;
+    let reply = client
+        .call("Big", serde_json::json!({ "bytes": bytes }))
+        .await
+        .expect("the whole reply arrives");
+    assert_eq!(reply.as_str().unwrap().len(), bytes);
+    let largest = relay.state.lock().unwrap().largest_host_message;
+    assert!(
+        largest <= 1 << 20,
+        "a {largest}-byte message reached the relay"
+    );
+
+    let echoed = client
+        .call("Echo", serde_json::json!(1))
+        .await
+        .expect("echo");
+    assert_eq!(echoed["params"], 1);
+}
+
+async fn raw_client(
+    relay: &FakeRelay,
+    conn: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let url = device_room_ws_url(&relay.edge_url(), "dev-a", "client", Some(conn), "t");
+    tokio_tungstenite::connect_async(url)
+        .await
+        .expect("raw dial")
+        .0
+}
+
+async fn raw_call(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    id: u64,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let request = serde_json::json!({ "id": id, "method": method, "params": params });
+    let frame = encode_device_frame(
+        &DeviceFrameHeader::new("rpc", "rpc"),
+        request.to_string().as_bytes(),
+    )
+    .unwrap();
+    ws.send(WsMessage::Binary(frame)).await.unwrap();
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(20), ws.next())
+            .await
+            .expect("a reply in time")
+            .expect("socket open")
+            .expect("frame within this client's caps");
+        let WsMessage::Binary(bytes) = message else {
+            continue;
+        };
+        let (header, payload) = decode_device_frame(&bytes).unwrap();
+        assert_eq!(header.k, "rpc", "this client only understands plain frames");
+        let reply: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        if reply["id"] == id {
+            return reply;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_cant_reassemble_keeps_its_link_when_a_reply_is_too_big() {
+    let relay = FakeRelay::start().await;
+    let _host = HostRelay::spawn(
+        relay_config(&relay.edge_url(), 100),
+        TestService::new("host"),
+        noop_nudge(),
+    );
+    relay.wait_host_connected().await;
+    let mut old = raw_client(&relay, "old-client").await;
+
+    let fits = raw_call(&mut old, 1, "Big", serde_json::json!({ "bytes": 2 << 20 })).await;
+    assert_eq!(fits["ok"].as_str().unwrap().len(), 2 << 20);
+
+    let too_big = raw_call(&mut old, 2, "Big", serde_json::json!({ "bytes": 20 << 20 })).await;
+    assert!(
+        too_big["err"].as_str().unwrap().contains("too large"),
+        "{too_big}"
+    );
+
+    let echoed = raw_call(&mut old, 3, "Echo", serde_json::json!(1)).await;
+    assert_eq!(echoed["ok"]["params"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_big_frame_from_an_older_host_does_not_end_the_link() {
+    let relay = FakeRelay::start().await;
+    let url = device_room_ws_url(&relay.edge_url(), "dev-a", "host", None, "t");
+    let (mut host, _) = tokio_tungstenite::connect_async_with_config(
+        url,
+        Some(tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+            max_frame_size: Some(1 << 30),
+            max_message_size: Some(1 << 30),
+            ..Default::default()
+        }),
+        false,
+    )
+    .await
+    .expect("host dial");
+    relay.wait_host_connected().await;
+    tokio::spawn(async move {
+        while let Some(Ok(message)) = host.next().await {
+            let WsMessage::Binary(bytes) = message else {
+                continue;
+            };
+            let (header, payload) = decode_device_frame(&bytes).unwrap();
+            if header.k != "rpc" {
+                continue;
+            }
+            let request: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            let reply = serde_json::json!({
+                "id": request["id"],
+                "ok": "x".repeat(20 << 20),
+            });
+            let frame = encode_device_frame(
+                &DeviceFrameHeader::new("rpc", "rpc").with_to(header.from.unwrap()),
+                reply.to_string().as_bytes(),
+            )
+            .unwrap();
+            host.send(WsMessage::Binary(frame)).await.unwrap();
+        }
+    });
+    let url = device_room_ws_url(
+        &relay.edge_url(),
+        "dev-a",
+        "client",
+        Some("new-client"),
+        "t",
+    );
+    let link = DeviceLink::connect(&url).await.expect("dial");
+    let reply = link
+        .client()
+        .call("Anything", serde_json::json!({}))
+        .await
+        .expect("the frame arrives");
+    assert_eq!(reply.as_str().unwrap().len(), 20 << 20);
+    assert!(!link.is_closed());
 }

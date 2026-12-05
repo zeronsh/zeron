@@ -1,20 +1,3 @@
--- What the agent asks, in the composer's own pill: a question with options,
--- or an approval. Either takes the place of the cargo strip, over the
--- draft, which becomes the answer ("Type your own answer, or pick an option
--- above"); the pill's controls become the way through (Back, Submit; Deny,
--- Allow). The surface, its corners and the caret stay where they were, so
--- answering reads as writing, not as a dialog.
---
--- A question (Zeron's question panel, crates/ui/src/composer.rs
--- render_question_panel): its header small and tracked, its page among its
--- pages, the question itself, then its options, each with its number: 1 to
--- 9 pick one from the keys. Chosen, an option wears a ring, never a fill.
--- An approval is ours to shape: what it wants to do (a command, in its
--- face), a line on why, and Deny, Allow once, Always allow.
---
---   Question { question = q, chosen = chosen, on_pick = … }
---   Approval { approval = a }
-
 local Icon = require("@self/icon")
 local IconButton = require("@self/icon_button").IconButton
 local Badge = require("@self/badge").Badge
@@ -26,41 +9,29 @@ local M = {}
 
 export type Option = { value: string, label: string, detail: string? }
 export type Question = {
-	-- Its kind, as the agent names it ("Question", "Choose a branch").
 	header: string?,
 	text: string,
 	options: { Option },
-	-- Several may be chosen.
 	multi: boolean?,
-	-- This page among the pages, from 1.
 	page: number?,
 	pages: number?,
 }
 export type QuestionProps = {
 	question: Question,
-	-- Which options are chosen, by value.
 	chosen: State<{ [string]: boolean }>,
 	on_pick: ((value: string) -> ())?,
 	on_close: (() -> ())?,
-	-- Escape would close it (nothing picked or typed yet): the close says so.
 	closes_on_escape: (() -> boolean)?,
 }
 
 export type Approval = {
-	-- What it asks to do ("Run this command?").
 	title: string,
-	-- The command, shown in its own face.
 	command: string?,
-	-- Where, and a line on why.
 	cwd: string?,
 	detail: string?,
 }
 export type ApprovalProps = { approval: Approval }
 
--- A panel's head: its kind, small and tracked (the words alone: no glyph
--- stands for a question or an approval, as Zeron's panel has none), with
--- its page among its pages and the × at the end.
--- (`kind` the agent's header, or a function of the locale's word.)
 local function head(kind: string | () -> string, page: string?, on_close: (() -> ())?, close_hint: (() -> string)?): Node
 	return ui.row {
 		h = 28,
@@ -82,12 +53,9 @@ local function head(kind: string | () -> string, page: string?, on_close: (() ->
 			then IconButton {
 				icon = "close",
 				label = locale.t("ds.composer_ask.close"),
-				-- (A tooltip is a string: read as the head is built.)
 				tooltip = if close_hint then close_hint() else locale.s("ds.composer_ask.close"),
 				size = "sm",
 				tone = "quiet",
-				-- Its ink on the right text edge: the box hangs past it by the
-				-- glyph's inset.
 				mr = ui.raw(-4, "the ×'s glyph sits on the text's edge, its box past it"),
 				on_click = on_close,
 			}
@@ -95,7 +63,6 @@ local function head(kind: string | () -> string, page: string?, on_close: (() ->
 	}
 end
 
--- An option's number, in a cap at its start: the key that picks it.
 local function key(n: number): Node
 	return ui.div {
 		w = "$zeron.composer.option.key",
@@ -103,7 +70,6 @@ local function key(n: number): Node
 		shrink = 0,
 		items = "center",
 		justify = "center",
-		-- Concentric with its option, 8 in from the option's edge.
 		rounded = "$zeron.composer.option.key_radius",
 		bg = "$zeron.secondary.bg",
 		ui.text {
@@ -130,9 +96,6 @@ M.Question = ui.component(function(props: QuestionProps): Node
 		table.insert(
 			rows,
 			ui.row {
-				min_h = "$zeron.composer.option.h",
-				-- Its wash and ring hang past the text's edge: the number cap
-				-- sits on the edge the title and the answer share.
 				mx = ui.raw(-8, "the row's wash hangs a step past the text's edge"),
 				pl = "$space.2",
 				pr = "$space.2",
@@ -146,7 +109,6 @@ M.Question = ui.component(function(props: QuestionProps): Node
 				focusable = true,
 				cursor = "pointer",
 				bg = "#00000000",
-				-- Chosen: the accent's ring over the row's edge; never a fill.
 				border = 1,
 				border_over = true,
 				border_color = function()
@@ -203,10 +165,6 @@ M.Question = ui.component(function(props: QuestionProps): Node
 		)
 	end
 	local page = if q.pages and q.pages > 1 then `{q.page or 1}/{q.pages}` else nil
-	-- One left edge for all of it, the draft's own (the pill's text inset):
-	-- the kind, the question, its hint, the options' number caps and the
-	-- answer typed under them. (Out of plugins' reach: the agent's question
-	-- is the person's to answer.)
 	return ui.column {
 		hook = false,
 		w_full = true,
@@ -241,7 +199,6 @@ end)
 
 M.Approval = ui.component(function(props: ApprovalProps): Node
 	local a = props.approval
-	-- (Out of plugins' reach: what the agent may do is the person's to say.)
 	return ui.column {
 		hook = false,
 		w_full = true,
@@ -267,8 +224,6 @@ M.Approval = ui.component(function(props: ApprovalProps): Node
 					w_full = true,
 					px = "$space.3",
 					py = "$space.2",
-					-- At the strip's inset, concentric with the pill as its
-					-- chips are.
 					rounded = "$zeron.composer.chip.radius",
 					bg = "$zeron.code.wash",
 					border = 1,

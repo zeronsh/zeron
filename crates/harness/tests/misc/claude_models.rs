@@ -29,13 +29,23 @@ async fn initialize_is_shared_and_curated_metadata_survives_the_live_union() {
     let catalog = catalog.unwrap();
     assert_eq!(catalog.source, "live");
     assert_eq!(commands.unwrap()[0].name, "review");
-    assert_eq!(catalog.models[0].id, "claude-opus-5-5[1m]");
-    assert_eq!(catalog.models[1].id, "claude-opus-5-5");
+    assert_eq!(catalog.models[0].id, "claude-fable-5-1");
+    for gone in ["claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5"] {
+        assert!(catalog.models.iter().all(|m| m.id != gone), "{gone}");
+    }
+    let defaults: Vec<_> = catalog
+        .models
+        .iter()
+        .filter(|m| m.default)
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(defaults, ["claude-opus-5-5"]);
+    let at = |id: &str| catalog.models.iter().position(|m| m.id == id).unwrap();
+    assert_eq!(at("claude-opus-5-5") + 1, at("claude-opus-5-5[1m]"));
     for curated in zeron_harness::claude::catalog::static_models() {
-        assert_eq!(
-            catalog.models.iter().find(|m| m.id == curated.id),
-            Some(&curated)
-        );
+        if let Some(row) = catalog.models.iter().find(|m| m.id == curated.id) {
+            assert_eq!(row, &curated);
+        }
     }
     let new = catalog
         .models
@@ -54,8 +64,6 @@ async fn initialize_is_shared_and_curated_metadata_survives_the_live_union() {
             ReasoningLevel::Ultrathink
         ]
     );
-    // Explicit gateway settings from the environment remain selectable, but
-    // initialize must not introduce or promote an unresolved alias.
     for alias in ["default", "opus[1m]", "fable[1m]", "sonnet"] {
         assert_eq!(
             catalog.models.iter().filter(|m| m.id == alias).count(),

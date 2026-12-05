@@ -1,5 +1,3 @@
--- Select, slider and number stepper.
-
 local Select = require("@ds/select")
 local Slider = require("@ds/slider")
 local NumberStepper = require("@ds/stepper")

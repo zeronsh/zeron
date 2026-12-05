@@ -1,7 +1,3 @@
--- Icons: Zeron's own (crates/ui/assets/icons, Solar Linear), drawn in the
--- colour of the text around them (a button's, hover included).
--- `Icon { name = "plus", size = 16 }`.
-
 export type Name =
 	"plus"
 	| "arrow-right"
@@ -9,6 +5,7 @@ export type Name =
 	| "check"
 	| "clipboard"
 	| "close"
+	| "close-thin"
 	| "copy"
 	| "more-horizontal"
 	| "pen"
@@ -44,6 +41,7 @@ export type Name =
 	| "status-approval"
 	| "status-failed"
 	| "status-done"
+	| "status-woke"
 	| "archive-minimalistic"
 	| "archive-up-minimalistic"
 	| "pin"
@@ -77,8 +75,6 @@ export type Name =
 	| "side-chat"
 	| "folder-with-files"
 	| "widget"
-	-- The emoji picker's kinds (smileys, people, nature, food, travel,
-	-- activities, objects, symbols, flags) and an upload.
 	| "emoji-funny-circle"
 	| "hand-shake"
 	| "leaf"
@@ -90,6 +86,7 @@ export type Name =
 	| "flag"
 	| "upload-minimalistic"
 	| "arrow-down"
+	| "download"
 	| "alt-arrow-up"
 	| "stop"
 	| "action-play"
@@ -105,8 +102,8 @@ export type Name =
 	| "minus"
 	| "wrap-text"
 	| "danger-triangle"
-	-- A row's grip, dragged to reorder it (the view menu's Organize rows).
 	| "grip"
+	| "grip-horizontal"
 	| "file-code"
 	| "info-circle"
 	| "info-square"
@@ -118,19 +115,13 @@ export type Name =
 	| "tag"
 	| "inbox"
 	| "chat-add"
-	-- Settings' pages, as Zeron's settings sidebar names them: a person, a
-	-- group of people, tuning dials, a plug, a wallet.
 	| "user-rounded"
 	| "users-group-rounded"
 	| "tuning"
 	| "plug-circle"
 	| "wallet"
 	| "smartphone"
-	-- A picture to keep (saving a card as an image).
 	| "gallery"
-	-- The composer's cargo and trays: an element picked on a page (an
-	-- annotation), a skill, a command, a queued row's grip, a file attached,
-	-- and trying again.
 	| "cursor"
 	| "magic-stick"
 	| "command"
@@ -139,16 +130,17 @@ export type Name =
 	| "restart"
 	| "scissors"
 
--- `name` may be a function: the icon follows it (a checkout's folder or
--- worktree).
-export type Props = { name: Name | () -> Name, size: number? }
+export type Props = {
+	name: Name | () -> Name,
+	size: number?,
+	glyph_stroke: boolean?,
+	absolute: boolean?,
+	left: number?,
+	top: number?,
+	color: any?,
+}
 
--- One glyph for search everywhere: the sidebar's (an older name for the
--- magnifying glass draws it too).
 local SAME: { [string]: string } = { magnifer = "search" }
--- Each glyph's SVG travels as code (ds/icon_svgs, made from
--- assets/icons/ui by tools/icon_svgs.py): a plugin lent the design system
--- loads no file outside its own folder, and draws these all the same.
 local SVGS: { [string]: string } = require("@ds/icon_svgs")
 local function file(name: string): string
 	local key = SAME[name] or name
@@ -156,20 +148,30 @@ local function file(name: string): string
 	return if code then `code:{code}` else `assets/icons/ui/{key}.svg`
 end
 
+local function in_glyph_stroke(src: string, size: number): string
+	local points = (ui.theme.get("zeron.glyph.stroke") :: number?) or 1.1667
+	return (string.gsub(src, 'stroke%-width="[%d%.]+"', `stroke-width="{points * 24 / size}"`))
+end
+
 return function(props: Props): Node
 	local size = props.size or 16
 	local name = props.name
+	local themed = props.glyph_stroke == true
 	return ui.svg {
-		src = if type(name) == "function"
+		src = if type(name) == "function" or themed
 			then function()
-				return file(name())
+				local src = file(if type(name) == "function" then name() else name)
+				return if themed then in_glyph_stroke(src, size) else src
 			end
 			else file(name),
 		w = size,
 		h = size,
 		shrink = 0,
-		-- A glyph says nothing a screen reader needs: what holds it is named.
 		aria_hidden = true,
 		tint = "currentColor",
+		absolute = props.absolute,
+		left = props.left,
+		top = props.top,
+		color = props.color,
 	}
 end

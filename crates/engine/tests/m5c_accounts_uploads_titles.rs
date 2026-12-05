@@ -1,10 +1,3 @@
-//! M5c integration: agent-account slot mechanics (claude-swap), uploads
-//! chunk→commit→readback + path jail, chat auto-titling with the mock harness,
-//! and the RPC dispatch for each new method over the memory transport.
-//!
-//! Account tests use explicit `AgentAccountsConfig` paths under a tempdir (never
-//! the real `~/.claude` / `~/.codex`), so they are hermetic and parallel-safe.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,11 +18,6 @@ use zeron_proto::{
 };
 use zeron_rpc::methods;
 
-// ---------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------
-
-/// AgentAccounts wired to temp claude/codex homes.
 fn test_accounts(root: &Path) -> (AgentAccounts, AgentAccountsConfig) {
     let config = AgentAccountsConfig {
         data_dir: root.join("data"),
@@ -37,11 +25,9 @@ fn test_accounts(root: &Path) -> (AgentAccounts, AgentAccountsConfig) {
         claude_config_file: root.join("claude.json"),
         codex_home: root.join("codex"),
         cursor_sdk_auth_file: root.join("cursor-sdk").join("auth.json"),
-        // File-only: a temp config must never reach the real Keychain login.
         claude_keychain_service: None,
         antigravity_home: Some(root.join("gemini")),
         antigravity_keychain: false,
-        // Grok / Devin / OpenCode / Pi / Hermes: temp homes too.
         ..AgentAccountsConfig::isolated(root)
     };
     (AgentAccounts::new(config.clone()), config)
@@ -72,7 +58,6 @@ fn write_claude_login(config: &AgentAccountsConfig, email: &str, uuid: &str, tok
             "claudeAiOauth": {
                 "accessToken": token,
                 "refreshToken": format!("refresh-{token}"),
-                // Far-future expiry: usage probes must never try to rotate it.
                 "expiresAt": 4_102_444_800_000i64,
             }
         })
@@ -81,7 +66,6 @@ fn write_claude_login(config: &AgentAccountsConfig, email: &str, uuid: &str, tok
     .expect("claude creds");
 }
 
-/// An unsigned JWT with the claims codex mines from `id_token`.
 fn fake_id_token(email: &str, account_id: &str, plan: &str) -> String {
     let header = BASE64_URL.encode(br#"{"alg":"none"}"#);
     let payload = BASE64_URL.encode(
@@ -195,7 +179,6 @@ async fn init_repo(dir: &Path) {
     git(dir, &["commit", "-m", "initial"]).await;
 }
 
-/// Poll until `probe` yields Some, or panic at the deadline.
 async fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
@@ -210,16 +193,11 @@ async fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Agent accounts — claude slot swap round trip
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn claude_slot_swap_round_trip() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let (accounts, config) = test_accounts(tmp.path());
 
-    // Live login = Alice. Listing detects + auto-snapshots her into a slot.
     write_claude_login(&config, "alice@example.com", "uuid-alice", "token-alice");
     let snapshot = accounts.list(false).await.expect("list");
     assert_eq!(
@@ -239,8 +217,6 @@ async fn claude_slot_swap_round_trip() {
     let alice_id = alice.id.clone();
     assert_eq!(alice_id.len(), 16, "slot id is 16 hex chars");
 
-    // Bob logs in via the CLI (live files replaced) — next list snapshots Bob
-    // and shows Alice as a saved, inactive slot.
     write_claude_login(&config, "bob@example.com", "uuid-bob", "token-bob");
     let snapshot = accounts.list(false).await.expect("list bob");
     let mut emails = account_emails(&snapshot, HarnessId::ClaudeCode);
@@ -253,8 +229,6 @@ async fn claude_slot_swap_round_trip() {
         ]
     );
 
-    // Activate Alice: her slot's tokens land in the live files, Bob's live
-    // session is auto-snapshotted first, identity merged into claude.json.
     let snapshot = accounts
         .activate(HarnessId::ClaudeCode, &alice_id)
         .await
@@ -279,13 +253,11 @@ async fn claude_slot_swap_round_trip() {
             .expect("cfg json");
     assert_eq!(cfg["oauthAccount"]["emailAddress"], "alice@example.com");
     assert_eq!(cfg["userID"], "user-uuid-alice");
-    // The rest of the config survived the merge (only identity fields swapped).
     assert!(
         cfg["projects"]["/keep/me"].is_object(),
         "unrelated config keys preserved"
     );
 
-    // Slot files: exactly two, under data/agent-accounts/claude-code.
     let slots_dir = config.data_dir.join("agent-accounts").join("claude-code");
     let slot_count = std::fs::read_dir(&slots_dir)
         .expect("slots dir")
@@ -294,7 +266,6 @@ async fn claude_slot_swap_round_trip() {
         .count();
     assert_eq!(slot_count, 2);
 
-    // Corrupt claude.json → activate must refuse rather than wipe it.
     std::fs::write(&config.claude_config_file, "{ definitely not json").expect("corrupt");
     let bob_id = snapshot
         .accounts
@@ -319,7 +290,6 @@ async fn claude_account_switch_keeps_live_mcp_oauth() {
     let creds_file = config.claude_config_dir.join(".credentials.json");
 
     write_claude_login(&config, "alice@example.com", "uuid-alice", "token-alice");
-    // Alice's first snapshot includes a MCP token that will go stale.
     std::fs::write(
         &creds_file,
         serde_json::json!({
@@ -344,7 +314,6 @@ async fn claude_account_switch_keeps_live_mcp_oauth() {
         .id
         .clone();
 
-    // Bob becomes live; MCP tokens rotate while he is the active login.
     write_claude_login(&config, "bob@example.com", "uuid-bob", "token-bob");
     std::fs::write(
         &creds_file,
@@ -393,7 +362,6 @@ async fn claude_account_switch_keeps_mcp_when_target_slot_has_none() {
     let (accounts, config) = test_accounts(tmp.path());
     let creds_file = config.claude_config_dir.join(".credentials.json");
 
-    // Alice saved via the oauth-only shape (new login / usage refresh).
     write_claude_login(&config, "alice@example.com", "uuid-alice", "token-alice");
     let snapshot = accounts.list(false).await.expect("list alice");
     let alice_id = snapshot.accounts[0].id.clone();
@@ -443,7 +411,6 @@ async fn codex_slot_swap_and_api_key_detection() {
     assert!(carol.active);
     let carol_id = carol.id.clone();
 
-    // Second login (Dave) becomes live; swap back to Carol.
     write_codex_login(&config, "dave@example.com", "acct-dave");
     accounts.list(false).await.expect("list dave");
     let snapshot = accounts
@@ -465,7 +432,6 @@ async fn codex_slot_swap_and_api_key_detection() {
     .expect("auth json");
     assert_eq!(auth["tokens"]["account_id"], "acct-carol");
 
-    // API-key mode: no tokens, just the key.
     std::fs::write(
         config.codex_home.join("auth.json"),
         serde_json::json!({ "OPENAI_API_KEY": "sk-test-12345678abcd" }).to_string(),
@@ -495,7 +461,6 @@ async fn codex_team_seats_are_distinct_and_legacy_slots_are_migrated() {
         .id
         .clone();
 
-    // Simulate the workspace-only slot format written by older versions.
     let slots = config.data_dir.join("agent-accounts").join("codex");
     let mut legacy: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(slots.join(format!("{erin_id}.json"))).expect("erin slot"),
@@ -512,8 +477,6 @@ async fn codex_team_seats_are_distinct_and_legacy_slots_are_migrated() {
         .expect("legacy slot");
     std::fs::remove_file(slots.join(format!("{erin_id}.json"))).expect("remove new slot");
 
-    // Another teammate in the same workspace must get a separate slot, and
-    // migration must preserve Erin's credentials under her stable new id.
     write_codex_team_login(&config, "finn@team.com", "user-finn", "ws-team");
     let snapshot = accounts.list(false).await.expect("list finn");
     let mut emails = account_emails(&snapshot, HarnessId::Codex);
@@ -537,7 +500,6 @@ async fn forget_guards_and_removes_slots() {
     let snapshot = accounts.list(false).await.expect("list");
     let alice_id = snapshot.accounts[0].id.clone();
 
-    // Path-shaped ids never reach the filesystem.
     assert!(
         accounts
             .forget(HarnessId::ClaudeCode, "../../evil")
@@ -550,7 +512,6 @@ async fn forget_guards_and_removes_slots() {
             .await
             .is_err()
     );
-    // A non-active slot forgets cleanly.
     write_claude_login(&config, "bob@example.com", "uuid-bob", "token-bob");
     accounts.list(false).await.expect("list bob");
     let snapshot = accounts
@@ -562,8 +523,6 @@ async fn forget_guards_and_removes_slots() {
         vec![("bob@example.com".to_string(), true)]
     );
 
-    // The live (and only) login forgets too — by signing the CLI out, so it
-    // isn't re-detected; the rest of ~/.claude.json survives.
     let bob_id = snapshot.accounts[0].id.clone();
     let snapshot = accounts
         .forget(HarnessId::ClaudeCode, &bob_id)
@@ -582,10 +541,6 @@ async fn forget_guards_and_removes_slots() {
     assert!(creds.get("claudeAiOauth").is_none());
 }
 
-/// Grok, Devin, OpenCode and Pi through the public API: each live login is
-/// snapshotted, a second login is kept beside it, and switching rewrites
-/// exactly that agent's store (for OpenCode/Pi: exactly that provider's
-/// entry) at 0600.
 #[tokio::test]
 async fn grok_devin_opencode_and_pi_logins_swap_round_trip() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -633,7 +588,7 @@ async fn grok_devin_opencode_and_pi_logins_swap_round_trip() {
         snapshot
             .accounts
             .iter()
-            .find(|a| a.harness == harness && a.active)
+            .find(|a| a.harness == harness && a.active && a.auth_kind != Some(zeron_proto::AgentAuthKind::ApiKey))
             .map(|a| a.id.clone())
             .expect("live login listed")
     };
@@ -656,7 +611,7 @@ async fn grok_devin_opencode_and_pi_logins_swap_round_trip() {
         let rows: Vec<_> = second
             .accounts
             .iter()
-            .filter(|a| a.harness == *harness)
+            .filter(|a| a.harness == *harness && a.auth_kind != Some(zeron_proto::AgentAuthKind::ApiKey))
             .collect();
         assert_eq!(rows.len(), 2, "{harness:?} keeps both logins");
         assert_eq!(rows.iter().filter(|a| a.active).count(), 1);
@@ -694,7 +649,6 @@ async fn grok_devin_opencode_and_pi_logins_swap_round_trip() {
         let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "{}", file.display());
     }
-    // OpenCode / Pi rows name the provider they belong to.
     let snapshot = accounts.list(false).await.expect("list");
     assert!(
         snapshot
@@ -705,8 +659,6 @@ async fn grok_devin_opencode_and_pi_logins_swap_round_trip() {
     );
 }
 
-/// Hermes keeps every account in its own pool: listed as-is, the active
-/// provider's first entry in use, never switched or forgotten from zeron.
 #[tokio::test]
 async fn hermes_credential_pool_is_listed_read_only() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -716,8 +668,8 @@ async fn hermes_credential_pool_is_listed_read_only() {
     let pool = serde_json::json!({
         "active_provider": "nous",
         "credential_pool": { "nous": [
-            { "id": "b", "label": "second@nous.ai", "auth_type": "oauth", "priority": 1, "access_token": "t2" },
-            { "id": "a", "label": "first@nous.ai", "auth_type": "oauth", "priority": 0, "access_token": "t1" },
+            { "id": "b", "label": "second@nous.ai", "auth_type": "oauth", "priority": 1, "source": "device_code", "access_token": "t2" },
+            { "id": "a", "label": "first@nous.ai", "auth_type": "oauth", "priority": 0, "source": "device_code", "access_token": "t1" },
         ]}
     })
     .to_string();
@@ -763,8 +715,6 @@ async fn claude_login_flow_is_the_clis_loopback_pkce() {
         .start_login(HarnessId::ClaudeCode)
         .await
         .expect("start");
-    // Claude Code's own automatic login: claude.ai authorize, PKCE, and a
-    // redirect to the loopback port the start reply names.
     let port = start.callback_port.expect("a loopback callback port");
     assert!(
         start
@@ -778,8 +728,6 @@ async fn claude_login_flow_is_the_clis_loopback_pkce() {
     let mode = serde_json::to_value(start.mode).expect("mode");
     assert_eq!(mode, serde_json::json!("browser"));
 
-    // Pending until the browser lands; cancel drops the flow (and closes its
-    // listener) so the next poll reports it expired.
     let poll = accounts.poll_login(&start.login_id).await.expect("poll");
     assert_eq!(
         serde_json::to_value(poll.status).expect("status"),
@@ -805,18 +753,11 @@ async fn claude_login_flow_is_the_clis_loopback_pkce() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Uploads
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn uploads_chunk_commit_readback_and_jail() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let uploads = Uploads::new(tmp.path());
 
-    // 100KB of pseudo-random bytes, staged as three positional base64 chunks
-    // (out of order, with one retried) — chunk boundaries are multiples of 3
-    // bytes so independent base64 strings concatenate losslessly.
     let payload: Vec<u8> = (0..100_002u32)
         .map(|i| (i.wrapping_mul(31) % 251) as u8)
         .collect();
@@ -838,7 +779,6 @@ async fn uploads_chunk_commit_readback_and_jail() {
     assert!(path.ends_with("up-1-photo.png"), "path: {path}");
     assert_eq!(std::fs::read(&path).expect("committed file"), payload);
 
-    // Readback: chunked reassembly round-trips.
     let mut assembled = Vec::new();
     let mut offset = 0u64;
     loop {
@@ -853,7 +793,6 @@ async fn uploads_chunk_commit_readback_and_jail() {
     }
     assert_eq!(assembled, payload);
 
-    // Missing chunk → commit fails.
     uploads
         .append("up-2", &chunks[0], Some(0))
         .expect("chunk 0");
@@ -865,8 +804,6 @@ async fn uploads_chunk_commit_readback_and_jail() {
         "hole detected"
     );
 
-    // Path jail: files outside the uploads dir (and outside any allowed cwd
-    // root) are rejected, including traversal attempts and the dir itself.
     let outside = tmp.path().join("outside.png");
     std::fs::write(&outside, b"nope").expect("outside file");
     assert!(
@@ -880,13 +817,10 @@ async fn uploads_chunk_commit_readback_and_jail() {
         uploads.read_chunk(&sneaky, 0, &[]).is_err(),
         "traversal rejected"
     );
-    // …but a workspace-known cwd root admits its files.
     let ok = uploads
         .read_chunk(&outside.to_string_lossy(), 0, &[tmp.path().to_path_buf()])
         .expect("cwd-rooted read");
     assert_eq!(BASE64.decode(&ok.data).expect("data"), b"nope");
-    // Files the user uploaded read back whatever their type (a queued message
-    // restores them for editing)…
     let text = PathBuf::from(uploads.dir()).join("notes.txt");
     std::fs::create_dir_all(uploads.dir()).expect("uploads dir");
     std::fs::write(&text, b"text").expect("txt");
@@ -894,7 +828,6 @@ async fn uploads_chunk_commit_readback_and_jail() {
         .read_chunk(&text.to_string_lossy(), 0, &[])
         .expect("an uploaded file reads back");
     assert_eq!(chunk.mime_type, "application/octet-stream");
-    // …but a non-image in a workspace root is still refused (zeron parity).
     let in_root = tmp.path().join("notes.txt");
     std::fs::write(&in_root, b"text").expect("txt");
     assert!(
@@ -903,20 +836,13 @@ async fn uploads_chunk_commit_readback_and_jail() {
             .is_err()
     );
 
-    // Bogus upload ids never become paths.
     assert!(uploads.append("../evil", "aGk=", None).is_err());
     assert!(uploads.commit("unknown-upload", "x.png").is_err());
 }
 
-// ---------------------------------------------------------------------------
-// Titling
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn titling_e2e_names_chat_and_renames_worktree_branch() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    // Worktree root must be inside the tempdir (EngineCore reads the env-less
-    // default otherwise) — create the worktree with a dedicated Repos handle.
     let repo_dir = tmp.path().join("repo");
     init_repo(&repo_dir).await;
     let repos = Repos::with_worktrees_root(
@@ -978,18 +904,21 @@ async fn titling_e2e_names_chat_and_renames_worktree_branch() {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         worktree: None,
         resume: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     core.sessions
         .dispatch(chat_id, HarnessId::Mock, request, None)
         .await
         .expect("dispatch");
 
-    // The mock's scripted reply doubles as the titling model's output.
     let chat = wait_for("chat title", || {
         core.workspace
             .chat(chat_id)
@@ -999,7 +928,6 @@ async fn titling_e2e_names_chat_and_renames_worktree_branch() {
     })
     .await;
     assert_eq!(chat.title.as_deref(), Some("Fix Login Flow"));
-    // Branch renamed from the title, chat row updated to match.
     assert_eq!(chat.branch.as_deref(), Some("zeron/fix-login-flow"));
     let head = tokio::process::Command::new("git")
         .args(["branch", "--show-current"])
@@ -1012,7 +940,6 @@ async fn titling_e2e_names_chat_and_renames_worktree_branch() {
         "zeron/fix-login-flow"
     );
 
-    // A titled chat is never re-titled: rename, run again, title sticks.
     core.workspace
         .rename_chat(chat_id, "My Custom Name")
         .expect("rename");
@@ -1028,11 +955,15 @@ async fn titling_e2e_names_chat_and_renames_worktree_branch() {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         worktree: None,
         resume: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     core.sessions
         .dispatch(chat_id, HarnessId::Mock, request, None)
@@ -1060,30 +991,24 @@ async fn rename_worktree_branch_guards_and_collisions() {
         .expect("worktree");
     let wt_path = Path::new(&wt.path);
 
-    // Guard: expected branch mismatch → no-op, returns the actual branch.
     let unchanged = repos
         .rename_worktree_branch(wt_path, "zeron/not-this-one", "Some Title")
         .await
         .expect("guarded");
     assert_eq!(unchanged, wt.branch);
 
-    // Happy path: renamed to the title slug.
     let renamed = repos
         .rename_worktree_branch(wt_path, &wt.branch, "Add Dark Mode!")
         .await
         .expect("renamed");
     assert_eq!(renamed, "zeron/add-dark-mode");
 
-    // Already renamed → the guard (branch no longer zeron/<folder>) makes any
-    // further title rename a no-op.
     let again = repos
         .rename_worktree_branch(wt_path, "zeron/add-dark-mode", "Different Title")
         .await
         .expect("second rename");
     assert_eq!(again, "zeron/add-dark-mode");
 
-    // Collision: a second worktree whose title slug already exists gets the
-    // stable hash suffix.
     let wt2 = repos
         .create_worktree(&repo_dir, "main")
         .await
@@ -1098,7 +1023,6 @@ async fn rename_worktree_branch_guards_and_collisions() {
         "suffixed: {renamed2}"
     );
 
-    // Slug edge cases.
     assert_eq!(
         worktree_branch_from_title("  Fix `Login` Flow!  "),
         "zeron/fix-login-flow"
@@ -1110,17 +1034,12 @@ async fn rename_worktree_branch_guards_and_collisions() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// RPC dispatch
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn rpc_dispatch_for_m5c_methods() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let core = assemble_with_mock(&tmp.path().join("data"), Vec::new());
     let client = zeron_rpc::memory_client(core.rpc_service());
 
-    // Uploads: chunk → commit → readback over the wire.
     let payload = b"fake png bytes".to_vec();
     let ok = client
         .call(
@@ -1154,7 +1073,6 @@ async fn rpc_dispatch_for_m5c_methods() {
             .expect("base64"),
         payload
     );
-    // Jail holds over RPC too.
     assert!(
         client
             .call(
@@ -1165,8 +1083,6 @@ async fn rpc_dispatch_for_m5c_methods() {
             .is_err()
     );
 
-    // Agent accounts: snapshot shape (this machine's real CLI state may or may
-    // not include logins — assert the envelope, not the contents).
     let snapshot = client
         .call(methods::LIST_AGENT_ACCOUNTS, serde_json::json!({}))
         .await
@@ -1174,19 +1090,15 @@ async fn rpc_dispatch_for_m5c_methods() {
     assert!(snapshot["accounts"].is_array());
     assert!(snapshot["warnings"].is_array());
 
-    // The provider param reaches the engine: Pi's Claude login is refused
-    // with its reason (no port bound, no network).
     let refused = client
         .call(
             methods::START_AGENT_LOGIN,
-            serde_json::json!({ "harness": "pi", "provider": "anthropic" }),
+            serde_json::json!({ "harness": "opencode", "provider": "anthropic" }),
         )
         .await
-        .expect_err("pi claude login is not offered");
-    assert!(refused.to_string().contains("/login"), "{refused}");
+        .expect_err("opencode has no claude login");
+    assert!(refused.to_string().contains("API key"), "{refused}");
 
-    // Login lifecycle: start (loopback browser flow, like the CLI's own
-    // automatic login) → poll pending → cancel → gone.
     let start = client
         .call(
             methods::START_AGENT_LOGIN,
@@ -1230,7 +1142,6 @@ async fn rpc_dispatch_for_m5c_methods() {
         "cancelled login is expired"
     );
 
-    // Error paths: junk account ids and dead logins fail cleanly.
     assert!(
         client
             .call(
@@ -1292,7 +1203,6 @@ async fn cursor_slot_swap_round_trip() {
     let dir = tempfile::tempdir().expect("tmp");
     let (accounts, config) = test_accounts(dir.path());
 
-    // Live SDK login = Erin; listing detects + auto-snapshots her slot.
     write_cursor_login(&config, "erin@example.com", 86_400_000);
     let snapshot = accounts.list(false).await.expect("list");
     assert_eq!(
@@ -1308,7 +1218,6 @@ async fn cursor_slot_swap_round_trip() {
     .id
     .clone();
 
-    // A second login (Frank) becomes live; both slots exist, Frank active.
     write_cursor_login(&config, "frank@example.com", 86_400_000);
     let snapshot = accounts.list(false).await.expect("list");
     assert_eq!(
@@ -1319,7 +1228,6 @@ async fn cursor_slot_swap_round_trip() {
         ]
     );
 
-    // Swap back to Erin: the SDK store file is rewritten from her slot.
     let snapshot = accounts
         .activate(HarnessId::Cursor, &erin_id)
         .await
@@ -1336,7 +1244,6 @@ async fn cursor_slot_swap_round_trip() {
             .unwrap();
     assert_eq!(live["email"], "erin@example.com");
 
-    // An expired live key detects (card + slot survive) but warns.
     write_cursor_login(&config, "erin@example.com", -1000);
     let snapshot = accounts.list(false).await.expect("list");
     assert!(
@@ -1354,9 +1261,6 @@ async fn cursor_login_flow_spawns_shim_and_auto_activates() {
     let dir = tempfile::tempdir().expect("tmp");
     let (accounts, config) = test_accounts(dir.path());
 
-    // Fake shim: in login mode, emit the auth-url frame, write the minted
-    // store file where the engine pointed us, exit 0. Mirrors the real shim's
-    // `node <shim> login <store-path>` argv contract.
     let shim = dir.path().join("fake-cursor-shim.sh");
     std::fs::write(
         &shim,
@@ -1390,8 +1294,6 @@ exit 0
 
     poll_until_done(&accounts, &start.login_id).await;
 
-    // First connect on a device with no live login: the minted key was
-    // auto-activated, so runs work immediately.
     let live: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&config.cursor_sdk_auth_file).unwrap())
             .unwrap();
@@ -1402,8 +1304,6 @@ exit 0
         vec![("grace@example.com".to_string(), true)]
     );
 
-    // Re-connecting the LIVE account (still usable, older key) replaces the
-    // live key — it is not re-snapshotted back over the fresh one.
     write_cursor_login(&config, "grace@example.com", 60_000);
     accounts.list(false).await.expect("list old key");
     login_until_done(&accounts, HarnessId::Cursor).await;
@@ -1419,7 +1319,6 @@ exit 0
         .unwrap();
     assert!(slot.active);
 
-    // Connecting while ANOTHER usable account is live leaves it live.
     write_cursor_login(&config, "hopper@example.com", 60_000);
     accounts.list(false).await.expect("list hopper");
     login_until_done(&accounts, HarnessId::Cursor).await;
@@ -1428,7 +1327,6 @@ exit 0
         "hopper@example.com"
     );
 
-    // The live login is removable: the SDK store goes, so it isn't re-detected.
     let snapshot = accounts.list(false).await.expect("list");
     let hopper = snapshot
         .accounts
@@ -1469,8 +1367,6 @@ async fn login_until_done(accounts: &AgentAccounts, harness: HarnessId) {
     poll_until_done(accounts, &start.login_id).await;
 }
 
-/// Codex's `codex login` against a fake CLI that writes whatever
-/// `next-auth.json` holds into the throwaway `CODEX_HOME`.
 #[tokio::test]
 async fn codex_relogin_revives_the_live_account_and_live_is_removable() {
     let dir = tempfile::tempdir().expect("tmp");
@@ -1502,7 +1398,6 @@ async fn codex_relogin_revives_the_live_account_and_live_is_removable() {
         .to_string()
     };
 
-    // Live ada with dead tokens; signing ada in again makes the fresh ones live.
     write_codex_login(&config, "ada@example.com", "acct-ada");
     accounts.list(false).await.expect("list ada");
     std::fs::write(&next_auth, fresh_auth("ada@example.com", "acct-ada")).unwrap();
@@ -1518,7 +1413,6 @@ async fn codex_relogin_revives_the_live_account_and_live_is_removable() {
         vec![("ada@example.com".to_string(), true)]
     );
 
-    // Another account signs in as a spare — ada stays live.
     std::fs::write(&next_auth, fresh_auth("bea@example.com", "acct-bea")).unwrap();
     login_until_done(&accounts, HarnessId::Codex).await;
     assert_eq!(
@@ -1526,7 +1420,6 @@ async fn codex_relogin_revives_the_live_account_and_live_is_removable() {
         "fresh-acct-ada"
     );
 
-    // Removing live ada signs codex out; bea remains as a saved login.
     let snapshot = accounts.list(false).await.expect("list");
     let ada = snapshot
         .accounts
@@ -1543,7 +1436,6 @@ async fn codex_relogin_revives_the_live_account_and_live_is_removable() {
         vec![("bea@example.com".to_string(), false)]
     );
 
-    // With nothing live, a sign-in goes live at once.
     std::fs::write(&next_auth, fresh_auth("bea@example.com", "acct-bea")).unwrap();
     login_until_done(&accounts, HarnessId::Codex).await;
     let snapshot = accounts.list(false).await.expect("list");

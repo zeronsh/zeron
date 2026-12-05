@@ -1,26 +1,3 @@
-//! Usage probes for Grok, Devin, OpenCode, Pi and Hermes — each the view the
-//! agent's own CLI renders, with the same stale-while-revalidate cache,
-//! [`ProbeError`] classification and backoff as the original providers.
-//!
-//! - **Grok**: `GET cli-chat-proxy.grok.com/v1/billing?format=credits`
-//!   (`/usage` in the CLI) — the Grok Build share of the current period.
-//!   Only a 401/403 refreshes, and only a SAVED slot (OIDC `refresh_token`
-//!   grant against the entry's own issuer, single-flight); the live token is
-//!   the CLI's to rotate.
-//! - **Devin**: Connect-JSON `SeatManagementService/GetUserStatus` (what
-//!   `devin auth status` calls) — daily/weekly quota, plus the identity the
-//!   key file lacks, written back into the slot. Keys don't refresh.
-//! - **ChatGPT logins** (OpenCode `openai`, Pi `openai-codex`, Hermes
-//!   `openai-codex`): the Codex usage endpoint — the same token kind.
-//! - **Claude logins** (Pi `anthropic`): Claude's `/api/oauth/usage`.
-//! - **Copilot** (OpenCode / Pi `github-copilot`):
-//!   `api.github.com/copilot_internal/user` — premium-request quota.
-//! - **Nous** (Hermes `nous`): the portal's `/api/oauth/account` credits.
-//!
-//! None of these refresh a per-provider store's tokens: those rotate, and
-//! the agent (or Hermes' pool) owns them — a rejected token reads "switch to
-//! it to refresh" / "refreshes next time" instead.
-
 use super::stores::{
     DEVIN_SERVERS, GROK_ISSUERS, NOUS_PORTALS, Upstream, copilot_api_base, devin_api_key,
     trusted_base, upstream_of,
@@ -31,8 +8,31 @@ pub(super) const GROK_USAGE_URL: &str = "https://cli-chat-proxy.grok.com/v1/bill
 pub(super) const NOUS_PORTAL: &str = "https://portal.nousresearch.com";
 const DEVIN_STATUS_RPC: &str = "exa.seat_management_pb.SeatManagementService/GetUserStatus";
 const DEVIN_DEFAULT_API_SERVER: &str = "https://server.codeium.com";
-/// The CLI version the status call identifies as (the server wants one).
 const DEVIN_CLI_VERSION: &str = "3000.11.3";
+pub(super) const ANTIGRAVITY_API: &str = "https://daily-cloudcode-pa.googleapis.com";
+const ANTIGRAVITY_USER_AGENT: &str = "antigravity/acp/zeron";
+fn antigravity_client() -> serde_json::Value {
+    serde_json::json!({ "ideType": "ANTIGRAVITY", "pluginType": "GEMINI" })
+}
+
+fn antigravity_project(assist: &serde_json::Value) -> Option<String> {
+    let project = assist.get("cloudaicompanionProject")?;
+    project
+        .as_str()
+        .or_else(|| project.get("id")?.as_str())
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+}
+
+fn with_tiers(quota: &mut serde_json::Value, assist: &serde_json::Value) {
+    if let Some(quota) = quota.as_object_mut() {
+        for tier in ["paidTier", "currentTier"] {
+            if let Some(value) = assist.get(tier) {
+                quota.insert(tier.into(), value.clone());
+            }
+        }
+    }
+}
 
 impl AgentAccounts {
     pub(super) async fn grok_usage(
@@ -43,11 +43,8 @@ impl AgentAccounts {
         let missing = ProbeError::NoCredentials {
             why: NoCredentials::Missing,
         };
-        // A Grok slot is one issuer's token set.
         let access_token = str_field(&slot.credentials, "key").ok_or(missing)?;
         match self.grok_usage_request(&access_token).await {
-            // Same rule as Claude: rotate slot-owned tokens only after the
-            // endpoint REJECTED them; the live pair is the CLI's.
             Err(ProbeError::Unauthorized { status })
                 if !is_active && self.inner.endpoints.allow_slot_refresh =>
             {
@@ -74,8 +71,6 @@ impl AgentAccounts {
         grok_usage_snapshot(&body).ok_or_else(|| schema_error("grok", &body))
     }
 
-    /// Single-flight per slot, like Claude's: a second concurrent refresh of
-    /// a single-use refresh token would revoke it. `Ok(None)` = in flight.
     async fn refresh_grok_slot(&self, slot: &Slot) -> Result<Option<String>, ProbeError> {
         if !lock(&self.inner.inflight_refreshes).insert(slot.id.clone()) {
             return Ok(None);
@@ -90,8 +85,6 @@ impl AgentAccounts {
         let entry = &slot.credentials;
         let refresh_token = str_field(entry, "refresh_token").ok_or(missing.clone())?;
         let client_id = str_field(entry, "oidc_client_id").ok_or(missing)?;
-        // The issuer comes from the credential file: the refresh token only
-        // goes to an xAI host.
         let issuer = trusted_base(
             &str_field(entry, "oidc_issuer").unwrap_or_else(|| "https://auth.x.ai".to_string()),
             GROK_ISSUERS,
@@ -115,7 +108,6 @@ impl AgentAccounts {
         )
         .await
         .map_err(|error| match error {
-            // invalid_grant: the saved login is dead — "sign in again".
             ProbeError::Http { status: 400, .. } => ProbeError::Unauthorized { status: 400 },
             other => other,
         })?;
@@ -147,13 +139,10 @@ impl AgentAccounts {
         Ok(Some(access_token))
     }
 
-    /// Devin's quota view, which also names the account behind the key.
     pub(super) async fn devin_usage(&self, slot: &Slot) -> Result<UsageSnapshot, ProbeError> {
         let api_key = devin_api_key(&slot.credentials).ok_or(ProbeError::NoCredentials {
             why: NoCredentials::Missing,
         })?;
-        // The server comes from the credential file: the key only goes to a
-        // Devin / Windsurf host.
         let server = trusted_base(
             &str_field(&slot.credentials, "api_server_url")
                 .unwrap_or_else(|| DEVIN_DEFAULT_API_SERVER.to_string()),
@@ -189,7 +178,6 @@ impl AgentAccounts {
         .await?;
         let (snapshot, identity) =
             devin_usage_snapshot(&body).ok_or_else(|| schema_error("devin", &body))?;
-        // Adopt the probed identity (best-effort; a failed write re-probes).
         let mut updated = slot.clone();
         if let Some(email) = identity.email {
             updated.profile.email = email;
@@ -212,8 +200,123 @@ impl AgentAccounts {
         Ok(snapshot)
     }
 
-    /// A per-provider login (OpenCode / Pi entry, Hermes pool entry): probe
-    /// the vendor behind it with its own token.
+    pub(super) async fn antigravity_usage(&self, slot: &Slot) -> Result<UsageSnapshot, ProbeError> {
+        let missing = ProbeError::NoCredentials {
+            why: NoCredentials::Missing,
+        };
+        let token = &slot.credentials;
+        if let (Some(refresh_token), Some(client_id)) = (
+            str_field(token, "refresh_token"),
+            str_field(token, "client_id"),
+        ) {
+            let client_secret = str_field(token, "client_secret").unwrap_or_default();
+            let refreshed = probe_json(
+                "antigravity",
+                "refresh",
+                self.inner.http.post(&self.inner.endpoints.google_token).form(&[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", refresh_token.as_str()),
+                    ("client_id", client_id.as_str()),
+                    ("client_secret", client_secret.as_str()),
+                ]),
+            )
+            .await
+            .map_err(|error| match error {
+                ProbeError::Http { status: 400, .. } => ProbeError::Unauthorized { status: 400 },
+                other => other,
+            })?;
+            let access_token = str_field(&refreshed, "access_token")
+                .ok_or_else(|| schema_error("antigravity", &refreshed))?;
+            return self.antigravity_usage_with_token(token, &access_token).await;
+        }
+
+        if !is_unified_antigravity_token(token) {
+            return Err(missing);
+        }
+
+        let mut source = token.clone();
+        if let Some(home) = self.inner.config.antigravity_home.as_deref()
+            && let Some(disk) = read_json(&zeron_harness::acp::antigravity_oauth_token_file(home))
+            && antigravity_refresh_token(&disk) == antigravity_refresh_token(token)
+        {
+            let disk_exp = antigravity_token_expiry(&disk);
+            let slot_exp = antigravity_token_expiry(token);
+            if disk_exp > slot_exp || antigravity_access_token(&source).is_none() {
+                source = disk;
+            }
+        }
+
+        let fresh_enough = antigravity_token_expiry(&source)
+            .is_some_and(|exp| exp > Utc::now() + chrono::TimeDelta::minutes(2));
+        if fresh_enough && let Some(access_token) = antigravity_access_token(&source) {
+            match self.antigravity_usage_with_token(&source, &access_token).await {
+                Ok(snapshot) => return Ok(snapshot),
+                Err(ProbeError::Unauthorized { .. }) => {
+                }
+                Err(other) => return Err(other),
+            }
+        }
+
+        let Some(acp) = self
+            .acp_harness(HarnessId::Antigravity)
+            .filter(|h| h.uses_unified_antigravity_cli())
+        else {
+            return Err(ProbeError::Unauthorized { status: 401 });
+        };
+        let refreshed_doc = acp
+            .refresh_antigravity_oauth_token(&source)
+            .await
+            .map_err(|err| {
+                tracing::warn!(slot = %slot.id, error = %err, "Antigravity CLI token refresh failed");
+                ProbeError::Unauthorized { status: 401 }
+            })?;
+        let access_token = antigravity_access_token(&refreshed_doc)
+            .ok_or_else(|| schema_error("antigravity", &refreshed_doc))?;
+        let mut updated = slot.clone();
+        updated.credentials = refreshed_doc.clone();
+        updated.saved_at = now_ms();
+        if let Err(err) = self.write_slot(&updated) {
+            tracing::warn!(slot = %slot.id, error = %err, "refreshed Antigravity slot write failed");
+        }
+        self.antigravity_usage_with_token(&refreshed_doc, &access_token)
+            .await
+    }
+
+    async fn antigravity_usage_with_token(
+        &self,
+        token: &serde_json::Value,
+        access_token: &str,
+    ) -> Result<UsageSnapshot, ProbeError> {
+        let api = self.inner.endpoints.antigravity_api.trim_end_matches('/');
+        let assist = probe_json(
+            "antigravity",
+            "tier",
+            self.inner
+                .http
+                .post(format!("{api}/v1internal:loadCodeAssist"))
+                .bearer_auth(access_token)
+                .header(reqwest::header::USER_AGENT, ANTIGRAVITY_USER_AGENT)
+                .json(&serde_json::json!({ "metadata": antigravity_client() })),
+        )
+        .await?;
+        let project = str_field(token, "project_id")
+            .or_else(|| antigravity_project(&assist))
+            .ok_or_else(|| schema_error("antigravity", &assist))?;
+        let mut quota = probe_json(
+            "antigravity",
+            "usage",
+            self.inner
+                .http
+                .post(format!("{api}/v1internal:retrieveUserQuotaSummary"))
+                .bearer_auth(access_token)
+                .header(reqwest::header::USER_AGENT, ANTIGRAVITY_USER_AGENT)
+                .json(&serde_json::json!({ "project": project })),
+        )
+        .await?;
+        with_tiers(&mut quota, &assist);
+        antigravity_usage_snapshot(&quota).ok_or_else(|| schema_error("antigravity", &quota))
+    }
+
     pub(super) async fn keyed_usage(
         &self,
         harness: HarnessId,
@@ -242,7 +345,6 @@ impl AgentAccounts {
                     self.openai_usage("hermes", &access, &account).await
                 }
                 "nous" => {
-                    // A pool entry's own portal is honoured only on a Nous host.
                     let portal = match str_field(creds, "portal_base_url") {
                         Some(raw) => trusted_base(
                             &raw,
@@ -261,6 +363,11 @@ impl AgentAccounts {
                 }),
             };
         }
+        if api_keys::key_entry_secret(harness, creds).is_some() {
+            return Err(ProbeError::NoCredentials {
+                why: NoCredentials::ApiKey,
+            });
+        }
         match upstream_of(harness, key) {
             Some(Upstream::OpenAi) => {
                 let access = str_field(creds, "access").ok_or(missing)?;
@@ -274,7 +381,6 @@ impl AgentAccounts {
             }
             Some(Upstream::Copilot) => {
                 let token = str_field(creds, "refresh").ok_or(missing)?;
-                // GitHub Enterprise: a validated plain host, or nothing is sent.
                 let api = copilot_api_base(
                     creds,
                     &self.inner.endpoints.github_api,
@@ -348,8 +454,6 @@ impl AgentAccounts {
     }
 }
 
-/// Grok's `/billing?format=credits`: the current period, with the Grok Build
-/// product's share of it (the blended `creditUsagePercent` as fallback).
 pub(super) fn grok_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnapshot> {
     let config = body.get("config")?;
     let period = config.get("currentPeriod");
@@ -359,11 +463,11 @@ pub(super) fn grok_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnaps
         .and_then(|products| {
             products.iter().find_map(|p| {
                 (p.get("product").and_then(|v| v.as_str()) == Some("GrokBuild"))
-                    .then(|| p.get("usagePercent").and_then(|v| v.as_f64()))
-                    .flatten()
+                    .then(|| p.get("usagePercent").and_then(|v| v.as_f64()).unwrap_or(0.0))
             })
         })
-        .or_else(|| config.get("creditUsagePercent").and_then(|v| v.as_f64()))?;
+        .or_else(|| config.get("creditUsagePercent").and_then(|v| v.as_f64()))
+        .or_else(|| (period.is_some() || config.get("billingPeriodEnd").is_some()).then_some(0.0))?;
     let label = match period.and_then(|p| p.get("type")).and_then(|v| v.as_str()) {
         Some("USAGE_PERIOD_TYPE_DAILY") => "Day",
         Some("USAGE_PERIOD_TYPE_WEEKLY") => "Week",
@@ -385,15 +489,12 @@ pub(super) fn grok_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnaps
     })
 }
 
-/// Who a Devin key belongs to, from its status reply.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct DevinIdentity {
     pub(super) email: Option<String>,
     pub(super) name: Option<String>,
 }
 
-/// Devin's `GetUserStatus`: daily/weekly quota (reported as REMAINING
-/// percent; meters show used), the plan, and the identity.
 pub(super) fn devin_usage_snapshot(
     body: &serde_json::Value,
 ) -> Option<(UsageSnapshot, DevinIdentity)> {
@@ -427,7 +528,6 @@ pub(super) fn devin_usage_snapshot(
         info.and_then(|i| str_field(i, "teamsTier")).as_deref(),
         info.and_then(|i| str_field(i, "planName")).as_deref(),
     );
-    // Identity alone is still worth keeping (the card gets its email).
     (identity.email.is_some() || !windows.is_empty()).then_some((
         UsageSnapshot {
             windows,
@@ -438,7 +538,6 @@ pub(super) fn devin_usage_snapshot(
     ))
 }
 
-/// "TEAMS_TIER_DEVIN_PRO" → "Devin Pro"; else the plan's own name.
 pub(super) fn devin_plan_label(tier: Option<&str>, plan_name: Option<&str>) -> Option<String> {
     if let Some(rest) = tier.and_then(|t| t.strip_prefix("TEAMS_TIER_"))
         && !matches!(rest, "" | "UNSPECIFIED")
@@ -470,9 +569,6 @@ pub(super) fn devin_plan_label(tier: Option<&str>, plan_name: Option<&str>) -> O
     })
 }
 
-/// GitHub's `copilot_internal/user`: each metered quota snapshot (premium
-/// requests on paid plans; chat/completions on Free) as a window. An
-/// all-unlimited plan has no meters but still reports its plan.
 pub(super) fn copilot_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnapshot> {
     let resets_at = parse_when(body.get("quota_reset_date_utc"))
         .or_else(|| day_start(body.get("quota_reset_date")))
@@ -549,7 +645,6 @@ pub(super) fn copilot_usage_snapshot(body: &serde_json::Value) -> Option<UsageSn
     })
 }
 
-/// The Nous portal's account: the subscription's monthly credits.
 pub(super) fn nous_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnapshot> {
     let subscription = body.get("subscription").filter(|s| s.is_object());
     let plan_label = subscription.and_then(|s| str_field(s, "plan")).map(|plan| {
@@ -579,7 +674,6 @@ pub(super) fn nous_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnaps
     })
 }
 
-/// A number arriving as JSON number or numeric string (proto3 int64s).
 fn json_f64(value: &serde_json::Value) -> Option<f64> {
     match value {
         serde_json::Value::Number(n) => n.as_f64(),
@@ -588,12 +682,10 @@ fn json_f64(value: &serde_json::Value) -> Option<f64> {
     }
 }
 
-/// Unix seconds as a number or proto3 int64 string.
 fn json_secs(value: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
     DateTime::<Utc>::from_timestamp(json_f64(value?)? as i64, 0)
 }
 
-/// A bare `YYYY-MM-DD` as that day's UTC midnight.
 fn day_start(value: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
     let day = chrono::NaiveDate::parse_from_str(value?.as_str()?, "%Y-%m-%d").ok()?;
     Some(day.and_hms_opt(0, 0, 0)?.and_utc())

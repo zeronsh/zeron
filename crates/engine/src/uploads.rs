@@ -1,24 +1,3 @@
-//! Uploads — attachment staging on the chat's host device
-//! (feature-inventory §3.7 "Uploads"; port of zeron's `uploads.ts`).
-//!
-//! The UI streams a file as base64 chunks (~60KB, sized for the relay when the
-//! target device is remote); chunks stage on disk under `{uploads_root}/tmp/
-//! {uploadId}/{seq}.b64` (surviving an engine restart mid-upload, unlike zeron's
-//! in-memory buffers), and `commit` assembles them into
-//! `{uploads_root}/{id8}-{name}` and returns the absolute path, which the
-//! composer appends to the prompt so the agent can read the file from disk.
-//! Attachments live only on the host device — every read proxies through the
-//! owning device via `ReadAttachmentChunk`; nothing is mirrored to the edge.
-//!
-//! `read_chunk` serves attachments back in 45KB base64 chunks. Path jail:
-//! only files under the uploads dir or a workspace-known chat cwd are readable
-//! (the RPC layer supplies the cwd roots). Workspace files must be supported
-//! image types, as in zeron; files in the uploads dir read back whatever their
-//! type, so a queued message can restore them for editing.
-//!
-//! `read_chat_image_chunk` serves the images an agent's reply names in
-//! Markdown, under a narrower jail: one chat's working folder only.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,41 +8,24 @@ use serde::Serialize;
 
 use crate::EngineError;
 
-/// A pending upload must finish within this window (covers slow mesh links).
 const STAGING_TTL: Duration = Duration::from_secs(10 * 60);
 
-/// Queued-attachment ref scheme (2026-08-19 incident: attachment staging was
-/// a blocking pre-step in front of QueueCommand, so a send died with the peer
-/// link instead of queueing). A ref names bytes by identity instead of by a
-/// device-local absolute path: `pending://{uploadId}/{fileName}`. The sender
-/// commits the bytes to its OWN uploads dir first (fast, offline-safe), the
-/// command queues immediately carrying refs, and the bytes chase it over the
-/// peer link. Any device resolves a ref against its own uploads dir — the
-/// deterministic committed name `{id8}-{sanitize(fileName)}` makes sender and
-/// host land the same file at the same relative path.
 pub const PENDING_REF_PREFIX: &str = "pending://";
 
 pub fn is_pending_ref(path: &str) -> bool {
     path.starts_with(PENDING_REF_PREFIX)
 }
 
-/// `pending://{uploadId}/{fileName}` (fileName is the ORIGINAL name; sanitize
-/// happens at resolution so both ends agree by construction).
 pub fn pending_ref(upload_id: &str, file_name: &str) -> String {
     format!("{PENDING_REF_PREFIX}{upload_id}/{file_name}")
 }
 
-/// Split a pending ref into `(upload_id, file_name)`.
 pub fn parse_pending_ref(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix(PENDING_REF_PREFIX)?;
     let (id, name) = rest.split_once('/')?;
     (!id.is_empty() && !name.is_empty()).then_some((id, name))
 }
 
-/// One queued attachment a `QueueCommand` asks the engine to deliver: the
-/// bytes are already committed to THIS device's uploads dir under
-/// `{id8}-{sanitize(file_name)}`; the transfer pushes them to the chat's
-/// host device by upload identity (never by arbitrary path).
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentTransfer {
@@ -71,8 +33,30 @@ pub struct AttachmentTransfer {
     pub file_name: String,
 }
 
-/// Pending refs listed on a text's attachment-ref lines (`- pending://…`).
-/// Line-wise so file names with spaces survive intact.
+pub fn rewrite_pending_ref(prompt: &str, reference: &str, absolute: &str) -> String {
+    let attribute = |path: &str| format!("image=\"{}\"", xml_attribute_escape(path));
+    prompt
+        .replace(&attribute(reference), &attribute(absolute))
+        .replace(reference, absolute)
+}
+
+fn xml_attribute_escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            '\r' => escaped.push_str("&#13;"),
+            '\n' => escaped.push_str("&#10;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
 pub fn pending_refs_in(text: &str) -> Vec<String> {
     text.lines()
         .filter_map(|line| {
@@ -81,31 +65,50 @@ pub fn pending_refs_in(text: &str) -> Vec<String> {
         })
         .collect()
 }
-/// Hard cap on an assembled file.
+pub fn attachment_lines_in(text: &str) -> Vec<String> {
+    let Some(at) = text.find("Attached images (local files") else {
+        return Vec::new();
+    };
+    text[at..]
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let path = line.trim_start().strip_prefix("- ")?.trim();
+            (!path.is_empty()).then(|| path.to_string())
+        })
+        .collect()
+}
+
+fn foreign_file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn is_upload_name(name: &str) -> bool {
+    let Some((id8, rest)) = name.split_once('-') else {
+        return false;
+    };
+    id8.len() == 8
+        && id8.chars().all(|c| c.is_ascii_alphanumeric())
+        && !rest.is_empty()
+        && sanitize(name) == name
+}
+
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
-/// Multiple of 3 so independent base64 chunks concatenate losslessly.
 const READ_CHUNK_BYTES: u64 = 45_000;
 
-/// `ReadAttachmentChunk` reply.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentChunk {
     pub name: String,
     pub mime_type: String,
-    /// Base64 of this chunk's byte range.
     pub data: String,
     pub next_offset: u64,
     pub done: bool,
 }
 
 struct UploadsInner {
-    /// Profile-scoped durable home for new committed attachments.
     dir: PathBuf,
-    /// Chunk staging (`{uploads_root}/tmp/{uploadId}/`).
     tmp: PathBuf,
-    /// Historical roots accepted for reads only. Writes and staging never use
-    /// them. RwLock: a local-profile import adds its source root at runtime so
-    /// imported transcripts resolve without an engine restart.
     read_only_roots: std::sync::RwLock<Vec<PathBuf>>,
 }
 
@@ -115,17 +118,14 @@ pub struct Uploads {
 }
 
 impl Uploads {
-    /// Use the historical device-global uploads directory.
     pub fn new(data_dir: &Path) -> Self {
         Self::from_root(&data_dir.join("uploads"))
     }
 
-    /// Use an already-resolved profile uploads directory.
     pub fn from_root(dir: &Path) -> Self {
         Self::from_root_with_fallback(dir, None)
     }
 
-    /// Use a profile root for all writes and an optional legacy read-only root.
     pub fn from_root_with_fallback(dir: &Path, legacy_read_root: Option<&Path>) -> Self {
         Self {
             inner: Arc::new(UploadsInner {
@@ -141,14 +141,10 @@ impl Uploads {
         }
     }
 
-    /// The durable uploads dir (a path-jail root).
     pub fn dir(&self) -> &Path {
         &self.inner.dir
     }
 
-    /// Accept `root` for reads from now on (idempotent). Profile import calls
-    /// this so transcripts that embed absolute paths under the local profile's
-    /// uploads root keep resolving after the switch to a synced profile.
     pub fn add_read_only_root(&self, root: &Path) {
         let mut roots = self
             .inner
@@ -160,9 +156,6 @@ impl Uploads {
         }
     }
 
-    /// Stage one base64 chunk. Positional (`seq`) writes are IDEMPOTENT: a client
-    /// retrying a chunk whose ack was lost overwrites the same slot instead of
-    /// double-appending. Callers without `seq` get append-only behavior.
     pub fn append(&self, upload_id: &str, data: &str, seq: Option<u64>) -> Result<(), EngineError> {
         let dir = self.staging_dir(upload_id)?;
         self.sweep();
@@ -174,7 +167,6 @@ impl Uploads {
         if at > 1_000_000 {
             return Err(EngineError::Other("Invalid chunk index".into()));
         }
-        // Base64 inflates by ~4/3; bound the staged payload against the file cap.
         let staged: u64 = chunk_files(&dir)?
             .iter()
             .filter(|(seq, _)| *seq != at)
@@ -188,8 +180,6 @@ impl Uploads {
         Ok(())
     }
 
-    /// Assemble the staged chunks into a durable file and return its absolute
-    /// path.
     pub fn commit(&self, upload_id: &str, file_name: &str) -> Result<String, EngineError> {
         let dir = self.staging_dir(upload_id)?;
         let mut parts = chunk_files(&dir)?;
@@ -197,8 +187,6 @@ impl Uploads {
             return Err(EngineError::Other("Unknown or expired upload".into()));
         }
         parts.sort_by_key(|(seq, _)| *seq);
-        // Positional appends may leave holes if a chunk never arrived — joining
-        // around them would silently corrupt the file.
         let mut joined = String::new();
         for (i, (seq, path)) in parts.iter().enumerate() {
             if *seq != i as u64 {
@@ -222,20 +210,61 @@ impl Uploads {
         Ok(path.to_string_lossy().to_string())
     }
 
-    /// The committed absolute path a pending ref resolves to on THIS device
-    /// (`{uploads_dir}/{id8}-{sanitize(name)}`), whether or not it exists yet.
+    pub fn commit_fetched(
+        &self,
+        upload_id: &str,
+        file_name: &str,
+        bytes: &[u8],
+    ) -> Result<String, EngineError> {
+        self.staging_dir(upload_id)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(EngineError::Other("Upload too large".into()));
+        }
+        std::fs::create_dir_all(&self.inner.dir)?;
+        std::fs::create_dir_all(&self.inner.tmp)?;
+        let target = self.pending_target(upload_id, file_name);
+        let part = self.inner.tmp.join(format!("{upload_id}.fetched"));
+        std::fs::write(&part, bytes)?;
+        std::fs::rename(&part, &target)?;
+        Ok(target.to_string_lossy().to_string())
+    }
+
     pub fn pending_target(&self, upload_id: &str, file_name: &str) -> PathBuf {
         let id8: String = upload_id.chars().take(8).collect();
-        // The id8 fragment becomes part of a file name — jail its charset the
-        // same way staging does (a hostile ref must not traverse).
         let id8 = sanitize(&id8);
         self.inner
             .dir
             .join(format!("{id8}-{}", sanitize(file_name)))
     }
 
-    /// Resolve a `pending://` ref against this device's uploads dir.
-    /// `Some(absolute)` iff the bytes have landed here.
+    pub fn local_copy(&self, path: &str) -> Option<String> {
+        if is_pending_ref(path) || Path::new(path).is_file() {
+            return None;
+        }
+        let name = foreign_file_name(path);
+        if !is_upload_name(name) {
+            return None;
+        }
+        let read_roots = self
+            .inner
+            .read_only_roots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        std::iter::once(self.inner.dir.clone())
+            .chain(read_roots)
+            .map(|root| root.join(name))
+            .find(|candidate| candidate.is_file())
+            .map(|found| found.to_string_lossy().to_string())
+    }
+
+    pub fn localize(&self, path: &str) -> Option<String> {
+        if is_pending_ref(path) {
+            return self.resolve_pending(path);
+        }
+        self.local_copy(path)
+    }
+
     pub fn resolve_pending(&self, path: &str) -> Option<String> {
         let (upload_id, file_name) = parse_pending_ref(path)?;
         let target = self.pending_target(upload_id, file_name);
@@ -244,8 +273,6 @@ impl Uploads {
             .then(|| target.to_string_lossy().to_string())
     }
 
-    /// Read one 45KB chunk of an attachment. `extra_roots` are the workspace's
-    /// known chat cwds — together with the uploads dir they form the path jail.
     pub fn read_chunk(
         &self,
         path: &str,
@@ -257,7 +284,6 @@ impl Uploads {
         let size = file.size;
         let start = offset.min(size);
         let next_offset = (start + READ_CHUNK_BYTES).min(size);
-        // Read ONLY this chunk's byte range — never the whole file per chunk.
         let mut buf = vec![0u8; (next_offset - start) as usize];
         let mut handle = std::fs::File::open(&file.resolved)?;
         handle.seek(std::io::SeekFrom::Start(start))?;
@@ -279,10 +305,7 @@ impl Uploads {
         })
     }
 
-    // ── internals ───────────────────────────────────────────────────────────
-
     fn staging_dir(&self, upload_id: &str) -> Result<PathBuf, EngineError> {
-        // The id becomes a directory name — jail it to a safe charset.
         let ok = !upload_id.is_empty()
             && upload_id.len() <= 64
             && upload_id
@@ -294,8 +317,6 @@ impl Uploads {
         Ok(self.inner.tmp.join(upload_id))
     }
 
-    /// Reclaim staging dirs whose newest chunk is older than the TTL (an upload
-    /// abandoned mid-stream must not hold up to 32MB forever).
     fn sweep(&self) {
         let Ok(entries) = std::fs::read_dir(&self.inner.tmp) else {
             return;
@@ -308,11 +329,6 @@ impl Uploads {
                 .flatten()
                 .filter_map(|f| f.metadata().ok()?.modified().ok())
                 .max();
-            // An empty dir is NOT free to reclaim: `append` creates the dir
-            // before writing the first chunk, and parallel chunk uploads run
-            // 3-wide — a sibling's sweep landing in that window deleted the
-            // dir out from under the first write (v0.2.12 "Couldn't stage the
-            // attachment locally"). Judge an empty dir by its own age.
             let newest = newest.or_else(|| entry.metadata().ok()?.modified().ok());
             let expired = match newest {
                 Some(at) => at.elapsed().map(|age| age > STAGING_TTL).unwrap_or(false),
@@ -326,11 +342,12 @@ impl Uploads {
 
     fn inspect(&self, path: &str, extra_roots: &[PathBuf]) -> Result<InspectedFile, EngineError> {
         let outside = || EngineError::Other("Attachment is outside the upload cache".into());
-        // Queued-attachment refs resolve against this device's uploads dir
-        // (present only once the transfer landed) — then jail as usual.
         let resolved_ref;
         let path = if is_pending_ref(path) {
             resolved_ref = self.resolve_pending(path).ok_or_else(outside)?;
+            resolved_ref.as_str()
+        } else if let Some(local) = self.local_copy(path) {
+            resolved_ref = local;
             resolved_ref.as_str()
         } else {
             path
@@ -353,8 +370,6 @@ impl Uploads {
         if meta.len() > MAX_BYTES {
             return Err(EngineError::Other("Attachment is too large".into()));
         }
-        // Files the user attached themselves read back whatever their type (a
-        // queued message restores them for editing); other roots stay image-only.
         let mime_type = match mime_by_ext(&resolved) {
             Some(mime) => mime,
             None if std::fs::canonicalize(&self.inner.dir)
@@ -387,14 +402,6 @@ struct InspectedFile {
     size: u64,
 }
 
-/// `path` canonicalized, when it lies strictly inside one of `roots`.
-///
-/// Jailed lexically BEFORE any filesystem call: tool chips and replies send
-/// paths an agent printed, and merely opening `\\host\share\a.png` (or an
-/// autofs `/net/host/…`) reaches out to that host — on Windows with the
-/// user's NTLM credentials. Roots match in raw and canonical form (`/var` vs
-/// `/private/var`, symlinked cwds). Then BOTH sides are canonicalized, so
-/// symlinks can't escape.
 fn jail(path: &str, roots: &[&Path]) -> Option<PathBuf> {
     let requested = lexical_components(Path::new(path))?;
     let lexically_allowed = roots.iter().any(|root| {
@@ -416,15 +423,6 @@ fn jail(path: &str, roots: &[&Path]) -> Option<PathBuf> {
         .then_some(resolved)
 }
 
-/// [`jail`] for one root, without following a single link below it: each
-/// component under the root is `lstat`ed before anything resolves the path,
-/// and a symlink (a Windows junction counts) refuses it unfollowed. So a link
-/// a repository planted can't send the read anywhere, not even to look: a
-/// junction to `\\host\share` would reach that host with the user's
-/// credentials. The root itself may sit behind links (`/tmp` →
-/// `/private/tmp`): a path matches it raw or canonical. Links swapped in
-/// after the walk aren't guarded: only the user's own processes could, and
-/// they can read all this already.
 fn jail_without_links(path: &str, root: &Path) -> Option<PathBuf> {
     let requested = lexical_components(Path::new(path))?;
     let canonical_root = std::fs::canonicalize(root).ok()?;
@@ -452,9 +450,6 @@ fn jail_without_links(path: &str, root: &Path) -> Option<PathBuf> {
     (resolved.starts_with(&canonical_root) && resolved != canonical_root).then_some(resolved)
 }
 
-/// A name Windows opens as a device in any folder and with any extension
-/// (`NUL.png`, `com1.jpg`, `CONIN$`), reaching a port or the console instead
-/// of a file.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn is_windows_device_name(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy().to_ascii_uppercase();
@@ -477,13 +472,6 @@ fn is_windows_device_name(name: &std::ffi::OsStr) -> bool {
         || numbered("LPT")
 }
 
-/// One chunk of an image an agent's reply names in Markdown (`![alt](path)`),
-/// read from strictly inside `root`, the chat's working folder as configured
-/// (the RPC layer resolves it and refuses home and anything above it), with
-/// no link on the way ([`jail_without_links`]). Only a PNG, JPEG, WebP, or
-/// GIF by its extension AND its first bytes, of at most
-/// [`zeron_proto::IMAGE_MAX_BYTES`]: not the uploads dir, not another chat's
-/// folder, not any other file type.
 pub fn read_chat_image_chunk(
     path: &str,
     offset: u64,
@@ -532,17 +520,12 @@ pub fn read_chat_image_chunk(
     })
 }
 
-/// An absolute local path's components with `.`/`..` resolved WITHOUT
-/// touching the filesystem. `None` for relative or drive-relative paths and
-/// for any Windows prefix but a drive letter (UNC, `\\.\` devices, verbatim
-/// non-disk). `C:` and `\\?\C:` agree; Windows compares case-insensitively.
 fn lexical_components(path: &Path) -> Option<Vec<std::ffi::OsString>> {
     use std::path::{Component, Prefix};
     if !path.is_absolute() {
         return None;
     }
     let mut out: Vec<std::ffi::OsString> = Vec::new();
-    // Prefix + root: `/..` is `/`, so `..` never pops below them.
     let mut anchor = 0;
     for component in path.components() {
         match component {
@@ -660,12 +643,17 @@ mod tests {
             ("sky.hdr".to_owned(), b"hdr".to_vec()),
         ];
         uploads.store_visual_assets("v:abc", &assets).unwrap();
-        let script = uploads.store_visual("v:abc", "return ui.text 'hi'").unwrap();
+        let script = uploads
+            .store_visual("v:abc", "return ui.text 'hi'")
+            .unwrap();
         let stem = script.strip_suffix("-visual.luau").unwrap();
         let names: Vec<String> =
             serde_json::from_slice(&std::fs::read(format!("{stem}-assets.json")).unwrap()).unwrap();
         assert_eq!(names, ["prism.glb", "sky.hdr"]);
-        assert_eq!(std::fs::read(format!("{stem}-asset-sky.hdr")).unwrap(), b"hdr");
+        assert_eq!(
+            std::fs::read(format!("{stem}-asset-sky.hdr")).unwrap(),
+            b"hdr"
+        );
         uploads.remove_visual("v:abc");
         assert_eq!(std::fs::read_dir(uploads.dir()).unwrap().count(), 0);
     }
@@ -690,7 +678,6 @@ mod tests {
         assert_eq!(std::fs::read(&image.path).unwrap(), png);
         assert_eq!(image.name, "before_fold.png");
         assert_eq!(image.mime_type, "image/png");
-        // A JPEG named .png is stored as what it is.
         let jpeg = uploads
             .store_shown_image(
                 "img:def",
@@ -726,9 +713,6 @@ mod tests {
 
     #[test]
     fn sweep_spares_a_fresh_empty_staging_dir() {
-        // The parallel-chunk race: uploader A has created its staging dir but
-        // not yet written chunk 0 when uploader B's sweep runs. The empty dir
-        // must survive; only an ABANDONED empty dir (older than the TTL) goes.
         let dir = tempfile::tempdir().unwrap();
         let uploads = Uploads::from_root(dir.path());
         let racing = dir.path().join("tmp").join("upload-racing");
@@ -743,8 +727,6 @@ mod tests {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            // A directory handle needs backup semantics; setting its timestamp
-            // needs FILE_WRITE_ATTRIBUTES rather than write access to its data.
             options.custom_flags(0x02000000).access_mode(0x100);
         }
         options.open(&racing).unwrap().set_modified(stale).unwrap();
@@ -785,15 +767,113 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let uploads = Uploads::from_root(dir.path());
         let r = pending_ref("abcd1234-rest", "my photo (1).png");
-        // Not landed yet.
         assert_eq!(uploads.resolve_pending(&r), None);
-        // Commit under the SAME identity → the ref resolves to the committed
-        // path (the invariant sender and host both rely on).
         uploads
             .append("abcd1234-rest", &BASE64.encode(b"img"), Some(0))
             .unwrap();
         let committed = uploads.commit("abcd1234-rest", "my photo (1).png").unwrap();
         assert_eq!(uploads.resolve_pending(&r), Some(committed));
+    }
+
+    fn committed_here(uploads: &Uploads) -> String {
+        uploads
+            .append(
+                "2fbd2b3b-9c1e",
+                &BASE64.encode(b"\x89PNG\r\n\x1a\n"),
+                Some(0),
+            )
+            .unwrap();
+        uploads.commit("2fbd2b3b-9c1e", "image.png").unwrap()
+    }
+
+    #[test]
+    fn another_users_windows_path_finds_this_devices_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let uploads = Uploads::new(dir.path());
+        let here = committed_here(&uploads);
+        let theirs = r"C:\Users\ADMIN\AppData\Local\Zeron\uploads\2fbd2b3b-image.png";
+        assert_eq!(uploads.local_copy(theirs), Some(here.clone()));
+        assert_eq!(uploads.localize(theirs), Some(here.clone()));
+        let other = "/Users/someone/.zeron/uploads/2fbd2b3b-image.png";
+        assert_eq!(uploads.local_copy(other), Some(here.clone()));
+        let mixed = "C:/Users/ADMIN/AppData/Local/Zeron/uploads/2fbd2b3b-image.png";
+        assert_eq!(uploads.local_copy(mixed), Some(here));
+    }
+
+    #[test]
+    fn a_path_that_reads_here_or_isnt_an_upload_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let uploads = Uploads::new(dir.path());
+        let here = committed_here(&uploads);
+        assert_eq!(uploads.local_copy(&here), None, "already this device's");
+        assert_eq!(
+            uploads.local_copy(r"C:\Users\ADMIN\Pictures\image.png"),
+            None
+        );
+        assert_eq!(
+            uploads.local_copy(r"C:\Users\ADMIN\uploads\0badf00d-image.png"),
+            None
+        );
+        assert_eq!(
+            uploads.local_copy(r"C:\Users\ADMIN\uploads\2fbd2b3b-image (1).png"),
+            None
+        );
+        assert_eq!(uploads.local_copy(r"C:\x\..\2fbd2b3b-image.png\.."), None);
+    }
+
+    #[test]
+    fn another_users_path_reads_back_from_this_devices_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let uploads = Uploads::new(dir.path());
+        committed_here(&uploads);
+        let theirs = r"C:\Users\ADMIN\AppData\Local\Zeron\uploads\2fbd2b3b-image.png";
+        let chunk = uploads.read_chunk(theirs, 0, &[]).unwrap();
+        assert_eq!(chunk.name, "2fbd2b3b-image.png");
+        assert_eq!(BASE64.decode(chunk.data).unwrap(), b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn attachment_lines_are_every_listed_path() {
+        let text = "Look\n\nAttached images (local files — open them to view):\n- C:\\Users\\ADMIN\\uploads\\2fbd2b3b-image.png\n- pending://u2/c.png";
+        assert_eq!(
+            attachment_lines_in(text),
+            vec![
+                "C:\\Users\\ADMIN\\uploads\\2fbd2b3b-image.png".to_string(),
+                "pending://u2/c.png".to_string()
+            ]
+        );
+        assert!(attachment_lines_in("- a list item with no trailer").is_empty());
+    }
+
+    #[test]
+    fn a_capture_attribute_and_the_trailer_each_get_their_own_spelling() {
+        let reference = "pending://u1/a&b.png";
+        let prompt = "look\n\n<appshot app=\"Notes\" image=\"pending://u1/a&amp;b.png\">\nbody\n</appshot>\n\n- pending://u1/a&b.png";
+        assert_eq!(
+            rewrite_pending_ref(prompt, reference, "/home/o'neil/u1-a_b.png"),
+            "look\n\n<appshot app=\"Notes\" image=\"/home/o&apos;neil/u1-a_b.png\">\nbody\n</appshot>\n\n- /home/o'neil/u1-a_b.png"
+        );
+        let plain = "<appshot image=\"pending://u1/a.png\">\n- pending://u1/a.png";
+        assert_eq!(
+            rewrite_pending_ref(plain, "pending://u1/a.png", "/a&b/a.png"),
+            "<appshot image=\"/a&amp;b/a.png\">\n- /a&b/a.png"
+        );
+    }
+
+    #[test]
+    fn fetched_bytes_land_where_the_ref_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        let uploads = Uploads::new(dir.path());
+        let reference = pending_ref("abcd1234-rest", "my photo (1).png");
+        assert_eq!(uploads.resolve_pending(&reference), None);
+
+        let path = uploads
+            .commit_fetched("abcd1234-rest", "my photo (1).png", b"png")
+            .unwrap();
+        assert_eq!(uploads.resolve_pending(&reference).as_deref(), Some(path.as_str()));
+        assert_eq!(std::fs::read(&path).unwrap(), b"png");
+        assert_eq!(std::fs::read_dir(dir.path().join("uploads/tmp")).unwrap().count(), 0);
+        assert!(uploads.commit_fetched("../evil", "a.png", b"png").is_err());
     }
 
     #[test]
@@ -824,7 +904,6 @@ mod tests {
             assert_eq!(chunk.mime_type, "application/octet-stream");
             assert!(chunk.done);
         }
-        // A non-image in a workspace root is still refused.
         let notes = workspace.path().join("notes.md");
         std::fs::write(&notes, "# not an upload").unwrap();
         assert!(
@@ -842,7 +921,6 @@ mod tests {
     fn pending_ref_traversal_cannot_escape_the_jail() {
         let dir = tempfile::tempdir().unwrap();
         let uploads = Uploads::from_root(dir.path());
-        // Hostile names sanitize into the jail rather than traversing out.
         let target = uploads.pending_target("../../../etc", "../../passwd");
         assert!(target.starts_with(dir.path()));
         assert!(!target.to_string_lossy().contains(".."));
@@ -879,9 +957,6 @@ mod tests {
             "shot.png".into(),
             escape.to_string_lossy().into_owned(),
         ];
-        // A link from outside every root into one canonicalizes inside the
-        // jail; refusing it proves the lexical check runs before any
-        // filesystem call on the requested path.
         #[cfg(unix)]
         {
             let link = elsewhere.path().join("link");
@@ -911,7 +986,6 @@ mod tests {
         assert_eq!(BASE64.decode(&chunk.data).unwrap(), png);
         assert!(chunk.done && chunk.mime_type == "image/png" && chunk.name == "before.png");
 
-        // A long file arrives in chunks that concatenate to it.
         let mut long = png.clone();
         long.resize(100_000, 7);
         std::fs::write(folder.path().join("long.png"), &long).unwrap();
@@ -967,8 +1041,6 @@ mod tests {
             (folder.path().join("photo.png"), "doesn't match its name"),
             (big, "too large"),
         ];
-        // No link is followed, even one that stays inside; a FIFO is never
-        // opened (it would block the read).
         #[cfg(unix)]
         {
             let link = |target: &Path, name: &str| {
@@ -1003,15 +1075,19 @@ mod tests {
             assert!(error.contains(why), "{path:?}: {error}");
         }
 
-        // A folder reached through a link of its own (`/tmp` on macOS)
-        // serves its images by either name.
         #[cfg(unix)]
         {
+            let real = std::fs::canonicalize(&inside).unwrap();
             let via = elsewhere.path().join("chat-folder");
             std::os::unix::fs::symlink(folder.path(), &via).unwrap();
-            for path in [via.join("shots").join("before.png"), inside.clone()] {
-                let chunk = read_chat_image_chunk(path.to_str().unwrap(), 0, &via)
-                    .unwrap_or_else(|e| panic!("{path:?}: {e}"));
+            for (root, path) in [
+                (folder.path(), inside.clone()),
+                (folder.path(), real.clone()),
+                (via.as_path(), via.join("shots").join("before.png")),
+                (via.as_path(), real.clone()),
+            ] {
+                let chunk = read_chat_image_chunk(path.to_str().unwrap(), 0, root)
+                    .unwrap_or_else(|e| panic!("{path:?} in {root:?}: {e}"));
                 assert_eq!(BASE64.decode(&chunk.data).unwrap(), png);
             }
         }
@@ -1071,7 +1147,6 @@ mod tests {
     }
 }
 
-/// Imported generated media: only these sanitized fields may leave the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedImage {
     pub path: String,
@@ -1111,8 +1186,6 @@ fn same_generated_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     a.is_file() && b.is_file() && a.len() == b.len() && a.modified().ok() == b.modified().ok()
 }
 
-/// Walk canonical descendants relative to a pinned directory descriptor. A
-/// concurrent directory/symlink replacement cannot redirect the source open.
 #[cfg(unix)]
 fn open_generated_file(
     root: &Path,
@@ -1141,8 +1214,6 @@ fn open_generated_file(
             } else {
                 0
             };
-        // SAFETY: a live directory fd and a NUL-terminated component; ownership
-        // of the returned fd transfers exactly once into File.
         let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
@@ -1160,10 +1231,6 @@ fn open_generated_file(
     Ok((std::fs::File::open(root.join(relative))?, Vec::new()))
 }
 
-// Windows has no openat equivalent in std. Hold every traversed directory
-// without delete sharing, reject reparse points, and deny write/delete sharing
-// on the source until publication. This prevents path replacement and writes
-// even when NTFS timestamps and file lengths would compare equal.
 #[cfg(windows)]
 fn open_generated_file(
     root: &Path,
@@ -1215,8 +1282,6 @@ fn open_generated_file(
 }
 
 impl Uploads {
-    /// Store an agent's `show_visual` script and return its absolute path.
-    /// It lives beside other attachments, so clients read it the same way.
     pub fn store_visual(&self, id: &str, script: &str) -> Result<String, EngineError> {
         use std::io::Write;
         std::fs::create_dir_all(self.dir())?;
@@ -1229,10 +1294,11 @@ impl Uploads {
         Ok(path.to_string_lossy().to_string())
     }
 
-    /// Store the files a visual's script uses, beside it: each as
-    /// `{id}-asset-{name}`, and `{id}-assets.json` listing their names
-    /// (clients find it from the script's path).
-    pub fn store_visual_assets(&self, id: &str, assets: &[(String, Vec<u8>)]) -> Result<(), EngineError> {
+    pub fn store_visual_assets(
+        &self,
+        id: &str,
+        assets: &[(String, Vec<u8>)],
+    ) -> Result<(), EngineError> {
         use std::io::Write;
         if assets.is_empty() {
             return Ok(());
@@ -1247,7 +1313,6 @@ impl Uploads {
                 .map_err(|err| EngineError::Other(err.to_string()))?;
             Ok(())
         };
-        // All or nothing: a failure part way removes what was written.
         let mut written = Vec::with_capacity(assets.len() + 1);
         let stored = (|| {
             let mut names = Vec::with_capacity(assets.len());
@@ -1258,7 +1323,8 @@ impl Uploads {
                 written.push(file);
                 names.push(name);
             }
-            let manifest = serde_json::to_vec(&names).map_err(|err| EngineError::Other(err.to_string()))?;
+            let manifest =
+                serde_json::to_vec(&names).map_err(|err| EngineError::Other(err.to_string()))?;
             write(&format!("{id}-assets.json"), &manifest)
         })();
         if stored.is_err() {
@@ -1269,7 +1335,6 @@ impl Uploads {
         stored
     }
 
-    /// Remove a visual's script and its assets.
     pub fn remove_visual(&self, id: &str) {
         let id = sanitize(id);
         let _ = std::fs::remove_file(self.dir().join(format!("{id}-visual.luau")));
@@ -1279,16 +1344,14 @@ impl Uploads {
             .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
         {
             for name in names {
-                let _ = std::fs::remove_file(self.dir().join(format!("{id}-asset-{}", sanitize(&name))));
+                let _ = std::fs::remove_file(
+                    self.dir().join(format!("{id}-asset-{}", sanitize(&name))),
+                );
             }
         }
         let _ = std::fs::remove_file(manifest);
     }
 
-    /// Store an image an agent shows with `show_image` as `{id}-image.{ext}`
-    /// (the file it came from may change or vanish). The bytes must be a PNG,
-    /// JPEG, WebP, or GIF the desktop can preview; `name` is the file name
-    /// shown with it.
     pub fn store_shown_image(
         &self,
         id: &str,
@@ -1305,7 +1368,6 @@ impl Uploads {
                 IMAGE_MAX_BYTES / (1024 * 1024)
             )));
         }
-        // From the header alone: refused here, not "unavailable" in the chat.
         let (width, height) = image::ImageReader::with_format(
             std::io::Cursor::new(bytes),
             image::ImageFormat::from_extension(ext).expect("a sniffed raster format"),
@@ -1334,8 +1396,6 @@ impl Uploads {
         })
     }
 
-    /// Copy a Codex-owned raster into the active profile without exposing the
-    /// original path to the journal, document, RPC readers, or relay.
     pub fn import_generated_image(
         &self,
         source: &Path,
@@ -1384,8 +1444,6 @@ impl Uploads {
             &mut temporary,
         )? + count as u64;
         after_copy();
-        // Check both the open inode and the name: replacement, growth, and
-        // same-size writes all invalidate this attempt before publication.
         if copied != before.len()
             || copied > MAX_GENERATED_IMAGE_BYTES
             || !same_generated_file(&before, &input.metadata()?)
@@ -1528,8 +1586,34 @@ mod generated_image_tests {
             .unwrap();
         assert_eq!(std::fs::read(&result.path).unwrap(), PNG);
         assert_eq!(std::fs::read_dir(store.path()).unwrap().count(), 1);
-        // All locks must be released after the operation.
         std::fs::write(&source, b"changed").unwrap();
         std::fs::rename(&parent, root.path().join("moved")).unwrap();
+    }
+
+    #[test]
+    fn shown_image_is_sniffed_idempotent_and_readable_from_uploads() {
+        let store = tempfile::tempdir().unwrap();
+        let uploads = Uploads::from_root(store.path());
+        let png = BASE64
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+            .unwrap();
+        let first = uploads.store_shown_image("same-id", "1.png", &png).unwrap();
+        let again = uploads.store_shown_image("same-id", "1.png", &png).unwrap();
+        assert_eq!(first, again);
+        assert_eq!(first.mime_type, "image/png");
+        assert!(first.path.ends_with("-image.png"));
+        let chunk = uploads.read_chunk(&first.path, 0, &[]).unwrap();
+        assert!(chunk.done);
+        assert_eq!(BASE64.decode(chunk.data).unwrap(), png);
+        assert!(
+            uploads
+                .store_shown_image("text", "x.bin", b"hello")
+                .is_err()
+        );
+        assert!(
+            uploads
+                .store_shown_image("bad-png", "x.png", b"\x89PNG\r\n\x1a\nnot a png")
+                .is_err()
+        );
     }
 }

@@ -1,18 +1,32 @@
-//! Zeron's version, as `ZERON_VERSION`: the root workspace's
-//! (`[workspace.package] version` in ../../Cargo.toml). zgx is a workspace of
-//! its own at 0.0.0, so its crate version says nothing of which Zeron this
-//! is. Templates are stamped with it (src/plugins/live.rs), and one made for
-//! another Zeron reads as out of date.
-//!
-//! And the app's own version, as `ZERON_APP_VERSION`: a beta build's
-//! (`ZERON_BETA_VERSION=0.2.136-beta.1` at build time, the release
-//! workflow's), else Zeron's. `zeron --version` prints it and the updater
-//! compares releases with it.
-
 fn main() {
-    // (Read as it runs, not with `env!`: a target dir shared between
-    // checkouts can run a build script compiled in another, which then
-    // read that checkout's manifest, or none once it was removed.)
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        use std::{path::PathBuf, process::Command};
+        let source = "native/dictation_permission.m";
+        println!("cargo:rerun-if-changed={source}");
+        let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let object = out.join("dictation-permission.o");
+        assert!(
+            Command::new("clang")
+                .args(["-fobjc-arc", "-c", source, "-o"])
+                .arg(&object)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("ar")
+                .arg("crus")
+                .arg(out.join("libdictation-permission.a"))
+                .arg(object)
+                .status()
+                .unwrap()
+                .success()
+        );
+        println!("cargo:rustc-link-search=native={}", out.display());
+        println!("cargo:rustc-link-lib=static=dictation-permission");
+        println!("cargo:rustc-link-lib=framework=AVFoundation");
+    }
+
     let dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
     let manifest = std::path::Path::new(&dir).join("../../Cargo.toml");
     println!("cargo:rerun-if-changed={}", manifest.display());
@@ -26,9 +40,20 @@ fn main() {
         .unwrap_or_else(|| version.clone());
     println!("cargo:rustc-env=ZERON_VERSION={version}");
     println!("cargo:rustc-env=ZERON_APP_VERSION={app}");
+
+    println!("cargo:rerun-if-changed=../../dist/windows/zeron.rc");
+    println!("cargo:rerun-if-changed=../../dist/windows/zeron.ico");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_resource::compile_for(
+            "../../dist/windows/zeron.rc",
+            &["zeron-zgx"],
+            embed_resource::NONE,
+        )
+        .manifest_required()
+        .expect("Windows app icon resource compilation failed");
+    }
 }
 
-/// `version = "…"` under `[workspace.package]`.
 fn workspace_version(toml: &str) -> Option<String> {
     let mut inside = false;
     for line in toml.lines() {

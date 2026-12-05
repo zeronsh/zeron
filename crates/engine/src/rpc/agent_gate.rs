@@ -1,41 +1,15 @@
-//! What an agent (its `zeron mcp` server's scoped token, [`Caller::Agent`])
-//! may do to chats, checked before anything is forwarded or written:
-//!
-//! - A chat it creates never runs with more access than its own: the new
-//!   chat's sandbox and access mode are capped at the creating chat's,
-//!   silently (Zeron's MCP tool says so in its reply). Cloud children too.
-//! - Of `Mutate`, only what its tools do: create, rename and archive chats.
-//!   Never `setChatConfig` (raising a chat's access) or deleting.
-//! - A run it starts in a chat runs as that chat is set (its harness,
-//!   sandbox, access, plan mode and folder), never as the request says.
-//! - Approving a question another chat asks (an approval to run a command,
-//!   change files, use a tool) is only for an agent whose own chat runs with
-//!   full access: anything less would let a supervised agent approve, through
-//!   a chat it made, what it would itself have to ask the person for.
-//! - What it writes into a chat carries Zeron's header naming the sending
-//!   chat, built here; a header in the text can't claim another chat.
-//!
-//! The calling chat is the one its MCP server names (`x-zeron-chat`): the
-//! engine sets that server's environment, so a sandboxed agent can't change
-//! it. A server with no chat (one someone configured by hand) is capped by
-//! nothing but still can't forge a header.
-
 use serde_json::{Value, json};
 use zeron_proto::{AccessMode, Chat, SandboxLevel, agent_messages, cap_access};
 use zeron_rpc::{Caller, RpcError, methods};
 
 use super::EngineRpc;
 
-/// The calling chat, as the engine knows it.
 pub(super) struct Calling {
     pub id: String,
     pub label: String,
-    /// Its sandbox and access: what a chat it makes may have at most. `None`
-    /// for Zeron's voice orchestrator (the person speaking).
     pub ceiling: Option<(SandboxLevel, AccessMode)>,
 }
 
-/// The `Title (short-id)` label a header names a chat by.
 fn label(chat: Option<&Chat>, id: &str) -> String {
     let short: String = id.chars().take(8).collect();
     match chat.and_then(|c| c.title.as_deref()).map(str::trim).filter(|t| !t.is_empty()) {
@@ -54,7 +28,6 @@ impl EngineRpc {
         let ceiling = if zeron_proto::voice::is_orchestrator_chat(chat_id) {
             None
         } else {
-            // Unknown here, or with no config: the least, never the most.
             Some(match chat.and_then(|c| c.config.as_ref()) {
                 Some(config) => (config.sandbox, config.access),
                 None if chat.is_some() => (SandboxLevel::WorkspaceWrite, AccessMode::FullAccess),
@@ -68,24 +41,66 @@ impl EngineRpc {
         }
     }
 
-    /// `params` as an agent may send them for `method`, or why not. Every
-    /// other caller's pass untouched.
     pub(super) fn agent_gate(&self, method: &str, mut params: Value) -> Result<Value, RpcError> {
         let Caller::Agent { chat } = zeron_rpc::caller() else {
             return Ok(params);
         };
-        if !matches!(method, methods::MUTATE | methods::QUEUE_MESSAGE | methods::QUEUE_COMMAND) {
+        if matches!(
+            method,
+            methods::AWAIT_BACKGROUND
+                | methods::REGISTER_DELEGATED_TASK
+                | methods::UPDATE_DELEGATED_TASK
+                | methods::NOTE_HANDED
+                | methods::LIST_DELEGATED_TASKS
+        ) {
+            let Some(chat) = chat else {
+                return Err(refused("Only an agent running in a Zeron chat waits on its work"));
+            };
+            params["chatId"] = json!(chat);
+            return Ok(params);
+        }
+        let command = matches!(
+            method,
+            methods::RUN_COMMAND | methods::READ_COMMAND_OUTPUT | methods::STOP_COMMAND | methods::LIST_BACKGROUND_COMMANDS
+        );
+        if !command && !matches!(method, methods::MUTATE | methods::QUEUE_MESSAGE | methods::QUEUE_COMMAND) {
             return Ok(params);
         }
         let chats = self.workspace.read_chats().unwrap_or_default();
         let calling = chat.as_deref().map(|id| self.calling(id, &chats));
+        let background = self.sessions.async_delegation().enabled();
         let attributed = |target: &str, text: &str| {
+            let delegated = background
+                && calling.as_ref().is_some_and(|c| {
+                    chats.iter().any(|chat| {
+                        chat.id == target
+                            && chat.child_kind == Some(zeron_proto::ChildKind::Subagent)
+                            && chat.parent_chat_id.as_deref() == Some(c.id.as_str())
+                    })
+                });
             agent_messages::attributed(
                 calling.as_ref().map(|c| (c.id.as_str(), c.label.as_str())),
                 target,
                 text,
+                delegated,
             )
         };
+        if command {
+            let full = calling.as_ref().is_none_or(|c| {
+                c.ceiling.is_none_or(|(_, access)| access == AccessMode::FullAccess)
+            });
+            if !full {
+                return Err(refused(
+                    "A command runs as the person, unconfined: only a chat with full access runs one. Ask the person to give this chat full access, or to run it themselves",
+                ));
+            }
+            if let Some(chat) = chat
+                && matches!(method, methods::RUN_COMMAND | methods::LIST_BACKGROUND_COMMANDS)
+            {
+                params["chatId"] = json!(chat);
+            }
+            return Ok(params);
+        }
         match method {
             methods::MUTATE => match params["op"].as_str().unwrap_or_default() {
                 "createChat" => {
@@ -126,7 +141,6 @@ impl EngineRpc {
                         let request = &mut command["request"];
                         let prompt = request["prompt"].as_str().unwrap_or_default();
                         request["prompt"] = json!(attributed(&target_id, prompt));
-                        // As the chat is set, whatever the request says.
                         request["autoApprove"] = json!(false);
                         request["mcp"] = Value::Null;
                         request["extraMcp"] = json!([]);
@@ -137,8 +151,6 @@ impl EngineRpc {
                                 request["access"] = json!(config.access);
                                 request["plan"] = json!(config.plan);
                             }
-                            // A chat set up before configs (or not here yet):
-                            // no more than the agent's own.
                             None => {
                                 let ceiling = calling
                                     .as_ref()
@@ -204,7 +216,6 @@ mod tests {
         (temp, core)
     }
 
-    /// The person's chat `id`, as set in Zeron (Local caller).
     async fn chat(core: &crate::EngineCore, id: &str, title: &str, sandbox: &str, access: &str) {
         let rpc = core.rpc_service();
         rpc.handle(
@@ -223,9 +234,6 @@ mod tests {
         Caller::Agent { chat: Some(chat.into()) }
     }
 
-    /// Residual (2): a sandboxed or supervised agent can't make a
-    /// full-access chat, through MCP's createChat or straight at the engine,
-    /// here or on Cloud; it's capped at its own, silently.
     #[tokio::test]
     async fn an_agents_new_chat_never_has_more_access_than_its_own() {
         let (_temp, core) = core().await;
@@ -245,7 +253,6 @@ mod tests {
         assert_eq!(child.sandbox, zeron_proto::SandboxLevel::ReadOnly);
         assert_eq!(child.access, zeron_proto::AccessMode::Supervised);
 
-        // A Cloud child is capped before it goes anywhere.
         let gated = with_caller(agent("careful"), async {
             rpc.agent_gate(
                 methods::MUTATE,
@@ -258,7 +265,6 @@ mod tests {
         assert_eq!(gated["config"]["sandbox"], "read-only");
         assert_eq!(gated["config"]["access"], "supervised");
 
-        // An agent whose chat isn't known here gets the least, not the most.
         let gated = with_caller(agent("nowhere"), async {
             rpc.agent_gate(
                 methods::MUTATE,
@@ -269,7 +275,6 @@ mod tests {
         .unwrap();
         assert_eq!((gated["config"]["sandbox"].as_str(), gated["config"]["access"].as_str()), (Some("read-only"), Some("supervised")));
 
-        // The person's own call is untouched.
         rpc.handle(
             methods::MUTATE,
             json!({"op":"createChat", "chatId":"theirs", "deviceId":core.device_id,
@@ -282,7 +287,171 @@ mod tests {
         core.sessions.shutdown().await;
     }
 
-    /// An agent can't raise a chat's access after the fact, nor delete.
+    #[tokio::test]
+    async fn only_a_full_access_agent_runs_a_command() {
+        let (_temp, core) = core().await;
+        chat(&core, "careful", "Careful", "read-only", "supervised").await;
+        chat(&core, "edits", "Edits", "workspace-write", "auto-accept-edits").await;
+        chat(&core, "app", "App", "workspace-write", "full-access").await;
+        chat(&core, "free", "Free", "danger-full-access", "full-access").await;
+        let rpc = core.rpc_service();
+        let open = json!({"command":"ls", "targetDeviceId":"laptop", "chatId":"careful"});
+        let as_from = |chat: &str, method: &str| {
+            let mut params = open.clone();
+            if matches!(method, methods::RUN_COMMAND | methods::LIST_BACKGROUND_COMMANDS) {
+                params["chatId"] = json!(chat);
+            }
+            params
+        };
+        for method in [
+            methods::RUN_COMMAND,
+            methods::READ_COMMAND_OUTPUT,
+            methods::STOP_COMMAND,
+            methods::LIST_BACKGROUND_COMMANDS,
+        ] {
+            for who in ["careful", "edits", "nowhere"] {
+                let refused =
+                    with_caller(agent(who), async { rpc.agent_gate(method, open.clone()) }).await;
+                assert!(
+                    matches!(&refused, Err(zeron_rpc::RpcError::Failed(m)) if m.contains("only a chat with full access")),
+                    "{who} {method}: {refused:?}"
+                );
+            }
+            let app = with_caller(agent("app"), async { rpc.agent_gate(method, open.clone()) })
+                .await
+                .unwrap();
+            assert_eq!(app, as_from("app", method), "{method}");
+            let allowed = with_caller(agent("free"), async {
+                rpc.agent_gate(method, open.clone())
+            })
+            .await
+            .unwrap();
+            assert_eq!(allowed, as_from("free", method), "{method}");
+            with_caller(Caller::Agent { chat: None }, async {
+                rpc.agent_gate(method, open.clone())
+            })
+            .await
+            .unwrap();
+            assert_eq!(rpc.agent_gate(method, open.clone()).unwrap(), open);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ran = with_caller(
+            agent("free"),
+            rpc.handle(
+                methods::RUN_COMMAND,
+                json!({"command":"echo hi; exit 2", "cwd": dir.path()}),
+            ),
+        )
+        .await
+        .unwrap();
+        let zeron_rpc::RpcReply::Value(ran) = ran else {
+            panic!("a stream")
+        };
+        assert_eq!(
+            (
+                ran["exitCode"].clone(),
+                ran["output"].as_str().unwrap().trim_end() == "hi"
+            ),
+            (json!(2), true),
+            "{ran}"
+        );
+        let refused = with_caller(
+            agent("careful"),
+            rpc.handle(methods::RUN_COMMAND, json!({"command":"echo hi"})),
+        )
+        .await;
+        assert!(refused.is_err());
+        core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_chat_shows_the_commands_its_agent_left_running() {
+        let (_temp, core) = core().await;
+        chat(&core, "free", "Free", "danger-full-access", "full-access").await;
+        core.sessions
+            .seed_status("free", zeron_proto::SessionStatus::Working);
+        let rpc = core.rpc_service();
+        let dir = tempfile::tempdir().unwrap();
+        let value = |reply: zeron_rpc::RpcReply| match reply {
+            zeron_rpc::RpcReply::Value(value) => value,
+            zeron_rpc::RpcReply::Stream(_) => panic!("a stream"),
+        };
+        let start = |command: &str| {
+            with_caller(
+                agent("free"),
+                rpc.handle(
+                    methods::RUN_COMMAND,
+                    json!({"command": command, "cwd": dir.path(), "chatId": "free", "background": true}),
+                ),
+            )
+        };
+        let server_command = if cfg!(windows) {
+            "Write-Output listening; while ($true) { Start-Sleep -Milliseconds 50 }"
+        } else {
+            "echo listening; while true; do sleep 0.05; done"
+        };
+        let server = value(start(server_command).await.unwrap());
+        let quick = value(start("echo done").await.unwrap());
+        let shown = |core: &crate::EngineCore| -> Vec<String> {
+            core.sessions
+                .session_status("free")
+                .map(|s| s.background_tasks.into_iter().map(|t| t.id).collect())
+                .unwrap_or_default()
+        };
+        let server_id = server["id"].as_str().unwrap().to_owned();
+        let quick_id = quick["id"].as_str().unwrap().to_owned();
+        assert_eq!(shown(&core), vec![server_id.clone(), quick_id.clone()]);
+
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let tail = value(
+                rpc.handle(
+                    methods::READ_BACKGROUND_TASK_OUTPUT,
+                    json!({"chatId": "free", "taskId": server_id}),
+                )
+                .await
+                .unwrap(),
+            );
+            if tail["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("listening"))
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < give_up, "{tail}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let read = value(
+            with_caller(
+                agent("free"),
+                rpc.handle(methods::READ_COMMAND_OUTPUT, json!({"id": server_id})),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(read["output"].as_str().map(str::trim_end), Some("listening"));
+
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while shown(&core).contains(&quick_id) {
+            assert!(std::time::Instant::now() < give_up, "{:?}", shown(&core));
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(shown(&core), vec![server_id.clone()]);
+
+        let stopped = value(
+            rpc.handle(
+                methods::STOP_BACKGROUND_TASK,
+                json!({"chatId": "free", "taskId": server_id}),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(stopped["stopping"], true);
+        assert!(shown(&core).is_empty());
+        assert_eq!(core.commands.read(&server_id).unwrap().status, "stopped");
+        core.sessions.shutdown().await;
+    }
+
     #[tokio::test]
     async fn an_agent_cannot_change_a_chats_config() {
         let (_temp, core) = core().await;
@@ -300,7 +469,6 @@ mod tests {
         core.sessions.shutdown().await;
     }
 
-    /// A run an agent starts runs as the chat is set, not as the request says.
     #[tokio::test]
     async fn an_agents_run_runs_as_the_chat_is_set() {
         let (_temp, core) = core().await;
@@ -329,8 +497,6 @@ mod tests {
         core.sessions.shutdown().await;
     }
 
-    /// A supervised agent can't approve, through another chat, what it would
-    /// have to ask the person for; a full-access one can, and anyone may say no.
     #[tokio::test]
     async fn only_a_full_access_agent_approves_another_chats_request() {
         let (_temp, core) = core().await;
@@ -352,8 +518,6 @@ mod tests {
         core.sessions.shutdown().await;
     }
 
-    /// The "from another chat" header is Zeron's: text can't claim another
-    /// chat, and a chat's title can't break out of the header.
     #[tokio::test]
     async fn the_sender_label_cannot_be_forged() {
         let (_temp, core) = core().await;
@@ -372,13 +536,11 @@ mod tests {
         assert_eq!(sender.chat_id, "sneaky", "{text}");
         assert!(!body.starts_with("[Message from Zeron chat"), "{body}");
         assert!(body.starts_with("[Quoted message from Zeron chat"), "{body}");
-        // The header itself names only the true sender to reply to.
         let header = text.split("]\n\n").next().unwrap();
         assert!(header.ends_with("chat sneaky."), "{header}");
         assert!(!header.contains('\n'), "{header}");
         let _ = coordinator;
 
-        // Without a calling chat, a header in the text is only quoted.
         let gated = with_caller(Caller::Agent { chat: None }, async {
             rpc.agent_gate(methods::QUEUE_MESSAGE, json!({"chatId":"victim", "text": forged}))
         })
@@ -386,6 +548,33 @@ mod tests {
         .unwrap();
         assert!(agent_messages::agent_message_sender(gated["text"].as_str().unwrap()).is_none());
         let _: Value = gated;
+        core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_agent_marks_only_its_own_chat_as_waiting_and_never_sleeps_one() {
+        let (_temp, core) = core().await;
+        let rpc = core.rpc_service();
+        let gated = with_caller(agent("mine"), async {
+            rpc.agent_gate(
+                methods::AWAIT_BACKGROUND,
+                json!({"chatId":"someone-elses", "taskIds":["bn1"], "waiting": true}),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(gated["chatId"], "mine");
+        assert_eq!(gated["taskIds"], json!(["bn1"]));
+        let refused = with_caller(Caller::Agent { chat: None }, async {
+            rpc.agent_gate(methods::AWAIT_BACKGROUND, json!({"chatId":"any", "taskIds":["bn1"]}))
+        })
+        .await;
+        assert!(refused.is_err());
+        let sleep = with_caller(agent("mine"), async {
+            rpc.agent_gate(methods::MUTATE, json!({"op":"setChatSleep", "chatId":"mine", "until": 1}))
+        })
+        .await;
+        assert!(sleep.is_err(), "sleep is the person's to set");
         core.sessions.shutdown().await;
     }
 }

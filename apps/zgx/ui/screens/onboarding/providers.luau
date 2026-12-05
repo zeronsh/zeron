@@ -1,24 +1,6 @@
--- The coding agents on this Mac, the last numbered step either way, in
--- Settings → Providers' own cards (ds.ProviderCard): each agent with its
--- version and switch, its accounts with their plan and usage, and at its
--- foot the way to connect one, so several can be connected here as in
--- Settings. The gallery's Your agents is the design, and its states are
--- this step's: looking, found, a sign-in waiting or failed (in the card's
--- foot), none installed (the agents to install, each a click; Skip for
--- now, since the rest of the app works without one), an install under way,
--- and this Mac couldn't be checked (Skip for now again). The words and the
--- cards scroll together, the title giving way to a small one in the top.
---
--- What's found is the engine's (account/agents). The cards are a keyed
--- `ui.each` whose rows get their agent as state: an agent's card is built
--- once and changes in place as its switch flips, its sign-in starts and
--- ends, its accounts come and go and their usage moves, so the button just
--- pressed stays, and the page keeps its scroll (tests/providers_stability).
--- Only the step's own states swap (`presence`), as only they replace what
--- shows.
-
 local ds = require("@ds")
 local agents = require("@account/agents")
+local toast = require("@ds/toast")
 local state = require("./state")
 local Onboarding = ds.Onboarding
 
@@ -28,7 +10,6 @@ local function now(): agents.Now
 	return agents.now:get() :: agents.Now
 end
 
--- The agents shown: those with a mark (every one Zeron runs but a test rig).
 local function shown(): { agents.Agent }
 	local out = {}
 	for _, a in now().list do
@@ -53,7 +34,6 @@ local function by_id(a: agents.Agent): string
 	return a.id
 end
 
--- Which of the step's states it's in.
 local function kind(): string
 	local s = now().state
 	if s == "looking" or s == "unavailable" then
@@ -62,20 +42,14 @@ local function kind(): string
 	return if #installed() == 0 then "install" else "found"
 end
 
--- Nothing to sign into: the way on is Skip for now.
 local function checked(): boolean
 	local k = kind()
 	return k == "install" or k == "unavailable"
 end
 
--- An agent's card, from its row of the list (`row`, the agent as it
--- stands): built once, everything on it read from the row.
 local function card(row: State<agents.Agent>): Node
 	local first = row:peek()
 	local id = first.id
-	-- The switch is the card's own, for as long as the card stands. It
-	-- follows the engine, and a flip goes to the engine, whose answer comes
-	-- back in the row.
 	local on = ui.use_state(first.enabled)
 	local engine_said = first.enabled
 	ui.effect(function()
@@ -113,13 +87,40 @@ local function card(row: State<agents.Agent>): Node
 		on_add = function()
 			agents.sign_in(id)
 		end,
+		groups = if first.groups
+			then function()
+				return (row:get().groups or {}) :: any
+			end
+			else nil,
+		login_for = function(): string?
+			return row:get().login_for
+		end,
+		on_add_to = function(provider: string)
+			agents.sign_in_to(id, provider)
+		end,
+		on_add_key = function(provider: string, key: string, name: string?): any
+			return agents.add_key(id, provider, key, name)
+		end,
+		on_rename = function(acc, name: string): any
+			return agents.rename(id, acc.id, name)
+		end,
+		keys_here = function(): boolean
+			return agents.now:get().target == nil
+		end,
+		key_request = function(): string?
+			local agent, provider = string.match(agents.key_request:get(), "^([^:]+):(.+)$")
+			return if agent == id then provider else nil
+		end,
+		key_request_seen = function()
+			agents.key_request:set("")
+		end,
 		on_code = function(code: string)
 			agents.complete(id, code)
 		end,
 		settle = function(next: string)
 			local login = row:peek().login
 			if next == "waiting" then
-				agents.sign_in(id)
+				agents.retry(row:peek())
 			elseif login == "waiting" or login == "code" then
 				agents.cancel(id)
 			else
@@ -128,7 +129,14 @@ local function card(row: State<agents.Agent>): Node
 		end,
 		on_switch = function(acc)
 			if acc.id then
-				agents.switch(id, acc.id)
+				agents.switch(id, acc.id):after(function() end, function(err: any)
+					local message = if type(err) == "table" then err.message else nil
+					toast.show {
+						title = ui.t("settings.providers.couldnt_switch"):get(),
+						body = if message == "offline" then nil else message,
+						tone = "danger",
+					}
+				end)
 			end
 		end,
 		on_remove = function(acc)
@@ -149,9 +157,6 @@ local function cards(): Node
 	}
 end
 
--- Nothing on this Mac: the agents Zeron can install, a click each; one it
--- can't says to install it yourself. A row each, keyed, its install under
--- way read from its row; each brings the rule above it but the first.
 local function install(): Node
 	local function top(): string?
 		local list = shown()
@@ -192,11 +197,8 @@ local function body(k: string): Node
 end
 
 return function(props: Props): Node
-	-- (Once a visit: a hot reload doesn't ask again.)
 	state.once_a_visit("agents", agents.load)
-	-- The words and the cards scroll together (ds.Onboarding.ScrollStep).
 	return Onboarding.ScrollStep {
-		-- (A reload puts its titles back as they were.)
 		place = "providers",
 		step = props.step,
 		count = props.count,
@@ -211,12 +213,10 @@ return function(props: Props): Node
 		},
 		form = {
 			measure = Onboarding.LIST_MEASURE,
-			-- Nothing to run yet: the title asks for one.
 			title = function()
 				local k = kind()
 				return if k == "install" then ui.t("onboarding.providers.title_install"):get() else ui.t("onboarding.providers.title"):get()
 			end :: any,
-			-- (One line in every state, so the title never moves.)
 			body = function()
 				local k = kind()
 				if k == "looking" then
@@ -229,7 +229,6 @@ return function(props: Props): Node
 				return ui.t("onboarding.providers.found", { n = #installed() }):get()
 			end,
 		},
-		-- The step's own states: these alone swap what shows.
 		ui.presence(kind, body, { w_full = true, enter = { opacity = { 0, 1 }, duration = 140 }, exit = { opacity = 0, duration = 80 }, mode = "wait" }),
 	}
 end

@@ -1,40 +1,14 @@
-//! Where a plugin's requests may go (`zeron.fetch`, "network").
-//!
-//! "network" is the internet: public addresses. Never, unless the manifest
-//! names the host: this device (`localhost`, `127.0.0.1`, `::1`), your
-//! network (`10.…`, `192.168.…`, `172.16–31.…`, `fc00::/7`, `.local`),
-//! carrier and Tailscale space (`100.64.0.0/10`). Never at all: link-local
-//! space, where clouds keep instance metadata and credentials
-//! (`169.254.169.254`, `fe80::/10`), and addresses no host has (`0.0.0.0`,
-//! multicast, reserved). An address is checked as it is connected to (after
-//! DNS, so a name that later resolves somewhere private is caught) and
-//! again on every redirect.
-//!
-//! `"network": { "hosts": ["api.example.com", "*.example.org",
-//! "localhost:8080"] }` in a manifest narrows a plugin to those hosts
-//! (shown at consent), and is the only way to reach a private one: named
-//! exactly (no `*.`), with its port when it gives one. [`risky`] says which
-//! entries reach this device or your network, for consent to say so.
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-/// Hosts a manifest may name, at most.
 pub const MAX_HOSTS: usize = 64;
 
-/// Why `ip` is private or unreachable, if it is: `Never` for space no
-/// plugin reaches (metadata, unspecified, multicast), `Private` for this
-/// device and your network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
     Public,
-    /// This device or a network you're on: only a host named exactly.
     Private,
-    /// Link-local (instance metadata), unspecified, multicast, broadcast,
-    /// reserved, documentation: never.
     Never,
 }
 
-/// Where `ip` is.
 pub fn place(ip: IpAddr) -> Place {
     match ip {
         IpAddr::V4(v4) => place_v4(v4),
@@ -47,14 +21,12 @@ fn place_v4(ip: Ipv4Addr) -> Place {
     if ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || a == 0 {
         return Place::Never;
     }
-    // Documentation, benchmarking, IETF protocol, reserved (240/4).
     if (a, b, c) == (192, 0, 2) || (a, b, c) == (198, 51, 100) || (a, b, c) == (203, 0, 113) {
         return Place::Never;
     }
     if (a == 198 && (b & 0xfe) == 18) || (a, b, c) == (192, 0, 0) || a >= 240 {
         return Place::Never;
     }
-    // (Alibaba's metadata, inside carrier space.)
     if ip == Ipv4Addr::new(100, 100, 100, 200) {
         return Place::Never;
     }
@@ -65,12 +37,10 @@ fn place_v4(ip: Ipv4Addr) -> Place {
 }
 
 fn place_v6(ip: Ipv6Addr) -> Place {
-    // An IPv4 address inside an IPv6 one is where it really goes.
     if let Some(v4) = ip.to_ipv4_mapped() {
         return place_v4(v4);
     }
     let s = ip.segments();
-    // IPv4-compatible (::a.b.c.d), NAT64 (64:ff9b::/96), 6to4 (2002::/16).
     if s[..6] == [0, 0, 0, 0, 0, 0] && !ip.is_loopback() && !ip.is_unspecified() {
         return place_v4(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8));
     }
@@ -83,11 +53,9 @@ fn place_v6(ip: Ipv6Addr) -> Place {
     if ip.is_unspecified() || ip.is_multicast() {
         return Place::Never;
     }
-    // Link-local fe80::/10 and the old site-local fec0::/10; documentation.
     if (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xffc0) == 0xfec0 || (s[0], s[1]) == (0x2001, 0x0db8) {
         return Place::Never;
     }
-    // Teredo (2001::/32) tunnels to an address it hides: not reachable here.
     if (s[0], s[1]) == (0x2001, 0) {
         return Place::Never;
     }
@@ -97,19 +65,14 @@ fn place_v6(ip: Ipv6Addr) -> Place {
     Place::Public
 }
 
-/// One `network.hosts` entry: a host (or `*.` and a domain), and a port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostRule {
-    /// Lowercase; an IPv6 address without brackets.
     pub host: String,
-    /// `*.example.org`: any name under it (never a private one).
     pub wildcard: bool,
     pub port: Option<u16>,
 }
 
 impl HostRule {
-    /// `api.example.com`, `*.example.org`, `localhost:8080`, `10.0.0.5`,
-    /// `[::1]:3000`; no scheme, path or credentials.
     pub fn parse(entry: &str) -> Result<HostRule, String> {
         let bad = || format!("\"{entry}\" isn't a host (api.example.com, *.example.org, localhost:8080)");
         let entry = entry.trim();
@@ -155,19 +118,19 @@ impl HostRule {
     }
 
     fn matches(&self, host: &str, port: u16) -> bool {
+        self.matches_host(host) && self.port.is_none_or(|p| p == port)
+    }
+
+    fn matches_host(&self, host: &str) -> bool {
         let host = host.trim_end_matches('.');
-        let named = if self.wildcard {
+        if self.wildcard {
             host.len() > self.host.len() && host.ends_with(&self.host) && host[..host.len() - self.host.len()].ends_with('.')
         } else {
             host == self.host
-        };
-        named && self.port.is_none_or(|p| p == port)
+        }
     }
 }
 
-/// Whether a `network.hosts` entry reaches this device or your network
-/// (consent words it so): `localhost`, a private address, `.local`,
-/// `.internal`, `.lan`, `.home.arpa`, or a one-label name.
 pub fn risky(entry: &str) -> bool {
     let Ok(rule) = HostRule::parse(entry) else { return true };
     if let Ok(ip) = rule.host.parse::<IpAddr>() {
@@ -176,21 +139,28 @@ pub fn risky(entry: &str) -> bool {
     let host = rule.host.as_str();
     host == "localhost"
         || !host.contains('.')
+        || ends_in_a_number(host)
         || [".localhost", ".local", ".internal", ".lan", ".home.arpa", ".intranet", ".corp"]
             .iter()
             .any(|tail| host.ends_with(tail))
 }
 
-/// A plugin's network rules: open (any public host) or its manifest's
-/// `network.hosts`.
+fn ends_in_a_number(host: &str) -> bool {
+    let last = host.trim_end_matches('.').rsplit('.').next().unwrap_or(host);
+    let hex = last.strip_prefix("0x").map(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()));
+    hex.unwrap_or_else(|| !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub fn names_exactly(entry: &str) -> bool {
+    entry != "*" && !entry.trim_start().starts_with("*.")
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Policy {
     hosts: Vec<HostRule>,
 }
 
 impl Policy {
-    /// From a manifest's `network.hosts` (each already valid; see
-    /// [`HostRule::parse`]).
     pub fn new(hosts: &[String]) -> Result<Policy, String> {
         if hosts.len() > MAX_HOSTS {
             return Err(format!("A plugin names {MAX_HOSTS} hosts at most"));
@@ -198,8 +168,6 @@ impl Policy {
         Ok(Policy { hosts: hosts.iter().map(|h| HostRule::parse(h)).collect::<Result<_, _>>()? })
     }
 
-    /// Whether `host:port` (a URL's) may be asked at all: any, or one the
-    /// manifest names.
     pub fn host(&self, host: &str, port: u16) -> Result<(), String> {
         let host = unbracket(host);
         if self.hosts.is_empty() || self.hosts.iter().any(|r| r.matches(&host, port)) {
@@ -209,8 +177,6 @@ impl Policy {
         }
     }
 
-    /// Whether `ip`, which `host:port` resolved to (or is), may be
-    /// connected to.
     pub fn address(&self, host: &str, port: u16, ip: IpAddr) -> Result<(), String> {
         let host = unbracket(host);
         match place(ip) {
@@ -223,9 +189,6 @@ impl Policy {
         }
     }
 
-    /// Whether `ip`, which the name `host` resolved to, may be connected to
-    /// on any port [`Policy::host`] allowed (what a resolver checks: it
-    /// knows the name, not the port).
     pub fn resolved(&self, host: &str, ip: IpAddr) -> Result<(), String> {
         let host = unbracket(host);
         match place(ip) {
@@ -238,10 +201,15 @@ impl Policy {
         }
     }
 
-    /// Whether a header may be sent to `host:port`: never `Host` or what
-    /// shapes the connection; credentials (`Authorization`, `Cookie`) only
-    /// to a host the manifest names.
     pub fn header(&self, host: &str, port: u16, name: &str) -> Result<(), String> {
+        self.header_if(host, name, |rule, host| rule.matches(host, port))
+    }
+
+    pub fn header_to(&self, host: &str, name: &str) -> Result<(), String> {
+        self.header_if(host, name, |rule, host| rule.matches_host(host))
+    }
+
+    fn header_if(&self, host: &str, name: &str, named: impl Fn(&HostRule, &str) -> bool) -> Result<(), String> {
         let lower = name.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
@@ -253,7 +221,7 @@ impl Policy {
         }
         if matches!(lower.as_str(), "authorization" | "cookie") {
             let host = unbracket(host);
-            if !self.hosts.iter().any(|r| r.matches(&host, port)) {
+            if !self.hosts.iter().any(|r| named(r, &host)) {
                 return Err(format!(
                     "A plugin sends {name} only to a host its manifest names (\"network\": {{ \"hosts\": [\"{host}\"] }})"
                 ));
@@ -314,8 +282,6 @@ mod tests {
         }
     }
 
-    /// R15: an open plugin (no hosts named) reaches the internet, never
-    /// this device, your network or instance metadata, by name or address.
     #[test]
     fn an_open_plugin_reaches_public_addresses_only() {
         let open = Policy::default();
@@ -346,9 +312,7 @@ mod tests {
         assert!(p.host("localhost", 22).is_err(), "only the port named");
         assert!(p.address("localhost", 8080, ip("127.0.0.1")).is_ok());
         assert!(p.address("10.0.0.5", 80, ip("10.0.0.5")).is_ok());
-        // A wildcard never reaches a private address (rebinding).
         assert!(p.address("x.example.org", 443, ip("192.168.0.1")).is_err());
-        // Metadata, even named.
         let named = Policy::new(&["169.254.169.254".into()]).unwrap();
         assert!(named.address("169.254.169.254", 80, ip("169.254.169.254")).is_err());
     }
@@ -363,6 +327,18 @@ mod tests {
         assert!(open.header("example.com", 443, "Accept").is_ok());
         let named = Policy::new(&["api.example.com".into()]).unwrap();
         assert!(named.header("api.example.com", 443, "Authorization").is_ok());
+        let ported = Policy::new(&["localhost:8080".into()]).unwrap();
+        for (policy, host, name, allowed) in [
+            (&open, "example.com", "Accept", true),
+            (&open, "example.com", "Authorization", false),
+            (&open, "example.com", "Host", false),
+            (&named, "api.example.com", "Cookie", true),
+            (&named, "evil.example.com", "Cookie", false),
+            (&ported, "localhost", "Authorization", true),
+            (&ported, "localhost", "Proxy-Authorization", false),
+        ] {
+            assert_eq!(policy.header_to(host, name).is_ok(), allowed, "{host} {name}");
+        }
     }
 
     #[test]
@@ -375,5 +351,15 @@ mod tests {
         }
         assert!(risky("localhost:8080") && risky("10.0.0.5") && risky("nas.local") && risky("printer") && risky("[::1]"));
         assert!(!risky("api.example.com") && !risky("*.example.org"));
+        for numeric in ["127.1", "127.1:8080", "0x7f.1", "0x7f.0x1", "2130706433", "1.2.3", "example.0x1"] {
+            assert!(risky(numeric), "{numeric}");
+        }
+        for name in ["a1.example.com", "1.example.com", "example.x1", "0x7f.example.com", "box.tail1234.ts.net"] {
+            assert!(!risky(name), "{name}");
+        }
+        for exact in ["api.example.com", "localhost:8080", "box.tail1234.ts.net", "10.0.0.5"] {
+            assert!(names_exactly(exact), "{exact}");
+        }
+        assert!(!names_exactly("*.example.org") && !names_exactly("*"));
     }
 }

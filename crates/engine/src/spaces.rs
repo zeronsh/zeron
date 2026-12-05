@@ -1,28 +1,3 @@
-//! SpacesSync — owner-side upkeep of space rows (git presence) plus the
-//! orphan-chat repair sweep.
-//!
-//! A space is a synced (device, folder) pair; the folder need NOT be a git
-//! repo. This service watches the workspace `spaces` rows owned by THIS device
-//! and keeps their `gitDetected`/`checkoutId`/`repositoryId` stamps truthful:
-//!
-//! - recheck on boot / when a space row is first observed;
-//! - a non-recursive watch on the space folder (on the process-wide
-//!   [`FsWatchHub`], so spaces add no watcher threads) — `.git` appearing or
-//!   vanishing (git init / de-git) kicks a recheck;
-//! - a slow 2-minute repair tick (native watchers coalesce/drop events).
-//!
-//! Stamps are written ONLY on change, so steady state never grows the oplog.
-//! Remote devices read `space.git_detected` straight from the doc — branch
-//! pickers and the diff sidebar gate on it with zero RPCs.
-//!
-//! The repair tick also runs the orphan sweep: a chat created concurrently
-//! with a `deleteSpace` on another device can sync in after the cascade ran,
-//! leaving a dangling `spaceId`. The HOST device deletes its own such chats
-//! (writer discipline — we never touch other devices' rows). The sweep only
-//! runs once the registry has applied a server state this boot
-//! ([`WorkspaceHost::registry_synced`]): on an un-synced replica a missing
-//! space row means "we haven't heard yet", not "deleted".
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -37,17 +12,12 @@ use crate::fs_watch::{FsWatch, FsWatchHub};
 use crate::repos::Repos;
 use crate::workspace_host::WorkspaceHost;
 
-/// Trailing debounce after a filesystem event burst.
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(500);
-/// Slow repair pass: recheck every owned space + orphan sweep.
 const REPAIR_INTERVAL: Duration = Duration::from_secs(120);
 
 struct SpaceEntry {
     path: PathBuf,
     kick_tx: mpsc::UnboundedSender<()>,
-    /// Keeps the folder watch alive on the shared [`FsWatchHub`]; dropped on
-    /// entry close. Filled asynchronously — FSEvents registration blocks, so
-    /// [`reconcile`] builds it off the runtime and attaches it here once ready.
     folder_watch: Mutex<Option<FsWatch>>,
 }
 
@@ -56,8 +26,8 @@ struct SpacesSyncInner {
     workspace: WorkspaceHost,
     device_id: String,
     entries: Mutex<HashMap<String, Arc<SpaceEntry>>>,
-    /// Ends the supervisor loop eagerly on shutdown (weak refs alone only end
-    /// it once the whole graph drops).
+    #[cfg(test)]
+    git_probes: std::sync::atomic::AtomicUsize,
     cancel: CancellationToken,
     supervisor: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -72,8 +42,6 @@ pub struct SpacesSync {
 }
 
 impl SpacesSync {
-    /// Build and start the sync loop: follows the workspace spaces watch and
-    /// runs the repair tick. Requires a tokio runtime.
     pub fn start(repos: Repos, workspace: WorkspaceHost, device_id: &str) -> Self {
         let sync = Self {
             inner: Arc::new(SpacesSyncInner {
@@ -81,6 +49,8 @@ impl SpacesSync {
                 workspace: workspace.clone(),
                 device_id: device_id.to_string(),
                 entries: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                git_probes: std::sync::atomic::AtomicUsize::new(0),
                 cancel: CancellationToken::new(),
                 supervisor: Mutex::new(None),
             }),
@@ -94,8 +64,6 @@ impl SpacesSync {
         sync
     }
 
-    /// Stop the supervisor loop and wait for it to exit (per-space tasks are
-    /// purely local and end when their entries drop). Idempotent.
     pub async fn shutdown(&self) {
         self.inner.cancel.cancel();
         let task = lock(&self.inner.supervisor).take();
@@ -104,7 +72,6 @@ impl SpacesSync {
         }
     }
 
-    /// Reconcile + recheck now (tests / opportunistic callers).
     pub async fn reconcile_now(&self) {
         let spaces = self.inner.workspace.watch_spaces().borrow().clone();
         reconcile(&self.inner, &spaces);
@@ -114,7 +81,6 @@ impl SpacesSync {
     }
 }
 
-/// (Re)build the entry set for the spaces THIS device owns.
 fn reconcile(inner: &Arc<SpacesSyncInner>, spaces: &[Space]) {
     let owned: HashMap<&str, &Space> = spaces
         .iter()
@@ -126,7 +92,7 @@ fn reconcile(inner: &Arc<SpacesSyncInner>, spaces: &[Space]) {
     entries.retain(|id, _| owned.contains_key(id.as_str()));
     for (id, space) in owned {
         if entries.contains_key(id) {
-            continue; // deviceId/path are immutable — nothing to refresh
+            continue;
         }
         let (kick_tx, kick_rx) = mpsc::unbounded_channel();
         let entry = Arc::new(SpaceEntry {
@@ -141,17 +107,12 @@ fn reconcile(inner: &Arc<SpacesSyncInner>, spaces: &[Space]) {
             Arc::downgrade(&entry),
             kick_rx,
         ));
-        let _ = kick_tx.send(()); // initial check (boot / first observed)
+        let _ = kick_tx.send(());
 
-        // Non-recursive watch on the space folder: `.git` appearing/vanishing
-        // among the direct children is exactly the signal we need. Watch
-        // failures are fine — the repair tick still converges. Built off the
-        // runtime (canonicalizing the path stats it), and reconcile runs on
-        // the spaces-watch task.
         let weak = Arc::downgrade(&entry);
         tokio::task::spawn_blocking(move || {
             let Some(entry) = weak.upgrade() else {
-                return; // entry removed before the watcher was ready
+                return;
             };
             let watch = watch_folder(&FsWatchHub::global(), &entry);
             *lock(&entry.folder_watch) = Some(watch);
@@ -159,11 +120,6 @@ fn reconcile(inner: &Arc<SpacesSyncInner>, spaces: &[Space]) {
     }
 }
 
-/// Register the space folder on the shared [`FsWatchHub`] — one watcher thread
-/// for every space instead of one each. A hub rescan (the watch went live,
-/// closing the check→attach gap; or events may have been lost) rechecks like
-/// a `.git` change. A failed watch (logged by the hub) never signals; the
-/// repair tick covers it. Blocking — call from the blocking pool.
 fn watch_folder(hub: &Arc<FsWatchHub>, entry: &SpaceEntry) -> FsWatch {
     let tx = entry.kick_tx.clone();
     hub.watch(
@@ -182,30 +138,145 @@ fn watch_folder(hub: &Arc<FsWatchHub>, entry: &SpaceEntry) -> FsWatch {
     )
 }
 
-/// Per-space task: trailing-debounce kicks, then recheck git presence.
 async fn entry_task(
     inner: Weak<SpacesSyncInner>,
     space_id: String,
     entry: Weak<SpaceEntry>,
     mut kick_rx: mpsc::UnboundedReceiver<()>,
 ) {
+    let mut last: Option<(GitInputs, GitProbe)> = None;
     while kick_rx.recv().await.is_some() {
         loop {
             match tokio::time::timeout(WATCH_DEBOUNCE, kick_rx.recv()).await {
                 Ok(Some(())) => continue,
-                Ok(None) => return, // entry closed mid-burst
+                Ok(None) => return,
                 Err(_) => break,
             }
         }
         let (Some(inner), Some(entry)) = (inner.upgrade(), entry.upgrade()) else {
             return;
         };
-        check_space(&inner, &space_id, &entry.path).await;
+        let folder = entry.path.clone();
+        let inputs = tokio::task::spawn_blocking(move || GitInputs::read(&folder))
+            .await
+            .ok();
+        let probe = match (&last, &inputs) {
+            (Some((seen, probe)), Some(now)) if seen == now => probe.clone(),
+            _ => {
+                #[cfg(test)]
+                inner.git_probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let in_repository = inputs.as_ref().map(|inputs| inputs.repository);
+                let probe = probe_git(&inner, &space_id, &entry.path, in_repository).await;
+                last = inputs.filter(|_| probe.complete).map(|inputs| (inputs, probe.clone()));
+                probe
+            }
+        };
+        apply_probe(&inner, &space_id, probe);
     }
 }
 
-/// Probe git presence and stamp the row — write only on change.
-async fn check_space(inner: &Arc<SpacesSyncInner>, space_id: &str, path: &Path) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitInputs {
+    repository: bool,
+    stamps: Vec<(PathBuf, Option<(u64, i128, u64)>)>,
+    contents: Vec<(PathBuf, Option<Vec<u8>>)>,
+}
+
+impl GitInputs {
+    fn read(folder: &Path) -> Self {
+        fn stamp(path: &Path) -> Option<(u64, i128, u64)> {
+            #[cfg(unix)]
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(path).ok()?;
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos() as i128);
+            #[cfg(unix)]
+            let inode = meta.ino();
+            #[cfg(not(unix))]
+            let inode = 0;
+            if meta.is_dir() {
+                Some((inode, 0, 0))
+            } else {
+                Some((inode, mtime, meta.len()))
+            }
+        }
+        let mut inputs = GitInputs { repository: false, stamps: Vec::new(), contents: Vec::new() };
+        let read = |inputs: &mut GitInputs, path: PathBuf| -> Option<Vec<u8>> {
+            let content = std::fs::read(&path).ok().filter(|c| c.len() <= 4096);
+            inputs.contents.push((path, content.clone()));
+            content
+        };
+        inputs.stamps.push((folder.to_path_buf(), stamp(folder)));
+        let resolved = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+        let folder = resolved.as_path();
+        inputs.stamps.push(("/etc/gitconfig".into(), stamp(Path::new("/etc/gitconfig"))));
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            inputs.stamps.push((home.join(".gitconfig"), stamp(&home.join(".gitconfig"))));
+            let xdg = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"));
+            let path = xdg.join("git/config");
+            inputs.stamps.push((path.clone(), stamp(&path)));
+        }
+        let Some(dot_git) = folder.ancestors().map(|dir| dir.join(".git")).find(|p| {
+            let found = stamp(p);
+            inputs.stamps.push((p.clone(), found));
+            found.is_some()
+        }) else {
+            return inputs;
+        };
+        inputs.repository = true;
+        let git_dir = if dot_git.is_dir() {
+            dot_git
+        } else {
+            let pointer = read(&mut inputs, dot_git.clone()).unwrap_or_default();
+            let pointer = String::from_utf8_lossy(&pointer);
+            let Some(target) = pointer.trim().strip_prefix("gitdir:") else {
+                return inputs;
+            };
+            dot_git.parent().unwrap_or(folder).join(target.trim())
+        };
+        let common_dir = match read(&mut inputs, git_dir.join("commondir")) {
+            Some(common) => git_dir.join(String::from_utf8_lossy(&common).trim()),
+            None => git_dir.clone(),
+        };
+        let head = read(&mut inputs, git_dir.join("HEAD")).unwrap_or_default();
+        let head = String::from_utf8_lossy(&head);
+        let mut stamped = vec![
+            common_dir.join("config"),
+            git_dir.join("config.worktree"),
+            common_dir.join("packed-refs"),
+            common_dir.join("shallow"),
+        ];
+        if let Some(branch) = head.trim().strip_prefix("ref:") {
+            stamped.push(common_dir.join(branch.trim()));
+        }
+        for path in stamped {
+            let found = stamp(&path);
+            inputs.stamps.push((path, found));
+        }
+        inputs
+    }
+}
+
+#[derive(Clone)]
+struct GitProbe {
+    detected: bool,
+    checkout_id: Option<String>,
+    repository_id: Option<Option<String>>,
+    github_repo: Option<Option<String>>,
+    complete: bool,
+}
+
+async fn probe_git(
+    inner: &Arc<SpacesSyncInner>,
+    space_id: &str,
+    path: &Path,
+    in_repository: Option<bool>,
+) -> GitProbe {
     let detected = inner.repos.is_repo(path).await;
     let (checkout_id, repository_id) = if detected {
         let checkout_id = match inner.repos.checkout_identity(path).await {
@@ -215,8 +286,6 @@ async fn check_space(inner: &Arc<SpacesSyncInner>, space_id: &str, path: &Path) 
                 None
             }
         };
-        // `None` = the check failed; the row keeps its last identity below
-        // rather than regrouping the sidebar on a transient git error.
         let repository_id = match inner.repos.repository_identity(path).await {
             Ok(identity) => Some(Some(identity)),
             Err(err) => {
@@ -228,13 +297,40 @@ async fn check_space(inner: &Arc<SpacesSyncInner>, space_id: &str, path: &Path) 
     } else {
         (None, Some(None))
     };
-    // The project's GitHub repository, so every device can offer running a
-    // session on Cloud without asking this one.
     let github_repo = if detected {
-        inner.repos.github_repo(path).await
+        match inner.repos.github_repo_checked(path).await {
+            Ok(repo) => Ok(repo),
+            Err(err) => {
+                tracing::debug!(space = %space_id, error = %err, "spaces: origin read failed");
+                Err(())
+            }
+        }
     } else {
-        None
+        Ok(None)
     };
+    let complete = if detected {
+        checkout_id.is_some() && repository_id.is_some() && github_repo.is_ok()
+    } else {
+        in_repository == Some(false)
+    };
+    let github_repo = github_repo.ok();
+    GitProbe {
+        detected,
+        complete,
+        checkout_id,
+        repository_id,
+        github_repo,
+    }
+}
+
+fn apply_probe(inner: &Arc<SpacesSyncInner>, space_id: &str, probe: GitProbe) {
+    let GitProbe {
+        detected,
+        checkout_id,
+        repository_id,
+        github_repo,
+        complete: _,
+    } = probe;
     let current = match inner.workspace.read_spaces() {
         Ok(spaces) => spaces.into_iter().find(|s| s.id == space_id),
         Err(err) => {
@@ -243,12 +339,10 @@ async fn check_space(inner: &Arc<SpacesSyncInner>, space_id: &str, path: &Path) 
         }
     };
     let Some(current) = current else {
-        return; // deleted while checking
+        return;
     };
     let repository_id = repository_id.unwrap_or_else(|| current.repository_id.clone());
-    // Cloud projects of this repository (no engine of their own) take this
-    // clone's identity so they group with it — checked every pass, since
-    // this space's own row is usually unchanged.
+    let github_repo = github_repo.unwrap_or_else(|| current.github_repo.clone());
     if let (Some(repo), Some(id)) = (github_repo.as_deref(), repository_id.as_deref()) {
         match inner.workspace.align_cloud_spaces(repo, id) {
             Ok(0) => {}
@@ -265,7 +359,7 @@ async fn check_space(inner: &Arc<SpacesSyncInner>, space_id: &str, path: &Path) 
         && current.repository_id == repository_id
         && current.github_repo == github_repo
     {
-        return; // unchanged — no oplog growth
+        return;
     }
     match inner.workspace.set_space_git(
         space_id,
@@ -283,13 +377,7 @@ async fn check_space(inner: &Arc<SpacesSyncInner>, space_id: &str, path: &Path) 
     }
 }
 
-/// Host-side repair: delete OUR chats whose `spaceId` dangles (create-vs-delete
-/// race). Chats hosted by other devices are left alone.
 fn sweep_orphans(inner: &Arc<SpacesSyncInner>) {
-    // NEVER sweep off a replica that hasn't heard from the server this boot:
-    // a gapped/pre-heal/offline-at-boot view is missing rows, and "space row
-    // absent" on it is not evidence the space was deleted — sweeping there
-    // globally destroys live chats (2026-08-23 missing-sessions audit).
     if !inner.workspace.registry_synced() {
         tracing::debug!("spaces: orphan sweep skipped (registry not yet synced this boot)");
         return;
@@ -314,16 +402,12 @@ fn sweep_orphans(inner: &Arc<SpacesSyncInner>) {
     }
 }
 
-/// Spaces-watch follower + repair tick. Weak handles so dropping the service
-/// tears the loop down; the token ends it eagerly on shutdown.
 async fn spaces_task(
     inner: Weak<SpacesSyncInner>,
     mut spaces_rx: watch::Receiver<Vec<Space>>,
     cancel: CancellationToken,
 ) {
-    let mut repair = tokio::time::interval(REPAIR_INTERVAL);
-    repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    repair.tick().await; // consume the immediate first tick
+    let mut repair = zeron_sync::wake::beat_interval(REPAIR_INTERVAL);
     {
         let Some(inner) = inner.upgrade() else { return };
         let spaces = spaces_rx.borrow().clone();
@@ -357,10 +441,134 @@ async fn spaces_task(
 mod tests {
     use super::*;
 
-    /// The folder watch rides the shared hub: going live sends one recheck
-    /// (the check→attach gap), `.git` appearing among the direct children
-    /// kicks, deeper churn does not (non-recursive), and a vanished folder
-    /// has no live watch and never signals.
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_changed_git_inputs_run_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(tmp.path()).unwrap().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("src/a.rs"), "a").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "one"]);
+        let data = tempfile::tempdir().unwrap();
+        let store = Arc::new(zeron_sync::DocsStore::open(data.path()).unwrap());
+        let workspace = WorkspaceHost::open(
+            store,
+            crate::workspace_host::WorkspaceHostConfig {
+                device_id: "dev".into(),
+                device_name: "Dev".into(),
+                platform: "linux".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+                local_only: false,
+            },
+        )
+        .unwrap();
+        workspace
+            .create_space("space", "dev", repo.to_str().unwrap(), None, false)
+            .unwrap();
+        let sync = SpacesSync::start(Repos::new(data.path(), "dev"), workspace.clone(), "dev");
+        let probes = || sync.inner.git_probes.load(std::sync::atomic::Ordering::Relaxed);
+        let settle = || tokio::time::sleep(Duration::from_millis(1_500));
+        let kick = || {
+            for entry in lock(&sync.inner.entries).values() {
+                let _ = entry.kick_tx.send(());
+            }
+        };
+        let detected = || {
+            workspace
+                .read_spaces()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == "space")
+                .is_some_and(|s| s.git_detected)
+        };
+        let reach = |n: usize, what: &'static str| {
+            let probes = &probes;
+            async move {
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    while probes() < n {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect(what);
+                settle().await;
+                assert_eq!(probes(), n, "{what}: one probe");
+            }
+        };
+        reach(1, "the first check probes").await;
+        assert!(detected());
+
+        std::fs::write(repo.join("src/a.rs"), "b").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["branch", "side"]);
+        std::fs::write(repo.join(".git/index.lock"), "").unwrap();
+        std::fs::remove_file(repo.join(".git/index.lock")).unwrap();
+        kick();
+        settle().await;
+        kick();
+        settle().await;
+        assert_eq!(probes(), 1, "nothing git reads changed");
+
+        git(&repo, &["checkout", "-q", "side"]);
+        kick();
+        reach(2, "HEAD moved to another branch").await;
+
+        git(&repo, &["remote", "add", "origin", "https://github.com/o/r.git"]);
+        kick();
+        reach(3, "the config changed").await;
+        let space = workspace.read_spaces().unwrap().into_iter().find(|s| s.id == "space").unwrap();
+        assert_eq!(space.github_repo.as_deref(), Some("o/r"));
+
+        std::fs::rename(repo.join(".git"), repo.join("git-gone")).unwrap();
+        kick();
+        reach(4, "the repository went away").await;
+        assert!(!detected());
+        kick();
+        settle().await;
+        assert_eq!(probes(), 4, "an answered absence is not re-probed");
+        sync.shutdown().await;
+    }
+
+    #[test]
+    fn worktree_inputs_follow_its_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let root = std::path::PathBuf::from(
+            root.to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_string(),
+        );
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&repo, &["worktree", "add", "-q", "-b", "wt", root.join("wt").to_str().unwrap()]);
+        let before = GitInputs::read(&root.join("wt"));
+        assert_eq!(before, GitInputs::read(&root.join("wt")));
+        git(&root.join("wt"), &["commit", "-q", "--allow-empty", "-m", "two"]);
+        assert_ne!(before, GitInputs::read(&root.join("wt")), "its branch moved");
+        let before = GitInputs::read(&root.join("wt"));
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "main moves"]);
+        assert_eq!(before, GitInputs::read(&root.join("wt")), "another branch is no input");
+        git(&repo, &["config", "zeron.test", "1"]);
+        assert_ne!(before, GitInputs::read(&root.join("wt")), "the shared config");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn folder_watch_kicks_on_attach_and_git_only() {
         let tmp = tempfile::tempdir().unwrap();

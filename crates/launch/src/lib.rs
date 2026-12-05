@@ -1,20 +1,9 @@
-//! How a Zeron app starts its engine: the engine executable beside the app's
-//! ("Zeron Engine" in a macOS bundle, `zeron-engine` elsewhere), else the app
-//! binary's [`ENGINE_SUBCOMMAND`]; the environment it's given; detached, so
-//! it outlives the app. The engine's `managed` module, the command line
-//! (`zeron headless` and the other engine subcommands, run in the helper) and
-//! the zgx app all start it through here, without linking the engine.
-
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-/// The app binary's subcommand that runs the background engine, for
-/// installs without a separate engine executable (Windows; development runs
-/// that only built the app).
 pub const ENGINE_SUBCOMMAND: &str = "engine";
 
-/// The separate engine executable's name next to the app's.
 #[cfg(target_os = "macos")]
 pub const ENGINE_EXECUTABLES: &[&str] = &["Zeron Engine", "zeron-engine"];
 #[cfg(windows)]
@@ -22,14 +11,23 @@ pub const ENGINE_EXECUTABLES: &[&str] = &["zeron-engine.exe"];
 #[cfg(not(any(target_os = "macos", windows)))]
 pub const ENGINE_EXECUTABLES: &[&str] = &["zeron-engine"];
 
-/// Set on the background engine's environment by the app that started it.
 pub const MANAGED_ENV: &str = "ZERON_MANAGED_ENGINE";
-/// The app to open for a clicked banner: its bundle on macOS, its
-/// executable elsewhere.
 pub const APP_ENV: &str = "ZERON_APP";
 
-/// The engine executable beside the app at `app_exe`, if there is one.
+static FULL_APP_ENGINE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_full_app_engine(binary: PathBuf) {
+    let _ = FULL_APP_ENGINE.set(binary);
+}
+
+fn full_app_engine() -> Option<&'static Path> {
+    FULL_APP_ENGINE.get().map(PathBuf::as_path).filter(|path| path.is_file())
+}
+
 pub fn engine_executable(app_exe: &Path) -> Option<PathBuf> {
+    if let Some(engine) = full_app_engine() {
+        return Some(engine.to_path_buf());
+    }
     let dir = app_exe.parent().unwrap_or(Path::new("."));
     ENGINE_EXECUTABLES
         .iter()
@@ -37,10 +35,12 @@ pub fn engine_executable(app_exe: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// The command that runs the background engine for the app at `app_exe`:
-/// the engine executable beside it, else the app binary's
-/// [`ENGINE_SUBCOMMAND`].
 pub fn engine_command(app_exe: &Path) -> Command {
+    if let Some(engine) = full_app_engine() {
+        let mut command = Command::new(engine);
+        command.arg(ENGINE_SUBCOMMAND);
+        return command;
+    }
     match engine_executable(app_exe) {
         Some(engine) => Command::new(engine),
         None => {
@@ -51,8 +51,6 @@ pub fn engine_command(app_exe: &Path) -> Command {
     }
 }
 
-/// What a clicked banner opens: the app bundle on macOS (the executable's
-/// enclosing `.app`), the executable elsewhere.
 pub fn app_path(app_exe: &Path) -> PathBuf {
     app_exe
         .ancestors()
@@ -61,21 +59,16 @@ pub fn app_path(app_exe: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-/// What the background engine is started with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchConfig {
     pub data_dir: PathBuf,
     pub ipc_port: u16,
     pub edge_url: String,
-    /// `None` selects development auth.
     pub workos_client_id: Option<String>,
     pub edge_token: Option<String>,
     pub org_id: Option<String>,
 }
 
-/// Start the background engine for `config`, detached from the app: its
-/// own session/process group, no inherited console or pipes, so the app
-/// exiting (or its terminal closing) leaves it running.
 pub fn launch(config: &LaunchConfig, app_exe: &Path) -> std::io::Result<Child> {
     let mut command = engine_command(app_exe);
     command
@@ -84,7 +77,6 @@ pub fn launch(config: &LaunchConfig, app_exe: &Path) -> std::io::Result<Child> {
         .env("ZERON_DATA_DIR", &config.data_dir)
         .env("ZERON_IPC_PORT", config.ipc_port.to_string())
         .env("ZERON_EDGE_URL", &config.edge_url)
-        // Empty selects development auth, exactly as `None` does in-process.
         .env(
             "ZERON_WORKOS_CLIENT_ID",
             config.workos_client_id.as_deref().unwrap_or(""),
@@ -99,7 +91,6 @@ pub fn launch(config: &LaunchConfig, app_exe: &Path) -> std::io::Result<Child> {
     spawn_detached(&mut command)
 }
 
-/// Spawn `command` so it survives its parent.
 pub fn spawn_detached(command: &mut Command) -> std::io::Result<Child> {
     command
         .stdin(Stdio::null())
@@ -108,7 +99,6 @@ pub fn spawn_detached(command: &mut Command) -> std::io::Result<Child> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        // A session of its own: no controlling terminal to hang up on it.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() == -1 {
@@ -125,8 +115,6 @@ pub fn spawn_detached(command: &mut Command) -> std::io::Result<Child> {
         use windows_sys::Win32::System::Threading::{
             CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
         };
-        // Leave the app's job object too (a launcher's kill-on-close job
-        // would take the engine down with the app) — when the job allows it.
         let detached = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
         command.creation_flags(detached | CREATE_BREAKAWAY_FROM_JOB);
         match command.spawn() {
@@ -141,8 +129,17 @@ pub fn spawn_detached(command: &mut Command) -> std::io::Result<Child> {
     command.spawn()
 }
 
-/// Reap `child` whenever it exits, so a background engine that stops while
-/// the app runs never lingers as a zombie.
+pub fn data_dir_held(data_dir: &Path) -> bool {
+    let Ok(lock) = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(data_dir.join("engine.lock"))
+    else {
+        return false;
+    };
+    matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
 pub fn reap(mut child: Child) {
     let _ = std::thread::Builder::new()
         .name("engine-reaper".into())
@@ -151,14 +148,6 @@ pub fn reap(mut child: Child) {
         });
 }
 
-/// Become the engine helper beside the app at `app_exe`, given `args` (this
-/// process's own, `zeron headless`'s `headless` and on): the standard helper
-/// pattern for an app whose interface binary doesn't link the engine. On
-/// Unix the helper replaces this process (`exec`), so the pid, signals,
-/// standard streams and exit status are the helper's own — a service
-/// manager watching `zeron headless` watches the engine. Elsewhere it runs
-/// as a child with the same streams, and its exit status is passed on.
-/// Returns only when it couldn't start.
 pub fn exec_helper(app_exe: &Path, args: impl IntoIterator<Item = OsString>) -> std::io::Error {
     let Some(helper) = engine_executable(app_exe) else {
         return std::io::Error::new(
@@ -179,9 +168,46 @@ pub fn exec_helper(app_exe: &Path, args: impl IntoIterator<Item = OsString>) -> 
     }
     #[cfg(not(unix))]
     {
-        match command.status() {
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => return error,
+        };
+        #[cfg(windows)]
+        if std::env::var_os("ZERON_INSTALLED_AT").is_some() {
+            ends_with_this_process(&child);
+        }
+        match child.wait() {
             Ok(status) => std::process::exit(status.code().unwrap_or(1)),
             Err(error) => error,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn ends_with_this_process(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return;
+        }
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        let set = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if set == 0 || AssignProcessToJobObject(job, child.as_raw_handle()) == 0 {
+            CloseHandle(job);
         }
     }
 }
@@ -195,7 +221,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("zeron");
         std::fs::write(&app, "").unwrap();
-        // Only the app: it runs the engine as a subcommand.
         let command = engine_command(&app);
         assert_eq!(command.get_program(), app.as_os_str());
         assert_eq!(
@@ -203,7 +228,6 @@ mod tests {
             vec![std::ffi::OsStr::new(ENGINE_SUBCOMMAND)]
         );
         assert_eq!(engine_executable(&app), None);
-        // With the engine executable beside it, that runs instead.
         let engine = dir.path().join(ENGINE_EXECUTABLES[0]);
         std::fs::write(&engine, "").unwrap();
         let command = engine_command(&app);
@@ -222,6 +246,19 @@ mod tests {
             app_path(Path::new("/home/me/.zeron/app/current/zeron")),
             PathBuf::from("/home/me/.zeron/app/current/zeron")
         );
+    }
+
+    #[test]
+    fn a_data_dir_is_held_while_its_lock_is() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!data_dir_held(dir.path()), "no lock file: nobody holds it");
+        let lock = std::fs::File::create(dir.path().join("engine.lock")).unwrap();
+        assert!(!data_dir_held(dir.path()), "a lock file nobody locks");
+        lock.try_lock().unwrap();
+        assert!(data_dir_held(dir.path()));
+        lock.unlock().unwrap();
+        assert!(!data_dir_held(dir.path()));
+        lock.try_lock().unwrap();
     }
 
     #[test]

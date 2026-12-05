@@ -1,8 +1,3 @@
-//! Agent visuals in the design system (ds/visual) on the real host
-//! (src/visuals.rs, the shipping app's crates/visual): ui/visuals_fixture's
-//! scripts, every node type, mounted headless and used as a reader uses
-//! them. `cargo test --bin zeron-zgx visuals_tests`.
-
 use zgx_script::{ScriptHost, testing::TestApp};
 
 fn mount(only: Option<&str>) -> TestApp {
@@ -19,7 +14,6 @@ fn mount(only: Option<&str>) -> TestApp {
     });
     app.ui.scene.borrow_mut().resize(860., 3200.);
     app.frames(10);
-    // (Each starts once its script has run: at once, from `source`.)
     app.wait_until(|app| app.find("~\"Loading \"").is_none());
     app.frames(20);
     assert_eq!(app.error(), None, "the fixture failed");
@@ -35,7 +29,6 @@ fn every_node_type_draws_with_the_design_system() {
     let mut app = mount(None);
     let mut missing = Vec::new();
     for target in [
-        // Stats, tabs, a chart, a slider, a toggle, a button.
         "#visual-dashboard >> \"158 ms\"",
         "#visual-dashboard >> \"p95 latency\"",
         "#visual-dashboard >> \"−8%\"",
@@ -45,20 +38,15 @@ fn every_node_type_draws_with_the_design_system() {
         "#visual-dashboard >> role:switch",
         "#visual-dashboard >> role:switch \"Show table\"",
         "#visual-dashboard >> role:button \"Reset\"",
-        // Bars, a grid, a rule, a line with a gap, a scatter.
         "#visual-charts >> \"Where the build's time goes\"",
         "#visual-charts >> .visual-grid",
         "#visual-charts >> \"Cache hit rate\"",
-        // Text in spans, a row to click, a link.
         "#visual-words >> ~\"What changed in\"",
         "#visual-words >> \"Faster cold starts\"",
         "#visual-words >> role:link \"Read the full notes\"",
-        // A canvas, a scene, a shader.
         "#visual-canvas >> .visual-canvas",
         "#visual-scene >> .visual-scene",
         "#visual-shader >> .visual-shader",
-        // A runaway script: stopped, with its message, and nothing else
-        // broken round it.
         "#visual-broken >> \"Couldn't show this visual\"",
     ] {
         if !has(&mut app, target) {
@@ -66,9 +54,7 @@ fn every_node_type_draws_with_the_design_system() {
         }
     }
     assert!(missing.is_empty(), "missing: {missing:#?}\n{}", app.tree());
-    // Nothing raw in the reply: the runaway's message is behind Copy error.
     assert!(!has(&mut app, "~\"time budget\""), "{}", app.tree());
-    // Every chart's plot: the dashboard's area, the bars, a line, a scatter.
     assert!(has(&mut app, ".chart-plot[4]") && !has(&mut app, ".chart-plot[5]"), "{}", app.tree());
 }
 
@@ -76,7 +62,6 @@ fn every_node_type_draws_with_the_design_system() {
 fn controls_reach_the_script_and_its_view_follows() {
     let mut app = mount(Some("dashboard"));
     assert!(!has(&mut app, ".data-table"), "the table starts hidden");
-    // A toggle shows the table; a tab changes its numbers.
     app.click("#visual-dashboard >> role:switch \"Show table\"");
     app.wait_until(|app| app.find(".data-table >> \"Mon\"").is_some());
     assert!(has(&mut app, ".data-table >> \"182\""), "7d's Monday p95:\n{}", app.tree());
@@ -90,13 +75,10 @@ fn a_value_changing_keeps_what_is_drawn() {
     let mut app = mount(Some("dashboard"));
     let slider = app.find(".visual-slider").expect("the slider");
     let plot = app.find(".chart-plot").expect("the chart");
-    // The tab's value changes the tree's data, not its shape: the slider
-    // and the chart stay the very nodes they were (a drag would go on).
     app.click("#visual-dashboard >> role:radio \"30d\"");
     app.frames(20);
     assert_eq!(app.find(".visual-slider"), Some(slider));
     assert_eq!(app.find(".chart-plot"), Some(plot));
-    // The table coming changes its shape: built again, and right.
     app.click("#visual-dashboard >> role:switch \"Show table\"");
     app.wait_until(|app| app.find(".data-table >> \"Mon\"").is_some());
     assert!(has(&mut app, ".data-table >> \"210\""));
@@ -109,9 +91,7 @@ fn a_failing_handler_is_contained_with_its_message() {
     app.click("#visual-handler >> role:button \"Divide by nil\"");
     app.wait_until(|app| app.find("#visual-handler >> \"The visual stopped\"").is_some());
     assert!(has(&mut app, "#visual-handler >> \"The visual stopped\""), "{}", app.tree());
-    // Nothing raw in the reply (the script's words are behind Copy error).
     assert!(!has(&mut app, "~\"attempt to\""), "the script's words shown:\n{}", app.tree());
-    // The last good view stays.
     assert!(has(&mut app, "\"100 / 2 = 50\""));
     assert_eq!(app.error(), None);
 }
@@ -119,6 +99,15 @@ fn a_failing_handler_is_contained_with_its_message() {
 #[test]
 fn scenes_and_shaders_render_on_the_gpu_thread() {
     let mut app = mount(None);
+    if let Some(why) = zeron_visual_gpu::unavailable_reason() {
+        eprintln!("no GPU here ({why}): checking the software scene and the shader's notice");
+        let error = "#visual-shader >> .visual-error";
+        app.wait_until(|app| app.find(error).is_some());
+        assert!(has(&mut app, error), "the shader without a GPU: no notice\n{}", app.tree());
+        assert!(!has(&mut app, "#visual-scene >> .visual-error"), "the scene without a GPU\n{}", app.tree());
+        assert!(has(&mut app, "#visual-scene >> img \"Materials\""), "the scene without a GPU: not drawn\n{}", app.tree());
+        return;
+    }
     let drawn = |id: &str| crate::visuals::surfaces(id);
     let ready = app.wait_until(|_| {
         let (shaders, _) = drawn("v:fixture-shader");
@@ -128,6 +117,117 @@ fn scenes_and_shaders_render_on_the_gpu_thread() {
     assert!(ready, "frames: shader {:?}, scene {:?}", drawn("v:fixture-shader"), drawn("v:fixture-scene"));
     assert!(!has(&mut app, "#visual-shader >> .visual-error"), "{}", app.tree());
     assert!(!has(&mut app, "#visual-scene >> .visual-error"), "{}", app.tree());
+}
+
+const COUNTER: &str = r#"
+local count = 0
+local scale = math.random(1, 1000000)
+return function()
+    return ui.column {
+        ui.text("count " .. count .. " of " .. scale),
+        ui.button { label = "Add", on_click = function() count += 1 end },
+    }
+end
+"#;
+
+#[test]
+fn a_visual_at_rest_lets_its_vm_go_and_shows_the_same_thing() {
+    crate::visuals::preload("rest-same", "Rest", COUNTER);
+    let shown = crate::visuals::snapshot("rest-same");
+    let versions = crate::visuals::versions("rest-same");
+    assert!(crate::visuals::awake("rest-same"));
+    crate::visuals::rest();
+    assert!(!crate::visuals::awake("rest-same"), "nothing here to lose");
+    assert_eq!(crate::visuals::snapshot("rest-same"), shown);
+    assert_eq!(crate::visuals::versions("rest-same"), versions, "nothing rebuilds");
+}
+
+#[test]
+fn a_control_used_after_rest_acts_on_the_same_visual_and_keeps_its_vm() {
+    crate::visuals::preload("rest-control", "Rest", COUNTER);
+    let scale = |shown: &zgx_script::Value| {
+        let text = format!("{shown:?}");
+        text.split("count ").nth(1).and_then(|s| s.split('"').next()).map(str::to_string).expect("its text")
+    };
+    let first = scale(&crate::visuals::snapshot("rest-control"));
+    assert!(first.starts_with("0 of "), "{first}");
+    crate::visuals::rest();
+    crate::visuals::event("rest-control", 0);
+    let second = scale(&crate::visuals::snapshot("rest-control"));
+    assert_eq!(second, first.replacen('0', "1", 1), "the same random data, one click on");
+    crate::visuals::rest();
+    assert!(crate::visuals::awake("rest-control"));
+    crate::visuals::event("rest-control", 0);
+    assert!(scale(&crate::visuals::snapshot("rest-control")).starts_with("2 of "));
+}
+
+fn canvas_arg(pointer: bool) -> zgx_script::Value {
+    use zgx_script::Value;
+    let mut fields = vec![("h", Value::Num(0.)), ("w", Value::Num(100.)), ("ht", Value::Num(50.)), ("t", Value::Num(0.))];
+    if pointer {
+        fields.extend([("px", Value::Num(1.)), ("py", Value::Num(1.))]);
+    }
+    Value::record(fields)
+}
+
+#[test]
+fn a_still_canvas_draws_the_same_after_rest_without_rebuilding() {
+    let id = "rest-canvas";
+    crate::visuals::preload(
+        id,
+        "Rest",
+        r#"
+local dots = {}
+for i = 1, 8 do dots[i] = math.random(0, 100) end
+return ui.canvas { height = 50, draw = function(g, w, h)
+    for i, x in dots do g:circle(x, i, 1) end
+end }
+"#,
+    );
+    let before = crate::visuals::draw(id, canvas_arg(false));
+    let versions = crate::visuals::versions(id);
+    crate::visuals::rest();
+    assert!(!crate::visuals::awake(id));
+    assert_eq!(crate::visuals::draw(id, canvas_arg(false)), before);
+    assert_eq!(crate::visuals::versions(id), versions, "waking draws nothing again by itself");
+    crate::visuals::draw(id, canvas_arg(true));
+    crate::visuals::rest();
+    assert!(crate::visuals::awake(id));
+}
+
+#[test]
+fn what_draws_over_time_keeps_its_vm_but_a_shader_needs_none() {
+    let id = "rest-animated";
+    crate::visuals::preload(
+        id,
+        "Rest",
+        r#"
+local n = 0
+return ui.canvas { height = 50, animate = true, draw = function(g) n += 1 end }
+"#,
+    );
+    crate::visuals::rest();
+    assert!(crate::visuals::awake(id), "its script may carry on from the last draw");
+
+    let id = "rest-shader";
+    crate::visuals::preload(
+        id,
+        "Rest",
+        r#"
+return ui.shader { height = 50, code = "void mainImage(out vec4 c, in vec2 p) { c = vec4(1.0); }" }
+"#,
+    );
+    assert_eq!(crate::visuals::snapshot(id).field("error"), None);
+    crate::visuals::rest();
+    assert!(!crate::visuals::awake(id), "a shader never runs the script");
+}
+
+#[test]
+fn a_visual_that_failed_keeps_what_it_has() {
+    let id = "rest-failed";
+    crate::visuals::preload(id, "Rest", "return function() error('no') end");
+    crate::visuals::rest();
+    assert!(crate::visuals::awake(id), "its message stays, and so does the VM that gave it");
 }
 
 #[test]
@@ -144,11 +244,6 @@ fn a_visual_being_read_says_so() {
     assert!(has(&mut app, "\"Loading Latency…\""), "{}", app.tree());
 }
 
-/// Every visual script in `VISUALS_DIR` (`*-visual.luau`, as the engine
-/// stores them) drawn as a reply draws it, with no script error and none
-/// saying it stopped: for checking a chat's worth of real visuals. Run on
-/// purpose:
-/// `VISUALS_DIR=… cargo test --bin zeron-zgx visuals_tests::scripts_in -- --ignored --nocapture`
 #[test]
 #[ignore = "run on purpose, on a folder of visual scripts"]
 fn scripts_in_a_folder_draw_without_errors() {
@@ -192,20 +287,15 @@ fn scripts_in_a_folder_draw_without_errors() {
         }
     }
     let error = app.error();
-    // (`VISUALS_SHOT=<file.png>`: a picture of them all, dark, as
-    // src/audit_shots.rs draws one.)
     if let Ok(out) = std::env::var("VISUALS_SHOT") {
         shoot(&mut app, std::path::Path::new(&out));
     }
     assert!(faults.is_empty() && error.is_none(), "{faults:?} {error:?}\n{}", app.tree());
 }
 
-/// The window drawn by zgx's GPU renderer, its height cut to what shows,
-/// written as a PNG over a dark backdrop.
 fn shoot(app: &mut TestApp, out: &std::path::Path) {
     let w = 800f32;
     let h = app.bounds("reply").height.ceil().clamp(100., 12000.);
-    // (Within the GPU's largest texture.)
     let scale = (8000. / h).min(1.5);
     app.ui.scene.borrow_mut().resize(w, h);
     let (pw, ph) = ((w * scale) as u32, (h * scale) as u32);
@@ -239,11 +329,6 @@ fn shoot(app: &mut TestApp, out: &std::path::Path) {
     encoder.write_header().unwrap().write_image_data(&rgba).unwrap();
 }
 
-/// What each visual in `VISUALS_DIR` costs, alone in a window drawn by
-/// zgx's GPU renderer every frame: idle (1.5 s of real time, its own
-/// animation running if it has one) and with the pointer sweeping across
-/// it. Prints ms of this thread a frame and script calls. Run on purpose:
-/// `VISUALS_DIR=… cargo test --bin zeron-zgx visuals_tests::cost -- --ignored --nocapture`
 #[test]
 #[ignore = "run on purpose: a cost probe"]
 fn cost_of_each_visual() {
@@ -287,7 +372,6 @@ fn cost_of_each_visual() {
             render_ns.set(render_ns.get() + r.elapsed().as_nanos());
             start.elapsed()
         };
-        // Settled: read, rendered, first frames in.
         let end = Instant::now() + Duration::from_millis(600);
         while Instant::now() < end {
             draw(&mut app);
@@ -339,9 +423,6 @@ fn cost_of_each_visual() {
     }
 }
 
-/// How long crates/visual-gpu takes for one frame of a shader and a scene at
-/// a few sizes, warm: where a frame's time goes. Run on purpose:
-/// `cargo test --bin zeron-zgx visuals_tests::gpu_frame_bench -- --ignored --nocapture`
 #[test]
 #[ignore = "run on purpose: a benchmark"]
 fn gpu_frame_bench() {
@@ -387,7 +468,6 @@ fn gpu_frame_bench() {
     }
 }
 
-/// The BGRA→RGBA swap of one 2x frame (1600 by 680), as built here.
 #[test]
 #[ignore = "run on purpose: a benchmark"]
 fn swap_bench() {
@@ -407,10 +487,8 @@ fn a_visual_scrolled_away_does_not_animate() {
         crate::visuals::register(&host);
         host
     });
-    // A window too short to show the canvas (under the visual's title).
     app.ui.scene.borrow_mut().resize(800., 60.);
     app.wait_until(|app| app.find(".visual-canvas").is_some());
-    // Script calls in half a second of real time (a tick, a draw: each one).
     let draws = |app: &mut TestApp| {
         app.frames(5);
         let before = app.calls();
@@ -421,7 +499,6 @@ fn a_visual_scrolled_away_does_not_animate() {
         }
         app.calls() - before
     };
-    // (Its first drawing, as it lays out, then nothing.)
     let _first = draws(&mut app);
     let hidden = draws(&mut app);
     app.ui.scene.borrow_mut().resize(800., 800.);
@@ -431,11 +508,6 @@ fn a_visual_scrolled_away_does_not_animate() {
     assert!(shown > 10, "in view, it animates ({shown} calls)");
 }
 
-/// Every visual in `VISUALS_DIR` mounted together in an 800 by 700 window
-/// (a long reply: a few show, the rest scrolled away), scrolled from top to
-/// bottom and back over 3 s, drawn by zgx's GPU renderer each frame: this
-/// thread's ms a frame and the GPU thread's frames. Run on purpose:
-/// `VISUALS_DIR=… cargo test --bin zeron-zgx visuals_tests::cost_together -- --ignored --nocapture`
 #[test]
 #[ignore = "run on purpose: a cost probe"]
 fn cost_together() {
@@ -507,8 +579,6 @@ fn cost_together() {
     );
 }
 
-/// A reply as the chat bridge lays it out (`crate::chat::message`) drawn by
-/// ds/transcript, in ui/display_tools_fixture.luau, its visual already read.
 fn transcript_of(entry: serde_json::Value) -> TestApp {
     let shown = crate::chat::message(&entry, None).expect("a reply shows");
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/display_tools_fixture.luau");
@@ -551,11 +621,8 @@ fn a_show_visual_call_leaves_no_tool_row_and_its_visual_sits_in_place() {
     ]});
     let mut app = transcript_of(entry);
     let tree = app.tree();
-    // No row, no chevron, no count for either call.
     assert!(!tree.contains("show_visual"), "a tool row for it:\n{tree}");
     assert!(!tree.contains("called"), "counted in a group's line:\n{tree}");
-    // The visual where the call was: after the words and the command before
-    // it, before the command after it.
     let y = |app: &mut TestApp, target: &str| app.bounds(target).y;
     let (before, visual, after) = (
         y(&mut app, "\"Counting them up.\""),
@@ -563,8 +630,6 @@ fn a_show_visual_call_leaves_no_tool_row_and_its_visual_sits_in_place() {
         y(&mut app, "\"That's the week.\""),
     );
     assert!(before < visual && visual < after, "{before} {visual} {after}\n{tree}");
-    // The failed one: only a quiet line in plain words (ds/reply_picture's
-    // `Line`), never the script's own error text.
     assert!(app.find("\"Couldn't show this visual\"").is_some(), "{tree}");
     assert!(!tree.contains("attempt to index"), "the script's error in the reply:\n{tree}");
     assert_eq!(tree.matches("Ran 1 command").count(), 2, "each command its own group, split by the visual:\n{tree}");

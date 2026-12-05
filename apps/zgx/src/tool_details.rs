@@ -1,57 +1,29 @@
-//! What a tool row opens to, as the shipping transcript's (crates/ui
-//! transcript.rs `tool_detail`, `blob_detail`): an edit's diff, a command's
-//! output, a read's or a search's result.
-//!
-//! The chat's doc keeps little of a tool (chat2-sync): a one-line summary of
-//! its output, each file's lines added and removed, and refs to the whole
-//! output and the whole diff in the sidecar, fetched only when a reader asks
-//! (`FetchToolBlob`). Older docs carry the diff itself, drawn as it is.
-//!
-//!   chat.tool_blob { ref }    the sidecar's: { kind = "diff", path, lines,
-//!                             added, removed, more } for a `….diff` ref, else
-//!                             { kind = "output", lines, more }
-//!   chat.tool_output { chat, id }
-//!                             a command's whole output, from the device that
-//!                             ran it (`ReadToolOutput`, redacted there as the
-//!                             doc's tail is): { kind = "output", text,
-//!                             trimmed, exit_code }; failing, one word:
-//!                             `offline`, `update` (that device's engine is
-//!                             too old), `unavailable` (not kept), `running`,
-//!                             `failed`
-//!
-//! The doc keeps a command's last ten lines (`outputTruncated` when there
-//! were more, with `outputLines`, the whole output's count, and its
-//! `exitCode`); its transcript row names the doc it is in (`chat`, stamped
-//! by src/chat.rs) so "Show all N lines" can ask that doc's host.
-//!
-//! A diff's lines are the changes pane's: hunks with three lines of context
-//! round each change, each line its kind (" ", "+", "-", "hunk"), its old
-//! and new numbers, its text.
-
 use serde_json::{Value as Json, json};
 use zgx_script::{ScriptHost, Value};
 
 use crate::engine;
 
-/// Lines an inline or fetched diff shows (the shipping app's
-/// `DIFF_DETAIL_MAX_LINES`), and a fetched output (`FULL_OUTPUT_MAX_LINES`).
 pub const DIFF_MAX_LINES: usize = 600;
 pub const OUTPUT_MAX_LINES: usize = 400;
-/// Characters kept of one output line (`OUTPUT_LINE_MAX_CHARS`).
 const LINE_MAX_CHARS: usize = 8 * 1024;
 
-/// Chunks a whole output may take: the engine serves at most its last MB,
-/// 48 KB at a time (`TOOL_OUTPUT_MAX_BYTES`, `TOOL_OUTPUT_CHUNK_BYTES`).
 const OUTPUT_MAX_CHUNKS: usize = 64;
 
 pub fn install(host: &ScriptHost) {
     host.async_action("chat.tool_output", |arg| async move {
         let doc = arg.field("chat").map(crate::auth::text).unwrap_or_default();
         let id = arg.field("id").map(crate::auth::text).unwrap_or_default();
+        let execution_key = arg
+            .field("execution_key")
+            .map(crate::auth::text)
+            .filter(|k| !k.is_empty());
         if doc.is_empty() || id.is_empty() {
             return Err("failed".into());
         }
         let mut params = json!({ "chatId": doc, "toolId": id, "offset": 0 });
+        if let Some(key) = execution_key {
+            params["executionKey"] = Json::String(key);
+        }
         if let Some(device) = crate::chat::host_of(&doc) {
             params["targetDeviceId"] = Json::String(device);
         }
@@ -82,8 +54,6 @@ pub fn install(host: &ScriptHost) {
     });
 }
 
-/// A whole output read from its host, as the row shows it (its text, made
-/// clean by ds/tool_detail as the doc's is).
 fn whole_output_value(text: &str, last: &Json) -> Value {
     let mut fields = vec![
         ("kind", Value::from("output")),
@@ -96,8 +66,6 @@ fn whole_output_value(text: &str, last: &Json) -> Value {
     Value::record(fields)
 }
 
-/// A failed whole-output read as the one word ds/tool_detail words for the
-/// reader.
 fn output_error(error: &str) -> String {
     let word = if engine::outcome(error) == "offline" {
         "offline"
@@ -113,7 +81,6 @@ fn output_error(error: &str) -> String {
     word.to_owned()
 }
 
-/// A fetched sidecar blob, as the row shows it.
 fn blob_value(blob: &str, text: &str) -> Option<Value> {
     if blob.ends_with(".diff") {
         let diff: Json = serde_json::from_str(text).ok()?;
@@ -122,8 +89,6 @@ fn blob_value(blob: &str, text: &str) -> Option<Value> {
     output_value(text, OUTPUT_MAX_LINES)
 }
 
-/// An output's lines, trailing blank lines dropped, at most `max` (and how
-/// many more there were).
 pub fn output_value(text: &str, max: usize) -> Option<Value> {
     let mut lines: Vec<String> = text.lines().map(cut).collect();
     while lines.last().is_some_and(|l| l.trim().is_empty()) {
@@ -156,7 +121,6 @@ struct Line {
     text: String,
 }
 
-/// A file's diff (`ToolDiff`: `{ path, oldText?, newText }`) as lines.
 pub fn diff_value(diff: &Json) -> Option<Value> {
     let path = diff["path"].as_str().unwrap_or_default();
     let old = diff["oldText"].as_str().unwrap_or("");
@@ -194,8 +158,6 @@ pub fn diff_value(diff: &Json) -> Option<Value> {
     ]))
 }
 
-/// The changes pane's hunks: three lines of context round each change, a
-/// header for each hunk, numbers from 1.
 fn diff_lines(old: &str, new: &str) -> (Vec<Line>, usize, usize) {
     let diff = similar::TextDiff::from_lines(old, new);
     let mut out = Vec::new();
@@ -228,9 +190,6 @@ fn diff_lines(old: &str, new: &str) -> (Vec<Line>, usize, usize) {
     (out, added, removed)
 }
 
-/// What a tool part carries for its row to open to, beyond its line: its
-/// output's summary, its files' counts, the sidecar's refs, and an older
-/// doc's diff itself.
 pub fn tool_fields(part: &Json) -> Vec<(&'static str, Value)> {
     let mut fields = Vec::new();
     if let Some(output) = part["output"].as_str().filter(|o| !o.trim().is_empty()) {
@@ -246,8 +205,6 @@ pub fn tool_fields(part: &Json) -> Vec<(&'static str, Value)> {
     if let Some(code) = part["exitCode"].as_i64() {
         fields.push(("exit_code", Value::Num(code as f64)));
     }
-    // The doc kept only the end of a command's output: how many lines the
-    // whole has, and the doc to ask its host for it in.
     if part["outputTruncated"].as_bool() == Some(true) {
         fields.push(("output_truncated", Value::Bool(true)));
         if let Some(n) = part["outputLines"].as_u64() {
@@ -256,6 +213,9 @@ pub fn tool_fields(part: &Json) -> Vec<(&'static str, Value)> {
         if let Some(doc) = text("chat") {
             fields.push(("chat", Value::from(doc)));
         }
+    }
+    if let Some(key) = text("executionKey") {
+        fields.push(("execution_key", Value::from(key)));
     }
     if let Some(r) = text("diffRef") {
         fields.push(("diff_ref", Value::from(r)));
@@ -278,12 +238,139 @@ pub fn tool_fields(part: &Json) -> Vec<(&'static str, Value)> {
     {
         fields.push(("diff", diff));
     }
+    if let Some(pictures) = pictures_value(part) {
+        fields.push(("pictures", pictures));
+    }
     fields
+}
+
+const MAX_PICTURES: usize = 4;
+
+fn pictures_value(part: &Json) -> Option<Value> {
+    let data_dir = engine::data_dir();
+    pictures_in(part, data_dir.as_deref())
+}
+
+fn pictures_in(part: &Json, data_dir: Option<&std::path::Path>) -> Option<Value> {
+    let paths: Vec<&str> = part["previewPaths"]
+        .as_array()?
+        .iter()
+        .filter_map(Json::as_str)
+        .filter(|p| stored_tool_picture(p, data_dir))
+        .take(MAX_PICTURES)
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    let named = (paths.len() == 1)
+        .then(|| part["call"]["path"].as_str().and_then(file_name))
+        .flatten();
+    let list: Vec<Value> = paths
+        .iter()
+        .map(|path| {
+            let name = named.or_else(|| file_name(path)).unwrap_or_default();
+            Value::record([("path", Value::from(*path)), ("name", Value::from(name))])
+        })
+        .collect();
+    Some(Value::List(list.into()))
+}
+
+fn stored_tool_picture(path: &str, data_dir: Option<&std::path::Path>) -> bool {
+    let Some(name) = file_name(path) else {
+        return false;
+    };
+    let Some(stem) = ["png", "jpg", "webp", "gif"]
+        .iter()
+        .find_map(|ext| name.strip_suffix(&format!("-image.{ext}")))
+    else {
+        return false;
+    };
+    let mut parts = stem.splitn(3, '-');
+    let hex = |s: Option<&str>, len: usize| {
+        s.is_some_and(|s| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    if parts.next() != Some("tool") || !hex(parts.next(), 16) || !hex(parts.next(), 64) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return true;
+    };
+    let within = || -> Option<bool> {
+        let file = std::fs::canonicalize(path).ok()?;
+        let data = std::fs::canonicalize(data_dir?).ok()?;
+        Some(file.starts_with(data) && file.components().any(|c| c.as_os_str() == "uploads"))
+    };
+    meta.is_file()
+        && meta.len() <= zeron_proto::IMAGE_MAX_BYTES as u64
+        && within().unwrap_or(false)
+}
+
+fn file_name(path: &str) -> Option<&str> {
+    path.rsplit(['/', '\\']).find(|s| !s.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const STORED: &str = "/home/me/.zeron/uploads/tool-0123456789abcdef-0000000000000000000000000000000000000000000000000000000000000001-image.png";
+
+    #[test]
+    fn a_result_s_stored_pictures_are_the_row_s_named_as_the_call_s_file() {
+        let part = json!({
+            "kind": "tool", "id": "t1", "isError": false,
+            "call": { "kind": "readFile", "path": "/home/me/scratch/shot.png" },
+            "previewPaths": [STORED],
+        });
+        let fields = tool_fields(&part);
+        let (_, pictures) = fields.iter().find(|(k, _)| *k == "pictures").expect("pictures");
+        let Value::List(list) = pictures else { panic!("not a list: {pictures:?}") };
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].field("path").map(crate::auth::text).as_deref(), Some(STORED));
+        assert_eq!(list[0].field("name").map(crate::auth::text).as_deref(), Some("shot.png"));
+        let two = STORED.replace("01-image.png", "02-image.png");
+        let several = json!({
+            "kind": "tool", "id": "t3",
+            "call": { "kind": "readFile", "path": "/home/me/scratch/shot.png" },
+            "previewPaths": [STORED, two],
+        });
+        let Some(Value::List(list)) = pictures_in(&several, None) else { panic!("no pictures") };
+        let names: Vec<_> = list.iter().map(|p| p.field("name").map(crate::auth::text).unwrap_or_default()).collect();
+        assert!(names.iter().all(|n| n.starts_with("tool-") && n.ends_with("-image.png")), "{names:?}");
+        let bare = json!({ "kind": "tool", "id": "t2", "call": { "kind": "readFile", "path": "/x/a.png" } });
+        assert!(!tool_fields(&bare).iter().any(|(k, _)| *k == "pictures"));
+    }
+
+    #[test]
+    fn only_the_engines_stored_copies_are_pictures() {
+        let data = tempfile::tempdir().unwrap();
+        let uploads = data.path().join("orgs").join("o").join("uploads");
+        std::fs::create_dir_all(&uploads).unwrap();
+        let name = "tool-0123456789abcdef-0000000000000000000000000000000000000000000000000000000000000001-image.png";
+        let inside = uploads.join(name);
+        std::fs::write(&inside, b"\x89PNG\r\n\x1a\n").unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let outside = elsewhere.path().join(name);
+        std::fs::write(&outside, b"\x89PNG\r\n\x1a\n").unwrap();
+        let big = uploads.join(name.replace("01-image", "02-image"));
+        std::fs::File::create(&big).unwrap().set_len(zeron_proto::IMAGE_MAX_BYTES as u64 + 1).unwrap();
+        let dir = Some(data.path());
+        let ok = |p: &std::path::Path| stored_tool_picture(p.to_str().unwrap(), dir);
+        assert!(ok(&inside));
+        assert!(!ok(&outside), "a copy outside the engine's data");
+        assert!(!ok(&big), "larger than a picture can be");
+        assert!(!stored_tool_picture(inside.to_str().unwrap(), None), "no data dir to check against");
+        #[cfg(unix)]
+        {
+            let link = uploads.join(name.replace("01-image", "03-image"));
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(!ok(&link), "a link out of uploads");
+        }
+        for path in ["/dev/zero", "/etc/hosts", "/home/me/Pictures/private.png", "/x/uploads/ab12-image.png", "/x/uploads/tool-0123-01-image.png", ""] {
+            assert!(!stored_tool_picture(path, dir), "{path}");
+        }
+        assert!(stored_tool_picture(&format!("/Users/other/.zeron/uploads/{name}"), dir));
+    }
 
     #[test]
     fn a_diff_is_hunks_with_three_lines_of_context_numbered_from_one() {

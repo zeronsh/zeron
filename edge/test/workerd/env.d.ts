@@ -17,8 +17,12 @@ declare module "cloudflare:test" {
     VAULT: { calls(): Promise<{ method: string; args: unknown[] }[]> };
     BLOBS: R2Bucket;
     RELEASES: R2Bucket;
+    ERRORS_DB: D1Database;
     AUTH_MODE: string;
     ADMIN_TOKEN: string;
+    ADMIN_ACCESS?: string;
+    ADMIN_SESSION_SECRET?: string;
+    WORKOS_API_KEY?: string;
     RUNNER_JWT_PUBLIC_KEY: string;
     RUNNER_JWT_PRIVATE_KEY: string;
   }

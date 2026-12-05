@@ -8,7 +8,6 @@ impl LayoutListener for Quiet {
     fn frame_ready(&self, _revision: u64) {}
 }
 
-/// Fixed-advance fallback so tests never depend on a platform engine.
 struct FixedFallback;
 impl PlatformMeasurer for FixedFallback {
     fn measure(&self, _face: FaceRole, size: f32, _ligatures: bool, text: String) -> f32 {
@@ -20,7 +19,7 @@ impl PlatformMeasurer for FixedFallback {
 }
 
 fn font(name: &str) -> Vec<u8> {
-    std::fs::read(format!("{}/../ui/assets/fonts/{name}.ttf", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    std::fs::read(format!("{}/../../assets/fonts/{name}.ttf", env!("CARGO_MANIFEST_DIR"))).unwrap()
 }
 
 pub(crate) fn text_system() -> Arc<TextSystem> {
@@ -133,16 +132,46 @@ fn agent_messages_show_their_sender_over_the_bubble() {
     assert!(d.text.contains("Windows lane: done."), "{}", d.text);
     assert!(!d.text.contains("send_message") && !d.text.contains("cd27c5c2"), "{}", d.text);
     assert_eq!(frame.message_text(0).as_deref(), Some("Windows lane: done."));
-    // The sender's mark (a chat glyph: the workspace doesn't list it), and
-    // no link to a chat that doesn't open.
     assert!(d.widgets.iter().any(|w| matches!(&w.kind, display::WidgetKind::Icon { name, .. } if name == "bubble.left")));
     assert!(d.links.is_empty());
-    // The caption sits over the bubble: its runs end above the bubble's fill.
     let bubble = d.boxes.iter().find(|b| b.color == display::ColorRole::UserBubble).unwrap();
     let caption = d.runs.first().unwrap();
     assert!(caption.baseline < bubble.y, "{caption:?} {bubble:?}");
-    // No wider than the bubble: nothing of it starts left of the bubble.
     assert!(d.runs.iter().filter(|r| r.baseline < bubble.y).all(|r| r.x >= bubble.x - 0.5), "{:?} {bubble:?}", d.runs);
+}
+
+#[test]
+fn a_wake_shows_nothing_and_its_reply_reads_on() {
+    let mut w = worker(390.0);
+    let item = |title: &str, status| zeron_proto::WakeItem {
+        task_id: "t".into(),
+        chat_id: format!("chat-{title}"),
+        device_id: "mac".into(),
+        title: title.into(),
+        harness: zeron_proto::HarnessId::Codex,
+        status,
+    };
+    let notice = zeron_proto::WakeNotice {
+        kind: zeron_proto::WakeKind::Results,
+        tasks: vec![
+            item("Audit the parser", zeron_proto::DelegatedStatus::Completed),
+            item("Draft the notes", zeron_proto::DelegatedStatus::Failed),
+        ],
+        open: 0,
+    };
+    let text = zeron_proto::delegation::wake_message(&notice, "<result>clean</result>");
+    w.input = debug_input(
+        vec![
+            DebugEntry { id: "u".into(), user: true, text, streaming: false },
+            DebugEntry { id: "a".into(), user: false, text: "The audit is clean.".into(), streaming: false },
+        ],
+        false,
+    );
+    let frame = w.pass();
+    assert_eq!(frame.row_count(), 1);
+    let only = frame.display(0).unwrap();
+    assert!(only.text.contains("The audit is clean."), "{}", only.text);
+    assert!(only.boxes.iter().all(|b| b.color != display::ColorRole::UserBubble));
 }
 
 #[test]
@@ -161,9 +190,14 @@ fn messages_the_agent_sent_show_as_one_line_naming_the_recipient() {
         subagent_ref: None,
         subagent_status: None,
         subagent_tail: None,
+        preview_paths: Vec::new(),
         exit_code: None,
         output_truncated: false,
         output_lines: None,
+        review: None,
+        chats: Vec::new(),
+        privacy_suppressed: false,
+        execution_key: None,
     };
     let mut w = worker(390.0);
     w.input = TranscriptInput {
@@ -184,27 +218,106 @@ fn messages_the_agent_sent_show_as_one_line_naming_the_recipient() {
         ..Default::default()
     };
     let frame = w.pass();
-    // The ordinary tool keeps its group; each message is its own row.
     assert_eq!(frame.row_count(), 4);
     assert_eq!(frame.placement(1).unwrap().kind, RowKind::Markdown);
     let d = frame.display(1).unwrap();
-    // Just the recipient: no bubble, no message text.
     assert_eq!(d.text, "Message to \u{2060} Windows lane");
     assert!(d.boxes.iter().all(|b| b.color != display::ColorRole::UserBubble));
-    // Left-aligned at the column's edge.
     assert!(d.runs.first().unwrap().x < 40.0);
     assert!(frame.display(3).unwrap().text.ends_with(" b"));
+}
+
+#[test]
+fn work_handed_over_shows_a_line_per_chat() {
+    let mut w = worker(390.0);
+    let call = zeron_proto::ToolCall::Mcp {
+        server: "zeron".into(),
+        tool: "create_chats".into(),
+        input: Some(serde_json::json!({ "requests": [
+            { "title": "Audit the parser", "harness": "codex", "prompt": "secret" },
+            { "title": "Draft the notes", "prompt": "secret" },
+        ] })),
+    };
+    let mut parts = Vec::new();
+    zeron_doc::fold_event_into_parts(&mut parts, &zeron_proto::AgentEvent::ToolCall { id: "k".into(), call });
+    let MessagePart::Tool { resolved, chats, .. } = &mut parts[0] else { panic!("{parts:?}") };
+    (*resolved, *chats) = (true, vec!["c1".into(), String::new()]);
+    w.input = TranscriptInput {
+        entries: vec![Arc::new(SessionMessageEntry {
+            id: "a".into(),
+            role: MessageRole::Assistant,
+            parts,
+            created_at: 0,
+            device_id: String::new(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        })],
+        ..Default::default()
+    };
+    let frame = w.pass();
+    assert_eq!(frame.row_count(), 2);
+    assert_eq!(frame.display(0).unwrap().text, "Delegated to \u{2060} Audit the parser");
+    assert_eq!(frame.display(1).unwrap().text, "Couldn't delegate to \u{2060} Draft the notes");
+}
+
+#[test]
+fn work_handed_over_says_how_each_chat_stands() {
+    let dir = std::env::temp_dir().join(format!("zeron-layout-demo-{}", std::process::id()));
+    let mut config = zeron_client::ClientConfig::new("https://edge.invalid", &dir);
+    config.device_id = "layout-test".into();
+    let client = zeron_client::Client::new(
+        config,
+        zeron_client::Credentials::Demo(Default::default()),
+        Arc::new(zeron_client::events::NullListener),
+    )
+    .unwrap();
+    let mut w = worker(390.0);
+    let call = zeron_proto::ToolCall::Mcp {
+        server: "zeron".into(),
+        tool: "create_chats".into(),
+        input: Some(serde_json::json!({ "requests": [
+            { "title": "Audit the parser", "harness": "codex" },
+            { "title": "Draft the release notes" },
+            { "title": "Time the benchmark" },
+        ] })),
+    };
+    let mut parts = Vec::new();
+    zeron_doc::fold_event_into_parts(&mut parts, &zeron_proto::AgentEvent::ToolCall { id: "k".into(), call });
+    let MessagePart::Tool { resolved, chats, .. } = &mut parts[0] else { panic!("{parts:?}") };
+    *resolved = true;
+    *chats = vec!["chat-release-audit".into(), "chat-release-notes".into(), "chat-release-bench".into()];
+    w.input = TranscriptInput {
+        entries: vec![Arc::new(SessionMessageEntry {
+            id: "a".into(),
+            role: MessageRole::Assistant,
+            parts,
+            created_at: 0,
+            device_id: String::new(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        })],
+        workspace: Some(client.workspace()),
+        ..Default::default()
+    };
+    let frame = w.pass();
+    assert_eq!(frame.row_count(), 3);
+    assert_eq!(frame.display(0).unwrap().text, "Delegated to \u{2060} Audit the parser · Needs you");
+    assert_eq!(frame.display(1).unwrap().text, "Delegated to \u{2060} Draft the release notes · Working");
+    assert_eq!(frame.display(2).unwrap().text, "Delegated to \u{2060} Time the benchmark");
+    drop(client);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn transcript_one(text: &str) -> TranscriptInput {
     debug_input(vec![DebugEntry { id: "a".into(), user: false, text: text.into(), streaming: false }], false)
 }
 
-/// The question chip says what was answered, one `label → answer` line per
-/// question; a chip from before answers were recorded keeps its old text.
 #[test]
 fn question_chip_reads_what_was_answered() {
     let question = |id: &str, header: &str| zeron_proto::UserInputQuestion {
+        note: None,
         id: id.into(),
         header: header.into(),
         question: format!("{header}?"),
@@ -238,8 +351,6 @@ fn question_chip_reads_what_was_answered() {
     assert_eq!(closed, "Recherche → Not answered");
     let (answered, two_lines) = chip(vec![question("a", "Recherche"), question("b", "Format")], true, Some(vec![picked("a", "Deep dive"), picked("b", "Charts")]));
     assert_eq!(answered, "Recherche → Deep dive\nFormat → “Charts”");
-    // Short enough to share a line at this width: only a kept break makes
-    // the second answer its own line.
     assert!(two_lines > one_line, "{two_lines} vs {one_line}");
 }
 
@@ -251,7 +362,6 @@ fn stable_prefix_rows_are_reused_while_streaming() {
     let f1 = w.pass();
     w.input = debug_input(vec![DebugEntry { id: "a".into(), user: false, text: format!("{base} with more words"), streaming: true }], true);
     let f2 = w.pass();
-    // Heading + first paragraph keep their versions; the tail changes.
     for i in 0..2 {
         assert_eq!(f1.placement(i).unwrap().version, f2.placement(i).unwrap().version);
     }
@@ -271,9 +381,6 @@ fn toggles_expand_tool_groups_and_long_user_messages() {
     assert!(open.placement(0).unwrap().height > folded.placement(0).unwrap().height * 3.0);
 }
 
-/// Thinking renders desktop-style: markdown flattened to styled detail lines
-/// (bold/lists/code/quotes, underlined non-clickable links), not literal
-/// markers (desktop PR #220; the mobile port dropped it).
 #[test]
 fn thinking_renders_styled_markdown_not_markers() {
     use zeron_doc::parts::{MessagePart, MessageStatus};
@@ -318,14 +425,12 @@ fn thinking_renders_styled_markdown_not_markers() {
     assert!(d.runs.iter().any(|r| r.decoration == display::Decoration::Underline), "{:?}", d.runs);
     assert!(d.links.is_empty(), "thought links must not be clickable");
     assert!(d.runs.iter().any(|r| r.color == display::ColorRole::TextFaint));
-    // Bold is a distinct face: "Planning" isn't painted in the regular style.
     let slice = |r: &display::TextRun| -> String {
         d.text.encode_utf16().skip(r.start as usize).take(r.len as usize).filter_map(|u| char::from_u32(u as u32)).collect()
     };
     let planning = d.runs.iter().find(|r| slice(r) == "Planning").expect("a Planning run");
     let regular = d.runs.iter().find(|r| slice(r) == " the ").expect("a regular run");
     assert_ne!(planning.style, regular.style, "bold uses the semibold face");
-    // Paint/measure hold across widths (display() debug-asserts equality).
     for width in [280.0, 320.0, 430.0, 744.0, 1024.0] {
         let mut w = worker(width);
         w.input = TranscriptInput {
@@ -354,8 +459,6 @@ fn thinking_renders_styled_markdown_not_markers() {
     }
 }
 
-/// A thought streamed through the incremental parser (live display mend)
-/// settles to exactly the frame a fresh full parse lays out.
 #[test]
 fn streaming_thought_markdown_settles_to_the_fresh_parse() {
     use zeron_doc::parts::{MessagePart, MessageStatus};
@@ -426,7 +529,6 @@ fn thought_input(text: &str, streaming: bool) -> TranscriptInput {
     }
 }
 
-/// A settled one-thought reply with its group and thought detail opened.
 fn open_thought(width: f32, text: &str) -> RowDisplay {
     let mut w = worker(width);
     w.input = thought_input(text, false);
@@ -441,9 +543,6 @@ fn run_text(d: &RowDisplay, r: &display::TextRun) -> String {
     String::from_utf16_lossy(&d.text.encode_utf16().skip(r.start as usize).take(r.len as usize).collect::<Vec<_>>())
 }
 
-/// Code keeps its indentation; nested items step right; a wrapped list item
-/// hangs under its first word and a wrapped quote keeps its bar on every
-/// line (desktop's re-indented wrap), at every width.
 #[test]
 fn thought_code_indents_and_wrapped_lines_hang() {
     let alpha = "alpha ".repeat(20);
@@ -480,8 +579,6 @@ fn thought_code_indents_and_wrapped_lines_hang() {
     }
 }
 
-/// A long thought streaming past the visible cap stops growing, fades its
-/// last line, and stops re-preparing: deltas below the fold reuse the body.
 #[test]
 fn long_streaming_thought_is_capped_and_reuses_its_body() {
     let mut w = worker(390.0);
@@ -490,7 +587,6 @@ fn long_streaming_thought_is_capped_and_reuses_its_body() {
     let mut bodies = Vec::new();
     for i in 0..80 {
         text.push_str(&format!("Step {i}: **check** the `thing` and keep going.\n\n"));
-        // Streaming: the group auto-expands and the tail thought auto-opens.
         w.input = thought_input(&text, true);
         let frame = w.pass();
         let d = frame.display(0).unwrap();
@@ -507,8 +603,6 @@ fn long_streaming_thought_is_capped_and_reuses_its_body() {
     assert!(bodies[40..].windows(2).all(|p| Arc::ptr_eq(&p[0], &p[1])), "past the cap, deltas reuse the prepared body");
 }
 
-/// One huge paragraph (no line breaks for the line cap to act on) streaming
-/// in: the visible text is clipped, so the body stops re-preparing too.
 #[test]
 fn huge_single_paragraph_thought_stops_reshaping() {
     let mut w = worker(390.0);
@@ -528,7 +622,6 @@ fn huge_single_paragraph_thought_stops_reshaping() {
     assert!(bodies[80..].windows(2).all(|p| Arc::ptr_eq(&p[0], &p[1])), "past the budget, deltas reuse the prepared body");
 }
 
-/// Release-mode timings (run with `cargo test --release -p zeron-mobile -- --ignored --nocapture`).
 #[test]
 #[ignore]
 fn bench_layout_passes() {
@@ -546,7 +639,6 @@ fn bench_layout_passes() {
         frame.display(i);
     }
     let display = t.elapsed() / frame.row_count().min(2000);
-    // Streaming: append ~6 chars per update to a live tail after 600 entries.
     let mut entries = transcript(300).entries;
     let mut text = String::new();
     let mut total = std::time::Duration::ZERO;
@@ -583,8 +675,6 @@ fn bench_layout_passes() {
 
 #[test]
 fn user_mentions_render_as_chips() {
-    // The desktop's chips: a soft pill with the file theme's icon on a well,
-    // the label in the body color — for files, folders, skills and commands.
     let mut w = worker(390.0);
     let skill = zeron_proto::invocation::Invocation::Skill { name: "review".into(), path: "/repo/SKILL.md".into(), command: None };
     let text = format!(
@@ -623,10 +713,6 @@ fn user_attachments_render_as_images_not_trailer_text() {
 
 #[test]
 fn synced_file_attachments_render_as_chips_and_name_pills() {
-    // A desktop send mixing an image and ZIPs (one still a queued-upload ref),
-    // with composer chips in the prompt. Chipped attachments show as their
-    // chip only; the image chip opens its upload; the unchipped ZIP keeps a
-    // name pill and never reaches image loading.
     let mut w = worker(390.0);
     let text = "Compare [Image 1](zeron-image:1) with [notes.zip](zeron-attachment:2)\n\nAttached images (local files — open them to view):\n- /tmp/uploads/ab12cd34-Image_1.png\n- /tmp/uploads/ab12cd34-notes.zip\n- pending://up-3/logs.zip".to_owned();
     w.input = debug_input(vec![DebugEntry { id: "u".into(), user: true, text, streaming: false }], false);
@@ -641,7 +727,6 @@ fn synced_file_attachments_render_as_chips_and_name_pills() {
             _ => None,
         })
         .collect();
-    // The unchipped ZIP's pill, then the bubble's two chips.
     assert_eq!(icons, ["fileicon-files-compressed", "photo", "fileicon-files-compressed"]);
     assert!(d.text.contains("Compare Image 1 with notes.zip"), "{}", d.text);
     assert!(d.text.contains("logs.zip") && !d.text.contains("ab12cd34-"), "{}", d.text);
@@ -658,7 +743,6 @@ fn folded_user_message_fades_its_last_line() {
     let frame = w.pass();
     let d = frame.display(0).unwrap();
     let fade = d.fades.iter().find(|f| f.edge == display::FadeEdge::Bottom).expect("bottom fade");
-    // Exactly one shown line sits in the fade band (the "Show more" label is below it).
     let in_band: Vec<f32> = d.runs.iter().map(|r| r.baseline).filter(|b| *b > fade.y && *b <= fade.y + fade.h).collect();
     assert!(!in_band.is_empty(), "fade covers the last shown line");
     assert!(in_band.iter().all(|b| (b - in_band[0]).abs() < 0.5));
@@ -672,7 +756,6 @@ fn running_subagent_shows_a_spinner_after_its_spawn_resolves() {
         id: "k1".into(),
         call: zeron_proto::ToolCall::Unknown { name: "Agent: scan the repo".into(), input: None },
         is_error: false,
-        // Eager-done: the spawn call resolved while the subagent still runs.
         resolved: true,
         output: None,
         diff: None,
@@ -683,9 +766,14 @@ fn running_subagent_shows_a_spinner_after_its_spawn_resolves() {
         subagent_ref: Some("sub-1".into()),
         subagent_status: Some(status),
         subagent_tail: None,
+        preview_paths: Vec::new(),
         exit_code: None,
         output_truncated: false,
         output_lines: None,
+        review: None,
+        chats: Vec::new(),
+        privacy_suppressed: false,
+        execution_key: None,
     };
     let frame_for = |status: SubagentStatus| {
         let mut w = worker(390.0);
@@ -709,7 +797,6 @@ fn running_subagent_shows_a_spinner_after_its_spawn_resolves() {
     assert_eq!(spinners(&frame_for(SubagentStatus::Done)), 0, "finished subagent is quiet");
     let failed = frame_for(SubagentStatus::Failed);
     assert!(failed.display(0).unwrap().runs.iter().any(|r| r.color == display::ColorRole::Danger), "failed subagent is tinted danger");
-    // The whole card opens the child's transcript, by its doc.
     let done = frame_for(SubagentStatus::Done);
     let display = done.display(0).unwrap();
     let card = display.widgets.iter().find_map(|w| match &w.kind {
@@ -721,7 +808,6 @@ fn running_subagent_shows_a_spinner_after_its_spawn_resolves() {
     assert_eq!(title, "scan the repo");
     assert!(!running);
     assert!(width > 300.0, "it spans the card");
-    // Finished and openable: a chevron where the spinner was.
     assert!(display.widgets.iter().any(|w| matches!(&w.kind, display::WidgetKind::Icon { name, .. } if name == "chevron.right")));
 }
 
@@ -768,7 +854,6 @@ fn visual_rows_take_the_height_their_worker_measures() {
         })],
         ..Default::default()
     });
-    // The loading line first, then the laid-out visual (text, gap, canvas).
     let deadline = Instant::now() + std::time::Duration::from_secs(10);
     let (frame, row) = loop {
         let _ = frames.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("a frame");
@@ -784,7 +869,6 @@ fn visual_rows_take_the_height_their_worker_measures() {
     view.close();
 }
 
-/// Every row of a one-message transcript at `width`.
 fn rows_of(md: &str, width: f32) -> Vec<RowDisplay> {
     let mut w = worker(width);
     w.input = transcript_one(md);
@@ -792,8 +876,6 @@ fn rows_of(md: &str, width: f32) -> Vec<RowDisplay> {
     (0..frame.row_count()).map(|i| frame.display(i).unwrap()).collect()
 }
 
-/// Inline math paints as glyphs on the text's baseline, never as TeX, and
-/// a tall formula grows its line.
 #[test]
 fn inline_math_paints_glyphs_and_grows_its_line() {
     let plain = rows_of("Plain text on one line.", 390.0).remove(0);
@@ -803,7 +885,6 @@ fn inline_math_paints_glyphs_and_grows_its_line() {
     assert!(d.runs.iter().all(|r| !run_text(&d, r).contains('\u{FFFC}')), "the placeholder is never text");
     assert!(d.boxes.iter().any(|b| b.color == display::ColorRole::Text && b.radius == 0.0), "the fraction bar is a fill");
     assert!(d.height > plain.height + 1.0, "{} vs {}", d.height, plain.height);
-    // Text and formula share one baseline.
     let baseline = d.runs[0].baseline;
     assert!(d.runs.iter().all(|r| (r.baseline - baseline).abs() < 0.01));
     let text_end = d.runs.iter().find(|r| run_text(&d, r).starts_with("A fraction")).map(|r| r.x + r.width).unwrap();
@@ -813,15 +894,11 @@ fn inline_math_paints_glyphs_and_grows_its_line() {
         assert!(g.y > 0.0 && g.y <= d.height + 0.01 && g.scroller.is_none(), "{g:?} in {}", d.height);
         assert_eq!(g.color, display::ColorRole::Text);
     }
-    // `start` points at the placeholder, for the streaming veil.
     let units: Vec<u16> = d.text.encode_utf16().collect();
     assert_eq!(units[d.glyphs[0].start as usize], 0xFFFC);
     assert_eq!(d.copy_text, r"A fraction $\frac{a^2}{b_k}$ on one line.");
 }
 
-/// Wrapped paragraphs with formulas measure exactly what they paint, and
-/// every glyph stays inside its row — in every face at 100%, and in a sans and
-/// a serif at 150%.
 #[test]
 fn math_paint_matches_measure_at_many_widths() {
     let md = concat!(
@@ -867,8 +944,6 @@ fn math_paint_matches_measure_at_many_widths() {
     }
 }
 
-/// `$$…$$` is a centered block padded above and below; one wider than the
-/// column scrolls.
 #[test]
 fn display_math_centers_and_scrolls_when_wide() {
     let tex = r"\int_0^1 x^2\,dx = \frac{1}{3}";
@@ -891,8 +966,6 @@ fn display_math_centers_and_scrolls_when_wide() {
     assert!(d.glyphs.iter().all(|g| g.scroller == Some(0)));
 }
 
-/// TeX zatex can't lay out keeps its source: inline as a code chip with its
-/// dollars, display as a `math` code block.
 #[test]
 fn invalid_math_falls_back_to_source() {
     let d = rows_of(r"Unknown $\foo{x}$ here.", 390.0).remove(0);
@@ -902,8 +975,6 @@ fn invalid_math_falls_back_to_source() {
     assert_eq!(chip.color, display::ColorRole::InlineCodeText);
     assert!(d.boxes.iter().any(|b| b.color == display::ColorRole::InlineCodeBackground));
 
-    // (`$$\frac{a$$` never reaches layout: the parser keeps unbalanced
-    // braces as text.)
     let d = rows_of(r"$$\frac{a}$$", 390.0).remove(0);
     assert!(d.glyphs.is_empty());
     assert!(d.text.contains(r"\frac{a}"), "{}", d.text);
@@ -911,10 +982,6 @@ fn invalid_math_falls_back_to_source() {
     assert!(d.boxes.iter().any(|b| b.color == display::ColorRole::CodeBackground));
 }
 
-/// A runaway formula (the reviewer's `\\`×8000: thousands of empty lines)
-/// is rejected by its extent and shows as source — no taller than that
-/// source as inline code (~10,000pt at 390pt), not a ~198,000pt canvas; as
-/// display math it's a one-line `math` code block.
 #[test]
 fn runaway_math_falls_back_to_a_bounded_row() {
     let tex = r"\\".repeat(8000);
@@ -932,26 +999,21 @@ fn runaway_math_falls_back_to_a_bounded_row() {
     assert_eq!(failures, 1);
     let (code, _) = height(&format!("Hi `{tex}`"));
     assert!(inline <= code + 1.0 && inline < 12_000.0, "inline {inline} vs code {code}");
-    // Long display source wraps rather than becoming one huge scrolling line.
     let (display, failures) = height(&format!("$${tex}$$"));
     assert_eq!(failures, 1);
     assert!(display < 12_000.0, "display {display}");
     let d = rows_of(&format!("$${tex}$$"), 390.0).remove(0);
     assert!(d.scrollers.iter().all(|s| s.content_width < 5_000.0), "{:?}", d.scrollers.iter().map(|s| s.content_width).collect::<Vec<_>>());
-    // Short failures keep the `math` code block (its label and bare source).
     let d = rows_of(r"$$\foo{x}$$", 390.0).remove(0);
     assert!(d.text.contains("math") && d.text.contains(r"\foo{x}") && !d.text.contains("$$"), "{}", d.text);
 }
 
-/// A formula zatex rejected is remembered: preparing its row again skips
-/// layout; the memory stays bounded at `CAP` keys, oldest out first.
 #[test]
 fn failed_formulas_are_cached_and_bounded() {
     let md = r"Bad $\foo{x}$ and again $\foo{x}$, display: ";
     let mut w = worker(390.0);
     w.input = transcript_one(&format!("{md}\n\n$$\\foo{{x}}$$"));
     let first = w.pass().display(0).unwrap();
-    // Inline and display are separate keys; the repeat is a hit.
     assert_eq!(w.math_failures.len(), 2);
     assert_eq!(w.math_failures.hits, 1);
     w.rebuild();
@@ -959,24 +1021,19 @@ fn failed_formulas_are_cached_and_bounded() {
     assert_eq!(w.math_failures.len(), 2);
     assert_eq!(w.math_failures.hits, 4, "all three formulas skipped layout");
     assert_eq!(first.text, again.text, "same fallback");
-    // Another face or size is another key.
     assert!(w.set_math(MathSettings::new(true, zatex::bundled::Face::StixTwo, 100)));
     w.pass();
     assert_eq!(w.math_failures.len(), 4);
-    // Bounded: past CAP the oldest are evicted.
     let many: String = (0..MathFailures::CAP + 50).map(|i| format!("$\\foo{{{i}}}$ ")).collect();
     w.input = transcript_one(&many);
     w.pass();
     assert_eq!(w.math_failures.len(), MathFailures::CAP);
-    // Good formulas are never recorded.
     let mut ok = worker(390.0);
     ok.input = transcript_one(r"Fine $x^2$ here.");
     ok.pass();
     assert_eq!(ok.math_failures.len(), 0);
 }
 
-/// Half-streamed formulas fall back to their source and settle into the same
-/// rows a fresh parse lays out.
 #[test]
 fn streaming_math_converges_to_full_parse() {
     let md = concat!(
@@ -1022,8 +1079,6 @@ fn math_fonts_cross_ffi() {
     assert!(display::math_font_data(u8::MAX).is_empty());
 }
 
-/// Every FFI face lays formulas out in its own font (its table index), with
-/// STIX Two (1) only for what it lacks; the order matches `math_font_data`.
 #[test]
 fn every_math_face_lays_out() {
     use display::MathFace;
@@ -1039,7 +1094,6 @@ fn every_math_face_lays_out() {
     }
 }
 
-/// Every row of a one-message transcript at 390pt, with `math` settings.
 fn rows_with_math(md: &str, math: MathSettings) -> Vec<RowDisplay> {
     let mut w = worker(390.0);
     w.math = math;
@@ -1048,8 +1102,6 @@ fn rows_with_math(md: &str, math: MathSettings) -> Vec<RowDisplay> {
     (0..frame.row_count()).map(|i| frame.display(i).unwrap()).collect()
 }
 
-/// With math rendering off, formulas show their source: inline as a code
-/// chip with its dollars, display as a `math` code block.
 #[test]
 fn math_off_shows_source() {
     let off = MathSettings { enabled: false, ..MathSettings::default() };
@@ -1067,8 +1119,6 @@ fn math_off_shows_source() {
     assert!(d.boxes.iter().any(|b| b.color == display::ColorRole::CodeBackground));
 }
 
-/// STIX Two paints from font 1 only; Fira paints Latin from font 0 and
-/// falls back to STIX Two (font 1) for script letters it lacks.
 #[test]
 fn math_face_picks_glyph_fonts() {
     use zatex::bundled::Face;
@@ -1085,8 +1135,6 @@ fn math_face_picks_glyph_fonts() {
     assert!(cal.glyphs.iter().all(|g| g.font == 1), "{:?}", cal.glyphs);
 }
 
-/// Changing the math settings rebuilds every row (new versions, so platform
-/// caches miss) and keeps what the user unfolded.
 #[test]
 fn math_setting_change_relayouts_and_keeps_folds() {
     let mut w = worker(390.0);
@@ -1116,9 +1164,6 @@ fn math_setting_change_relayouts_and_keeps_folds() {
     assert!(d.glyphs.is_empty() && d.text.contains("$x^2$"), "{}", d.text);
 }
 
-/// The math size scales formulas against the text around them: glyphs, the
-/// inline box (so the words after it move) and display blocks alike, and a
-/// taller formula grows its line further.
 #[test]
 fn math_size_scales_formulas() {
     let at = |percent| MathSettings::new(true, zatex::bundled::Face::Fira, percent);
@@ -1129,8 +1174,6 @@ fn math_size_scales_formulas() {
     for (a, b) in normal.glyphs.iter().zip(&big.glyphs) {
         assert!((b.size - a.size * 1.35).abs() < 0.01, "{a:?} vs {b:?}");
     }
-    // The inline box: from the end of the words before it to the start of
-    // the words after it, less the fixed thin space either side.
     let box_w = |d: &RowDisplay| {
         let before = d.runs.iter().find(|r| run_text(d, r).starts_with("A fraction")).map(|r| r.x + r.width).unwrap();
         let after = d.runs.iter().find(|r| run_text(d, r).contains("on one line")).unwrap().x;
@@ -1149,12 +1192,10 @@ fn math_size_scales_formulas() {
     assert!((block(100) - f.height()).abs() < 0.01);
     assert!((block(135) - f.height() * 1.35).abs() < 0.05, "{} vs {}", block(135), f.height() * 1.35);
 
-    // Out of range sizes clamp.
     assert_eq!(at(10).size_percent, 75);
     assert_eq!(at(1000).size_percent, 200);
 }
 
-/// Changing only the math size rebuilds every row and keeps folds too.
 #[test]
 fn math_size_change_relayouts_and_keeps_folds() {
     let mut w = worker(390.0);
@@ -1184,15 +1225,11 @@ fn math_size_change_relayouts_and_keeps_folds() {
     assert!(b.height > a.height);
 }
 
-/// Leftmost x of the content column in a row `width` wide.
 fn column_x(width: f32) -> (f32, f32) {
     let column = rows::column_width(Px(1.0), width);
     ((width - column) / 2.0, column)
 }
 
-/// An inline formula wider than the column shrinks to fit it (glyphs,
-/// offsets and rules alike) instead of painting off the edge, and its line
-/// keeps the unscaled formula's height.
 #[test]
 fn overly_wide_inline_formula_shrinks_to_the_column() {
     let tex = r"a_1 + a_2 + a_3 + a_4 + a_5 + a_6 + a_7 + a_8 + a_9 + a_{10} + a_{11} + a_{12} + \frac{a_{13}}{a_{14}}";
@@ -1208,14 +1245,11 @@ fn overly_wide_inline_formula_shrinks_to_the_column() {
         let rules: Vec<_> = d.boxes.iter().filter(|b| b.start.is_some()).collect();
         assert!(!rules.is_empty(), "the fraction bar");
         assert!(rules.iter().all(|b| b.x >= x0 && b.x + b.w <= right), "width {width}: {rules:?}");
-        // The last glyph's origin lands near the column's right edge.
         let last = d.glyphs.iter().map(|g| g.x).fold(0f32, f32::max);
         assert!(last > x0 + column * 0.8, "fills the column: {last}");
     }
 }
 
-/// A table column grows to its widest formula (the table scrolls), so the
-/// formula never paints over the next column.
 #[test]
 fn table_formula_cell_does_not_overlap_the_next_column() {
     let tex = r"a_1 + a_2 + a_3 + a_4 + a_5 + a_6 + a_7 + a_8 + a_9 + a_{10} + a_{11} + a_{12} + a_{13} + a_{14} + a_{15}";
@@ -1229,8 +1263,6 @@ fn table_formula_cell_does_not_overlap_the_next_column() {
     assert!(d.glyphs.iter().any(|g| (g.size - style::TYPE.body.0).abs() < 0.01), "not shrunk");
 }
 
-/// A list marker sits on its item's first line even when that line is a
-/// heading grown by a tall formula.
 #[test]
 fn list_marker_follows_a_heading_grown_by_a_formula() {
     let offset = |md: &str| {
@@ -1244,8 +1276,6 @@ fn list_marker_follows_a_heading_grown_by_a_formula() {
     assert!((plain - grown).abs() < 0.01, "{plain} vs {grown}");
 }
 
-/// Strikethrough crosses a formula too: a 1pt fill in the run's color at the
-/// strike offset, veiled with the formula.
 #[test]
 fn strikethrough_crosses_a_formula() {
     let d = rows_of(r"~~$x^2 + y^2$~~", 390.0).remove(0);
@@ -1258,8 +1288,6 @@ fn strikethrough_crosses_a_formula() {
     assert!(strike.w > 10.0);
 }
 
-/// Formula rules carry their placeholder offset so the streaming veil fades
-/// them with the glyphs; chrome boxes don't.
 #[test]
 fn formula_rules_veil_with_their_glyphs() {
     let d = rows_of("Code chip `x` and $\\frac{a}{b}$.", 390.0).remove(0);
@@ -1268,8 +1296,6 @@ fn formula_rules_veil_with_their_glyphs() {
     assert!(d.boxes.iter().filter(|b| b.color == display::ColorRole::InlineCodeBackground).all(|b| b.start.is_none()));
 }
 
-/// Scrolling display math pads its content so ink past the advance stays
-/// visible at both scroll ends.
 #[test]
 fn scrolling_display_math_pads_its_sides() {
     let d = rows_of(&format!("$${}$$", r"a_1 + a_2 + a_3 + a_4 + a_5 + a_6 + a_7 + a_8 + a_9 + a_{10} + a_{11} + a_{12} + a_{13}"), 320.0).remove(0);
@@ -1279,8 +1305,6 @@ fn scrolling_display_math_pads_its_sides() {
     assert!(s.content_width > s.w);
 }
 
-/// Laid-out formulas are reused: a rebuild (or a streamed token
-/// re-preparing its paragraph) doesn't lay any of them out again.
 #[test]
 fn laid_out_formulas_are_reused() {
     let mut w = worker(390.0);
@@ -1293,9 +1317,6 @@ fn laid_out_formulas_are_reused() {
     assert_eq!(first.glyphs.len(), again.glyphs.len());
 }
 
-/// Formulas zatex accepts but this host can't afford show as source: an
-/// inline one taller than a line can hold, or display math whose scrolling
-/// canvas would be an outsized backing store.
 #[test]
 fn oversized_formulas_show_as_source() {
     for md in [
@@ -1306,14 +1327,10 @@ fn oversized_formulas_show_as_source() {
         assert!(d.glyphs.is_empty(), "rendered as source: {md}");
         assert!(d.height < 2_000.0, "{md}: {}", d.height);
     }
-    // Ordinary display math still renders.
     let d = rows_of(r"$$\sum_{i=1}^n i = \frac{n(n+1)}{2}$$", 390.0).remove(0);
     assert!(!d.glyphs.is_empty());
 }
 
-/// A table's rows share one scrolling canvas, so a tall formula in a cell
-/// shows as source; the same formula in prose still renders. Long display
-/// derivations narrower than the column render (only area is capped).
 #[test]
 fn table_cells_hold_formulas_short_and_long_derivations_render() {
     let tall = r"\begin{matrix}a\\b\\c\\d\\e\\f\\g\\h\\i\\j\\k\\l\\m\\n\end{matrix}";
@@ -1321,7 +1338,6 @@ fn table_cells_hold_formulas_short_and_long_derivations_render() {
     assert!(cell.glyphs.is_empty(), "tall cell formula shows as source");
     let header = rows_of(&format!("| ${tall}$ |\n|---|\n| x |"), 390.0).remove(0);
     assert!(header.glyphs.is_empty(), "header cells are held short too");
-    // Ordinary cell math still renders.
     let vector = rows_of(r"| v |
 |---|
 | $\begin{pmatrix}1\\2\\3\\4\\5\end{pmatrix}$ |", 390.0).remove(0);
@@ -1333,8 +1349,6 @@ fn table_cells_hold_formulas_short_and_long_derivations_render() {
     assert!(!d.glyphs.is_empty(), "a 40-row derivation renders");
 }
 
-/// The formula cache stays within its bounds through many compactions:
-/// every live entry keeps a use record, so eviction can always reach it.
 #[test]
 fn formula_cache_stays_bounded_through_compactions() {
     let mut w = worker(390.0);
@@ -1342,7 +1356,6 @@ fn formula_cache_stays_bounded_through_compactions() {
         let md: String = (0..1500).map(|i| format!("$x_{{{}}}$ ", round * 1500 + i)).collect();
         w.input = transcript_one(&md);
         w.pass();
-        // Hit the newest ones again: uses pile up and force compactions.
         w.rebuild();
         w.pass();
     }
@@ -1351,8 +1364,6 @@ fn formula_cache_stays_bounded_through_compactions() {
     assert!(uses >= live, "every live formula keeps a use: {uses} < {live}");
 }
 
-/// A row's formulas share one canvas budget: past it, the rest show as
-/// source instead of each adding a full-size backing store.
 #[test]
 fn a_rows_formulas_share_one_budget() {
     let wide = r"$$\hspace{60em}\hspace{60em}\begin{matrix}x\\[30em]y\end{matrix}$$";
@@ -1364,8 +1375,6 @@ fn a_rows_formulas_share_one_budget() {
     assert!(rendered < 40, "budget stops the row's formulas: {rendered}");
 }
 
-/// A header-only table leaves the cell limit behind it: the paragraph after
-/// keeps the prose limit.
 #[test]
 fn a_header_only_table_leaves_prose_limits_alone() {
     let tall = r"\begin{matrix}a\\b\\c\\d\\e\\f\\g\\h\\i\\j\\k\\l\\m\\n\end{matrix}";
@@ -1376,9 +1385,6 @@ fn a_header_only_table_leaves_prose_limits_alone() {
     assert_eq!(after.glyphs.len(), alone.glyphs.len(), "the paragraph after renders as on its own");
 }
 
-/// A table's canvas is all its columns by all its rows: formulas that widen
-/// columns and raise rows multiply. Past its budget the table sets its
-/// formulas as source, as a text table; a small math table still renders.
 #[test]
 fn math_tables_keep_a_bounded_canvas() {
     let wide = r"$\hspace{35em}x$";
@@ -1418,7 +1424,6 @@ fn errors_render_as_cards_with_a_log_in_button_when_signing_in_fixes_them() {
     let frame = w.pass();
     for (i, wants_button) in [(0, true), (1, true), (2, false)] {
         let d = frame.display(i).unwrap();
-        // The card: a red wash under lighter red text.
         assert!(d.boxes.iter().any(|b| b.color == display::ColorRole::DangerWash), "row {i}");
         assert!(d.runs.iter().all(|r| r.color == display::ColorRole::DangerSoft), "row {i}");
         let actions: Vec<_> = d
@@ -1432,7 +1437,6 @@ fn errors_render_as_cards_with_a_log_in_button_when_signing_in_fixes_them() {
         assert_eq!(actions.is_empty(), !wants_button, "row {i}: {actions:?}");
         if wants_button {
             assert_eq!(actions, [("sign-in", "Log in")]);
-            // The button trails the text, never under it.
             let button = d.widgets.iter().find(|w| matches!(w.kind, display::WidgetKind::Action { .. })).unwrap();
             let text_right = d.runs.iter().map(|r| r.x + r.width).fold(0.0, f32::max);
             assert!(button.x > text_right, "row {i}: button at {} beside text ending {text_right}", button.x);

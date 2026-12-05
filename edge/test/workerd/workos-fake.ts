@@ -1,22 +1,3 @@
-/**
- * A fake WorkOS API for the workerd tier (Miniflare outbound, host
- * `api.workos.com`): users, organizations, organization memberships and
- * invitations, enough for the /auth/orgs, invitation and settings routes.
- *
- * Test controls (plain HTTP from inside the tests):
- *   GET  https://api.workos.com/__state        {orgs, users, memberships, invitations,
- *                                              deletedOrgs}
- *   POST https://api.workos.com/__fail         {path, times, status?, code?, method?}:
- *                                              the next `times` calls to `path`
- *                                              (by `method`, or any) answer
- *                                              `status` (500)
- *   POST https://api.workos.com/__memberships  {user_id, organization_id, role,
- *                                              email?} seeds an active membership
- *   POST https://api.workos.com/__users        {id, email, first_name?, last_name?,
- *                                              profile_picture_url?} seeds a user
- *   POST https://api.workos.com/__invitations  {email, organization_id, state,
- *                                              expires_at} seeds an invitation
- */
 import { Response, type Request } from "miniflare";
 
 interface Org {
@@ -30,7 +11,6 @@ interface Membership {
   organization_id: string;
   role: string;
   status: string;
-  /** The member's address, for "already a member" on invitations. */
   email?: string;
   created_at: string;
 }
@@ -44,7 +24,6 @@ interface Invitation {
   state: string;
   expires_at: string;
   created_at: string;
-  /** How many times its email went out. */
   sends: number;
 }
 
@@ -65,11 +44,9 @@ export const createWorkOsFake = () => {
   const memberships: Membership[] = [];
   const invitations: Invitation[] = [];
   const users: User[] = [];
-  /** Orgs deleted (DELETE /organizations/{id}), in order. */
   const deletedOrgs: string[] = [];
   const failures = new Map<string, { times: number; status: number; code?: string; method?: string }>();
   let next = 0;
-  /** Strictly increasing, so a later write always has a later `updated_at`. */
   let clock = Date.parse("2026-01-01T00:00:00Z");
   const now = () => new Date((clock += 1000)).toISOString();
   const reply = (status: number, body: unknown) =>
@@ -95,7 +72,6 @@ export const createWorkOsFake = () => {
     roles: [{ slug: m.role }]
   });
   const wireInvitation = ({ sends: _sends, ...i }: Invitation) => ({ object: "invitation", ...i });
-  /** WorkOS list pages: `limit` rows after the `after` id. */
   const page = <T extends { id: string }>(rows: T[], url: URL) => {
     const limit = Number(url.searchParams.get("limit") ?? "10");
     const after = url.searchParams.get("after");
@@ -162,7 +138,6 @@ export const createWorkOsFake = () => {
       const user = users.find((u) => u.id === decodeURIComponent(userMatch[1]!));
       if (!user) return reply(404, { code: "entity_not_found", message: "User not found." });
       if (request.method === "DELETE") {
-        // Gone, and their memberships with them.
         users.splice(users.indexOf(user), 1);
         for (let i = memberships.length - 1; i >= 0; i--) if (memberships[i]!.user_id === user.id) memberships.splice(i, 1);
         return new Response(null, { status: 202 });
@@ -205,9 +180,7 @@ export const createWorkOsFake = () => {
     }
     const orgMatch = /^\/organizations\/([^/]+)$/.exec(url.pathname);
     if (orgMatch && request.method === "DELETE") {
-      // Gone, with its memberships and invitations.
       const orgId = decodeURIComponent(orgMatch[1]!);
-      // (Tests seed memberships into orgs the fake never made: those count.)
       const index = orgs.findIndex((o) => o.id === orgId);
       const known = index >= 0 || memberships.some((m) => m.organization_id === orgId);
       if (!known) return reply(404, { code: "entity_not_found", message: "Organization not found." });
@@ -228,8 +201,6 @@ export const createWorkOsFake = () => {
       return reply(200, { object: "organization", ...org });
     }
     if (request.method === "POST" && url.pathname === "/user_management/authenticate") {
-      // A code is `code:<userId>` for a seeded user; a refresh token is
-      // `rt:<userId>`. The access token is the user id (the edge's dev mode).
       const grant = body.grant_type as string;
       const raw = String(grant === "authorization_code" ? body.code : body.refresh_token);
       const prefix = grant === "authorization_code" ? "code:" : "rt:";
@@ -245,8 +216,6 @@ export const createWorkOsFake = () => {
     if (request.method === "POST" && url.pathname === "/user_management/invitations") {
       const email = String(body.email);
       const org = body.organization_id as string;
-      // Stricter than the edge's own check (no empty domain labels), so a
-      // test can reach this answer.
       if (!/^[^\s@]+@[^\s@.]+(\.[^\s@.]+)+$/.test(email)) {
         return reply(422, { code: "invalid_request_parameters", message: "Validation failed" });
       }

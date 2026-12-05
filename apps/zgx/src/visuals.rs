@@ -1,41 +1,3 @@
-//! Agent visuals (`show_visual`) for the scripts: the shipping app's own
-//! runtime (crates/visual) run here, its tree handed to `ds/visual` as
-//! plain data, and the reader's input routed back to the script.
-//!
-//! A visual reaches a chat's transcript as a `visual` part: its Luau script
-//! stored on the chat's host (crates/engine uploads.rs `store_visual`), its
-//! files beside it. The script is read once through the engine
-//! (`ReadAttachmentChunk`, from that device when it isn't this one), and
-//! runs in crates/visual's sandbox exactly as the shipping app runs it: no
-//! I/O, its memory capped, each call on a time budget, `math.random` seeded
-//! from the visual's id, so the reader sees the data the agent checked.
-//!
-//! The calls:
-//!   visuals.open { id, path, title, device?, source? }   (`ui.call`)
-//!       reads and starts it, once (again for one that failed to read).
-//!       `source` stands in for the file (a fixture's, a test's).
-//!   visuals.get id                                        (`ui.call_sync`)
-//!       { state = "loading" | "ready" | "failed", title, error?, tree? }:
-//!       the tree as plain data (nodes `{ k, p, … }`, handlers by number),
-//!       `error` the latest handler or draw failure (the last good tree
-//!       stays) or why it failed to load.
-//!   visuals.event { id, h, arg? }                          (`ui.action`)
-//!       a control's handler with its value (nil, a string, a boolean, a
-//!       number, `{ x, y }`), then the view rendered again.
-//!   visuals.draw { id, h, w, ht, t, px?, py?, down? }     (`ui.call_sync`)
-//!       a canvas's drawing at a size and time: `{ cmds, pointer }` (or
-//!       `{ error }`), each command `{ k = "s" | "f" | "t", … }`.
-//!   visuals.frame { id, p, w, ht, scale, t, pal, yaw, pitch, mouse? }
-//!       (`ui.call`) a scene's or shader's frame, rendered off this thread
-//!       on the GPU (crates/visual-gpu, the shipping app's), shown from
-//!       `src` (`host:visual/<id>/<p>`): `{ src, labels, hints }`.
-//!   visuals.release { id, p }                              (`ui.action`)
-//!       a scene or shader gone from the screen lets its GPU state go.
-//! And the shared state `visuals`, `{ [id] = { rev, generation } }`: `rev` counts
-//! changes to the tree's shape (a visual builds again only then), `generation`
-//! every render (its canvases draw again). Nothing else is copied into the
-//! scripts until they ask, so a visual's change touches no other's.
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -45,14 +7,9 @@ use serde_json::json;
 use zeron_visual as zv;
 use zgx_script::{ScriptHost, Shared, Value};
 
-/// Time spent drawing canvases (this thread) and rendering scene and shader
-/// frames (the GPU's thread), in nanoseconds, and frames rendered: for the
-/// cost probe (src/visuals_tests.rs `cost_of_each_visual`).
 static DRAW_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static GPU_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static GPU_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// The GPU thread's own CPU time (not its waits), and scene frames the
-/// software renderer drew.
 static GPU_CPU_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SOFTWARE_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -62,12 +19,22 @@ pub fn gpu_thread_costs() -> (u64, u64) {
     (GPU_CPU_NS.load(Relaxed), SOFTWARE_FRAMES.load(Relaxed))
 }
 
-/// This thread's CPU time, in nanoseconds.
+#[cfg(unix)]
 fn thread_cpu_ns() -> u64 {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: a valid timespec to write into.
     unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+
+#[cfg(windows)]
+fn thread_cpu_ns() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let zero = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero(), zero(), zero(), zero());
+    unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    (ticks(kernel) + ticks(user)) * 100
 }
 
 #[cfg(test)]
@@ -76,12 +43,9 @@ pub fn costs() -> (u64, u64, u64) {
     (DRAW_NS.load(Relaxed), GPU_NS.load(Relaxed), GPU_FRAMES.load(Relaxed))
 }
 
-/// The most a visual's files may be in all (crates/visual's own cap, and a
-/// little for the manifest).
 const MAX_READ: usize = zv::assets::MAX_TOTAL_ASSET_BYTES + zv::MAX_SCRIPT_BYTES + 64 * 1024;
-/// A scene's or shader's frame at most this many device pixels a point
-/// (the shipping app's mobile cap): sharp at 2x, never a 3x readback.
 const MAX_GPU_SCALE: f32 = 2.0;
+const UNFELT_START: std::time::Duration = std::time::Duration::from_millis(8);
 
 #[derive(Clone, Debug, PartialEq)]
 enum Load {
@@ -90,21 +54,20 @@ enum Load {
     Failed(String),
 }
 
-/// A visual's live program and what it last showed.
 struct Entry {
     title: String,
     load: Load,
     runtime: Option<zv::Visual>,
+    source: String,
+    assets: zv::Assets,
+    seed: u64,
+    keep_awake: bool,
     tree: Option<zv::Node>,
-    /// The tree as the scripts get it, made once per shape.
     value: Value,
-    /// The latest handler or draw failure; the last good tree stays.
     error: Option<String>,
     rev: u64,
     generation: u64,
-    /// Scenes' drawings, by node path: the render they were drawn at.
     scenes: HashMap<String, (u64, Arc<zv::Scene>)>,
-    /// Shaders' frame counts and last times, by node path.
     shaders: HashMap<String, (u32, f64)>,
 }
 
@@ -114,6 +77,10 @@ impl Entry {
             title,
             load: Load::Loading,
             runtime: None,
+            source: String::new(),
+            assets: zv::Assets::default(),
+            seed: 0,
+            keep_awake: false,
             tree: None,
             value: Value::Nil,
             error: None,
@@ -124,13 +91,16 @@ impl Entry {
         }
     }
 
-    /// Run `source`'s setup and first render, seeded from `id`.
-    fn start(&mut self, id: &str, source: &str, assets: zv::Assets) {
-        match zv::Visual::load(source, zv::seed_for(id)) {
+    fn start(&mut self, id: &str, source: String, assets: zv::Assets) {
+        let started = std::time::Instant::now();
+        let seed = zv::seed_for(id);
+        match zv::Visual::load(&source, seed) {
             Ok(runtime) => {
-                self.runtime = Some(runtime.with_assets(assets));
+                self.runtime = Some(runtime.with_assets(assets.clone()));
+                (self.source, self.assets, self.seed) = (source, assets, seed);
                 self.load = Load::Ready;
                 self.render();
+                self.keep_awake = started.elapsed() > UNFELT_START;
             }
             Err(error) => {
                 eprintln!("zeron-zgx: visual {id} failed to load: {error}");
@@ -140,9 +110,6 @@ impl Entry {
         }
     }
 
-    /// Run the view again. Its shape counts as changed only if the tree is
-    /// another; every render is a new generation (a canvas reading state
-    /// the handler changed draws again with the same tree).
     fn render(&mut self) {
         let Some(runtime) = self.runtime.as_mut() else { return };
         self.generation += 1;
@@ -168,9 +135,37 @@ impl Entry {
         }
     }
 
-    /// A control's handler, then the view again.
+    fn sleep(&mut self) {
+        let same_again = self.load == Load::Ready && self.error.is_none() && !self.keep_awake;
+        if same_again && self.tree.as_ref().is_some_and(|tree| !draws_over_time(tree)) {
+            self.runtime = None;
+        }
+    }
+
+    fn wake(&mut self) -> Result<&mut zv::Visual, String> {
+        if self.runtime.is_none() {
+            if self.load != Load::Ready {
+                return Err("not running".into());
+            }
+            let loaded = zv::Visual::load(&self.source, self.seed).map_err(|e| e.message)?;
+            let mut runtime = loaded.with_assets(self.assets.clone());
+            let tree = runtime.render().map_err(|e| e.message)?;
+            if self.tree.as_ref() != Some(&tree) {
+                self.value = node_value(&tree, "0");
+                self.tree = Some(tree);
+                self.rev += 1;
+            }
+            self.runtime = Some(runtime);
+        }
+        self.runtime.as_mut().ok_or_else(|| "not running".into())
+    }
+
     fn event(&mut self, handler: u32, arg: zv::HandlerArg) {
-        let Some(runtime) = self.runtime.as_mut() else { return };
+        self.keep_awake = true;
+        let runtime = match self.wake() {
+            Ok(runtime) => runtime,
+            Err(why) => return self.fail(zv::VisualError::script(why)),
+        };
         match runtime.call(zv::HandlerId(handler), arg) {
             Ok(()) => self.render(),
             Err(error) => self.fail(error),
@@ -197,11 +192,7 @@ impl Entry {
         Value::record(fields)
     }
 
-    /// A canvas's drawing.
     fn draw(&mut self, arg: &Value) -> Value {
-        let Some(runtime) = self.runtime.as_mut() else {
-            return Value::record([("error", Value::from("not running"))]);
-        };
         let n = |k: &str| arg.field(k).and_then(Value::as_f64);
         let (w, h) = (n("w").unwrap_or(0.) as f32, n("ht").unwrap_or(0.) as f32);
         let pointer = match (n("px"), n("py")) {
@@ -211,6 +202,11 @@ impl Entry {
                 down: arg.field("down").is_some_and(Value::truthy),
             }),
             _ => None,
+        };
+        self.keep_awake |= pointer.is_some();
+        let runtime = match self.wake() {
+            Ok(runtime) => runtime,
+            Err(why) => return Value::record([("error", Value::from(why.as_str()))]),
         };
         let handler = zv::HandlerId(n("h").unwrap_or(-1.) as u32);
         match runtime.draw_canvas_traced(handler, w, h, n("t").unwrap_or(0.), pointer) {
@@ -222,7 +218,6 @@ impl Entry {
         }
     }
 
-    /// The node at `path` ("0.2.1"): its children by index.
     fn node_at(&self, path: &str) -> Option<&zv::Node> {
         let mut node = self.tree.as_ref()?;
         for step in path.split('.').skip(1) {
@@ -232,11 +227,20 @@ impl Entry {
     }
 }
 
-/// Every visual this app shows, and each window's shared `visuals`.
+fn draws_over_time(node: &zv::Node) -> bool {
+    let here = match &node.kind {
+        zv::NodeKind::Canvas(canvas) => canvas.animate,
+        zv::NodeKind::Scene(scene) => scene.animate,
+        _ => false,
+    };
+    here || zv::children(node).any(draws_over_time)
+}
+
 #[derive(Default)]
 struct Visuals {
     entries: RefCell<HashMap<String, Entry>>,
     shared: RefCell<Vec<Shared>>,
+    rests: RefCell<Vec<zgx::idle::IdleTrim>>,
 }
 
 thread_local! {
@@ -265,18 +269,22 @@ impl Visuals {
         let mut entries = self.entries.borrow_mut();
         entries.get_mut(id).map(f)
     }
+
+    fn sleep(&self) {
+        self.entries.borrow_mut().values_mut().for_each(Entry::sleep);
+    }
 }
 
-/// The scripts' calls, on every window but the intro's.
 pub fn install(cx: &mut zgx_desktop::WindowContext, host: &ScriptHost) {
     crate::engine::install(cx);
-    // `ui.window.shown`: a visual stops animating while its window is
-    // hidden, minimized or covered.
     host.window_state(&cx.ui);
     register(host);
+    let visuals = VISUALS.with(Rc::clone);
+    let resting = visuals.clone();
+    let rest = zgx::idle::on_idle(&cx.ui.runtime, move || resting.sleep());
+    visuals.rests.borrow_mut().push(rest);
 }
 
-/// The calls on `host` (a test's, with no window, too).
 pub fn register(host: &ScriptHost) {
     let visuals = VISUALS.with(Rc::clone);
     visuals.shared.borrow_mut().push(host.shared("visuals", visuals.revs()));
@@ -334,8 +342,6 @@ pub fn register(host: &ScriptHost) {
     });
 }
 
-/// (For tests: how many frames each shader of visual `id` has drawn, and
-/// which scenes have a drawing, by node path.)
 #[cfg(test)]
 pub fn surfaces(id: &str) -> (Vec<(String, u32)>, Vec<String>) {
     VISUALS.with(|v| {
@@ -349,23 +355,50 @@ pub fn surfaces(id: &str) -> (Vec<(String, u32)>, Vec<String>) {
     })
 }
 
-/// (For tests: visual `id` started from `source`, as a part naming it
-/// would find it already read.)
 #[cfg(test)]
 pub fn preload(id: &str, title: &str, source: &str) {
     VISUALS.with(|v| {
         let mut e = Entry::new(title.into());
-        e.start(id, source, zv::Assets::default());
+        e.start(id, source.into(), zv::Assets::default());
         v.entries.borrow_mut().insert(id.into(), e);
         v.publish();
     });
+}
+
+#[cfg(test)]
+pub fn rest() {
+    VISUALS.with(|v| v.sleep());
+}
+
+#[cfg(test)]
+pub fn awake(id: &str) -> bool {
+    VISUALS.with(|v| v.with(id, |e| e.runtime.is_some()).unwrap_or(false))
+}
+
+#[cfg(test)]
+pub fn snapshot(id: &str) -> Value {
+    VISUALS.with(|v| v.with(id, |e| e.snapshot()).unwrap_or(Value::Nil))
+}
+
+#[cfg(test)]
+pub fn versions(id: &str) -> (u64, u64) {
+    VISUALS.with(|v| v.with(id, |e| (e.rev, e.generation)).unwrap_or_default())
+}
+
+#[cfg(test)]
+pub fn event(id: &str, handler: u32) {
+    VISUALS.with(|v| v.with(id, |e| e.event(handler, zv::HandlerArg::None)));
+}
+
+#[cfg(test)]
+pub fn draw(id: &str, arg: Value) -> Value {
+    VISUALS.with(|v| v.with(id, |e| e.draw(&arg)).unwrap_or(Value::Nil))
 }
 
 fn text(value: Option<&Value>) -> String {
     value.map(crate::auth::text).unwrap_or_default()
 }
 
-/// `visuals.open`: read the script and its files, then start it.
 async fn open(v: Rc<Visuals>, arg: Value) -> Result<Value, String> {
     let id = text(arg.field("id"));
     if id.is_empty() {
@@ -375,9 +408,7 @@ async fn open(v: Rc<Visuals>, arg: Value) -> Result<Value, String> {
     {
         let mut entries = v.entries.borrow_mut();
         match entries.get(&id).map(|e| &e.load) {
-            // Read, or being read: once.
             Some(Load::Loading | Load::Ready) => return Ok(Value::Nil),
-            // (One that failed is read again, as the chat opens again.)
             Some(Load::Failed(_)) | None => {
                 entries.insert(id.clone(), Entry::new(title));
             }
@@ -389,7 +420,7 @@ async fn open(v: Rc<Visuals>, arg: Value) -> Result<Value, String> {
         None => read_visual(&text(arg.field("path")), arg.field("device").map(crate::auth::text)).await,
     };
     v.with(&id, |e| match loaded {
-        Ok((source, assets)) => e.start(&id, &source, assets),
+        Ok((source, assets)) => e.start(&id, source, assets),
         Err(why) => {
             eprintln!("zeron-zgx: visual {id} unavailable: {why}");
             e.load = Load::Failed(why);
@@ -400,8 +431,6 @@ async fn open(v: Rc<Visuals>, arg: Value) -> Result<Value, String> {
     Ok(Value::Nil)
 }
 
-/// A visual's script and its files (listed in `{stem}-assets.json` beside
-/// it, absent for one without), as the shipping app reads them.
 async fn read_visual(path: &str, device: Option<String>) -> Result<(String, zv::Assets), String> {
     if !path.ends_with("-visual.luau") {
         return Err("That isn't a visual's script.".into());
@@ -423,8 +452,6 @@ async fn read_visual(path: &str, device: Option<String>) -> Result<(String, zv::
     Ok((source, zv::Assets::new(files)))
 }
 
-/// A file the engine serves as an attachment (the uploads, where visuals
-/// are kept), a chunk at a time, from `device` when it isn't this one.
 async fn read_file(path: &str, device: Option<&str>) -> Result<Vec<u8>, String> {
     use base64::Engine as _;
     let mut bytes = Vec::new();
@@ -453,7 +480,6 @@ async fn read_file(path: &str, device: Option<&str>) -> Result<Vec<u8>, String> 
     }
 }
 
-/// A handler's argument from what the script sent.
 fn handler_arg(value: Option<&Value>) -> zv::HandlerArg {
     match value {
         None | Some(Value::Nil) => zv::HandlerArg::None,
@@ -466,8 +492,6 @@ fn handler_arg(value: Option<&Value>) -> zv::HandlerArg {
         Some(other) => zv::HandlerArg::Text(crate::auth::text(other)),
     }
 }
-
-// ---- the tree as data -------------------------------------------------------
 
 fn num(n: impl Into<f64>) -> Value {
     Value::Num(n.into())
@@ -493,7 +517,6 @@ fn token_name(token: zv::Token) -> String {
     }
 }
 
-/// A plain token as its name; one mixed or faded as `{ token, mix?, t?, alpha }`.
 fn color_value(color: zv::Color) -> Value {
     if color.mix.is_none() && color.alpha >= 1.0 {
         return Value::from(token_name(color.token).as_str());
@@ -550,8 +573,6 @@ fn children_value(children: &[zv::Node], path: &str) -> Value {
     list(children.iter().enumerate().map(|(i, c)| node_value(c, &format!("{path}.{i}"))).collect())
 }
 
-/// A node as the scripts get it: `k` its kind, `p` its path in the tree
-/// (children by index, a table's cells row by row), and its own fields.
 fn node_value(node: &zv::Node, path: &str) -> Value {
     let mut f: Vec<(&str, Value)> = vec![("p", Value::from(path))];
     if let Some(w) = node.width {
@@ -637,8 +658,6 @@ fn node_value(node: &zv::Node, path: &str) -> Value {
                         .collect(),
                 ),
             ));
-            // Cells number on from the row before's (`zv::children` reads a
-            // table's cells row by row).
             let mut at = 0usize;
             let rows = t
                 .rows
@@ -684,7 +703,6 @@ fn node_value(node: &zv::Node, path: &str) -> Value {
         zv::NodeKind::Shader(s) => {
             f.push(("k", Value::from("shader")));
             f.push(("h", num(s.height)));
-            // (Buffers feed back frame to frame: it runs on.)
             f.push(("animate", Value::Bool(s.animate || !s.buffers.is_empty())));
             f.push(("orbit", Value::Bool(s.orbit)));
             f.push(("spin", num(s.spin)));
@@ -750,9 +768,6 @@ fn span_value(span: &zv::Span) -> Value {
     Value::record(f)
 }
 
-/// An axis over `lo..hi`: round ticks (crates/visual's `nice_ticks`), the
-/// range widened to the outer ones unless the script fixed that end, and
-/// each tick's label in the chart's format.
 fn axis(mut lo: f64, mut hi: f64, fixed: (Option<f64>, Option<f64>), format: &zv::NumberFormat) -> Value {
     if let Some(min) = fixed.0 {
         lo = min;
@@ -768,8 +783,6 @@ fn axis(mut lo: f64, mut hi: f64, fixed: (Option<f64>, Option<f64>), format: &zv
         (lo, hi) = (lo - pad, hi + pad);
     }
     let mut ticks: Vec<f64> = zv::nice_ticks(lo, hi, 4);
-    // The data's ends inside round ticks: one more step past an end the
-    // ticks stop short of (a 190 peak under a 200 line, not over 150).
     if ticks.len() >= 2 {
         let step = ticks[1] - ticks[0];
         if fixed.1.is_none() && ticks[ticks.len() - 1] < hi - step * 1e-6 {
@@ -827,7 +840,6 @@ fn chart_fields(c: &zv::Chart, f: &mut Vec<(&str, Value)>) {
                     Value::record([
                         ("name", Value::from(s.name.as_str())),
                         ("color", color_value(s.color)),
-                        // (A gap is `false`: a list can't hold nil.)
                         ("values", list(s.values.iter().map(|v| v.map_or(Value::Bool(false), num)).collect())),
                         ("points", list(points)),
                     ])
@@ -835,8 +847,6 @@ fn chart_fields(c: &zv::Chart, f: &mut Vec<(&str, Value)>) {
                 .collect(),
         ),
     ));
-    // The value axis: from the values (stacked, each category's sums
-    // above and below zero), bars and areas from zero.
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     if c.kind == zv::ChartKind::Scatter {
         let (mut xlo, mut xhi) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -846,7 +856,6 @@ fn chart_fields(c: &zv::Chart, f: &mut Vec<(&str, Value)>) {
                 (lo, hi) = (lo.min(*y), hi.max(*y));
             }
         }
-        // (Points clear of the plot's edges.)
         let pad = |lo: f64, hi: f64| {
             let d = if (hi - lo).abs() < f64::EPSILON { 1. } else { (hi - lo) * 0.05 };
             (lo - d, hi + d)
@@ -887,9 +896,6 @@ fn points_value(points: &[[f32; 2]]) -> Value {
     list(out)
 }
 
-/// A canvas command: a stroke (`s`), a fill (`f`) or a line of text (`t`);
-/// and the shapes zgx's canvas draws on the GPU as they are, with no path
-/// to build or rasterize: a circle (`c`), a rectangle (`r`), a line (`l`).
 fn command_value(cmd: &zv::DrawCmd) -> Value {
     match cmd {
         zv::DrawCmd::Fill { points, color } if let Some((x, y, r)) = zeron_zgx_pixels::circle_of(points) => Value::record([
@@ -919,8 +925,6 @@ fn command_value(cmd: &zv::DrawCmd) -> Value {
             }
             Value::record(f)
         }
-        // A long solid stroke that turns back (a curve, a spiral): its runs
-        // that don't (`m`), each a stroke the canvas draws on the GPU.
         zv::DrawCmd::Stroke { points, closed, color, width, dash: None } if points.len() >= 8 => {
             let mut all = points.clone();
             if *closed {
@@ -965,10 +969,6 @@ fn command_value(cmd: &zv::DrawCmd) -> Value {
     }
 }
 
-// ---- scenes and shaders on the GPU ---------------------------------------------
-
-/// The theme's colours as the scene renderer takes them: each token's
-/// straight RGBA, from the `#rrggbbaa` the script resolved.
 #[derive(Clone, Copy)]
 struct Palette {
     tokens: [[f32; 4]; 9],
@@ -1038,7 +1038,6 @@ impl Palette {
     }
 }
 
-/// What a scene or shader frame is drawn from, sent to the GPU's thread.
 enum Job {
     Scene {
         key: String,
@@ -1062,7 +1061,6 @@ enum Job {
     },
 }
 
-/// A frame as the window shows it: straight RGBA, top row first.
 struct Rendered {
     width: u32,
     height: u32,
@@ -1073,9 +1071,6 @@ fn surface_key(id: &str, path: &str) -> String {
     format!("visual/{id}/{path}")
 }
 
-/// The GPU's thread: one for every visual, as the shipping app's one
-/// device. Each surface's state (its targets, a shader's feedback
-/// buffers) stays there between frames.
 fn gpu_send(job: Job) {
     static SENDER: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
     let sender = SENDER.get_or_init(|| {
@@ -1106,7 +1101,6 @@ fn gpu_thread(jobs: mpsc::Receiver<Job>) {
                 let frame = zeron_visual_gpu::render_scene(&scene, camera, size.0, size.1, scale, &rgba, state)
                     .map(|f| (f.width, f.height, f.bgra))
                     .unwrap_or_else(|| {
-                        // No GPU here: the software renderer.
                         SOFTWARE_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let r = scene.render(camera, size.0, size.1, scale, zv::Quality::Final, &rgba);
                         (r.width, r.height, r.bgra)
@@ -1148,14 +1142,11 @@ pub fn bench_swap(bgra: Vec<u8>) -> usize {
     rendered((1600, 680, bgra)).rgba.len()
 }
 
-/// BGRA to RGBA, in place.
 fn rendered((width, height, mut bgra): (u32, u32, Vec<u8>)) -> Rendered {
     zeron_zgx_pixels::bgra_to_rgba(&mut bgra);
     Rendered { width, height, rgba: bgra }
 }
 
-/// `visuals.frame`: a scene's drawing (run here, it's the script's) or a
-/// shader's uniforms, rendered on the GPU's thread, shown as a host image.
 async fn frame(v: Rc<Visuals>, host: ScriptHost, arg: Value) -> Result<Value, String> {
     let id = text(arg.field("id"));
     let path = text(arg.field("p"));
@@ -1171,12 +1162,11 @@ async fn frame(v: Rc<Visuals>, host: ScriptHost, arg: Value) -> Result<Value, St
         .with(&id, |e| -> Result<Job, String> {
             let node = e.node_at(&path).cloned().ok_or("that part of the visual is gone")?;
             let generation = e.generation;
-            let runtime = e.runtime.as_mut().ok_or("not running")?;
             match node.kind {
                 zv::NodeKind::Scene(s) => {
                     let fresh = e.scenes.get(&path).is_some_and(|(at, _)| *at == generation && !s.animate);
                     if !fresh {
-                        let scene = runtime.draw_scene(s.draw, time).map_err(|e| e.message)?;
+                        let scene = e.wake()?.draw_scene(s.draw, time).map_err(|e| e.message)?;
                         e.scenes.insert(path.clone(), (generation, Arc::new(scene)));
                     }
                     let scene = e.scenes[&path].1.clone();
@@ -1214,9 +1204,6 @@ async fn frame(v: Rc<Visuals>, host: ScriptHost, arg: Value) -> Result<Value, St
                     let device = ((size.0 * scale).round().max(1.) as u32, (size.1 * scale).round().max(1.) as u32);
                     let (frames, last) = e.shaders.entry(path.clone()).or_insert((0, 0.));
                     let delta = (time - *last).max(0.);
-                    // Shadertoy's mouse: device pixels from the bottom left;
-                    // xy where the pointer is, zw where it went down while
-                    // it's held (negative otherwise).
                     let at = |x: f64, y: f64| [x as f32 * scale, device.1 as f32 - y as f32 * scale];
                     let mouse = match arg.field("mouse") {
                         Some(m) => {
@@ -1254,7 +1241,7 @@ async fn frame(v: Rc<Visuals>, host: ScriptHost, arg: Value) -> Result<Value, St
                     Ok(Job::Shader {
                         key: key.clone(),
                         node: Box::new(s),
-                        assets: runtime.assets().clone(),
+                        assets: e.assets.clone(),
                         uniforms,
                         size: device,
                         reply,
@@ -1267,7 +1254,6 @@ async fn frame(v: Rc<Visuals>, host: ScriptHost, arg: Value) -> Result<Value, St
     let job = match job {
         Ok(job) => job,
         Err(why) => {
-            // A scene draw that fails is the script's error, shown as one.
             v.with(&id, |e| e.fail(zv::VisualError::script(why.clone())));
             v.publish();
             return Err(why);
@@ -1286,7 +1272,7 @@ mod tests {
 
     fn started(id: &str, source: &str) -> Entry {
         let mut e = Entry::new("Test".into());
-        e.start(id, source, zv::Assets::default());
+        e.start(id, source.into(), zv::Assets::default());
         e
     }
 
@@ -1328,7 +1314,6 @@ mod tests {
         assert!(e.rev > rev && e.generation > generation);
         let kids = tree(&e).field("children").unwrap().list().to_vec();
         assert_eq!(text(kids[0].field("value")), "1");
-        // A toggle's value comes back as its handler set it.
         let change = kids[2].field("change").and_then(Value::as_f64).unwrap();
         e.event(change as u32, zv::HandlerArg::Bool(true));
         assert_eq!(tree(&e).field("children").unwrap().list()[2].field("value"), Some(&Value::Bool(true)));
@@ -1354,7 +1339,6 @@ mod tests {
         assert!(e.generation > generation, "but the canvas reads new state");
         let drawn = e.draw(&Value::record([("h", num(draw)), ("w", num(200.)), ("ht", num(80.)), ("t", num(0.))]));
         let cmds = drawn.field("cmds").unwrap().list();
-        // The rectangle (a shape the canvas draws as it is) is ten wide now.
         assert_eq!(text(cmds[0].field("k")), "r");
         assert_eq!(cmds[0].field("w").and_then(Value::as_f64), Some(10.));
     }
@@ -1367,7 +1351,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(text(e.snapshot().field("state")), "failed");
-        // A runaway handler keeps the last good tree and says why.
         let mut e = started(
             "v:handler",
             r#"return function() return ui.button { label = "Hang", on_click = function() while true do end end } end"#,
@@ -1408,7 +1391,6 @@ mod tests {
         assert!(text(y.field("labels").unwrap().list().last()).ends_with(" ms"));
         let rows = kids[1].field("rows").unwrap().list();
         assert_eq!(text(rows[1].list()[0].field("p")), "0.1.2");
-        // A numeric column aligns to its end.
         assert_eq!(text(kids[1].field("columns").unwrap().list()[1].field("align")), "end");
     }
 

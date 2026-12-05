@@ -1,11 +1,4 @@
-//! Plugin services across two engines: engine A (device-a) calls its
-//! plugin's service on engine B (device-b) over the device links, through an
-//! in-memory device room standing in for the edge (each device hosts its own
-//! room; clients are routed by path), on scratch data dirs and a random
-//! local port.
-
 #![cfg(unix)]
-// tungstenite's `accept_hdr_async` callback fixes its Err type.
 #![allow(clippy::result_large_err)]
 
 use std::collections::HashMap;
@@ -25,8 +18,6 @@ use zeron_rpc::{
     DeviceFrameHeader, LinkCache, LinkCacheConfig, RpcClient, StaticToken, decode_device_frame,
     encode_device_frame, methods,
 };
-
-// ── A device room per device (route-only, like the edge's DO) ──────────────
 
 #[derive(Default)]
 struct Rooms {
@@ -59,8 +50,6 @@ async fn device_rooms() -> String {
                     .find_map(|kv| kv.strip_prefix("connId="))
                     .unwrap_or("anon")
                     .to_string();
-                // The dialing device, as the edge stamps it once its proof
-                // checks out (this stand-in takes the dial's word).
                 let caller = query.split('&').find_map(|kv| kv.strip_prefix("callerDevice=")).map(str::to_owned);
                 let (mut sink, mut incoming) = ws.split();
                 let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -103,8 +92,6 @@ async fn device_rooms() -> String {
     url
 }
 
-// ── Engines ─────────────────────────────────────────────────────────────────
-
 struct Engine {
     core: EngineCore,
     client: RpcClient,
@@ -119,7 +106,6 @@ fn engine(dir: &Path, device: &str, rooms: &str) -> Engine {
     let host = core.start_host_relay(rooms);
     let mut links = LinkCacheConfig::new(rooms.to_string(), Arc::new(StaticToken("test-user".into())));
     links.probe_timeout = Duration::from_secs(5);
-    // Each dial says which device it is (the edge verifies the proof).
     let me = device.to_owned();
     links.caller_proof = Some(Arc::new(move |_: &str, _: &str, _: i64| {
         Some(zeron_rpc::CallerProof { device: me.clone(), key: "test-key".into(), signature: "test-sig".into() })
@@ -143,24 +129,28 @@ zeron.serve("shout", function(args)
 end)
 "#;
 
-/// Its icon: listed with it, so another device's window can draw it.
 const ICON: &str = r#"<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="currentColor"/></svg>"#;
 
-/// The plugin, installed in `dir`'s engine as `version`, signed as yours.
 async fn install(e: &Engine, dir: &Path, version: &str) {
+    install_asking(e, dir, version, &[]).await;
+}
+
+async fn install_asking(e: &Engine, dir: &Path, version: &str, more: &[&str]) {
     let folder = dir.join("plugins").join("hello-devices");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("init.luau"), "return nil").unwrap();
     std::fs::write(folder.join("service.luau"), SERVICE).unwrap();
     std::fs::write(folder.join("zeron.luau"), zeron_engine::plugins::scaffold::SDK).unwrap();
     std::fs::write(folder.join("icon.svg"), ICON).unwrap();
+    let permissions: Vec<&str> = ["service", "commands"].into_iter().chain(more.iter().copied()).collect();
     let manifest = json!({
         "id": "hello-devices", "name": "Hello devices", "version": version, "entry": "init.luau",
-        "service": "service.luau", "permissions": ["service", "commands"], "commands": ["echo"],
+        "service": "service.luau",
+        "permissions": permissions,
+        "commands": ["echo"],
         "icon": "icon.svg",
     });
     std::fs::write(folder.join("zeron-plugin.json"), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
-    // As Zeron's consent window signs: with a review for it as listed.
     let review = review(e, "hello-devices").await;
     let signed = e
         .client
@@ -170,7 +160,6 @@ async fn install(e: &Engine, dir: &Path, version: &str) {
     assert_eq!(signed["version"], version, "{signed}");
 }
 
-/// A consent-window review for plugin `id` as `e` lists it now.
 async fn review(e: &Engine, id: &str) -> Value {
     let list = e.client.call(methods::LIST_PLUGINS, json!({})).await.unwrap();
     let item = list["plugins"].as_array().unwrap().iter().find(|p| p["id"] == id).cloned().unwrap();
@@ -213,7 +202,6 @@ async fn ask(e: &Engine, device: &str, method: &str, args: Value) -> Value {
         .unwrap()
 }
 
-/// The first answer that isn't `offline` (the host relays dial with backoff).
 async fn ask_when_up(e: &Engine, device: &str, method: &str, args: Value) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
@@ -230,7 +218,6 @@ async fn a_window_on_one_device_calls_its_service_on_another() {
     let rooms = device_rooms().await;
     let dirs = tempfile::tempdir().unwrap();
     let (dir_a, dir_b) = (dirs.path().join("a"), dirs.path().join("b"));
-    // One person's two devices: the same plugin key (the same author).
     std::fs::create_dir_all(&dir_a).unwrap();
     std::fs::create_dir_all(&dir_b).unwrap();
     zeron_engine::plugins::signing::load_or_create_key(&dir_a).unwrap();
@@ -243,21 +230,15 @@ async fn a_window_on_one_device_calls_its_service_on_another() {
     let b = engine(&dir_b, "device-b", &rooms);
 
 
-    // Not on B yet.
     install(&a, &dir_a, "1.0.0").await;
     allow(&a).await;
     let refused = ask_when_up(&a, "device-b", "where", json!({})).await;
     assert_eq!(refused["reason"], "not_installed", "{refused}");
 
-    // On B, but B hasn't allowed it: approvals are per device.
     install(&b, &dir_b, "1.0.0").await;
     let refused = ask(&a, "device-b", "where", json!({})).await;
     assert_eq!(refused["reason"], "not_approved", "{refused}");
 
-    // A lists B's (Settings → Plugins' device switcher), but allowing is
-    // B's person's, in B's own window (R6): a forwarded allow is refused,
-    // with or without a review, and changes nothing there. Then B allows
-    // it, and B's service answers, running B's own `echo`.
     let on_b = a
         .client
         .call(methods::LIST_PLUGINS, json!({ "targetDeviceId": "device-b" }))
@@ -266,7 +247,6 @@ async fn a_window_on_one_device_calls_its_service_on_another() {
     let item = on_b["plugins"].as_array().unwrap().iter().find(|p| p["id"] == "hello-devices").cloned().unwrap();
     assert_eq!(item["status"], "pending", "B lists its own: {item}");
     assert_eq!(item["ask"], json!(["commands", "service"]), "{item}");
-    // Its icon is B's file, carried in the listing (A can't read B's disk).
     assert_eq!(item["icon_svg"], ICON, "{item}");
     for review in [Value::Null, review(&a, "hello-devices").await] {
         let forwarded = a
@@ -276,14 +256,12 @@ async fn a_window_on_one_device_calls_its_service_on_another() {
                 json!({ "targetDeviceId": "device-b", "id": "hello-devices", "allow": true, "hash": item["hash"], "review": review }),
             )
             .await;
-        assert!(forwarded.is_err(), "another device allowed it: {forwarded:?}");
+        assert!(forwarded.is_err(), "allowed without B's review: {forwarded:?}");
     }
-    // (Nor past A's own refusal: B's relay refuses it on arrival.)
     let list = b.client.call(methods::LIST_PLUGINS, json!({})).await.unwrap();
     let still = list["plugins"].as_array().unwrap().iter().find(|p| p["id"] == "hello-devices").cloned().unwrap();
     assert_eq!(still["status"], "pending", "{still}");
     allow(&b).await;
-    // (A file here can't be installed there.)
     let refused = a
         .client
         .call(methods::INSTALL_PLUGIN, json!({ "targetDeviceId": "device-b", "path": "/tmp/x.zeron-plugin" }))
@@ -294,15 +272,11 @@ async fn a_window_on_one_device_calls_its_service_on_another() {
         answered,
         json!({ "ok": true, "value": { "device": "device-b", "from": "device-a", "echoed": "device-b\n" } }),
     );
-    // And A's own, here.
     let here = ask(&a, "", "where", json!({})).await;
     assert_eq!(here["value"]["device"], "device-a", "{here}");
 
-    // A's window watches B's service: B's events reach A's windows.
     let mut channel = a.client.subscribe_scoped(methods::WATCH_PLUGIN_CHANNEL, json!({})).await.unwrap();
     assert_eq!(ask(&a, "device-b", "@watch", Value::Null).await["ok"], true);
-    // (Until A's channel is subscribed, an event has nowhere to land: shout
-    // again until one does.)
     let mut event = None;
     for _ in 0..20 {
         assert_eq!(ask(&a, "device-b", "shout", json!({ "word": "hey" })).await["ok"], true);
@@ -316,12 +290,10 @@ async fn a_window_on_one_device_calls_its_service_on_another() {
     assert_eq!(event["from"]["id"], "device-b", "{event}");
     assert_eq!(event["data"], json!({ "word": "hey", "at": "device-b" }));
 
-    // B updates: another version than A's is refused, saying so.
     install(&b, &dir_b, "1.1.0").await;
     let refused = ask(&a, "device-b", "where", json!({})).await;
     assert_eq!(refused["reason"], "version_mismatch", "{refused}");
 
-    // Turned off on B.
     install(&b, &dir_b, "1.0.0").await;
     let off = a
         .client
@@ -331,17 +303,173 @@ async fn a_window_on_one_device_calls_its_service_on_another() {
     assert_eq!(off["status"], "off", "{off}");
     assert_eq!(ask(&a, "device-b", "where", json!({})).await["reason"], "off");
 
-    // A device that isn't up.
     let refused = ask(&a, "device-z", "where", json!({})).await;
     assert!(
         refused["reason"] == "offline" || refused["reason"] == "timeout",
         "{refused}"
     );
-    // Its plugins can't be listed: an error, which Settings → Plugins says
-    // as the device being offline.
     let listed = a.client.call(methods::LIST_PLUGINS, json!({ "targetDeviceId": "device-z" })).await;
     assert!(format!("{listed:?}").contains("unreachable"), "{listed:?}");
 
     a.core.shutdown().await;
     b.core.shutdown().await;
+}
+
+async fn listed(e: &Engine, device: Option<&str>, id: &str) -> Option<Value> {
+    let params = match device {
+        Some(device) => json!({ "targetDeviceId": device }),
+        None => json!({}),
+    };
+    let list = e.client.call(methods::LIST_PLUGINS, params).await.unwrap();
+    list["plugins"].as_array().unwrap().iter().find(|p| p["id"] == id).cloned()
+}
+
+async fn review_on(e: &Engine, device: &str, item: &Value) -> Result<Value, String> {
+    e.client
+        .call(methods::REVIEW_PLUGIN, json!({ "targetDeviceId": device, "id": item["id"], "hash": item["hash"] }))
+        .await
+        .map(|minted| minted["review"].clone())
+        .map_err(|e| e.to_string())
+}
+
+async fn allow_on(e: &Engine, device: &str, item: &Value, review: &Value) -> Result<Value, String> {
+    e.client
+        .call(
+            methods::DECIDE_PLUGIN,
+            json!({ "targetDeviceId": device, "id": item["id"], "allow": true, "hash": item["hash"], "review": review }),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn send_file(e: &Engine, device: &str, file: &Path) -> Result<Value, String> {
+    use base64::Engine as _;
+    let raw = std::fs::read(file).unwrap();
+    let mut upload = Value::Null;
+    let mut pieces = 0;
+    for piece in raw.chunks(2048) {
+        let staged = e
+            .client
+            .call(
+                methods::STAGE_PLUGIN_PACKAGE,
+                json!({ "targetDeviceId": device, "upload": upload, "data": base64::engine::general_purpose::STANDARD.encode(piece) }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        upload = staged["upload"].clone();
+        pieces += 1;
+    }
+    assert!(pieces > 1, "sent in pieces");
+    e.client
+        .call(
+            methods::INSTALL_PLUGIN,
+            json!({ "targetDeviceId": device, "upload": upload, "name": file.file_name().unwrap().to_string_lossy() }),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn export(e: &Engine, dir: &Path) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let out = e
+        .client
+        .call(methods::EXPORT_PLUGIN, json!({ "id": "hello-devices", "to": dir }))
+        .await
+        .unwrap();
+    std::path::PathBuf::from(out["path"].as_str().unwrap())
+}
+
+async fn as_agent(e: &Engine, method: &str, params: Value) -> Result<Value, String> {
+    use zeron_rpc::RpcService as _;
+    let rpc = e.core.rpc_service();
+    let reply = zeron_rpc::with_caller(zeron_rpc::Caller::Agent { chat: Some("chat-1".into()) }, async move {
+        rpc.handle(method, params).await
+    })
+    .await;
+    match reply {
+        Ok(zeron_rpc::RpcReply::Value(value)) => Ok(value),
+        Ok(_) => Ok(Value::Null),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_device_installs_and_allows_a_plugin_on_another() {
+    let rooms = device_rooms().await;
+    let dirs = tempfile::tempdir().unwrap();
+    let (dir_a, dir_b, dir_c) = (dirs.path().join("a"), dirs.path().join("b"), dirs.path().join("c"));
+    let a = engine(&dir_a, "device-a", &rooms);
+    let b = engine(&dir_b, "device-b", &rooms);
+    let c = engine(&dir_c, "device-c", &rooms);
+    install(&c, &dir_c, "1.0.0").await;
+    let file = export(&c, &dirs.path().join("downloads")).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let installed = loop {
+        match send_file(&a, "device-b", &file).await {
+            Ok(installed) => break installed,
+            Err(error) if error.contains("unreachable") && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(error) => panic!("couldn't install it on B: {error}"),
+        }
+    };
+    assert_eq!(installed["waiting"], true, "{installed}");
+    assert_eq!(installed["plugin"]["status"], "pending", "{installed}");
+    assert!(listed(&a, None, "hello-devices").await.is_none(), "on B, not A");
+    let refused = as_agent(&a, methods::STAGE_PLUGIN_PACKAGE, json!({ "targetDeviceId": "device-b", "data": "aGk=" })).await;
+    assert!(refused.is_err(), "{refused:?}");
+
+    let item = listed(&a, Some("device-b"), "hello-devices").await.unwrap();
+    assert_eq!(item["status"], "pending", "{item}");
+    assert_eq!(item["ask"], json!(["commands", "service"]), "{item}");
+    assert_eq!(item["author"]["kind"], "unknown", "{item}");
+
+    let refused = as_agent(&a, methods::REVIEW_PLUGIN, json!({ "targetDeviceId": "device-b", "id": item["id"], "hash": item["hash"] })).await;
+    assert!(refused.is_err(), "{refused:?}");
+    let review = review_on(&a, "device-b", &item).await.expect("A's window gets a review from B");
+    let refused = as_agent(
+        &a,
+        methods::DECIDE_PLUGIN,
+        json!({ "targetDeviceId": "device-b", "id": item["id"], "allow": true, "hash": item["hash"], "review": review }),
+    )
+    .await;
+    assert!(refused.is_err(), "an agent allowed it: {refused:?}");
+    let review = review_on(&a, "device-b", &item).await.unwrap();
+    let refused = b
+        .client
+        .call(methods::DECIDE_PLUGIN, json!({ "id": item["id"], "allow": true, "hash": item["hash"], "review": review }))
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(allow_on(&a, "device-b", &item, &review).await.is_err(), "used up");
+    let stale = json!({ "id": item["id"], "hash": "ab".repeat(32) });
+    assert!(review_on(&a, "device-b", &stale).await.is_err());
+    assert_eq!(listed(&b, None, "hello-devices").await.unwrap()["status"], "pending");
+
+    let review = review_on(&a, "device-b", &item).await.unwrap();
+    let decided = allow_on(&a, "device-b", &item, &review).await.expect("allowed on B from A");
+    assert_eq!(decided["status"], "on", "{decided}");
+    let on_b = listed(&b, None, "hello-devices").await.unwrap();
+    assert_eq!(on_b["status"], "on", "{on_b}");
+    assert_eq!(on_b["allowed"], json!(["commands", "service"]), "{on_b}");
+    assert!(listed(&a, None, "hello-devices").await.is_none(), "approvals are per device");
+
+    install_asking(&c, &dir_c, "1.1.0", &["links.open"]).await;
+    let file = export(&c, &dirs.path().join("downloads-1.1")).await;
+    let updated = send_file(&a, "device-b", &file).await.expect("updated on B from A");
+    assert_eq!(updated["update"], true, "{updated}");
+    let item = listed(&a, Some("device-b"), "hello-devices").await.unwrap();
+    assert_eq!(item["status"], "pending", "asks again: {item}");
+    assert_eq!(item["version"], "1.1.0", "{item}");
+    let review = review_on(&a, "device-b", &item).await.unwrap();
+    assert_eq!(allow_on(&a, "device-b", &item, &review).await.unwrap()["status"], "on");
+    let on_b = listed(&b, None, "hello-devices").await.unwrap();
+    assert_eq!(on_b["allowed"], json!(["commands", "links.open", "service"]), "{on_b}");
+
+    let away = review_on(&a, "device-z", &item).await;
+    assert!(away.as_ref().is_err_and(|e| e.contains("unreachable") || e.contains("timed out")), "{away:?}");
+
+    a.core.shutdown().await;
+    b.core.shutdown().await;
+    c.core.shutdown().await;
 }

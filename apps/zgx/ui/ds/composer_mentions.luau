@@ -1,35 +1,15 @@
--- Mentions in the draft: `@` a file or folder, `/` a command, `$` a skill
--- (Zeron's triggers, crates/ui/src/composer.rs: `@` and `/` after a space
--- or at a start, `$` not before a digit, none inside code). As one is
--- typed, a popover opens at the caret with what matches, its first row
--- lit; ↑ and ↓ move, Enter or Tab take the row, Escape puts the popover
--- away until the token is typed at again. A row chosen lands in the draft
--- as its token and a space: a file by its name alone (as Zeron's chips name
--- it), the shortest end of its path that tells it from another of that
--- name; the path it stands for is kept beside the draft (`refs`).
---
--- A token in the draft is styled in type alone (zgx's text has no inline
--- chips, and a wash made a selection of every mention): its trigger greyed
--- as a markdown marker is, a file's name in the text's ink a weight up, a
--- command's or a skill's in the accent. Quiet at rest, plainly a
--- reference, calm in a long sentence.
---
---   local m = mentions.use { field = field, value = draft, sources = { ["@"] = files, ["/"] = commands, ["$"] = skills } }
---   ui.popover(m.popover(anchor))    -- the pill as the anchor
---   on_key = function(e) if m.keys(e) then return true end … end
---   on_caret = m.on_caret, highlight = mentions.highlight
-
 local Icon = require("@self/icon")
 local FileIcon = require("@self/file_icons")
 local FadeText = require("@self/fade_text")
 local Menu = require("@self/menu")
 local Skeleton = require("@self/skeleton")
+local Launcher = require("@self/mention_launcher")
 
 local M = {}
--- Prints the caret and each choice to the host's log (debugging the keys).
-M.debug = false
 
 local tokens = require("@self/mention_tokens")
+local ComposerAtoms = require("@self/composer_atoms")
+local Draft = require("@self/draft_text")
 local locale = require("@self/locale")
 
 export type Trigger = tokens.Trigger
@@ -37,39 +17,30 @@ export type Item = tokens.Item
 export type Sources = tokens.Sources
 export type Token = tokens.Token
 
--- The words' side, for callers that have the one module: the token at a
--- caret, a pick, the list's filter, a file's own name, the highlight.
 M.token = tokens.token
 M.pick = tokens.pick
 M.filter = tokens.filter
 M.short = tokens.short
 M.highlight = tokens.highlight
 
--- How many rows show before the list scrolls, a row's height, the panel's
--- width.
 local ROWS, ROW, WIDTH = 7, 32, 320
 
 export type Use = {
 	field: any,
 	value: State<string>,
-	-- What each trigger lists: a table, or a state of one (a search's
-	-- results, arriving as the query is typed).
-	-- (`any`: a union with the state type is past luau-lsp's type functions.)
+	atoms: State<{ ComposerAtoms.AtomEntry }>?,
 	sources: any,
-	-- A heading over each trigger's list.
 	titles: { [string]: string }?,
-	-- What an empty list says, by trigger.
 	empty: { [string]: string }?,
-	-- Called with the item taken (after it lands in the draft).
-	-- (And the token it is in the draft: a file's is its shortest name.)
 	on_choose: ((item: Item, trigger: Trigger, token: string) -> ())?,
-	-- Whether a trigger opens anything (an agent's "Use $ for skills"
-	-- off: `$` is ordinary text); by default, every one.
 	enabled: ((trigger: Trigger) -> boolean)?,
+	in_view: (() -> boolean)?,
+	key: (() -> any)?,
+	sections: { [string]: { Launcher.Section } }?,
 }
 
--- Wires the mentions to a draft: returns what the composer needs.
--- (Called as a component is built: its states are the component's own.)
+local ALL_EACH = 6
+
 function M.use(opts: Use)
 	local function sources(): any
 		local given: any = opts.sources
@@ -79,19 +50,76 @@ function M.use(opts: Use)
 		return given
 	end
 	local caret = ui.use_state(0)
-	local dismissed = ui.use_state(-1)
+	local focused = ui.use_state(false)
+	local dismissed = ui.use_state({} :: { [any]: number })
+	local was_text: string? = nil
+	local function key_now(): any
+		return if opts.key then opts.key() else ""
+	end
+	local function away_from(): number
+		return dismissed:get()[key_now()] or -1
+	end
+	local function dismiss(key: any, from: number?)
+		local all = dismissed:peek()
+		if from ~= nil then
+			was_text = opts.value:peek()
+		end
+		if all[key] ~= from then
+			local next = table.clone(all)
+			next[key] = from
+			dismissed:set(next)
+		end
+	end
 	local active = ui.use_state(1)
 	local token = ui.computed(function(): Token?
-		local t = M.token(opts.value:get(), caret:get())
+		local t = Draft.token(opts.value, caret:get())
 		if t and opts.enabled and not opts.enabled(t.trigger) then
 			return nil
 		end
+		if t and opts.atoms and ComposerAtoms.touches_atom(opts.value:peek(), ComposerAtoms.live(opts.atoms), t.from, t.to) then
+			return nil
+		end
 		return t
+	end)
+	local scope = ui.use_state("all")
+	local function sections_of(t: Token?): { Launcher.Section }?
+		return if t and opts.sections then opts.sections[t.trigger] else nil
+	end
+	local matched = ui.computed(function(): { [string]: { Item } }?
+		local t = token:get()
+		local secs = sections_of(t)
+		if not t or not secs then
+			return nil
+		end
+		local by: { [string]: { Item } } = {}
+		for _, item in M.filter(sources()[t.trigger] or {}, t.query) do
+			local id = (item :: any).section or ""
+			by[id] = by[id] or {}
+			table.insert(by[id], item)
+		end
+		return by
 	end)
 	local shown = ui.computed(function(): { Item }
 		local t = token:get()
 		if not t then
 			return {}
+		end
+		local by = matched:get()
+		local secs = sections_of(t)
+		if by and secs then
+			local out: { Item } = {}
+			local only = scope:get()
+			for _, sec in secs do
+				if only == "all" or only == sec.id then
+					for n, item in by[sec.id] or {} do
+						if only == "all" and n > ALL_EACH then
+							break
+						end
+						table.insert(out, item)
+					end
+				end
+			end
+			return out
 		end
 		local items = sources()[t.trigger]
 		if not items then
@@ -99,29 +127,101 @@ function M.use(opts: Use)
 		end
 		return M.filter(items, t.query)
 	end)
+	local function counts(): { [string]: number }
+		local out: { [string]: number } = { all = 0 }
+		for id, list in matched:get() or {} do
+			out[id] = #list
+			out.all += #list
+		end
+		return out
+	end
+	local scope_for = ""
+	ui.effect(function()
+		local t = token:get()
+		local at = if t then `{t.trigger}{t.from}` else ""
+		if at ~= scope_for then
+			scope_for = at
+			if scope:peek() ~= "all" then
+				scope:set("all")
+			end
+		end
+	end)
 	local function loading(): boolean
 		local t = token:get()
 		return t ~= nil and sources()[t.trigger] == nil
 	end
+	local function live(): boolean
+		if not focused:get() or ui.window.active:get() == false then
+			return false
+		end
+		return not opts.in_view or opts.in_view()
+	end
+	local function live_now(): boolean
+		if not focused:peek() or ui.window.active:peek() == false then
+			return false
+		end
+		return not opts.in_view or opts.in_view()
+	end
+	local away = 0
+	ui.effect(function()
+		if ui.window.active:get() == false then
+			away += 1
+		end
+	end)
 	local function open(): boolean
 		local t = token:get()
-		return t ~= nil and dismissed:get() ~= t.from
+		return t ~= nil and away_from() ~= t.from and live()
 	end
-	-- A new token (or a new query) lights the first row again.
+	local offset = ui.use_state(0)
+	local function reveal(i: number)
+		local t = token:peek()
+		if sections_of(t) then
+			Launcher.reveal(offset, shown:peek(), scope:peek() == "all", i)
+			return
+		end
+		local lines = {}
+		for _ = 1, #shown:peek() do
+			table.insert(lines, "row")
+		end
+		Menu.reveal(offset, lines, i, ROWS, ROW)
+	end
 	ui.effect(function()
 		token:get()
 		active:set(1)
+		offset:set(0)
 	end)
-	-- What each token in the draft stands for (a file's name, its path).
-	-- A token that leaves the draft (replaced, deleted, edited) takes its
-	-- path with it.
+	local was_key = key_now()
+	ui.effect(function()
+		local t = token:get()
+		Draft.track(opts.value)
+		local key = key_now()
+		local moved = key ~= was_key
+		was_key = key
+		local gone = dismissed:peek()[key]
+		if gone == nil then
+			was_text = nil
+			return
+		end
+		local text = opts.value:get()
+		local typed = t ~= nil
+			and was_text ~= nil
+			and #text == #was_text + 1
+			and string.sub(text, 1, t.from) .. string.sub(text, t.from + 2) == was_text
+		was_text = text
+		if moved then
+			return
+		end
+		if t == nil or t.from ~= gone or typed then
+			dismiss(key, nil)
+		end
+	end)
 	local refs = ui.use_state({} :: { [string]: string })
 	ui.effect(function()
-		local now = opts.value:get()
+		Draft.track(opts.value)
 		local kept = refs:peek()
 		local stale: { string } = {}
 		for tok in kept do
-			if not string.find(now, tok, 1, true) then
+			if #opts.value:find(tok, { limit = 1 }) == 0 then
 				table.insert(stale, tok)
 			end
 		end
@@ -144,11 +244,17 @@ function M.use(opts: Use)
 		if not from or not to or not text or not tok then
 			return
 		end
-		if M.debug then
-			local a, b = el:selection_bytes()
-			print(`[mentions] choose from {from} to {to} (field selection {a}..{b}) text {string.sub(now, 1, 80)}`)
+		if opts.atoms then
+			local spec = ComposerAtoms.from_mention(item, t.trigger, tok)
+			if spec then
+				local after = ComposerAtoms.insert_at(el, opts.value, opts.atoms, from, to, spec, true)
+				caret:set(after)
+				if opts.on_choose then
+					opts.on_choose(item, t.trigger, tok)
+				end
+				return
+			end
 		end
-		-- The path the new token stands for, in place of the old one's.
 		local old = string.sub(now, from + 1, to)
 		local next = table.clone(refs:peek())
 		next[old] = nil
@@ -158,13 +264,7 @@ function M.use(opts: Use)
 		refs:set(next)
 		el:set_selection_bytes(from, to)
 		el:replace_selection(text)
-		if M.debug then
-			local a, b = el:selection_bytes()
-			print(`[mentions] after: selection {a}..{b} text {string.sub(opts.value:peek(), 1, 80)}`)
-		end
-		-- The caret is past the token now (the field says so on its next
-		-- caret event; meanwhile, nothing to show).
-		dismissed:set(t.from)
+		caret:set(from + #text)
 		if opts.on_choose then
 			opts.on_choose(item, t.trigger, tok)
 		end
@@ -174,33 +274,50 @@ function M.use(opts: Use)
 			return false
 		end
 		local list = shown:peek()
+		local secs = sections_of(token:peek())
+		if secs and e.key == "Tab" then
+			local order = { "all" }
+			for _, sec in secs do
+				table.insert(order, sec.id)
+			end
+			local at = table.find(order, scope:peek()) or 1
+			scope:set(order[(at - 1 + (if e.shift then -1 else 1)) % #order + 1])
+			active:set(1)
+			offset:set(0)
+			return true
+		end
 		if e.key == "ArrowDown" or e.key == "ArrowUp" then
 			if #list == 0 then
 				return true
 			end
 			local step = if e.key == "ArrowDown" then 1 else -1
-			active:set((active:peek() - 1 + step) % #list + 1)
+			local i = (active:peek() - 1 + step) % #list + 1
+			active:set(i)
+			reveal(i)
 			return true
 		elseif e.key == "Enter" or e.key == "Tab" then
 			local item = list[active:peek()]
 			if item then
 				choose(item)
+				return true
 			end
-			return true
+			return e.key == "Tab"
 		elseif e.key == "Escape" then
 			local t = token:peek()
 			if t then
-				dismissed:set(t.from)
+				dismiss(key_now(), t.from)
 			end
 			return true
 		end
 		return false
 	end
 	local function on_caret(_line: number, _column: number, _anchor: number, focus: number)
-		if M.debug then
-			print(`[mentions] caret {focus} text {string.sub(opts.value:peek(), 1, 80)}`)
-		end
 		caret:set(focus)
+	end
+	local function on_focus(now: boolean)
+		if focused:peek() ~= now then
+			focused:set(now)
+		end
 	end
 	local function descendant(): string?
 		return if open() and shown:get()[active:get()] then `mention-{active:get()}` else nil
@@ -271,9 +388,18 @@ function M.use(opts: Use)
 				)
 			return locale.s(if t.query == "" then "ds.composer_mentions.none_available" else "ds.composer_mentions.none_matching", { what = what })
 		end
-		local rows = ui.each(shown, row, {
-			key = function(item: Item): string
-				return item.value
+		local placed = ui.computed(function(): { { item: Item, i: number } }
+			local out = {}
+			for i, item in shown:get() do
+				table.insert(out, { item = item, i = i })
+			end
+			return out
+		end)
+		local rows = ui.each(placed, function(entry: { item: Item, i: number }): Node
+			return row(entry.item, entry.i)
+		end, {
+			key = function(entry: { item: Item, i: number }): string
+				return tostring(entry.i)
 			end,
 			gap = "$zeron.list.gap",
 		})
@@ -286,42 +412,75 @@ function M.use(opts: Use)
 			open = open,
 			on_close = function()
 				local t = token:peek()
-				if t then
-					dismissed:set(t.from)
+				if not t then
+					return
 				end
+				local from, aways, key = t.from, away, key_now()
+				ui.after(0, function()
+					local now = token:peek()
+					if now and now.from == from and away == aways and key_now() == key and live_now() then
+						dismiss(key, from)
+					end
+				end)
 			end,
 			at_caret = true,
 			autofocus = false,
-			w = WIDTH,
+			w = function(): number
+				return if sections_of(token:get()) then Launcher.width() else WIDTH
+			end,
 			placement = { side = "top", align = "start", offset = 8 },
 			anchor = anchor,
-			ui.column {
+			ui.show(function(): boolean
+				return sections_of(token:get()) ~= nil
+			end, Launcher.Panel {
+				token = token,
+				shown = shown,
+				active = active,
+				offset = offset,
+				scope = scope,
+				sections = ((opts.sections or {}) :: any)["@"] or {},
+				counts = counts,
+				loading = loading,
+				empty = function(which: string, q: string): string
+					return locale.s(
+						if q == "" then `ds.mention_launcher.empty.{which}` else `ds.mention_launcher.none.{which}`,
+						{ q = q }
+					)
+				end,
+				choose = choose,
+			}, ui.column {
 				id = "mention-panel",
+				focus_on_press = false,
 				w_full = true,
-				p = "$space.1",
 				gap = 0,
-				Menu.Heading { title },
-				ui.show(loading, ui.column { gap = "$zeron.list.gap", table.unpack(skeleton) }),
-				ui.show(function()
-					return not loading() and #shown:get() == 0
-				end, ui.row {
-					h = ROW,
-					px = "$space.2",
-					items = "center",
-					ui.text { empty, text_size = "$font.size.sm", color = "$text.tertiary" },
-				}),
-				ui.scroll {
-					w_full = true,
+				Menu.List {
+					id = "mention-list",
+					before = {
+						Menu.Heading { title, first = true },
+						ui.show(loading, ui.column { gap = "$zeron.list.gap", table.unpack(skeleton) }),
+						ui.show(function()
+							return not loading() and #shown:get() == 0
+						end, ui.row {
+							id = "mention-empty",
+							h = ROW,
+							px = "$space.2",
+							items = "center",
+							ui.text { empty, text_size = "$font.size.sm", color = "$text.tertiary" },
+						}),
+					},
+					lines = rows,
 					h = function(): number
-						local n = #shown:get()
-						return math.min(n, ROWS) * (ROW + 2) + 2
+						local lines = {}
+						for _ = 1, #shown:get() do
+							table.insert(lines, "row")
+						end
+						return Menu.list_height(lines, ROWS, ROW)
 					end,
-					overscroll = "contain",
+					offset = offset,
 					role = "listbox",
 					label = title,
-					rows,
 				},
-			},
+			}),
 		}
 	end
 	return {
@@ -331,6 +490,7 @@ function M.use(opts: Use)
 		open = open,
 		keys = keys,
 		on_caret = on_caret,
+		on_focus = on_focus,
 		descendant = descendant,
 		choose = choose,
 		popover = popover,

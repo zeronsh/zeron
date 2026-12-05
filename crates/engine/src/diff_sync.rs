@@ -1,45 +1,3 @@
-//! CheckoutDiffSync — checkout-scoped working-tree diff production (feature-inventory
-//! §3.5; port of zeron's `checkout-diff-sync.ts` + `git-metadata-sync.ts`).
-//!
-//! Chats do not own working-tree state: a concrete Git checkout does. This service
-//! groups this device's chats by their canonical checkout identity (`chat.cwd` →
-//! [`Repos::checkout_identity`]), computes one bounded atomic snapshot per checkout,
-//! and publishes it three ways:
-//!
-//! - the local `WatchCheckoutDiffs` stream (a watch channel of every checkout's
-//!   latest [`CheckoutDiff`]);
-//! - a [`DiffSidecar`] JSON `POST {edge}/diff/{chatId}` for every syncing chat of
-//!   the checkout (bearer = engine edge token), so "review pending changes while
-//!   the host sleeps" works;
-//! Checkout snapshots remain live checkout state. Conversation branch identity
-//! is captured by the command host and is never rewritten from this watcher;
-//! otherwise one checkout change would relabel every chat sharing that folder.
-//!
-//! Archived chats are ignored: they get no entry, no watcher, and no captures
-//! (an entry whose every chat was archived is dropped on the next reconcile;
-//! unarchiving re-adds it).
-//!
-//! Fast recursive watches on the process-wide [`FsWatchHub`] (one watcher thread
-//! for every checkout; debounced [`WATCH_DEBOUNCE`]) are backed by a slow
-//! 2-minute repair tick because native watchers may coalesce or drop events.
-//! Snapshots carry a sha256 checksum; an unchanged checksum publishes nothing.
-//!
-//! Reconcile is deliberately damped, because it runs on *every* workspace chat
-//! row change — including the `checkoutId` writes reconcile itself makes.
-//! Checkout identities are memoized per cwd (chat-watch reconciles spawn
-//! no git; the repair tick revalidates), and an entry whose chats vanish is torn
-//! down only after [`REPAIR_INTERVAL`] of continuous absence rather than on the
-//! first pass that misses it. See [`resolve_identity`] for the incident this
-//! guards against.
-//!
-//! Beyond the working-tree watch, the service also answers one-shot
-//! `GetCheckoutDiff` captures for the Changes pane's scopes: *branch changes*
-//! (vs `merge-base(baseRef, HEAD)`, same capture path with the base overridden)
-//! and *latest turn* (vs a temp-index `write-tree` snapshot taken when a turn
-//! dispatches — see [`CheckoutDiffSync::note_turn_start`]). Those snapshots
-//! live in Zeron's own object store, never the checkout's — see
-//! [`turn_snapshot`].
-
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
@@ -66,28 +24,15 @@ mod turn_snapshot;
 
 pub use turn_snapshot::{TreeSnapshot, snapshot_tree};
 
-/// Hard cap on the unified patch (plus untracked hunks) — "Partial snapshot".
 pub const MAX_PATCH_BYTES: usize = 3 * 1024 * 1024;
 pub const MAX_DIFF_SOURCE_BYTES: usize = 2 * 1024 * 1024;
-/// Trailing debounce after a filesystem event burst.
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(500);
-/// Slow repair pass: re-reconcile + re-sync every checkout.
 const REPAIR_INTERVAL: Duration = Duration::from_secs(120);
-/// How long an archived chat stays tracked after its last viewer leaves —
-/// flicking between chats must not tear down and rebuild (full capture) its
-/// checkout every time.
 const INTEREST_LINGER: Duration = Duration::from_secs(30);
-/// Max subdirectories a checkout may have before we skip its live recursive
-/// watch (one OS watch per dir; past this the watcher thread's own bookkeeping
-/// costs more than instant diffs are worth). A normal source tree is well
-/// under this; a node_modules/vendored tree blows past it. The repair tick
-/// still covers skipped checkouts.
+const CAPTURE_GATE_HOLD: Duration = Duration::from_secs(10);
 const MAX_WATCH_DIRS: usize = 8_000;
-/// `git hash-object -t tree /dev/null` — diff base for repos with no commits yet.
 const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
-/// Latest-only diff sidecar published to each chat's session DO slot
-/// (`POST /diff/{chatId}`; shape: edge/src/session-doc/sidecar.ts).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffSidecar {
@@ -103,11 +48,9 @@ pub struct DiffSidecar {
     pub additions: u32,
     pub deletions: u32,
     pub truncated: bool,
-    /// Epoch millis.
     pub published_at: i64,
 }
 
-/// One bounded atomic snapshot of a checkout's working tree.
 #[derive(Debug, Clone)]
 pub struct DiffSnapshot {
     pub git_status: Option<(Vec<zeron_proto::GitFileStatus>, bool)>,
@@ -134,36 +77,27 @@ pub struct DiffFileTextPair {
 struct CheckoutEntry {
     identity: CheckoutIdentity,
     chats: Mutex<Vec<Chat>>,
-    /// Last published checksum — unchanged snapshots publish nothing.
     checksum: Mutex<Option<String>>,
-    /// Set when a reconcile pass finds no chats for this checkout; cleared the
-    /// moment chats reappear. The entry (watchers, checksum state, published
-    /// diff) is only torn down after `orphan_grace` of *continuous* absence:
-    /// tearing down and re-adding restarts a full capture, which costs seconds
-    /// of CPU on a big checkout, so a single flapping chat-watch emission or
-    /// transient identity failure must never destroy a live entry.
     orphaned_since: Mutex<Option<std::time::Instant>>,
-    /// A kick arrived while orphaned and was skipped — a chat-less checkout
-    /// is not worth a capture. Reconcile re-kicks if chats come back.
     skipped_while_orphaned: AtomicBool,
-    /// Kick channel into the entry's debounce/sync task.
+    cancel: CancellationToken,
     kick_tx: mpsc::UnboundedSender<()>,
-    /// Keeps the recursive fs watches alive on the shared [`FsWatchHub`];
-    /// dropped on entry close. Filled asynchronously — watcher setup (budget
-    /// walk + FSEvents registration) can block for seconds, so [`add_entry`]
-    /// does it off the runtime and attaches the result here once ready.
     watchers: Mutex<Vec<FsWatch>>,
+    watched_whole: AtomicBool,
 }
 
-/// Working-tree snapshot recorded when a chat's turn dispatches — the diff
-/// base for the Changes pane's "Latest turn" scope. In-memory only: after an
-/// engine restart the scope is unavailable until the next turn.
+impl CheckoutEntry {
+    fn watched_live(&self) -> bool {
+        self.watched_whole.load(Ordering::Acquire) && {
+            let watchers = lock(&self.watchers);
+            !watchers.is_empty() && watchers.iter().all(FsWatch::is_live)
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnSnapshot {
-    /// Canonical checkout root the tree was captured in.
     pub root: PathBuf,
-    /// The tracked + untracked (unignored) tree, with the object store that
-    /// holds it. Replacing or dropping the snapshot deletes that store.
     pub tree: TreeSnapshot,
     pub at: chrono::DateTime<chrono::Utc>,
 }
@@ -175,46 +109,27 @@ struct DiffSyncInner {
     edge: Option<EdgeConfig>,
     http: reqwest::Client,
     entries: Mutex<HashMap<String, Arc<CheckoutEntry>>>,
-    /// Serializes [`reconcile`] passes. Concurrent passes (chat-watch task vs.
-    /// `reconcile_now`) can both observe a checkout as missing and both
-    /// `add_entry` it — the second insert silently replaces the first entry,
-    /// discarding its checksum state and kicking a redundant full capture.
     reconcile_gate: tokio::sync::Mutex<()>,
-    /// cwd → resolved checkout identity. See [`resolve_identity`].
+    capture_gate: tokio::sync::Mutex<()>,
     identities: Mutex<HashMap<String, CheckoutIdentity>>,
-    /// How long an entry may sit chat-less before reconcile removes it.
     orphan_grace: Duration,
     diffs_tx: watch::Sender<Vec<CheckoutDiff>>,
     statuses_tx: watch::Sender<Vec<zeron_proto::CheckoutGitStatus>>,
-    /// chat_id → turn-start tree (see [`TurnSnapshot`]).
     turn_trees: Mutex<HashMap<String, TurnSnapshot>>,
-    /// The tasks hold `Weak` refs, but an in-flight iteration holds an
-    /// upgraded Arc — the token cuts it so no sidecar HTTP outlives shutdown.
     cancel: CancellationToken,
     supervisor: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// chat_id → viewer interest; see [`CheckoutDiffSync::retain_chat`].
     interest: Mutex<HashMap<String, Interest>>,
-    /// How long released interest keeps an archived chat tracked.
     interest_linger: Duration,
-    /// Wakes the supervisor to reconcile when an archived chat's interest
-    /// starts or lapses.
     interest_changed: Arc<Notify>,
-    /// Serializes discards, whether or not their checkout has an entry: an
-    /// entry can appear between the lookup and the lock, and two discards of
-    /// one root must never interleave. File-system watchers and read-only
-    /// captures may still run concurrently.
     discard_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
 struct Interest {
     holders: usize,
-    /// When `holders` last fell to zero; interest lingers `interest_linger`.
     released_at: Option<Instant>,
 }
 
-/// Keeps a chat tracked by diff sync while alive, even if archived. See
-/// [`CheckoutDiffSync::retain_chat`].
 pub struct ChatInterest {
     inner: Weak<DiffSyncInner>,
     chat_id: String,
@@ -236,11 +151,7 @@ impl Drop for ChatInterest {
             }
             state.released_at = Some(Instant::now());
         }
-        // Only an archived chat's entry depends on interest; reconcile once the
-        // linger runs out so its checkout is released.
-        if is_archived_here(&inner, &self.chat_id)
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let notify = inner.interest_changed.clone();
             let linger = inner.interest_linger;
             runtime.spawn(async move {
@@ -251,16 +162,6 @@ impl Drop for ChatInterest {
     }
 }
 
-fn is_archived_here(inner: &DiffSyncInner, chat_id: &str) -> bool {
-    inner
-        .workspace
-        .watch_chats()
-        .borrow()
-        .iter()
-        .any(|chat| chat.id == chat_id && chat.archived && chat.device_id == inner.device_id)
-}
-
-/// Chats with live or lingering interest; prunes lapsed records.
 fn interested_chats(inner: &DiffSyncInner) -> HashSet<String> {
     let mut interest = lock(&inner.interest);
     interest.retain(|_, state| {
@@ -282,21 +183,15 @@ pub struct CheckoutDiffSync {
 }
 
 impl CheckoutDiffSync {
-    /// Build and start the sync loop: follows the workspace chat watch and runs the
-    /// 2-minute repair tick. Requires a tokio runtime.
     pub fn start(
         repos: Repos,
         workspace: WorkspaceHost,
         device_id: &str,
         edge: Option<EdgeConfig>,
     ) -> Self {
-        // Grace = one repair interval: an entry must survive at least one full
-        // fresh revalidation pass before reconcile may tear it down.
         Self::start_with_orphan_grace(repos, workspace, device_id, edge, REPAIR_INTERVAL)
     }
 
-    /// [`CheckoutDiffSync::start`] with an explicit orphan grace — test hook so
-    /// removal-after-grace is exercisable without waiting out [`REPAIR_INTERVAL`].
     #[doc(hidden)]
     pub fn start_with_orphan_grace(
         repos: Repos,
@@ -315,8 +210,6 @@ impl CheckoutDiffSync {
         )
     }
 
-    /// [`CheckoutDiffSync::start_with_orphan_grace`] plus an explicit interest
-    /// linger — test hook for archived-chat interest release.
     #[doc(hidden)]
     pub fn start_with_timings(
         repos: Repos,
@@ -327,8 +220,6 @@ impl CheckoutDiffSync {
         interest_linger: Duration,
     ) -> Self {
         let (diffs_tx, _) = watch::channel(Vec::new());
-        // Turn snapshots are in-memory state: whatever an earlier run left on
-        // disk is unreachable now.
         turn_snapshot::sweep_stale_stores(repos.data_dir());
         let sync = Self {
             inner: Arc::new(DiffSyncInner {
@@ -339,6 +230,7 @@ impl CheckoutDiffSync {
                 http: reqwest::Client::new(),
                 entries: Mutex::new(HashMap::new()),
                 reconcile_gate: tokio::sync::Mutex::new(()),
+                capture_gate: tokio::sync::Mutex::new(()),
                 identities: Mutex::new(HashMap::new()),
                 orphan_grace,
                 diffs_tx,
@@ -362,10 +254,6 @@ impl CheckoutDiffSync {
         sync
     }
 
-    /// Stop the sync graph and wait for the supervisor to exit. Per-entry
-    /// tasks observe the same token, so an in-flight `sync_entry` drops its
-    /// sidecar POST instead of finishing it under a replaced runtime.
-    /// Idempotent.
     pub async fn shutdown(&self) {
         self.inner.cancel.cancel();
         let task = lock(&self.inner.supervisor).take();
@@ -374,25 +262,19 @@ impl CheckoutDiffSync {
         }
     }
 
-    /// `WatchCheckoutDiffs` source: every tracked checkout's latest diff.
     pub fn watch_diffs(&self) -> watch::Receiver<Vec<CheckoutDiff>> {
         self.inner.diffs_tx.subscribe()
     }
 
-    /// Consumers filter this shared cache; subscribing never starts another Git scan.
     pub fn watch_git_statuses(&self) -> watch::Receiver<Vec<zeron_proto::CheckoutGitStatus>> {
         self.inner.statuses_tx.subscribe()
     }
 
-    /// Regroup this device's chats by checkout identity, then (re)build watchers.
-    /// Public for tests (the background task calls it on every chat change).
     pub async fn reconcile_now(&self) {
         let chats = self.inner.workspace.watch_chats().borrow().clone();
         reconcile(&self.inner, chats, false).await;
     }
 
-    /// Repair-tick path for tests: fresh identity revalidation, then kick every
-    /// tracked checkout.
     #[doc(hidden)]
     pub async fn repair_now(&self) {
         let chats = self.inner.workspace.watch_chats().borrow().clone();
@@ -400,8 +282,6 @@ impl CheckoutDiffSync {
         self.sync_all();
     }
 
-    /// Tracked checkout roots, each with its count of live fs watches — test
-    /// hook (watches attach asynchronously after an entry is added).
     #[doc(hidden)]
     pub fn tracked_checkouts(&self) -> Vec<(PathBuf, usize)> {
         let mut tracked: Vec<(PathBuf, usize)> = lock(&self.inner.entries)
@@ -415,12 +295,6 @@ impl CheckoutDiffSync {
         tracked
     }
 
-    /// Keep `chat_id` tracked while the returned guard lives — even when the
-    /// chat is archived. Archived chats otherwise cost nothing (no entry,
-    /// watch, capture or sidecar), but an archived chat someone has open must
-    /// still show its checkout's live diff, accept a discard, and get its
-    /// `checkoutId` stamped. The engine holds one guard per open transcript
-    /// stream; released interest lingers [`INTEREST_LINGER`].
     pub fn retain_chat(&self, chat_id: &str) -> ChatInterest {
         let first = {
             let mut interest = lock(&self.inner.interest);
@@ -432,8 +306,7 @@ impl CheckoutDiffSync {
                 .is_none_or(|at| at.elapsed() >= self.inner.interest_linger);
             state.holders == 1 && lapsed
         };
-        // Non-archived chats are tracked anyway — no reconcile needed.
-        if first && is_archived_here(&self.inner, chat_id) {
+        if first {
             self.inner.interest_changed.notify_one();
         }
         ChatInterest {
@@ -442,16 +315,30 @@ impl CheckoutDiffSync {
         }
     }
 
-    /// Kick an immediate sync of every tracked checkout (repair-tick path).
+    pub(crate) fn retain_checkout(&self, root: &Path) -> Vec<ChatInterest> {
+        let Ok(root) = std::fs::canonicalize(root) else {
+            return Vec::new();
+        };
+        let chats = self.inner.workspace.watch_chats().borrow().clone();
+        chats
+            .iter()
+            .filter(|chat| chat.device_id == self.inner.device_id && !chat.archived)
+            .filter(|chat| {
+                chat.cwd
+                    .as_deref()
+                    .and_then(|cwd| std::fs::canonicalize(cwd).ok())
+                    .is_some_and(|cwd| cwd.starts_with(&root))
+            })
+            .map(|chat| self.retain_chat(&chat.id))
+            .collect()
+    }
+
     pub fn sync_all(&self) {
         for entry in lock(&self.inner.entries).values() {
             let _ = entry.kick_tx.send(());
         }
     }
 
-    /// A turn is starting for `chat_id` in `cwd`: snapshot the checkout's tree
-    /// in the background so "Latest turn" has a base. Best-effort — failures
-    /// only log; a chat outside a checkout simply records nothing.
     pub fn note_turn_start(&self, chat_id: &str, cwd: &str) {
         let inner = Arc::downgrade(&self.inner);
         let chat_id = chat_id.to_string();
@@ -461,7 +348,6 @@ impl CheckoutDiffSync {
             let identity = match inner.repos.checkout_identity(&cwd).await {
                 Ok(identity) => identity,
                 Err(_) => {
-                    // Not a checkout: no turn to diff, not the previous one.
                     lock(&inner.turn_trees).remove(&chat_id);
                     return;
                 }
@@ -478,7 +364,6 @@ impl CheckoutDiffSync {
                     );
                 }
                 Err(err) => {
-                    // Keeping the previous base would silently diff two turns.
                     lock(&inner.turn_trees).remove(&chat_id);
                     tracing::debug!(chat = %chat_id, error = %err,
                         "diff-sync: turn snapshot failed");
@@ -487,16 +372,10 @@ impl CheckoutDiffSync {
         });
     }
 
-    /// The recorded turn-start snapshot for a chat, if any turn dispatched
-    /// since boot.
     pub fn turn_snapshot(&self, chat_id: &str) -> Option<TurnSnapshot> {
         lock(&self.inner.turn_trees).get(chat_id).cloned()
     }
 
-    /// Discard the complete uncommitted state of a checkout after verifying
-    /// that the UI acted on the latest full snapshot. A checkout without an
-    /// entry (e.g. only archived chats, interest not yet reconciled) is
-    /// discarded directly; there is just no live diff to republish.
     pub async fn discard_working_tree(
         &self,
         identity: &CheckoutIdentity,
@@ -514,18 +393,11 @@ impl CheckoutDiffSync {
             .await
             .map_err(|error| EngineError::Other(format!("discard task failed: {error}")))?;
         };
-        // Own task: a started discard always runs to completion even if the
-        // RPC caller goes away, and the nested git captures start from a fresh
-        // worker stack instead of stacking on the RPC dispatcher's frames
-        // (which overflowed the 2 MiB worker stack in debug builds).
         tokio::spawn(async move {
             let _guard = inner.discard_lock.lock().await;
             let result =
                 discard_working_tree(&inner.repos, &entry.identity.root, &expected_checksum).await;
 
-            // Publish immediately instead of waiting for the watcher debounce.
-            // The watcher kick remains useful if an external writer races this
-            // operation after the final capture.
             sync_entry(&inner, &entry).await;
             let _ = entry.kick_tx.send(());
             result
@@ -535,27 +407,6 @@ impl CheckoutDiffSync {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Reconcile: chats ⇄ checkout entries
-// ---------------------------------------------------------------------------
-
-/// Resolve `cwd` to its canonical checkout identity, preferring the memo.
-///
-/// [`Repos::checkout_identity`] spawns `git rev-parse` twice, and reconcile
-/// runs on *every* workspace chat row change — including the `branch` and
-/// `checkoutId` writes [`sync_entry`] itself makes. Resolving fresh on every
-/// pass had two failure modes that combined into a runaway loop on a checkout
-/// whose captures cost seconds of CPU:
-///
-/// 1. every publish fanned out into a storm of `git` spawns (fd pressure);
-/// 2. one transient spawn failure (e.g. EMFILE) made the chat ungroupable, so
-///    reconcile tore its entry down and re-added it on the next pass — and
-///    every re-add kicks a full capture, whose row writes trigger the next
-///    reconcile. Back-to-back `git diff` forever, on an idle tree.
-///
-/// So: chat-watch reconciles reuse the memo (no git at all), the repair tick
-/// revalidates (`fresh`), and a failed fresh resolve keeps the memo unless the
-/// directory is actually gone.
 async fn resolve_identity(
     inner: &Arc<DiffSyncInner>,
     cwd: &str,
@@ -587,23 +438,17 @@ async fn resolve_identity(
 }
 
 async fn reconcile(inner: &Arc<DiffSyncInner>, chats: Vec<Chat>, fresh: bool) {
-    // One pass at a time — see `reconcile_gate`.
     let _gate = inner.reconcile_gate.lock().await;
-    // Group this device's cwd-bearing chats by canonical checkout identity.
     let mut groups: HashMap<String, (CheckoutIdentity, Vec<Chat>)> = HashMap::new();
-    // Dedupe resolution within this pass — many chats share one checkout.
     let mut resolved: HashMap<String, Option<CheckoutIdentity>> = HashMap::new();
-    // This device's archived chats nobody has open: never grouped (no entry,
-    // watcher, capture or sidecar), and an entry left holding only these is
-    // dropped below. An archived chat with a viewer is grouped like any other.
     let interested = interested_chats(inner);
-    let mut archived: HashSet<String> = HashSet::new();
+    let mut inactive: HashSet<String> = HashSet::new();
     for chat in chats {
         if chat.device_id != inner.device_id {
             continue;
         }
-        if chat.archived && !interested.contains(&chat.id) {
-            archived.insert(chat.id);
+        if !interested.contains(&chat.id) {
+            inactive.insert(chat.id);
             continue;
         }
         let Some(cwd) = chat.cwd.clone() else {
@@ -620,7 +465,6 @@ async fn reconcile(inner: &Arc<DiffSyncInner>, chats: Vec<Chat>, fresh: bool) {
         let Some(identity) = identity else {
             continue;
         };
-        // Stamp the row's checkoutId so every device groups this chat correctly.
         if chat.checkout_id.as_deref() != Some(identity.id.as_str())
             && let Err(err) = inner.workspace.set_chat_checkout(&chat.id, &identity.id)
         {
@@ -632,9 +476,6 @@ async fn reconcile(inner: &Arc<DiffSyncInner>, chats: Vec<Chat>, fresh: bool) {
             .1
             .push(chat);
     }
-    // A turn snapshot holds an object store on disk: keep it only for chats
-    // that can still show "Latest turn". Judged on the current rows, not this
-    // pass's (possibly older) list, so a chat created meanwhile keeps its own.
     {
         let current = inner.workspace.watch_chats();
         let current = current.borrow();
@@ -646,11 +487,6 @@ async fn reconcile(inner: &Arc<DiffSyncInner>, chats: Vec<Chat>, fresh: bool) {
         lock(&inner.turn_trees).retain(|chat_id, _| live.contains(chat_id.as_str()));
     }
 
-    // Close entries whose checkout has had no chats for a full grace period;
-    // drop their published diff. A single pass that misses a checkout only
-    // *marks* it — teardown is expensive to undo (re-add kicks a capture), so
-    // absence must be sustained before we act on it. Archiving is not a flap:
-    // an entry whose every chat is now an archived row goes immediately.
     let removed: Vec<String> = {
         let now = std::time::Instant::now();
         let mut entries = lock(&inner.entries);
@@ -659,15 +495,15 @@ async fn reconcile(inner: &Arc<DiffSyncInner>, chats: Vec<Chat>, fresh: bool) {
             if groups.contains_key(id) {
                 let was_orphaned = lock(&entry.orphaned_since).take().is_some();
                 if was_orphaned && entry.skipped_while_orphaned.swap(false, Ordering::AcqRel) {
-                    let _ = entry.kick_tx.send(()); // catch up on what we skipped
+                    let _ = entry.kick_tx.send(());
                 }
                 continue;
             }
-            let archived_away = {
+            let inactive_away = {
                 let held = lock(&entry.chats);
-                !held.is_empty() && held.iter().all(|chat| archived.contains(&chat.id))
+                !held.is_empty() && held.iter().all(|chat| inactive.contains(&chat.id))
             };
-            if archived_away {
+            if inactive_away {
                 removed.push(id.clone());
                 continue;
             }
@@ -681,7 +517,9 @@ async fn reconcile(inner: &Arc<DiffSyncInner>, chats: Vec<Chat>, fresh: bool) {
             }
         }
         for id in &removed {
-            entries.remove(id); // dropping the entry drops watchers + ends its task
+            if let Some(entry) = entries.remove(id) {
+                entry.cancel.cancel();
+            }
         }
         removed
     };
@@ -689,7 +527,6 @@ async fn reconcile(inner: &Arc<DiffSyncInner>, chats: Vec<Chat>, fresh: bool) {
         publish_watch(inner);
     }
 
-    // Update surviving entries; add new ones (initial sync kicked on add).
     for (checkout_id, (identity, chats)) in groups {
         let existing = lock(&inner.entries).get(&checkout_id).cloned();
         match existing {
@@ -702,7 +539,7 @@ async fn reconcile(inner: &Arc<DiffSyncInner>, chats: Vec<Chat>, fresh: bool) {
                     has_new
                 };
                 if has_new {
-                    let _ = entry.kick_tx.send(()); // new chat needs a sidecar now
+                    let _ = entry.kick_tx.send(());
                 }
             }
             None => add_entry(inner, identity, chats),
@@ -710,12 +547,6 @@ async fn reconcile(inner: &Arc<DiffSyncInner>, chats: Vec<Chat>, fresh: bool) {
     }
 }
 
-/// True if `root`'s directory tree exceeds [`MAX_WATCH_DIRS`] — the signal that
-/// a live recursive watch would cost more than it's worth. Bounded BFS: stops
-/// the moment the budget is blown (never walks a whole node_modules), skips
-/// symlinks (a symlinked dep cycle must not send this into a spin), and treats
-/// unreadable dirs as leaves. `.git` internal churn is real diff signal, so it
-/// counts toward the budget rather than being skipped.
 fn exceeds_watch_budget(root: &Path) -> bool {
     let mut queue = std::collections::VecDeque::from([root.to_path_buf()]);
     let mut seen = 0usize;
@@ -724,9 +555,6 @@ fn exceeds_watch_budget(root: &Path) -> bool {
             continue;
         };
         for entry in entries.flatten() {
-            // `file_type()` on the dirent does NOT follow symlinks — a symlinked
-            // directory reports as a symlink and is skipped, so cyclic deps
-            // (pnpm/npm) can't blow up the walk.
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 seen += 1;
                 if seen > MAX_WATCH_DIRS {
@@ -739,25 +567,6 @@ fn exceeds_watch_budget(root: &Path) -> bool {
     false
 }
 
-/// Which paths a checkout's entry live-watches.
-///
-/// A recursive `notify` watch installs one OS watch per subdirectory and has
-/// no way to prune subtrees. On a checkout carrying big dependency trees
-/// (node_modules, target/, vendored deps) that is tens of thousands of
-/// watches: the watcher thread pegs a core just maintaining them — even with
-/// the tree completely idle — which starved a real device's whole async
-/// runtime (presence heartbeats and IPC stalled; it showed permanently
-/// offline). So the worktree root is only watched when it fits
-/// [`MAX_WATCH_DIRS`].
-///
-/// An over-budget root still gets its GIT DIR watched (a bounded tree —
-/// objects fanout + refs): commits, index moves, and branch switches then
-/// refresh the diff instantly, and only raw working-tree edits wait for the
-/// repair tick. Without this, a commit right after an edit left the pane
-/// showing the pre-commit diff for up to two minutes (user report — the
-/// dev checkout's target/ alone blows the budget). Linked worktrees keep
-/// their git dir outside the root, so it rides along whenever the root's
-/// watch doesn't already cover it.
 fn watch_targets(identity: &CheckoutIdentity) -> Vec<PathBuf> {
     let mut targets = Vec::new();
     let root_fits = !exceeds_watch_budget(&identity.root);
@@ -782,48 +591,41 @@ fn add_entry(inner: &Arc<DiffSyncInner>, identity: CheckoutIdentity, chats: Vec<
         checksum: Mutex::new(None),
         orphaned_since: Mutex::new(None),
         skipped_while_orphaned: AtomicBool::new(false),
+        cancel: inner.cancel.child_token(),
         kick_tx: kick_tx.clone(),
         watchers: Mutex::new(Vec::new()),
+        watched_whole: AtomicBool::new(false),
     });
     lock(&inner.entries).insert(entry.identity.id.clone(), entry.clone());
     tokio::spawn(entry_task(
         Arc::downgrade(inner),
         Arc::downgrade(&entry),
         kick_rx,
-        inner.cancel.clone(),
+        entry.cancel.clone(),
     ));
-    let _ = kick_tx.send(()); // initial snapshot — must not wait for watchers
+    let _ = kick_tx.send(());
 
-    // Watcher setup is genuinely blocking: the budget walk reads up to
-    // MAX_WATCH_DIRS directory entries and FSEvents stream registration stalls
-    // for seconds when fseventsd is contended. Doing it inline starved the whole
-    // runtime (workspace watches, presence) whenever entries were (re)built, so
-    // it runs on the blocking pool and attaches to the entry when ready. Events
-    // occurring before attachment are covered by the initial sync; the hub's
-    // rescan when each watch goes live closes the capture→attach gap.
     let weak = Arc::downgrade(&entry);
     tokio::task::spawn_blocking(move || {
         let Some(entry) = weak.upgrade() else {
-            return; // entry removed before watchers were ready
+            return;
         };
-        let watchers = build_watchers(&FsWatchHub::global(), &entry.identity, &kick_tx);
+        let (watchers, whole) = build_watchers(&FsWatchHub::global(), &entry.identity, &kick_tx);
         *lock(&entry.watchers) = watchers;
+        entry.watched_whole.store(whole, Ordering::Release);
     });
 }
 
-/// Recursive watches on the worktree root (budget permitting) and the git
-/// dir — HEAD/index churn and file edits both land here. Registered on the
-/// shared [`FsWatchHub`], so a checkout costs OS watches but no thread of its
-/// own; the hub's rescan signals (watch went live, events possibly lost) kick
-/// like any change. Failures are fine: the initial + repair sync still keep
-/// the snapshot correct. Blocking (budget walk) — call from the blocking pool.
 fn build_watchers(
     hub: &Arc<FsWatchHub>,
     identity: &CheckoutIdentity,
     kick_tx: &mpsc::UnboundedSender<()>,
-) -> Vec<FsWatch> {
+) -> (Vec<FsWatch>, bool) {
     let mut watchers = Vec::new();
-    for target in watch_targets(identity) {
+    let targets = watch_targets(identity);
+    let covers = |path: &Path| targets.iter().any(|target| path.starts_with(target));
+    let whole = covers(&identity.root) && covers(&identity.git_dir);
+    for target in targets {
         let tx = kick_tx.clone();
         watchers.push(
             hub.watch(&target, notify::RecursiveMode::Recursive, move |event| {
@@ -833,46 +635,42 @@ fn build_watchers(
             }),
         );
     }
-    watchers
+    (watchers, whole)
 }
 
-/// Whether a watch event can change the checkout's diff. Opens and reads are
-/// not changes — and the sync's own git runs open files under both watched
-/// roots, so kicking on them would re-sync every checkout forever. A write
-/// still arrives as a modify event before its close.
 fn is_checkout_change(event: &notify::Event) -> bool {
     !matches!(event.kind, notify::EventKind::Access(_))
 }
 
-/// Per-checkout task: trailing-debounce fs kicks, then compute + publish. Runs
-/// syncs sequentially — kicks during a sync accumulate and trigger another pass.
 async fn entry_task(
     inner: Weak<DiffSyncInner>,
     entry: Weak<CheckoutEntry>,
     mut kick_rx: mpsc::UnboundedReceiver<()>,
     cancel: CancellationToken,
 ) {
-    while kick_rx.recv().await.is_some() {
-        // Trailing debounce: wait for the burst to settle.
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            kick = kick_rx.recv() => if kick.is_none() { return },
+        }
         loop {
-            match tokio::time::timeout(WATCH_DEBOUNCE, kick_rx.recv()).await {
+            let kick = tokio::select! {
+                _ = cancel.cancelled() => return,
+                kick = tokio::time::timeout(WATCH_DEBOUNCE, kick_rx.recv()) => kick,
+            };
+            match kick {
                 Ok(Some(())) => continue,
-                Ok(None) => return, // entry closed mid-burst
+                Ok(None) => return,
                 Err(_) => break,
             }
         }
         let (Some(inner), Some(entry)) = (inner.upgrade(), entry.upgrade()) else {
             return;
         };
-        // No chats (deleted / moved away; teardown pending the orphan grace):
-        // nobody consumes this checkout's diff, so skip the capture — repair
-        // ticks and fs churn included. Reconcile re-kicks if chats return.
         if lock(&entry.orphaned_since).is_some() {
             entry.skipped_while_orphaned.store(true, Ordering::Release);
             continue;
         }
-        // The upgraded Arc would let a sync outlive shutdown — race the token
-        // so an in-flight sidecar POST is dropped, not completed.
         tokio::select! {
             _ = cancel.cancelled() => return,
             _ = sync_entry(&inner, &entry) => {}
@@ -880,12 +678,30 @@ async fn entry_task(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Snapshot + publish
-// ---------------------------------------------------------------------------
+async fn gated<T>(
+    gate: &tokio::sync::Mutex<()>,
+    hold: Duration,
+    capture: impl Future<Output = T>,
+) -> T {
+    let held = gate.lock().await;
+    let mut capture = std::pin::pin!(capture);
+    tokio::select! {
+        out = &mut capture => out,
+        _ = tokio::time::sleep(hold) => {
+            drop(held);
+            capture.await
+        }
+    }
+}
 
 async fn sync_entry(inner: &Arc<DiffSyncInner>, entry: &Arc<CheckoutEntry>) {
-    let snapshot = match capture_diff(&inner.repos, &entry.identity.root).await {
+    let snapshot = gated(
+        &inner.capture_gate,
+        CAPTURE_GATE_HOLD,
+        capture_diff(&inner.repos, &entry.identity.root),
+    )
+    .await;
+    let snapshot = match snapshot {
         Ok(snapshot) => snapshot,
         Err(err) => {
             tracing::debug!(checkout = %entry.identity.root.display(), error = %err,
@@ -899,7 +715,7 @@ async fn sync_entry(inner: &Arc<DiffSyncInner>, entry: &Arc<CheckoutEntry>) {
         git_status::publish(inner, entry, files.clone(), *complete);
     }
     if lock(&entry.checksum).as_deref() == Some(snapshot.checksum.as_str()) {
-        return; // unchanged — publish nothing
+        return;
     }
     *lock(&entry.checksum) = Some(snapshot.checksum.clone());
 
@@ -918,15 +734,12 @@ async fn sync_entry(inner: &Arc<DiffSyncInner>, entry: &Arc<CheckoutEntry>) {
     {
         let entries = lock(&inner.entries);
         if !entries.contains_key(&entry.identity.id) {
-            return; // closed while computing
+            return;
         }
     }
     publish_watch_with(inner, Some(diff));
 
-    // Latest-only sidecar to every syncing chat's session DO slot.
     let chats = lock(&entry.chats).clone();
-    // The legacy s2 sidecar route is closed to Cloud runner tokens (and no
-    // current client reads it), so a Cloud machine doesn't post it.
     if let Some(edge) = inner
         .edge
         .as_ref()
@@ -947,7 +760,6 @@ async fn sync_entry(inner: &Arc<DiffSyncInner>, entry: &Arc<CheckoutEntry>) {
                 published_at: chrono::Utc::now().timestamp_millis(),
             };
             let url = format!("{}/diff/{}", edge.url.trim_end_matches('/'), chat.id);
-            // Fresh bearer per request — never the boot-time snapshot.
             let Ok(bearer) = edge.bearer().await else {
                 tracing::debug!(chat = %chat.id, "diff-sync: sidecar skipped (token unavailable)");
                 continue;
@@ -973,8 +785,6 @@ async fn sync_entry(inner: &Arc<DiffSyncInner>, entry: &Arc<CheckoutEntry>) {
     }
 }
 
-/// Re-emit the watch channel from the current entries' cached diffs, replacing (or
-/// inserting) `updated`.
 fn publish_watch_with(inner: &Arc<DiffSyncInner>, updated: Option<CheckoutDiff>) {
     let live: HashSet<String> = lock(&inner.entries).keys().cloned().collect();
     inner.diffs_tx.send_modify(|diffs| {
@@ -1002,17 +812,13 @@ fn publish_watch(inner: &Arc<DiffSyncInner>) {
     });
 }
 
-/// Chat-watch follower + repair tick. Holds only weak handles so dropping the
-/// service tears the loop down; the token ends it eagerly on shutdown.
 async fn diff_sync_task(
     inner: Weak<DiffSyncInner>,
     mut chats_rx: watch::Receiver<Vec<Chat>>,
     interest_changed: Arc<Notify>,
     cancel: CancellationToken,
 ) {
-    let mut repair = tokio::time::interval(REPAIR_INTERVAL);
-    repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    repair.tick().await; // consume the immediate first tick
+    let mut repair = zeron_sync::wake::beat_interval(REPAIR_INTERVAL);
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
@@ -1022,11 +828,8 @@ async fn diff_sync_task(
                 }
                 let Some(inner) = inner.upgrade() else { break };
                 let chats = chats_rx.borrow_and_update().clone();
-                // Memoized identities only: chat rows change constantly (the
-                // sync itself writes them) and must never fan out into git.
                 reconcile(&inner, chats, false).await;
             }
-            // An archived chat gained its first viewer or its interest lapsed.
             _ = interest_changed.notified() => {
                 let Some(inner) = inner.upgrade() else { break };
                 let chats = chats_rx.borrow().clone();
@@ -1035,30 +838,22 @@ async fn diff_sync_task(
             _ = repair.tick() => {
                 let Some(inner) = inner.upgrade() else { break };
                 let chats = chats_rx.borrow().clone();
-                // Fresh: revalidate every memoized identity against git.
                 reconcile(&inner, chats, true).await;
                 for entry in lock(&inner.entries).values() {
-                    let _ = entry.kick_tx.send(());
+                    if !entry.watched_live() {
+                        let _ = entry.kick_tx.send(());
+                    }
                 }
             }
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Diff capture (exposed for tests)
-// ---------------------------------------------------------------------------
-
 struct Capture {
     stdout: Vec<u8>,
     truncated: bool,
 }
 
-/// Run git capturing stdout under a hard byte ceiling — the child is killed once
-/// the cap is hit, so an arbitrarily large repository diff never buffers fully.
-///
-/// Not an `async fn`: a wrapping future would add a poll frame, and a copy of
-/// the 64 KiB read buffer, to every capture on the RPC worker's stack.
 fn capture_git<'a, S: AsRef<OsStr>>(
     cwd: &'a Path,
     args: &'a [S],
@@ -1067,8 +862,6 @@ fn capture_git<'a, S: AsRef<OsStr>>(
     capture_git_in(cwd, args, max_bytes, None)
 }
 
-/// [`capture_git`] that can also see a turn snapshot's objects, which exist
-/// only in that snapshot's store.
 async fn capture_git_in<S: AsRef<OsStr>>(
     cwd: &Path,
     args: &[S],
@@ -1085,8 +878,6 @@ async fn capture_git_in<S: AsRef<OsStr>>(
     if let Some(snapshot) = snapshot {
         snapshot.apply_to(&mut cmd);
     }
-    // Read-only commands: a caller that gives up (a timed-out snapshot, a
-    // dropped request) takes its git child down with it.
     cmd.kill_on_drop(true);
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
@@ -1094,13 +885,12 @@ async fn capture_git_in<S: AsRef<OsStr>>(
     let mut child = cmd
         .spawn()
         .map_err(|e| EngineError::Other(format!("git spawn failed: {e}")))?;
+    let _tree = crate::git_tree::GitTree::adopt(&child);
     let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| EngineError::Other("git stdout unavailable".into()))?;
     let mut out: Vec<u8> = Vec::new();
-    // Keep the read buffer out of nested async state: inline storage grows
-    // every caller's future and can overflow a standard RPC worker's stack.
     let mut buf = vec![0u8; 64 * 1024];
     let mut truncated = false;
     loop {
@@ -1120,6 +910,7 @@ async fn capture_git_in<S: AsRef<OsStr>>(
         }
         out.extend_from_slice(&buf[..n]);
     }
+    drop(stdout);
     let output = child
         .wait_with_output()
         .await
@@ -1147,10 +938,6 @@ fn split_z(value: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// Git paths are arbitrary bytes on Unix, while the diff protocol exposes
-/// paths as UTF-8 strings. Treat an unrepresentable path as a partial snapshot
-/// so destructive actions cannot operate on a file the UI could not faithfully
-/// display or checksum.
 fn has_non_utf8_status_path(value: &[u8]) -> bool {
     let records: Vec<&[u8]> = value
         .split(|byte| *byte == 0)
@@ -1217,7 +1004,6 @@ fn parse_name_status(value: &[u8]) -> Vec<DiffFileSummary> {
 }
 
 fn apply_numstat(files: &mut [DiffFileSummary], value: &[u8]) {
-    // With -z, a rename record is `adds<TAB>dels<TAB><NUL>old<NUL>new<NUL>`.
     let records: Vec<String> = value
         .split(|b| *b == 0)
         .map(|part| String::from_utf8_lossy(part).to_string())
@@ -1234,7 +1020,6 @@ fn apply_numstat(files: &mut [DiffFileSummary], value: &[u8]) {
         let dels = parts.next().unwrap_or_default().to_string();
         let inline_path = parts.next().unwrap_or_default().to_string();
         let path = if inline_path.is_empty() {
-            // Rename: the next two records are old, new.
             let new_path = records.get(i + 2).cloned().unwrap_or_default();
             i += 2;
             new_path
@@ -1261,7 +1046,6 @@ fn quote_patch_path(path: &str) -> String {
     }
 }
 
-/// Synthesize a new-file hunk for an untracked file (git diff never shows them).
 fn untracked_patch(path: &str, content: &str) -> String {
     let mut lines: Vec<&str> = content.split('\n').collect();
     if lines.last() == Some(&"") {
@@ -1357,9 +1141,6 @@ async fn read_git_source(
     .await
 }
 
-/// Read the exact old/new documents for one file in a previously captured diff.
-/// Paths must come from that snapshot's file summary; callers still recheck the
-/// snapshot checksum after this read to close the filesystem race.
 pub async fn read_diff_file_text(
     root: &Path,
     base: &str,
@@ -1368,11 +1149,6 @@ pub async fn read_diff_file_text(
     read_diff_file_text_at(root, base, None, None, file).await
 }
 
-/// Read the exact old/new documents for one file in a diff between `base` and
-/// an optional committed target. Without a target, the new source is the live
-/// working tree; with one, both sources are immutable Git blobs. A `base` that
-/// is a turn snapshot's tree needs that snapshot as `base_snapshot`: its
-/// objects are not in the checkout.
 pub(crate) async fn read_diff_file_text_at(
     root: &Path,
     base: &str,
@@ -1426,8 +1202,6 @@ pub(crate) async fn read_diff_file_text_at(
     })
 }
 
-/// Resolve the parent used as a commit diff's old side. Root commits compare
-/// against Git's canonical empty tree.
 pub(crate) async fn commit_diff_base(root: &Path, sha: &str) -> String {
     let parent_spec = format!("{sha}^");
     let parent = capture_git(root, &["rev-parse", "--verify", &parent_spec], 256)
@@ -1453,19 +1227,10 @@ pub async fn working_diff_base(root: &Path) -> Result<String, EngineError> {
     })
 }
 
-/// One bounded atomic snapshot: tracked diff vs HEAD (or the empty tree) with
-/// renames, plus untracked files (via `git status --porcelain`, index untouched)
-/// as synthesized new-file hunks. 3MiB patch cap with a `truncated` flag; sha256
-/// checksum over branch ‖ head ‖ patch ‖ files ‖ truncated.
 pub async fn capture_diff(repos: &Repos, root: &Path) -> Result<DiffSnapshot, EngineError> {
     capture_diff_against(repos, root, None).await
 }
 
-/// [`capture_diff`] with the diff base overridable: `None` keeps the
-/// working-tree behavior (vs HEAD / the empty tree); `Some(committish)` diffs
-/// the working tree against that base instead ("Branch changes" passes the
-/// merge-base with the comparison ref). Untracked files synthesize as new
-/// either way — they are new relative to any committed base.
 pub async fn capture_diff_against(
     repos: &Repos,
     root: &Path,
@@ -1511,8 +1276,6 @@ pub async fn capture_diff_against(
         MAX_PATCH_BYTES,
     )
     .await?;
-    // Untracked listing via porcelain status; `--no-optional-locks` keeps this
-    // read-only (a status-triggered index refresh would re-kick our own watcher).
     let status = capture_git(
         root,
         &[
@@ -1540,7 +1303,6 @@ pub async fn capture_diff_against(
         patch.push_str("\n# Zeron diff truncated\n");
     }
 
-    // `?? path` records; rename records (`R  new\0old`) consume their extra field.
     let mut untracked: Vec<String> = Vec::new();
     let records = split_z(&status.stdout);
     let mut i = 0usize;
@@ -1552,7 +1314,7 @@ pub async fn capture_diff_against(
         }
         let (code, path) = record.split_at(2);
         if code.starts_with('R') || code.starts_with('C') {
-            i += 1; // skip the origin-path field
+            i += 1;
         }
         if code == "??" {
             untracked.push(path.trim_start().to_string());
@@ -1560,9 +1322,6 @@ pub async fn capture_diff_against(
     }
     untracked.sort();
 
-    // Status now enumerates new directories as individual paths. Keep content
-    // work bounded even when thousands of those files are binary or too large
-    // to fit in the patch; their Git statuses remain complete independently.
     let mut untracked_budget = MAX_PATCH_BYTES;
     for path in untracked {
         if untracked_budget == 0 {
@@ -1577,16 +1336,12 @@ pub async fn capture_diff_against(
         };
         let size = metadata.len();
         if metadata.is_dir() {
-            // Git keeps nested repositories atomic even with
-            // `--untracked-files=all`. Surface the directory in the snapshot,
-            // but never read through or clean it recursively.
             binary = true;
         } else if size > MAX_PATCH_BYTES as u64 {
             binary = true;
             truncated = true;
         } else {
             let content = if metadata.file_type().is_symlink() {
-                // A Git symlink's content is its target path, never the target file.
                 tokio::fs::read_link(&full)
                     .await
                     .map(|path| path.to_string_lossy().into_owned().into_bytes())
@@ -1627,7 +1382,7 @@ pub async fn capture_diff_against(
                         }
                     }
                 }
-                Err(_) => continue, // vanished between status and read
+                Err(_) => continue,
             }
         }
         files.push(DiffFileSummary {
@@ -1715,13 +1470,8 @@ fn path_argument(path: &[u8]) -> OsString {
     OsString::from(String::from_utf8_lossy(path).into_owned())
 }
 
-/// Path bytes per git invocation. Windows caps a whole command line at 32,767
-/// UTF-16 units (macOS/Linux at 1-2 MiB including the environment); a change
-/// set past that must not fail to spawn halfway through a discard.
 const MAX_PATH_ARGUMENT_BYTES: usize = 16 * 1024;
 
-/// Split `paths` into consecutive batches of at most `budget` bytes (one NUL
-/// per path included). A single path over budget still forms its own batch.
 fn path_batches(paths: &[Vec<u8>], budget: usize) -> Vec<&[Vec<u8>]> {
     let mut batches = Vec::new();
     let mut start = 0usize;
@@ -1773,8 +1523,15 @@ async fn run_git_for_path_batch(
         command.arg(path_argument(path));
     }
     command.stdin(std::process::Stdio::null());
-    let output = command
-        .output()
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+    command.kill_on_drop(true);
+    let child = command
+        .spawn()
+        .map_err(|error| EngineError::Other(format!("git spawn failed: {error}")))?;
+    let _tree = crate::git_tree::GitTree::adopt(&child);
+    let output = child
+        .wait_with_output()
         .await
         .map_err(|error| EngineError::Other(format!("git spawn failed: {error}")))?;
     if output.status.success() {
@@ -1789,10 +1546,6 @@ async fn run_git_for_path_batch(
     }))
 }
 
-/// Restore staged and unstaged tracked paths to the snapshot's HEAD, then ask
-/// Git to remove only the exact untracked paths it reported. Ignored files are
-/// excluded by porcelain status and `git clean` intentionally omits `-x`;
-/// nested repositories and submodule contents are never recursively cleaned.
 pub async fn discard_working_tree(
     repos: &Repos,
     root: &Path,
@@ -1840,11 +1593,6 @@ pub async fn discard_working_tree(
             "cannot discard an untracked nested repository safely".into(),
         ));
     }
-    // Git tracks files and symlinks, so a tracked path that is a directory on
-    // disk is a submodule or a file replaced by a directory. `git restore`
-    // leaves submodule contents in place (the final check would then fail
-    // after everything else was already discarded) and removes a replacing
-    // directory wholesale, ignored files included. Refuse before mutating.
     if tracked.iter().any(is_directory) {
         return Err(EngineError::Other(
             "cannot discard submodule or directory changes safely".into(),
@@ -1860,9 +1608,6 @@ pub async fn discard_working_tree(
     run_git_for_paths(root, &restore_args, &tracked).await?;
     let clean_args = [OsString::from("clean"), OsString::from("-fd")];
     run_git_for_paths(root, &clean_args, &untracked).await?;
-    // `--untracked-files=all` gives exact files, so `git clean` can leave
-    // their now-empty parent directories behind. Remove only empty ancestors;
-    // ignored files or any concurrent writer make `remove_dir` stop safely.
     for path in &untracked {
         let full = root.join(PathBuf::from(path_argument(path)));
         let mut parent = full.parent();
@@ -1883,10 +1628,6 @@ pub async fn discard_working_tree(
     Ok(final_snapshot)
 }
 
-/// Snapshot of one COMMIT's changes: first-parent (or the empty tree for a
-/// root commit) diffed against the commit itself — the History pane's
-/// per-commit tab. Commit-to-commit only: no working tree, no untracked
-/// synthesis.
 pub async fn capture_commit_diff(
     repos: &Repos,
     root: &Path,
@@ -1976,8 +1717,6 @@ pub async fn capture_commit_diff(
     })
 }
 
-/// `git merge-base <base_ref> HEAD` — the diff base for "Branch changes".
-/// Errors when the ref is unknown or the histories are unrelated.
 pub async fn merge_base(root: &Path, base_ref: &str) -> Result<String, EngineError> {
     let capture = capture_git(root, &["merge-base", base_ref, "HEAD"], 256).await?;
     let sha = String::from_utf8_lossy(&capture.stdout).trim().to_string();
@@ -1987,14 +1726,6 @@ pub async fn merge_base(root: &Path, base_ref: &str) -> Result<String, EngineErr
     Ok(sha)
 }
 
-/// "Latest turn" capture: tree-to-tree diff from the turn-start snapshot to a
-/// fresh [`snapshot_tree`] of the current state. Both trees carry untracked
-/// (unignored) files, so no synthesis is needed and a file that was already
-/// untracked at turn start diffs correctly (the watch capture's synthesis
-/// would misreport it as entirely new).
-///
-/// The fresh snapshot is layered on the turn's store, so it only writes the
-/// files that changed since, and it is deleted again when this returns.
 pub async fn capture_turn_diff(
     repos: &Repos,
     root: &Path,
@@ -2104,10 +1835,47 @@ mod watch_budget_tests {
         is_checkout_change, path_batches, watch_targets,
     };
 
-    /// End to end through a real watcher: opening a file under a watched
-    /// checkout raises access events on Linux, and before the filter each one
-    /// kicked a sync whose own git reads raised more. A read must stay quiet;
-    /// a write must still kick.
+    #[tokio::test]
+    async fn the_capture_gate_takes_turns_and_lets_go_of_a_stuck_capture() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let first = tokio::spawn({
+            let gate = gate.clone();
+            async move {
+                super::gated(&gate, Duration::from_secs(600), async {
+                    released.await.unwrap();
+                })
+                .await;
+            }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            super::gated(&gate, Duration::from_secs(600), async {}),
+        )
+        .await
+        .expect_err("the gate is taken");
+        release.send(()).unwrap();
+        first.await.unwrap();
+        super::gated(&gate, Duration::from_secs(600), async {}).await;
+
+        let stuck = tokio::spawn({
+            let gate = gate.clone();
+            async move {
+                super::gated(&gate, Duration::from_millis(50), std::future::pending::<()>()).await;
+            }
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            super::gated(&gate, Duration::from_secs(600), async {}),
+        )
+        .await
+        .expect("the next capture runs beside the stuck one");
+        stuck.abort();
+    }
+
     #[tokio::test]
     async fn watcher_stays_quiet_on_reads_and_kicks_on_writes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2115,10 +1883,9 @@ mod watch_budget_tests {
         std::fs::write(root.join("a.txt"), "one\n").unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let hub = crate::fs_watch::FsWatchHub::new();
-        let watchers = super::build_watchers(&hub, &identity(&root, &root.join(".git")), &tx);
-        // Install now (the batch worker would within ~100 ms) and expect the
-        // attach rescan's kick; then let registration settle and drop
-        // anything it raised.
+        let (watchers, whole) =
+            super::build_watchers(&hub, &identity(&root, &root.join(".git")), &tx);
+        assert!(whole);
         hub.apply();
         assert!(watchers.iter().all(super::FsWatch::is_live));
         rx.try_recv().expect("going live kicks a sync");
@@ -2166,7 +1933,6 @@ mod watch_budget_tests {
             .collect();
         let batches = path_batches(&paths, 8);
         let sizes: Vec<usize> = batches.iter().map(|batch| batch.len()).collect();
-        // "aaa\0bbb\0" fills 8; "cc\0" alone; the oversized path stands alone.
         assert_eq!(sizes, vec![2, 1, 1, 1]);
         assert_eq!(batches.concat(), paths);
         assert!(path_batches(&[], 8).is_empty());
@@ -2192,8 +1958,6 @@ mod watch_budget_tests {
     fn budget_is_exceeded_and_probe_stays_bounded() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        // One flat directory of MAX_WATCH_DIRS + 50 subdirs trips the budget;
-        // the BFS must stop right after the threshold, not enumerate the rest.
         for i in 0..(MAX_WATCH_DIRS + 50) {
             std::fs::create_dir(root.join(format!("d{i}"))).unwrap();
         }
@@ -2214,7 +1978,6 @@ mod watch_budget_tests {
         let root = tmp.path();
         std::fs::create_dir_all(root.join(".git/refs")).unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
-        // The root watch covers the inline .git — no second watcher.
         assert_eq!(
             watch_targets(&identity(root, &root.join(".git"))),
             vec![root.to_path_buf()]
@@ -2239,11 +2002,9 @@ mod watch_budget_tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::create_dir_all(root.join(".git/refs")).unwrap();
-        // Blow the budget with a flat dependency-tree stand-in.
         for i in 0..(MAX_WATCH_DIRS + 50) {
             std::fs::create_dir(root.join(format!("d{i}"))).unwrap();
         }
-        // Commits/index churn must still watch live even though edits can't.
         assert_eq!(
             watch_targets(&identity(root, &root.join(".git"))),
             vec![root.join(".git")]
@@ -2256,8 +2017,7 @@ mod watch_budget_tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::create_dir_all(root.join("real/inner")).unwrap();
-        // A self-referential symlink cycle must not send the walk into a spin.
         std::os::unix::fs::symlink(root.join("real"), root.join("real/inner/loop")).unwrap();
-        assert!(!exceeds_watch_budget(root)); // terminates, under budget
+        assert!(!exceeds_watch_budget(root));
     }
 }
