@@ -3,7 +3,7 @@ use zeron_proto::{
     AgentEvent, DoneStatus, TodoItem, TodoStatus, ToolCall, ToolDiff, ToolReview, ToolReviewStatus,
 };
 
-use crate::acp::normalize::{DIFF_TEXT_CAP, cap_text, patch_diff};
+use crate::acp::normalize::file_diff;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
@@ -349,19 +349,29 @@ fn file_change_diff(item: &Value) -> Option<ToolDiff> {
     if path.is_empty() {
         return None;
     }
-    Some(match change_kind(change) {
-        "add" => ToolDiff {
-            path,
-            old_text: None,
-            new_text: cap_text(text, DIFF_TEXT_CAP),
-        },
-        "delete" => ToolDiff {
-            path,
-            old_text: Some(cap_text(text, DIFF_TEXT_CAP)),
-            new_text: String::new(),
-        },
-        _ => patch_diff(path, text.lines().skip_while(|l| !l.starts_with("@@"))),
-    })
+    match change_kind(change) {
+        "add" => file_diff(path, None, text),
+        "delete" => file_diff(path, Some(text), ""),
+        _ => {
+            let mut lines = text.lines().skip_while(|l| !l.starts_with("@@"));
+            lines.next()?;
+            let (mut old, mut new) = (String::new(), String::new());
+            for line in lines {
+                let (sides, text): (&mut [&mut String], &str) = match line.split_at_checked(1) {
+                    Some(("@", _)) => return None,
+                    Some((" ", text)) => (&mut [&mut old, &mut new], text),
+                    Some(("-", text)) => (&mut [&mut old], text),
+                    Some(("+", text)) => (&mut [&mut new], text),
+                    _ => continue,
+                };
+                for side in sides {
+                    side.push_str(text);
+                    side.push('\n');
+                }
+            }
+            file_diff(path, Some(&old), &new)
+        }
+    }
 }
 
 pub(crate) fn plan_update_events(params: &Value) -> Vec<AgentEvent> {
@@ -1157,7 +1167,7 @@ mod tests {
 
         let update = completed_change_diff(json!({"type": "fileChange", "id": "f2", "status": "completed",
             "changes": [{"path": "/w/lib.rs", "kind": {"type": "update", "move_path": null},
-                "diff": "@@ -1,4 +1,4 @@\n fn a() {\n-    old();\n-    gone();\n+    new();\n }\n@@ -20,2 +20,3 @@\n x\n+y\n z\n"}]}))
+                "diff": "@@ -1,4 +1,4 @@\n fn a() {\n-    old();\n-    gone();\n+    new();\n+    more();\n }\n"}]}))
         .expect("update diff");
         assert_eq!(counts(&update), ("/w/lib.rs".into(), 2, 2));
 
@@ -1201,6 +1211,22 @@ mod tests {
                     {"path": "/w/a.rs", "kind": {"type": "add"}, "diff": "x\n"},
                     {"path": "/w/b.rs", "kind": {"type": "delete"}, "diff": "y\n"},
                 ]})
+            ),
+            None
+        );
+        assert_eq!(
+            completed_change_diff(
+                json!({"type": "fileChange", "id": "f3", "status": "completed",
+                "changes": [{"path": "/w/lib.rs", "kind": {"type": "update", "move_path": null},
+                    "diff": "@@ -1,3 +1,3 @@\n a\n-b\n+c\n@@ -20,2 +20,3 @@\n x\n+y\n z\n"}]})
+            ),
+            None
+        );
+        assert_eq!(
+            completed_change_diff(
+                json!({"type": "fileChange", "id": "f4", "status": "completed",
+                "changes": [{"path": "/w/old.rs", "kind": {"type": "update", "move_path": "/w/new.rs"},
+                    "diff": "\n\nMoved to: /w/new.rs"}]})
             ),
             None
         );

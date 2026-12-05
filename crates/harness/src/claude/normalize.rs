@@ -2,7 +2,7 @@ use serde_json::Value;
 use zeron_proto::{AgentEvent, DoneStatus, HarnessId, TodoItem, TodoStatus, ToolCall, ToolDiff};
 
 use super::wire::{ContentBlock, Frame, MessageFrame, ResultFrame};
-use crate::acp::normalize::{DIFF_TEXT_CAP, cap_text, patch_diff};
+use crate::acp::normalize::file_diff;
 
 fn assistant_error_text(code: &str) -> String {
     match code {
@@ -502,22 +502,72 @@ fn edit_diff(result: &Value) -> Option<ToolDiff> {
         .as_str()
         .filter(|p| !p.is_empty())?
         .to_owned();
-    if result.get("type").and_then(Value::as_str) == Some("create") {
-        return Some(ToolDiff {
-            path,
-            old_text: None,
-            new_text: cap_text(result.get("content")?.as_str()?, DIFF_TEXT_CAP),
-        });
+    let content = result.get("content").and_then(Value::as_str);
+    let original = result.get("originalFile").and_then(Value::as_str);
+    match result.get("type").and_then(Value::as_str) {
+        Some("create") => file_diff(path, None, content?),
+        Some("update") => file_diff(path, Some(original?), content?),
+        _ => {
+            let original = original?;
+            let patched = apply_patch(original, result.get("structuredPatch")?.as_array()?)?;
+            file_diff(path, Some(original), &patched)
+        }
     }
-    let hunks = result.get("structuredPatch")?.as_array()?;
-    Some(patch_diff(
-        path,
-        hunks
-            .iter()
-            .filter_map(|h| h.get("lines")?.as_array())
-            .flatten()
-            .filter_map(Value::as_str),
-    ))
+}
+
+fn apply_patch(original: &str, hunks: &[Value]) -> Option<String> {
+    let src: Vec<&str> = original.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(original.len());
+    let mut at = 0;
+    for hunk in hunks {
+        let old_start = usize::try_from(hunk.get("oldStart")?.as_u64()?).ok()?;
+        let old_lines = usize::try_from(hunk.get("oldLines")?.as_u64()?).ok()?;
+        let start = if old_lines == 0 {
+            old_start.min(src.len())
+        } else {
+            old_start.checked_sub(1)?
+        };
+        if start < at || start > src.len() {
+            return None;
+        }
+        out.extend(src[at..start].iter().copied());
+        at = start;
+        let mut last_added = false;
+        for line in hunk.get("lines")?.as_array()? {
+            let line = line.as_str()?;
+            last_added = match line.split_at_checked(1)? {
+                ("+", text) => {
+                    out.push_str(text);
+                    out.push('\n');
+                    true
+                }
+                ("\\", _) => {
+                    if last_added {
+                        out.pop();
+                    }
+                    false
+                }
+                (side @ (" " | "-"), text) => {
+                    let have = *src.get(at)?;
+                    let bare = have.strip_suffix('\n').unwrap_or(have);
+                    if bare != text && bare.strip_suffix('\r') != Some(text) {
+                        return None;
+                    }
+                    if side == " " {
+                        out.push_str(have);
+                    }
+                    at += 1;
+                    false
+                }
+                _ => return None,
+            };
+        }
+        if at - start != old_lines {
+            return None;
+        }
+    }
+    out.extend(src[at..].iter().copied());
+    Some(out)
 }
 
 fn file_basename(path: &str) -> &str {
@@ -1658,23 +1708,64 @@ mod tests {
     }
 
     #[test]
-    fn a_multi_hunk_edit_sums_every_hunk() {
+    fn a_multi_hunk_edit_counts_against_the_whole_file() {
+        let numbered =
+            |tag: &str, n: usize| (1..=n).map(|i| format!("{tag}{i}")).collect::<Vec<_>>();
+        let (head, body, tail) = (numbered("a", 4), numbered("f", 10), numbered("b", 20));
+        let file = |parts: [&[String]; 3]| {
+            parts
+                .concat()
+                .iter()
+                .map(|l| format!("{l}\n"))
+                .collect::<String>()
+        };
+        let prefixed = |sign: &str, lines: &[String]| {
+            lines
+                .iter()
+                .map(|l| format!("{sign}{l}"))
+                .collect::<Vec<_>>()
+        };
+        let first = [
+            prefixed(" ", &head[1..]),
+            prefixed("-", &body),
+            prefixed(" ", &tail[..3]),
+        ]
+        .concat();
+        let second = [prefixed(" ", &tail[17..]), prefixed("+", &body)].concat();
         let diff = result_diff(
             json!({
                 "filePath": "/w/lib.rs",
-                "edits": [{"old_string": "a", "new_string": "b"}, {"old_string": "c", "new_string": "d"}],
-                "originalFileContents": "",
+                "originalFile": file([&head, &body, &tail]),
                 "structuredPatch": [
-                    {"oldStart": 2, "oldLines": 3, "newStart": 2, "newLines": 3,
-                        "lines": [" x", "-a", "+b", " y"]},
-                    {"oldStart": 40, "oldLines": 4, "newStart": 40, "newLines": 5,
-                        "lines": [" p", "-c1", "-c2", "+d1", "+d2", "+d3", " q"]},
+                    {"oldStart": 2, "oldLines": 16, "newStart": 2, "newLines": 6, "lines": first},
+                    {"oldStart": 32, "oldLines": 3, "newStart": 22, "newLines": 13, "lines": second},
                 ],
             }),
             false,
         )
-        .expect("multi-edit diff");
-        assert_eq!(counts(&diff), ("/w/lib.rs".into(), 4, 3));
+        .expect("multi-hunk diff");
+        assert_eq!(diff.new_text, file([&head, &tail, &body]));
+        assert_eq!(counts(&diff), ("/w/lib.rs".into(), 10, 10));
+    }
+
+    #[test]
+    fn a_patch_that_does_not_fit_its_original_carries_no_diff() {
+        let patch = json!([{"oldStart": 1, "oldLines": 3, "newStart": 1, "newLines": 3,
+            "lines": [" fn main() {", "-    old();", "+    new();", " }"]}]);
+        assert_eq!(
+            result_diff(
+                json!({"filePath": "/w/a.rs", "originalFile": "fn main() {\n    other();\n}\n", "structuredPatch": patch}),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            result_diff(
+                json!({"filePath": "/w/a.rs", "structuredPatch": patch}),
+                false
+            ),
+            None
+        );
     }
 
     #[test]
@@ -1723,6 +1814,20 @@ mod tests {
         assert_eq!(
             result_diff(
                 json!({"type": "text", "file": {"filePath": "/w/a", "content": "x"}}),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            result_diff(
+                json!({"type": "update", "filePath": "/w/a", "content": "x\n", "originalFile": "x\n", "structuredPatch": []}),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            result_diff(
+                json!({"type": "create", "filePath": "/w/a", "content": "", "structuredPatch": []}),
                 false
             ),
             None

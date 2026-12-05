@@ -71,31 +71,17 @@ fn tool_diff(update: &Value) -> Option<ToolDiff> {
     })
 }
 
-pub(crate) fn patch_diff<'a>(path: String, lines: impl IntoIterator<Item = &'a str>) -> ToolDiff {
-    let mut old_text = String::new();
-    let mut new_text = String::new();
-    for line in lines {
-        let (old, new, text) = if let Some(text) = line.strip_prefix(' ') {
-            (true, true, text)
-        } else if let Some(text) = line.strip_prefix('-') {
-            (true, false, text)
-        } else if let Some(text) = line.strip_prefix('+') {
-            (false, true, text)
-        } else {
-            continue;
-        };
-        for (keep, side) in [(old, &mut old_text), (new, &mut new_text)] {
-            if keep {
-                side.push_str(text);
-                side.push('\n');
-            }
-        }
+pub(crate) fn file_diff(path: String, old_text: Option<&str>, new_text: &str) -> Option<ToolDiff> {
+    let old_text = old_text.map(|t| cap_text(t, DIFF_TEXT_CAP));
+    let new_text = cap_text(new_text, DIFF_TEXT_CAP);
+    if old_text.as_deref().unwrap_or("") == new_text {
+        return None;
     }
-    ToolDiff {
+    Some(ToolDiff {
         path,
-        old_text: Some(cap_text(&old_text, DIFF_TEXT_CAP)),
-        new_text: cap_text(&new_text, DIFF_TEXT_CAP),
-    }
+        old_text,
+        new_text,
+    })
 }
 
 pub(crate) fn xai_tool_name(update: &Value) -> Option<&str> {
