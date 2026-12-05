@@ -525,6 +525,7 @@ return {
 	["ds.composer.context.capacity"] = "{n} token capacity",
 	["ds.composer.context.waiting"] = "Waiting for context usage",
 	["ds.composer.context.unreported"] = "Context usage not reported by this agent yet",
+	["ds.composer.focus_hint"] = "{shortcut} to focus",
 	["ds.markdown.fit_content"] = "Fit content",
 	["ds.markdown.copy_code"] = "Copy code",
 	["ds.markdown.copied"] = "Copied",

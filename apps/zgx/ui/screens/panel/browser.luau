@@ -101,7 +101,7 @@ ui.command {
 	id = "panel.focus_address",
 	title = ui.t("panel.browser.command.open_location"):get(),
 	menu = "View",
-	key = key_of("panel.focus_address", "cmd+l") :: any,
+	key = key_of("panel.focus_address", "") :: any,
 	run = function(): boolean
 		if CommandPalette.type_path() then
 			return true
@@ -169,6 +169,14 @@ function M.open_find(tab: Tab)
 		finding:set_key(tab.id, true)
 	end
 	find_focus:add(1)
+end
+
+function M.focus_address(tab: Tab): boolean
+	if showing and showing.id == tab.id then
+		showing.focus_address()
+		return true
+	end
+	return false
 end
 
 function M.open_settings(page: string?)

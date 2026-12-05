@@ -669,7 +669,8 @@
         "capacity": "容量 {n} tokens",
         "waiting": "正在等待上下文用量",
         "unreported": "此智能体尚未报告上下文用量"
-      }
+      },
+      "focus_hint": "{shortcut} 聚焦"
     },
     "markdown": {
       "fit_content": "适合内容",
@@ -2815,7 +2816,8 @@
         "shell_close": "关闭",
         "shell_reload": "重新启动 Zeron",
         "shell_reload_interface": "重新加载界面",
-        "shell_dictate": "按住听写"
+        "shell_dictate": "按住听写",
+        "shell_focus_composer": "聚焦输入框"
       },
       "group": {
         "sessions": "会话",

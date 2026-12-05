@@ -160,6 +160,7 @@ end
 
 local finders: { [string]: any } = {}
 local pickers: { [string]: State<number> } = {}
+local focusers: { [string]: State<number> } = {}
 
 function M.open_find(tab: any): boolean
 	local find = finders[tab.id]
@@ -172,6 +173,15 @@ function M.open_model(tab: any): boolean
 		return false
 	end
 	picker:add(1)
+	return true
+end
+
+function M.focus_composer(tab: any): boolean
+	local focus = focusers[tab.id]
+	if not focus then
+		return false
+	end
+	focus:add(1)
 	return true
 end
 
@@ -885,9 +895,10 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		return true
 	end, `lane-find-{slot}`)
 	finders[slot], pickers[slot] = find, open_model
+	focusers[slot] = if tab.kind == "side_chat" and data.split ~= true then focus else nil
 	ui.on_cleanup(function()
 		if finders[slot] == find then
-			finders[slot], pickers[slot] = nil, nil
+			finders[slot], pickers[slot], focusers[slot] = nil, nil, nil
 		end
 	end)
 	local lane_draft = ui.state(`chat_lane_draft_{chat}`, "")
