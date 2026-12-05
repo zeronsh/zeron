@@ -292,7 +292,7 @@ pub(super) fn shell_with(items: Vec<Item>, github: World) -> (TestApp, Heard) {
             fake_github(&host, &id, github.clone(), heard.clone());
             plugins.extend(item.plugin());
         }
-        host.set_plugins(plugins);
+        host.set_scripts(plugins);
         host
     });
     app.ui.scene.borrow_mut().resize(1200., 800.);
@@ -360,7 +360,7 @@ fn branch_pr(number: u64, state: &str, extra: serde_json::Value) -> serde_json::
 }
 
 fn refresh_until(app: &mut TestApp, done: impl Fn(&mut TestApp) -> bool) -> bool {
-    assert!(app.host.run_command("github/refresh"), "no refresh command");
+    assert!(app.host.run_command("github.refresh"), "no refresh command");
     app.wait_until(done)
 }
 
@@ -406,7 +406,7 @@ fn github_shows_each_session_s_pull_request_beside_its_title() {
         github.borrow_mut()["branches"]["fix/build"] = branch_pr(1264, "OPEN", step);
         assert!(refresh_until(&mut app, |_| notes(&heard).len() == n + 1), "{:?}", notes(&heard));
     }
-    assert!(app.host.run_command("github/refresh"));
+    assert!(app.host.run_command("github.refresh"));
     app.frames(30);
     assert_eq!(notes(&heard).len(), 3);
     github.borrow_mut()["branches"]["fix/build"] = branch_pr(1264, "MERGED", json!({}));
@@ -738,7 +738,7 @@ fn github_runs_two_gh_at_once_at_most() {
     let (mut app, heard, github) = github_at_scale(json!({ "viewer": "ada", "repos_by_cwd": true, "branches": {} }));
     github.borrow_mut()["hold"] = json!(true);
     let mark = runs(&heard).len();
-    assert!(app.host.run_command("github/refresh"));
+    assert!(app.host.run_command("github.refresh"));
     app.frames(5 * 60);
     assert_eq!(runs(&heard).len() - mark, 2, "gh runs at once: {}", runs(&heard).len() - mark);
     assert_eq!(app.error(), None);
@@ -836,7 +836,7 @@ fn github_shows_a_session_only_its_own_repository_s_pull_request() {
     let (mut app, heard) = shell_with(items.clone(), github.clone());
     sessions_in(&mut app, &items, &[("a1", "/work/atlas", "fix/build"), ("a2", "/work/atlas", "main"), ("a3", "/work/notes", "main"), ("b1", "/srv/borealis", "main")]);
     app.frames(5 * 60);
-    assert!(app.host.run_command("github/refresh"));
+    assert!(app.host.run_command("github.refresh"));
     app.frames(5 * 60);
     assert!(!app.tree().contains("4711"), "another repository's pull request shown: {}", app.tree());
     assert!(app.wait_until(|app| app.tree().contains("\"1300\"")), "{}\n{:?}", app.tree(), runs(&heard));
@@ -917,7 +917,7 @@ fn viewer_with(github: serde_json::Value) -> (TestApp, Heard) {
             host.action("plugin.github.open_url", move |v: zgx_script::Value| calls.borrow_mut().push(("open_url".into(), v.to_json())));
         }
         fake_github(&host, "github", github.clone(), calls.clone());
-        host.set_plugins(item.plugin().into_iter().collect());
+        host.set_scripts(item.plugin().into_iter().collect());
         host
     });
     app.ui.scene.borrow_mut().resize(600., 1200.);
@@ -1529,7 +1529,7 @@ fn board() -> (TestApp, Heard) {
             });
         }
         fake_github(&host, "github", github.clone(), calls.clone());
-        host.set_plugins(item.plugin().into_iter().collect());
+        host.set_scripts(item.plugin().into_iter().collect());
         host
     });
     app.ui.scene.borrow_mut().resize(1100., 900.);
@@ -2476,7 +2476,7 @@ fn git_in_within(
             };
             async move { answer.map(|v| json_value(&v)) }
         });
-        host.set_plugins(plugins);
+        host.set_scripts(plugins);
         host
     });
     app.ui.scene.borrow_mut().resize(1200., 800.);
@@ -3298,7 +3298,7 @@ fn big_diff(n: usize) -> String {
 fn a_large_diff_loads_within_a_plugin_s_memory() {
     let mut w = git_world();
     w["diff"]["text"] = json!(big_diff(8000));
-    let limits = zgx_script::Limits { load: std::time::Duration::from_secs(30), call: std::time::Duration::from_secs(30), ..Default::default() };
+    let limits = zgx_script::Limits { load: Some(std::time::Duration::from_secs(30)), call: Some(std::time::Duration::from_secs(30)), ..Default::default() };
     let (mut app, _heard, _) = git_tab_within(w, None, limits);
     assert!(app.wait_until(|app| app.find("#git-diff").is_some()), "{}", app.tree());
     for _ in 0..40 {
@@ -3389,7 +3389,7 @@ fn settings_pages_lay_out_at_full_width_with_plugins_loaded() {
                     app.host.action(format!("plugin.{}.{name}", item.id()), |_| {});
                 }
             }
-            app.host.set_plugins(items.iter().filter_map(Item::plugin).collect());
+            app.host.set_scripts(items.iter().filter_map(Item::plugin).collect());
             app.host.reload().unwrap();
             app.frames(30);
         }
@@ -3440,7 +3440,7 @@ fn shell_with_agents(items: Vec<Item>, answer: serde_json::Value) -> (TestApp, H
             });
             plugins.extend(item.plugin());
         }
-        host.set_plugins(plugins);
+        host.set_scripts(plugins);
         host
     });
     app.ui.scene.borrow_mut().resize(1200., 800.);

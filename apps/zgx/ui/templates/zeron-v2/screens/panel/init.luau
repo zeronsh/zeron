@@ -1153,7 +1153,6 @@ M.Panel = ui.component(function(props: Props): Node
 	end, { w_full = true, grow = 1, min_h = 0, hidden = closed })
 
 	local question = ui.div {
-		hook = false,
 		ds.Dialog {
 			open = asking,
 			title = ui.t("panel.close_question.title") :: any,

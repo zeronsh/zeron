@@ -1,7 +1,7 @@
-use std::{collections::HashMap, rc::Rc};
+use std::collections::HashMap;
 
 use serde_json::{Map, Value as Json, json};
-use zgx_script::Value;
+use zgx_script::{Field, Str, Value};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sources {
@@ -29,47 +29,47 @@ pub fn session_records(permissions: &[String], list: &Value) -> (Value, Value) {
             _ => Vec::new(),
         }
     };
-    let text = |v: Option<&Value>| -> Option<Rc<str>> {
+    let text = |v: Option<&Value>| -> Option<Str> {
         match v {
             Some(Value::Str(s)) => Some(s.clone()),
             _ => None,
         }
     };
-    let pick = |from: &Value, keys: &[&str]| -> Vec<(Rc<str>, Value)> {
+    let pick = |from: &Value, keys: &[&str]| -> Vec<(Str, Value)> {
         keys.iter()
-            .filter_map(|k| from.field(k).filter(|v| !matches!(v, Value::Nil)).map(|v| (Rc::from(*k), v.clone())))
+            .filter_map(|k| from.field(k).filter(|v| !matches!(v, Value::Nil)).map(|v| (Str::from(*k), v.clone())))
             .collect()
     };
     let projects_in = items("projects");
-    let folders: HashMap<Rc<str>, Rc<str>> = projects_in
+    let folders: HashMap<Str, Str> = projects_in
         .iter()
         .filter_map(|p| Some((text(p.field("id"))?, text(p.field("path"))?)))
         .collect();
-    let mut sessions: Vec<(Rc<str>, Value)> = Vec::new();
+    let mut sessions: Vec<(Str, Value)> = Vec::new();
     for chat in items("chats") {
         let Some(id) = text(chat.field("id")) else { continue };
         let mut fields = pick(&chat, &["title", "status", "project", "device", "updated", "created", "branch", "source_branch"]);
         let cwd = text(chat.field("cwd"));
         if let (Some(cwd), Some(path)) = (&cwd, text(chat.field("project")).and_then(|p| folders.get(&p).cloned())) {
-            fields.push((Rc::from("worktree"), Value::Bool(cwd.trim_end_matches('/') != path.trim_end_matches('/'))));
+            fields.push((Str::from("worktree"), Value::Bool(cwd.trim_end_matches('/') != path.trim_end_matches('/'))));
         }
         if files && let Some(cwd) = cwd {
-            fields.push((Rc::from("cwd"), Value::Str(cwd)));
+            fields.push((Str::from("cwd"), Value::Str(cwd)));
         }
         sessions.push((id, Value::record(fields)));
     }
     let here = text(list.field("here"));
-    let mut projects: Vec<(Rc<str>, Value)> = Vec::new();
+    let mut projects: Vec<(Str, Value)> = Vec::new();
     for project in &projects_in {
         let Some(id) = text(project.field("id")) else { continue };
         let mut fields = pick(project, &["name", "device", "icon"]);
         if files {
             if let Some(path) = text(project.field("path")) {
-                fields.push((Rc::from("path"), Value::Str(path)));
+                fields.push((Str::from("path"), Value::Str(path)));
             }
             fields.extend(pick(project, &["repository", "created"]));
             let device = text(project.field("device"));
-            fields.push((Rc::from("here"), Value::Bool(device.is_some() && device == here)));
+            fields.push((Str::from("here"), Value::Bool(device.is_some() && device == here)));
         }
         projects.push((id, Value::record(fields)));
     }
@@ -83,9 +83,9 @@ pub fn published(permissions: &[String], change: &[String], sources: &Sources, l
     }
     let (sessions, projects) = session_records(permissions, list);
     let Value::Map(fields) = &rest else { return rest };
-    let mut fields: Vec<(Rc<str>, Value)> = fields.to_vec();
-    fields.push((Rc::from("sessions"), sessions));
-    fields.push((Rc::from("projects"), projects));
+    let mut fields: Vec<Field> = fields.to_vec();
+    fields.push(("sessions", sessions).into());
+    fields.push(("projects", projects).into());
     Value::record(fields)
 }
 

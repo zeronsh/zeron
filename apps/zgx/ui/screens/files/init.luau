@@ -81,7 +81,6 @@ local DeleteQuestion = ui.component(function(props: { w: Workspace }): Node
 		end
 	end)
 	return ui.div {
-		hook = false,
 		ds.Dialog {
 			open = asking,
 			title = ui.t("files.delete.title") :: any,
