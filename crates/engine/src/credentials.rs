@@ -285,7 +285,7 @@ struct Inner {
     codex_check: tokio::sync::Mutex<CodexCheck>,
     installs: Mutex<HashMap<HarnessId, Arc<tokio::sync::Mutex<InstallCheck>>>>,
     usage_reported: Mutex<HashMap<String, (Instant, String)>>,
-    antigravity_proxy: Mutex<Option<antigravity_proxy::AntigravityProxy>>,
+    antigravity_proxies: Mutex<HashMap<Option<String>, antigravity_proxy::AntigravityProxy>>,
     antigravity_proxy_init: tokio::sync::Mutex<()>,
 }
 
@@ -337,7 +337,7 @@ impl CredentialBroker {
                 codex_check: tokio::sync::Mutex::new(CodexCheck::Unchecked),
                 installs: Mutex::new(HashMap::new()),
                 usage_reported: Mutex::new(HashMap::new()),
-                antigravity_proxy: Mutex::new(None),
+                antigravity_proxies: Mutex::new(HashMap::new()),
                 antigravity_proxy_init: tokio::sync::Mutex::new(()),
             }),
         }
@@ -409,30 +409,33 @@ impl CredentialBroker {
         if let Some(task) = lock(&self.inner.refresher).take() {
             task.abort();
         }
-        let _ = lock(&self.inner.antigravity_proxy).take();
+        lock(&self.inner.antigravity_proxies).clear();
     }
 
     fn has_antigravity_proxy(&self) -> bool {
-        lock(&self.inner.antigravity_proxy).is_some()
+        !lock(&self.inner.antigravity_proxies).is_empty()
     }
 
     async fn ensure_antigravity_proxy(&self, fixed_upstream: Option<String>) -> Option<String> {
-        if let Some(proxy) = lock(&self.inner.antigravity_proxy).as_ref() {
+        let key = fixed_upstream
+            .as_deref()
+            .map(|u| u.trim_end_matches('/').to_owned());
+        if let Some(proxy) = lock(&self.inner.antigravity_proxies).get(&key) {
             return Some(proxy.base_url().to_owned());
         }
         let _guard = self.inner.antigravity_proxy_init.lock().await;
-        if let Some(proxy) = lock(&self.inner.antigravity_proxy).as_ref() {
+        if let Some(proxy) = lock(&self.inner.antigravity_proxies).get(&key) {
             return Some(proxy.base_url().to_owned());
         }
         match antigravity_proxy::AntigravityProxy::start(
             Arc::downgrade(&self.inner),
-            fixed_upstream,
+            key.clone(),
         )
         .await
         {
             Ok(proxy) => {
                 let url = proxy.base_url().to_owned();
-                *lock(&self.inner.antigravity_proxy) = Some(proxy);
+                lock(&self.inner.antigravity_proxies).insert(key, proxy);
                 Some(url)
             }
             Err(error) => {
@@ -452,7 +455,7 @@ impl CredentialBroker {
                 .await;
         }
         let _gate = self.inner.identity.lock_grant().await;
-        let fetched = self.fetch(VaultProvider::Antigravity).await;
+        let fetched = self.fetch_with_refresh(VaultProvider::Antigravity, true).await;
         self.record(VaultProvider::Antigravity, fetched)
     }
 
@@ -668,6 +671,14 @@ impl CredentialBroker {
     }
 
     async fn fetch(&self, provider: VaultProvider) -> GrantOutcome {
+        self.fetch_with_refresh(provider, false).await
+    }
+
+    async fn fetch_with_refresh(
+        &self,
+        provider: VaultProvider,
+        force_refresh: bool,
+    ) -> GrantOutcome {
         let repo = match provider {
             VaultProvider::Github => match self.inner.config.github_repo.as_deref() {
                 Some(repo) => Some(repo),
@@ -686,7 +697,7 @@ impl CredentialBroker {
         let identity = &self.inner.identity;
         let url = format!("{}/vault/{}/grant", identity.edge_url(), identity.org_id());
         for attempt in 0..2 {
-            let body = identity.grant_request(provider.as_str(), repo);
+            let body = identity.grant_request_with_refresh(provider.as_str(), repo, force_refresh);
             let res = match self
                 .inner
                 .http
@@ -916,6 +927,7 @@ impl CredentialBroker {
                     .map(|(c, g)| {
                         let mut id = credential_part(c.vault.as_str(), g);
                         if c.vault == VaultProvider::Antigravity
+                            && !self.has_antigravity_proxy()
                             && g.remaining_ms() < ANTIGRAVITY_MIN_LIFE.as_millis() as i64
                         {
                             id.push_str(":expiring");

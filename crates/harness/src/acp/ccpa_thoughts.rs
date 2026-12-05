@@ -12,6 +12,9 @@ use tokio_util::sync::CancellationToken;
 const PROD_CCPA_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com";
 const DAILY_CCPA_ENDPOINT: &str = "https://daily-cloudcode-pa.googleapis.com";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(300);
 const LOAD_CODE_ASSIST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) const CCPA_BASE_URL_ENV: &str = "AGY_ACP_CCPA_BASE_URL";
@@ -53,6 +56,7 @@ impl ThoughtsProxy {
         let (activity_tx, activity_rx) = watch::channel(0u64);
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
+            .read_timeout(UPSTREAM_READ_TIMEOUT)
             .build()
             .map_err(std::io::Error::other)?;
         let state = Arc::new(ProxyState {
@@ -136,10 +140,18 @@ fn configured_upstream(run_env: &BTreeMap<String, String>) -> Option<String> {
         .find_map(|key| {
             run_env
                 .get(key)
-                .cloned()
-                .or_else(|| std::env::var(key).ok())
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            [CLOUD_CODE_URL_ENV, CCPA_BASE_URL_ENV]
+                .into_iter()
+                .find_map(|key| {
+                    std::env::var(key)
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                })
         })
 }
 
@@ -206,6 +218,12 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<Par
     let body = if is_chunked {
         read_chunked_body(&mut reader).await?
     } else if let Some(len) = content_length {
+        if len > MAX_BODY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP body too large",
+            ));
+        }
         let mut buf = vec![0u8; len];
         reader.read_exact(&mut buf).await?;
         buf
@@ -251,8 +269,17 @@ async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
             }
             break;
         }
+        let next_len = out.len().checked_add(size).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "HTTP body too large")
+        })?;
+        if next_len > MAX_BODY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP body too large",
+            ));
+        }
         let start = out.len();
-        out.resize(start + size, 0);
+        out.resize(next_len, 0);
         reader.read_exact(&mut out[start..]).await?;
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf).await?;
@@ -264,8 +291,7 @@ async fn resolve_upstream(state: &ProxyState, headers: &[(String, String)]) -> S
     if let Some(fixed) = &state.fixed_upstream {
         return fixed.clone();
     }
-    let mut cached = state.resolved_upstream.lock().await;
-    if let Some(url) = cached.as_ref() {
+    if let Some(url) = state.resolved_upstream.lock().await.as_ref() {
         return url.clone();
     }
     let auth = headers
@@ -299,7 +325,7 @@ async fn resolve_upstream(state: &ProxyState, headers: &[(String, String)]) -> S
                     endpoint = %resolved,
                     "resolved CCPA upstream endpoint from loadCodeAssist"
                 );
-                *cached = Some(resolved.clone());
+                *state.resolved_upstream.lock().await = Some(resolved.clone());
                 return resolved;
             }
         }
@@ -507,21 +533,43 @@ async fn stream_chunked_response(
     stream.flush().await
 }
 
+fn normalize_request_target(target: &str) -> &str {
+    if target.starts_with('/') {
+        return target;
+    }
+    if let Some(after_scheme) = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+    {
+        if let Some(slash) = after_scheme.find('/') {
+            return &after_scheme[slash..];
+        }
+    }
+    "/"
+}
+
 async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) -> std::io::Result<()> {
-    let Some(req) = read_http_request(&mut stream).await? else {
-        return Ok(());
+    let req = match tokio::time::timeout(CLIENT_READ_TIMEOUT, read_http_request(&mut stream)).await
+    {
+        Ok(Ok(Some(req))) => req,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(err)) if err.to_string().contains("body too large") => {
+            return write_error_response(&mut stream, 413, "Payload Too Large", "Body too large")
+                .await;
+        }
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            let _ = write_error_response(&mut stream, 408, "Request Timeout", "Read timed out")
+                .await;
+            return Ok(());
+        }
     };
     state.note_activity();
     let upstream_base = resolve_upstream(&state, &req.headers).await;
-    let target = if req.target.starts_with('/') {
-        req.target.as_str()
-    } else {
-        "/"
-    };
+    let target = normalize_request_target(&req.target);
     let url = format!("{upstream_base}{target}");
 
-    let injected = if req.method.eq_ignore_ascii_case("POST") && is_generate_content_path(&req.target)
-    {
+    let injected = if req.method.eq_ignore_ascii_case("POST") && is_generate_content_path(target) {
         let skip = state.skip_models.lock().await;
         maybe_inject_include_thoughts(&req.body, &skip)
     } else {
@@ -774,5 +822,46 @@ mod tests {
             seen[3].pointer("/request/generationConfig/thinkingConfig/includeThoughts"),
             None
         );
+    }
+
+    #[test]
+    fn normalizes_absolute_form_targets_and_prefers_run_env_upstream() {
+        assert_eq!(
+            normalize_request_target("http://127.0.0.1:8080/v1internal:streamGenerateContent?alt=sse"),
+            "/v1internal:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            normalize_request_target("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"),
+            "/v1internal:loadCodeAssist"
+        );
+        assert_eq!(normalize_request_target("/v1internal:generateContent"), "/v1internal:generateContent");
+        assert_eq!(normalize_request_target("http://127.0.0.1:8080"), "/");
+
+        let mut run_env = BTreeMap::new();
+        run_env.insert(
+            CCPA_BASE_URL_ENV.to_owned(),
+            "http://127.0.0.1:19999".to_owned(),
+        );
+        assert_eq!(
+            configured_upstream(&run_env).as_deref(),
+            Some("http://127.0.0.1:19999")
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_content_length_with_413() {
+        let proxy = ThoughtsProxy::start_with_upstream(Some("http://127.0.0.1:1".into()))
+            .await
+            .unwrap();
+        let addr = proxy.base_url().strip_prefix("http://").unwrap();
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let too_big = MAX_BODY_BYTES + 1;
+        let req = format!(
+            "POST /v1internal:generateContent HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {too_big}\r\n\r\n"
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        sock.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 413"), "unexpected response: {resp}");
     }
 }

@@ -1448,6 +1448,7 @@ mod tests {
             path: "/w/a.rs".into(),
             old_text: Some("a\nb\nc\n".into()),
             new_text: "a\nB\nc\nd\n".into(),
+            start_line: None,
         });
         assert_eq!(stat.path, "/w/a.rs");
         assert_eq!(stat.additions, 2);
@@ -1456,6 +1457,7 @@ mod tests {
             path: "/w/new.rs".into(),
             old_text: None,
             new_text: "one\ntwo\n".into(),
+            start_line: None,
         });
         assert_eq!((stat.additions, stat.deletions), (2, 0));
     }
@@ -1713,6 +1715,7 @@ mod tests {
                     path: "/w/a.rs".into(),
                     old_text: Some("a\n".into()),
                     new_text: "b\n".into(),
+                    start_line: None,
                 }),
                 preview_paths: Vec::new(),
                 image_payloads: Vec::new(),
@@ -1770,6 +1773,7 @@ mod tests {
                     path: "/w/a".into(),
                     old_text: None,
                     new_text: "x\n".into(),
+                    start_line: None,
                 }),
                 preview_paths: Vec::new(),
                 image_payloads: Vec::new(),

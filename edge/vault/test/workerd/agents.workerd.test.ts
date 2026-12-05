@@ -1,7 +1,12 @@
 import { exports } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GrantManyRequest, VaultProviderId } from "../../src/api";
-import { ANTIGRAVITY_TIER_URL, ANTIGRAVITY_USAGE_URL, ANTIGRAVITY_USER_AGENT } from "../../src/providers/usage";
+import {
+  ANTIGRAVITY_PROD_USAGE_URL,
+  ANTIGRAVITY_TIER_URL,
+  ANTIGRAVITY_USAGE_URL,
+  ANTIGRAVITY_USER_AGENT
+} from "../../src/providers/usage";
 import { json, mockUpstream, nextTs, runnerCaller, setup, signedGrant, value, vault } from "./helpers";
 import { fakeJwt, type TestDevice } from "../support";
 
@@ -234,7 +239,8 @@ describe("Hermes, Antigravity and Muse sign-ins", () => {
     const upstream = mockUpstream({
       "https://oauth2.googleapis.com/token": () => json({ access_token: "ya29.fresh", expires_in: 3599 }),
       [ANTIGRAVITY_TIER_URL]: () => tier(),
-      [ANTIGRAVITY_USAGE_URL]: () => json({ groups })
+      [ANTIGRAVITY_USAGE_URL]: () => json({ groups }),
+      [ANTIGRAVITY_PROD_USAGE_URL]: () => json({ groups: [{ displayName: "Prod GCP ToS", buckets: [] }] })
     });
     const usage = value(await vault().accountUsage(ctx.caller, "antigravity", slot));
     expect(usage.body).toEqual({ groups, paidTier: { id: "g1-ultra-tier", name: "Google AI Ultra" } });
@@ -243,9 +249,104 @@ describe("Hermes, Antigravity and Muse sign-ins", () => {
     expect(new Headers(asked.init?.headers).get("user-agent")).toBe(ANTIGRAVITY_USER_AGENT);
     expect(JSON.parse(String(asked.init?.body))).toEqual({ project: "proj-1" });
 
+    tier = () =>
+      json({
+        cloudaicompanionProject: "proj-assist",
+        paidTier: { id: "g1-gcp-tier", name: "Google AI Enterprise", usesGcpTos: true }
+      });
+    const prodUsage = value(await vault().accountUsage(ctx.caller, "antigravity", slot));
+    expect(prodUsage.body).toEqual({
+      groups: [{ displayName: "Prod GCP ToS", buckets: [] }],
+      paidTier: { id: "g1-gcp-tier", name: "Google AI Enterprise", usesGcpTos: true }
+    });
+    expect(upstream.calls.some((c) => c.url === ANTIGRAVITY_PROD_USAGE_URL)).toBe(true);
+
     tier = () => json({ error: { code: 403 } }, 403);
     const refused = await vault().accountUsage(ctx.caller, "antigravity", slot);
     expect(!refused.ok && refused.error).toBe("upstream");
     expect(value(await vault().accounts(ctx.caller, "antigravity"))[0]!.status).toBe("connected");
+  });
+
+  it("binds forceRefresh to the device signature and rate-limits rapid retries", async () => {
+    const ctx = await setup();
+    await put(ctx, "grok", grokMaterial("xai-initial", "xai-rt", Date.now() + 2 * HOUR));
+    let refreshes = 0;
+    mockUpstream({
+      [TOKEN_URL]: () => {
+        refreshes += 1;
+        return json({ access_token: `xai-forced-${refreshes}`, refresh_token: "xai-rt-2", expires_in: 7200 });
+      }
+    });
+    const normal = value(await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "grok")));
+    expect(normal.accessToken).toBe("xai-initial");
+    expect(refreshes).toBe(0);
+
+    // An ordinary grant proof must be rejected when forceRefresh is true.
+    const downgraded = await vault().grant(ctx.caller, {
+      ...(await signedGrant(ctx.device, ctx.userId, "grok")),
+      forceRefresh: true
+    });
+    expect(downgraded).toMatchObject({ ok: false, error: "bad_signature" });
+    expect(refreshes).toBe(0);
+
+    const signedForceGrant = async () => {
+      const ts = nextTs();
+      return {
+        provider: "grok" as const,
+        deviceId: ctx.device.deviceId,
+        ts,
+        sig: await ctx.device.grantSig(ctx.userId, "grok:refresh", ts),
+        forceRefresh: true as const
+      };
+    };
+
+    // A force-refresh proof must be rejected when forceRefresh is omitted.
+    const tsMismatch = nextTs();
+    const mismatched = await vault().grant(ctx.caller, {
+      provider: "grok",
+      deviceId: ctx.device.deviceId,
+      ts: tsMismatch,
+      sig: await ctx.device.grantSig(ctx.userId, "grok:refresh", tsMismatch)
+    });
+    expect(mismatched).toMatchObject({ ok: false, error: "bad_signature" });
+    expect(refreshes).toBe(0);
+
+    const forced = value(await vault().grant(ctx.caller, await signedForceGrant()));
+    expect(forced.accessToken).toBe("xai-forced-1");
+    expect(refreshes).toBe(1);
+
+    // Immediate second forceRefresh within REFRESH_BACKOFF_MS returns cached fresh token without re-hitting upstream.
+    const throttled = value(await vault().grant(ctx.caller, await signedForceGrant()));
+    expect(throttled.accessToken).toBe("xai-forced-1");
+    expect(refreshes).toBe(1);
+  });
+
+  it("enforces backoff on concurrent forced grants after a transient refresh failure", async () => {
+    const ctx = await setup();
+    await put(ctx, "grok", grokMaterial("xai-still-valid", "xai-rt", Date.now() + 2 * HOUR));
+    let refreshes = 0;
+    mockUpstream({
+      [TOKEN_URL]: () => {
+        refreshes += 1;
+        return json({ error: "temporarily_unavailable" }, 503);
+      }
+    });
+    const signedForceGrant = async () => {
+      const ts = nextTs();
+      return {
+        provider: "grok" as const,
+        deviceId: ctx.device.deviceId,
+        ts,
+        sig: await ctx.device.grantSig(ctx.userId, "grok:refresh", ts),
+        forceRefresh: true as const
+      };
+    };
+    const first = value(await vault().grant(ctx.caller, await signedForceGrant()));
+    expect(first.accessToken).toBe("xai-still-valid");
+    expect(refreshes).toBe(1);
+
+    const second = value(await vault().grant(ctx.caller, await signedForceGrant()));
+    expect(second.accessToken).toBe("xai-still-valid");
+    expect(refreshes).toBe(1);
   });
 });

@@ -48,6 +48,46 @@ fn tool_output(update: &Value) -> Option<String> {
     Some(cap_text(&parts.join("\n"), OUTPUT_CAP))
 }
 
+const DIFF_CONTEXT_LINES: usize = 3;
+
+fn trim_unchanged_diff_edges<'a>(old: &'a str, new: &'a str) -> (&'a str, &'a str, Option<usize>) {
+    if old.len() <= DIFF_TEXT_CAP && new.len() <= DIFF_TEXT_CAP {
+        return (old, new, None);
+    }
+    let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
+    if old_lines.len() <= 1 && new_lines.len() <= 1 {
+        return (old, new, None);
+    }
+    let min_len = old_lines.len().min(new_lines.len());
+    let mut prefix = 0;
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < min_len - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let start_line = prefix.saturating_sub(DIFF_CONTEXT_LINES);
+    let old_end_line = (old_lines.len() - suffix + DIFF_CONTEXT_LINES).min(old_lines.len());
+    let new_end_line = (new_lines.len() - suffix + DIFF_CONTEXT_LINES).min(new_lines.len());
+
+    let slice_lines = |src: &'a str, lines: &[&str], start: usize, end: usize| -> &'a str {
+        let start_byte: usize = lines[..start].iter().map(|l| l.len()).sum();
+        let end_byte: usize = start_byte + lines[start..end].iter().map(|l| l.len()).sum::<usize>();
+        &src[start_byte..end_byte]
+    };
+
+    (
+        slice_lines(old, &old_lines, start_line, old_end_line),
+        slice_lines(new, &new_lines, start_line, new_end_line),
+        (start_line > 0).then_some(start_line + 1),
+    )
+}
+
 fn tool_diff(update: &Value) -> Option<ToolDiff> {
     let diff = update
         .get("content")?
@@ -58,16 +98,24 @@ fn tool_diff(update: &Value) -> Option<ToolDiff> {
     if path.is_empty() {
         return None;
     }
+    let raw_old = diff.get("oldText").and_then(Value::as_str);
+    let raw_new = diff.get("newText").and_then(Value::as_str).unwrap_or("");
+    let (old_text, new_text, start_line) = match raw_old {
+        Some(old) => {
+            let (old_win, new_win, start_line) = trim_unchanged_diff_edges(old, raw_new);
+            (
+                Some(cap_text(old_win, DIFF_TEXT_CAP)),
+                cap_text(new_win, DIFF_TEXT_CAP),
+                start_line,
+            )
+        }
+        None => (None, cap_text(raw_new, DIFF_TEXT_CAP), None),
+    };
     Some(ToolDiff {
         path,
-        old_text: diff
-            .get("oldText")
-            .and_then(Value::as_str)
-            .map(|t| cap_text(t, DIFF_TEXT_CAP)),
-        new_text: cap_text(
-            diff.get("newText").and_then(Value::as_str).unwrap_or(""),
-            DIFF_TEXT_CAP,
-        ),
+        old_text,
+        new_text,
+        start_line,
     })
 }
 
@@ -132,9 +180,15 @@ fn arg_from_title(title: &str) -> Option<String> {
 }
 
 pub(super) fn typed_call(update: &Value) -> ToolCall {
+    typed_call_with_kind(update, None)
+}
+
+fn typed_call_with_kind(update: &Value, remembered_kind: Option<&str>) -> ToolCall {
     let kind = update
         .get("kind")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or(remembered_kind)
         .unwrap_or("other");
     let title = str_field(update, "title");
     let raw = update.get("rawInput").filter(|v| !v.is_null());
@@ -299,7 +353,15 @@ pub(super) fn typed_call(update: &Value) -> ToolCall {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn map_update(update: &Value) -> Vec<AgentEvent> {
+    map_update_with_kinds(update, &mut std::collections::HashMap::new())
+}
+
+pub(crate) fn map_update_with_kinds(
+    update: &Value,
+    tool_kinds: &mut std::collections::HashMap<String, String>,
+) -> Vec<AgentEvent> {
     let kind = update
         .get("sessionUpdate")
         .and_then(Value::as_str)
@@ -314,17 +376,37 @@ pub(crate) fn map_update(update: &Value) -> Vec<AgentEvent> {
         "user_message_chunk" => Vec::new(),
         "tool_call" => {
             let id = str_field(update, "toolCallId");
+            if !id.is_empty()
+                && let Some(tool_kind) = update
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                tool_kinds.insert(id.clone(), tool_kind.to_owned());
+            }
             let mut events = vec![AgentEvent::ToolCall {
                 id: id.clone(),
                 call: typed_call(update),
             }];
-            if let Some(resolved) = resolved_result(update, id) {
+            if let Some(resolved) = resolved_result(update, id.clone()) {
+                tool_kinds.remove(&id);
                 events.push(resolved);
             }
             events
         }
         "tool_call_update" => {
             let id = str_field(update, "toolCallId");
+            if !id.is_empty()
+                && let Some(tool_kind) = update
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                tool_kinds.insert(id.clone(), tool_kind.to_owned());
+            }
+            let remembered_kind = (!id.is_empty())
+                .then(|| tool_kinds.get(&id).map(String::as_str))
+                .flatten();
             let mut events = Vec::new();
             if update.get("kind").is_some()
                 || update.get("title").is_some()
@@ -333,10 +415,11 @@ pub(crate) fn map_update(update: &Value) -> Vec<AgentEvent> {
             {
                 events.push(AgentEvent::ToolCall {
                     id: id.clone(),
-                    call: typed_call(update),
+                    call: typed_call_with_kind(update, remembered_kind),
                 });
             }
-            if let Some(resolved) = resolved_result(update, id) {
+            if let Some(resolved) = resolved_result(update, id.clone()) {
+                tool_kinds.remove(&id);
                 events.push(resolved);
             }
             events
@@ -548,6 +631,7 @@ mod tests {
                     path: "/w/src/main.rs".into(),
                     old_text: Some("fn old() {}".into()),
                     new_text: "fn new() {}".into(),
+                    start_line: None,
                 }),
                 preview_paths: Vec::new(),
                 image_payloads: Vec::new(),
@@ -866,6 +950,133 @@ mod tests {
                 AgentEvent::ToolResult { is_error: false, .. },
             ] if name == "Agent: Viz probe"
         ));
+    }
+
+    #[test]
+    fn partial_tool_call_update_without_kind_preserves_remembered_tool_kind() {
+        let mut kinds = std::collections::HashMap::new();
+        let opened = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-exec-1",
+            "kind": "execute",
+            "title": "cargo test",
+        });
+        assert_eq!(
+            map_update_with_kinds(&opened, &mut kinds),
+            vec![AgentEvent::ToolCall {
+                id: "call-exec-1".into(),
+                call: ToolCall::Exec {
+                    command: "cargo test".into(),
+                },
+            }]
+        );
+        let partial = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-exec-1",
+            "title": "cargo test --lib",
+            "status": "in_progress",
+        });
+        assert_eq!(
+            map_update_with_kinds(&partial, &mut kinds),
+            vec![AgentEvent::ToolCall {
+                id: "call-exec-1".into(),
+                call: ToolCall::Exec {
+                    command: "cargo test --lib".into(),
+                },
+            }]
+        );
+        let completed = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-exec-1",
+            "status": "completed",
+        });
+        assert_eq!(
+            map_update_with_kinds(&completed, &mut kinds),
+            vec![AgentEvent::ToolResult {
+                id: "call-exec-1".into(),
+                is_error: false,
+                output: None,
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: None,
+            }]
+        );
+        assert!(kinds.is_empty(), "completed tool should be evicted from kind cache");
+    }
+
+    #[test]
+    fn large_file_diff_past_cap_preserves_changed_window_instead_of_truncating_to_zero() {
+        let mut prefix = String::new();
+        for i in 0..2500 {
+            prefix.push_str(&format!("// line {i:04} padding padding padding padding\n"));
+        }
+        assert!(prefix.len() > DIFF_TEXT_CAP);
+        let suffix = "// tail 1\n// tail 2\n// tail 3\n// tail 4\n// tail 5\n";
+        let old = format!("{prefix}let before = 1;\n{suffix}");
+        let new = format!("{prefix}let after = 2;\nlet extra = 3;\n{suffix}");
+
+        let update = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "edit-large-1",
+            "kind": "edit",
+            "status": "completed",
+            "content": [{
+                "type": "diff",
+                "path": "/repo/crates/engine/src/agent_accounts.rs",
+                "oldText": old,
+                "newText": new,
+            }],
+        });
+        let events = map_update(&update);
+        let Some(AgentEvent::ToolResult {
+            diff: Some(diff),
+            ..
+        }) = events.last()
+        else {
+            panic!("expected resolved diff, got {events:?}");
+        };
+        let old_win = diff.old_text.as_deref().expect("old_text present");
+        assert_eq!(diff.start_line, Some(2498));
+        assert!(old_win.len() < DIFF_TEXT_CAP);
+        assert!(diff.new_text.len() < DIFF_TEXT_CAP);
+        assert_ne!(old_win, diff.new_text);
+        assert!(old_win.contains("let before = 1;"));
+        assert!(!old_win.contains("let after = 2;"));
+        assert!(diff.new_text.contains("let after = 2;\nlet extra = 3;\n"));
+        assert!(old_win.contains("// line 2497"));
+        assert!(old_win.contains("// tail 3\n"));
+        assert!(!old_win.contains("// line 0000"));
+        assert!(!old_win.contains("// tail 5\n"));
+
+        // Pure insertion past DIFF_TEXT_CAP preserves the inserted lines, context, and start line.
+        let base = format!("{prefix}{suffix}");
+        let inserted = format!("{prefix}let brand_new = true;\n{suffix}");
+        let (ins_old, ins_new, ins_start) = trim_unchanged_diff_edges(&base, &inserted);
+        assert_eq!(ins_start, Some(2498));
+        assert_ne!(ins_old, ins_new);
+        assert!(ins_new.contains("let brand_new = true;\n"));
+        assert!(!ins_old.contains("let brand_new = true;\n"));
+
+        // Pure deletion past DIFF_TEXT_CAP preserves the deleted lines, context, and start line.
+        let (del_old, del_new, del_start) = trim_unchanged_diff_edges(&inserted, &base);
+        assert_eq!(del_start, Some(2498));
+        assert_ne!(del_old, del_new);
+        assert!(del_old.contains("let brand_new = true;\n"));
+        assert!(!del_new.contains("let brand_new = true;\n"));
+
+        // Identical large files still trim to a small identical window.
+        let (same_old, same_new, _) = trim_unchanged_diff_edges(&old, &old);
+        assert_eq!(same_old, same_new);
+        assert!(same_old.len() < 256);
+
+        // Small files (<= DIFF_TEXT_CAP) remain verbatim with start_line = None.
+        let small_old = "a\nb\nc\nd\ne\nf\ng\n";
+        let small_new = "a\nb\nc\nd\ne\nf\nh\n";
+        assert_eq!(
+            trim_unchanged_diff_edges(small_old, small_new),
+            (small_old, small_new, None)
+        );
     }
 }
 

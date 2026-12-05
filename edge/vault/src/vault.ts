@@ -159,6 +159,7 @@ export class Vault implements VaultRpc {
       const devices = devicesStub(this.env, userId);
       const verified = await devices.verifyGrant(userId, caller.orgId, {
         provider: request.provider,
+        ...(request.forceRefresh ? { subject: `${request.provider}:refresh` } : {}),
         deviceId: request.deviceId,
         ts: request.ts,
         sig: request.sig
@@ -170,7 +171,8 @@ export class Vault implements VaultRpc {
         request.deviceId,
         verified.value.parentId,
         request.repo,
-        caller.kind === "runner" ? request.inheritFrom : undefined
+        caller.kind === "runner" ? request.inheritFrom : undefined,
+        request.forceRefresh
       );
       await this.audit(userId, {
         event: grant.ok ? "grant" : "grant_denied",
