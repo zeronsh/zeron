@@ -248,6 +248,7 @@ try {
             }
         }
         Copy-Item -Path 'apps/zgx/fonts/*-OFL.txt' -Destination $licenses
+        Copy-Item -LiteralPath 'apps/zgx/licenses/merman' -Destination (Join-Path $stage 'licenses/merman') -Recurse
     }
     # Build the portable ZIP with .NET ZipFile rather than Compress-Archive:
     # Compress-Archive omits hidden files/directories, which would diverge from
