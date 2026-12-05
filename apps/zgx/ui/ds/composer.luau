@@ -1593,7 +1593,7 @@ return ui.component(function(props: Props): Node
 	local hint_w = ui.use_state(0)
 	local function focus_hint(): string?
 		local combo = if props.focus_key then props.focus_key() else ""
-		if combo == "" or has_keys:get() or read(props.expanded) == true or Draft.size(value) > 0 then
+		if combo == "" or has_keys:get() or read(props.expanded) == true or Draft.size(value) > 0 or narrow() then
 			return nil
 		end
 		return locale.s("ds.composer.focus_hint", { shortcut = ui.shortcut_text(combo) })

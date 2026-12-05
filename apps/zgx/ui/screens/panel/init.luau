@@ -72,6 +72,7 @@ type BrowserModule = {
 	title: (tab: state.Tab) -> string?,
 	icon: (tab: state.Tab) -> string?,
 	has_keyboard: (tab: state.Tab) -> boolean,
+	page_has_keyboard: (tab: state.Tab) -> boolean,
 	open_find: (tab: state.Tab) -> (),
 	focus_address: (tab: state.Tab) -> boolean,
 	close: (tab: state.Tab) -> (),
@@ -319,7 +320,7 @@ function M.address_in_browser(): boolean
 	if not tab or tab.kind ~= "browser" then
 		return false
 	end
-	if focus_in ~= k and not Browser.has_keyboard(tab) then
+	if focus_in ~= k and not Browser.page_has_keyboard(tab) then
 		return false
 	end
 	return Browser.focus_address(tab)

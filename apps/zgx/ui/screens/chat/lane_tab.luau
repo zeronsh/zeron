@@ -161,6 +161,7 @@ end
 local finders: { [string]: any } = {}
 local pickers: { [string]: State<number> } = {}
 local focusers: { [string]: State<number> } = {}
+local composing: { [State<number>]: {} } = {}
 
 function M.open_find(tab: any): boolean
 	local find = finders[tab.id]
@@ -178,7 +179,7 @@ end
 
 function M.focus_composer(tab: any): boolean
 	local focus = focusers[tab.id]
-	if not focus then
+	if not focus or not composing[focus] then
 		return false
 	end
 	focus:add(1)
@@ -272,6 +273,13 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 			notice:set({ tone = tone, text = locale.s(key), dismissable = true })
 		end,
 	}
+	local made = {}
+	composing[focus] = made
+	ui.on_cleanup(function()
+		if composing[focus] == made then
+			composing[focus] = nil
+		end
+	end)
 	local tray = ui.state(`chat_split_tray_{chat}`, nil :: any)
 	local session = view.session
 	local machine = CloudTray.bind {
