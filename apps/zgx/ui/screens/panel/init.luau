@@ -189,7 +189,11 @@ local function toggle_kind(kind: state.Kind): boolean
 	local s = state.of(k)
 	local active = if s.active then state.find(k, s.active) else nil
 	if panel_open() and active and active.kind == kind then
-		set_panel(false)
+		if is_shown == nil or is_shown() then
+			set_panel(false)
+		else
+			set_panel(true)
+		end
 		return true
 	end
 	local first: string? = nil
@@ -216,6 +220,9 @@ local function show_kind(kind: state.Kind): boolean
 	local s = state.of(k)
 	local active = if s.active then state.find(k, s.active) else nil
 	if panel_open() and active and active.kind == kind then
+		if is_shown and not is_shown() then
+			set_panel(true)
+		end
 		return true
 	end
 	return toggle_kind(kind)
@@ -243,8 +250,15 @@ function M.toggle_terminal(): boolean
 	return toggle_kind("terminal")
 end
 
+local function visible_key(): string?
+	if is_shown and not is_shown() then
+		return nil
+	end
+	return if shown_key then shown_key() else nil
+end
+
 function M.step_tab(by: number): boolean
-	local k = if shown_key then shown_key() else nil
+	local k = visible_key()
 	if not k or (focus_in ~= k and not terminal_focused(k)) then
 		return false
 	end
@@ -265,7 +279,7 @@ function M.step_tab(by: number): boolean
 end
 
 function M.find_in_browser(): boolean
-	local k = if shown_key then shown_key() else nil
+	local k = visible_key()
 	if not k or not Browser then
 		return false
 	end
@@ -282,7 +296,7 @@ function M.find_in_browser(): boolean
 end
 
 function M.find_in_lane(): boolean
-	local k = if shown_key then shown_key() else nil
+	local k = visible_key()
 	if not k or not Lanes or focus_in ~= k then
 		return false
 	end
@@ -295,7 +309,7 @@ function M.find_in_lane(): boolean
 end
 
 function M.model_in_lane(): boolean
-	local k = if shown_key then shown_key() else nil
+	local k = visible_key()
 	if not k or not Lanes or focus_in ~= k then
 		return false
 	end
@@ -308,9 +322,9 @@ function M.model_in_lane(): boolean
 end
 
 function M.close_active_tab(): boolean
-	local k = if shown_key then shown_key() else nil
+	local k = visible_key()
 	local close_tab = closer
-	if not k or not close_tab or (is_shown and not is_shown()) then
+	if not k or not close_tab then
 		return false
 	end
 	local active = state.of(k).active
@@ -322,7 +336,7 @@ function M.close_active_tab(): boolean
 end
 
 function M.close_focused_tab(): boolean
-	local k = if shown_key then shown_key() else nil
+	local k = visible_key()
 	if not k or (focus_in ~= k and not terminal_focused(k)) then
 		return false
 	end
@@ -1088,6 +1102,9 @@ M.Panel = ui.component(function(props: Props): Node
 			key = k,
 			session = sid,
 			showing = visible,
+			keys_on = function(): boolean
+				return visible() and (props.visible == nil or props.visible())
+			end,
 			above = BAND_H + CARD_EDGE,
 			open_kind = function(kind: string)
 				open_kind(kind :: state.Kind)
