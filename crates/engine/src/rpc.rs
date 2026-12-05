@@ -771,8 +771,6 @@ enum MutateParams {
         #[serde(default)]
         until: Option<i64>,
     },
-    /// The chat's own "Compact when idle": on, off, or (absent) as the
-    /// host's setting says. Synced.
     #[serde(rename_all = "camelCase")]
     SetChatCompactIdle {
         chat_id: String,

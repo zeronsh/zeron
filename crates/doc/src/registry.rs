@@ -1540,10 +1540,8 @@ impl RegistryDoc {
         Ok(true)
     }
 
-    /// The chat's own choice on compacting it when idle (before its prompt
-    /// cache expires): `None` follows the device's setting. A row field of
-    /// its own (`compactIdle`), last write wins; readers that don't know it
-    /// ignore it. `false` when no such row.
+    /// The chat's own choice on compacting it when idle: `None` follows the
+    /// device's setting. `false` when no such row.
     pub fn set_chat_compact_idle(
         &mut self,
         chat_id: &str,

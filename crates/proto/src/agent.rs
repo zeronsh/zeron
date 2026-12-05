@@ -1345,10 +1345,9 @@ mod tests {
 pub struct ContextUsage {
     pub tokens: Option<u64>,
     pub window: Option<u64>,
-    /// When the provider's prompt cache over this context expires (Unix ms),
-    /// as the host last measured it (from the last request's start and its
-    /// cache lifetime). Absent: not known (another agent, an older host).
-    /// The next message after it resends the whole context uncached.
+    /// When the provider's prompt cache over this context expires (Unix ms);
+    /// absent when not known. The next message after it resends the whole
+    /// context uncached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_expires_at: Option<i64>,
 }

@@ -253,12 +253,8 @@ pub enum MessagePart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_harness: Option<String>,
     },
-    /// The agent compacted its context here: one divider across the
-    /// transcript, the same whether the person sent `/compact`, Zeron did
-    /// (an idle chat, before its prompt cache expired) or the agent did on
-    /// its own. Running while `post_tokens` is absent. `summary` is what the
-    /// agent carries on from (shown when the divider is opened). Old builds'
-    /// unknown-kind fallback yields an invisible empty text part.
+    /// The agent compacted its context here. Running while `post_tokens` is
+    /// absent. `summary` is what the agent carries on from.
     #[serde(rename_all = "camelCase")]
     Compaction {
         id: String,

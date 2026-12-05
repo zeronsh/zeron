@@ -519,7 +519,7 @@ struct LetGo {
     built: HashMap<Rc<str>, Built>,
     built_model: Option<Option<String>>,
     context: Option<f64>,
-    context_usage: (Option<f64>, Option<f64>, Option<f64>),
+    context_usage: ContextUsage,
 }
 
 const LET_GO_KEPT: std::time::Duration = std::time::Duration::from_secs(600);
@@ -862,6 +862,13 @@ impl Open {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct ContextUsage {
+    tokens: Option<f64>,
+    window: Option<f64>,
+    cache_expires: Option<f64>,
+}
+
 #[derive(Default)]
 struct Open {
     id: String,
@@ -869,7 +876,7 @@ struct Open {
     older_todo: Option<(usize, Json)>,
     heard: bool,
     context: Option<f64>,
-    context_usage: (Option<f64>, Option<f64>, Option<f64>),
+    context_usage: ContextUsage,
     queue: Vec<Json>,
     waiting: Vec<Json>,
     session_seen: Json,
@@ -2208,7 +2215,7 @@ impl View {
             if let Some(usage) = frame.get("contextUsage").filter(|u| !u.is_null()) {
                 let (tokens, window) = (usage["tokens"].as_f64(), usage["window"].as_f64());
                 open.context = tokens.zip(window).filter(|(_, w)| *w > 0.).map(|(t, w)| (t / w).min(1.));
-                open.context_usage = (tokens, window, usage["cacheExpiresAt"].as_f64());
+                open.context_usage = ContextUsage { tokens, window, cache_expires: usage["cacheExpiresAt"].as_f64() };
             }
             let mut waiting = false;
             if open.has_whole && frame["since"].as_bool() == Some(true) {
@@ -5919,9 +5926,9 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
         ("running", Value::Bool(live)),
         ("steers", Value::Bool(chats.steers(harness))),
         ("context", open.context.map(Value::Num).unwrap_or(Value::Nil)),
-        ("context_tokens", open.context_usage.0.map(Value::Num).unwrap_or(Value::Nil)),
-        ("context_window", open.context_usage.1.map(Value::Num).unwrap_or(Value::Nil)),
-        ("cache_expires", open.context_usage.2.map(Value::Num).unwrap_or(Value::Nil)),
+        ("context_tokens", open.context_usage.tokens.map(Value::Num).unwrap_or(Value::Nil)),
+        ("context_window", open.context_usage.window.map(Value::Num).unwrap_or(Value::Nil)),
+        ("cache_expires", open.context_usage.cache_expires.map(Value::Num).unwrap_or(Value::Nil)),
         ("child", Value::Bool(chat["parentChatId"].is_string())),
         ("ask", ask),
         ("queue", Value::List(queue.into())),

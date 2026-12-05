@@ -117,7 +117,7 @@ struct RunHandle {
     redeliver_on_stop: Arc<std::sync::atomic::AtomicBool>,
     redeliver: Arc<Mutex<Vec<RoutedSteer>>>,
     started: Arc<std::sync::atomic::AtomicBool>,
-    compacting: Arc<std::sync::atomic::AtomicU8>,
+    compacting: Arc<CompactingCell>,
     cancel: watch::Sender<bool>,
     engine_tx: mpsc::UnboundedSender<AgentEvent>,
     pending_inputs: PendingInputs,
@@ -339,9 +339,50 @@ struct HeldEnd {
 
 pub const AGENT_IDLE_STOP: std::time::Duration = std::time::Duration::from_secs(120);
 
-const NOT_COMPACTING: u8 = 0;
-const AGENT_COMPACTING: u8 = 1;
-const ENGINE_IDLE_COMPACTING: u8 = 2;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Compacting {
+    Not,
+    Agent,
+    EngineIdle,
+}
+
+struct CompactingCell(std::sync::atomic::AtomicU8);
+
+impl CompactingCell {
+    fn new(state: Compacting) -> Self {
+        Self(std::sync::atomic::AtomicU8::new(state as u8))
+    }
+
+    fn decode(raw: u8) -> Compacting {
+        match raw {
+            1 => Compacting::Agent,
+            2 => Compacting::EngineIdle,
+            _ => Compacting::Not,
+        }
+    }
+
+    fn get(&self) -> Compacting {
+        Self::decode(self.0.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn set(&self, state: Compacting) {
+        self.0.store(state as u8, std::sync::atomic::Ordering::Release);
+    }
+
+    fn agent_started(&self) {
+        let _ = self.0.compare_exchange(
+            Compacting::Not as u8,
+            Compacting::Agent as u8,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+    }
+
+    fn take(&self) -> Compacting {
+        Self::decode(self.0.swap(Compacting::Not as u8, std::sync::atomic::Ordering::AcqRel))
+    }
+}
 
 const SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
@@ -1062,7 +1103,7 @@ impl SessionsEngine {
         }
         if lock(&self.inner.runs)
             .get(chat_id)
-            .is_some_and(|h| h.compacting.load(std::sync::atomic::Ordering::Acquire) != NOT_COMPACTING)
+            .is_some_and(|h| h.compacting.get() != Compacting::Not)
         {
             return true;
         }
@@ -1413,7 +1454,7 @@ impl SessionsEngine {
                     if idle_compaction
                         && let Some(h) = lock(&self.inner.runs).get(chat_id).filter(|h| h.run_id == run_id)
                     {
-                        h.compacting.store(ENGINE_IDLE_COMPACTING, std::sync::atomic::Ordering::Release);
+                        h.compacting.set(Compacting::EngineIdle);
                     }
                     self.set_status(chat_id, SessionStatus::Working, false);
                     if !idle_compaction {
@@ -1543,12 +1584,12 @@ impl SessionsEngine {
         let turn = TurnControl::default();
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let compacts_now = !idle_compaction && !idle && compacts_at_once(&request.prompt, harness_id);
-        let compacting = Arc::new(std::sync::atomic::AtomicU8::new(if idle_compaction {
-            ENGINE_IDLE_COMPACTING
+        let compacting = Arc::new(CompactingCell::new(if idle_compaction {
+            Compacting::EngineIdle
         } else if compacts_now {
-            AGENT_COMPACTING
+            Compacting::Agent
         } else {
-            NOT_COMPACTING
+            Compacting::Not
         }));
         let fork_history_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (voice_handle, realtime, _voice_events) = zeron_harness::codex::realtime::channel();
@@ -7704,12 +7745,7 @@ async fn drive_run(
             } => {
                 inner.cache_request_started(&chat_id);
                 if let Some(h) = lock(&inner.runs).get(&chat_id).filter(|h| h.run_id == run_id) {
-                    let _ = h.compacting.compare_exchange(
-                        NOT_COMPACTING,
-                        AGENT_COMPACTING,
-                        std::sync::atomic::Ordering::AcqRel,
-                        std::sync::atomic::Ordering::Acquire,
-                    );
+                    h.compacting.agent_started();
                 }
                 AgentEvent::Compaction {
                     pre_tokens: pre_tokens.or_else(|| doc.context_usage().and_then(|u| u.tokens)),
@@ -8060,10 +8096,8 @@ async fn drive_run(
             let compacted = lock(&inner.runs)
                 .get(&chat_id)
                 .filter(|h| h.run_id == run_id)
-                .map_or(NOT_COMPACTING, |h| {
-                    h.compacting.swap(NOT_COMPACTING, std::sync::atomic::Ordering::AcqRel)
-                });
-            let compaction_turn = compacted != NOT_COMPACTING
+                .map_or(Compacting::Not, |h| h.compacting.take());
+            let compaction_turn = compacted != Compacting::Not
                 || folded.iter().any(|p| matches!(p, MessagePart::Compaction { .. }));
             if turn_was_active {
                 idle_turn_ended(&inner, &chat_id, harness_id, compaction_turn, &doc);
@@ -8072,7 +8106,7 @@ async fn drive_run(
                 && !interrupted
                 && turn_was_active
                 && !pending_steer
-                && compacted != ENGINE_IDLE_COMPACTING
+                && compacted != Compacting::EngineIdle
                 && !inner.continues_with_sent_message(&chat_id))
             .then(|| entry_id.clone());
             if (*status == DoneStatus::Completed || stopped_in_place)
@@ -9744,6 +9778,36 @@ mod tests {
         rig.core.sessions.shutdown().await;
     }
 
+    async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if holds() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("never happened: {what}");
+    }
+
+    fn compactions_of(core: &crate::EngineCore, chat: &str) -> Vec<(Option<u64>, Option<u64>)> {
+        core.doc_host
+            .open(chat)
+            .unwrap()
+            .doc()
+            .read_entries()
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|e| e.parts.iter())
+            .filter_map(|p| match p {
+                MessagePart::Compaction {
+                    pre_tokens,
+                    post_tokens,
+                    ..
+                } => Some((*pre_tokens, *post_tokens)),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[tokio::test]
     async fn a_compact_sent_shows_its_divider_before_the_agent_speaks() {
         let chat = "chat-compact-at-once";
@@ -9763,25 +9827,6 @@ mod tests {
             None,
         )
         .unwrap();
-        let compactions = || -> Vec<(Option<u64>, Option<u64>)> {
-            core.doc_host
-                .open(chat)
-                .unwrap()
-                .doc()
-                .read_entries()
-                .unwrap_or_default()
-                .iter()
-                .flat_map(|e| e.parts.iter())
-                .filter_map(|p| match p {
-                    MessagePart::Compaction {
-                        pre_tokens,
-                        post_tokens,
-                        ..
-                    } => Some((*pre_tokens, *post_tokens)),
-                    _ => None,
-                })
-                .collect()
-        };
         core.sessions
             .dispatch(
                 chat,
@@ -9794,8 +9839,7 @@ mod tests {
             )
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        assert_eq!(compactions(), [(None, None)], "a running divider at once");
+        until("a running divider", || compactions_of(&core, chat) == [(None, None)]).await;
         assert!(core.sessions.defers_to_turn_end(chat, None));
 
         feed.send(started()).unwrap();
@@ -9821,9 +9865,8 @@ mod tests {
         })
         .unwrap();
         feed.send(done(DoneStatus::Completed)).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert_eq!(compactions(), [(Some(250_000), Some(20_000))], "one divider");
-        assert!(!core.sessions.defers_to_turn_end(chat, None));
+        until("the turn's end", || !core.sessions.defers_to_turn_end(chat, None)).await;
+        assert_eq!(compactions_of(&core, chat), [(Some(250_000), Some(20_000))], "one divider");
         assert_eq!(core.sessions.idle_compaction_armed_at(chat), None);
         core.sessions.shutdown().await;
     }
@@ -9831,7 +9874,6 @@ mod tests {
     #[tokio::test]
     async fn a_message_sent_while_the_context_compacts_waits_for_it() {
         let rig = wake_rig("chat-compact-queue", false).await;
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(
             !rig.core.sessions.defers_to_turn_end(rig.chat, None),
             "this agent takes a word mid-turn"
@@ -9843,8 +9885,10 @@ mod tests {
                 summary: None,
             })
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        assert!(rig.core.sessions.defers_to_turn_end(rig.chat, None));
+        until("the compaction holds messages", || {
+            rig.core.sessions.defers_to_turn_end(rig.chat, None)
+        })
+        .await;
         rig.feed
             .send(AgentEvent::Compaction {
                 pre_tokens: Some(250_000),
@@ -9852,7 +9896,10 @@ mod tests {
                 summary: None,
             })
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        until("the compaction's end", || {
+            compactions_of(&rig.core, rig.chat) == [(Some(250_000), Some(20_000))]
+        })
+        .await;
         assert!(
             rig.core.sessions.defers_to_turn_end(rig.chat, None),
             "its turn hasn't ended"
@@ -9871,7 +9918,6 @@ mod tests {
         );
         rig.core.sessions.shutdown().await;
     }
-
 
     #[tokio::test]
     async fn work_ending_with_no_wake_turn_marks_the_held_end_after_its_grace() {
