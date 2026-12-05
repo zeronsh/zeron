@@ -516,7 +516,7 @@ local StageView = ui.component(function(st: Stage): Node
 				pic_y = view.cy - nat.h * view.s / 2,
 			}
 		end
-		return { under = under, s = view.s, cx = view.cx, cy = view.cy, fitted = view.fitted, laid = laid:peek(), w = nat and nat.w, h = nat and nat.h, win_w = size.width, win_h = size.height, fit = fit_scale(), morphing = st.morphing:peek(), alpha = st.alpha:peek(), lift = st.lift:peek() }
+		return { under = under, s = view.s, cx = view.cx, cy = view.cy, fitted = view.fitted, laid = laid:peek(), w = nat and nat.w, h = nat and nat.h, win_w = size.width, win_h = size.height, fit = fit_scale(), morphing = st.morphing:peek(), alpha = st.alpha:peek(), lift = st.lift:peek(), leaving = st.leaving:peek() }
 	end
 	local broken = ui.use_state({} :: { [string]: boolean })
 	local function gone(): boolean
@@ -1558,17 +1558,20 @@ local HostBody = ui.component(function(): Node
 		local rect, radius = thumb(s)
 		local snappy = Motion.SNAPPY
 		local function done()
+			local again = OPEN:peek()
 			ui.batch(function()
 				LIFTED:set(nil)
 			end)
 			up:set(false)
-			local back = back_to
-			back_to = nil
-			local el = if s then thumbs[key_of(s.group, s.index, s.items) or ""] else nil
-			if back and back.mounted then
-				back:focus({ scroll = false })
-			elseif el and el.mounted then
-				el:focus({ scroll = false })
+			if not again then
+				local back = back_to
+				back_to = nil
+				local el = if s then thumbs[key_of(s.group, s.index, s.items) or ""] else nil
+				if back and back.mounted then
+					back:focus({ scroll = false })
+				elseif el and el.mounted then
+					el:focus({ scroll = false })
+				end
 			end
 			HARBOR:set(nil)
 			ui.batch(function()
@@ -1576,6 +1579,14 @@ local HostBody = ui.component(function(): Node
 				morphing:set(false)
 				snap:set("")
 			end)
+			if again then
+				OPEN:set(nil)
+				ui.after(0, function()
+					if OPEN:peek() == nil then
+						OPEN:set(again)
+					end
+				end)
+			end
 		end
 		prepare_gen += 1
 		local vector = s ~= nil and is_vector(s)
@@ -1619,9 +1630,12 @@ local HostBody = ui.component(function(): Node
 				shown:set(want)
 				up:set(true)
 			end)
-		elseif want and have and leaving:peek() and want.index == have.index then
-			shown:set(want)
-			arrive(true)
+		elseif want and have and leaving:peek() then
+			local a, b = want.items[want.index], have.items[have.index]
+			if want.index == have.index and a and b and a.src == b.src then
+				shown:set(want)
+				arrive(true)
+			end
 		elseif want and have then
 			ui.batch(function()
 				shown:set(want)
