@@ -1,3 +1,5 @@
+
+use zgx_script::Slice;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};

@@ -199,7 +199,8 @@ struct Built {
     row: Option<Value>,
     subagents: Option<Rc<[Value]>>,
     folded: usize,
-    aside: Option<Rc<Aside>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    aside: Option<Rc<dyn std::any::Any>>,
 }
 
 struct Aside {
@@ -364,12 +365,77 @@ pub(crate) fn reply_run_of(arg: &Value) -> Value {
     aside_of(&text_field(arg, "id"))
         .and_then(|aside| {
             let holds = |b: &Value| matches!(b.field("id"), Some(Value::Str(s)) if *s == block);
-            aside.runs.iter().find(|(_, blocks)| blocks.iter().any(holds)).map(|(k, _)| Value::Str(k.clone()))
+            aside.runs.iter().find(|(_, blocks)| blocks.iter().any(holds)).map(|(k, _)| Value::Str(k.clone().into()))
         })
         .unwrap_or(Value::Nil)
 }
 
+fn reply_module_path() -> Option<std::path::PathBuf> {
+    if let Some(path) = crate::dev::switch("ZERON_ZGX_REPLY_MODULE") {
+        let path = std::path::PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+    let bundle = crate::bundle()?;
+    bundle.modules.iter().find(|(name, _)| name == "reply").map(|(_, library)| library.clone())
+}
+
+#[derive(Clone)]
+struct ReplyModule {
+    set_aside: zgx_script::RegisteredFunction,
+    release: zgx_script::RegisteredAction,
+}
+
+struct ModuleHold {
+    hold: Value,
+    release: zgx_script::RegisteredAction,
+}
+impl Drop for ModuleHold {
+    fn drop(&mut self) {
+        if let Err(error) = (self.release)(std::mem::take(&mut self.hold)) {
+            eprintln!("zeron-zgx: {error}");
+        }
+    }
+}
+
+impl ReplyModule {
+    fn set_aside(&self, row: Value) -> (Value, Option<ModuleHold>) {
+        let answer = match (self.set_aside)(row.clone()) {
+            Ok(answer) => answer,
+            Err(error) => {
+                eprintln!("zeron-zgx: {error}");
+                return (row, None);
+            }
+        };
+        match (answer.field("row"), answer.field("hold")) {
+            (Some(kept), Some(hold)) => {
+                (kept.clone(), Some(ModuleHold { hold: hold.clone(), release: self.release.clone() }))
+            }
+            _ => (row, None),
+        }
+    }
+}
+
+thread_local! {
+    static REPLY_MODULE: RefCell<Option<ReplyModule>> = const { RefCell::new(None) };
+}
+
 pub(crate) fn reply_functions(host: &ScriptHost) {
+    if let Some(path) = reply_module_path() {
+        // SAFETY: The app's own module (modules/reply), at a path the
+        // person running this build named.
+        match unsafe { host.load_module(&path) } {
+            Ok(()) => {
+                let function = |name| host.registered_function(name).expect("the reply module's function");
+                let module = ReplyModule {
+                    set_aside: function("chat.reply_set_aside"),
+                    release: host.registered_action("chat.reply_release").expect("the reply module's action"),
+                };
+                REPLY_MODULE.set(Some(module));
+                return;
+            }
+            Err(error) => eprintln!("zeron-zgx: the reply module didn't load ({error}); using the app's own"),
+        }
+    }
     host.function("chat.reply_run", |arg| reply_run(&arg));
     host.function("chat.reply_blocks", |id| reply_blocks(&id));
     host.function("chat.reply_run_of", |arg| reply_run_of(&arg));
@@ -379,7 +445,33 @@ pub(crate) fn reply_functions(host: &ScriptHost) {
 pub(crate) fn built_as_shown(entry: &Json, model: Option<&str>) -> (Option<Value>, Option<Rc<dyn std::any::Any>>) {
     let context = Rc::new(RowContext { doc: "doc".into(), device: None, model: model.map(Into::into) });
     let built = built_for(entry, &context, false);
-    (built.row, built.aside.map(|aside| aside as Rc<dyn std::any::Any>))
+    (built.row, built.aside)
+}
+
+/// `entry`'s row built whole, nothing set aside, and the setting aside as a
+/// view does it (the reply module's where one is loaded, else `set_aside`),
+/// apart: what `reply_module_costs` times.
+#[cfg(test)]
+pub(crate) fn built_unset(entry: &Json, model: Option<&str>) -> Option<Value> {
+    built_entry(entry, "doc", None, model)
+}
+/// Whether this thread's host loaded the reply module.
+#[cfg(test)]
+pub(crate) fn reply_by_module() -> bool {
+    REPLY_MODULE.with_borrow(Option::is_some)
+}
+#[cfg(test)]
+pub(crate) fn set_aside_as_shown(row: Value) -> (Value, Option<Rc<dyn std::any::Any>>, bool) {
+    match REPLY_MODULE.with_borrow(Clone::clone) {
+        Some(module) => {
+            let (row, hold) = module.set_aside(row);
+            (row, hold.map(|hold| Rc::new(hold) as Rc<dyn std::any::Any>), true)
+        }
+        None => {
+            let (row, aside) = set_aside(row);
+            (row, aside.map(|aside| aside as Rc<dyn std::any::Any>), false)
+        }
+    }
 }
 
 fn built_for(entry: &Json, context: &Rc<RowContext>, fold: bool) -> Built {
@@ -387,10 +479,16 @@ fn built_for(entry: &Json, context: &Rc<RowContext>, fold: bool) -> Built {
     let row = built_entry(entry, doc, device.as_deref(), model.as_deref());
     let subagents = row.as_ref().and_then(subagents_in);
     let (row, aside) = match row {
-        Some(row) if !fold => {
-            let (row, aside) = set_aside(row);
-            (Some(row), aside)
-        }
+        Some(row) if !fold => match REPLY_MODULE.with_borrow(Clone::clone) {
+            Some(module) => {
+                let (row, hold) = module.set_aside(row);
+                (Some(row), hold.map(|hold| Rc::new(hold) as Rc<dyn std::any::Any>))
+            }
+            None => {
+                let (row, aside) = set_aside(row);
+                (Some(row), aside.map(|aside| aside as Rc<dyn std::any::Any>))
+            }
+        },
         row => (row, None),
     };
     let mut folded = 0;
@@ -4392,11 +4490,11 @@ fn share_parts(value: &mut Value, seen: &mut Seen) {
                 }
             }
             let Some(Value::Str(id)) = value.field("id").cloned() else { return };
-            match seen.records.get(&id) {
+            match seen.records.get(&*id) {
                 Some(known) if *known == *value => *value = known.clone(),
                 Some(_) => {}
                 None => {
-                    seen.records.insert(id, value.clone());
+                    seen.records.insert(id.into(), value.clone());
                 }
             }
         }

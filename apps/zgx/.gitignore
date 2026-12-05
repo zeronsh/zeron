@@ -3,3 +3,4 @@ ui/.zgx/
 **/.zgx/
 **/locales/.lock
 /tools/i18n-work/
+/modules/*/target

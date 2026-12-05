@@ -1,3 +1,5 @@
+
+use zgx_script::Field;
 use serde_json::{Value as Json, json};
 use zgx_script::{ScriptHost, Value};
 

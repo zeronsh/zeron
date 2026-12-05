@@ -1,4 +1,35 @@
 #!/usr/bin/env bash
+# Linux packaging: build the release binary and produce
+#   target/package/zeron-<version>-linux-<arch>.tar.gz
+# containing the binaries (the app and its background engine), the .desktop
+# entry, and the icon, plus an install.sh
+# that installs them into the self-updating ~/.zeron/app layout and links
+# ~/.local (XDG) paths to it.
+#
+# Usage: scripts/package-linux.sh
+# Env:   PROFILE=debug for a fast unoptimized package (CI smoke); default release.
+#
+# The zgx app (release.yml's stable, zgx-beta.yml's beta), with both of these
+# set: the zgx interface (apps/zgx, its `beta` feature) as `zeron`, its
+# scripts beside it, and the `zeron-engine` it's given, built from the same
+# commit:
+#   ZGX_VERSION=<workspace version>, or <workspace version>-beta.<n>, or
+#     <workspace version>-dev.<n> for a staging edge's Cloud machines: a
+#     stable-channel build they take from its `releases/` (a beta build
+#     moves an install onto the beta channel, `releases/beta/`)
+#   ZGX_ENGINE=<a zeron-engine binary, or a release's linux tarball>
+# The engine must be built with LUAU_CXXFLAGS=-DNDEBUG (checked below), which
+# a stable release from before that isn't.
+# Without them: the old app (apps/zeron), kept for a release that has to go
+# back to it.
+#
+# With ZGX_BUNDLE=1 as well (zgx's runtime work; production doesn't use it
+# yet), the app as zgx's runtime and a bundle: its binary built only when its
+# Rust changed (cached by a hash of every tracked file but its scripts,
+# builtin plugins and modules, in $ZGX_CACHE/runtimes), built without its
+# version, which the bundle's manifest carries; its interface as source and
+# its native modules, from zgx's cache or built, by `zgx build --ui source`
+# ($ZGX, the zgx tool, else `zgx` on PATH).
 
 set -euo pipefail
 
@@ -31,11 +62,34 @@ if [[ -n "$ZGX_VERSION" ]]; then
   [[ -x "$ENGINE_BIN" ]] || { echo "no zeron-engine in $ZGX_ENGINE" >&2; exit 1; }
   LC_ALL=C grep -aq "Multi-device controller for coding agents" "$ENGINE_BIN" ||
     { echo "the engine predates the shared command line" >&2; exit 1; }
-  (cd "$ROOT/apps/zgx" && ZERON_BETA_VERSION="$ZGX_VERSION" cargo build --release --locked --features beta \
-    --manifest-path "$ROOT/apps/zgx/Cargo.toml" --target-dir "$ROOT/apps/zgx/target")
-  BIN="$ROOT/apps/zgx/target/release/zeron-zgx"
-  [[ "$("$BIN" --version)" == "zeron $ZGX_VERSION" ]] ||
-    { echo "$BIN isn't the $ZGX_VERSION app (it says '$("$BIN" --version)')" >&2; exit 1; }
+  # A workspace of its own (its own lock, patches). Built from its folder:
+  # cargo reads .cargo/config.toml by where it runs, not by the manifest, and
+  # the build's flags are there (Luau's NDEBUG), as scripts/package-zgx-macos.sh.
+  if [[ -n "${ZGX_BUNDLE:-}" ]]; then
+    # The runtime: Zeron's binary, by a key of everything it's built from.
+    ZGX_CACHE="${ZGX_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/zgx}"
+    started=$(date +%s.%N)
+    key=$(python3 "$ROOT/scripts/zgx-runtime-key.py" "$ROOT" "release beta")
+    cached="$ZGX_CACHE/runtimes/zeron-zgx/$key/zeron-zgx"
+    if [[ -x "$cached" ]]; then
+      echo "runtime: unchanged ($key), keyed in $(echo "$(date +%s.%N) - $started" | bc) s"
+    else
+      echo "runtime: building ($key)"
+      (cd "$ROOT/apps/zgx" && cargo build --release --locked --features beta \
+        --manifest-path "$ROOT/apps/zgx/Cargo.toml" --target-dir "$ROOT/apps/zgx/target")
+      mkdir -p "$(dirname "$cached")"
+      cp "$ROOT/apps/zgx/target/release/zeron-zgx" "$cached.$$" && mv "$cached.$$" "$cached"
+    fi
+    BIN="$cached"
+  else
+    (cd "$ROOT/apps/zgx" && ZERON_BETA_VERSION="$ZGX_VERSION" cargo build --release --locked --features beta \
+      --manifest-path "$ROOT/apps/zgx/Cargo.toml" --target-dir "$ROOT/apps/zgx/target")
+    BIN="$ROOT/apps/zgx/target/release/zeron-zgx"
+    [[ "$("$BIN" --version)" == "zeron $ZGX_VERSION" ]] ||
+      { echo "$BIN isn't the $ZGX_VERSION app (it says '$("$BIN" --version)')" >&2; exit 1; }
+  fi
+  # Luau without its asserts (a fifth of script time): zgx-script compiles its
+  # warning about them in only when they're on (cfg luau_asserts).
   if LC_ALL=C grep -aq "Luau was built with its asserts" "$BIN"; then
     echo "$BIN was built with Luau's asserts: LUAU_CXXFLAGS=-DNDEBUG (apps/zgx/.cargo/config.toml) didn't reach it" >&2
     exit 1
@@ -71,10 +125,30 @@ install -m 644 "$ROOT/dist/zeron.png" "$STAGE/zeron.png"
 install -m 644 "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$STAGE/"
 mkdir -p "$STAGE/licenses/fonts"
 cp "$ROOT/assets/fonts/licenses/"* "$STAGE/licenses/fonts/"
-cp "$ROOT/crates/voice/NOTICE.md" "$STAGE/licenses/speech-models.txt"
-if [[ -n "$ZGX_VERSION" ]]; then
+cp "$ROOT/crates/voice/NOTICE.md" "$STAGE/licenses/parakeet-v3.txt"
+if [[ -n "$ZGX_VERSION" && -n "${ZGX_BUNDLE:-}" ]]; then
+  # The scripts as `zgx build` writes them: the folder as shipped below,
+  # with a zgx.json of its own (apps/zgx/ui/zgx.json's windows, and the app's
+  # id, version and modules).
+  APP="$OUT_DIR/.app"
+  rm -rf "$APP" "$OUT_DIR/.bundle"
   rsync -a --exclude '.zgx/' --exclude '/tests/' --exclude '.lock' --exclude '.DS_Store' \
+    "$ROOT/apps/zgx/ui/" "$APP/"
+  python3 "$ROOT/scripts/zgx-app-json.py" "$ROOT/apps/zgx/ui/zgx.json" "$ZGX_VERSION" \
+    reply="$ROOT/apps/zgx/modules/reply" "$APP/zgx.json"
+  "${ZGX:-zgx}" build --ui source --out "$OUT_DIR/.bundle" --version "$ZGX_VERSION" "$APP"
+  cp -r "$OUT_DIR/.bundle/manifest.json" "$OUT_DIR/.bundle/ui" "$OUT_DIR/.bundle/modules" "$STAGE/"
+  rm -rf "$APP" "$OUT_DIR/.bundle"
+  [[ "$("$STAGE/zeron" --version)" == "zeron $ZGX_VERSION" ]] ||
+    { echo "$STAGE/zeron isn't the $ZGX_VERSION app (it says '$("$STAGE/zeron" --version)')" >&2; exit 1; }
+fi
+if [[ -n "$ZGX_VERSION" ]]; then
+  # The scripts and Zeron's own plugins, as scripts/package-zgx-macos.sh: read
+  # beside the binary. Not zgx's generated types or the tests.
+  [[ -n "${ZGX_BUNDLE:-}" ]] || rsync -a --exclude '.zgx/' --exclude '/tests/' --exclude '.lock' --exclude '.DS_Store' \
     "$ROOT/apps/zgx/ui/" "$STAGE/ui/"
+  # What ships says every window the interface's zgx.json does.
+  python3 "$ROOT/scripts/check-packaged-zgx-json.py" "$ROOT/apps/zgx/ui/zgx.json" "$STAGE/ui/zgx.json"
   rsync -a --exclude '.zgx/' --exclude '.DS_Store' \
     "$ROOT/apps/zgx/plugins-builtin/" "$STAGE/plugins-builtin/"
   for dir in "$STAGE/plugins-builtin/"*/; do
@@ -82,6 +156,11 @@ if [[ -n "$ZGX_VERSION" ]]; then
   done
   cp "$ROOT/apps/zgx/fonts/"*-OFL.txt "$STAGE/licenses/fonts/"
   rm -rf "$OUT_DIR/.stable"
+  # And the runtime's package opens its first window, from its checked files
+  # (ZGX_CHECK_OPENS=0: not here, where there is no Xvfb).
+  if [[ -n "${ZGX_BUNDLE:-}" && "${ZGX_CHECK_OPENS:-1}" != 0 ]]; then
+    python3 "$ROOT/scripts/check-packaged-opens.py" "$STAGE"
+  fi
 fi
 
 cat >"$STAGE/install.sh" <<'INSTALL'

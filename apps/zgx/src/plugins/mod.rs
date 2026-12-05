@@ -619,6 +619,12 @@ pub(crate) async fn lay_down(
 pub fn prepare_live() -> PathBuf {
     let fallback = crate::ui_dir().join("app.luau");
     let Some(root) = templates_root() else { return fallback };
+    if crate::checked_ui().is_some() {
+        if live::active(&root) != live::BUILTIN {
+            eprintln!("zeron-zgx: templates don't run from a bundle yet; Zeron's own interface runs");
+        }
+        return fallback;
+    }
     let _ = std::fs::remove_dir_all(root.join(".loaded"));
     live::clear_snapshots(&root);
     preview::read_at_launch();

@@ -12,7 +12,9 @@ use zgx_script::{ScriptHost, Shared, Value};
 
 use crate::engine::{self, rpc::Watch};
 
-pub const APP_VERSION: &str = env!("ZERON_APP_VERSION");
+pub fn app_version() -> &'static str {
+    crate::bundle().map_or(env!("ZERON_APP_VERSION"), |bundle| bundle.version.as_str())
+}
 
 #[derive(Default)]
 struct About {
@@ -79,10 +81,10 @@ impl Desktop {
             return None;
         }
         let data_dir = engine::data_dir()?;
-        zeron_update::set_app_version(APP_VERSION);
+        zeron_update::set_app_version(app_version());
         zeron_update::channel::set_data_dir(&data_dir);
-        if zeron_update::Channel::of_version(APP_VERSION) == Channel::Beta {
-            match zeron_update::channel::claim_for_beta_build(&data_dir, APP_VERSION) {
+        if zeron_update::Channel::of_version(app_version()) == Channel::Beta {
+            match zeron_update::channel::claim_for_beta_build(&data_dir, app_version()) {
                 Ok(true) => eprintln!("zeron-zgx: updates: this computer now gets beta updates"),
                 Ok(false) => {}
                 Err(error) => eprintln!("zeron-zgx: updates: couldn't claim the beta channel: {error}"),
@@ -123,7 +125,7 @@ impl Desktop {
         let latest = status.update_available.then(|| status.latest_version.clone()).flatten()?;
         if let InstallKind::MacApp { bundle } = &self.install
             && let Some(on_disk) = zeron_update::bundle_app_version(bundle)
-            && already_there(&on_disk, &latest, APP_VERSION)
+            && already_there(&on_disk, &latest, app_version())
         {
             return None;
         }
@@ -305,7 +307,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                     eprintln!("zeron-zgx: updates: held: {why}");
                     return Err("held".to_string());
                 }
-                let moved_on = moved_on_to(&a.status.borrow(), APP_VERSION);
+                let moved_on = moved_on_to(&a.status.borrow(), app_version());
                 if let (Some(version), InstallKind::MacApp { bundle }) = (moved_on, &desktop.install) {
                     zeron_update::relaunch_after_exit(std::path::Path::new("/usr/bin/open"), bundle);
                     if let Some(windows) = a.windows.borrow().as_ref() {
@@ -476,7 +478,7 @@ impl About {
         };
         let checked_at = theirs.max(ours);
         let mut fields = vec![
-            ("app_version", Value::from(APP_VERSION)),
+            ("app_version", Value::from(app_version())),
             ("app_build", Value::from(app_build().as_str())),
             ("available", Value::Bool(self.available())),
             ("self_updating", Value::Bool(false)),
@@ -488,7 +490,7 @@ impl About {
             fields.retain(|(key, _)| !matches!(*key, "self_updating" | "channels" | "switch" | "flow"));
             desktop.fields(&mut fields);
             if matches!(desktop.install, InstallKind::MacApp { .. })
-                && let Some(version) = moved_on_to(&status, APP_VERSION)
+                && let Some(version) = moved_on_to(&status, app_version())
             {
                 fields.push(("moved_on_to", Value::from(version.as_str())));
             }
@@ -583,7 +585,7 @@ mod tests {
         let value = about.value();
         assert!(!value.field("self_updating").is_some_and(Value::truthy));
         assert!(!value.field("channels").is_some_and(Value::truthy));
-        assert_eq!(value.field("app_version").map(|v| v.to_json()).as_deref(), Some(format!("\"{APP_VERSION}\"").as_str()));
+        assert_eq!(value.field("app_version").map(|v| v.to_json()).as_deref(), Some(format!("\"{}\"", app_version()).as_str()));
     }
 
     #[test]

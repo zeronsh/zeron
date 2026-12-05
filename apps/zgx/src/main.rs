@@ -121,13 +121,13 @@ mod updates;
 #[cfg(test)]
 mod visuals_tests;
 
-use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::RefCell, path::{Path, PathBuf}, rc::Rc, sync::Arc, time::Duration};
 
 use intro_handoff::Handoff;
 use zgx::{compose::component, platform::PlatformService, reactive::Signal, scene::Rect, widgets::Ui};
 use zgx_desktop::{
     Application, FontData, Glass, GlassMaterial, Titlebar, WindowBounds, WindowContext,
-    WindowHandle, WindowLevel, WindowOptions,
+    WindowHandle, WindowOptions,
 };
 use zgx_script::{ScriptHost, Shared, Value};
 
@@ -175,7 +175,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         unsafe { std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1") };
     }
     let mut open_url = None;
-    zeron_update::set_app_version(about::APP_VERSION);
+    zeron_update::set_app_version(about::app_version());
     #[cfg(feature = "beta")]
     zeron_update::set_app_follows_channels();
     #[cfg(all(windows, feature = "beta"))]
@@ -183,12 +183,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         windows_install::complete_if_needed(&argv)?;
         if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(zeron_update::windows::install_directory) {
             zeron_launch::set_full_app_engine(
-                zeron_update::windows::version_files(&dir, about::APP_VERSION).join("engine").join("zeron.exe"),
+                zeron_update::windows::version_files(&dir, about::app_version()).join("engine").join("zeron.exe"),
             );
         }
     }
     if cfg!(feature = "beta") || !dev_launch(&argv[1..]) {
-        match zeron_cli::run(about::APP_VERSION, zeron_cli::Engines::Helper) {
+        match zeron_cli::run(about::app_version(), zeron_cli::Engines::Helper) {
             zeron_cli::Launch::Done(result) => {
                 return result.map_err(Into::into);
             }
@@ -301,6 +301,29 @@ fn dev_launch(args: &[String]) -> bool {
 }
 
 fn compile_ahead(screen: &Screen) {
+    // A bundle is opened on a thread (its modules' libraries checked), then
+    // its scripts: checked ones are compiled already (its build's bytecode),
+    // so they are read and checked ahead, the bytes checked handed to the
+    // load; source is compiled ahead, as any folder's. Whatever asks for the
+    // bundle first waits for it only if it isn't open yet.
+    if bundle_root().is_some() {
+        let ahead = |screen: &Screen| match checked_ui() {
+            Some(bundle) => bundle.read_ahead(),
+            None => compile_source_ahead(screen),
+        };
+        let again = screen.clone();
+        let opened = std::thread::Builder::new().name("zeron-bundle".into()).spawn(move || ahead(&again));
+        if opened.is_err() {
+            ahead(screen);
+        }
+        return;
+    }
+    compile_source_ahead(screen);
+}
+
+/// `compile_ahead`, of scripts that are source: a checkout's, an install's
+/// without a bundle or with a bundle of source, `.live`'s.
+fn compile_source_ahead(screen: &Screen) {
     let ui = ui_dir();
     let ahead = |dir: &std::path::Path, entry: &str| {
         let ds = dir.join("ds");
@@ -428,6 +451,9 @@ fn open_main(cx: &mut WindowContext, inspect: bool) {
     let floor = host.shared("toast_floor", 16.);
     let view = serve_with(cx, host, "app.luau", inspect, Some(chrome), menu_bar::Role::Bar);
     plugins::host_bar::follow(floor);
+    if let Some(why) = WINDOWS_WRONG.get() {
+        plugins::host_bar::notice(plugins::host_bar::Notice::windows_wrong(why));
+    }
     plugins::set_view(view);
     heap::install(cx);
 }
@@ -504,7 +530,7 @@ fn script_host(cx: &mut WindowContext, entry: &str) -> ScriptHost {
 fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptHost {
     let lent = path.clone();
     let host = plugins::lend_design_system(
-        ScriptHost::new(&cx.ui.runtime, path).app_id(APP_ID).large_heap_goal(150).limits(script_limits()),
+        ui_host(&cx.ui.runtime, path).app_id(APP_ID).large_heap_goal(150).limits(script_limits()),
         &lent,
     );
     errors::attach_host(&host, entry);
@@ -936,17 +962,113 @@ fn run_menu_command(host: &ScriptHost, id: &str) {
     host.run_command(id);
 }
 
-fn intro_window() -> WindowOptions {
-    WindowOptions {
-        title: "Zeron".into(),
-        transparent: true,
-        decorations: false,
-        resizable: false,
-        covers_display: true,
-        level: WindowLevel::AlwaysOnTop,
-        shadow: false,
-        ..Default::default()
+/// Which zgx.json said a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaidBy {
+    /// A bundle's, checked against its manifest as it was read.
+    Bundle,
+    /// A folder's (a checkout's, or an install without a bundle), as it is.
+    Folder,
+}
+
+/// The bundle the scripts in `ui` are read from, if they are a bundle's
+/// (as `ui_host` reads them).
+fn bundle_of<'a>(
+    bundle: Option<&'a zgx_script::app_bundle::Opened>,
+    ui: &Path,
+) -> Option<&'a zgx_script::app_bundle::Opened> {
+    bundle.filter(|bundle| ui.starts_with(&bundle.ui))
+}
+
+/// The bundle this executable was installed with, where its interface is
+/// the build's checked bytecode: which runs from the bundle's folder alone,
+/// never from a copy (`.live`), and has no source to lay a template over.
+/// None where it is source, as in an install without a bundle: the modules
+/// and the version are `bundle`'s, and the interface is a folder.
+pub(crate) fn checked_ui() -> Option<&'static zgx_script::app_bundle::Opened> {
+    bundle().filter(|bundle| bundle.kind() == zgx_script::app_bundle::Ui::Bytecode)
+}
+
+/// The window `name` of the zgx.json of the scripts in `ui`, and which said
+/// it: through `bundle`'s checked files where the scripts are a bundle's,
+/// so a zgx.json changed since the build is refused, as a script is.
+fn window_said(
+    bundle: Option<&zgx_script::app_bundle::Opened>,
+    ui: &Path,
+    name: &str,
+) -> Result<(WindowOptions, SaidBy), String> {
+    match bundle_of(bundle, ui) {
+        Some(bundle) => {
+            let (options, _) = zgx_run::window_options_in(bundle, Some(name))?;
+            Ok((options, SaidBy::Bundle))
+        }
+        None => {
+            let (options, _) = zgx_run::window_options(&ui.join("app.luau"), Some(name))?;
+            Ok((options, SaidBy::Folder))
+        }
     }
+}
+
+fn window_of(name: &str) -> WindowOptions {
+    match window_in(checked_ui(), &ui_dir(), name) {
+        Ok((options, None)) => options,
+        Ok((options, Some(why))) => {
+            eprintln!("zeron-zgx: its windows: {why}; they open as Zeron builds them");
+            let _ = WINDOWS_WRONG.set(why);
+            options
+        }
+        Err(why) => {
+            eprintln!("zeron-zgx: its windows: {why}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn window_in(
+    bundle: Option<&zgx_script::app_bundle::Opened>,
+    ui: &Path,
+    name: &str,
+) -> Result<(WindowOptions, Option<String>), String> {
+    match window_said(bundle, ui, name) {
+        Ok((options, _)) => Ok((options, None)),
+        Err(why) if bundle_of(bundle, ui).is_some() => Err(why),
+        Err(why) => Ok((window_built(name), Some(why))),
+    }
+}
+
+static WINDOWS_WRONG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn window_built(name: &str) -> WindowOptions {
+    match name {
+        "intro" => WindowOptions {
+            title: "Zeron".into(),
+            transparent: true,
+            decorations: false,
+            resizable: false,
+            covers_display: true,
+            level: zgx_desktop::WindowLevel::AlwaysOnTop,
+            shadow: false,
+            ..Default::default()
+        },
+        "onboarding" => WindowOptions {
+            resizable: false,
+            ..zeron_window(ONBOARDING_SIZE.0, ONBOARDING_SIZE.1)
+        },
+        "gallery" => WindowOptions {
+            min_size: Some((900., 560.)),
+            frame_autosave: Some("zeron-zgx-gallery".into()),
+            ..zeron_window(1240., 820.)
+        },
+        _ => WindowOptions {
+            min_size: Some((760., 500.)),
+            frame_autosave: Some("zeron-zgx-main".into()),
+            ..zeron_window(1240., 820.)
+        },
+    }
+}
+
+fn intro_window() -> WindowOptions {
+    window_of("intro")
 }
 
 fn zeron_glass() -> Glass {
@@ -967,18 +1089,11 @@ fn zeron_window(width: f64, height: f64) -> WindowOptions {
 }
 
 fn onboarding_window() -> WindowOptions {
-    WindowOptions {
-        resizable: false,
-        ..zeron_window(ONBOARDING_SIZE.0, ONBOARDING_SIZE.1)
-    }
+    window_of("onboarding")
 }
 
 fn main_window() -> WindowOptions {
-    placed(WindowOptions {
-        min_size: Some((760., 500.)),
-        frame_autosave: Some("zeron-zgx-main".into()),
-        ..zeron_window(1240., 820.)
-    })
+    placed(window_of("main"))
 }
 
 fn placed(mut options: WindowOptions) -> WindowOptions {
@@ -999,11 +1114,7 @@ fn placed(mut options: WindowOptions) -> WindowOptions {
 }
 
 fn gallery_window() -> WindowOptions {
-    WindowOptions {
-        min_size: Some((900., 560.)),
-        frame_autosave: Some("zeron-zgx-gallery".into()),
-        ..zeron_window(1240., 820.)
-    }
+    window_of("gallery")
 }
 
 fn ui_dir() -> PathBuf {
@@ -1017,6 +1128,9 @@ fn bundled_ui() -> Option<PathBuf> {
     static BUNDLED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     BUNDLED
         .get_or_init(|| {
+            if let Some(bundle) = bundle() {
+                return Some(bundle.ui.clone());
+            }
             let exe = std::env::current_exe().ok()?;
             let dir = exe.parent()?;
             let ui = if cfg!(target_os = "macos") {
@@ -1031,9 +1145,58 @@ fn bundled_ui() -> Option<PathBuf> {
         .clone()
 }
 
+pub(crate) fn bundle() -> Option<&'static zgx_script::app_bundle::Opened> {
+    static BUNDLE: std::sync::OnceLock<Option<zgx_script::app_bundle::Opened>> = std::sync::OnceLock::new();
+    BUNDLE
+        .get_or_init(|| {
+            let root = bundle_root()?;
+            match zgx_script::app_bundle::open(&root) {
+                Ok(opened) => {
+                    if std::env::var_os("ZGX_BUNDLE_TIMING").is_some() {
+                        eprintln!(
+                            "zeron-zgx: bundle checked in {:.2} ms",
+                            opened.checked_in.as_secs_f64() * 1e3
+                        );
+                    }
+                    Some(opened)
+                }
+                Err(why) => {
+                    eprintln!("zeron-zgx: {why}");
+                    std::process::exit(1);
+                }
+            }
+        })
+        .as_ref()
+}
+
+fn bundle_root() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let root = if cfg!(target_os = "macos") { dir.parent()?.join("Resources") } else { dir.to_path_buf() };
+    zgx_script::app_bundle::is_bundle(&root).then_some(root)
+}
+
+pub(crate) fn ui_host(runtime: &zgx::reactive::Runtime, path: PathBuf) -> ScriptHost {
+    match checked_ui().and_then(|bundle| Some((bundle, bundle.files()?))) {
+        Some((bundle, files)) if path.starts_with(&bundle.ui) => {
+            let entry = path.strip_prefix(&bundle.ui).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            ScriptHost::from_files(
+                runtime,
+                files,
+                &entry,
+                zgx_script::Code::VerifiedBytecode,
+            )
+        }
+        _ => ScriptHost::new(runtime, path),
+    }
+}
+
 fn windows_version_files(dir: &std::path::Path) -> Option<PathBuf> {
     #[cfg(windows)]
-    return Some(zeron_update::windows::version_files(dir, about::APP_VERSION));
+    return Some(zeron_update::windows::version_files(dir, about::app_version()));
     #[cfg(not(windows))]
     {
         let _ = dir;
@@ -1055,6 +1218,119 @@ fn fonts() -> impl Iterator<Item = Result<FontData, Box<dyn std::error::Error>>>
     ]
     .into_iter()
     .map(|bytes| FontData::new(Arc::<[u8]>::from(bytes)).map_err(Into::into))
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    /// Zeron's windows as `ui/zgx.json` says them are the windows it builds
+    /// in Rust (`window_built`), field by field (what `WindowOptions`
+    /// prints), on the platform this runs on: the same options, so the same
+    /// native calls.
+    #[test]
+    fn zgx_json_says_the_windows_zeron_built() {
+        for name in ["intro", "onboarding", "main", "gallery"] {
+            let (said, wrong) = window_in(None, &ui_dir(), name).unwrap();
+            // (Read, not fallen back to.)
+            assert_eq!(wrong, None);
+            assert_eq!(format!("{said:?}"), format!("{:?}", window_built(name)), "{name}");
+        }
+    }
+
+    /// A folder's zgx.json cut short, naming no such window, or gone opens
+    /// Zeron's windows as it builds them, and says why.
+    #[test]
+    fn a_zgx_json_that_cant_be_used_opens_the_windows_zeron_builds() {
+        let dir = std::env::temp_dir().join(format!("zeron-windows-wrong-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.luau"), "return ui.text('x')").unwrap();
+        for wrong in [Some("{ \"named_windows\": { \"main\": {"), Some("{}"), None] {
+            match wrong {
+                Some(text) => std::fs::write(dir.join("zgx.json"), text).unwrap(),
+                None => std::fs::remove_file(dir.join("zgx.json")).unwrap(),
+            }
+            for name in ["intro", "onboarding", "main", "gallery"] {
+                let (options, why) = window_in(None, &dir, name).unwrap();
+                assert!(why.is_some(), "{wrong:?} {name}");
+                assert_eq!(format!("{options:?}"), format!("{:?}", window_built(name)), "{wrong:?} {name}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod window_source_tests {
+    use super::*;
+    /// A bundle's windows come from its checked files and a folder's from
+    /// the folder: told by what each does with a zgx.json changed on the
+    /// disk after the build, as well as by what `window_said` says ran.
+    #[test]
+    fn a_bundles_windows_are_read_checked_and_a_folders_as_they_are() {
+        let dir = std::env::temp_dir().join(format!("zeron-window-source-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("app.luau"), "return ui.text(\"x\")").unwrap();
+        let ours = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui").join("zgx.json");
+        std::fs::copy(&ours, app.join("zgx.json")).unwrap();
+        let out = dir.join("bundle");
+        let options = zgx_script::app_bundle::Options {
+            out: Some(out.clone()),
+            ..Default::default()
+        };
+        zgx_script::app_bundle::write(&app, &options).unwrap();
+        let bundle = zgx_script::app_bundle::open(&out).unwrap();
+
+        let (checked, said) = window_said(Some(&bundle), &bundle.ui, "main").unwrap();
+        assert_eq!((said, checked.min_size), (SaidBy::Bundle, Some((760., 500.))));
+        // A folder that isn't the bundle's, with a bundle beside it.
+        let (_, said) = window_said(Some(&bundle), &app, "main").unwrap();
+        assert_eq!(said, SaidBy::Folder);
+        assert_eq!(window_said(None, &app, "main").unwrap().1, SaidBy::Folder);
+
+        // Changed since the build: the checked read refuses it, where a
+        // plain read of the same folder takes it.
+        let on_disk = bundle.ui.join("zgx.json");
+        let altered = std::fs::read_to_string(&on_disk).unwrap().replace("760", "10");
+        std::fs::write(&on_disk, altered).unwrap();
+        let refused = window_said(Some(&bundle), &bundle.ui, "main").unwrap_err();
+        assert!(refused.contains("isn't the file its bundle's manifest names"), "{refused}");
+        // (And Zeron's own windows don't stand in for a bundle's.)
+        assert_eq!(window_in(Some(&bundle), &bundle.ui, "main").unwrap_err(), refused);
+        let (taken, said) = window_said(None, &bundle.ui, "main").unwrap();
+        assert_eq!((said, taken.min_size), (SaidBy::Folder, Some((10., 500.))));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Of a bundle whose interface is source, the windows are its folder's:
+    /// read from it, an edit and all, and Zeron's own where it can't be used.
+    #[test]
+    fn a_source_bundles_windows_are_its_folders() {
+        use zgx_script::app_bundle::{Options, Ui, open, write};
+        let dir = std::env::temp_dir().join(format!("zeron-windows-source-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("app.luau"), "return ui.text('x')").unwrap();
+        std::fs::copy(ui_dir().join("zgx.json"), app.join("zgx.json")).unwrap();
+        let out = dir.join("out");
+        write(&app, &Options { out: Some(out.clone()), ui: Ui::Source, ..Default::default() }).unwrap();
+        let bundle = open(&out).unwrap();
+        assert!(bundle.kind() == Ui::Source && bundle.files().is_none());
+        // `checked_ui`'s rule: its windows aren't asked of the bundle.
+        let checked = Some(&bundle).filter(|bundle| bundle.kind() == Ui::Bytecode);
+        let main = || window_in(checked, &bundle.ui, "main").unwrap();
+        assert_eq!((main().0.min_size, main().1), (Some((760., 500.)), None));
+        let config = bundle.ui.join("zgx.json");
+        let edited = std::fs::read_to_string(&config).unwrap().replace("760", "700");
+        std::fs::write(&config, edited).unwrap();
+        assert_eq!((main().0.min_size, main().1), (Some((700., 500.)), None));
+        std::fs::write(&config, "{").unwrap();
+        assert_eq!(main().0.min_size, Some((760., 500.)));
+        assert!(main().1.is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 #[cfg(test)]

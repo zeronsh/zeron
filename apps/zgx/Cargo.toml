@@ -1,4 +1,6 @@
 [workspace]
+# Native modules: each a workspace of its own, built on its own (modules/reply).
+exclude = ["modules"]
 
 [package]
 name = "zeron-zgx"
@@ -19,7 +21,7 @@ layout_probe = []
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
 zgx = { git = "https://github.com/zeronsh/zgx", rev = "b875bd42fe0cee2140478e7239372b947e578c5d" }
 zgx-desktop = { git = "https://github.com/zeronsh/zgx", rev = "b875bd42fe0cee2140478e7239372b947e578c5d", features = ["mimalloc", "terminal", "webkitgtk"] }
-zgx-script = { git = "https://github.com/zeronsh/zgx", rev = "b875bd42fe0cee2140478e7239372b947e578c5d", features = ["inspect", "i18n", "scene3d"] }
+zgx-script = { git = "https://github.com/zeronsh/zgx", rev = "b875bd42fe0cee2140478e7239372b947e578c5d", features = ["inspect", "i18n", "scene3d", "modules"] }
 zgx-gpu = { git = "https://github.com/zeronsh/zgx", rev = "b875bd42fe0cee2140478e7239372b947e578c5d", default-features = false }
 rusqlite = { version = "0.32", features = ["bundled", "limits", "hooks"] }
 zgx-run = { git = "https://github.com/zeronsh/zgx", rev = "b875bd42fe0cee2140478e7239372b947e578c5d", default-features = false, features = ["fetch"] }

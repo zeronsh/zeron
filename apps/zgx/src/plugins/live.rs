@@ -15,7 +15,7 @@ pub const NEVER_TEMPLATED: &[&str] = &["screens/plugins/", "screens/templates/",
 
 fn not_the_app(rel: &str) -> bool {
     let first = rel.split('/').next().unwrap_or(rel);
-    matches!(first, "demos" | "tests" | ".zgx") || super::official::source_file(rel)
+    matches!(first, "demos" | "tests" | ".zgx" | "zgx.json") || super::official::source_file(rel)
         || matches!(rel, "gallery.luau" | "intro.luau" | "consent.luau" | "template_consent.luau")
         || (!rel.contains('/') && rel.ends_with("_fixture.luau"))
 }
@@ -686,6 +686,18 @@ mod tests {
 
     fn mtime(path: &Path) -> SystemTime {
         std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn the_windows_file_isnt_copied() {
+        let ui = dir("windows-file-ui");
+        let templates = dir("windows-file-templates");
+        for rel in ["app.luau", "zgx.json", "screens/zgx.json"] {
+            write(&ui, rel, "{}");
+        }
+        sync_zeron(&ui, &templates).unwrap();
+        let held = |rel: &str| templates.join(ZERON).join(rel).is_file();
+        assert!(held("app.luau") && held("screens/zgx.json") && !held("zgx.json"));
     }
 
     #[test]

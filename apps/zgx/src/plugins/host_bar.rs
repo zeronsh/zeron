@@ -51,6 +51,16 @@ impl Notice {
         }
     }
 
+    pub fn windows_wrong(why: &str) -> Self {
+        Notice {
+            title: "Zeron's windows opened with their defaults".into(),
+            body: why.to_string(),
+            tone: Tone::Warning,
+            action: None,
+            stays: true,
+        }
+    }
+
     pub fn key(kind: &str, device: Option<&str>, words: &str) -> Self {
         let here = if cfg!(target_os = "macos") { "This Mac's" } else { "This device's" };
         let (title, body) = match kind {
