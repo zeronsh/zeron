@@ -6,7 +6,7 @@ local locale = require("@self/locale")
 
 local M = {}
 
-export type Drawn = { svg: string, plate_svg: string, plate: string, plate_color: string?, w: number, h: number }
+export type Drawn = { ask: { [string]: any }?, svg: string, plate_svg: string, plate: string, plate_color: string?, w: number, h: number }
 type Result = Drawn | { error: string }
 
 M.render = function(arg: { [string]: any }): any
@@ -150,8 +150,11 @@ M.Diagram = ui.component(function(props: Props): Node
 		end
 		promise:after(function(d: any)
 			local r: Result = if type(d) == "table" and type(d.svg) == "string" and type(d.plate) == "string" and (d.w or 0) > 0 and (d.h or 0) > 0
-				then d
+				then table.clone(d)
 				else { error = "Diagram could not be rendered" }
+			if (r :: any).svg then
+				(r :: any).ask = asks[k]
+			end
 			keep(k, r)
 			if alive and want:peek() == k then
 				result:set(r)
@@ -184,8 +187,7 @@ M.Diagram = ui.component(function(props: Props): Node
 	local function open(back: any?)
 		local d = drawn()
 		if d then
-			local ask = asks[want:peek()]
-			Lightbox.open({ { src = d.plate, path = d.plate, svg = d.plate_svg, bg = d.plate_color, diagram = ask, name = locale.s("ds.mermaid.name") } }, 1, group, back)
+			Lightbox.open({ { src = d.plate, path = d.plate, svg = d.plate_svg, bg = d.plate_color, diagram = d.ask, name = locale.s("ds.mermaid.name") } }, 1, group, back)
 		end
 	end
 	local function thumb(p: { [any]: any }): { [any]: any }

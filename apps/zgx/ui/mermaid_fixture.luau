@@ -7,6 +7,7 @@ local Mermaid = require("@ds/mermaid")
 
 local calls = ui.state("test_mermaid_calls", 0)
 local real = Mermaid.render
+local slow = ui.state("test_mermaid_slow", 16)
 local stubbed = ui.state("test_mermaid_stubbed", false)
 ui.command {
 	id = "test.stub",
@@ -26,7 +27,7 @@ Mermaid.render = function(arg: { [string]: any }): any
 	local value = { svg = box, plate_svg = box, plate = "assets/composer/transcript.png", plate_color = "#202022", w = 434, h = 308 }
 	return {
 		after = function(_, done: (any) -> (), fail: ((any) -> ())?)
-			ui.after(16, function()
+			ui.after(slow:peek(), function()
 				if ok then
 					done(value)
 				elseif fail then
@@ -48,9 +49,39 @@ ui.command {
 	end,
 }
 
+local GALLERY = {
+	{ src = "assets/composer/transcript.png", name = "First" },
+	{ src = "assets/composer/shell.png", name = "Second" },
+}
+ui.command {
+	id = "test.gallery",
+	title = "Open two pictures",
+	run = function()
+		Lightbox.open(GALLERY, 1)
+	end,
+}
+ui.command {
+	id = "test.reopen_second",
+	title = "Close the lightbox and open the second picture as it leaves",
+	run = function()
+		Lightbox.close()
+		ui.after(48, function()
+			Lightbox.open(GALLERY, 2)
+		end)
+	end,
+}
+ui.command {
+	id = "test.probe",
+	title = "Keep what the lightbox shows",
+	run = function()
+		local v = Lightbox._view()
+		ui.state("test_lightbox_view", nil :: any):set(if v then { alpha = v.alpha, lift = v.lift, leaving = v.leaving } else nil)
+	end,
+}
+
 local exports = ui.state("test_mermaid_exports", "")
 Lightbox.export = function(arg: { [string]: any }): any
-	exports:set(`{string.match(arg.source, "^%a+")}:{arg.format}`)
+	exports:set(`{string.match(arg.source, "^%a+")}:{if arg.dark then "dark" else "light"}:{arg.format}`)
 	return {
 		await = function(_)
 			return if arg.format == "svg" then "PHN2Zy8+" else "iVBORw=="
