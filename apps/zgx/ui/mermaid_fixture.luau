@@ -37,6 +37,27 @@ Mermaid.render = function(arg: { [string]: any }): any
 	}
 end
 
+ui.command {
+	id = "test.reopen",
+	title = "Close the lightbox and open it again as it leaves",
+	run = function()
+		Lightbox.close()
+		ui.after(48, function()
+			Lightbox.open({ { src = "assets/composer/transcript.png", name = "Again" } }, 1)
+		end)
+	end,
+}
+
+local exports = ui.state("test_mermaid_exports", "")
+Lightbox.export = function(arg: { [string]: any }): any
+	exports:set(`{string.match(arg.source, "^%a+")}:{arg.format}`)
+	return {
+		await = function(_)
+			return if arg.format == "svg" then "PHN2Zy8+" else "iVBORw=="
+		end,
+	}
+end
+
 local flow = "flowchart TD\n  A --> B"
 local told = {}
 for _, case in {

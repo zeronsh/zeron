@@ -17,6 +17,7 @@ export type Item = {
 	svg: string?,
 	bg: string?,
 	key: string?,
+	diagram: { [string]: any }?,
 }
 
 type Shown = { items: { Item }, index: number, group: string? }
@@ -24,6 +25,8 @@ type Rect = { x: number, y: number, w: number, h: number }
 
 local OPEN = ui.state("open", nil :: Shown?)
 local HARBOR = ui.state("harbor", nil :: Shown?)
+local pending: Shown? = nil
+local back_to: any = nil
 local hosts = 0
 local LIFTED = ui.state("lifted", nil :: string?)
 
@@ -91,21 +94,34 @@ M.snapshot = function(el: any, max_width: number): string?
 	return el:snapshot(max_width)
 end
 
-function M.open(items: { Item }, index: number, group: string?)
+function M.open(items: { Item }, index: number, group: string?, back: any?)
 	if #items == 0 then
 		return
 	end
 	index = math.clamp(index, 1, #items)
 	local want = { items = items, index = index, group = group }
-	if OPEN:peek() ~= nil or hosts == 0 then
+	if OPEN:peek() == nil then
+		back_to = back
+	end
+	if OPEN:peek() ~= nil or hosts == 0 or (HARBOR:peek() ~= nil and pending == nil) then
+		pending = nil
 		OPEN:set(want)
 		return
 	end
+	pending = want
 	HARBOR:set(want)
 end
 
 function M.close()
+	if pending ~= nil then
+		pending = nil
+		HARBOR:set(nil)
+	end
 	OPEN:set(nil)
+end
+
+M.export = function(arg: { [string]: any }): any
+	return ui.call("mermaid.export", arg)
 end
 
 function M.is_open(): boolean
@@ -125,7 +141,8 @@ local function copy_image(item: Item)
 end
 
 local function save_image(item: Item)
-	if not item.svg then
+	local diagram = item.diagram
+	if not item.svg or not diagram then
 		return
 	end
 	ui.task(function()
@@ -137,13 +154,16 @@ local function save_image(item: Item)
 		if not file then
 			return
 		end
-		local ok, promise = pcall(ui.call, "mermaid.save", { to = file.path, plate = item.path or item.src, svg = item.svg })
-		if ok and promise then
-			promise:after(function()
-				toast.show { title = locale.s("ds.lightbox.saved"), tone = "success" }
-			end, function(err: any)
-				toast.show { title = locale.s("ds.lightbox.save_failed"), body = tostring(err), tone = "danger" }
-			end)
+		local ask = table.clone(diagram)
+		ask.format = if string.match(string.lower(file.path), "%.svg$") then "svg" else "png"
+		local ok, err = pcall(function()
+			local bytes = M.export(ask):await()
+			ui.write_file(file, { base64 = bytes }):await()
+		end)
+		if ok then
+			toast.show { title = locale.s("ds.lightbox.saved"), tone = "success" }
+		else
+			toast.show { title = locale.s("ds.lightbox.save_failed"), body = tostring(err), tone = "danger" }
 		end
 	end)
 end
@@ -308,7 +328,7 @@ local StageView = ui.component(function(st: Stage): Node
 		heading = nil
 	end
 	local stage_ref = ui.ref()
-	local standin = ui.use_state(false :: any) :: State<{ src: string, item: string, s0: number, cx0: number, cy0: number, ix: number, iy: number, iw: number, ih: number, w: number, h: number } | false>
+	local standin = ui.use_state(false :: any) :: State<{ src: string, item: string, s0: number, cx0: number, cy0: number, ix: number, iy: number, iw: number, ih: number, ox: number, oy: number, w: number, h: number } | false>
 	local rested_at, zoomed_at = 0, 0
 	local function hold()
 		local it = item()
@@ -328,13 +348,16 @@ local StageView = ui.component(function(st: Stage): Node
 			return
 		end
 		local size = window_size(false)
-		local shot = M.snapshot(el, math.ceil(size.width * 2))
+		local pan = panel()
+		local fx, fy = if pan then pan.x else 0, if pan then pan.y else 0
+		local fw, fh = if pan then pan.w else size.width, if pan then pan.h else size.height
+		local shot = M.snapshot(el, math.ceil(fw * 2))
 		if not shot or shot == "" then
 			return
 		end
 		local dw, dh = nat.w * view.s, nat.h * view.s
-		local x0, y0 = math.max(0, view.cx - dw / 2), math.max(0, view.cy - dh / 2)
-		local x1, y1 = math.min(size.width, view.cx + dw / 2), math.min(size.height, view.cy + dh / 2)
+		local x0, y0 = math.max(fx, view.cx - dw / 2), math.max(fy, view.cy - dh / 2)
+		local x1, y1 = math.min(fx + fw, view.cx + dw / 2), math.min(fy + fh, view.cy + dh / 2)
 		if x1 <= x0 or y1 <= y0 then
 			return
 		end
@@ -348,8 +371,10 @@ local StageView = ui.component(function(st: Stage): Node
 			iy = y0,
 			iw = x1 - x0,
 			ih = y1 - y0,
-			w = size.width,
-			h = size.height,
+			ox = fx,
+			oy = fy,
+			w = fw,
+			h = fh,
 		})
 	end
 
@@ -802,7 +827,7 @@ local StageView = ui.component(function(st: Stage): Node
 			zoom_to(1, nil, nil, true)
 		elseif e.cmd and e.key == "c" and it then
 			copy_image(it)
-		elseif e.cmd and e.key == "s" and it and it.svg then
+		elseif e.cmd and e.key == "s" and it and it.svg and it.diagram then
 			save_image(it)
 		elseif e.key == "Escape" then
 			st.close()
@@ -948,7 +973,7 @@ local StageView = ui.component(function(st: Stage): Node
 	end))
 	table.insert(island_props, ui.show(function(): boolean
 		local it = item()
-		return it ~= nil and it.svg ~= nil
+		return it ~= nil and it.svg ~= nil and it.diagram ~= nil
 	end, button("download", "ds.lightbox.save_image", "cmd+s", function()
 		local it = item()
 		if it then
@@ -1010,7 +1035,7 @@ local StageView = ui.component(function(st: Stage): Node
 					end,
 				},
 			}
-			if it.svg then
+			if it.svg and it.diagram then
 				table.insert(items, ui.menu_item {
 					label = locale.t("ds.lightbox.save_image_menu"),
 					shortcut = "cmd+s",
@@ -1261,12 +1286,12 @@ local StageView = ui.component(function(st: Stage): Node
 						left = function(): number
 							tick:get()
 							local h = standin:get()
-							return if h then -h.ix * view.s / h.s0 else 0
+							return if h then (h.ox - h.ix) * view.s / h.s0 else 0
 						end,
 						top = function(): number
 							tick:get()
 							local h = standin:get()
-							return if h then -h.iy * view.s / h.s0 else 0
+							return if h then (h.oy - h.iy) * view.s / h.s0 else 0
 						end,
 						w = function(): number
 							tick:get()
@@ -1537,8 +1562,12 @@ local HostBody = ui.component(function(): Node
 				LIFTED:set(nil)
 			end)
 			up:set(false)
+			local back = back_to
+			back_to = nil
 			local el = if s then thumbs[key_of(s.group, s.index, s.items) or ""] else nil
-			if el and el.mounted then
+			if back and back.mounted then
+				back:focus({ scroll = false })
+			elseif el and el.mounted then
 				el:focus({ scroll = false })
 			end
 			HARBOR:set(nil)
@@ -1660,10 +1689,15 @@ local HostBody = ui.component(function(): Node
 				aria_hidden = true,
 				pointer_events = "none",
 				on_mount = function(el)
-					el:focus({ scroll = false })
-					local want = HARBOR:peek()
-					if want and OPEN:peek() == nil then
-						OPEN:set(want)
+					local want = pending
+					pending = nil
+					if want then
+						el:focus({ scroll = false })
+						if OPEN:peek() == nil then
+							OPEN:set(want)
+						end
+					elseif OPEN:peek() == nil then
+						HARBOR:set(nil)
 					end
 				end,
 			}

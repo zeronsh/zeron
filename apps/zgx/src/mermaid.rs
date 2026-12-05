@@ -11,6 +11,7 @@ use zgx_script::{ScriptHost, Value};
 pub const ENGINE_VERSION: &str = "merman/0.11.0";
 const STYLE_VERSION: u32 = 7;
 pub const MAX_SOURCE_BYTES: usize = 16 * 1024;
+const MAX_FONT_BYTES: usize = 256;
 const DENSITY: f32 = 2.0;
 const MAX_SIDE: f32 = 8192.0;
 const MAX_PIXELS: f32 = 12.0 * 1024.0 * 1024.0;
@@ -24,10 +25,29 @@ const DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
 
 static RENDER_LOCK: Mutex<()> = Mutex::new(());
 
+thread_local! {
+    static MEASURE_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+struct MeasureDeadline;
+
+impl MeasureDeadline {
+    fn start() -> MeasureDeadline {
+        MEASURE_UNTIL.with(|until| until.set(Some(std::time::Instant::now() + DEADLINE)));
+        MeasureDeadline
+    }
+}
+
+impl Drop for MeasureDeadline {
+    fn drop(&mut self) {
+        MEASURE_UNTIL.with(|until| until.set(None));
+    }
+}
+
 pub fn install(host: &ScriptHost) {
     host.async_action("mermaid.render", |arg| async move {
         let request = Request::from_value(&arg)?;
-        let plate_color = Palette::from_request(&request).plate.hex();
+        let plate_color = request.plate().hex();
         let dir = diagrams_dir();
         let drawn = off_thread(move || draw_cached(&request, &dir)).await.ok_or("Diagram could not be rendered")??;
         Ok(Value::record([
@@ -39,11 +59,18 @@ pub fn install(host: &ScriptHost) {
             ("h", Value::from(drawn.h as f64)),
         ]))
     });
-    host.async_action("mermaid.save", |arg| async move {
-        let text = |k: &str| arg.field(k).map(crate::auth::text).unwrap_or_default();
-        let (to, plate, svg) = (text("to"), text("plate"), text("svg"));
-        off_thread(move || save(to, plate, svg)).await.ok_or("Diagram could not be saved")??;
-        Ok(Value::Bool(true))
+    host.async_action("mermaid.export", |arg| async move {
+        let request = Request::from_value(&arg)?;
+        let format = arg.field("format").map(crate::auth::text).unwrap_or_default();
+        let svg = match format.as_str() {
+            "svg" => true,
+            "png" => false,
+            _ => return Err("A diagram is saved as PNG or SVG".into()),
+        };
+        let dir = diagrams_dir();
+        let bytes = off_thread(move || export(&request, svg, &dir)).await.ok_or("Diagram could not be saved")??;
+        use base64::Engine as _;
+        Ok(Value::from(base64::engine::general_purpose::STANDARD.encode(bytes).as_str()))
     });
 }
 
@@ -51,27 +78,15 @@ fn diagrams_dir() -> PathBuf {
     crate::engine::data_dir().map(|d| d.join("mermaid")).unwrap_or_else(cache_dir)
 }
 
-fn save(to: String, plate: String, doc: String) -> Result<(), String> {
-    let to = PathBuf::from(to);
-    if to.as_os_str().is_empty() || !to.is_absolute() {
-        return Err("No place to save the diagram".into());
-    }
-    let svg = to.extension().is_some_and(|x| x.eq_ignore_ascii_case("svg"));
+fn export(request: &Request, svg: bool, dir: &Path) -> Result<Vec<u8>, String> {
+    let drawn = draw_cached(request, dir)?;
     if svg {
-        if !doc.trim_start().starts_with("<svg") {
-            return Err("The diagram's vectors aren't there".into());
-        }
-        return std::fs::write(&to, doc).map_err(|e| e.to_string());
+        return Ok(drawn.plate_svg.into_bytes());
     }
-    let from = PathBuf::from(plate);
-    let ours = diagrams_dir().canonicalize().ok();
-    let from = from.canonicalize().map_err(|_| "The diagram's picture is gone".to_string())?;
-    let drawn_here = ours.is_some_and(|dir| from.starts_with(dir))
-        && from.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".plate.png"));
-    if !drawn_here {
-        return Err("Not a diagram's picture".into());
+    match std::fs::read(&drawn.plate) {
+        Ok(bytes) => Ok(bytes),
+        Err(_) => std::fs::read(draw_cached(request, dir)?.plate).map_err(|_| "The diagram's picture is gone".into()),
     }
-    std::fs::copy(&from, &to).map(|_| ()).map_err(|e| e.to_string())
 }
 
 fn cache_dir() -> PathBuf {
@@ -200,6 +215,13 @@ impl Request {
     fn from_value(arg: &Value) -> Result<Request, String> {
         let text = |v: Option<&Value>| v.map(crate::auth::text).unwrap_or_default();
         let source = text(arg.field("source"));
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err("Diagram exceeds preview complexity limit".into());
+        }
+        let font = text(arg.field("font"));
+        if font.len() > MAX_FONT_BYTES {
+            return Err("Font name is too long".into());
+        }
         let dark = arg.field("dark").is_some_and(Value::truthy);
         let colors = arg.field("colors");
         let color = |name: &str, fallback: Rgba| {
@@ -209,7 +231,7 @@ impl Request {
         let text_color = color("text", ink.opacity(0.92));
         Ok(Request {
             dark,
-            font: text(arg.field("font")),
+            font,
             background: color("background", ground),
             code: color("code", text_color.opacity(0.04)),
             text: text_color,
@@ -220,6 +242,11 @@ impl Request {
             accent: color("accent", Rgba([0.57, 0.47, 0.69, 1.])),
             source,
         })
+    }
+
+    fn plate(&self) -> Rgba {
+        let ground = self.background.over(if self.dark { Rgba::BLACK } else { Rgba::WHITE });
+        self.code.over(ground)
     }
 
     fn key(&self) -> String {
@@ -260,7 +287,7 @@ pub struct Palette {
 impl Palette {
     pub fn from_request(r: &Request) -> Palette {
         let ground = r.background.over(if r.dark { Rgba::BLACK } else { Rgba::WHITE });
-        let canvas = r.code.over(ground);
+        let canvas = r.plate();
         let node = if r.dark { r.text.opacity(0.06).over(canvas) } else { ground };
         Palette {
             dark: r.dark,
@@ -337,6 +364,7 @@ fn draw_cached(request: &Request, dir: &Path) -> Result<Drawn, String> {
     }
     let files = Files::of(dir, &key);
     if let Some(drawn) = files.kept() {
+        touch(&files.size);
         return Ok(drawn);
     }
     let _guard = RENDER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -396,6 +424,10 @@ impl Files {
         let plate_svg = std::fs::read_to_string(&self.plate_svg).ok()?;
         Some(Drawn { svg, plate_svg, plate: self.plate.clone(), w, h })
     }
+}
+
+fn touch(path: &Path) {
+    let _ = std::fs::File::options().append(true).open(path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
 }
 
 fn prune(dir: &Path) {
@@ -532,6 +564,7 @@ pub fn render(source: &str, palette: &Palette) -> Result<String, String> {
     {
         return Err("Diagram exceeds preview complexity limit".into());
     }
+    let _deadline = MeasureDeadline::start();
     std::panic::catch_unwind(|| {
         use merman::svg::{RenderResourcePolicy, ScopedCssPostprocessor, CssOverridePolicy, SvgPipeline, SvgRenderOptions};
         use merman::{MermaidEngine, OperationControl, RenderOutput, RenderRequest, Renderer, SourcePresentationConfig, SvgEnvironment, SvgRequest};
@@ -1074,10 +1107,19 @@ impl Widths {
         if let Some(found) = self.fallbacks.lock().unwrap_or_else(|e| e.into_inner()).get(&c) {
             return *found;
         }
+        let until = MEASURE_UNTIL.with(|until| until.get());
+        let mut late = false;
         let found = db.faces().map(|f| f.id).find(|&id| {
+            if until.is_some_and(|t| std::time::Instant::now() >= t) {
+                late = true;
+                return true;
+            }
             db.with_face_data(id, |data, index| ttf_parser::Face::parse(data, index).ok().and_then(|f| f.glyph_index(c)).is_some())
                 .unwrap_or(false)
         });
+        if late {
+            return None;
+        }
         self.fallbacks.lock().unwrap_or_else(|e| e.into_inner()).insert(c, found);
         found
     }
@@ -1372,18 +1414,24 @@ mod tests {
     }
 
     #[test]
-    fn save_writes_only_diagrams() {
-        let out = scratch("save");
-        std::fs::create_dir_all(&out).unwrap();
-        let to_svg = out.join("d.svg");
-        save(to_svg.display().to_string(), String::new(), "<svg xmlns=\"http://www.w3.org/2000/svg\"/>".into()).unwrap();
-        assert!(std::fs::read_to_string(&to_svg).unwrap().starts_with("<svg"));
-        let secret = out.join("secret.plate.png");
-        std::fs::write(&secret, b"not a diagram").unwrap();
-        let err = save(out.join("x.png").display().to_string(), secret.display().to_string(), String::new()).unwrap_err();
-        assert_eq!(err, "Not a diagram's picture");
-        assert!(save("relative.png".into(), String::new(), String::new()).is_err());
-        let _ = std::fs::remove_dir_all(&out);
+    fn export_gives_only_what_the_host_drew() {
+        let dir = scratch("export");
+        let request = request(FLOWCHART, true);
+        draw_cached(&request, &dir).unwrap();
+        let svg = String::from_utf8(export(&request, true, &dir).unwrap()).unwrap();
+        assert!(svg.starts_with("<svg"));
+        assert!(export(&request, false, &dir).unwrap().starts_with(b"\x89PNG"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(export(&request, false, &dir).unwrap().starts_with(b"\x89PNG"), "a diagram pruned from the disk is drawn again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_requests_are_refused_before_anything_is_kept() {
+        let big = Value::record([("source", Value::from("x".repeat(MAX_SOURCE_BYTES + 1).as_str()))]);
+        assert!(Request::from_value(&big).is_err());
+        let font = Value::record([("source", Value::from(FLOWCHART)), ("font", Value::from("f".repeat(MAX_FONT_BYTES + 1).as_str()))]);
+        assert!(Request::from_value(&font).is_err());
     }
 
     #[test]
@@ -1409,7 +1457,9 @@ mod tests {
         let why = draw_cached(&bad, &dir).unwrap_err();
         assert!(!why.is_empty() && !why.contains('\n'), "{why}");
         assert_eq!(draw_cached(&bad, &dir).unwrap_err(), why);
-        assert!(draw_cached(&request(&"x".repeat(MAX_SOURCE_BYTES + 1), true), &dir).is_err());
+        let mut oversized = request("flowchart TD", true);
+        oversized.source = "x".repeat(MAX_SOURCE_BYTES + 1);
+        assert!(draw_cached(&oversized, &dir).is_err());
         assert!(draw_cached(&request("  \n", true), &dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
