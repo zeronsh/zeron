@@ -22,42 +22,6 @@ pub fn valid_name(name: &str) -> bool {
         && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Risk {
-    Contained,
-    Anything,
-}
-
-const CONTAINED: &[&str] = &[
-    "basename", "cat", "cksum", "cut", "date", "df", "dirname", "du", "echo", "false", "file", "grep", "head",
-    "hostname", "id", "jq", "ls", "md5", "md5sum", "nproc", "printenv", "printf", "ps", "pwd", "readlink",
-    "realpath", "sha1sum", "sha256sum", "shasum", "sleep", "stat", "sw_vers", "tail", "tr", "true", "uname",
-    "uptime", "wc", "which", "whoami",
-];
-
-pub fn risk(program: &str) -> Risk {
-    if CONTAINED.contains(&normalized(program).as_str()) { Risk::Contained } else { Risk::Anything }
-}
-
-pub fn any_can_do_anything(commands: &[String]) -> bool {
-    commands.iter().any(|c| risk(c) == Risk::Anything)
-}
-
-const FULL_CONTROL: &[&str] = &[
-    "ash", "bash", "bun", "cmd", "csh", "dash", "deno", "elixir", "erl", "fish", "ksh", "lua", "luajit", "node", "nodejs",
-    "osascript", "perl", "php", "powershell", "pwsh", "python", "pypy", "ruby", "sh", "swift", "tclsh",
-    "tcsh", "wscript", "cscript", "zsh",
-];
-
-pub fn full_control(program: &str) -> bool {
-    let name = normalized(program);
-    FULL_CONTROL.contains(&name.as_str()) || FULL_CONTROL.contains(&name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
-}
-
-pub fn held_to_its_own_rules(program: &str) -> bool {
-    matches!(family(program), Family::Git | Family::Gh)
-}
-
 pub fn normalized(program: &str) -> String {
     let lower = program.to_ascii_lowercase();
     for ext in [".exe", ".cmd", ".bat", ".com"] {
@@ -526,18 +490,19 @@ fn find(name: &str, path: &str) -> Option<PathBuf> {
         .find(|p| executable(p))
 }
 
-pub fn run(asked: &Json, allowed: &[String]) -> Result<Json, String> {
-    run_on(asked, allowed, user_path(), &|_| false)
+/// Runs any program on the PATH for a plugin allowed to run programs.
+pub fn run(asked: &Json) -> Result<Json, String> {
+    run_on(asked, user_path(), &|_| false)
 }
 
-pub fn run_trusting(asked: &Json, allowed: &[String], trusted: &dyn Fn(&Path) -> bool) -> Result<Json, String> {
-    run_on(asked, allowed, user_path(), trusted)
+pub fn run_trusting(asked: &Json, trusted: &dyn Fn(&Path) -> bool) -> Result<Json, String> {
+    run_on(asked, user_path(), trusted)
 }
 
-pub fn run_on(asked: &Json, allowed: &[String], path: &str, trusted: &dyn Fn(&Path) -> bool) -> Result<Json, String> {
+pub fn run_on(asked: &Json, path: &str, trusted: &dyn Fn(&Path) -> bool) -> Result<Json, String> {
     let program = asked["program"].as_str().unwrap_or_default();
-    if !valid_name(program) || !allowed.iter().any(|a| a == program) {
-        return Err(format!("This plugin doesn't run \"{program}\": its manifest's \"commands\" names what it may run"));
+    if !valid_name(program) {
+        return Err(format!("\"{program}\" isn't a program's name: name it as it's found on the PATH"));
     }
     let mut args: Vec<String> = Vec::new();
     for arg in asked["args"].as_array().into_iter().flatten() {

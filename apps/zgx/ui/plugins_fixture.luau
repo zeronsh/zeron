@@ -16,9 +16,9 @@ local function plugin(id: string, name: string, kind: string, status: string, ex
 		description = `What {name} does.`,
 		author = if kind == "verified" then { kind = kind, username = "ada" } else { kind = kind },
 		status = status,
-		permissions = { "ui.add" },
-		allowed = if status == "on" or status == "off" then { "ui.add" } else {},
-		ask = if status == "pending" then { "ui.add" } else {},
+		permissions = { "internet" },
+		allowed = if status == "on" or status == "off" then { "internet" } else {},
+		ask = if status == "pending" then { "internet" } else {},
 		hash = `{id}-1`,
 		own = kind == "you",
 	}
@@ -170,7 +170,7 @@ ui.command {
 	id = "arrive",
 	title = "A plugin is dropped in",
 	run = function()
-		table.insert(model, plugin("ping", "Ping", "unknown", "pending", { permissions = { "devices" }, ask = { "devices" } }))
+		table.insert(model, plugin("ping", "Ping", "unknown", "pending", { permissions = { "programs" }, ask = { "programs" } }))
 		publish()
 	end,
 }
@@ -254,7 +254,7 @@ ui.command {
 	run = function()
 		local f: any = find("focus")
 		f.source = { kind = "release", url = "https://github.com/ada/focus" }
-		f.update = { version = "2.0.0", added = { "links.open" }, removed = {} }
+		f.update = { version = "2.0.0", added = { "programs" }, removed = {} }
 		publish()
 	end,
 }
@@ -271,10 +271,10 @@ ui.command {
 	id = "builtin",
 	title = "Zeron's own GitHub arrives",
 	run = function()
-		local p = plugin("github", "GitHub", "zeron", "on", { permissions = { "ui.add", "github" } })
+		local p = plugin("github", "GitHub", "zeron", "on", { permissions = { "files", "internet", "programs" } })
 		local any: any = p
 		any.builtin = true
-		any.allowed = { "github", "ui.add" }
+		any.allowed = { "files", "internet", "programs" }
 		any.description = "Your sessions' pull requests."
 		table.insert(model, p)
 		publish()

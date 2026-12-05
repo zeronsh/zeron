@@ -169,7 +169,7 @@ async fn an_update_adding_a_service_asks_again() {
     write(&f.plugins, "1.1.0", with_service(&[]), Some(SERVICE)).await;
     let item = call(&f.plugins, methods::LIST_PLUGINS, json!({})).await["plugins"][0].clone();
     assert_eq!(item["status"], "pending", "{item}");
-    assert_eq!(item["ask"], json!(["service"]), "{item}");
+    assert_eq!(item["ask"], json!(["programs"]), "{item}");
     assert_eq!(item["service"], "service.luau");
     assert_eq!(ask(&f.plugins, "hello", json!({})).await["reason"], reason::NOT_APPROVED);
 }

@@ -31,9 +31,9 @@ local function plugin(id: string, name: string, status: string?, hash: string?):
 		description = `What {name} does.`,
 		author = { kind = "unknown" },
 		status = status or "pending",
-		permissions = { "ui.add" },
-		allowed = if waiting then {} else { "ui.add" },
-		ask = if waiting or status == "off" then { "ui.add" } else {},
+		permissions = { "internet" },
+		allowed = if waiting then {} else { "internet" },
+		ask = if waiting or status == "off" then { "internet" } else {},
 		hash = hash or `{id}-1`,
 	}
 end

@@ -15,9 +15,9 @@ local function plugin(id: string, name: string, status: string, extra: { [string
 		description = `What {name} does.`,
 		author = { kind = "verified", username = "ada" },
 		status = status,
-		permissions = { "ui.add" },
-		allowed = if status == "on" or status == "off" then { "ui.add" } else {},
-		ask = if status == "pending" then { "ui.add" } else {},
+		permissions = { "internet" },
+		allowed = if status == "on" or status == "off" then { "internet" } else {},
+		ask = if status == "pending" then { "internet" } else {},
 		hash = `{id}-1`,
 	}
 	for k, v in extra or {} do

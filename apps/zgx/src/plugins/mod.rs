@@ -37,6 +37,7 @@ use std::{
 };
 
 use serde_json::{Value as Json, json};
+use zeron_plugin_guard::permissions::{self, INTERNET, PROGRAMS};
 use zgx_desktop::{TaskSpawner, WindowContext, WindowFactory};
 use zgx_script::{Script, ScriptHost, Shared, Value};
 
@@ -98,10 +99,22 @@ impl Item {
         self.list(&self.json["ui"]["change"])
     }
     pub fn changes_sidebar(&self) -> bool {
-        self.permissions().iter().any(|p| p == "ui.change") && self.change().iter().any(|t| grants::SIDEBAR.contains(&t.as_str()))
+        self.change().iter().any(|t| grants::SIDEBAR.contains(&t.as_str()))
     }
+    pub fn on(&self) -> bool {
+        self.status() == "on"
+    }
+    /// Whether it's on and asks for one of the three ("internet", "files",
+    /// "programs"): being on, it was allowed what it asks. Older names in
+    /// its manifest count as the one they stand for.
     pub fn may(&self, permission: &str) -> bool {
-        self.status() == "on" && self.permissions().iter().any(|p| p == permission)
+        self.on() && permissions::mapped(self.permissions()).iter().any(|p| p == permission)
+    }
+    /// Whether it reads the open chat's messages: its manifest names
+    /// "messages.read". That asks nothing; it keeps Zeron from passing every
+    /// streamed message to plugins that never read them.
+    pub fn reads_messages(&self) -> bool {
+        self.json["reads_messages"].as_bool() == Some(true) || self.permissions().iter().any(|p| p == "messages.read")
     }
     pub fn plugin(&self) -> Option<Script> {
         if self.status() != "on" || RESERVED.contains(&self.id()) {
@@ -560,7 +573,7 @@ fn lays_again(previewing: bool, overlay: &live::Overlay, trust: Option<&live::Ju
     previewing
         && overlay.template == id
         && overlay.from_template.iter().any(|rel| zeron_plugin_guard::path::fold(rel) == "app.luau")
-        && trust.is_some_and(|j| j.id == id && (j.official || preview::kept(&j.id, &j.digest)))
+        && trust.is_some_and(|j| j.id == id && (j.official || preview::kept(&j.id)))
 }
 
 pub(crate) async fn lay_down(
@@ -620,7 +633,7 @@ pub fn prepare_live() -> PathBuf {
     preview::launch_started(id != live::BUILTIN);
     preview::set_template_running(id != live::BUILTIN);
     let gate = |judged: Option<&live::Judged>| {
-        let trusted = id == live::BUILTIN || judged.is_some_and(|j| j.id == id && (j.official || preview::kept(&j.id, &j.digest)));
+        let trusted = id == live::BUILTIN || judged.is_some_and(|j| j.id == id && (j.official || preview::kept(&j.id)));
         preview::set((!trusted).then(|| preview::Preview { name: template_name(&root, &id), id: id.clone() }));
     };
     let stamp = live::LaunchStamp::now(&ui, &root, &id);
@@ -829,7 +842,10 @@ pub fn dev_plugins(host: &ScriptHost) {
                 "ui": manifest.get("ui").cloned().unwrap_or(json!({})),
             }),
         };
-        hosts.push((id.clone(), manifest["permissions"].as_array().is_some_and(|p| p.iter().any(|p| p == "network"))));
+        let asked: Vec<String> = manifest["permissions"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(str::to_string)).collect();
+        let asked = permissions::mapped(asked);
+        hosts.push((id.clone(), asked.iter().any(|p| p == INTERNET)));
+        let programs = asked.iter().any(|p| p == PROGRAMS);
         expose_own(host, &id);
         locales::publish(host, &id, &dir);
         let values = settings::values(&settings::declared(&id, &manifest, false), &Default::default());
@@ -838,10 +854,14 @@ pub fn dev_plugins(host: &ScriptHost) {
             let key = format!("plugin.{id}.{name}");
             host.action(key.clone(), move |v: Value| eprintln!("zeron-zgx: dev plugin: {key} {}", v.to_json()));
         }
-        let allowed: Vec<String> = manifest["commands"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
         host.async_action(format!("plugin.{id}.run"), move |asked: Value| {
-            let (asked, allowed) = (value_json(&asked), allowed.clone());
-            async move { off_thread(move || commands::run(&asked, &allowed)).await.ok_or("The program couldn't be run")?.map(|v| json_value(&v)) }
+            let asked = value_json(&asked);
+            async move {
+                if !programs {
+                    return Err("This plugin wasn't allowed to run programs".to_string());
+                }
+                off_thread(move || commands::run(&asked)).await.ok_or("The program couldn't be run")?.map(|v| json_value(&v))
+            }
         });
         let db_path = db::path_in(&std::env::temp_dir().join(format!("zgx-dev-plugins-{}", std::process::id())), &id);
         host.async_action(format!("plugin.{id}.db"), move |asked: Value| {
@@ -875,17 +895,15 @@ fn dev_github(host: &ScriptHost, id: &str) {
         }
     }
     if let Some(played) = answers.get("run").and_then(Json::as_array).cloned() {
-        let real: Vec<String> = vec!["gh".into()];
         host.async_action(format!("plugin.{id}.run"), move |asked: Value| {
             let asked = value_json(&asked);
             let all = format!("{} {}", asked["args"], asked["stdin"].as_str().unwrap_or_default());
             let hit = played.iter().find(|p| p["match"].as_array().into_iter().flatten().all(|w| w.as_str().is_some_and(|w| all.contains(w)))).cloned();
             eprintln!("zeron-zgx: dev plugin run {} {}", if hit.is_some() { "played" } else { "real" }, asked["args"]);
-            let real = real.clone();
             async move {
                 match hit {
                     Some(p) => Ok(json_value(&json!({ "status": 0, "stdout": p["stdout"].as_str().unwrap_or_default(), "stderr": "" }))),
-                    None => off_thread(move || commands::run(&asked, &real)).await.ok_or("The program couldn't be run")?.map(|v| json_value(&v)),
+                    None => off_thread(move || commands::run(&asked)).await.ok_or("The program couldn't be run")?.map(|v| json_value(&v)),
                 }
             }
         });
@@ -1069,7 +1087,7 @@ impl Bridge {
             .items
             .borrow()
             .iter()
-            .filter(|i| loaded.iter().any(|p| p.name == i.id()) && i.may("ui.replace"))
+            .filter(|i| i.on() && loaded.iter().any(|p| p.name == i.id()))
             .flat_map(|i| i.json["ui"]["replace"].as_array().cloned().unwrap_or_default())
             .filter_map(|m| m.as_str().map(Value::from))
             .collect();
@@ -1168,7 +1186,7 @@ impl Bridge {
         for plugin in &want {
             self.expose(&plugin.name);
         }
-        self.network.set(items.iter().filter(|i| want.iter().any(|p| p.name == i.id())).map(|i| (i.id().to_string(), i.may("network"))));
+        self.network.set(items.iter().filter(|i| want.iter().any(|p| p.name == i.id())).map(|i| (i.id().to_string(), i.may(INTERNET))));
         for item in items.iter().filter(|i| want.iter().any(|p| p.name == i.id())) {
             if let Some(dir) = item.json["snapshot"].as_str() {
                 locales::publish(&self.host, item.id(), Path::new(dir));
@@ -1385,7 +1403,7 @@ impl Bridge {
             None if !compose => self.trust.borrow().clone().filter(|j| j.id == id),
             None => None,
         };
-        let trusted = id == live::BUILTIN || judged.as_ref().is_some_and(|j| j.official || preview::kept(&j.id, &j.digest));
+        let trusted = id == live::BUILTIN || judged.as_ref().is_some_and(|j| j.official || preview::kept(&j.id));
         let was = self.laid.borrow().id.clone();
         let name = template_name(root, &id);
         let kept = trusted && was_previewing.as_ref().is_some_and(|p| p.id == id);
@@ -1645,7 +1663,7 @@ impl Bridge {
             let value = if track { signal.get() } else { signal.with_untracked(Value::clone) };
             value_json(&value)
         };
-        let messages_wanted = self.items.borrow().iter().any(|i| i.status() == "on" && records::reads_messages(&i.permissions()));
+        let messages_wanted = self.items.borrow().iter().any(|i| i.on() && i.reads_messages());
         let messages = if messages_wanted { read("chat.messages") } else { Json::Null };
         let signal = self.host.shared("sessions", Value::Nil).signal();
         let all = if track { signal.get() } else { signal.with_untracked(Value::clone) };
@@ -1665,7 +1683,7 @@ impl Bridge {
             .filter(|i| i.status() == "on")
             .filter_map(|i| {
                 let shared = self.records.borrow().get(i.id()).cloned()?;
-                Some((shared, records::published(&i.permissions(), &i.change(), sources, list)))
+                Some((shared, records::published(i.reads_messages(), sources, list)))
             })
             .collect();
         for (shared, value) in shared {
@@ -1889,9 +1907,8 @@ impl Bridge {
             move |arg| {
                 let (me, plugin) = (me.clone(), plugin.clone());
                 async move {
-                    let allowed = me.upgrade().and_then(|b| b.item(&plugin)).is_some_and(|i| i.may("devices"));
-                    if !allowed {
-                        return Err("This plugin wasn't allowed to send to your devices".to_string());
+                    if !me.upgrade().and_then(|b| b.item(&plugin)).is_some_and(|i| i.on()) {
+                        return Err("This plugin isn't on".to_string());
                     }
                     let to = arg.field("to").map(text).filter(|t| !t.is_empty()).unwrap_or_else(|| "*".into());
                     let data = arg.field("data").map(value_json).unwrap_or(Json::Null);
@@ -2073,12 +2090,11 @@ impl Bridge {
                 let (me, plugin) = (me.clone(), plugin.clone());
                 async move {
                     let item = me.upgrade().and_then(|b| b.item(&plugin)).ok_or("This plugin isn't on")?;
-                    if !item.may("commands") {
+                    if !item.may(PROGRAMS) {
                         return Err("This plugin wasn't allowed to run programs".to_string());
                     }
-                    let allowed: Vec<String> = item.json["commands"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
                     let asked = value_json(&asked);
-                    let ran = off_thread(move || commands::run(&asked, &allowed)).await.ok_or("The program couldn't be run")??;
+                    let ran = off_thread(move || commands::run(&asked)).await.ok_or("The program couldn't be run")??;
                     Ok(json_value(&ran))
                 }
             }
@@ -2103,7 +2119,7 @@ impl Bridge {
                     let bridge = me.upgrade();
                     let item = bridge.as_ref().and_then(|b| b.item(&plugin));
                     let asked = value_json(&asked);
-                    let (method, mut params) = github::call(&asked, |p| item.as_ref().is_some_and(|i| i.may(p)))?;
+                    let (method, mut params) = github::call(&asked, item.as_ref().is_some_and(|i| i.may(INTERNET)))?;
                     let sessions = bridge
                         .as_ref()
                         .map(|b| value_json(&b.host.shared("sessions", Value::Nil).signal().with_untracked(Value::clone)))
@@ -2169,9 +2185,6 @@ impl Bridge {
                 let (me, plugin) = (me.clone(), plugin.clone());
                 async move {
                     let item = me.upgrade().and_then(|b| b.item(&plugin)).ok_or("This plugin isn't on")?;
-                    if !item.may("notifications") {
-                        return Err("This plugin wasn't allowed to send you notifications".to_string());
-                    }
                     let asked = value_json(&asked);
                     let title = asked["title"].as_str().unwrap_or_default().trim();
                     if title.is_empty() {
@@ -2190,7 +2203,7 @@ impl Bridge {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
                 if let Some(b) = me.upgrade()
-                    && b.item(&plugin).is_some_and(|i| i.may("compose"))
+                    && b.item(&plugin).is_some_and(|i| i.on())
                 {
                     let shown = text(&b.host.shared("zeron.page_session", Value::Nil).signal().with_untracked(Value::clone));
                     match comment(&asked, &shown) {
@@ -2204,7 +2217,7 @@ impl Bridge {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
                 if let Some(b) = me.upgrade()
-                    && b.item(&plugin).is_some_and(|i| i.may("draft"))
+                    && b.item(&plugin).is_some_and(|i| i.on())
                 {
                     match draft_ask(&asked) {
                         Some(asked) => b.request("draft", &plugin, asked),
@@ -2219,10 +2232,7 @@ impl Bridge {
                 let (me, plugin) = (me.clone(), plugin.clone());
                 async move {
                     let b = me.upgrade().ok_or("This plugin isn't on")?;
-                    let item = b.item(&plugin).ok_or("This plugin isn't on")?;
-                    if !item.may("draft") {
-                        return Err("This plugin wasn't allowed to read what you type in the message box".to_string());
-                    }
+                    b.item(&plugin).filter(Item::on).ok_or("This plugin isn't on")?;
                     let session = text(&asked);
                     if session.chars().count() > 200 {
                         return Err("That isn't a chat".to_string());
@@ -2264,8 +2274,7 @@ impl Bridge {
 
     fn open_url(&self, plugin: &str, url: &str) {
         let Some(item) = self.item(plugin) else { return };
-        if !item.may("links.open") {
-            eprintln!("zeron-zgx: plugin {plugin}: open_url without \"links.open\"");
+        if !item.on() {
             return;
         }
         if !surfaces::web_link(url) {
@@ -2278,8 +2287,7 @@ impl Bridge {
 
     fn open_tab(&self, plugin: &str, asked: &Json) {
         let Some(item) = self.item(plugin) else { return };
-        if !item.may("panel.tabs") {
-            eprintln!("zeron-zgx: plugin {plugin}: open_tab without \"panel.tabs\"");
+        if !item.on() {
             return;
         }
         match surfaces::tab(asked) {
@@ -2370,8 +2378,8 @@ impl Bridge {
 
     fn github_watch(&self, plugin: &str, list: &Json) {
         let Some(item) = self.item(plugin) else { return };
-        if !item.may("github") {
-            eprintln!("zeron-zgx: plugin {plugin}: watch_pr without \"github\"");
+        if !item.may(INTERNET) {
+            eprintln!("zeron-zgx: plugin {plugin}: watch_pr without \"internet\"");
             return;
         }
         let sessions = value_json(&self.host.shared("sessions", Value::Nil).signal().with_untracked(Value::clone));
@@ -2529,8 +2537,7 @@ impl Bridge {
 
     fn add_page(&self, plugin: &str, asked: &Json) {
         let Some(item) = self.item(plugin) else { return };
-        if !item.may("pages.add") {
-            eprintln!("zeron-zgx: plugin {plugin}: add_page without \"pages.add\"");
+        if !item.on() {
             return;
         }
         let page = match surfaces::page(asked) {
@@ -2657,7 +2664,7 @@ impl Bridge {
 
     fn set_menus(&self, plugin: &str, list: &Value) {
         let Some(item) = self.item(plugin) else { return };
-        if !item.may("ui.add") {
+        if !item.on() {
             return;
         }
         let items: Vec<Value> = list
@@ -3156,6 +3163,22 @@ mod tests {
         let now = vec![at("focus", "https://a/focus"), at("ping", "https://evil/ping")];
         let gone: Vec<String> = gone(&before, &now).into_iter().map(|(id, _)| id).collect();
         assert_eq!(gone, vec!["clock".to_string(), "ping".to_string()]);
+    }
+
+    #[test]
+    fn a_plugin_may_only_ever_be_asked_the_three_and_older_names_count_as_theirs() {
+        let on = |permissions: serde_json::Value| item(json!({ "id": "p", "status": "on", "permissions": permissions }));
+        let old = on(json!(["ui.add", "network", "github.write", "commands", "files.read", "draft", "devices"]));
+        assert!(old.may(INTERNET) && old.may(PROGRAMS) && old.may(permissions::FILES));
+        assert!(!old.may("draft") && !old.may("ui.add"), "older names that reached nothing past the window are no grant");
+        let none = on(json!(["ui.change", "sessions.read", "notifications"]));
+        assert!(none.on() && !none.may(INTERNET) && !none.may(PROGRAMS) && !none.may(permissions::FILES));
+        let pending = item(json!({ "id": "p", "status": "pending", "permissions": ["internet"] }));
+        assert!(!pending.may(INTERNET) && !pending.on());
+        assert!(on(json!(["messages.read"])).reads_messages() && item(json!({ "reads_messages": true })).reads_messages());
+        assert!(!none.reads_messages());
+        let sidebar = item(json!({ "ui": { "change": ["#sidebar"] } }));
+        assert!(sidebar.changes_sidebar(), "a change asks nothing");
     }
 
     #[test]

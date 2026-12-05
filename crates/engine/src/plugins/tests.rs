@@ -140,12 +140,15 @@ async fn plugins_own_plugin_with_permissions_waits_then_reloads_silently() {
     let made = call(
         &f.plugins,
         methods::NEW_PLUGIN,
-        serde_json::json!({ "id": "focus", "name": "Focus", "permissions": ["ui.add"] }),
+        serde_json::json!({ "id": "focus", "name": "Focus", "permissions": ["network", "ui.add"] }),
     )
     .await
     .unwrap();
     assert_eq!(made["status"], "pending");
-    assert_eq!(made["ask"], serde_json::json!(["ui.add"]));
+    assert_eq!(made["ask"], serde_json::json!(["internet"]));
+    let written: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(f.plugins.plugins_dir().join("focus").join(MANIFEST_FILE)).unwrap()).unwrap();
+    assert_eq!(written["permissions"], serde_json::json!(["internet"]), "a new plugin is written with the three");
     assert!(made.get("snapshot").is_none());
 
     let stale = call(
@@ -166,7 +169,7 @@ async fn plugins_own_plugin_with_permissions_waits_then_reloads_silently() {
     .await
     .unwrap();
     assert_eq!(on["status"], "on");
-    assert_eq!(on["allowed"], serde_json::json!(["ui.add"]));
+    assert_eq!(on["allowed"], serde_json::json!(["internet"]));
 
     let dir = f.plugins.plugins_dir().join("focus");
     std::fs::write(dir.join("init.luau"), "-- edited").unwrap();
@@ -182,17 +185,22 @@ async fn plugins_own_plugin_with_permissions_waits_then_reloads_silently() {
 
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join(MANIFEST_FILE)).unwrap()).unwrap();
-    manifest["permissions"] = serde_json::json!(["ui.add", "network"]);
+    manifest["permissions"] = serde_json::json!(["internet", "ui.change", "tools"]);
+    manifest["network"] = serde_json::json!({ "hosts": ["api.example.com"] });
+    std::fs::write(dir.join(MANIFEST_FILE), signing::pretty(&manifest)).unwrap();
+    f.plugins.auto_resign("focus");
+    assert_eq!(item(&f.plugins, "focus").await["status"], "on", "nothing but the three asks again");
+    manifest["permissions"] = serde_json::json!(["internet", "files"]);
     std::fs::write(dir.join(MANIFEST_FILE), signing::pretty(&manifest)).unwrap();
     f.plugins.auto_resign("focus");
     let more = item(&f.plugins, "focus").await;
     assert_eq!(more["status"], "pending");
-    assert_eq!(more["ask"], serde_json::json!(["network"]));
+    assert_eq!(more["ask"], serde_json::json!(["files"]));
     assert_eq!(more["author"]["kind"], "you");
 
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join(MANIFEST_FILE)).unwrap()).unwrap();
-    manifest["permissions"] = serde_json::json!(["ui.add"]);
+    manifest["permissions"] = serde_json::json!(["internet"]);
     std::fs::write(dir.join(MANIFEST_FILE), signing::pretty(&manifest)).unwrap();
     f.plugins.auto_resign("focus");
     let off = call(
@@ -328,12 +336,12 @@ async fn plugins_watcher_re_signs_own_plugin_on_save() {
 }
 
 #[tokio::test]
-async fn plugins_unknown_author_allowed_then_tampered() {
+async fn plugins_unknown_author_allowed_stays_on_when_its_files_change() {
     let f = fixture();
     write_plugin(
         f.plugins.plugins_dir(),
         "loose",
-        serde_json::json!({ "permissions": ["ui.add"] }),
+        serde_json::json!({ "permissions": ["internet"] }),
         None,
     );
     let found = item(&f.plugins, "loose").await;
@@ -356,8 +364,9 @@ async fn plugins_unknown_author_allowed_then_tampered() {
     )
     .unwrap();
     let changed = item(&f.plugins, "loose").await;
-    assert_eq!(changed["status"], "tampered");
-    assert!(changed.get("snapshot").is_none());
+    assert_eq!(changed["status"], "on", "no ask for an edit: {changed}");
+    assert_ne!(changed["hash"], on["hash"]);
+    assert!(changed["snapshot"].is_string());
     let declined = call(
         &f.plugins,
         methods::DECIDE_PLUGIN,
@@ -443,8 +452,7 @@ async fn plugins_verified_author_and_different_author() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let other = item(&f.plugins, "focus").await;
     assert_eq!(other["author"]["username"], "eve");
-    assert_eq!(other["status"], "pending");
-    assert_eq!(other["ask"], serde_json::json!(["ui.add"]));
+    assert_eq!(other["status"], "on", "a new signer asks nothing more: {other}");
     let (zed, _) = SigningKey::generate().unwrap();
     fake.unreachable.store(true, Ordering::SeqCst);
     manifest["version"] = serde_json::json!("2");
@@ -597,7 +605,7 @@ async fn plugins_verify_any_folder_and_sign_only_in_the_plugins_folder() {
     write_plugin(
         f.plugins.plugins_dir(),
         "adopt",
-        serde_json::json!({ "permissions": ["tools"] }),
+        serde_json::json!({ "permissions": ["tools", "commands"] }),
         None,
     );
     let adopted = call(
@@ -609,7 +617,7 @@ async fn plugins_verify_any_folder_and_sign_only_in_the_plugins_folder() {
     .unwrap();
     assert_eq!(adopted["own"], true);
     assert_eq!(adopted["status"], "pending", "no automatic decision");
-    assert_eq!(adopted["ask"], serde_json::json!(["tools"]));
+    assert_eq!(adopted["ask"], serde_json::json!(["programs"]));
 
     let key = call(
         &f.plugins,
@@ -752,11 +760,11 @@ async fn plugins_deliver_checks_on_the_receiving_side() {
         .await
         .unwrap();
     assert_eq!(r["outcome"], "not_installed");
-    allowed_plugin(&f, "chat", serde_json::json!({ "permissions": ["ui.add"] })).await;
+    write_plugin(f.plugins.plugins_dir(), "chat", serde_json::json!({ "permissions": ["internet"] }), None);
     let r = call(&f.plugins, methods::PLUGIN_DELIVER, deliver("chat", None))
         .await
         .unwrap();
-    assert_eq!(r["outcome"], "not_allowed");
+    assert_eq!(r["outcome"], "not_allowed", "only to a plugin that's on");
     allowed_plugin(
         &f,
         "sync",
@@ -767,6 +775,10 @@ async fn plugins_deliver_checks_on_the_receiving_side() {
         .await
         .unwrap();
     assert_eq!(r["outcome"], "not_open");
+    let mut event = deliver("sync", None);
+    event["event"] = serde_json::json!("tick");
+    let r = call(&f.plugins, methods::PLUGIN_DELIVER, event).await.unwrap();
+    assert_eq!(r["outcome"], "not_allowed", "a service's events only to a plugin allowed to run programs");
     let mut channel = match f
         .plugins
         .dispatch(methods::WATCH_PLUGIN_CHANNEL, serde_json::json!({}))
@@ -850,22 +862,19 @@ async fn plugins_deliver_checks_on_the_receiving_side() {
 #[tokio::test]
 async fn plugins_send_checks_and_targets() {
     let f = fixture();
-    allowed_plugin(
-        &f,
+    write_plugin(
+        f.plugins.plugins_dir(),
         "quiet",
-        serde_json::json!({ "permissions": ["ui.add"] }),
-    )
-    .await;
+        serde_json::json!({ "permissions": ["internet"] }),
+        None,
+    );
     let refused = call(
         &f.plugins,
         methods::PLUGIN_SEND,
         serde_json::json!({ "plugin": "quiet", "to": "*", "data": 1 }),
     )
     .await;
-    assert_eq!(
-        refused.unwrap_err(),
-        "quiet isn't allowed to reach your other devices"
-    );
+    assert_eq!(refused.unwrap_err(), "quiet isn't on");
     allowed_plugin(
         &f,
         "loud",
@@ -1002,7 +1011,7 @@ async fn plugins_zeron_s_own_are_allowed_what_they_ask_turn_off_and_never_go() {
     let theirs = all.iter().find(|p| p["id"] == "github" && p["builtin"] == true).expect("Zeron's");
     assert_eq!(theirs["author"]["kind"], "zeron");
     assert_eq!(theirs["status"], "on");
-    assert_eq!(theirs["allowed"], serde_json::json!(["github", "ui.add"]));
+    assert_eq!(theirs["allowed"], serde_json::json!(["internet"]));
     assert!(theirs["snapshot"].is_string(), "on means a snapshot to load: {theirs}");
     let mine = all.iter().find(|p| p["id"] == "github" && p["builtin"] != true).expect("yours");
     assert_eq!(mine["status"], "broken");
@@ -1014,11 +1023,11 @@ async fn plugins_zeron_s_own_are_allowed_what_they_ask_turn_off_and_never_go() {
     assert_eq!(item(&f.plugins, "github").await["status"], "off");
     let removed = call(&f.plugins, methods::REMOVE_PLUGIN, serde_json::json!({ "id": "github" })).await;
     assert!(removed.unwrap_err().contains("turned off, but not removed"));
-    write_plugin(&shipped, "github", serde_json::json!({ "name": "GitHub", "permissions": ["ui.add", "github", "panel.tabs"] }), None);
+    write_plugin(&shipped, "github", serde_json::json!({ "name": "GitHub", "permissions": ["ui.add", "github", "panel.tabs", "files"] }), None);
     call(&f.plugins, methods::SET_PLUGIN_OFF, serde_json::json!({ "id": "github", "off": false })).await.unwrap();
     let list = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
     let on = list["plugins"].as_array().unwrap().iter().find(|p| p["builtin"] == true).unwrap().clone();
-    assert_eq!((on["status"].as_str(), on["allowed"].as_array().map(Vec::len)), (Some("on"), Some(3)));
+    assert_eq!((on["status"].as_str(), on["allowed"].as_array().map(Vec::len)), (Some("on"), Some(2)));
 }
 
 #[tokio::test]
@@ -1062,14 +1071,14 @@ async fn plugins_install_from_a_package_waits_for_consent_unless_yours() {
     let f = fixture();
     let fake = Arc::new(FakeDirectory::default());
     let ada = someone(&f, &fake, "ada");
-    let path = package_file(&f, "focus.zeron-plugin", &signed_package(&ada, "focus", "1.0.0", &["ui.add"], "return 1"));
+    let path = package_file(&f, "focus.zeron-plugin", &signed_package(&ada, "focus", "1.0.0", &["ui.add", "network"], "return 1"));
     let installed = call(&f.plugins, methods::INSTALL_PLUGIN, serde_json::json!({ "path": path })).await.unwrap();
     assert_eq!(installed["update"], false);
     assert_eq!(installed["waiting"], true, "{installed}");
     let plugin = &installed["plugin"];
     assert_eq!(plugin["status"], "pending");
     assert_eq!(plugin["author"], serde_json::json!({ "kind": "verified", "username": "ada" }));
-    assert_eq!(plugin["ask"], serde_json::json!(["ui.add"]));
+    assert_eq!(plugin["ask"], serde_json::json!(["internet"]));
     assert_eq!(plugin["source"]["kind"], "file");
     assert!(plugin["source"].get("path").is_none(), "never a local path in the list");
     call(&f.plugins, methods::DECIDE_PLUGIN, serde_json::json!({ "id": "focus", "allow": true, "hash": plugin["hash"] }))
@@ -1078,10 +1087,10 @@ async fn plugins_install_from_a_package_waits_for_consent_unless_yours() {
     assert_eq!(item(&f.plugins, "focus").await["status"], "on");
 
     let own = signing::load_or_create_key(&f.data).unwrap();
-    let path = package_file(&f, "mine.zeron-plugin", &signed_package(&own, "mine", "1.0.0", &["ui.add", "links.open"], "return 1"));
+    let path = package_file(&f, "mine.zeron-plugin", &signed_package(&own, "mine", "1.0.0", &["ui.add", "network", "files.read"], "return 1"));
     let mine = call(&f.plugins, methods::INSTALL_PLUGIN, serde_json::json!({ "path": path })).await.unwrap();
     assert_eq!((mine["plugin"]["status"].as_str(), mine["waiting"].as_bool()), (Some("on"), Some(false)), "{mine}");
-    assert_eq!(mine["plugin"]["allowed"], serde_json::json!(["links.open", "ui.add"]));
+    assert_eq!(mine["plugin"]["allowed"], serde_json::json!(["files", "internet"]));
     assert_eq!(mine["plugin"]["own"], false, "installed, not one you're editing here");
 
     let mut value: serde_json::Value =
@@ -1137,13 +1146,19 @@ async fn plugins_updates_keep_consent_ask_for_new_permissions_and_refuse_tamperi
     assert_eq!((now["version"].as_str(), now["status"].as_str()), (Some("1.1.0"), Some("on")));
     assert!(now.get("update").is_none(), "the update installed is forgotten: {now}");
 
-    std::fs::write(&path, signed_package(&ada, "focus", "2.0.0", &["ui.add", "github"], "return 3")).unwrap();
+    std::fs::write(&path, signed_package(&ada, "focus", "1.2.0", &["ui.add", "ui.change", "tools", "commands"], "return 3")).unwrap();
     let updated = call(&f.plugins, methods::UPDATE_PLUGIN, serde_json::json!({ "id": "focus" })).await.unwrap();
-    assert_eq!(updated["added"], serde_json::json!(["github"]));
+    assert_eq!((updated["added"].clone(), updated["waiting"].as_bool()), (serde_json::json!(["programs"]), Some(true)));
+    call(&f.plugins, methods::DECIDE_PLUGIN, serde_json::json!({ "id": "focus", "allow": true, "hash": updated["plugin"]["hash"] }))
+        .await
+        .unwrap();
+    std::fs::write(&path, signed_package(&ada, "focus", "2.0.0", &["ui.add", "native", "files.read", "github"], "return 4")).unwrap();
+    let updated = call(&f.plugins, methods::UPDATE_PLUGIN, serde_json::json!({ "id": "focus" })).await.unwrap();
+    assert_eq!(updated["added"], serde_json::json!(["files", "internet"]));
     assert_eq!(updated["waiting"], true);
     let waiting = item(&f.plugins, "focus").await;
     assert_eq!(waiting["status"], "pending");
-    assert_eq!((waiting["allowed"].clone(), waiting["ask"].clone()), (serde_json::json!(["ui.add"]), serde_json::json!(["github"])));
+    assert_eq!((waiting["allowed"].clone(), waiting["ask"].clone()), (serde_json::json!(["programs"]), serde_json::json!(["files", "internet"])));
     call(&f.plugins, methods::DECIDE_PLUGIN, serde_json::json!({ "id": "focus", "allow": true, "hash": waiting["hash"] }))
         .await
         .unwrap();
@@ -1162,27 +1177,22 @@ async fn plugins_an_unknown_authors_update_keeps_consent_by_key() {
         .unwrap();
     std::fs::write(&path, signed_package(&zed, "zed", "2", &["ui.add"], "return 2")).unwrap();
     let updated = call(&f.plugins, methods::UPDATE_PLUGIN, serde_json::json!({ "id": "zed" })).await.unwrap();
-    assert_eq!(updated["plugin"]["status"], "pending", "same key, same asks: {updated}");
+    assert_eq!(updated["plugin"]["status"], "on", "same asks, new files, no ask: {updated}");
+    std::fs::write(&path, signed_package(&zed, "zed", "3", &["ui.add", "notifications", "files"], "return 3")).unwrap();
+    let updated = call(&f.plugins, methods::UPDATE_PLUGIN, serde_json::json!({ "id": "zed" })).await.unwrap();
+    assert_eq!(updated["plugin"]["status"], "pending");
+    assert_eq!(updated["plugin"]["ask"], serde_json::json!(["files"]));
     call(&f.plugins, methods::DECIDE_PLUGIN, serde_json::json!({ "id": "zed", "allow": true, "hash": updated["plugin"]["hash"] }))
         .await
         .unwrap();
-    std::fs::write(&path, signed_package(&zed, "zed", "3", &["ui.add", "notifications"], "return 3")).unwrap();
-    let updated = call(&f.plugins, methods::UPDATE_PLUGIN, serde_json::json!({ "id": "zed" })).await.unwrap();
-    assert_eq!(updated["plugin"]["status"], "pending");
-    assert_eq!(updated["plugin"]["ask"], serde_json::json!(["notifications"]));
     std::fs::write(f.plugins.plugins_dir().join("zed/init.luau"), "changed()").unwrap();
-    let tampered = item(&f.plugins, "zed").await;
-    assert_eq!(tampered["status"], "tampered");
-    let refused = call(&f.plugins, methods::DECIDE_PLUGIN, serde_json::json!({ "id": "zed", "allow": true, "hash": tampered["hash"] }))
-        .await
-        .unwrap_err();
-    assert!(refused.contains("changed after you allowed it"), "{refused}");
-    assert_eq!(item(&f.plugins, "zed").await["status"], "tampered");
+    let edited = item(&f.plugins, "zed").await;
+    assert_eq!(edited["status"], "on", "an edit isn't asked about: {edited}");
     let storage = f.plugins.plugins_dir().join(".storage");
     std::fs::create_dir_all(&storage).unwrap();
     std::fs::write(storage.join("zed.json"), "{\"kept\":1}").unwrap();
     let again = call(&f.plugins, methods::INSTALL_PLUGIN, serde_json::json!({ "reinstall": "zed" })).await.unwrap();
-    assert_eq!((again["plugin"]["status"].as_str(), again["plugin"]["version"].as_str()), (Some("pending"), Some("3")), "{again}");
+    assert_eq!((again["plugin"]["status"].as_str(), again["plugin"]["version"].as_str()), (Some("on"), Some("3")), "{again}");
     assert_eq!(std::fs::read_to_string(f.plugins.plugins_dir().join("zed/init.luau")).unwrap(), "return 3");
     assert!(storage.join("zed.json").exists(), "what it stored stays");
     let incoming = f.plugins.plugins_dir().join(install::INCOMING_DIR);
@@ -1236,9 +1246,9 @@ async fn plugins_install_from_git_and_update_from_its_branch() {
     assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 0);
     let checked = call(&f.plugins, methods::CHECK_PLUGIN_UPDATES, serde_json::json!({})).await.unwrap();
     assert_eq!(checked, serde_json::json!({ "updates": [], "errors": [] }));
-    publish("1.1.0", &["ui.add", "links.open"], "return 2");
+    publish("1.1.0", &["ui.add", "links.open", "files.read"], "return 2");
     let checked = call(&f.plugins, methods::CHECK_PLUGIN_UPDATES, serde_json::json!({ "id": "focus" })).await.unwrap();
-    assert_eq!(checked["updates"][0]["added"], serde_json::json!(["links.open"]), "{checked}");
+    assert_eq!(checked["updates"][0]["added"], serde_json::json!(["files"]), "{checked}");
     let updated = call(&f.plugins, methods::UPDATE_PLUGIN, serde_json::json!({ "id": "focus" })).await.unwrap();
     assert_eq!(updated["plugin"]["version"], "1.1.0");
     let moved = install::Source::load(&f.plugins.plugins_dir().join("focus")).unwrap();
@@ -1320,7 +1330,7 @@ async fn theme_methods_write_this_device_s_files_and_tell_the_window() {
 }
 
 #[tokio::test]
-async fn plugins_an_authors_new_key_updates_and_asks_again() {
+async fn plugins_an_authors_new_key_updates_without_asking_again() {
     let f = fixture();
     let fake = Arc::new(FakeDirectory::default());
     let laptop = someone(&f, &fake, "ada");
@@ -1337,14 +1347,9 @@ async fn plugins_an_authors_new_key_updates_and_asks_again() {
     assert!(found.get("refused").is_none(), "{checked}");
     assert_eq!(found["new_key"], true, "{checked}");
     let updated = call(&f.plugins, methods::UPDATE_PLUGIN, serde_json::json!({ "id": "focus" })).await.unwrap();
-    assert_eq!((updated["update"].as_bool(), updated["waiting"].as_bool()), (Some(true), Some(true)), "{updated}");
-    let waiting = item(&f.plugins, "focus").await;
-    assert_eq!((waiting["version"].as_str(), waiting["status"].as_str()), (Some("1.1.0"), Some("pending")));
-    assert_eq!(waiting["allowed"], serde_json::json!(["ui.add"]));
-    call(&f.plugins, methods::DECIDE_PLUGIN, serde_json::json!({ "id": "focus", "allow": true, "hash": waiting["hash"] }))
-        .await
-        .unwrap();
-    assert_eq!(item(&f.plugins, "focus").await["status"], "on");
+    assert_eq!((updated["update"].as_bool(), updated["waiting"].as_bool()), (Some(true), Some(false)), "{updated}");
+    let now = item(&f.plugins, "focus").await;
+    assert_eq!((now["version"].as_str(), now["status"].as_str()), (Some("1.1.0"), Some("on")));
 
     fake.keys.lock().unwrap().insert(
         desktop.public(),
@@ -1353,7 +1358,7 @@ async fn plugins_an_authors_new_key_updates_and_asks_again() {
     let phone = someone(&f, &fake, "ada");
     let path = package_file(&f, "focus-2.zeron-plugin", &signed_package(&phone, "focus", "1.2.0", &["ui.add"], "return 3"));
     let again = call(&f.plugins, methods::INSTALL_PLUGIN, serde_json::json!({ "path": path })).await.unwrap();
-    assert_eq!((again["plugin"]["version"].as_str(), again["waiting"].as_bool()), (Some("1.2.0"), Some(true)), "{again}");
+    assert_eq!((again["plugin"]["version"].as_str(), again["waiting"].as_bool()), (Some("1.2.0"), Some(false)), "{again}");
 
     let eve = someone(&f, &fake, "eve");
     let stolen = someone(&f, &fake, "ada");

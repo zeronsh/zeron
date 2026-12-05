@@ -11,11 +11,12 @@ pub fn init_luau(id: &str, name: &str) -> String {
 -- {name}
 --
 -- Zeron loads this file when the plugin is on, and reloads it as you save.
--- zeron.luau's header (next to this file) lists what each helper does and
--- which permission in zeron-plugin.json it needs. This plugin asks for none
--- yet: add the ones you use there.
+-- The README beside it links the guide to each zeron helper. Inside
+-- Zeron's window a plugin can do anything without asking; only reaching the
+-- internet, your files or other programs needs a permission in
+-- zeron-plugin.json: "internet", "files" or "programs".
 --
--- For example, with "ui.add":
+-- For example:
 --
 --   zeron.menu {{ kind = "session", id = "hello", label = zeron.s("hello.label"),
 --     run = function(session) zeron.toast(zeron.s("hello.toast")) end }}
@@ -49,7 +50,7 @@ pub fn manifest(
         "version": "0.1.0",
         "description": description,
         "entry": "init.luau",
-        "permissions": permissions,
+        "permissions": zeron_plugin_guard::permissions::mapped(permissions),
     })
 }
 

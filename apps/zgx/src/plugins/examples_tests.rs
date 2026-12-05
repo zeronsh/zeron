@@ -306,7 +306,7 @@ fn publish_records(app: &TestApp, items: &[Item]) {
         ..Default::default()
     };
     for item in items {
-        let value = records::records_with(&item.permissions(), &item.change(), &sources);
+        let value = records::records(item.reads_messages(), &sources);
         app.host.shared(&format!("plugin.{}.records", item.id()), zgx_script::Value::Nil).set(json_value(&value));
     }
     app.frames(10);

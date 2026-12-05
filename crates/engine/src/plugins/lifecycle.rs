@@ -11,6 +11,7 @@ use super::package;
 use super::template_packages;
 use super::status::{Author, Decision, Status};
 use super::{Plugins, failed, lock, now_secs};
+use zeron_plugin_guard::permissions::PROGRAMS;
 
 pub(super) const FIRST_CHECK: Duration = Duration::from_secs(90);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -238,7 +239,6 @@ impl Plugins {
         let staged = package.clone();
         let scan_guard = self.inner.scan_lock.lock().await;
         let replaced = blocking(move || install::install(&plugins_dir, &staged, &source, rotated_from.as_deref())).await?;
-        let record = capability::record(&package.manifest);
         if replaced.is_none() && !keep_storage {
             super::forget_storage(&self.inner.plugins_dir, &id);
         }
@@ -246,23 +246,16 @@ impl Plugins {
             None => {
                 state.decisions.remove(&id);
                 if author == Author::You && local {
-                    let granted = capability::inside_sandbox(&record);
-                    let permissions = granted["permissions"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|p| p.as_str().map(str::to_owned))
-                        .collect();
+                    let granted: Vec<String> =
+                        package.manifest.permissions.iter().filter(|p| *p != PROGRAMS).cloned().collect();
                     state.decisions.insert(
                         id.clone(),
                         Decision {
                             allowed: true,
                             author_key: Some(package.key.clone()),
-                            permissions,
-                            content_hash: None,
+                            grants: Some(capability::legacy(&granted)),
+                            permissions: granted,
                             off: false,
-                            grants: Some(granted),
-                            reask: false,
                         },
                     );
                 }
@@ -272,21 +265,9 @@ impl Plugins {
                     && d.allowed
                 {
                     d.author_key = Some(package.key.clone());
-                    d.content_hash = None;
-                    d.reask = true;
                 }
             }
-            Some(old) => {
-                if let Some(d) = state.decisions.get_mut(&id)
-                    && d.allowed
-                    && d.author_key.is_none()
-                    && d.content_hash.as_deref() == Some(old.hash.as_str())
-                    && old.hash != package.hash
-                {
-                    d.content_hash = Some(package.hash.clone());
-                    d.reask = true;
-                }
-            }
+            Some(_) => {}
         })?;
         drop(scan_guard);
         install::forget_found(&self.inner.plugins_dir, &id);

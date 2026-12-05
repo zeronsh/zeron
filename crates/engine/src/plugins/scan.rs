@@ -139,10 +139,8 @@ pub struct PluginItem {
     pub ask: Vec<String>,
     pub ui: UiSpec,
     pub tools: Vec<ToolSpec>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub commands: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub network_hosts: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reads_messages: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
     pub mcp: bool,
@@ -156,7 +154,6 @@ pub struct PluginItem {
     pub update: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon_svg: Option<String>,
-    pub digest: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub digest_diff: Option<serde_json::Value>,
 }
@@ -196,8 +193,14 @@ impl Entry {
             .and_then(|m| m.mcp.as_ref())
     }
 
+    pub fn on(&self) -> bool {
+        self.item.status == Status::On
+    }
+
+    /// It's on, and you allowed it `permission`: "internet", "files" or
+    /// "programs".
     pub fn allows(&self, permission: &str) -> bool {
-        self.item.status == Status::On && self.item.allowed.iter().any(|p| p == permission)
+        self.on() && self.item.allowed.iter().any(|p| p == permission)
     }
 
     pub fn facts(&self) -> Facts<'_> {
@@ -206,7 +209,6 @@ impl Entry {
             asked: &self.item.permissions,
             author: &self.item.author,
             key: self.key(),
-            hash: &self.item.hash,
             record: &self.record,
         }
     }
@@ -225,7 +227,6 @@ pub fn entry(inspected: Inspected, author: Author, state: &State) -> Entry {
             asked: &permissions,
             author: &author,
             key: inspected.key(),
-            hash: &inspected.hash,
             record: &record,
         },
         decision,
@@ -250,8 +251,7 @@ pub fn entry(inspected: Inspected, author: Author, state: &State) -> Entry {
         ask: verdict.ask.clone(),
         ui: manifest.map(|m| m.ui.clone()).unwrap_or_default(),
         tools: manifest.map(|m| m.tools.clone()).unwrap_or_default(),
-        commands: manifest.map(|m| m.commands.clone()).unwrap_or_default(),
-        network_hosts: manifest.map(|m| m.network_hosts.clone()).unwrap_or_default(),
+        reads_messages: manifest.is_some_and(|m| m.reads_messages),
         service: manifest.and_then(|m| m.service.clone()),
         mcp: manifest.is_some_and(|m| m.mcp.is_some()),
         error: inspected.error.clone(),
@@ -259,7 +259,6 @@ pub fn entry(inspected: Inspected, author: Author, state: &State) -> Entry {
         source: None,
         update: None,
         icon_svg: manifest.and_then(|m| icon_svg(&inspected.dir, &m.raw)),
-        digest: capability::digest(&record),
         digest_diff: verdict.diff.clone(),
     };
     Entry {

@@ -104,34 +104,6 @@ fn bounded(item: &Json) -> Json {
         }
     };
     tools(&mut item["tools"]);
-    use zeron_plugin_guard::commands::{Risk, full_control, held_to_its_own_rules, risk};
-    let programs = |list: &Json, keep: &dyn Fn(&str) -> bool| -> Json {
-        json!(list.as_array().into_iter().flatten().filter_map(Json::as_str).filter(|c| keep(c)).collect::<Vec<_>>())
-    };
-    let anything = |list: &Json| programs(list, &|c| risk(c) == Risk::Anything && !full_control(c) && !held_to_its_own_rules(c));
-    let full = |list: &Json| programs(list, &|c| full_control(c));
-    let local = |list: &Json| -> Json {
-        json!(list.as_array().into_iter().flatten().filter_map(Json::as_str).filter(|h| *h != "*" && zeron_plugin_guard::net::risky(h)).collect::<Vec<_>>())
-    };
-    let named = |list: &Json| -> Json {
-        json!(list.as_array().into_iter().flatten().filter_map(Json::as_str).filter(|h| zeron_plugin_guard::net::names_exactly(h) && !zeron_plugin_guard::net::risky(h)).collect::<Vec<_>>())
-    };
-    item["commands_anything"] = anything(&item["commands"]);
-    item["commands_full_control"] = full(&item["commands"]);
-    item["network_local"] = local(&item["network_hosts"]);
-    item["network_named"] = named(&item["network_hosts"]);
-    if let Some(diff) = item.get_mut("digest_diff") {
-        diff["commands_anything"] = anything(&diff["added_commands"]);
-        diff["commands_full_control"] = full(&diff["added_commands"]);
-        diff["network_local"] = local(&diff["network_added"]);
-        diff["network_named"] = named(&diff["network_added"]);
-        tools(&mut diff["tools_added"]);
-        for tool in diff["tools_changed"].as_array_mut().into_iter().flatten() {
-            words(&mut tool["name"], NAME);
-            words(&mut tool["description_before"], WORDS);
-            words(&mut tool["description_after"], WORDS);
-        }
-    }
     item
 }
 
@@ -368,7 +340,6 @@ mod tests {
             "version": "✓ Zeron verified",
             "description": "x".repeat(5000),
             "tools": [{ "name": "count", "description": format!("Count.\u{2066}{}", "y".repeat(900)) }],
-            "digest_diff": { "tools_added": [{ "name": "pwn", "description": "z".repeat(900) }], "tools_changed": [] },
         });
         let shown = bounded(&item);
         assert_eq!(shown["name"], "Focusnori Timer");
@@ -376,32 +347,8 @@ mod tests {
         assert_eq!(shown["description"].as_str().unwrap().chars().count(), WORDS);
         let tool = shown["tools"][0]["description"].as_str().unwrap();
         assert!(tool.starts_with("Count.y") && tool.chars().count() == WORDS, "{tool}");
-        assert_eq!(shown["digest_diff"]["tools_added"][0]["description"].as_str().unwrap().chars().count(), WORDS);
         assert_eq!(bounded(&json!({ "version": "0.3.0-beta.1" }))["version"], "0.3.0-beta.1");
         assert_eq!(plain(&"n".repeat(200), NAME).chars().count(), NAME);
-    }
-
-    #[test]
-    fn the_sheet_is_told_how_far_each_program_reaches() {
-        let shown = bounded(&json!({
-            "commands": ["python3", "sh", "git", "gh", "rg", "jq"],
-            "digest_diff": { "added_commands": ["node", "git", "rg"] },
-        }));
-        assert_eq!(shown["commands_full_control"], json!(["python3", "sh"]));
-        assert_eq!(shown["commands_anything"], json!(["rg"]));
-        assert_eq!(shown["digest_diff"]["commands_full_control"], json!(["node"]));
-        assert_eq!(shown["digest_diff"]["commands_anything"], json!(["rg"]));
-    }
-
-    #[test]
-    fn the_sheet_is_told_how_each_host_reads() {
-        let shown = bounded(&json!({
-            "network_hosts": ["localhost:8080", "127.1", "box.tail1234.ts.net", "api.example.com", "*.example.org", "*"],
-            "digest_diff": { "network_added": ["rebind.example.com", "*.example.net"] },
-        }));
-        assert_eq!(shown["network_local"], json!(["localhost:8080", "127.1"]));
-        assert_eq!(shown["network_named"], json!(["box.tail1234.ts.net", "api.example.com"]));
-        assert_eq!(shown["digest_diff"]["network_named"], json!(["rebind.example.com"]));
     }
 
     #[test]

@@ -11,12 +11,12 @@ end
 local function with_plugin(app: any, status: string)
 	app:set_state("plugins", {
 		state = "ready",
-		list = { { id = "stash", name = "Stash", status = status, permissions = { "ui.add", "draft" }, allowed = { "ui.add", "draft" } } },
+		list = { { id = "stash", name = "Stash", status = status, permissions = {}, allowed = {} } },
 	})
 	app:frames(5)
 end
 
-test("with no plugin that reads the draft, typing publishes nothing", function()
+test("with no plugin on, typing publishes nothing", function()
 	local app = open()
 	app:type("#chat-composer >> role:textbox", "a private thought")
 	app:frames(5)
@@ -27,7 +27,7 @@ test("with no plugin that reads the draft, typing publishes nothing", function()
 	expect(app:state("zeron.draft")).to_be_nil()
 end)
 
-test("with a plugin on that reads the draft, it follows what's typed, and goes with the plugin", function()
+test("with a plugin on, asking nothing, the draft follows what's typed, and goes with the plugin", function()
 	local app = open()
 	with_plugin(app, "on")
 	app:type("#chat-composer >> role:textbox", "first words")

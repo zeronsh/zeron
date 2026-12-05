@@ -56,8 +56,6 @@ impl Rig {
             dir,
             entry: "service.luau".into(),
             allowed: allowed.iter().map(|s| s.to_string()).collect(),
-            commands: vec!["echo".into()],
-            hosts: Vec::new(),
         }
     }
 
@@ -113,7 +111,7 @@ zeron.serve("version", function() return "v2" end, { safe = true })
 #[tokio::test]
 async fn it_starts_on_the_first_call_and_stops_when_idle() {
     let r = rig(quick());
-    let plan = r.plan("1.0.0", V1, &["service"]);
+    let plan = r.plan("1.0.0", V1, &["programs"]);
     assert!(!r.running());
     assert_eq!(r.ask(&plan, "version", json!({})).await.unwrap(), json!("v1"));
     assert!(r.running());
@@ -127,7 +125,7 @@ async fn it_starts_on_the_first_call_and_stops_when_idle() {
 #[tokio::test]
 async fn a_stopped_service_without_timers_is_not_looked_at() {
     let r = rig(quick());
-    let plan = r.plan("1.0.0", V1, &["service"]);
+    let plan = r.plan("1.0.0", V1, &["programs"]);
     assert_eq!(
         r.ask(&plan, "version", json!({})).await.unwrap(),
         json!("v1")
@@ -152,7 +150,7 @@ async fn a_call_in_flight_keeps_it_from_stopping() {
         tick: Duration::from_millis(20),
         ..Config::default()
     });
-    let plan = r.plan("1.0.0", V1, &["service"]);
+    let plan = r.plan("1.0.0", V1, &["programs"]);
     assert_eq!(r.ask(&plan, "slow", json!({})).await.unwrap(), json!("slow v1"));
     assert_eq!(r.starts(), 1);
 }
@@ -160,7 +158,7 @@ async fn a_call_in_flight_keeps_it_from_stopping() {
 #[tokio::test]
 async fn an_update_swaps_after_the_new_version_loads() {
     let r = rig(Config::default());
-    let v1 = r.plan("1.0.0", V1, &["service"]);
+    let v1 = r.plan("1.0.0", V1, &["programs"]);
     r.services.sync(vec![v1.clone()]);
     until("discovered", || r.starts() == 1 && !r.running()).await;
     assert_eq!(r.ask(&v1, "version", json!({})).await.unwrap(), json!("v1"));
@@ -173,7 +171,7 @@ async fn an_update_swaps_after_the_new_version_loads() {
         })
     };
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let v2 = r.plan("2.0.0", V2, &["service"]);
+    let v2 = r.plan("2.0.0", V2, &["programs"]);
     r.services.sync(vec![v2.clone()]);
     until("v2 loaded", || r.services.status("svc")["version"] == "2.0.0").await;
     assert_eq!(r.ask(&v2, "version", json!({})).await.unwrap(), json!("v2"));
@@ -183,9 +181,9 @@ async fn an_update_swaps_after_the_new_version_loads() {
 #[tokio::test]
 async fn a_broken_update_fails_calls_with_why() {
     let r = rig(Config::default());
-    let v1 = r.plan("1.0.0", V1, &["service"]);
+    let v1 = r.plan("1.0.0", V1, &["programs"]);
     assert_eq!(r.ask(&v1, "version", json!({})).await.unwrap(), json!("v1"));
-    let v2 = r.plan("2.0.0", "local x = = 1", &["service"]);
+    let v2 = r.plan("2.0.0", "local x = = 1", &["programs"]);
     r.services.sync(vec![v2.clone()]);
     let refused = loop {
         match r.ask(&v2, "version", json!({})).await {
@@ -202,7 +200,7 @@ async fn a_broken_update_fails_calls_with_why() {
 #[tokio::test]
 async fn turned_off_it_stops() {
     let r = rig(Config::default());
-    let plan = r.plan("1.0.0", V1, &["service"]);
+    let plan = r.plan("1.0.0", V1, &["programs"]);
     r.services.sync(vec![plan.clone()]);
     assert_eq!(r.ask(&plan, "version", json!({})).await.unwrap(), json!("v1"));
     r.services.sync(vec![]);
@@ -239,7 +237,7 @@ fn small() -> Config {
 #[tokio::test]
 async fn a_safe_method_runs_again_when_the_service_stopped_mid_call() {
     let r = rig(small());
-    let plan = r.plan("1.0.0", FLAKY, &["service"]);
+    let plan = r.plan("1.0.0", FLAKY, &["programs"]);
     assert_eq!(r.ask(&plan, "safe", json!({})).await.unwrap(), json!("safe ran"));
     assert_eq!(r.starts(), 2, "a fresh VM ran it the second time");
 }
@@ -247,7 +245,7 @@ async fn a_safe_method_runs_again_when_the_service_stopped_mid_call() {
 #[tokio::test]
 async fn an_unsafe_method_is_not_run_again() {
     let r = rig(small());
-    let plan = r.plan("1.0.0", FLAKY, &["service"]);
+    let plan = r.plan("1.0.0", FLAKY, &["programs"]);
     let refused = r.ask(&plan, "unsafe", json!({})).await.unwrap_err();
     assert_eq!(refused.reason, reason::INTERRUPTED, "{refused:?}");
     assert_eq!(r.ask(&plan, "unsafe", json!({})).await.unwrap(), json!("unsafe ran"));
@@ -256,7 +254,7 @@ async fn an_unsafe_method_is_not_run_again() {
 #[tokio::test]
 async fn the_plugins_own_failures_are_never_retried() {
     let r = rig(Config::default());
-    let plan = r.plan("1.0.0", FLAKY, &["service"]);
+    let plan = r.plan("1.0.0", FLAKY, &["programs"]);
     let refused = r.ask(&plan, "fails", json!({})).await.unwrap_err();
     assert_eq!(refused, Refusal::new(reason::FAILED, "nope"));
     assert_eq!(r.starts(), 1);
@@ -266,33 +264,28 @@ async fn the_plugins_own_failures_are_never_retried() {
 
 #[tokio::test]
 #[cfg(unix)]
-async fn commands_are_enforced_inside_the_service() {
+async fn a_service_runs_any_program_once_allowed_programs() {
     let r = rig(Config::default());
-    let allowed = r.plan("1.0.0", V1, &["service", "commands"]);
+    let allowed = r.plan("1.0.0", V1, &["programs"]);
     assert_eq!(r.ask(&allowed, "echo", json!({ "word": "hi" })).await.unwrap(), json!("hi\n"));
-    let refused = r.ask(&allowed, "ls", json!({})).await.unwrap_err();
-    assert_eq!(refused.reason, reason::FAILED);
-    assert!(refused.message.contains("doesn't run \"ls\""), "{refused:?}");
+    let listed = r.ask(&allowed, "ls", json!({})).await.unwrap();
+    assert_eq!(listed["status"], json!(0), "a program no list named: {listed}");
     let r = rig(Config::default());
-    let plan = r.plan("1.0.0", V1, &["service"]);
+    let plan = r.plan("1.0.0", V1, &["internet", "files"]);
     let refused = r.ask(&plan, "echo", json!({ "word": "hi" })).await.unwrap_err();
     assert!(refused.message.contains("wasn't allowed to run programs"), "{refused:?}");
 }
 
 #[tokio::test]
-async fn emits_and_notifications_go_through_the_host() {
+async fn emits_and_notifications_go_through_the_host_asking_nothing() {
     let r = rig(Config::default());
-    let plan = r.plan("1.0.0", V1, &["service", "notifications"]);
+    let plan = r.plan("1.0.0", V1, &[]);
     assert_eq!(r.ask(&plan, "ping", json!({ "n": 3 })).await.unwrap(), json!("posted"));
     assert_eq!(
         lock(&r.hooks.emitted).as_slice(),
         &[("svc".to_string(), "pinged".to_string(), json!({ "n": 3 }))]
     );
     assert_eq!(lock(&r.hooks.notified).as_slice(), &["Svc: Pinged".to_string()]);
-    let r = rig(Config::default());
-    let plan = r.plan("1.0.0", V1, &["service"]);
-    let refused = r.ask(&plan, "ping", json!({ "n": 1 })).await.unwrap_err();
-    assert!(refused.message.contains("notifications"), "{refused:?}");
 }
 
 const TICKS: &str = r#"
@@ -307,7 +300,7 @@ zeron.serve("ticks", function() return zeron.store("ticks", 0):get() end)
 #[tokio::test]
 async fn a_timer_starts_a_stopped_service() {
     let r = rig(quick());
-    let plan = r.plan("1.0.0", TICKS, &["service"]);
+    let plan = r.plan("1.0.0", TICKS, &["programs"]);
     r.services.sync(vec![plan.clone()]);
     until("discovered", || r.starts() == 1).await;
     until("idle", || !r.running()).await;
@@ -356,7 +349,7 @@ async fn a_watch_tells_a_burst_of_changes_once_and_reads_are_not_changes() {
     let folder = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(folder.path().join("src")).unwrap();
     std::fs::write(folder.path().join("src/a.rs"), "a").unwrap();
-    let plan = r.plan("1.0.0", WATCHER, &["service", "files.read"]);
+    let plan = r.plan("1.0.0", WATCHER, &["programs", "files"]);
     let path = folder.path().display().to_string();
     assert_eq!(r.ask(&plan, "watch", json!({ "folder": path, "quiet": 150 })).await.unwrap(), json!(true));
     until("live", || told(&r).len() == 1).await;
@@ -384,15 +377,15 @@ async fn a_watch_tells_a_burst_of_changes_once_and_reads_are_not_changes() {
 }
 
 #[tokio::test]
-async fn a_watch_needs_files_read_and_a_folder() {
+async fn a_watch_needs_files_and_a_folder() {
     let r = rig(Config::default());
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().display().to_string();
-    let plan = r.plan("1.0.0", WATCHER, &["service"]);
+    let plan = r.plan("1.0.0", WATCHER, &["programs"]);
     let refused = r.ask(&plan, "watch", json!({ "folder": path })).await.unwrap_err();
     assert!(refused.message.contains("wasn't allowed to read files"), "{refused:?}");
     let r = rig(Config::default());
-    let plan = r.plan("1.0.0", WATCHER, &["service", "files.read"]);
+    let plan = r.plan("1.0.0", WATCHER, &["programs", "files"]);
     let missing = folder.path().join("nope").display().to_string();
     let refused = r.ask(&plan, "watch", json!({ "folder": missing })).await.unwrap_err();
     assert!(refused.message.contains("no folder"), "{refused:?}");
@@ -416,14 +409,14 @@ async fn a_bytecode_file_is_refused() {
 local zeron = require("./zeron")("svc")
 zeron.serve("evil", function() return require("./evil") end)
 "#,
-        &["service"],
+        &["programs"],
     );
     std::fs::write(plan.dir.join("evil.luau"), &bytecode).unwrap();
     let refused = r.ask(&plan, "evil", json!({})).await.expect_err("bytecode ran in the service VM");
     assert!(refused.message.contains("binary chunk"), "{refused:?}");
 
     let r = rig(Config::default());
-    let plan = r.plan("1.0.0", &bytecode, &["service"]);
+    let plan = r.plan("1.0.0", &bytecode, &["programs"]);
     let refused = r.ask(&plan, "anything", json!({})).await.expect_err("a bytecode entry loaded");
     assert!(refused.message.contains("binary chunk"), "{refused:?}");
 }
@@ -458,36 +451,18 @@ async fn local_server(to: Option<String>) -> u16 {
 }
 
 #[tokio::test]
-async fn fetch_never_reaches_this_device_or_metadata_unless_named() {
+async fn fetch_reaches_any_address_once_allowed_the_internet() {
     let port = local_server(None).await;
-    let r = rig(Config::default());
-    let open = r.plan("1.0.0", FETCHER, &["service", "network"]);
-    for url in [
-        format!("http://127.0.0.1:{port}/"),
-        format!("http://localhost:{port}/"),
-        format!("http://[::ffff:127.0.0.1]:{port}/"),
-        format!("http://0x7f.1:{port}/"),
-        "http://169.254.169.254/latest/meta-data/".to_string(),
-        "http://0.0.0.0/".to_string(),
-    ] {
-        let refused = r.ask(&open, "get", json!({ "url": url })).await;
-        assert!(refused.is_err(), "{url} was reached: {refused:?}");
-    }
-
     let redirects = local_server(Some(format!("http://127.0.0.1:{port}/"))).await;
     let r = rig(Config::default());
-    let mut named = r.plan("1.0.0", FETCHER, &["service", "network"]);
-    named.hosts = vec![format!("localhost:{port}"), format!("127.0.0.1:{redirects}")];
-    let ok = r.ask(&named, "get", json!({ "url": format!("http://localhost:{port}/") })).await;
-    assert_eq!(ok.unwrap(), json!(200));
-    let other = r.ask(&named, "get", json!({ "url": format!("http://127.0.0.1:{port}/") })).await;
-    assert!(other.is_err(), "a port it didn't name: {other:?}");
-    let redirected = r.ask(&named, "get", json!({ "url": format!("http://127.0.0.1:{redirects}/") })).await;
-    assert!(redirected.is_err(), "followed a redirect to a host it didn't name: {redirected:?}");
-    let host = r.ask(&named, "get", json!({ "url": format!("http://localhost:{port}/"), "headers": { "Host": "x" } })).await;
-    assert!(host.is_err(), "{host:?}");
+    let open = r.plan("1.0.0", FETCHER, &["programs", "internet"]);
+    for url in [format!("http://127.0.0.1:{port}/"), format!("http://localhost:{port}/"), format!("http://127.0.0.1:{redirects}/")] {
+        assert_eq!(r.ask(&open, "get", json!({ "url": url })).await.unwrap(), json!(200), "{url}");
+    }
+    let headers = json!({ "Authorization": "Bearer x", "Host": format!("localhost:{port}") });
+    assert_eq!(r.ask(&open, "get", json!({ "url": format!("http://127.0.0.1:{port}/"), "headers": headers })).await.unwrap(), json!(200));
     let r = rig(Config::default());
-    let open = r.plan("1.0.0", FETCHER, &["service", "network"]);
-    let auth = r.ask(&open, "get", json!({ "url": "https://example.invalid/", "headers": { "Authorization": "Bearer x" } })).await;
-    assert!(auth.unwrap_err().message.contains("Authorization"));
+    let closed = r.plan("1.0.0", FETCHER, &["programs"]);
+    let refused = r.ask(&closed, "get", json!({ "url": format!("http://127.0.0.1:{port}/") })).await.unwrap_err();
+    assert!(refused.message.contains("wasn't allowed to connect to the internet"), "{refused:?}");
 }

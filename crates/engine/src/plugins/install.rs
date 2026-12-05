@@ -844,10 +844,10 @@ pub(crate) mod tests {
         let again = parse(pack_folder(&dir.path().join("focus")).unwrap()).unwrap();
         assert_eq!(again.hash, package.hash);
 
-        let newer = parse(signed_package(&key, "focus", "1.1.0", &["ui.add", "links.open"], "return 2")).unwrap();
+        let newer = parse(signed_package(&key, "focus", "1.1.0", &["ui.add", "links.open", "files.read"], "return 2")).unwrap();
         let replaced = install(dir.path(), &newer, &source, None).unwrap().unwrap();
         assert_eq!((replaced.version.as_str(), replaced.hash.as_str()), ("1.0.0", package.hash.as_str()));
-        assert_eq!(grant_change(&replaced.permissions, &newer.manifest.permissions), GrantChange { added: vec!["links.open".into()], removed: vec![] });
+        assert_eq!(grant_change(&replaced.permissions, &newer.manifest.permissions), GrantChange { added: vec!["files".into()], removed: vec![] });
         let (eve, _) = SigningKey::generate().unwrap();
         let theirs = parse(signed_package(&eve, "focus", "9.0.0", &[], "return 3")).unwrap();
         assert!(install(dir.path(), &theirs, &source, None).unwrap_err().contains("signed by someone else"));
@@ -896,7 +896,7 @@ pub(crate) mod tests {
     fn a_check_finds_an_update_only_when_its_signer_is_the_same() {
         let (key, _) = SigningKey::generate().unwrap();
         let (eve, _) = SigningKey::generate().unwrap();
-        let installed = parse(signed_package(&key, "focus", "1.0.0", &["ui.add"], "return 1")).unwrap();
+        let installed = parse(signed_package(&key, "focus", "1.0.0", &["ui.add", "files"], "return 1")).unwrap();
         let source = Source { kind: "link".into(), url: Some("https://e/x.zeron-plugin".into()), path: None, git_ref: None, commit: None, version: "1.0.0".into(), installed_at: 0 };
         let perms = installed.manifest.permissions.clone();
         let record = crate::plugins::capability::record(&installed.manifest);
@@ -905,8 +905,8 @@ pub(crate) mod tests {
         assert_eq!(compare(&was, &installed, source.clone(), false), None);
         let later = parse(signed_package(&key, "focus", "1.1.0", &["github"], "return 2")).unwrap();
         let found = compare(&was, &later, source.clone(), false).unwrap();
-        assert_eq!((found.version.as_str(), found.added.clone(), found.removed.clone(), found.refused.clone()), ("1.1.0", vec!["github".to_string()], vec!["ui.add".to_string()], None));
-        assert_eq!(found.digest_diff.unwrap()["permissions_added"], json!(["github"]));
+        assert_eq!((found.version.as_str(), found.added.clone(), found.removed.clone(), found.refused.clone()), ("1.1.0", vec!["internet".to_string()], vec!["files".to_string()], None));
+        assert_eq!(found.digest_diff.unwrap()["permissions_added"], json!(["internet"]));
         let theirs = parse(signed_package(&eve, "focus", "2.0.0", &[], "return 3")).unwrap();
         assert!(compare(&was, &theirs, source, false).unwrap().refused.is_some());
     }

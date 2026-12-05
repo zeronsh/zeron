@@ -5,9 +5,7 @@
   "description": "Zeron's member-card scenes behind a new chat, each layer moving with the pointer.",
   "icon": "icon.svg",
   "entry": "init.luau",
-  "permissions": [
-    "ui.change"
-  ],
+  "permissions": [],
   "ui": {
     "change": [
       "#new-chat-background"

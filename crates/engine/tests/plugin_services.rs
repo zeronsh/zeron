@@ -147,7 +147,6 @@ async fn install_asking(e: &Engine, dir: &Path, version: &str, more: &[&str]) {
         "id": "hello-devices", "name": "Hello devices", "version": version, "entry": "init.luau",
         "service": "service.luau",
         "permissions": permissions,
-        "commands": ["echo"],
         "icon": "icon.svg",
     });
     std::fs::write(folder.join("zeron-plugin.json"), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
@@ -246,7 +245,7 @@ async fn a_window_on_one_device_calls_its_service_on_another() {
         .unwrap();
     let item = on_b["plugins"].as_array().unwrap().iter().find(|p| p["id"] == "hello-devices").cloned().unwrap();
     assert_eq!(item["status"], "pending", "B lists its own: {item}");
-    assert_eq!(item["ask"], json!(["commands", "service"]), "{item}");
+    assert_eq!(item["ask"], json!(["programs"]), "{item}");
     assert_eq!(item["icon_svg"], ICON, "{item}");
     for review in [Value::Null, review(&a, "hello-devices").await] {
         let forwarded = a
@@ -422,7 +421,7 @@ async fn one_device_installs_and_allows_a_plugin_on_another() {
 
     let item = listed(&a, Some("device-b"), "hello-devices").await.unwrap();
     assert_eq!(item["status"], "pending", "{item}");
-    assert_eq!(item["ask"], json!(["commands", "service"]), "{item}");
+    assert_eq!(item["ask"], json!(["programs"]), "{item}");
     assert_eq!(item["author"]["kind"], "unknown", "{item}");
 
     let refused = as_agent(&a, methods::REVIEW_PLUGIN, json!({ "targetDeviceId": "device-b", "id": item["id"], "hash": item["hash"] })).await;
@@ -451,10 +450,10 @@ async fn one_device_installs_and_allows_a_plugin_on_another() {
     assert_eq!(decided["status"], "on", "{decided}");
     let on_b = listed(&b, None, "hello-devices").await.unwrap();
     assert_eq!(on_b["status"], "on", "{on_b}");
-    assert_eq!(on_b["allowed"], json!(["commands", "service"]), "{on_b}");
+    assert_eq!(on_b["allowed"], json!(["programs"]), "{on_b}");
     assert!(listed(&a, None, "hello-devices").await.is_none(), "approvals are per device");
 
-    install_asking(&c, &dir_c, "1.1.0", &["links.open"]).await;
+    install_asking(&c, &dir_c, "1.1.0", &["links.open", "files.read"]).await;
     let file = export(&c, &dirs.path().join("downloads-1.1")).await;
     let updated = send_file(&a, "device-b", &file).await.expect("updated on B from A");
     assert_eq!(updated["update"], true, "{updated}");
@@ -464,7 +463,7 @@ async fn one_device_installs_and_allows_a_plugin_on_another() {
     let review = review_on(&a, "device-b", &item).await.unwrap();
     assert_eq!(allow_on(&a, "device-b", &item, &review).await.unwrap()["status"], "on");
     let on_b = listed(&b, None, "hello-devices").await.unwrap();
-    assert_eq!(on_b["allowed"], json!(["commands", "links.open", "service"]), "{on_b}");
+    assert_eq!(on_b["allowed"], json!(["files", "programs"]), "{on_b}");
 
     let away = review_on(&a, "device-z", &item).await;
     assert!(away.as_ref().is_err_and(|e| e.contains("unreachable") || e.contains("timed out")), "{away:?}");

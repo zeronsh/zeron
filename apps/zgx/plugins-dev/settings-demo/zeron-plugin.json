@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "description": "A greeting in the title bar, set up in Settings → Greeter: whether it shows, what it says, its tone.",
   "entry": "init.luau",
-  "permissions": ["ui.add"],
+  "permissions": [],
   "settings_description": "What Greeter says in the title bar, and how.",
   "settings": [
     { "id": "show", "kind": "switch", "section": "Greeting", "label": "Show the greeting", "description": "A word of welcome in the title bar.", "default": true },

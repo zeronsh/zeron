@@ -6,17 +6,5 @@
   "icon": "icon.svg",
   "entry": "init.luau",
   "service": "service.luau",
-  "permissions": [
-    "ui.add",
-    "sessions.read",
-    "files.read",
-    "panel.tabs",
-    "service",
-    "commands",
-    "clipboard",
-    "compose"
-  ],
-  "commands": [
-    "git"
-  ]
+  "permissions": ["files", "programs"]
 }
