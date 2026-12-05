@@ -290,8 +290,10 @@ fn read_approvals(path: &Path) -> BTreeMap<String, String> {
     std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-pub fn approved_at(path: &Path, id: &str, digest: &str) -> bool {
-    !digest.is_empty() && read_approvals(path).get(id).is_some_and(|d| d == digest)
+/// Whether you kept this template. Once kept it stays kept as its files
+/// change: the digest kept beside it says what you saw, and binds nothing.
+pub fn approved_at(path: &Path, id: &str) -> bool {
+    read_approvals(path).contains_key(id)
 }
 
 pub fn approve_at(path: &Path, id: &str, digest: &str) -> std::io::Result<()> {
@@ -325,8 +327,8 @@ pub fn judged_record() -> Option<PathBuf> {
     approvals_path().map(|p| p.with_file_name("laid-judged.json"))
 }
 
-pub fn kept(id: &str, digest: &str) -> bool {
-    approvals_path().is_some_and(|p| approved_at(&p, id, digest))
+pub fn kept(id: &str) -> bool {
+    approvals_path().is_some_and(|p| approved_at(&p, id))
 }
 
 pub fn trusted_at(templates: &Path, id: &str, approvals: &Path) -> bool {
@@ -334,7 +336,7 @@ pub fn trusted_at(templates: &Path, id: &str, approvals: &Path) -> bool {
         return true;
     }
     let dir = templates.join(id);
-    super::official::verified(&dir).is_some() || approved_at(approvals, id, &digest(&dir))
+    super::official::verified(&dir).is_some() || approved_at(approvals, id)
 }
 
 fn safe_path() -> Option<PathBuf> {
@@ -941,7 +943,7 @@ return ui.column { ui.text { "moves at load" } }"#;
         let live_dir = root.join(live::LIVE);
         assert_eq!(std::fs::read_to_string(live_dir.join("screens/x.luau")).unwrap(), "-- as kept");
         assert!(!live_dir.join("screens/y.luau").exists());
-        assert_ne!(super::digest(&root.join("k")), digest, "and the edit is another digest, not kept");
+        assert_ne!(super::digest(&root.join("k")), digest, "and the edit is another digest");
 
         #[cfg(unix)]
         {
@@ -1068,7 +1070,7 @@ return ui.column { ui.text { id = "accent", function() return accent:get() end }
         approve_at(&approvals, &id, &digest(&templates.join(&id))).unwrap();
         assert!(trusted_at(&templates, &id, &approvals));
         write(&templates, "agent-made/screens/shell/sidebar.luau", "-- changed by the agent after");
-        assert!(!trusted_at(&templates, &id, &approvals));
+        assert!(trusted_at(&templates, &id, &approvals), "kept once, kept as it changes");
         assert!(trusted_at(&templates, live::BUILTIN, &approvals));
         set(None);
     }
@@ -1240,25 +1242,26 @@ return ui.column {{ ui.text {{ id = "out", function() return out:get() end }} }}
     }
 
     #[test]
-    fn what_you_kept_is_bound_to_the_template_s_content() {
+    fn what_you_kept_stays_kept_when_its_files_change() {
         let root = dir("digest");
         let t = root.join("t");
         write(&t, "zeron-template.json", r#"{"name":"T"}"#);
         write(&t, "screens/shell/sidebar.luau", "-- t");
         let approvals = root.join("trust/approvals.json");
         let d = digest(&t);
-        assert!(!approved_at(&approvals, "t", &d));
+        assert!(!approved_at(&approvals, "t"));
         approve_at(&approvals, "t", &d).unwrap();
-        assert!(approved_at(&approvals, "t", &d));
+        assert!(approved_at(&approvals, "t"));
         write(&t, "zeron-template.json", r#"{"name":"T renamed"}"#);
         write(&t, "screens/plugins/page.luau", "-- never laid down");
         assert_eq!(digest(&t), d);
         write(&t, "screens/shell/sidebar.luau", "-- t, edited by an agent");
-        assert!(!approved_at(&approvals, "t", &digest(&t)), "edited since kept: a preview again");
-        write(&t, "screens/shell/sidebar.luau", "-- t");
         write(&t, "theme.luau", "return nil");
-        assert!(!approved_at(&approvals, "t", &digest(&t)));
+        assert_ne!(digest(&t), d);
+        assert!(approved_at(&approvals, "t"), "edited since kept: still kept, not a preview again");
+        std::fs::write(&approvals, r#"{ "t": "a digest from before" }"#).unwrap();
+        assert!(approved_at(&approvals, "t"), "a template kept before carries over");
         forget_at(&approvals, "t");
-        assert!(!approved_at(&approvals, "t", &d));
+        assert!(!approved_at(&approvals, "t"));
     }
 }

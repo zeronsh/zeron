@@ -195,7 +195,7 @@ test("Zeron's own says so, shows what it can do, and can be turned off, not remo
 	expect(tree).to_contain("by Zeron")
 	expect(tree).to_contain("Your sessions' pull requests.")
 	expect(tree).to_contain('"by Zeron"')
-	expect(tree).to_contain('text "It can see your pull')
+	expect(tree).to_contain('text "It can reach the internet, read and change your files')
 	expect(app:has('role:switch "GitHub"')).to_be(true)
 	expect(app:has('role:button "Remove GitHub"')).to_be(false)
 	expect(app:has('role:button "Remove Focus"')).to_be(true)
@@ -207,7 +207,7 @@ test("narrow, one of Zeron's own still shows all it's allowed, wrapped under its
 	app:frames(20)
 	app:resize(560, 900)
 	app:frames(20)
-	local line = string.match(app:tree(), '[^\n]*text "It can see your pull[^\n]*') or ""
+	local line = string.match(app:tree(), '[^\n]*text "It can reach the internet[^\n]*') or ""
 	local h = tonumber(string.match(line, " %-?%d+,%-?%d+ %d+x(%d+)")) or 0
 	expect(h > 20).to_be(true)
 end)
@@ -220,7 +220,7 @@ test("the page checks sources as it opens, and a found update says what it asks 
 	app:command("update_found")
 	app:frames(20)
 	expect(app:tree()).to_contain("Update available: 2.0.0.")
-	expect(app:tree()).to_contain("It also asks to open links")
+	expect(app:tree()).to_contain("It also asks to run programs")
 	expect(row(app, "Focus")).to_be(focus)
 	app:click('role:button "Update"')
 	app:frames(20)

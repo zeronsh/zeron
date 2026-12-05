@@ -25,42 +25,6 @@ local function version(it: any): string?
 	return v
 end
 
-local function literal(list: { string }?): Node?
-	if not list or #list == 0 then
-		return nil
-	end
-	local rows: { Node } = {}
-	for _, v in list do
-		table.insert(rows, ui.text {
-			v,
-			font = "$font.mono",
-			text_size = "$font.size.sm",
-			line_height = "$font.line.sm",
-			color = "$text.secondary",
-			wrap = true,
-		})
-	end
-	return ui.column { w_full = true, gap = "$zeron.space.hair", table.unpack(rows) }
-end
-
-local function named(list: { words.Item }?): Node?
-	if not list or #list == 0 then
-		return nil
-	end
-	local rows: { Node } = {}
-	for _, t in list do
-		table.insert(rows, ui.column {
-			w_full = true,
-			gap = "$zeron.space.hair",
-			ui.text { t.name, font = "$font.mono", text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.primary", wrap = true },
-			if t.description
-				then ui.text { t.description, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary", wrap = true }
-				else nil,
-		})
-	end
-	return ui.column { w_full = true, gap = "$space.2", table.unpack(rows) }
-end
-
 local function line(l: words.Line): Node
 	return ui.row {
 		w_full = true,
@@ -95,8 +59,6 @@ local function line(l: words.Line): Node
 					wrap = true,
 				}
 				else nil,
-			literal(l.literal),
-			named(l.items),
 		},
 	}
 end
@@ -146,8 +108,6 @@ local Sheet = ui.component(function(props: { it: any, elsewhere: string? }): Nod
 	local it, elsewhere = props.it, props.elsewhere
 	local armed = ui.use_state(false)
 	local claiming = ui.use_state(false)
-	local detailed = ui.use_state(false)
-	local details = words.details(it)
 	ui.on_mount(function()
 		ui.after(M.ARM_MS, function()
 			armed:set(true)
@@ -155,17 +115,14 @@ local Sheet = ui.component(function(props: { it: any, elsewhere: string? }): Nod
 	end)
 	local shown = if elsewhere then words.on_device(it, elsewhere) else it
 	local lines = words.lines(shown, asked(it))
-	local grew = words.diff(shown)
 	local again = it.allowed and #it.allowed > 0 and it.status == "pending"
 	local unknown = not (it.author and (it.author.kind == "you" or it.author.kind == "verified"))
 	local claimable = unknown and it.status ~= "tampered" and not elsewhere
 	local v = version(it)
 
 	local asks: Node
-	if #lines == 0 and #grew == 0 then
+	if #lines == 0 then
 		asks = ui.text { ui.t("plugins.consent.asks_nothing"), text_size = "$font.size.md", color = "$text.secondary", wrap = true }
-	elseif #lines == 0 then
-		asks = ui.div {}
 	else
 		asks = section(if again then ui.t("plugins.consent.asks_again") else ui.t("plugins.consent.asks"), lines)
 	end
@@ -319,49 +276,7 @@ local Sheet = ui.component(function(props: { it: any, elsewhere: string? }): Nod
 						body = why_unknown(it),
 					}
 					else nil,
-				if #grew > 0 then section(ui.t("plugins.consent.grew"), grew) else nil,
 				asks,
-				if #details > 0
-					then ui.column {
-						w_full = true,
-						gap = "$space.2",
-						ui.row {
-							ds.Button {
-								id = "consent-details",
-								tone = "ghost",
-								size = "sm",
-								on_click = function()
-									detailed:toggle()
-								end,
-								function(): string
-									return if detailed:get() then ui.t("plugins.consent.details_hide"):get() else ui.t("plugins.consent.details"):get()
-								end,
-							},
-						},
-						ui.show(
-							function(): boolean
-								return detailed:get()
-							end,
-							ui.column {
-								id = "consent-details-list",
-								w_full = true,
-								gap = "$space.3",
-								table.unpack((function(): { Node }
-									local out: { Node } = {}
-									for _, d in details do
-										table.insert(out, ui.column {
-											w_full = true,
-											gap = "$zeron.space.hair",
-											ui.text { d.title, text_size = "$font.size.sm", color = "$text.secondary" },
-											literal(d.list),
-										})
-									end
-									return out
-								end)()),
-							}
-						),
-					}
-					else nil,
 				if elsewhere
 					then ui.text {
 						ui.t("plugins.consent.allow_there", { device = elsewhere }),

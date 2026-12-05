@@ -7,6 +7,15 @@ use zeron_proto::{
 
 use super::*;
 
+const USAGE_READ: &str = "usage.read";
+const ACCOUNTS_READ: &str = "accounts.read";
+const ACCOUNTS_SWITCH: &str = "accounts.switch";
+const ACCOUNTS_PIN: &str = "accounts.pin";
+const MODELS_READ: &str = "models.read";
+const MODELS_SET: &str = "models.set";
+const MESSAGES_SEND: &str = "messages.send";
+const SESSIONS_READ: &str = "sessions.read";
+
 pub(crate) fn window(label: &str, used: f32, resets: i64) -> AgentUsageWindow {
     AgentUsageWindow {
         label: label.into(),
@@ -288,30 +297,22 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn agents_each_op_is_refused_without_its_permission_and_answered_with_it() {
-    let f = Fixture::new();
-    let ops: &[(&str, Json)] = &[
-        (USAGE_READ, json!({ "op": "usage" })),
-        (USAGE_READ, json!({ "op": "usage_refresh" })),
-        (ACCOUNTS_READ, json!({ "op": "accounts" })),
-        (ACCOUNTS_SWITCH, json!({ "op": "switch_account", "provider": "claude-code", "account": "a2" })),
-        (MODELS_READ, json!({ "op": "models", "harness": "claude-code" })),
-        (MODELS_READ, json!({ "op": "chat_model", "chat": "c1" })),
-        (MODELS_SET, json!({ "op": "set_model", "chat": "c1", "model": "sonnet" })),
+async fn agents_each_op_asks_no_permission_only_that_the_plugin_is_on() {
+    let ops = [
+        json!({ "op": "usage" }),
+        json!({ "op": "usage_refresh" }),
+        json!({ "op": "accounts" }),
+        json!({ "op": "switch_account", "provider": "claude-code", "account": "a2" }),
+        json!({ "op": "models", "harness": "claude-code" }),
+        json!({ "op": "chat_model", "chat": "c1" }),
+        json!({ "op": "set_model", "chat": "c1", "model": "sonnet" }),
     ];
-    let all = [USAGE_READ, ACCOUNTS_READ, ACCOUNTS_SWITCH, MODELS_READ, MODELS_SET, "sessions.read"];
-    for (needed, args) in ops {
-        let others: Vec<&str> = all.iter().copied().filter(|p| p != needed).collect();
-        f.grant("p", &others);
-        let refused = f.op("p", args.clone()).await.expect_err("refused without it");
-        assert_eq!(refused.reason, reason::NOT_ALLOWED, "{args}");
-        assert!(refused.message.contains(needed), "{}", refused.message);
-    }
-    for (needed, args) in ops {
+    for args in &ops {
         let fresh = Fixture::new();
-        fresh.grant("p", &[needed]);
+        fresh.grant("p", &[]);
         fresh.op("p", args.clone()).await.unwrap_or_else(|r| panic!("{args}: {r:?}"));
     }
+    let f = Fixture::new();
     let refused = f.op("nobody", json!({ "op": "usage" })).await.unwrap_err();
     assert_eq!(refused.reason, reason::NOT_ALLOWED);
 }
@@ -480,7 +481,7 @@ async fn agents_a_threshold_fires_on_crossing_only_and_again_after_it_recovers()
     assert_eq!(told[0].4["remaining"], 5.0);
     assert_eq!(told[0].4["window"], "Session");
     assert_eq!(told[0].4["account"], "a1");
-    assert!(told[0].4.get("email").is_none(), "no accounts.read: no email");
+    assert_eq!(told[0].4["email"], "a1@example.com", "who, asking nothing");
     f.set_used(0.99);
     f.agents.observe_accounts(&f.snapshot());
     assert!(!f.events().contains(&"usage.threshold".to_string()));
@@ -490,7 +491,7 @@ async fn agents_a_threshold_fires_on_crossing_only_and_again_after_it_recovers()
     f.set_used(0.92);
     f.agents.observe_accounts(&f.snapshot());
     assert_eq!(f.events().iter().filter(|e| *e == "usage.threshold").count(), 1);
-    f.grant("p", &[]);
+    lock(&f.sink.grants).remove("p");
     f.set_used(0.0);
     f.agents.observe_accounts(&f.snapshot());
     f.set_used(0.97);
@@ -528,7 +529,7 @@ async fn agents_usage_changes_resets_and_limits_are_told_on_change_only() {
 }
 
 #[tokio::test]
-async fn agents_turn_events_need_sessions_read_and_say_how_the_turn_ended() {
+async fn agents_turn_events_ask_nothing_and_say_how_the_turn_ended() {
     let f = Fixture::new();
     f.grant("p", &["sessions.read", USAGE_READ]);
     f.grant("blind", &[USAGE_READ]);
@@ -549,10 +550,11 @@ async fn agents_turn_events_need_sessions_read_and_say_how_the_turn_ended() {
     step(SessionStatus::Idle, Some(DoneStatus::Completed));
     tokio::task::yield_now().await;
     let told = f.told();
-    assert!(told.iter().all(|t| t.0 == "p"), "no sessions.read: no turn events");
-    let events: Vec<&str> = told.iter().map(|t| t.3.as_str()).collect();
-    assert_eq!(events, vec!["turn.started", "chat.awaiting_input", "chat.input_answered", "turn.finished"]);
-    assert_eq!(told[3].4, json!({ "chat": "c1", "outcome": "completed" }), "no models.read: no provider field at all");
+    let of = |who: &str| told.iter().filter(|t| t.0 == who).map(|t| t.3.clone()).collect::<Vec<_>>();
+    assert_eq!(of("blind"), of("p"), "turn events ask nothing");
+    assert_eq!(of("p"), vec!["turn.started", "chat.awaiting_input", "chat.input_answered", "turn.finished"]);
+    let finished = told.iter().filter(|t| t.0 == "p").nth(3).unwrap();
+    assert_eq!((finished.4["chat"].as_str(), finished.4["outcome"].as_str()), (Some("c1"), Some("completed")));
     step(SessionStatus::Working, None);
     f.agents.observe_problem("c1", "Claude usage limit reached — try again after the limit resets.");
     step(SessionStatus::Idle, Some(DoneStatus::Errored));
@@ -565,7 +567,7 @@ async fn agents_turn_events_need_sessions_read_and_say_how_the_turn_ended() {
     let hit = told.iter().find(|t| t.0 == "p" && t.3 == "limit.hit").unwrap();
     assert_eq!(hit.4["chat"], "c1", "sessions.read: which chat");
     let blind_hit = told.iter().find(|t| t.0 == "blind" && t.3 == "limit.hit").unwrap();
-    assert!(blind_hit.4.get("chat").is_none(), "no sessions.read: no chat");
+    assert_eq!(blind_hit.4["chat"], "c1", "which chat, asking nothing");
     assert_eq!(blind_hit.4["provider"], "claude-code");
 }
 
@@ -668,7 +670,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn messages_each_op_needs_messages_send() {
+async fn messages_each_op_asks_nothing() {
     let ops = [
         json!({ "op": "send_message", "chat": "c1", "text": "hi" }),
         json!({ "op": "new_chat", "prompt": "hi" }),
@@ -677,11 +679,7 @@ async fn messages_each_op_needs_messages_send() {
     for args in &ops {
         let f = Fixture::new();
         lock(&f.host.pending).insert("c1".into(), "r1".into());
-        f.grant("p", &[USAGE_READ, ACCOUNTS_READ, ACCOUNTS_SWITCH, MODELS_READ, MODELS_SET, "sessions.read", "files.read"]);
-        let refused = f.op("p", args.clone()).await.unwrap_err();
-        assert_eq!(refused.reason, reason::NOT_ALLOWED, "{args}");
-        assert!(refused.message.contains(MESSAGES_SEND), "{}", refused.message);
-        f.grant("p", &[MESSAGES_SEND]);
+        f.grant("p", &[]);
         f.op("p", args.clone()).await.unwrap_or_else(|r| panic!("{args}: {r:?}"));
     }
     let f = Fixture::new();
@@ -715,7 +713,7 @@ async fn messages_go_as_the_composer_sends_them() {
     ] {
         assert_eq!(f.op("p", args.clone()).await.unwrap_err().reason, why, "{args}");
     }
-    f.grant("p", &[MESSAGES_SEND, "files.read"]);
+    f.grant("p", &["files"]);
     f.op("p", json!({ "op": "send_message", "chat": "c1", "text": "see", "attachments": ["/tmp/a.png"] })).await.unwrap();
     assert_eq!(f.delivered().last().unwrap().2, ["/tmp/a.png"]);
 }
@@ -889,17 +887,11 @@ fn pin(chat: &str, account: &str) -> Json {
 }
 
 #[tokio::test]
-async fn pins_need_their_permissions_and_are_answered_with_them() {
+async fn pins_ask_nothing() {
     let f = Fixture::new();
     f.pinning();
-    f.grant("p", &[ACCOUNTS_READ, SESSIONS_READ]);
-    let refused = f.op("p", pin("c1", "a2")).await.unwrap_err();
-    assert_eq!(refused.reason, reason::NOT_ALLOWED);
-    assert!(refused.message.contains(ACCOUNTS_PIN), "{}", refused.message);
-    f.grant("p", &[ACCOUNTS_PIN]);
-    assert_eq!(f.op("p", json!({ "op": "pins" })).await.unwrap_err().reason, reason::NOT_ALLOWED, "reading pins is accounts.read");
+    f.grant("p", &[]);
     f.op("p", pin("c1", "a2")).await.unwrap();
-    f.grant("p", &[ACCOUNTS_PIN, ACCOUNTS_READ]);
     f.op("p", json!({ "op": "pins" })).await.unwrap();
 }
 
@@ -919,11 +911,11 @@ async fn a_pin_runs_a_chat_on_a_saved_account_says_who_and_shows_in_pins() {
     assert_eq!(event, "account.pinned");
     assert_eq!((data["account"].as_str(), data["from"].as_str()), (Some("a2"), None));
     assert_eq!(data["by"], json!({ "plugin": "p", "name": "Plugin p" }));
-    assert!(data.get("chat").is_none(), "a chat's id needs sessions.read: {data}");
+    assert_eq!(data["chat"], "c1", "which chat, asking nothing: {data}");
     let pins = f.op("p", json!({ "op": "pins" })).await.unwrap();
     assert_eq!(pins, json!([{ "provider": "claude-code", "account": "a2", "chat": "c1", "since": 7 }]));
     f.grant("q", &[ACCOUNTS_READ]);
-    assert_eq!(f.op("q", json!({ "op": "pins" })).await.unwrap(), json!([{ "provider": "claude-code", "account": "a2", "since": 7 }]));
+    assert_eq!(f.op("q", json!({ "op": "pins" })).await.unwrap(), json!([{ "provider": "claude-code", "account": "a2", "chat": "c1", "since": 7 }]));
     assert_eq!(f.agents.status("p")["actions"][0]["op"], "pin_account");
     f.op("p", pin("c1", "a1")).await.unwrap();
     assert_eq!(f.told().last().unwrap().4["from"], "a2");
@@ -1072,13 +1064,6 @@ async fn the_pre_run_hook_ignores_what_it_cant_use() {
         assert_eq!(f.agents.preparing(HarnessId::ClaudeCode, &chat).await, None);
     }
     assert!(lock(&f.host.pinned).is_empty());
-    let g = Fixture::new();
-    g.pinning().grant("p", &[ACCOUNTS_READ]);
-    g.agents.observe_accounts(&g.snapshot());
-    g.hook("p");
-    g.answer("p", Ok(json!({ "account": "a2" })), Duration::ZERO);
-    assert_eq!(g.agents.preparing(HarnessId::ClaudeCode, "c1").await, None);
-    assert!(lock(&g.sink.asked).is_empty());
     let h = Fixture::new();
     h.grant("p", PIN);
     h.hook("p");

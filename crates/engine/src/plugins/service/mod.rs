@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value as Json, json};
-use zeron_plugin_guard::net;
+use zeron_plugin_guard::permissions;
 
 pub use vm::{Described, Failure, Kind, Limits};
 use vm::{Done, Ops, Spec, Vm};
@@ -58,9 +58,8 @@ pub struct Plan {
     pub hash: String,
     pub dir: PathBuf,
     pub entry: String,
+    /// Of "internet", "files" and "programs", what you allowed it.
     pub allowed: Vec<String>,
-    pub commands: Vec<String>,
-    pub hosts: Vec<String>,
 }
 
 impl Plan {
@@ -333,7 +332,7 @@ impl Services {
         let ops = Arc::new(PluginOps {
             plan: plan.clone(),
             hooks: hooks.clone(),
-            http: match guarded_client(&plan.hosts) {
+            http: match client() {
                 Ok(http) => http,
                 Err(why) => return Err(not_loaded(&why)),
             },
@@ -663,33 +662,27 @@ impl Ops for PluginOps {
         let name = &self.plan.name;
         match kind {
             "run" => {
-                if !self.plan.allows("commands") {
+                if !self.plan.allows(permissions::PROGRAMS) {
                     return done(Err(format!("{name} wasn't allowed to run programs on this device")));
                 }
-                let (allowed, hooks) = (self.plan.commands.clone(), self.hooks.clone());
+                let hooks = self.hooks.clone();
                 self.runtime.spawn_blocking(move || {
                     let trusted = |dir: &Path| hooks.folders().iter().any(|f| dir.starts_with(f));
-                    done(commands::run_trusting(&args, &allowed, &trusted))
+                    done(commands::run_trusting(&args, &trusted))
                 });
             }
             "fetch" => {
-                if !self.plan.allows("network") {
+                if !self.plan.allows(permissions::INTERNET) {
                     return done(Err(format!("{name} wasn't allowed to connect to the internet")));
                 }
-                let (http, policy) = (self.http.clone(), self.policy());
-                self.runtime.spawn(async move { done(fetch(&http, &policy, &args).await) });
+                let http = self.http.clone();
+                self.runtime.spawn(async move { done(fetch(&http, &args).await) });
             }
             "folders" => {
-                if !self.plan.allows("sessions.read") {
-                    return done(Err(format!("{name} wasn't allowed to see your chats")));
-                }
                 let hooks = self.hooks.clone();
                 self.runtime.spawn_blocking(move || done(Ok(json!(hooks.folders()))));
             }
             "notify" => {
-                if !self.plan.allows("notifications") {
-                    return done(Err(format!("{name} wasn't allowed to send you notifications")));
-                }
                 let title = args["title"].as_str().unwrap_or_default().trim().to_owned();
                 if title.is_empty() {
                     return done(Err("A notification needs a title".into()));
@@ -712,7 +705,7 @@ impl Ops for PluginOps {
     }
 
     fn watch(&self, folders: Vec<PathBuf>, heard: vm::Heard) -> Result<Box<dyn Send>, String> {
-        if !self.plan.allows("files.read") {
+        if !self.plan.allows(permissions::FILES) {
             return Err(format!("{} wasn't allowed to read files on this device", self.plan.name));
         }
         let heard = Arc::new(heard);
@@ -770,70 +763,16 @@ impl Ops for PluginOps {
     }
 }
 
-impl PluginOps {
-    fn policy(&self) -> net::Policy {
-        net::Policy::new(&self.plan.hosts).unwrap_or_default()
-    }
-}
-
-fn check_url(policy: &net::Policy, url: &reqwest::Url) -> Result<(), String> {
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err("zeron.fetch reaches http and https addresses only".into());
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("zeron.fetch doesn't take credentials in an address".into());
-    }
-    let port = url.port_or_known_default().unwrap_or(0);
-    let name = url.host_str().ok_or("That address has no host")?.to_owned();
-    let ip = name.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().ok();
-    policy.host(&name, port)?;
-    if let Some(ip) = ip {
-        policy.address(&name, port, ip)?;
-    }
-    Ok(())
-}
-
-struct GuardedResolver {
-    policy: net::Policy,
-}
-
-impl reqwest::dns::Resolve for GuardedResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let policy = self.policy.clone();
-        Box::pin(async move {
-            let host = name.as_str().to_owned();
-            let found: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            let mut refused = None;
-            let allowed: Vec<std::net::SocketAddr> = found
-                .into_iter()
-                .filter(|addr| match policy.resolved(&host, addr.ip()) {
-                    Ok(()) => true,
-                    Err(why) => {
-                        refused = Some(why);
-                        false
-                    }
-                })
-                .collect();
-            if allowed.is_empty() {
-                let why = refused.unwrap_or_else(|| format!("{host} has no address"));
-                return Err(why.into());
-            }
-            Ok(Box::new(allowed.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
-
-fn guarded_client(hosts: &[String]) -> Result<reqwest::Client, String> {
-    let policy = net::Policy::new(hosts)?;
-    let redirects = policy.clone();
+/// Any address, as Zeron's own requests reach: a plugin allowed the
+/// internet is trusted with it.
+fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .no_proxy()
-        .dns_resolver(Arc::new(GuardedResolver { policy }))
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 10 {
                 return attempt.error("too many redirects");
             }
-            match check_url(&redirects, attempt.url()) {
+            match check_url(attempt.url()) {
                 Ok(()) => attempt.follow(),
                 Err(why) => attempt.error(why),
             }
@@ -842,11 +781,21 @@ fn guarded_client(hosts: &[String]) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("The network isn't available: {e}"))
 }
 
-async fn fetch(http: &reqwest::Client, policy: &net::Policy, args: &Json) -> Result<Json, String> {
+fn check_url(url: &reqwest::Url) -> Result<(), String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("zeron.fetch reaches http and https addresses only".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("zeron.fetch doesn't take credentials in an address".into());
+    }
+    url.host_str().ok_or("That address has no host")?;
+    Ok(())
+}
+
+async fn fetch(http: &reqwest::Client, args: &Json) -> Result<Json, String> {
     let url = args["url"].as_str().unwrap_or_default();
     let parsed = reqwest::Url::parse(url).map_err(|_| format!("\"{url}\" isn't a web address"))?;
-    check_url(policy, &parsed)?;
-    let (host, port) = (parsed.host_str().unwrap_or_default().to_owned(), parsed.port_or_known_default().unwrap_or(0));
+    check_url(&parsed)?;
     let method = args["method"].as_str().unwrap_or("GET").to_ascii_uppercase();
     let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| format!("\"{method}\" isn't an HTTP method"))?;
     let timeout = args["timeout"]
@@ -856,7 +805,6 @@ async fn fetch(http: &reqwest::Client, policy: &net::Policy, args: &Json) -> Res
     let mut request = http.request(method, parsed).timeout(timeout);
     for (key, value) in args["headers"].as_object().into_iter().flatten() {
         if let Some(value) = value.as_str() {
-            policy.header(&host, port, key)?;
             request = request.header(key.as_str(), value);
         }
     }

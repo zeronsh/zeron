@@ -4,44 +4,6 @@ use serde::Serialize;
 
 pub const MANIFEST_FILE: &str = "zeron-plugin.json";
 
-pub const KNOWN_PERMISSIONS: &[&str] = &[
-    "ui.add",
-    "ui.change",
-    "ui.replace",
-    "profile.read",
-    "sessions.read",
-    "messages.read",
-    "account.email",
-    "files.read",
-    "panel.tabs",
-    "pages.add",
-    "github",
-    "github.write",
-    "links.open",
-    "notifications",
-    "navigate",
-    "compose",
-    "draft",
-    "network",
-    "clipboard",
-    "files",
-    "web",
-    "windows",
-    "scene3d",
-    "tools",
-    "devices",
-    "native",
-    "commands",
-    "service",
-    "usage.read",
-    "accounts.read",
-    "accounts.switch",
-    "accounts.pin",
-    "models.read",
-    "models.set",
-    "messages.send",
-];
-
 pub const RESERVED_IDS: &[&str] = &["templates", "zeron", "app"];
 
 pub const RESERVED_ID_ERROR: &str = "Zeron already uses that name";
@@ -62,10 +24,6 @@ pub fn check_id(id: &str) -> Result<(), String> {
         return Err(RESERVED_ID_ERROR.into());
     }
     Ok(())
-}
-
-pub fn valid_command(name: &str) -> bool {
-    zeron_plugin_guard::commands::valid_name(name)
 }
 
 pub fn valid_service_path(path: &str) -> bool {
@@ -166,13 +124,18 @@ pub struct Manifest {
     pub description: String,
     pub entry: String,
     pub author: Option<String>,
+    /// What it asks of you: of "internet", "files" and "programs", sorted.
+    /// Older names in its manifest map onto these (see
+    /// `zeron_plugin_guard::permissions`); an MCP server or a service runs
+    /// programs.
     pub permissions: Vec<String>,
+    /// It names "messages.read": the open chat's messages come in its records.
+    /// That asks nothing; it saves every other plugin the work.
+    pub reads_messages: bool,
     pub ui: UiSpec,
     pub tools: Vec<ToolSpec>,
     pub mcp: Option<McpSpec>,
-    pub commands: Vec<String>,
     pub service: Option<String>,
-    pub network_hosts: Vec<String>,
     pub signature: Option<Result<SignatureSpec, ()>>,
     problem: Option<String>,
 }
@@ -338,10 +301,6 @@ impl Manifest {
                 None
             }
         };
-        let commands = string_list(object.get("commands"), "\"commands\"").unwrap_or_else(|e| {
-            problems.push(e);
-            Vec::new()
-        });
         let service = match object.get("service") {
             None | Some(serde_json::Value::Null) => None,
             Some(serde_json::Value::String(path)) => Some(path.clone()),
@@ -350,20 +309,14 @@ impl Manifest {
                 None
             }
         };
-        let network_hosts = match object.get("network") {
-            None | Some(serde_json::Value::Null) => Vec::new(),
-            Some(serde_json::Value::Object(network)) => {
-                string_list(network.get("hosts"), "network.hosts").unwrap_or_else(|e| {
-                    problems.push(e);
-                    Vec::new()
-                })
-            }
-            Some(_) => {
-                problems.push("Its \"network\" must be an object (\"hosts\": [\"api.example.com\"])".into());
-                Vec::new()
-            }
-        };
         let signature = object.get("signature").map(parse_signature);
+        let unknown = permissions.iter().find(|p| !zeron_plugin_guard::permissions::known(p)).cloned();
+        let reads_messages = permissions.iter().any(|p| p == "messages.read");
+        let mut asked = permissions;
+        if mcp.is_some() || service.is_some() {
+            asked.push(zeron_plugin_guard::permissions::PROGRAMS.to_owned());
+        }
+        let permissions = zeron_plugin_guard::permissions::mapped(&asked);
         let mut manifest = Manifest {
             raw: raw.clone(),
             id,
@@ -373,75 +326,27 @@ impl Manifest {
             entry,
             author,
             permissions,
+            reads_messages,
             ui,
             tools,
             mcp,
-            commands,
             service,
-            network_hosts,
             signature,
             problem: None,
         };
-        manifest.problem = problems.into_iter().next().or_else(|| manifest.rules());
+        let unknown = unknown.map(|name| format!("It asks for \"{name}\", which isn't a permission Zeron knows"));
+        manifest.problem = problems.into_iter().next().or(unknown).or_else(|| manifest.rules());
         Ok(manifest)
     }
 
     fn rules(&self) -> Option<String> {
-        if let Some(unknown) = self
-            .permissions
-            .iter()
-            .find(|p| !KNOWN_PERMISSIONS.contains(&p.as_str()))
-        {
+        if let Some(path) = self.service.as_ref().filter(|path| !valid_service_path(path)) {
             return Some(format!(
-                "It asks for \"{unknown}\", which isn't a permission Zeron knows"
+                "Its service \"{path}\" must be a .luau file inside it, by a relative path"
             ));
-        }
-        let asks = |p: &str| self.permissions.iter().any(|have| have == p);
-        if !self.network_hosts.is_empty() && !asks("network") {
-            return Some("It names hosts to reach but doesn't ask for \"network\"".into());
-        }
-        if let Err(problem) = zeron_plugin_guard::net::Policy::new(&self.network_hosts) {
-            return Some(problem);
-        }
-        if !self.tools.is_empty() && !asks("tools") {
-            return Some("It lists tools but doesn't ask for the \"tools\" permission".into());
-        }
-        if self.mcp.is_some() && !asks("native") {
-            return Some(
-                "It has an MCP server but doesn't ask for the \"native\" permission".into(),
-            );
-        }
-        if !self.commands.is_empty() && !asks("commands") {
-            return Some("It names programs to run but doesn't ask for \"commands\"".into());
-        }
-        if asks("commands") && self.commands.is_empty() {
-            return Some("It asks for \"commands\" but names no program to run".into());
-        }
-        if let Some(bad) = self.commands.iter().find(|c| !valid_command(c)) {
-            return Some(format!("\"{bad}\" isn't a program's name: name it as it's found on the PATH"));
-        }
-        match &self.service {
-            Some(_) if !asks("service") => {
-                return Some("It has a service but doesn't ask for \"service\"".into());
-            }
-            None if asks("service") => {
-                return Some("It asks for \"service\" but has none (\"service\": \"service.luau\")".into());
-            }
-            Some(path) if !valid_service_path(path) => {
-                return Some(format!(
-                    "Its service \"{path}\" must be a .luau file inside it, by a relative path"
-                ));
-            }
-            _ => {}
-        }
-        if !self.ui.change.is_empty() && !asks("ui.change") {
-            return Some("It changes parts of Zeron but doesn't ask for \"ui.change\"".into());
         }
         if let Some(problem) = self.ui.change.iter().find_map(|t| change_target_problem(t)) {
             return Some(problem);
-        }
-        if !self.ui.replace.is_empty() && !asks("ui.replace") {
-            return Some("It replaces screens but doesn't ask for \"ui.replace\"".into());
         }
         for screen in &self.ui.replace {
             if !screen.starts_with("@app/screens/") {
@@ -477,10 +382,6 @@ impl Manifest {
         }
         value
     }
-
-    pub fn asks(&self, permission: &str) -> bool {
-        self.permissions.iter().any(|p| p == permission)
-    }
 }
 
 #[cfg(test)]
@@ -499,22 +400,49 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_runs_only_the_programs_it_names_with_the_permission() {
-        let with = |permissions: serde_json::Value, commands: serde_json::Value| {
+    fn plugins_manifest_old_permissions_map_to_the_three() {
+        let asks = |permissions: serde_json::Value, extra: serde_json::Value| {
             let mut m = base();
             m["permissions"] = permissions;
-            if !commands.is_null() {
-                m["commands"] = commands;
+            for (k, v) in extra.as_object().unwrap() {
+                m[k] = v.clone();
             }
-            m
+            let m = Manifest::from_value(m).unwrap();
+            assert_eq!(m.problem(), None);
+            m.permissions
         };
-        let ok = Manifest::from_value(with(serde_json::json!(["commands"]), serde_json::json!(["gh", "git"]))).unwrap();
-        assert_eq!((ok.problem(), ok.commands.clone()), (None, vec!["gh".to_string(), "git".to_string()]));
-        assert!(problem(with(serde_json::json!([]), serde_json::json!(["gh"]))).unwrap().contains("doesn't ask for \"commands\""));
-        assert!(problem(with(serde_json::json!(["commands"]), serde_json::Value::Null)).unwrap().contains("names no program"));
-        for bad in ["/usr/bin/gh", "../gh", "gh git", "", "-rf"] {
-            assert!(problem(with(serde_json::json!(["commands"]), serde_json::json!([bad]))).is_some(), "{bad}");
-        }
+        let none = serde_json::json!({});
+        let git = serde_json::json!(["ui.add", "sessions.read", "files.read", "panel.tabs", "service", "commands", "clipboard", "compose"]);
+        assert_eq!(asks(git, serde_json::json!({ "commands": ["git"], "service": "service.luau" })), ["files", "programs"]);
+        let github = serde_json::json!(["ui.add", "navigate", "links.open", "pages.add", "notifications", "network", "github", "commands"]);
+        assert_eq!(asks(github, serde_json::json!({ "commands": ["gh", "git"], "network": { "hosts": ["api.github.com"] } })), ["internet", "programs"]);
+        assert_eq!(asks(serde_json::json!(["web", "github.write", "files"]), none.clone()), ["files", "internet"]);
+        assert_eq!(asks(serde_json::json!(["native"]), serde_json::json!({ "mcp": { "command": "gh" } })), ["programs"]);
+        let ignored = serde_json::json!(["ui.change", "ui.replace", "profile.read", "messages.read", "account.email", "draft", "clipboard", "windows",
+            "scene3d", "tools", "devices", "usage.read", "accounts.read", "accounts.switch", "accounts.pin", "models.read", "models.set", "messages.send"]);
+        assert!(asks(ignored, none.clone()).is_empty());
+        assert_eq!(asks(serde_json::json!(["internet", "files", "programs", "programs"]), none.clone()), ["files", "internet", "programs"]);
+    }
+
+    #[test]
+    fn plugins_manifest_lists_no_longer_need_their_permission() {
+        let ok = |extra: serde_json::Value| {
+            let mut m = base();
+            for (k, v) in extra.as_object().unwrap() {
+                m[k] = v.clone();
+            }
+            let m = Manifest::from_value(m).unwrap();
+            assert_eq!(m.problem(), None, "{extra}");
+            m.permissions
+        };
+        assert!(ok(serde_json::json!({ "commands": ["gh", "/usr/bin/x", ""] })).is_empty(), "a program list limits nothing and asks nothing");
+        assert!(ok(serde_json::json!({ "network": { "hosts": ["api.example.com", "*"] }, "permissions": [] })).is_empty());
+        assert!(ok(serde_json::json!({ "tools": [{ "name": "count" }] })).is_empty());
+        assert!(ok(serde_json::json!({ "ui": { "change": ["#sidebar"], "replace": ["@app/screens/sidebar"] } })).is_empty());
+        assert_eq!(ok(serde_json::json!({ "service": "service.luau" })), ["programs"], "a service runs programs");
+        assert_eq!(ok(serde_json::json!({ "mcp": { "command": "./bin/x" } })), ["programs"], "so does an MCP server");
+        let messages = Manifest::from_value(with("permissions", serde_json::json!(["messages.read"]))).unwrap();
+        assert!(messages.reads_messages && messages.permissions.is_empty());
     }
 
     fn with(key: &str, value: serde_json::Value) -> serde_json::Value {
@@ -574,13 +502,9 @@ mod tests {
             problem(serde_json::json!({ "id": "focus", "name": "F", "version": "1" })).is_some(),
             "no entry"
         );
-        assert!(problem(with("permissions", serde_json::json!(["root"]))).is_some());
-        assert!(problem(with("tools", serde_json::json!([{ "name": "count" }]))).is_some());
-        assert!(problem(with("mcp", serde_json::json!({ "command": "./bin/x" }))).is_some());
-        let mut ui = with("ui", serde_json::json!({ "change": ["hook:sidebar"] }));
-        assert!(problem(ui.clone()).is_some());
-        ui["permissions"] = serde_json::json!(["ui.change"]);
-        assert_eq!(problem(ui), None);
+        assert!(problem(with("permissions", serde_json::json!(["root"]))).unwrap().contains("\"root\""));
+        assert!(problem(with("service", serde_json::json!("../service.luau"))).is_some());
+        assert!(problem(with("ui", serde_json::json!({ "change": ["*"] }))).is_some());
         let replace = |screen: &str| {
             let mut m = with("ui", serde_json::json!({ "replace": [screen] }));
             m["permissions"] = serde_json::json!(["ui.replace"]);
@@ -591,16 +515,7 @@ mod tests {
         assert!(replace("@app/screens/plugins/review").is_some());
         assert!(replace("@app/screens/shell/settings").is_some());
         assert_eq!(replace("@app/screens/sidebar"), None);
-        assert!(replace("@app/screens/sidebar").is_none());
-        let mut ui = with(
-            "ui",
-            serde_json::json!({ "replace": ["@app/screens/sidebar"] }),
-        );
-        assert!(problem(ui.clone()).is_some(), "replace without ui.replace");
-        ui["permissions"] = serde_json::json!(["ui.replace"]);
-        assert_eq!(problem(ui), None);
         let mut tools = with("tools", serde_json::json!([{ "name": "Count" }]));
-        tools["permissions"] = serde_json::json!(["tools"]);
         assert!(problem(tools.clone()).is_some(), "bad tool name");
         tools["tools"] = serde_json::json!([{ "name": "count_words" }]);
         assert_eq!(problem(tools), None);

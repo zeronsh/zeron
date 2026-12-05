@@ -24,7 +24,7 @@ fn reply(items: Vec<Item>) -> TestApp {
         let mut plugins = Vec::new();
         for item in &items {
             expose_own(&host, item.id());
-            let records = records::records_with(&item.permissions(), &item.change(), &Default::default());
+            let records = records::records(item.reads_messages(), &Default::default());
             host.shared(&format!("plugin.{}.records", item.id()), zgx_script::Value::Nil).set(json_value(&records));
             for name in ["problem", "result", "ack", "cost"] {
                 host.action(format!("plugin.{}.{name}", item.id()), |_| {});

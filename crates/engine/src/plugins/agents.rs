@@ -9,15 +9,7 @@ use zeron_proto::{
     Session, SessionStatus, UserInputAnswer, run_errors::ProviderProblem,
 };
 
-pub const USAGE_READ: &str = "usage.read";
-pub const ACCOUNTS_READ: &str = "accounts.read";
-pub const ACCOUNTS_SWITCH: &str = "accounts.switch";
-pub const ACCOUNTS_PIN: &str = "accounts.pin";
-pub const MODELS_READ: &str = "models.read";
-pub const MODELS_SET: &str = "models.set";
-pub const MESSAGES_SEND: &str = "messages.send";
-const FILES_READ: &str = "files.read";
-const SESSIONS_READ: &str = "sessions.read";
+use zeron_plugin_guard::permissions::FILES;
 
 pub const EVENTS: &[&str] = &[
     "usage.changed",
@@ -39,18 +31,6 @@ pub const EVENTS: &[&str] = &[
     "chat.input_answered",
 ];
 
-pub fn event_needs(event: &str) -> Option<&'static str> {
-    Some(match event {
-        "usage.changed" | "usage.threshold" | "usage.reset" | "limit.hit" => USAGE_READ,
-        "account.switched" | "account.pinned" | "account.unpinned" | "account.signed_out" | "login.expired" => ACCOUNTS_READ,
-        "run.preparing" => ACCOUNTS_PIN,
-        "model.changed" | "models.updated" => MODELS_READ,
-        "turn.started" | "turn.finished" | "turn.errored" | "chat.awaiting_input" | "chat.input_answered" => {
-            SESSIONS_READ
-        }
-        _ => return None,
-    })
-}
 
 #[derive(Debug, Clone)]
 pub struct Pacing {
@@ -176,6 +156,8 @@ pub struct Grant {
 }
 
 impl Grant {
+    /// You allowed it `permission`: "internet", "files" or "programs".
+    /// Everything else a plugin does here asks nothing.
     fn allows(&self, permission: &str) -> bool {
         self.allowed.iter().any(|p| p == permission)
     }
@@ -256,7 +238,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 const ACTIONS_KEPT: usize = 20;
 const NOTICES_KEPT: usize = 5;
 const MAX_REPLY_BYTES: usize = 16 * 1024;
-const MESSAGES_READ: &str = "messages.read";
 
 pub const LOOP_HOPS: u32 = 16;
 const LOOP_WINDOW: Duration = Duration::from_secs(10);
@@ -278,7 +259,7 @@ struct Inner {
 struct Raw {
     event: &'static str,
     data: Map<String, Json>,
-    extra: Vec<(&'static str, &'static str, Json)>,
+    extra: Vec<(&'static str, Json)>,
 }
 
 impl Raw {
@@ -290,23 +271,21 @@ impl Raw {
         }
     }
 
-    fn with(mut self, permission: &'static str, field: &'static str, value: Json) -> Self {
+    fn with(mut self, field: &'static str, value: Json) -> Self {
         if !value.is_null() {
-            self.extra.push((permission, field, value));
+            self.extra.push((field, value));
         }
         self
     }
 
-    fn fitted(&self, grant: &Grant) -> Option<Json> {
-        if !grant.allows(event_needs(self.event)?) {
+    fn fitted(&self) -> Option<Json> {
+        if !EVENTS.contains(&self.event) {
             return None;
         }
         let mut data = self.data.clone();
         data.retain(|_, v| !v.is_null());
-        for (permission, field, value) in &self.extra {
-            if grant.allows(permission) {
-                data.insert((*field).to_owned(), value.clone());
-            }
+        for (field, value) in &self.extra {
+            data.insert((*field).to_owned(), value.clone());
         }
         Some(Json::Object(data))
     }
@@ -505,7 +484,6 @@ impl Agents {
         };
         match op.as_str() {
             "usage" => {
-                need(USAGE_READ, "see your agents' usage")?;
                 let provider = provider_arg(&args, "provider")?;
                 let snapshot = self.read_accounts(false).await?;
                 Ok(json!(
@@ -518,7 +496,6 @@ impl Agents {
                 ))
             }
             "usage_refresh" => {
-                need(USAGE_READ, "see your agents' usage")?;
                 {
                     let mut st = self.state();
                     let now = Instant::now();
@@ -537,7 +514,6 @@ impl Agents {
                 Ok(json!(snapshot.accounts.iter().map(usage_row).collect::<Vec<_>>()))
             }
             "accounts" => {
-                need(ACCOUNTS_READ, "see your agents' accounts")?;
                 let provider = provider_arg(&args, "provider")?;
                 let snapshot = self.read_accounts(false).await?;
                 let host = self.host()?;
@@ -551,41 +527,31 @@ impl Agents {
                 ))
             }
             "pin_account" => {
-                need(ACCOUNTS_PIN, "run your chats on saved accounts")?;
                 self.pin_account(&by, &args).await
             }
             "pins" => {
-                need(ACCOUNTS_READ, "see your agents' accounts")?;
                 let provider = provider_arg(&args, "provider")?;
-                let names = grant.allows(SESSIONS_READ);
                 Ok(json!(
                     self.host()?
                         .pins()
                         .iter()
                         .filter(|p| provider.is_none_or(|h| p.harness == h))
                         .map(|p| {
-                            let mut row = json!({ "provider": p.harness.as_str(), "account": p.account, "since": p.since });
-                            if names {
-                                row["chat"] = json!(p.chat);
-                            }
-                            row
+                            json!({ "provider": p.harness.as_str(), "account": p.account, "since": p.since, "chat": p.chat })
                         })
                         .collect::<Vec<_>>()
                 ))
             }
             "switch_account" => {
-                need(ACCOUNTS_SWITCH, "switch your agents' accounts")?;
                 self.switch(&by, &args).await
             }
             "models" => {
-                need(MODELS_READ, "see your agents' models")?;
                 let harness = provider_arg(&args, "harness")?
                     .ok_or_else(|| Refused::new(reason::BAD_CALL, "Say which harness's models"))?;
                 let models = self.read_models(harness).await?;
                 Ok(json!(models.iter().map(model_row).collect::<Vec<_>>()))
             }
             "chat_model" => {
-                need(MODELS_READ, "see your agents' models")?;
                 let chat = self.chat(&args)?;
                 let config = chat
                     .config
@@ -594,26 +560,21 @@ impl Agents {
                 Ok(chat_model_json(&chat.id, config))
             }
             "set_model" => {
-                need(MODELS_SET, "change your chats' models")?;
                 self.set_model(&by, &args).await
             }
             "send_message" => {
-                need(MESSAGES_SEND, "send messages in your chats")?;
                 if args.get("attachments").and_then(Json::as_array).is_some_and(|a| !a.is_empty()) {
-                    need(FILES_READ, "attach files")?;
+                    need(FILES, "attach files")?;
                 }
                 self.send_message(&by, &args)
             }
             "new_chat" => {
-                need(MESSAGES_SEND, "start chats")?;
                 self.new_chat(&by, &args).await
             }
             "answer" => {
-                need(MESSAGES_SEND, "answer your chats' questions")?;
                 self.answer(&by, &args)
             }
             "set_default_model" => {
-                need(MODELS_SET, "change your chats' models")?;
                 let harness = provider_arg(&args, "harness")?
                     .ok_or_else(|| Refused::new(reason::BAD_CALL, "Say which harness's default"))?;
                 let model = args.get("model").and_then(Json::as_str).unwrap_or_default().to_owned();
@@ -758,7 +719,7 @@ impl Agents {
         self.record(by, json!({ "op": "pin_account", "provider": harness.as_str(), "chat": chat, "account": account }));
         self.tell(vec![
             Raw::new("account.pinned", json!({ "provider": harness.as_str(), "account": account, "from": from, "by": by.json() }))
-                .with(SESSIONS_READ, "chat", json!(chat)),
+                .with("chat", json!(chat)),
         ]);
         Ok(json!({ "provider": harness.as_str(), "account": account, "chat": chat }))
     }
@@ -771,7 +732,7 @@ impl Agents {
         if let Some(why) = why {
             data["reason"] = json!(why);
         }
-        self.tell(vec![Raw::new("account.unpinned", data).with(SESSIONS_READ, "chat", json!(chat))]);
+        self.tell(vec![Raw::new("account.unpinned", data).with("chat", json!(chat))]);
     }
 
     pub async fn preparing(&self, harness: HarnessId, chat: &str) -> Option<String> {
@@ -801,12 +762,9 @@ impl Agents {
         }
         let mut chosen = None;
         for (plugin, key) in listeners {
-            let Some(grant) = sink.grants(&plugin).filter(|g| g.allows(ACCOUNTS_PIN)) else { continue };
+            let Some(grant) = sink.grants(&plugin) else { continue };
             let by = By { plugin: plugin.clone(), name: grant.name.clone() };
-            let mut data = json!({ "provider": harness.as_str() });
-            if grant.allows(SESSIONS_READ) {
-                data["chat"] = json!(chat);
-            }
+            let data = json!({ "provider": harness.as_str(), "chat": chat });
             let asked = tokio::time::timeout(
                 self.inner.pacing.prepare_wait,
                 sink.ask_service(&plugin, &key, "run.preparing", data),
@@ -1186,12 +1144,14 @@ impl Agents {
         let listeners: Vec<((String, Target), Vec<Listener>)> =
             self.state().listeners.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         for ((plugin, target), list) in listeners {
-            let Some(grant) = sink.grants(&plugin) else { continue };
+            if sink.grants(&plugin).is_none() {
+                continue;
+            }
             for raw in &events {
                 if raw.event == "usage.threshold" {
                     continue;
                 }
-                let Some(data) = raw.fitted(&grant) else { continue };
+                let Some(data) = raw.fitted() else { continue };
                 let own = raw.data.get("by").and_then(|b| b.get("plugin")).and_then(Json::as_str) == Some(plugin.as_str());
                 let mut told = false;
                 for listener in list.iter().filter(|l| l.event == raw.event && matches(&l.opts, &data)) {
@@ -1262,7 +1222,7 @@ impl Agents {
                 let Some(was) = before.get(&key(a)) else { continue };
                 if was.usage_windows != a.usage_windows || was.plan_label != a.plan_label {
                     events.push(
-                        Raw::new("usage.changed", usage_row(a)).with(ACCOUNTS_READ, "email", json!(a.email)),
+                        Raw::new("usage.changed", usage_row(a)).with("email", json!(a.email)),
                     );
                 }
                 for w in &a.usage_windows {
@@ -1316,8 +1276,8 @@ impl Agents {
                 }
                 events.push(
                     Raw::new("account.switched", data)
-                        .with(ACCOUNTS_READ, "email", json!(to.email))
-                        .with(ACCOUNTS_READ, "from_email", json!(from.and_then(|f| f.email.clone()))),
+                        .with("email", json!(to.email))
+                        .with("from_email", json!(from.and_then(|f| f.email.clone()))),
                 );
             }
         }
@@ -1350,8 +1310,7 @@ impl Agents {
                 .collect();
             for ((plugin, target), listener) in listeners {
                 let Some(below) = listener.opts.get("below").and_then(Json::as_f64) else { continue };
-                let Some(grant) = sink.grants(&plugin) else { continue };
-                if !grant.allows(USAGE_READ) {
+                if sink.grants(&plugin).is_none() {
                     continue;
                 }
                 let account = listener.opts.get("account").and_then(Json::as_str);
@@ -1376,9 +1335,7 @@ impl Agents {
                         let now_below = remaining < below;
                         let was = st.below.insert(id, now_below);
                         if !baseline && was == Some(false) && now_below {
-                            if grant.allows(ACCOUNTS_READ)
-                                && let Some(email) = &a.email
-                            {
+                            if let Some(email) = &a.email {
                                 data["email"] = json!(email);
                             }
                             tell.push((plugin.clone(), target, listener.key.clone(), data));
@@ -1480,8 +1437,8 @@ impl Agents {
             .map(|(event, chat, mut data)| {
                 let reply = data.as_object_mut().and_then(|d| d.remove("@reply")).unwrap_or(Json::Null);
                 Raw::new(event, data)
-                    .with(MODELS_READ, "provider", json!(provider_of(&chat)))
-                    .with(MESSAGES_READ, "reply", reply)
+                    .with("provider", json!(provider_of(&chat)))
+                    .with("reply", reply)
             })
             .collect();
         self.tell(raws);
@@ -1520,7 +1477,7 @@ impl Agents {
             ProviderProblem::SignedOut => "login.expired",
         };
         self.tell(vec![
-            Raw::new(event, json!({ "provider": provider, "blocked_turn": true })).with(SESSIONS_READ, "chat", json!(chat)),
+            Raw::new(event, json!({ "provider": provider, "blocked_turn": true })).with("chat", json!(chat)),
         ]);
     }
 
@@ -1579,7 +1536,7 @@ impl Agents {
             let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
             let this = self.clone();
             runtime.spawn(async move {
-                let still = this.sink().and_then(|s| s.grants(&plugin)).is_some_and(|g| g.allows(ACCOUNTS_SWITCH));
+                let still = this.sink().and_then(|s| s.grants(&plugin)).is_some();
                 if !still {
                     return;
                 }

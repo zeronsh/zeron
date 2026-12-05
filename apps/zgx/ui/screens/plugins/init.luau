@@ -128,7 +128,7 @@ end
 local draft_out = ui.shared("zeron.draft", nil :: any)
 local draft_read = ui.computed(function(): boolean
 	for _, it in state.now:get().list or {} do
-		if it.status == "on" and table.find(it.permissions or {}, "draft") then
+		if it.status == "on" then
 			return true
 		end
 	end

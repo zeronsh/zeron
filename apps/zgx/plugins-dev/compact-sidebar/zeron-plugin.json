@@ -4,6 +4,6 @@
   "version": "1.0.0",
   "description": "Your sessions as one short list, newest first.",
   "entry": "init.luau",
-  "permissions": ["ui.replace"],
+  "permissions": [],
   "ui": { "replace": ["@app/screens/shell/sidebar"] }
 }

@@ -40,6 +40,7 @@ use signing::{SigCheck, SigningKey};
 use snapshot::Retention;
 use service::{Plan, Refusal, Services, reason};
 use status::{Author, State, Status};
+use zeron_plugin_guard::permissions::PROGRAMS;
 
 pub const PLUGINS_DIR: &str = "plugins";
 pub const TEMPLATES_DIR: &str = "templates";
@@ -927,9 +928,9 @@ impl Plugins {
             let own: Vec<String> = state.own.iter().cloned().collect();
             for id in own {
                 if let Some(d) = state.decisions.get_mut(&id) {
-                    let inside = capability::inside_sandbox(&d.allowed_record());
-                    d.permissions.retain(|p| !capability::OUTSIDE_SANDBOX.contains(&p.as_str()));
-                    d.grants = Some(inside);
+                    let kept: Vec<String> = d.granted().into_iter().filter(|p| p != PROGRAMS).collect();
+                    d.grants = Some(capability::legacy(&kept));
+                    d.permissions = kept;
                 }
             }
         });
@@ -948,7 +949,7 @@ impl Plugins {
             None,
             "Signing key revoked",
             &format!(
-                "{here} signing key was revoked from another device. Plugins it signed no longer count as yours; your own plugins' programs, services and other code-running powers wait for you to allow them again. Sign in again to register a new key."
+                "{here} signing key was revoked from another device. Plugins it signed no longer count as yours; your own plugins that run programs wait for you to allow that again. Sign in again to register a new key."
             ),
         );
         self.register_key().await;
@@ -1168,7 +1169,7 @@ impl Plugins {
         let entries = lock(&self.inner.entries);
         let tools: Vec<serde_json::Value> = entries
             .iter()
-            .filter(|e| e.allows("tools"))
+            .filter(|e| e.on())
             .flat_map(|e| {
                 let open = window || service_plan(e).is_some();
                 e.item.tools.iter().map(move |tool| {
@@ -1380,7 +1381,7 @@ impl Plugins {
     pub fn native_mcp_servers(&self) -> Vec<zeron_proto::McpServer> {
         lock(&self.inner.entries)
             .iter()
-            .filter(|e| e.allows("native"))
+            .filter(|e| e.allows(PROGRAMS))
             .filter_map(|e| {
                 let mcp = e.mcp()?;
                 let snapshot = e.item.snapshot.as_ref()?;
@@ -1626,7 +1627,7 @@ impl Plugins {
                 if let Some(unknown) = p
                     .permissions
                     .iter()
-                    .find(|x| !manifest::KNOWN_PERMISSIONS.contains(&x.as_str()))
+                    .find(|x| !zeron_plugin_guard::permissions::known(x))
                 {
                     return Err(failed(format!(
                         "\"{unknown}\" isn't a permission Zeron knows"
@@ -2207,7 +2208,7 @@ impl Plugins {
         };
         let found = lock(&self.inner.entries)
             .iter()
-            .filter(|e| e.allows("tools"))
+            .filter(|e| e.on())
             .find_map(|e| {
                 e.item
                     .tools
@@ -2269,11 +2270,8 @@ impl Plugins {
         let entry = self
             .entry(&p.plugin)
             .ok_or_else(|| failed(format!("There's no plugin {}", p.plugin)))?;
-        if !entry.allows("devices") {
-            return Err(failed(format!(
-                "{} isn't allowed to reach your other devices",
-                entry.item.name
-            )));
+        if !entry.on() {
+            return Err(failed(format!("{} isn't on", entry.item.name)));
         }
         if serde_json::to_vec(&p.data)
             .map(|b| b.len())
@@ -2347,8 +2345,8 @@ impl Plugins {
         let Some(entry) = self.entry(&p.plugin) else {
             return outcome::NOT_INSTALLED;
         };
-        let needs = if p.event.is_some() { "service" } else { "devices" };
-        if !entry.allows(needs) {
+        let allowed = if p.event.is_some() { entry.allows(PROGRAMS) } else { entry.on() };
+        if !allowed {
             return outcome::NOT_ALLOWED;
         }
         let size = serde_json::to_vec(&p.data).map_or(usize::MAX, |b| b.len())
@@ -2397,7 +2395,7 @@ impl Plugins {
 fn service_plan(entry: &Entry) -> Option<Plan> {
     let item = &entry.item;
     let file = item.service.clone()?;
-    if !entry.allows("service") {
+    if !entry.allows(PROGRAMS) {
         return None;
     }
     Some(Plan {
@@ -2408,8 +2406,6 @@ fn service_plan(entry: &Entry) -> Option<Plan> {
         dir: PathBuf::from(item.snapshot.as_ref()?),
         entry: file,
         allowed: item.allowed.clone(),
-        commands: item.commands.clone(),
-        hosts: item.network_hosts.clone(),
     })
 }
 
@@ -2844,7 +2840,7 @@ impl Plugins {
                 format!("{name} {} on {here} has no service", entry.item.version),
             ));
         }
-        if !entry.allows("service") {
+        if !entry.allows(PROGRAMS) {
             return Err(Refusal::new(reason::NOT_APPROVED, format!("{name}'s service isn't allowed on {here} yet")));
         }
         if entry.item.version != p.version {

@@ -41,8 +41,8 @@ pub const ELEMENTS: &[Element] = &[
     e("#panel-strip", "the side panel", "The side panel's tabs.", &[]),
     e(".panel-tab", "the side panel", "A tab of the side panel.", &["panel"]),
     e("#panel-empty", "the side panel", "The side panel with nothing open.", &[]),
-    e(".md-code", "a reply's code block", "A fenced code block, also .lang-<its language> (.md-code.lang-mermaid). `code` is { lang, source }, for a plugin allowed \"messages.read\" or to change these blocks.", &["code"]),
-    e(".md-math", "a reply's formula", "Display math ($$…$$ or a ```math fence), drawn or, where it can't be, as code. `tex` is its TeX, for a plugin allowed \"messages.read\" or to change these blocks.", &["tex"]),
+    e(".md-code", "a reply's code block", "A fenced code block, also .lang-<its language> (.md-code.lang-mermaid). `code` is { lang, source }.", &["code"]),
+    e(".md-math", "a reply's formula", "Display math ($$…$$ or a ```math fence), drawn or, where it can't be, as code. `tex` is its TeX.", &["tex"]),
     e(".md-table", "a reply's table", "A table in a reply.", &[]),
     e(".md-image", "a reply's picture", "A picture in a reply (its alt text where it isn't shown).", &[]),
     e(".md-quote", "a reply's quote", "A quote in a reply.", &[]),
@@ -174,7 +174,7 @@ pub fn describe(ids: &BTreeSet<String>, classes: &BTreeSet<String>, tree: serde_
         "how": "Place a node by selector: zeron.place { at = \".session-row\", after = function() return ui.text { … } end }. \
                 Selectors: #id, .class, `#a >> .b` (inside), role:button \"Send\". What's built at a place reads what it gives \
                 with zeron.context(name) (nil where absent) or zeron.need(name) (draws nothing there, and Settings says why). \
-                Records carry only what the plugin was allowed: sessions.read, messages.read, profile.read, account.email, files.read.",
+                Records carry what the window shows, asking no permission; the open chat's messages only for a plugin naming messages.read.",
     })
 }
 

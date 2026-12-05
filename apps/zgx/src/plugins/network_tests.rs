@@ -81,7 +81,7 @@ fn hits(server: &Server) -> usize {
 fn a_plugin_without_the_permission_reaches_nothing() {
     let server = serve();
     let out = answered(&mut as_plugin(&fetching(&format!("http://127.0.0.1:{}/", server.port)), false));
-    assert!(out.starts_with("failed") && out.contains("\"network\""), "{out}");
+    assert!(out.starts_with("failed") && out.contains("\"internet\""), "{out}");
     assert_eq!(hits(&server), 0);
 }
 

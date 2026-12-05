@@ -3670,166 +3670,18 @@
   },
   "plugins": {
     "words": {
-      "place": {
-        "window": "窗口",
-        "sidebar": "侧边栏",
-        "sidebar_row": "侧边栏行",
-        "title_bar": "标题栏",
-        "rail": "侧边栏的导航栏",
-        "settings": "设置",
-        "new_chat": "新对话",
-        "new_chat_background": "新建对话的背景",
-        "chat": "对话",
-        "chat_header": "对话的标题区",
-        "message": "消息",
-        "message_box": "消息输入框",
-        "files_pane": "文件面板",
-        "file_row": "文件行",
-        "file_tab": "文件标签页",
-        "open_file": "打开的文件",
-        "side_panel": "侧边面板",
-        "chats": "对话",
-        "main_window": "主窗口",
-        "page_area": "页面区域",
-        "chat_page": "对话页面",
-        "new_chat_page": "新建对话页面",
-        "zeron": "Zeron 的一部分",
-        "zeron_parts": "Zeron 的部分内容"
-      },
-      "list": "{rest}和{last}",
       "list_sep": "、",
-      "none_listed": "未列出",
-      "programs": "程序",
       "permission": {
-        "ui_add": {
-          "title": "向 Zeron 界面添加内容"
-        },
-        "ui_change": {
-          "title": "更改{places}的显示方式",
-          "detail": "它可以隐藏、重新排序、重命名或重新绘制其中的内容。"
-        },
-        "ui_replace": {
-          "title": "用自己的界面替换{places}",
-          "detail": "它的代码作为 Zeron 的一部分运行：可以做你能做的任何事。"
-        },
-        "profile_read": {
-          "title": "查看你的姓名、用户名和照片"
-        },
-        "sessions_read": {
-          "title": "查看你的会话标题和状态"
-        },
-        "messages_read": {
-          "title": "读取当前对话中的消息"
-        },
-        "account_email": {
-          "title": "查看你的电子邮件地址"
-        },
-        "files_read": {
-          "title": "查看项目中的文件名和路径"
-        },
-        "panel_tabs": {
-          "title": "在对话的面板中打开标签页"
-        },
-        "pages_add": {
-          "title": "向侧边栏添加页面"
-        },
-        "github": {
-          "title": "查看你在 GitHub 上的拉取请求",
-          "detail": "通过你已登录的 GitHub CLI (gh) 查看。插件不会看到你的登录信息。"
-        },
-        "github_write": {
-          "title": "以你的身份评论拉取请求"
-        },
-        "notifications": {
-          "title": "向你发送通知",
-          "detail": "与其他通知一样，可在“设置”→“通知”中管理。"
-        },
-        "usage_read": {
-          "title": "查看你的智能体套餐用量",
-          "detail": "每个账户的用量、套餐和重置时间，但不包括账户是谁。"
-        },
-        "accounts_read": {
-          "title": "查看你的智能体已保存的账户",
-          "detail": "哪个账户正在使用，以及每个账户的邮箱和名称。绝不包括密码或登录凭据。"
-        },
-        "accounts_switch": {
-          "title": "切换智能体使用的账户",
-          "detail": "它可以把另一个已保存的账户设为当前账户。它不能登录或删除账户。"
-        },
-        "accounts_pin": {
-          "title": "让对话使用其他已保存的账户",
-          "detail": "它可以让某个对话使用已保存的账户而不是当前账户，并决定新对话从哪个账户开始。当前账户保持不变。它不能登录或删除账户。"
-        },
-        "models_read": {
-          "title": "查看你的智能体模型",
-          "detail": "每个智能体提供的模型、推理强度和选项，以及对话正在使用的模型。"
-        },
-        "models_set": {
-          "title": "更改对话使用的模型",
-          "detail": "对话下一轮的模型、推理强度和选项，以及新对话的默认设置。"
-        },
-        "messages_send": {
-          "title": "以你的身份向智能体发送消息",
-          "detail": "它可以向任何对话发送消息、开始新对话并回答它们的问题，就像你亲自输入一样。你的智能体会照它说的去做。"
-        },
-        "links_open": {
-          "title": "打开链接",
-          "detail": "使用你在“设置”→“链接”中选择的打开方式。"
-        },
-        "navigate": {
-          "title": "打开对话和页面"
-        },
-        "compose": {
-          "title": "在消息输入框中填写文本",
-          "detail": "它可以补充或替换你写的内容，仍由你来发送。"
-        },
-        "draft": {
-          "title": "读取你在消息输入框中输入的内容，并可暂存",
-          "detail": "它能在你发送前看到你在任意聊天中输入的文字，也能把草稿暂时取走、稍后放回。它不会替你发送。"
-        },
-        "network": {
-          "title": "连接互联网",
-          "title_any": "连接到互联网上的任何网站",
-          "title_hosts": "连接到这些地方",
-          "detail_named": "指定的主机可能在这台电脑或你的网络上。"
-        },
-        "clipboard": {
-          "title": "读取和更改你的剪贴板"
+        "internet": {
+          "title": "访问互联网"
         },
         "files": {
-          "title": "打开和保存你选择的文件"
+          "title": "读取和更改你的文件"
         },
-        "web": {
-          "title": "显示网页"
-        },
-        "windows": {
-          "title": "打开自己的窗口"
-        },
-        "scene3d": {
-          "title": "绘制 3D 场景"
-        },
-        "tools": {
-          "title": "为你的智能体提供工具"
-        },
-        "devices": {
-          "title": "在你的设备之间发送数据"
-        },
-        "commands": {
-          "title": "以你的身份在此电脑上运行 {list}",
-          "title_on": "以你的身份在 {device} 上运行 {list}",
-          "detail": "它可以使用你的登录身份执行 {list} 能做的任何操作。",
-          "detail_anything": "这些程序可以使用你的登录做你能做的任何事。",
-          "detail_each": "它们以你的身份运行，使用你的登录。"
-        },
-        "native": {
-          "title": "在此电脑上为你的智能体运行它自己的程序",
-          "title_on": "在 {device} 上为你的智能体运行它自己的程序",
+        "programs": {
+          "title": "在这台电脑上运行程序",
+          "title_on": "在 {device} 上运行程序",
           "detail": "它可以执行你能做的任何操作。"
-        },
-        "service": {
-          "title": "在此设备上后台运行",
-          "title_on": "在 {device} 上后台运行",
-          "detail": "让它的窗口和你的智能体可以从你的任何设备使用它。它只会做你另外允许的事。"
         }
       },
       "author": {
@@ -3857,29 +3709,7 @@
       },
       "unverified": "未验证",
       "from": "来自 {where}",
-      "from_file": "来自文件",
-      "more": "另有 {n} 项",
-      "diff": {
-        "commands": "以你的身份运行更多程序",
-        "mcp": "在你的智能体旁运行另一个程序",
-        "mcp_gone": "停止在你的智能体旁运行它的程序",
-        "tools_added": "为你的智能体提供新工具",
-        "tools_changed": "对你的智能体说法已改变的工具",
-        "service": "运行另一个后台服务",
-        "entry": "从另一个文件启动",
-        "network": "连接到更多地方",
-        "settings": "它的设置已更改",
-        "ui_replace": "用自己的界面替换{places}"
-      },
-      "can_anything": "{name}：可以做你能做的任何事",
-      "full_control": "它可以运行 {name}，这等于完全控制你的电脑。",
-      "any_site": "互联网上的任何网站",
-      "near_host": "{host}：这台电脑或你的网络",
-      "details": {
-        "changes": "它更改的 Zeron 部分",
-        "replaces": "它替换的界面",
-        "changes_since": "自你允许以来还更改"
-      }
+      "from_file": "来自文件"
     },
     "page": {
       "title": "插件",
@@ -3943,7 +3773,7 @@
       "tampered_why": "你允许后它发生了更改，因此不会运行。请移除它，或从原来的来源重新安装。",
       "unknown_why": "Zeron 无法确定制作者。仅在信任来源时允许。",
       "nothing": "无需授权",
-      "asks_nothing": "除了在自己的空间中运行外，它没有请求其他权限。",
+      "asks_nothing": "除了在 Zeron 中运行外，它没有请求其他权限。",
       "allow_title": "允许 {name}？",
       "tampered": "自你允许后已发生更改",
       "asks_again": "它现在还请求：",
@@ -3955,14 +3785,11 @@
       "unverified_why": "Zeron 无法确认它的作者。只有在你信任它的来源时才允许。",
       "unverified_why_from": "Zeron 无法确认它的作者。只有在你信任它的来源时才允许：{where}。",
       "made_on_your_device": "由你的另一台设备制作",
-      "grew": "自你允许以来新增：",
       "allow_there": "只在{device}上允许。你的其他电脑会各自询问。",
       "allow_on": "在{device}上允许",
       "mine_confirm": "将{name}签名为你自己的插件？仅当它是你亲自编写的：从现在起，Zeron 会在这台电脑上把它当作你的插件。",
       "mine_cancel": "取消",
       "mine_sign": "签名为我的",
-      "details": "详细信息",
-      "details_hide": "隐藏详细信息",
       "remove": "移除",
       "reinstall": "重新安装",
       "tampered_why_no_source": "你允许后它发生了更改，因此不会运行。请移除它；如果仍需要，再重新安装。"
@@ -4125,9 +3952,9 @@
       "install_title": "安装 {name}？",
       "keep_title": "保留 {name}？",
       "keep_trust": "仅在信任其来源时保留",
-      "keep_body": "这个模板由代理创建、修改或切换而来，或在你上次保留后又有改动。保留之前它只是预览。保留后，它将拥有 Zeron 的全部能力。",
-      "keep_files": "{n, plural, other {# 个文件}}，以当前内容为准",
-      "keep_files_detail": "如果它们再次改动，Zeron 会再次询问。",
+      "keep_body": "这个模板由代理创建、修改或切换而来，你还没有保留它。保留之前它只是预览。保留后，它将拥有 Zeron 的全部能力。",
+      "keep_files": "它自己的 {n, plural, other {# 个文件}}",
+      "keep_files_detail": "保留后，即使这些文件再有改动，它也会保持保留。",
       "keep": "保留",
       "trust": "仅在信任{whom}时安装",
       "trust_body": "模板作为 Zeron 的一部分运行：它会替换 Zeron 的界面，并能做 Zeron 能做的一切，可访问你的对话、文件、账户和智能体。",

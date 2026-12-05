@@ -221,9 +221,11 @@ impl<W> Watches<W> {
     }
 }
 
-pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<(&'static str, Json), String> {
-    if !may("github") {
-        return Err("This plugin wasn't allowed to see your pull requests on GitHub".into());
+/// A plugin's ask of GitHub, through your GitHub connection: reading and
+/// commenting both need the internet, and nothing more.
+pub fn call(asked: &Json, internet: bool) -> Result<(&'static str, Json), String> {
+    if !internet {
+        return Err("This plugin wasn't allowed to connect to the internet".into());
     }
     if asked["op"].as_str() == Some("list") {
         return list_or_repository(asked);
@@ -250,9 +252,6 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<(&'static str, J
         Some("pr") => "GetChangeRequest",
         Some("diff") => "GetChangeRequestDiff",
         Some("comment") => {
-            if !may("github.write") {
-                return Err("This plugin wasn't allowed to comment as you".into());
-            }
             let body = asked["body"].as_str().unwrap_or_default();
             if body.trim().is_empty() || body.len() > 60_000 {
                 return Err("A comment says something, in at most 60,000 bytes".into());
@@ -260,9 +259,6 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<(&'static str, J
             return Ok(("PostChangeRequestComment", json!({ "url": url, "body": body })));
         }
         Some(op @ ("line_comment" | "reply" | "resolve")) => {
-            if !may("github.write") {
-                return Err("This plugin wasn't allowed to comment as you".into());
-            }
             let body = asked["body"].as_str().unwrap_or_default();
             let said = !body.trim().is_empty() && body.len() <= 60_000;
             return match op {
@@ -571,22 +567,17 @@ mod tests {
 
     #[test]
     fn only_a_pull_request_on_github_is_asked_about_and_only_when_allowed() {
-        let ok = |_: &str| true;
+        let ok = true;
         let url = "https://github.com/zeronsh/zeron/pull/1264";
         assert_eq!(call(&json!({ "op": "pr", "url": url }), ok).unwrap(), ("GetChangeRequest", json!({ "url": url })));
         assert_eq!(call(&json!({ "op": "diff", "url": url, "refresh": true }), ok).unwrap().1, json!({ "url": url, "refresh": true }));
-        assert!(call(&json!({ "op": "pr", "url": url }), |_| false).unwrap_err().contains("wasn't allowed"));
+        assert!(call(&json!({ "op": "pr", "url": url }), false).unwrap_err().contains("connect to the internet"));
         for bad in ["https://evil.example/zeronsh/zeron/pull/1", "https://github.com/zeronsh/zeron/issues/1", "https://github.com/o/r/pull/1/../../x", "https://github.com/o/r/pull/"] {
             assert!(call(&json!({ "op": "pr", "url": bad }), ok).is_err(), "{bad}");
         }
         assert!(call(&json!({ "op": "merge", "url": url }), ok).is_err(), "only what's listed");
-        let only_read = |p: &str| p == "github";
-        assert!(call(&json!({ "op": "comment", "url": url, "body": "hi" }), only_read).unwrap_err().contains("comment as you"));
         assert_eq!(call(&json!({ "op": "comment", "url": url, "body": "hi" }), ok).unwrap(), ("PostChangeRequestComment", json!({ "url": url, "body": "hi" })));
         assert!(call(&json!({ "op": "comment", "url": url, "body": "  " }), ok).is_err());
-        for op in ["line_comment", "reply", "resolve"] {
-            assert!(call(&json!({ "op": op, "url": url, "body": "x" }), only_read).unwrap_err().contains("comment as you"), "{op}");
-        }
         let (m, p) = call(&json!({ "op": "line_comment", "url": url, "body": "Why?", "path": "a.rs", "line": 3, "side": "RIGHT", "commitId": "c" }), ok).unwrap();
         assert_eq!((m, p["path"].as_str(), p["line"].as_u64()), ("PostChangeRequestReviewComment", Some("a.rs"), Some(3)));
         assert_eq!(call(&json!({ "op": "reply", "url": url, "body": "Done", "thread": "T" }), ok).unwrap().0, "ReplyChangeRequestThread");
@@ -597,7 +588,7 @@ mod tests {
         for bad in ["zeronsh", "a/b/c", "../x", "a/ b", "a/.."] {
             assert!(call(&json!({ "op": "list", "repository": bad }), ok).is_err(), "{bad}");
         }
-        assert!(call(&json!({ "op": "list", "repository": "o/r" }), |_| false).is_err(), "github's to ask");
+        assert!(call(&json!({ "op": "list", "repository": "o/r" }), false).is_err(), "the internet's to ask");
         let (_, file) = call(&json!({ "op": "file_url", "url": url, "path": "README.md" }), ok).unwrap();
         assert_eq!(file, json!(format!("{url}/files#diff-b335630551682c19a781afebcf4d07bf978fb1f8ac04c6bf87428ed5106870f5")));
         let (h, b) = ("a".repeat(40), "b".repeat(40));

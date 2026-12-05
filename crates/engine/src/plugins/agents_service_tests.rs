@@ -119,36 +119,34 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 const ALL: &[&str] = &["service", "usage.read", "accounts.read", "accounts.switch", "models.read"];
 
 #[test]
-fn agents_your_own_plugin_is_still_asked_for_the_controls() {
+fn agents_controls_and_messages_ask_nothing() {
     let manifest = manifest::Manifest::from_value(json!({
         "id": "svc", "name": "Svc", "version": "1.0.0", "entry": "init.luau",
-        "permissions": ["ui.add", "usage.read", "accounts.read", "models.read", "accounts.switch", "models.set"],
+        "permissions": ["ui.add", "usage.read", "accounts.read", "models.read", "accounts.switch", "accounts.pin", "models.set", "messages.send"],
     }))
     .unwrap();
     assert_eq!(manifest.problem(), None);
-    let granted = capability::inside_sandbox(&capability::record(&manifest));
-    assert_eq!(granted["permissions"], json!(["accounts.read", "models.read", "ui.add", "usage.read"]));
+    assert!(manifest.permissions.is_empty());
     let before = capability::record(
         &manifest::Manifest::from_value(json!({
             "id": "svc", "name": "Svc", "version": "1.0.0", "entry": "init.luau", "permissions": ["usage.read"],
         }))
         .unwrap(),
     );
-    let d = capability::diff(&before, &capability::record(&manifest));
-    assert!(d.grew() && d.permissions_added.contains(&"accounts.switch".to_string()));
+    assert!(!capability::diff(&before, &capability::record(&manifest)).grew());
 }
 
 #[tokio::test]
 async fn agents_a_plugin_waiting_to_be_allowed_gets_nothing() {
     let f = fixture();
-    write(&f.plugins, &["ui.add", "usage.read", "accounts.switch"], None).await;
+    write(&f.plugins, &["ui.add", "usage.read", "accounts.switch", "network"], None).await;
     assert_eq!(status(&f.plugins).await, "pending");
     let refused = call(&f.plugins, methods::PLUGIN_AGENTS, json!({ "plugin": "svc", "op": "usage" })).await;
     assert_eq!(refused["reason"], "not_allowed", "{refused}");
 }
 
 #[tokio::test]
-async fn agents_a_service_reads_usage_and_is_refused_what_it_was_not_allowed() {
+async fn agents_a_service_reads_usage_and_switches_asking_nothing_more() {
     let f = fixture();
     write(&f.plugins, &["service", "usage.read"], Some(ROTATE)).await;
     allow(&f.plugins).await;
@@ -159,11 +157,8 @@ async fn agents_a_service_reads_usage_and_is_refused_what_it_was_not_allowed() {
     assert!(usage["value"][0].get("email").is_none());
     assert_eq!(f.host.forced.load(Ordering::SeqCst), 0, "reading never probes");
     let switched = ask(&f.plugins, "switch", json!({ "account": "a2" })).await;
-    assert_eq!(switched["reason"], "failed", "{switched}");
-    assert!(switched["message"].as_str().unwrap().starts_with("not_allowed:"), "{switched}");
-    assert_eq!(f.host.activations.load(Ordering::SeqCst), 0);
-    let models = ask(&f.plugins, "models", json!({})).await;
-    assert!(models["message"].as_str().unwrap().contains("models.read"), "{models}");
+    assert_eq!(switched["ok"], true, "{switched}");
+    assert_eq!(f.host.activations.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -214,8 +209,8 @@ async fn agents_a_window_hears_its_events_over_its_channel() {
     assert_eq!(heard["data"]["data"]["remaining"], 3.0);
     let usage = call(&f.plugins, methods::PLUGIN_AGENTS, json!({ "plugin": "svc", "op": "usage" })).await;
     assert_eq!(usage["ok"], true, "{usage}");
-    let refused = call(&f.plugins, methods::PLUGIN_AGENTS, json!({ "plugin": "svc", "op": "accounts" })).await;
-    assert_eq!(refused["reason"], "not_allowed", "{refused}");
+    let accounts = call(&f.plugins, methods::PLUGIN_AGENTS, json!({ "plugin": "svc", "op": "accounts" })).await;
+    assert_eq!(accounts["ok"], true, "{accounts}");
 }
 
 #[tokio::test]
@@ -227,7 +222,7 @@ async fn agents_another_device_is_decided_by_this_devices_grants() {
     };
     let refused = call(&f.plugins, methods::SERVE_PLUGIN_AGENTS, serve("1.0.0", "usage", None)).await;
     assert_eq!(refused["reason"], "not_installed", "{refused}");
-    write(&f.plugins, &["ui.add", "usage.read", "accounts.switch"], None).await;
+    write(&f.plugins, &["ui.add", "usage.read", "accounts.switch", "network"], None).await;
     let refused = call(&f.plugins, methods::SERVE_PLUGIN_AGENTS, serve("1.0.0", "usage", own_key())).await;
     assert_eq!(refused["reason"], "not_approved", "waiting to be allowed here: {refused}");
     allow(&f.plugins).await;
@@ -237,8 +232,8 @@ async fn agents_another_device_is_decided_by_this_devices_grants() {
     assert_eq!(refused["reason"], "other_author", "{refused}");
     let usage = call(&f.plugins, methods::SERVE_PLUGIN_AGENTS, serve("1.0.0", "usage", own_key())).await;
     assert_eq!(usage["ok"], true, "{usage}");
-    let refused = call(&f.plugins, methods::SERVE_PLUGIN_AGENTS, serve("1.0.0", "accounts", own_key())).await;
-    assert_eq!(refused["reason"], "not_allowed", "not allowed accounts.read here: {refused}");
+    let accounts = call(&f.plugins, methods::SERVE_PLUGIN_AGENTS, serve("1.0.0", "accounts", own_key())).await;
+    assert_eq!(accounts["ok"], true, "asks nothing: {accounts}");
     let switched = call(&f.plugins, methods::SERVE_PLUGIN_AGENTS, serve("1.0.0", "switch_account", own_key())).await;
     assert_eq!(switched["ok"], true, "{switched}");
     assert_eq!(f.host.activations.load(Ordering::SeqCst), 1);
@@ -338,30 +333,6 @@ async fn agents_the_account_pin_example_spreads_new_chats_across_saved_accounts(
     assert_eq!(ops, ["pin_account"; 4], "{state}");
 }
 
-#[test]
-fn agents_pinning_is_known_and_stays_outside_the_sandbox() {
-    assert!(manifest::KNOWN_PERMISSIONS.contains(&"accounts.pin"));
-    assert!(capability::OUTSIDE_SANDBOX.contains(&"accounts.pin"));
-    let manifest = manifest::Manifest::from_value(json!({
-        "id": "svc", "name": "Svc", "version": "1.0.0", "entry": "init.luau",
-        "permissions": ["ui.add", "accounts.pin"],
-    }))
-    .unwrap();
-    assert_eq!(manifest.problem(), None);
-    let granted = capability::inside_sandbox(&capability::record(&manifest));
-    assert_eq!(granted["permissions"], json!(["ui.add"]), "installing your own never grants it");
-}
-
-#[test]
-fn agents_permissions_are_known_and_controls_stay_outside_the_sandbox() {
-    for p in ["usage.read", "accounts.read", "accounts.switch", "models.read", "models.set"] {
-        assert!(manifest::KNOWN_PERMISSIONS.contains(&p), "{p}");
-    }
-    assert!(capability::OUTSIDE_SANDBOX.contains(&"accounts.switch"));
-    assert!(capability::OUTSIDE_SANDBOX.contains(&"models.set"));
-    assert!(!capability::OUTSIDE_SANDBOX.contains(&"usage.read"));
-}
-
 const SENDER: &str = r#"
 local zeron = require("./zeron")("svc")
 
@@ -380,20 +351,6 @@ end)
 
 fn delivered(f: &Fixture) -> Vec<(String, String, Vec<String>, agents::Delivery)> {
     lock(&f.host.delivered).clone()
-}
-
-#[test]
-fn messages_send_is_known_and_always_asked() {
-    assert!(manifest::KNOWN_PERMISSIONS.contains(&"messages.send"));
-    assert!(capability::OUTSIDE_SANDBOX.contains(&"messages.send"));
-    let manifest = manifest::Manifest::from_value(json!({
-        "id": "svc", "name": "Svc", "version": "1.0.0", "entry": "init.luau",
-        "permissions": ["ui.add", "sessions.read", "messages.send"],
-    }))
-    .unwrap();
-    assert_eq!(manifest.problem(), None);
-    let granted = capability::inside_sandbox(&capability::record(&manifest));
-    assert_eq!(granted["permissions"], json!(["sessions.read", "ui.add"]), "installing your own never grants it");
 }
 
 #[tokio::test]
@@ -417,17 +374,6 @@ async fn messages_a_service_sends_starts_and_answers_with_messages_send() {
     let state = call(&f.plugins, methods::PLUGIN_STATUS, json!({ "id": "svc" })).await;
     let ops: Vec<&str> = state["agents"]["actions"].as_array().unwrap().iter().filter_map(|a| a["op"].as_str()).collect();
     assert_eq!(ops, ["send_message", "send_message", "answer"], "{state}");
-}
-
-#[tokio::test]
-async fn messages_a_service_without_messages_send_is_refused() {
-    let f = fixture();
-    write(&f.plugins, &["service", "sessions.read"], Some(SENDER)).await;
-    allow(&f.plugins).await;
-    let refused = ask(&f.plugins, "send", json!({ "chat": "c1", "text": "hello" })).await;
-    assert!(refused["message"].as_str().unwrap().starts_with("not_allowed:"), "{refused}");
-    assert!(refused["message"].as_str().unwrap().contains("messages.send"), "{refused}");
-    assert!(delivered(&f).is_empty());
 }
 
 #[tokio::test]

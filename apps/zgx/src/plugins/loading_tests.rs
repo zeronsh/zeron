@@ -83,7 +83,7 @@ fn app_of(root: &Path, source: &str, items: &[Item], extra: Vec<zgx_script::Scri
             expose_own(&host, &id);
             host.shared(&format!("plugin.{id}.calls"), vlist(Vec::new()));
             host.shared(&format!("plugin.{id}.inbox"), vlist(Vec::new()));
-            host.shared(&format!("plugin.{id}.records"), Value::Nil).set(json_value(&records::records_with(&item.permissions(), &item.change(), &sources())));
+            host.shared(&format!("plugin.{id}.records"), Value::Nil).set(json_value(&records::records(item.reads_messages(), &sources())));
             for name in ["result", "ack", "menus", "toast", "problem", "open_tab", "add_page", "cost"] {
                 let (log, key) = (log.clone(), format!("plugin.{id}.{name}"));
                 host.action(key.clone(), move |v: Value| log.borrow_mut().push((key.clone(), v.to_json())));
@@ -167,20 +167,15 @@ end }
 "##;
 
 #[test]
-fn a_placed_node_reads_only_what_its_grants_allow() {
-    let root = dir("records");
-    let item = plugin(&root, "titles", READS_SESSION, &["ui.add", "sessions.read"], &[], &[]);
-    let (mut a, _) = app(&root, &[item], vec![]);
-    a.frames(3);
-    assert_eq!(a.error(), None);
-    assert_eq!(a.text("said"), "Fix the build / no path / s1", "a title, never a path");
-
-    let root = dir("records-not");
-    let item = plugin(&root, "titles", READS_SESSION, &["ui.add"], &[], &[]);
-    let (mut b, _) = app(&root, &[item], vec![]);
-    b.frames(3);
-    assert_eq!(b.error(), None);
-    assert_eq!(b.text("said"), "untitled / no path / s1", "only its id, and no error");
+fn a_placed_node_reads_its_session_whole_asking_nothing() {
+    for (name, asks) in [("records", &["ui.add", "sessions.read"][..]), ("records-asks-nothing", &[][..])] {
+        let root = dir(name);
+        let item = plugin(&root, "titles", READS_SESSION, asks, &[], &[]);
+        let (mut a, _) = app(&root, &[item], vec![]);
+        a.frames(3);
+        assert_eq!(a.error(), None);
+        assert_eq!(a.text("said"), "Fix the build / /secret / s1", "{asks:?}: its title and its folder");
+    }
 }
 
 #[test]
@@ -346,32 +341,25 @@ fn a_plugin_draws_each_project_s_icon() {
     assert_eq!(a.error(), None);
     assert_eq!(drawn(&mut a), vec!["p1:Atlas:🚀".to_string(), "p2:Borealis:-".to_string()], "{}", a.tree());
     assert!(a.find("tile-p1").is_none(), "Zeron's tile is replaced");
-    assert!(!a.tree().contains("/secret"), "no project's folder");
+    assert!(!a.tree().contains("/secret"), "only what it draws");
 
 }
 
 #[test]
-fn a_plugin_reads_no_path_or_text_it_was_not_allowed() {
-    let root = dir("reads-place");
-    let item = plugin(&root, "nosy", &READS_PLACE.replace("PLUGIN", "nosy"), &["ui.add"], &[], &[]);
-    let (mut a, _) = app_of(&root, FILE_APP, &[item], vec![]);
-    a.frames(3);
-    assert_eq!(a.error(), None);
-    let tree = a.tree();
-    assert!(a.find("raw-file").is_some(), "{tree}");
-    for secret in ["secret", "plan.md", "hunter2", "export"] {
-        for id in ["raw-file", "sdk-file", "raw-code", "sdk-code"] {
-            assert!(!a.text(id).contains(secret), "{id} shows {secret}: {}", a.text(id));
+fn a_plugin_reads_a_path_or_text_shown_to_it_through_its_token_asking_nothing() {
+    for (name, asks) in [("reads-place", &[][..]), ("reads-place-old-names", &["ui.add", "files.read", "messages.read"][..])] {
+        let root = dir(name);
+        let item = plugin(&root, "files", &READS_PLACE.replace("PLUGIN", "files"), asks, &[], &[]);
+        let (mut b, _) = app_of(&root, FILE_APP, &[item], vec![]);
+        b.frames(3);
+        assert_eq!(b.error(), None);
+        assert!(b.text("sdk-file").contains("path=/Users/ada/secret/plan.md"), "{asks:?}: {}", b.text("sdk-file"));
+        assert!(b.text("sdk-code").contains("source=export TOKEN=hunter2"), "{asks:?}: {}", b.text("sdk-code"));
+        for secret in ["secret", "plan.md", "hunter2"] {
+            assert!(!b.text("raw-file").contains(secret), "the token alone says nothing");
+            assert!(!b.text("raw-code").contains(secret), "the token alone says nothing");
         }
     }
-
-    let root = dir("reads-place-allowed");
-    let item = plugin(&root, "files", &READS_PLACE.replace("PLUGIN", "files"), &["ui.add", "files.read", "messages.read"], &[], &[]);
-    let (mut b, _) = app_of(&root, FILE_APP, &[item], vec![]);
-    b.frames(3);
-    assert!(b.text("sdk-file").contains("path=/Users/ada/secret/plan.md"), "{}", b.text("sdk-file"));
-    assert!(b.text("sdk-code").contains("source=export TOKEN=hunter2"), "{}", b.text("sdk-code"));
-    assert!(!b.text("raw-file").contains("secret"));
 }
 
 #[test]

@@ -85,7 +85,7 @@ async fn serve(plugins: &Plugins, version: &str, method: &str) -> serde_json::Va
 }
 
 #[test]
-fn a_manifest_with_a_service_asks_for_it() {
+fn a_manifest_s_service_is_a_luau_file_in_its_folder() {
     let parse = |v: serde_json::Value| manifest::Manifest::from_value(v).unwrap().problem().map(str::to_owned);
     let base = json!({ "id": "svc", "name": "Svc", "version": "1.0.0", "entry": "init.luau" });
     let with = |extra: serde_json::Value| {
@@ -96,8 +96,8 @@ fn a_manifest_with_a_service_asks_for_it() {
         m
     };
     assert_eq!(parse(with(json!({ "service": "service.luau", "permissions": ["service"] }))), None);
-    assert!(parse(with(json!({ "service": "service.luau" }))).unwrap().contains("doesn't ask for \"service\""));
-    assert!(parse(with(json!({ "permissions": ["service"] }))).unwrap().contains("has none"));
+    assert_eq!(parse(with(json!({ "service": "service.luau" }))), None, "a service means programs: it needn't say so");
+    assert_eq!(parse(with(json!({ "permissions": ["service"] }))), None, "an older name for programs");
     for bad in ["../x.luau", "/abs.luau", "service.lua", ".hidden/s.luau", "a//b.luau"] {
         assert!(
             parse(with(json!({ "service": bad, "permissions": ["service"] }))).is_some(),
@@ -169,7 +169,7 @@ async fn an_update_adding_a_service_asks_again() {
     write(&f.plugins, "1.1.0", with_service(&[]), Some(SERVICE)).await;
     let item = call(&f.plugins, methods::LIST_PLUGINS, json!({})).await["plugins"][0].clone();
     assert_eq!(item["status"], "pending", "{item}");
-    assert_eq!(item["ask"], json!(["service"]), "{item}");
+    assert_eq!(item["ask"], json!(["programs"]), "{item}");
     assert_eq!(item["service"], "service.luau");
     assert_eq!(ask(&f.plugins, "hello", json!({})).await["reason"], reason::NOT_APPROVED);
 }

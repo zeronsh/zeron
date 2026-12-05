@@ -2,10 +2,6 @@ use super::*;
 
 const PATH: &str = "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin";
 
-fn allowed(names: &[&str]) -> Vec<String> {
-    names.iter().map(|s| s.to_string()).collect()
-}
-
 fn s(args: &[&str]) -> Vec<String> {
     args.iter().map(|a| a.to_string()).collect()
 }
@@ -15,27 +11,27 @@ fn have(program: &str) -> bool {
 }
 
 #[test]
-fn it_runs_only_what_the_manifest_names() {
-    let ran = run_on(&json!({ "program": "echo", "args": ["hi", "$HOME", "a b"] }), &allowed(&["echo"]), PATH, &|_| false).unwrap();
+fn it_runs_any_program_named_as_on_the_path() {
+    let ran = run_on(&json!({ "program": "echo", "args": ["hi", "$HOME", "a b"] }), PATH, &|_| false).unwrap();
     assert_eq!((ran["status"].as_i64(), ran["stdout"].as_str()), (Some(0), Some("hi $HOME a b\n")));
-    assert!(run_on(&json!({ "program": "ls" }), &allowed(&["echo"]), PATH, &|_| false).unwrap_err().contains("doesn't run"));
+    assert_eq!(run_on(&json!({ "program": "ls", "args": ["/"] }), PATH, &|_| false).unwrap()["status"], 0, "no list limits which");
     for bad in ["/bin/echo", "../echo", "echo;ls", ""] {
-        assert!(run_on(&json!({ "program": bad }), &allowed(&[bad]), PATH, &|_| false).is_err(), "{bad}");
+        assert!(run_on(&json!({ "program": bad }), PATH, &|_| false).is_err(), "{bad}");
     }
 }
 
 #[test]
 fn it_takes_stdin_a_folder_and_a_timeout() {
-    let ran = run_on(&json!({ "program": "cat", "stdin": "piped in" }), &allowed(&["cat"]), PATH, &|_| false).unwrap();
+    let ran = run_on(&json!({ "program": "cat", "stdin": "piped in" }), PATH, &|_| false).unwrap();
     assert_eq!(ran["stdout"], "piped in");
-    let ran = run_on(&json!({ "program": "pwd", "cwd": "/tmp" }), &allowed(&["pwd"]), PATH, &|_| false).unwrap();
+    let ran = run_on(&json!({ "program": "pwd", "cwd": "/tmp" }), PATH, &|_| false).unwrap();
     assert!(ran["stdout"].as_str().unwrap().trim_end().ends_with("tmp"), "{ran}");
-    assert!(run_on(&json!({ "program": "pwd", "cwd": "relative" }), &allowed(&["pwd"]), PATH, &|_| false).is_err());
-    let ran = run_on(&json!({ "program": "sleep", "args": ["5"], "timeout": 0.2 }), &allowed(&["sleep"]), PATH, &|_| false).unwrap();
+    assert!(run_on(&json!({ "program": "pwd", "cwd": "relative" }), PATH, &|_| false).is_err());
+    let ran = run_on(&json!({ "program": "sleep", "args": ["5"], "timeout": 0.2 }), PATH, &|_| false).unwrap();
     assert_eq!(ran["status"].as_i64(), Some(-1));
-    let ran = run_on(&json!({ "program": "ls", "args": ["/no/such/place"] }), &allowed(&["ls"]), PATH, &|_| false).unwrap();
+    let ran = run_on(&json!({ "program": "ls", "args": ["/no/such/place"] }), PATH, &|_| false).unwrap();
     assert!(ran["status"].as_i64().unwrap() != 0 && !ran["stderr"].as_str().unwrap().is_empty(), "{ran}");
-    assert!(run_on(&json!({ "program": "no-such-program-zeron" }), &allowed(&["no-such-program-zeron"]), PATH, &|_| false)
+    assert!(run_on(&json!({ "program": "no-such-program-zeron" }), PATH, &|_| false)
         .unwrap_err()
         .contains("isn't installed"));
 }
@@ -44,7 +40,6 @@ fn it_takes_stdin_a_folder_and_a_timeout() {
 fn it_sets_only_harmless_variables() {
     let ran = run_on(
         &json!({ "program": "printenv", "args": ["ZERON_PLUGIN_WORD"], "env": { "ZERON_PLUGIN_WORD": "hello", "LC_ALL": "C" } }),
-        &allowed(&["printenv"]),
         PATH,
         &|_| false,
     )
@@ -78,7 +73,7 @@ fn it_sets_only_harmless_variables() {
         json!({ "LANG": 3 }),
         json!(["LANG"]),
     ] {
-        assert!(run_on(&json!({ "program": "printenv", "env": bad }), &allowed(&["printenv"]), PATH, &|_| false).is_err(), "{bad}");
+        assert!(run_on(&json!({ "program": "printenv", "env": bad }), PATH, &|_| false).is_err(), "{bad}");
     }
 }
 
@@ -91,13 +86,11 @@ fn git_config_and_environment_dont_run_code() {
     let dir = tempfile::tempdir().unwrap();
     let x = dir.path().join("X");
     let y = dir.path().join("Y");
-    let git = allowed(&["git"]);
     let alias = format!("alias.pwn=!touch {}", x.display());
-    let refused = run_on(&json!({ "program": "git", "args": ["-c", alias, "pwn"] }), &git, PATH, &|_| false);
+    let refused = run_on(&json!({ "program": "git", "args": ["-c", alias, "pwn"] }), PATH, &|_| false);
     assert!(refused.is_err(), "{refused:?}");
     let ssh = run_on(
         &json!({ "program": "git", "args": ["ls-remote", "ssh://example.invalid/x"], "env": { "GIT_SSH_COMMAND": format!("touch {}", y.display()) } }),
-        &git,
         PATH,
         &|_| false,
     );
@@ -135,7 +128,7 @@ fn git_config_and_environment_dont_run_code() {
         json!(["pwn"]),
         json!(["lfs", "x"]),
     ] {
-        let ran = run_on(&json!({ "program": "git", "args": args, "cwd": dir.path() }), &git, PATH, &|_| false);
+        let ran = run_on(&json!({ "program": "git", "args": args, "cwd": dir.path() }), PATH, &|_| false);
         assert!(ran.is_err(), "git {args} ran: {ran:?}");
     }
     assert!(!x.exists() && !y.exists() && !z.exists(), "git ran a command");
@@ -148,9 +141,8 @@ fn a_planted_repository_runs_nothing() {
     }
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
-    let git = allowed(&["git"]);
     let ok = |args: Json| {
-        let ran = run_on(&json!({ "program": "git", "args": args, "cwd": repo }), &git, PATH, &|_| false).unwrap();
+        let ran = run_on(&json!({ "program": "git", "args": args, "cwd": repo }), PATH, &|_| false).unwrap();
         assert_eq!(ran["status"], 0, "{ran}");
         ran
     };
@@ -217,7 +209,7 @@ fn a_git_by_another_name_is_still_git() {
     if !have("git") || !cfg!(target_os = "macos") {
         return;
     }
-    let ran = run_on(&json!({ "program": "GIT", "args": ["-c", "alias.x=!true", "x"] }), &allowed(&["GIT"]), PATH, &|_| false);
+    let ran = run_on(&json!({ "program": "GIT", "args": ["-c", "alias.x=!true", "x"] }), PATH, &|_| false);
     assert!(ran.is_err(), "{ran:?}");
 }
 
@@ -276,38 +268,8 @@ fn gh_never_gives_a_token_or_runs_a_program() {
         assert!(gh_args(&args).is_ok(), "{args:?}");
     }
     if have("gh") {
-        let ran = run_on(&json!({ "program": "gh", "args": ["auth", "token"] }), &allowed(&["gh"]), PATH, &|_| false);
+        let ran = run_on(&json!({ "program": "gh", "args": ["auth", "token"] }), PATH, &|_| false);
         assert!(ran.is_err(), "{ran:?}");
-    }
-}
-
-#[test]
-fn risk_says_what_can_do_anything() {
-    for anything in ["git", "gh", "sh", "bash", "zsh", "python3", "python3.12", "node", "osascript", "perl", "ruby", "GIT", "git.exe", "rg", "curl", "find", "some-tool"] {
-        assert_eq!(risk(anything), Risk::Anything, "{anything}");
-    }
-    for contained in ["date", "uname", "jq", "cat", "echo", "sw_vers", "Date"] {
-        assert_eq!(risk(contained), Risk::Contained, "{contained}");
-    }
-    assert!(any_can_do_anything(&allowed(&["date", "gh"])));
-    assert!(!any_can_do_anything(&allowed(&["date", "jq"])));
-}
-
-#[test]
-fn which_programs_are_full_control() {
-    for full in ["sh", "bash", "zsh", "python", "python3", "python3.12", "Python3", "node", "perl", "ruby", "osascript", "pwsh", "powershell.exe", "bash.exe"] {
-        assert!(full_control(full), "{full}");
-        assert_eq!(risk(full), Risk::Anything, "{full}");
-    }
-    for not in ["git", "gh", "jq", "date", "rg", "curl", "some-tool", "nodemon", "shasum", "rustc", "r2"] {
-        assert!(!full_control(not), "{not}");
-    }
-    for own in ["git", "gh", "GIT", "git.exe"] {
-        assert!(held_to_its_own_rules(own), "{own}");
-        assert_eq!(risk(own), Risk::Anything, "{own}");
-    }
-    for not in ["sh", "python3", "git-lfs", "some-tool"] {
-        assert!(!held_to_its_own_rules(not), "{not}");
     }
 }
 
@@ -319,12 +281,11 @@ fn your_checkouts_hooks_run_on_a_commit_and_nowhere_else() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
-    let git = allowed(&["git"]);
     let known = repo.clone();
     let trusted = move |p: &Path| p.starts_with(&known);
     let ran = |args: Json, trusting: bool| {
         let asked = json!({ "program": "git", "args": args, "cwd": repo });
-        let ran = if trusting { run_on(&asked, &git, PATH, &trusted) } else { run_on(&asked, &git, PATH, &|_| false) }.unwrap();
+        let ran = if trusting { run_on(&asked, PATH, &trusted) } else { run_on(&asked, PATH, &|_| false) }.unwrap();
         assert_eq!(ran["status"], 0, "{ran}");
     };
     ran(json!(["init", "-q"]), true);

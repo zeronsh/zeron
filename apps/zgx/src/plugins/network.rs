@@ -1,6 +1,6 @@
 //! Who may reach the internet: the app's own scripts always, a plugin only
-//! with its "network" permission. Plugins are trusted: one with it reaches
-//! any address, as the app does.
+//! when it was allowed the internet ("internet" in its manifest; the older
+//! "network" stands for it). One allowed reaches any address, as the app does.
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -23,7 +23,7 @@ impl Network {
         let Some(script) = script else { return Ok(()) };
         match self.plugins.borrow().get(script) {
             Some(false) => Err(format!(
-                "{script} can't reach the internet. To reach it, add \"network\" to \"permissions\" in its manifest"
+                "{script} can't reach the internet. To reach it, add \"internet\" to \"permissions\" in its manifest"
             )),
             _ => Ok(()),
         }

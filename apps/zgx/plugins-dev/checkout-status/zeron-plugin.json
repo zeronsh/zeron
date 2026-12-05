@@ -5,8 +5,7 @@
   "description": "A chat's git status, asked on the device its checkout is on: this Mac or another of yours.",
   "entry": "init.luau",
   "service": "service.luau",
-  "permissions": ["ui.add", "sessions.read", "files.read", "service", "commands", "tools"],
-  "commands": ["git"],
+  "permissions": ["programs"],
   "tools": [
     {
       "name": "checkout_status",
