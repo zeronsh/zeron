@@ -339,12 +339,61 @@ end)
 
 local NO_MARK: CrewMark = { name = "", hue = nil }
 
+-- Every chat that is or was an orchestrator's crew thread: its crew's
+-- members, released ones too (a release clears the chat's parent, so it
+-- comes back as a plain chat), and chats a standard orchestrator started
+-- (not Brain dump's: those it started for the person).
+local crew_ids_last: { [string]: boolean } = {}
+local crew_ids_key = ""
+local crew_ids = ui.computed(function(): { [string]: boolean }
+	local now = orch_now()
+	local ids: { string } = {}
+	for _, m in now.crew or {} do
+		if m.chat_id then
+			table.insert(ids, m.chat_id)
+		end
+	end
+	local standard: { [string]: boolean } = {}
+	for _, o in now.orchestrators or {} do
+		if o.kind == "standard" then
+			standard[o.id] = true
+		end
+	end
+	for _, c in sessions.now:get().chats or {} do
+		local by = c.started_by
+		if by and by.chat_id and standard[by.chat_id] then
+			table.insert(ids, c.id)
+		end
+	end
+	table.sort(ids)
+	local key = table.concat(ids, ",")
+	if key == crew_ids_key then
+		return crew_ids_last
+	end
+	local set: { [string]: boolean } = {}
+	for _, id in ids do
+		set[id] = true
+	end
+	crew_ids_key, crew_ids_last = key, set
+	return set
+end)
+
 local function listed_chats(now: any, marks: { [string]: CrewMark }, names: { [string]: string }): { any }
-	local out: { any } = table.clone(now.chats)
 	local mod = orch()
-	if not mod or not shared.details.orchestrator_chats:get() then
+	if not mod then
+		return table.clone(now.chats)
+	end
+	if not shared.details.orchestrator_chats:get() then
+		local crew = crew_ids:get()
+		local out: { any } = {}
+		for _, c in now.chats do
+			if not crew[c.id] then
+				table.insert(out, c)
+			end
+		end
 		return out
 	end
+	local out: { any } = table.clone(now.chats)
 	for parent, kids in now.children or {} do
 		for _, c in kids do
 			if c.child_kind == "crew" then

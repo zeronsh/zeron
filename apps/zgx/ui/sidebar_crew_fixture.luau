@@ -113,6 +113,32 @@ ui.command {
 	end,
 }
 
+-- Done crew as the host lists them once let go: a thread its orchestrator
+-- released (its parent cleared: a plain chat, its crew record kept,
+-- `released`), one a standard orchestrator started with no crew record
+-- left (`started_by`), and a chat Brain dump started for the person.
+ui.command {
+	id = "released_crew",
+	title = "Crew released and done",
+	run = function()
+		local now = table.clone(sessions.now:peek() :: any)
+		local chats = table.clone(now.chats)
+		table.insert(chats, chat({ id = "crew-done", title = "Review: core proposal", project = "p-zeron", status = "done", updated = ago(300) }))
+		table.insert(chats, chat({ id = "crew-gpu", title = "Investigate GPU unlock", project = "p-zeron", status = "done", updated = ago(400), started_by = { chat_id = "orc-vpn" } }))
+		table.insert(chats, chat({ id = "routed", title = "Routed from a dump", project = "p-zeron", status = "done", updated = ago(500), started_by = { chat_id = "orc-brain", dump_id = "d1", route_id = "r1" } }))
+		now.chats = chats
+		sessions.now:set(now)
+		local o = table.clone(orchestration.now:peek() :: any)
+		local orchestrators = table.clone(o.orchestrators)
+		table.insert(orchestrators, { id = "orc-brain", kind = "brain_dump", name = "Brain dump", hue = 300, paused = false, archived = false, created = ago(86400), updated = ago(60) })
+		o.orchestrators = orchestrators
+		local crew = table.clone(o.crew)
+		table.insert(crew, { chat_id = "crew-done", orchestrator_id = "orc-fix", released = true })
+		o.crew = crew
+		orchestration.now:set(o)
+	end,
+}
+
 -- For its pictures: either scheme, and the Activity view off (the list by
 -- project and device, as the person's).
 ui.command { id = "theme_dark", title = "Dark theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-dark") end }

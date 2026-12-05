@@ -199,6 +199,34 @@ test("sidebar crew: Orchestrator chats off leaves them out of projects and devic
 	expect(app:tree(LIST)).to_contain('button "Control Room Q&A section"')
 end)
 
+-- Released or done, any orchestrator's: a crew thread its orchestrator let
+-- go (a plain chat now) or one it started stays out with the toggle off; a
+-- chat Brain dump started for the person stays in.
+test("sidebar crew: Orchestrator chats off leaves out released and started crew too", function()
+	local app = open()
+	app:command("released_crew")
+	app:frames(20)
+	local on = app:tree(LIST) :: string
+	expect(on).to_contain('button "Review: core proposal"')
+	expect(on).to_contain('button "Investigate GPU unlock"')
+	app:command("crew_off")
+	app:frames(30)
+	for _, organize in { "project", "device" } do
+		app:set_state(ORGANIZE, organize)
+		app:frames(30)
+		local list = app:tree(LIST) :: string
+		expect(list).never.to_contain("Review: core proposal")
+		expect(list).never.to_contain("Investigate GPU unlock")
+		expect(list).to_contain('button "Routed from a dump"')
+		expect(list).to_contain('button "Linux titlebar toggle"')
+	end
+	app:set_state(ACTIVITY, true)
+	app:frames(30)
+	local activity = app:tree(LIST) :: string
+	expect(activity).never.to_contain("Review: core proposal")
+	expect(activity).never.to_contain("Investigate GPU unlock")
+end)
+
 test("sidebar crew: Orchestrator chats off is kept for the next launch", function()
 	local first = open()
 	menu(first)
