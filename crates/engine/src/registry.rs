@@ -73,6 +73,7 @@ struct HarnessPrefsFile {
     native_subagents_off: Vec<HarnessId>,
     code_mode_on: Vec<HarnessId>,
     zeron_mcp_only_on: Vec<HarnessId>,
+    compact_idle_chats_off: bool,
     #[serde(skip_serializing)]
     enabled: Option<Vec<HarnessId>>,
 }
@@ -82,6 +83,12 @@ struct HarnessPrefsFile {
 pub struct TitleSettings {
     pub harness: Option<HarnessId>,
     pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdleCompactSettings {
+    pub compact_idle_chats: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -587,6 +594,17 @@ impl HarnessRegistry {
         self.prefs().titles = settings;
         self.persist_prefs();
         Ok(())
+    }
+
+    pub fn idle_compact_settings(&self) -> IdleCompactSettings {
+        IdleCompactSettings {
+            compact_idle_chats: !self.prefs().compact_idle_chats_off,
+        }
+    }
+
+    pub fn set_idle_compact_settings(&self, settings: IdleCompactSettings) {
+        self.prefs().compact_idle_chats_off = !settings.compact_idle_chats;
+        self.persist_prefs();
     }
 
     pub fn native_subagents(&self, id: HarnessId) -> bool {

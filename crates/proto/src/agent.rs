@@ -1012,6 +1012,20 @@ pub enum AgentEvent {
         window: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
+    Compaction {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pre_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        post_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    PromptCache {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
     PlanUsage {
         windows: Vec<crate::AgentUsageWindow>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1331,6 +1345,12 @@ mod tests {
 pub struct ContextUsage {
     pub tokens: Option<u64>,
     pub window: Option<u64>,
+    /// When the provider's prompt cache over this context expires (Unix ms),
+    /// as the host last measured it (from the last request's start and its
+    /// cache lifetime). Absent: not known (another agent, an older host).
+    /// The next message after it resends the whole context uncached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_expires_at: Option<i64>,
 }
 
 impl ContextUsage {

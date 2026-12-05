@@ -117,6 +117,7 @@ struct RunHandle {
     redeliver_on_stop: Arc<std::sync::atomic::AtomicBool>,
     redeliver: Arc<Mutex<Vec<RoutedSteer>>>,
     started: Arc<std::sync::atomic::AtomicBool>,
+    compacting: Arc<std::sync::atomic::AtomicU8>,
     cancel: watch::Sender<bool>,
     engine_tx: mpsc::UnboundedSender<AgentEvent>,
     pending_inputs: PendingInputs,
@@ -290,6 +291,8 @@ struct Inner {
     wait_state: Mutex<HashMap<String, ChatWaitState>>,
     auth_dispatches: Mutex<HashMap<String, HashMap<Option<u64>, GrantDispatchBuffer>>>,
     dispatch_wakes: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    idle_compactions: Mutex<idle_compact::IdleCompactions>,
+    idle_compaction_runs: Mutex<std::collections::HashSet<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -335,6 +338,10 @@ struct HeldEnd {
 }
 
 pub const AGENT_IDLE_STOP: std::time::Duration = std::time::Duration::from_secs(120);
+
+const NOT_COMPACTING: u8 = 0;
+const AGENT_COMPACTING: u8 = 1;
+const ENGINE_IDLE_COMPACTING: u8 = 2;
 
 const SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
@@ -407,6 +414,9 @@ pub type TurnListener = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 #[path = "warm_start.rs"]
 mod warm_start;
+
+#[path = "idle_compact.rs"]
+pub(crate) mod idle_compact;
 pub use warm_start::WarmOutcome;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -485,6 +495,8 @@ impl SessionsEngine {
                 wait_state: Mutex::new(HashMap::new()),
                 auth_dispatches: Mutex::new(HashMap::new()),
                 dispatch_wakes: Mutex::new(HashMap::new()),
+                idle_compactions: Mutex::new(idle_compact::IdleCompactions::default()),
+                idle_compaction_runs: Mutex::new(std::collections::HashSet::new()),
             }),
         }
     }
@@ -1048,6 +1060,12 @@ impl SessionsEngine {
         if !self.turn_in_flight(chat_id) {
             return false;
         }
+        if lock(&self.inner.runs)
+            .get(chat_id)
+            .is_some_and(|h| h.compacting.load(std::sync::atomic::Ordering::Acquire) != NOT_COMPACTING)
+        {
+            return true;
+        }
         let live = lock(&self.inner.runs).get(chat_id).map(|h| {
             (
                 h.runtime_config.harness_id,
@@ -1265,6 +1283,12 @@ impl SessionsEngine {
         request.disable_native_subagents = false;
         request.code_mode = false;
         request.zeron_mcp_only = false;
+        let idle_compaction = message_id
+            .as_deref()
+            .is_some_and(|id| lock(&self.inner.idle_compaction_runs).contains(id));
+        if !idle_compaction && !idle {
+            lock(&self.inner.idle_compactions).disarm(chat_id);
+        }
         let routed = lock(&self.inner.runs).get(chat_id).map(|h| {
             (
                 h.run_id.clone(),
@@ -1378,14 +1402,23 @@ impl SessionsEngine {
                     lock(&self.inner.last_requests).insert(chat_id.to_string(), request.clone());
                 }
                 let handle = self.doc_handle(chat_id)?;
-                handle.write_user_message(&user_id, &request.prompt, now_ms())?;
-                self.note_turn_start(chat_id, &request.cwd);
+                if !idle_compaction {
+                    handle.write_user_message(&user_id, &request.prompt, now_ms())?;
+                    self.note_turn_start(chat_id, &request.cwd);
+                }
                 if self.is_live(chat_id, &run_id) {
                     if bootstrap.is_some() {
                         history_sent.store(true, std::sync::atomic::Ordering::Release);
                     }
+                    if idle_compaction
+                        && let Some(h) = lock(&self.inner.runs).get(chat_id).filter(|h| h.run_id == run_id)
+                    {
+                        h.compacting.store(ENGINE_IDLE_COMPACTING, std::sync::atomic::Ordering::Release);
+                    }
                     self.set_status(chat_id, SessionStatus::Working, false);
-                    self.inner.note_message(chat_id, &request.prompt);
+                    if !idle_compaction {
+                        self.inner.note_message(chat_id, &request.prompt);
+                    }
                     return Ok(run_id);
                 }
                 let reclaimed = {
@@ -1395,7 +1428,9 @@ impl SessionsEngine {
                     ledger.len() != before
                 };
                 if !reclaimed {
-                    self.inner.note_message(chat_id, &request.prompt);
+                    if !idle_compaction {
+                        self.inner.note_message(chat_id, &request.prompt);
+                    }
                     return Ok(run_id);
                 }
                 message_id = Some(user_id);
@@ -1431,7 +1466,7 @@ impl SessionsEngine {
         if !idle && revival.is_none() && !startup_retry && spawn_attempt == 0 {
             self.inner.journal.clear_resume_attempts(chat_id);
         }
-        if !idle {
+        if !idle && !idle_compaction {
             self.inner
                 .note_provider_switch(chat_id, harness_id, &handle, Some(&user_id));
             handle.write_user_message(&user_id, &request.prompt, now_ms())?;
@@ -1507,6 +1542,14 @@ impl SessionsEngine {
         let interrupt_token = CancellationToken::new();
         let turn = TurnControl::default();
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let compacts_now = !idle_compaction && !idle && compacts_at_once(&request.prompt, harness_id);
+        let compacting = Arc::new(std::sync::atomic::AtomicU8::new(if idle_compaction {
+            ENGINE_IDLE_COMPACTING
+        } else if compacts_now {
+            AGENT_COMPACTING
+        } else {
+            NOT_COMPACTING
+        }));
         let fork_history_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (voice_handle, realtime, _voice_events) = zeron_harness::codex::realtime::channel();
         let voice_active = Arc::new(VoiceActivity::default());
@@ -1575,6 +1618,7 @@ impl SessionsEngine {
                 redeliver: Arc::new(Mutex::new(Vec::new())),
                 turn: turn.clone(),
                 started: started.clone(),
+                compacting: compacting.clone(),
                 cancel: cancel_tx,
                 engine_tx,
                 pending_inputs,
@@ -1602,11 +1646,23 @@ impl SessionsEngine {
             },
             true,
         );
-        if !idle {
+        if !idle && !idle_compaction {
             self.inner.note_message(chat_id, &request.prompt);
         }
+        // Claude Code reports `compacting` only once it is up and has read the
+        // session back, seconds late for a long chat whose process was stopped.
+        if idle_compaction || compacts_now {
+            let tokens = handle.doc().context_usage().and_then(|u| u.tokens);
+            if let Some(h) = lock(&self.inner.runs).get(chat_id).filter(|h| h.run_id == run_id) {
+                let _ = h.engine_tx.send(AgentEvent::Compaction {
+                    pre_tokens: tokens,
+                    post_tokens: None,
+                    summary: None,
+                });
+            }
+        }
 
-        let title = (!idle)
+        let title = (!idle && !idle_compaction)
             .then(|| self.inner.titles.get().cloned())
             .flatten()
             .map(|titles| {
@@ -1640,6 +1696,7 @@ impl SessionsEngine {
                 stops_seen: stops,
                 fork_history_sent,
                 started,
+                idle_compaction,
             },
             turn,
             side_chats_only,
@@ -2266,6 +2323,7 @@ impl SessionsEngine {
                     if fresh
                         && !stopped
                         && !(crashed && tail.finished)
+                        && !tail.no_prompt_to_revive
                         && prompt
                             .as_ref()
                             .is_some_and(|(_, text)| !native_command(text, *harness_id)) =>
@@ -4262,6 +4320,166 @@ fn format_history_prompt(
     ))
 }
 
+impl Inner {
+    fn cache_request_started(&self, chat_id: &str) {
+        lock(&self.idle_compactions)
+            .clock(chat_id)
+            .request_started(now_ms());
+    }
+}
+
+fn idle_turn_ended(
+    inner: &Arc<Inner>,
+    chat_id: &str,
+    harness_id: HarnessId,
+    compaction_turn: bool,
+    doc: &SessionDoc,
+) {
+    if harness_id != HarnessId::ClaudeCode {
+        return;
+    }
+    let overrides = idle_compact::Overrides::from_env();
+    let mut compactions = lock(&inner.idle_compactions);
+    let Some(clock) = compactions.peek(chat_id) else {
+        return;
+    };
+    if let Err(err) = doc.set_cache_expiry(clock.expires_at()) {
+        tracing::warn!(chat = %chat_id, error = %err, "cache expiry write failed");
+    }
+    if compaction_turn {
+        compactions.disarm(chat_id);
+        return;
+    }
+    let Some(at) = idle_compact::fire_at(&clock, overrides) else {
+        compactions.disarm(chat_id);
+        return;
+    };
+    let small = doc
+        .context_usage()
+        .and_then(|u| u.tokens)
+        .is_none_or(|t| t < overrides.min_tokens());
+    let choice = inner.workspace().and_then(|ws| ws.chat_compact_idle(chat_id));
+    let on = choice.unwrap_or_else(|| inner.registry.idle_compact_settings().compact_idle_chats);
+    if small || !on {
+        compactions.disarm(chat_id);
+        return;
+    }
+    let generation = compactions.next_generation();
+    let delay = std::time::Duration::from_millis((at - now_ms()).max(0) as u64);
+    let weak = Arc::downgrade(inner);
+    let chat = chat_id.to_owned();
+    let task = tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        if let Some(inner) = weak.upgrade() {
+            SessionsEngine { inner }
+                .compact_idle_chat(&chat, generation)
+                .await;
+        }
+    });
+    tracing::info!(chat = %chat_id, in_secs = delay.as_secs(), "idle compaction armed");
+    compactions.arm(chat_id, generation, at, task.abort_handle());
+}
+
+impl SessionsEngine {
+    pub fn disarm_idle_compaction(&self, chat_id: &str) {
+        lock(&self.inner.idle_compactions).disarm(chat_id);
+    }
+
+    pub fn disarm_all_idle_compactions(&self) {
+        lock(&self.inner.idle_compactions).disarm_all();
+    }
+
+    pub fn idle_compaction_armed_at(&self, chat_id: &str) -> Option<i64> {
+        lock(&self.inner.idle_compactions).armed_at(chat_id)
+    }
+
+    fn idle_compact_facts(&self, chat_id: &str) -> Option<idle_compact::Facts> {
+        let ws = self.inner.workspace()?;
+        let chat = ws.chat(chat_id).ok()??;
+        if chat.device_id != self.inner.device_id {
+            return None;
+        }
+        let handle = self.doc_handle(chat_id).ok()?;
+        let doc = handle.doc();
+        let usage = doc.context_usage().unwrap_or_default();
+        let queued = !doc.read_queue().unwrap_or_default().is_empty()
+            || doc.read_commands().unwrap_or_default().iter().any(|c| {
+                c.status == zeron_doc::SessionCommandStatus::Pending
+                    && matches!(
+                        c.payload,
+                        zeron_doc::SessionCommandPayload::Run { .. }
+                            | zeron_doc::SessionCommandPayload::Steer { .. }
+                    )
+            });
+        Some(idle_compact::Facts {
+            setting_on: self.inner.registry.idle_compact_settings().compact_idle_chats,
+            chat_choice: ws.chat_compact_idle(chat_id),
+            claude: chat
+                .config
+                .as_ref()
+                .is_some_and(|c| c.harness == HarnessId::ClaudeCode),
+            tokens: usage.tokens,
+            min_tokens: idle_compact::Overrides::from_env().min_tokens(),
+            child: chat.parent_chat_id.is_some(),
+            archived: chat.archived,
+            awaiting_input: self.inner.awaiting_input(chat_id),
+            background: self.holds_background_work(chat_id),
+            queued,
+            turn_running: self.turn_in_flight(chat_id),
+            cache_expired: usage.cache_expires_at.is_none_or(|at| at <= now_ms()),
+        })
+    }
+
+    async fn compact_idle_chat(&self, chat_id: &str, generation: u64) {
+        if !lock(&self.inner.idle_compactions).take_fired(chat_id, generation) {
+            return;
+        }
+        let Some(facts) = self.idle_compact_facts(chat_id) else {
+            return;
+        };
+        if let Err(skip) = idle_compact::eligible(&facts) {
+            tracing::info!(chat = %chat_id, ?skip, "idle compaction skipped");
+            return;
+        }
+        let Some(host) = self.inner.doc_host() else {
+            return;
+        };
+        let Some(mut request) = self
+            .last_request(chat_id)
+            .or_else(|| host.request_from_chat_row(chat_id, idle_compact::COMPACT_PROMPT))
+        else {
+            tracing::info!(chat = %chat_id, "idle compaction skipped: no run config");
+            return;
+        };
+        request.prompt = idle_compact::COMPACT_PROMPT.to_owned();
+        request.resume = None;
+        request.attachments = Vec::new();
+        let harness = host.harness_for_request(chat_id, &request);
+        if harness != HarnessId::ClaudeCode {
+            return;
+        }
+        let id = new_id();
+        {
+            let mut runs = lock(&self.inner.idle_compaction_runs);
+            if runs.len() >= 64 {
+                runs.clear();
+            }
+            runs.insert(id.clone());
+        }
+        tracing::info!(chat = %chat_id, tokens = ?facts.tokens, "compacting an idle chat before its prompt cache expires");
+        if let Err(err) = self.dispatch(chat_id, harness, request, Some(id)).await {
+            tracing::warn!(chat = %chat_id, error = %err, "idle compaction failed to start");
+        }
+    }
+}
+
+fn compacts_at_once(prompt: &str, harness: HarnessId) -> bool {
+    use zeron_proto::invocation;
+    harness == HarnessId::ClaudeCode
+        && invocation::leading_command(&invocation::harness_prompt(prompt, harness))
+            .is_some_and(|(name, _)| name == "compact")
+}
+
 fn native_command(prompt: &str, harness: HarnessId) -> bool {
     use zeron_proto::invocation::{self, Invocation};
     let selected = invocation::invocation_links(prompt)
@@ -4305,6 +4523,7 @@ struct TurnTail {
     reached_provider: bool,
     awaiting_input: bool,
     finished: bool,
+    no_prompt_to_revive: bool,
 }
 
 fn turn_tail(events: impl Iterator<Item = AgentEvent>, closed: bool) -> TurnTail {
@@ -4334,6 +4553,7 @@ fn turn_tail(events: impl Iterator<Item = AgentEvent>, closed: bool) -> TurnTail
             | AgentEvent::Visual { .. }
             | AgentEvent::AssistantMessageCompleted { .. }
             | AgentEvent::Steered { .. } => tail.reached_provider = true,
+            AgentEvent::Compaction { .. } => tail.no_prompt_to_revive = true,
             _ => {}
         }
         tail.finished = false;
@@ -5805,6 +6025,7 @@ struct RunResumeState {
     stops_seen: u64,
     fork_history_sent: Arc<std::sync::atomic::AtomicBool>,
     started: Arc<std::sync::atomic::AtomicBool>,
+    idle_compaction: bool,
 }
 
 fn cursor_unstarted_history(
@@ -6224,7 +6445,9 @@ async fn drive_run(
             if let Some(lease) = lease {
                 _execution_lease = Some(lease.clone());
                 controls.execution_lease = Some(lease);
-                if let Some(listener) = inner.turn_listener.get() {
+                if !resume_state.idle_compaction
+                    && let Some(listener) = inner.turn_listener.get()
+                {
                     listener(&chat_id, &request.cwd);
                 }
                 let mut wire_request = request;
@@ -6545,6 +6768,9 @@ async fn drive_run(
 
     let mut final_completed_turn = None;
     let mut final_outcome = None;
+    if !resume_state.idle {
+        inner.cache_request_started(&chat_id);
+    }
     let final_status = loop {
         let event: AgentEvent = if let Some(event) = prepared_events.pop_front() {
             event
@@ -6610,6 +6836,7 @@ async fn drive_run(
                 () = turn.woke() => {
                     self_scheduled.woke(tokio::time::Instant::now());
                     if idle_since.is_some() {
+                        inner.cache_request_started(&chat_id);
                         tracing::info!(chat = %chat_id, "parked session resumed by a wake turn");
                         idle_since = None;
                         wait = None;
@@ -7263,6 +7490,10 @@ async fn drive_run(
             }
             continue;
         }
+        if let AgentEvent::PromptCache { ttl_secs } = &event {
+            lock(&inner.idle_compactions).clock(&chat_id).usage(*ttl_secs);
+            continue;
+        }
         if let AgentEvent::ContextUsage { tokens, window } = &event {
             if let Err(err) = doc_ref.update_context_usage(*tokens, *window) {
                 tracing::warn!(%chat_id, error = %err, "context usage write failed");
@@ -7290,6 +7521,7 @@ async fn drive_run(
                 idle_since = None;
                 wait = None;
                 self_continued_turn = true;
+                inner.cache_request_started(&chat_id);
                 entry_id = new_id();
                 segment_started = now_ms();
                 inner.set_status(&chat_id, SessionStatus::Working, true);
@@ -7464,12 +7696,41 @@ async fn drive_run(
             event => event,
         };
 
+        let event = match event {
+            AgentEvent::Compaction {
+                pre_tokens,
+                post_tokens: None,
+                summary: None,
+            } => {
+                inner.cache_request_started(&chat_id);
+                if let Some(h) = lock(&inner.runs).get(&chat_id).filter(|h| h.run_id == run_id) {
+                    let _ = h.compacting.compare_exchange(
+                        NOT_COMPACTING,
+                        AGENT_COMPACTING,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    );
+                }
+                AgentEvent::Compaction {
+                    pre_tokens: pre_tokens.or_else(|| doc.context_usage().and_then(|u| u.tokens)),
+                    post_tokens: None,
+                    summary: None,
+                }
+            }
+            event @ AgentEvent::ToolResult { .. } => {
+                inner.cache_request_started(&chat_id);
+                event
+            }
+            event => event,
+        };
+
         if let AgentEvent::Steered {
             next_assistant_message_id,
             ..
         } = &event
         {
             inner.publish(&chat_id, &event);
+            inner.cache_request_started(&chat_id);
             self_continued_turn = false;
             {
                 let final_dispatches = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
@@ -7796,10 +8057,22 @@ async fn drive_run(
                 }
             }
             let pending_steer = inner.has_pending_steers(&chat_id, &run_id);
+            let compacted = lock(&inner.runs)
+                .get(&chat_id)
+                .filter(|h| h.run_id == run_id)
+                .map_or(NOT_COMPACTING, |h| {
+                    h.compacting.swap(NOT_COMPACTING, std::sync::atomic::Ordering::AcqRel)
+                });
+            let compaction_turn = compacted != NOT_COMPACTING
+                || folded.iter().any(|p| matches!(p, MessagePart::Compaction { .. }));
+            if turn_was_active {
+                idle_turn_ended(&inner, &chat_id, harness_id, compaction_turn, &doc);
+            }
             let completed_turn = (*status == DoneStatus::Completed
                 && !interrupted
                 && turn_was_active
                 && !pending_steer
+                && compacted != ENGINE_IDLE_COMPACTING
                 && !inner.continues_with_sent_message(&chat_id))
             .then(|| entry_id.clone());
             if (*status == DoneStatus::Completed || stopped_in_place)
@@ -9308,6 +9581,25 @@ mod tests {
     }
 
     #[test]
+    fn a_compact_to_claude_shows_as_its_turn_starts() {
+        let claude = HarnessId::ClaudeCode;
+        assert!(compacts_at_once("/compact", claude));
+        assert!(compacts_at_once("\n  /compact keep the API notes", claude));
+        let picked = zeron_proto::invocation::Invocation::Command {
+            name: "compact".into(),
+        }
+        .link();
+        assert!(compacts_at_once(&picked, claude));
+        assert!(compacts_at_once(&format!("{picked} keep the API notes"), claude));
+        assert!(!compacts_at_once("/compacting", claude));
+        assert!(!compacts_at_once("/review", claude));
+        assert!(!compacts_at_once("please /compact", claude));
+        assert!(!compacts_at_once("    /compact", claude), "indented: code");
+        assert!(!compacts_at_once("/compact", HarnessId::Codex));
+        assert!(!compacts_at_once("/compact", HarnessId::Mock));
+    }
+
+    #[test]
     fn revival_prompt_carries_the_request_for_a_session_that_started_over() {
         let nudge = revival_prompt("refactor the parser");
         assert!(nudge.contains("Continue where you left off"));
@@ -9317,6 +9609,7 @@ mod tests {
     }
 
     struct WakeHarness {
+        id: HarnessId,
         feed: Mutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
         turn: Arc<Mutex<Option<TurnControl>>>,
     }
@@ -9324,7 +9617,7 @@ mod tests {
     #[async_trait::async_trait]
     impl Harness for WakeHarness {
         fn id(&self) -> HarnessId {
-            HarnessId::Mock
+            self.id
         }
         fn display_name(&self) -> &str {
             "Wake"
@@ -9374,6 +9667,7 @@ mod tests {
         let turn_slot = Arc::new(Mutex::new(None));
         let registry = HarnessRegistry::new();
         registry.register(Arc::new(WakeHarness {
+            id: HarnessId::Mock,
             feed: Mutex::new(Some(rx)),
             turn: turn_slot.clone(),
         }));
@@ -9449,6 +9743,135 @@ mod tests {
         assert!(s.last_completed_turn.is_some());
         rig.core.sessions.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn a_compact_sent_shows_its_divider_before_the_agent_speaks() {
+        let chat = "chat-compact-at-once";
+        let (feed, rx) = mpsc::unbounded_channel();
+        let turn_slot = Arc::new(Mutex::new(None));
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(WakeHarness {
+            id: HarnessId::ClaudeCode,
+            feed: Mutex::new(Some(rx)),
+            turn: turn_slot.clone(),
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble(
+            dir.path(),
+            Arc::new(registry),
+            HarnessId::ClaudeCode,
+            None,
+        )
+        .unwrap();
+        let compactions = || -> Vec<(Option<u64>, Option<u64>)> {
+            core.doc_host
+                .open(chat)
+                .unwrap()
+                .doc()
+                .read_entries()
+                .unwrap_or_default()
+                .iter()
+                .flat_map(|e| e.parts.iter())
+                .filter_map(|p| match p {
+                    MessagePart::Compaction {
+                        pre_tokens,
+                        post_tokens,
+                        ..
+                    } => Some((*pre_tokens, *post_tokens)),
+                    _ => None,
+                })
+                .collect()
+        };
+        core.sessions
+            .dispatch(
+                chat,
+                HarnessId::ClaudeCode,
+                RunRequest {
+                    prompt: "/compact".into(),
+                    ..request()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(compactions(), [(None, None)], "a running divider at once");
+        assert!(core.sessions.defers_to_turn_end(chat, None));
+
+        feed.send(started()).unwrap();
+        feed.send(AgentEvent::ContextUsage {
+            tokens: Some(250_000),
+            window: None,
+        })
+        .unwrap();
+        feed.send(AgentEvent::PromptCache {
+            ttl_secs: Some(60 * 60),
+        })
+        .unwrap();
+        feed.send(AgentEvent::Compaction {
+            pre_tokens: Some(250_000),
+            post_tokens: None,
+            summary: None,
+        })
+        .unwrap();
+        feed.send(AgentEvent::Compaction {
+            pre_tokens: Some(250_000),
+            post_tokens: Some(20_000),
+            summary: None,
+        })
+        .unwrap();
+        feed.send(done(DoneStatus::Completed)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(compactions(), [(Some(250_000), Some(20_000))], "one divider");
+        assert!(!core.sessions.defers_to_turn_end(chat, None));
+        assert_eq!(core.sessions.idle_compaction_armed_at(chat), None);
+        core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_while_the_context_compacts_waits_for_it() {
+        let rig = wake_rig("chat-compact-queue", false).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !rig.core.sessions.defers_to_turn_end(rig.chat, None),
+            "this agent takes a word mid-turn"
+        );
+        rig.feed
+            .send(AgentEvent::Compaction {
+                pre_tokens: Some(250_000),
+                post_tokens: None,
+                summary: None,
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(rig.core.sessions.defers_to_turn_end(rig.chat, None));
+        rig.feed
+            .send(AgentEvent::Compaction {
+                pre_tokens: Some(250_000),
+                post_tokens: Some(20_000),
+                summary: None,
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            rig.core.sessions.defers_to_turn_end(rig.chat, None),
+            "its turn hasn't ended"
+        );
+        rig.feed.send(done(DoneStatus::Completed)).unwrap();
+        let s = settled(&rig).await;
+        assert_eq!(s.status, SessionStatus::Idle);
+        assert!(!rig.core.sessions.defers_to_turn_end(rig.chat, None));
+
+        rig.turn.note_wake();
+        let s = settled(&rig).await;
+        assert_eq!(s.status, SessionStatus::Working);
+        assert!(
+            !rig.core.sessions.defers_to_turn_end(rig.chat, None),
+            "the next turn takes a word mid-turn again"
+        );
+        rig.core.sessions.shutdown().await;
+    }
+
 
     #[tokio::test]
     async fn work_ending_with_no_wake_turn_marks_the_held_end_after_its_grace() {

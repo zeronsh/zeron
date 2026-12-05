@@ -771,6 +771,14 @@ enum MutateParams {
         #[serde(default)]
         until: Option<i64>,
     },
+    /// The chat's own "Compact when idle": on, off, or (absent) as the
+    /// host's setting says. Synced.
+    #[serde(rename_all = "camelCase")]
+    SetChatCompactIdle {
+        chat_id: String,
+        #[serde(default)]
+        compact: Option<bool>,
+    },
 }
 
 #[derive(Clone)]
@@ -2218,6 +2226,16 @@ impl EngineRpc {
                     .map_err(failed)
                     .map(drop)
             }
+            MutateParams::SetChatCompactIdle { chat_id, compact } => {
+                let changed = self
+                    .workspace
+                    .set_chat_compact_idle(&chat_id, compact)
+                    .map_err(failed)?;
+                if changed && compact == Some(false) {
+                    self.sessions.disarm_idle_compaction(&chat_id);
+                }
+                Ok(())
+            }
             MutateParams::MarkChatSeen { chat_id, at } => {
                 let at = at
                     .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
@@ -2437,6 +2455,8 @@ fn forwardable(method: &str) -> bool {
             | methods::CANCEL_INSTALL
             | methods::GET_TITLE_SETTINGS
             | methods::SET_TITLE_SETTINGS
+            | methods::GET_IDLE_COMPACT_SETTINGS
+            | methods::SET_IDLE_COMPACT_SETTINGS
             | methods::GET_COMMIT_CREDIT
             | methods::SET_COMMIT_CREDIT
             | methods::GET_ASYNC_DELEGATION
@@ -3344,6 +3364,17 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&serde_json::json!({}))
             }
             methods::GET_TITLE_SETTINGS => RpcReply::value(&self.registry.title_settings()),
+            methods::GET_IDLE_COMPACT_SETTINGS => {
+                RpcReply::value(&self.registry.idle_compact_settings())
+            }
+            methods::SET_IDLE_COMPACT_SETTINGS => {
+                let p: crate::registry::IdleCompactSettings = parse_params(params)?;
+                self.registry.set_idle_compact_settings(p);
+                if !p.compact_idle_chats {
+                    self.sessions.disarm_all_idle_compactions();
+                }
+                RpcReply::value(&self.registry.idle_compact_settings())
+            }
             methods::GET_COMMIT_CREDIT => match self.registry.commit_credit() {
                 Some(credit) => RpcReply::value(&credit.status()),
                 None => Err(RpcError::Failed(

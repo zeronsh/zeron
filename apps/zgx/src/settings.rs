@@ -25,6 +25,8 @@ const ENGINE_METHODS: &[&str] = &[
     "SetAsyncDelegation",
     "GetBackgroundSettings",
     "SetBackgroundSettings",
+    "GetIdleCompactSettings",
+    "SetIdleCompactSettings",
     "SetViewportFocus",
 ];
 

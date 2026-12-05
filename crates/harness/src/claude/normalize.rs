@@ -535,11 +535,60 @@ pub(crate) struct Normalizer {
     pending_limit: Option<String>,
     limit_shown: bool,
     retry_noticed: bool,
+    last_context_tokens: Option<u64>,
+    summary_due: bool,
+}
+
+/// The opening line of the user message the CLI writes after compacting,
+/// before the summary (live-verified 2.1.328).
+const COMPACT_SUMMARY_LEAD: &str = "This session is being continued from a previous conversation";
+
+fn compaction_summary(text: &str) -> String {
+    let mut text = text.to_owned();
+    while let Some(start) = text.find("<system-reminder>") {
+        let Some(end) = text[start..].find("</system-reminder>") else {
+            text.truncate(start);
+            break;
+        };
+        text.replace_range(start..start + end + "</system-reminder>".len(), "");
+    }
+    let body = match text.find("Summary:") {
+        Some(at) => &text[at + "Summary:".len()..],
+        None => text
+            .strip_prefix(COMPACT_SUMMARY_LEAD)
+            .and_then(|rest| rest.split_once('\n').map(|(_, body)| body))
+            .unwrap_or(&text),
+    };
+    let body = COMPACT_SUMMARY_TAILS
+        .iter()
+        .filter_map(|tail| body.find(tail))
+        .min()
+        .map_or(body, |at| &body[..at]);
+    body.trim().to_owned()
+}
+
+const COMPACT_SUMMARY_TAILS: [&str; 2] = [
+    "If you need specific details from before compaction",
+    "Continue the conversation from where it left off",
+];
+
+fn cache_ttl_secs(usage: &Value) -> Option<u64> {
+    let creation = usage.get("cache_creation")?;
+    let tokens = |key: &str| creation.get(key).and_then(Value::as_u64).unwrap_or(0);
+    if tokens("ephemeral_1h_input_tokens") > 0 {
+        Some(60 * 60)
+    } else if tokens("ephemeral_5m_input_tokens") > 0 {
+        Some(5 * 60)
+    } else {
+        None
+    }
 }
 
 impl Normalizer {
     pub fn new() -> Self {
         Self {
+            last_context_tokens: None,
+            summary_due: false,
             saw_init: false,
             last_model: None,
             agent_tasks: std::collections::HashMap::new(),
@@ -968,22 +1017,41 @@ impl Normalizer {
                     return out;
                 }
                 if f.subtype == "status" && f.status.as_deref() == Some("compacting") {
-                    return vec![AgentEvent::ReasoningDelta {
-                        text: String::new(),
-                    }];
+                    return vec![
+                        AgentEvent::ReasoningDelta {
+                            text: String::new(),
+                        },
+                        AgentEvent::Compaction {
+                            pre_tokens: self.last_context_tokens,
+                            post_tokens: None,
+                            summary: None,
+                        },
+                    ];
                 }
                 if f.subtype == "compact_boundary" {
-                    return f
-                        .compact_metadata
-                        .as_ref()
-                        .and_then(|m| m.get("post_tokens"))
-                        .and_then(Value::as_u64)
-                        .map(|tokens| AgentEvent::ContextUsage {
-                            tokens: Some(tokens),
+                    let tokens = |key: &str| {
+                        f.compact_metadata
+                            .as_ref()
+                            .and_then(|m| m.get(key))
+                            .and_then(Value::as_u64)
+                    };
+                    let (pre, post) = (tokens("pre_tokens"), tokens("post_tokens"));
+                    let Some(post) = post else {
+                        return Vec::new();
+                    };
+                    self.last_context_tokens = Some(post);
+                    self.summary_due = true;
+                    return vec![
+                        AgentEvent::Compaction {
+                            pre_tokens: pre,
+                            post_tokens: Some(post),
+                            summary: None,
+                        },
+                        AgentEvent::ContextUsage {
+                            tokens: Some(post),
                             window: None,
-                        })
-                        .into_iter()
-                        .collect();
+                        },
+                    ];
                 }
                 if f.subtype != "init" || self.saw_init {
                     return Vec::new();
@@ -1121,9 +1189,13 @@ impl Normalizer {
                             .iter()
                             .filter_map(|key| usage.get(*key).and_then(Value::as_u64))
                             .fold(0u64, u64::saturating_add);
+                        self.last_context_tokens = Some(tokens);
                         out.push(AgentEvent::ContextUsage {
                             tokens: Some(tokens),
                             window: None,
+                        });
+                        out.push(AgentEvent::PromptCache {
+                            ttl_secs: cache_ttl_secs(usage),
                         });
                     }
                 }
@@ -1193,6 +1265,26 @@ impl Normalizer {
                             .map(|b| tag(parent, AgentEvent::UserMessage { text: b.text })),
                     );
                     return out;
+                }
+                if self.summary_due {
+                    let text = match &f.message.content {
+                        Value::String(text) => Some(text.clone()),
+                        _ => f
+                            .message
+                            .blocks()
+                            .find(|b| b.kind == "text")
+                            .map(|b| b.text),
+                    };
+                    if let Some(text) = text.filter(|t| {
+                        f.is_synthetic || t.trim_start().starts_with(COMPACT_SUMMARY_LEAD)
+                    }) {
+                        self.summary_due = false;
+                        return vec![AgentEvent::Compaction {
+                            pre_tokens: None,
+                            post_tokens: None,
+                            summary: Some(compaction_summary(&text)),
+                        }];
+                    }
                 }
                 self.tool_result_events(&f, true)
             }
@@ -1338,6 +1430,14 @@ impl Normalizer {
                 }
                 out.push(done);
                 out
+            }
+
+            Frame::ConversationReset => {
+                self.last_context_tokens = Some(0);
+                vec![AgentEvent::ContextUsage {
+                    tokens: Some(0),
+                    window: None,
+                }]
             }
 
             Frame::ControlRequest(_)
@@ -2936,18 +3036,32 @@ mod tests {
     fn compaction_is_liveness_then_new_context_usage() {
         assert_eq!(
             normalize_one(r#"{"type":"system","subtype":"status","status":"compacting"}"#),
-            vec![AgentEvent::ReasoningDelta {
-                text: String::new()
-            }]
+            vec![
+                AgentEvent::ReasoningDelta {
+                    text: String::new()
+                },
+                AgentEvent::Compaction {
+                    pre_tokens: None,
+                    post_tokens: None,
+                    summary: None
+                }
+            ]
         );
         assert_eq!(
             normalize_one(
                 r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto","pre_tokens":180000,"post_tokens":9000}}"#
             ),
-            vec![AgentEvent::ContextUsage {
-                tokens: Some(9000),
-                window: None
-            }]
+            vec![
+                AgentEvent::Compaction {
+                    pre_tokens: Some(180000),
+                    post_tokens: Some(9000),
+                    summary: None
+                },
+                AgentEvent::ContextUsage {
+                    tokens: Some(9000),
+                    window: None
+                }
+            ]
         );
         assert!(normalize_one(r#"{"type":"system","subtype":"compact_boundary"}"#).is_empty());
         assert!(
@@ -2986,6 +3100,109 @@ mod tests {
 }
 
 #[cfg(test)]
+mod compaction_tests {
+    use super::*;
+
+    fn feed(norm: &mut Normalizer, line: &str) -> Vec<AgentEvent> {
+        norm.normalize(super::super::wire::parse_frame(line).unwrap(), false)
+    }
+
+    fn compactions(events: &[AgentEvent]) -> Vec<AgentEvent> {
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::Compaction { .. }))
+            .cloned()
+            .collect()
+    }
+
+    /// A manual `/compact` as Claude Code 2.1.328 streams it (captured live,
+    /// trimmed).
+    #[test]
+    fn a_live_compact_gives_its_divider_start_end_and_summary() {
+        let mut norm = Normalizer::new();
+        feed(
+            &mut norm,
+            r#"{"type":"assistant","message":{"model":"m","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":17376,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":17376},"output_tokens":6}}}"#,
+        );
+        let start = feed(
+            &mut norm,
+            r#"{"type":"system","subtype":"status","status":"compacting","session_id":"s"}"#,
+        );
+        assert_eq!(
+            compactions(&start),
+            vec![AgentEvent::Compaction {
+                pre_tokens: Some(17378),
+                post_tokens: None,
+                summary: None
+            }]
+        );
+        let end = feed(
+            &mut norm,
+            r#"{"type":"system","subtype":"compact_boundary","session_id":"s","compact_metadata":{"trigger":"manual","pre_tokens":18111,"post_tokens":5469,"cumulative_dropped_tokens":12642,"duration_ms":7802}}"#,
+        );
+        assert_eq!(
+            compactions(&end),
+            vec![AgentEvent::Compaction {
+                pre_tokens: Some(18111),
+                post_tokens: Some(5469),
+                summary: None
+            }]
+        );
+        let summary = feed(
+            &mut norm,
+            r#"{"type":"user","message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n<system-reminder>\n<tools-used-before-summary>Bash</tools-used-before-summary>\n</system-reminder>\nSummary:\n1. Primary Request and Intent:\n   - Say hi.\n\nIf you need specific details from before compaction (like exact code snippets, error messages, or content you generated), read the full transcript at: C:\\x.jsonl\nContinue the conversation from where it left off without asking the user any further questions."},"parent_tool_use_id":null,"session_id":"s","isReplay":false,"isSynthetic":true}"#,
+        );
+        assert_eq!(
+            summary,
+            vec![AgentEvent::Compaction {
+                pre_tokens: None,
+                post_tokens: None,
+                summary: Some("1. Primary Request and Intent:\n   - Say hi.".into())
+            }]
+        );
+        assert!(feed(
+            &mut norm,
+            r#"{"type":"user","message":{"role":"user","content":"<local-command-stdout>Compacted </local-command-stdout>"},"session_id":"s","parent_tool_use_id":null,"isReplay":true}"#,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn a_requests_usage_says_its_cache_lifetime() {
+        let usage = |creation: &str| {
+            let mut norm = Normalizer::new();
+            let line = format!(
+                r#"{{"type":"assistant","message":{{"model":"m","content":[],"usage":{{"input_tokens":2,"cache_read_input_tokens":10,"cache_creation_input_tokens":5{creation},"output_tokens":1}}}}}}"#
+            );
+            feed(&mut norm, &line)
+                .into_iter()
+                .find_map(|e| match e {
+                    AgentEvent::PromptCache { ttl_secs } => Some(ttl_secs),
+                    _ => None,
+                })
+                .expect("a PromptCache event")
+        };
+        assert_eq!(
+            usage(r#","cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":5}"#),
+            Some(3600)
+        );
+        assert_eq!(
+            usage(r#","cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":0}"#),
+            Some(300)
+        );
+        assert_eq!(
+            usage(r#","cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":5}"#),
+            Some(3600)
+        );
+        assert_eq!(
+            usage(r#","cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}"#),
+            None
+        );
+        assert_eq!(usage(""), None);
+    }
+}
+
+#[cfg(test)]
 mod context_tests {
     use super::*;
     #[test]
@@ -3014,5 +3231,23 @@ mod context_tests {
                 ..
             }
         )));
+    }
+
+    /// `/clear` as Claude Code 2.1.328 streams it (captured live).
+    #[test]
+    fn a_clear_empties_the_context() {
+        let mut norm = Normalizer::new();
+        let events = norm.normalize(
+            crate::claude::wire::parse_frame(r#"{"type":"conversation_reset","new_conversation_id":"n","uuid":"n","trigger":"clear","user_message_uuid":"u","timestamp":"2026-11-24T12:34:52.319Z","session_id":"s"}"#)
+                .unwrap(),
+            false,
+        );
+        assert_eq!(
+            events,
+            vec![AgentEvent::ContextUsage {
+                tokens: Some(0),
+                window: None
+            }]
+        );
     }
 }

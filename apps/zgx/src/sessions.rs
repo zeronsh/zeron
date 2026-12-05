@@ -556,6 +556,7 @@ fn top_row(
         ("woke", with.sleep.filter(|s| !s.0).map_or(Value::Nil, |s| Value::from(s.1 as f64))),
         ("turn", with.turn.as_deref().map_or(Value::Nil, Value::from)),
         ("turn_fresh", Value::from(finished_turn(session, at).1)),
+        ("compact_idle", c["compactIdle"].as_bool().map_or(Value::Nil, Value::Bool)),
     ]);
     rows.insert(id.to_owned(), Row { moved: moved(c), updated: updated as f64, marks, with, value: value.clone() });
     value
@@ -737,6 +738,21 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         let id = args.field("id").map(text).unwrap_or_default();
         let until = args.field("until").and_then(|v| v.as_f64()).map(|secs| (secs * 1000.0) as i64);
         let params = json!({ "op": "setChatSleep", "chatId": id, "until": until });
+        async move {
+            if id.is_empty() {
+                return Err("missing".to_string());
+            }
+            match engine::get().call("Mutate", params).await {
+                Ok(_) => Ok(Value::Nil),
+                Err(error) if error.contains("unknown variant") => Err("outdated".to_string()),
+                Err(error) => Err(fail(&error).to_string()),
+            }
+        }
+    });
+    host.async_action("sessions.compact_idle", move |args| {
+        let id = args.field("id").map(text).unwrap_or_default();
+        let compact = args.field("compact").filter(|v| !matches!(v, Value::Nil)).map(Value::truthy);
+        let params = json!({ "op": "setChatCompactIdle", "chatId": id, "compact": compact });
         async move {
             if id.is_empty() {
                 return Err("missing".to_string());

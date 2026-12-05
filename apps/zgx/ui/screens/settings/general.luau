@@ -8,6 +8,7 @@ local search = require("@app/screens/settings/search")
 local visits = require("@app/screens/settings/visits")
 local chat = require("@app/screens/chat/store")
 local language = require("@app/screens/language")
+local IdleCompact = require("@app/screens/chat/idle_compact")
 
 local M = {}
 
@@ -21,6 +22,7 @@ search.index(M.ID, ui.t("settings.general.title"), ui.t("settings.general.terms"
 	{ key = "escape_stops", title = ui.t("settings.general.escape_stops.label"), terms = ui.t("settings.general.escape_stops.terms") },
 	{ key = "close_panel", title = ui.t("settings.general.close_panel.label"), terms = ui.t("settings.general.close_panel.terms") },
 	{ key = "keep_running", title = ui.t("settings.general.keep_running.label"), terms = ui.t("settings.general.keep_running.terms") },
+	{ key = "compact_idle", title = ui.t("settings.general.compact_idle.label"), terms = ui.t("settings.general.compact_idle.terms") },
 	{ key = "hide_emails", title = ui.t("settings.general.hide_emails.label"), section = ui.t("settings.general.privacy"), terms = ui.t("settings.general.hide_emails.terms") },
 	{ key = "keep_chats_local", title = ui.t("settings.general.keep_chats_local.label"), section = ui.t("settings.general.privacy"), terms = ui.t("settings.general.keep_chats_local.terms") },
 	{ key = "thread_naming", title = ui.t("settings.general.thread_naming.label"), terms = ui.t("settings.general.thread_naming.terms") },
@@ -43,6 +45,14 @@ local worktrees = ui.state("settings_worktrees", nil :: Worktrees?)
 local titles = ui.state("settings_titles", nil :: Titles?)
 type Background = { keepRunningAfterQuit: boolean }
 local background = ui.state("settings_background", nil :: Background?)
+type IdleCompactSettings = { compactIdleChats: boolean }
+local idle_compact = ui.state("settings_idle_compact", nil :: IdleCompactSettings?)
+ui.effect(function()
+	local c = idle_compact:get()
+	if c then
+		IdleCompact.setting:set(c.compactIdleChats == true)
+	end
+end)
 local failed = ui.state("settings_engine_failed", {} :: { [string]: string })
 
 local function engine(method: string, params: { [string]: any }?): any
@@ -87,6 +97,7 @@ local function load_all()
 	load("worktrees", "GetWorktreeSettings", worktrees)
 	load("titles", "GetTitleSettings", titles)
 	load("background", "GetBackgroundSettings", background)
+	load("idle_compact", "GetIdleCompactSettings", idle_compact)
 end
 
 local function change(name: string, into: State<any>, next: any, method: string, params: { [string]: any })
@@ -275,6 +286,26 @@ function M.view(): Node
 					end, function()
 						return background:get() == nil
 					end),
+				}),
+				row("compact_idle", {
+					label = ui.t("settings.general.compact_idle.label"),
+					description = function()
+						if failed:get().idle_compact then
+							return says(failed:get().idle_compact):get()
+						end
+						return ui.t("settings.general.compact_idle.description"):get()
+					end,
+					control = ui.div {
+						id = "settings-compact-idle",
+						engine_switch(ui.t("settings.general.compact_idle.label"), function()
+							local c = idle_compact:get()
+							return if c then c.compactIdleChats else nil
+						end, function(on: boolean)
+							change("idle_compact", idle_compact, { compactIdleChats = on }, "SetIdleCompactSettings", { compactIdleChats = on })
+						end, function()
+							return idle_compact:get() == nil
+						end),
+					},
 				}),
 			},
 		},

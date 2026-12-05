@@ -253,6 +253,22 @@ pub enum MessagePart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_harness: Option<String>,
     },
+    /// The agent compacted its context here: one divider across the
+    /// transcript, the same whether the person sent `/compact`, Zeron did
+    /// (an idle chat, before its prompt cache expired) or the agent did on
+    /// its own. Running while `post_tokens` is absent. `summary` is what the
+    /// agent carries on from (shown when the divider is opened). Old builds'
+    /// unknown-kind fallback yields an invisible empty text part.
+    #[serde(rename_all = "camelCase")]
+    Compaction {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pre_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        post_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
 }
 
 impl MessagePart {
@@ -266,7 +282,8 @@ impl MessagePart {
             | MessagePart::Input { id, .. }
             | MessagePart::Error { id, .. }
             | MessagePart::Fork { id, .. }
-            | MessagePart::Switch { id, .. } => id,
+            | MessagePart::Switch { id, .. }
+            | MessagePart::Compaction { id, .. } => id,
         }
     }
 
@@ -313,6 +330,7 @@ impl MessagePart {
                 ..
             } => source_chat_id.len() + source_title.len(),
             MessagePart::Switch { from, to, .. } => from.len() + to.len(),
+            MessagePart::Compaction { summary, .. } => 16 + summary.as_ref().map_or(0, String::len),
         }
     }
 }
@@ -586,6 +604,11 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                 }
             }
         }
+        AgentEvent::Compaction {
+            pre_tokens,
+            post_tokens,
+            summary,
+        } => fold_compaction(out, *pre_tokens, *post_tokens, summary.as_deref()),
         AgentEvent::Error { message } => {
             let id = format!("e{}", out.len());
             out.push(MessagePart::Error {
@@ -644,9 +667,55 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
         | AgentEvent::Usage { .. }
         | AgentEvent::PlanUsage { .. }
         | AgentEvent::ContextUsage { .. }
+        | AgentEvent::PromptCache { .. }
         | AgentEvent::AvailableCommands { .. }
         | AgentEvent::UserMessage { .. } => {}
     }
+}
+
+fn fold_compaction(
+    out: &mut Vec<MessagePart>,
+    pre: Option<u64>,
+    post: Option<u64>,
+    summary: Option<&str>,
+) {
+    let summary = summary.map(str::trim).filter(|s| !s.is_empty());
+    let latest = out.iter_mut().rev().find_map(|p| match p {
+        MessagePart::Compaction {
+            pre_tokens,
+            post_tokens,
+            summary,
+            ..
+        } => Some((pre_tokens, post_tokens, summary)),
+        _ => None,
+    });
+    let only_summary = summary.is_some() && pre.is_none() && post.is_none();
+    if let Some((pre_slot, post_slot, summary_slot)) = latest {
+        let takes = if only_summary {
+            summary_slot.is_none()
+        } else {
+            post_slot.is_none()
+        };
+        if takes {
+            if pre.is_some() && (pre_slot.is_none() || post.is_some()) {
+                *pre_slot = pre;
+            }
+            if post.is_some() {
+                *post_slot = post;
+            }
+            if let Some(summary) = summary {
+                *summary_slot = Some(summary.to_owned());
+            }
+            return;
+        }
+    }
+    let id = format!("c{}", out.len());
+    out.push(MessagePart::Compaction {
+        id,
+        pre_tokens: pre,
+        post_tokens: post,
+        summary: summary.map(str::to_owned),
+    });
 }
 
 pub fn apply_sidecar_refs(chat_id: &str, parts: &mut [MessagePart]) {
@@ -866,6 +935,31 @@ pub fn join_continuations(entries: Vec<Vec<MessagePart>>) -> Vec<MessagePart> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compaction_folds_into_one_part_as_it_goes() {
+        let compaction = |pre: Option<u64>, post: Option<u64>, summary: Option<&str>| AgentEvent::Compaction {
+            pre_tokens: pre,
+            post_tokens: post,
+            summary: summary.map(str::to_owned),
+        };
+        let mut parts = Vec::new();
+        fold_event_into_parts(&mut parts, &compaction(Some(240_000), None, None));
+        fold_event_into_parts(&mut parts, &compaction(Some(240_500), Some(18_000), None));
+        fold_event_into_parts(&mut parts, &compaction(None, None, Some("S")));
+        fold_event_into_parts(&mut parts, &AgentEvent::PromptCache { ttl_secs: Some(3600) });
+        assert_eq!(parts.len(), 1, "{parts:?}");
+        match &parts[0] {
+            MessagePart::Compaction { pre_tokens, post_tokens, summary, .. } => {
+                assert_eq!(*pre_tokens, Some(240_500));
+                assert_eq!(*post_tokens, Some(18_000));
+                assert_eq!(summary.as_deref(), Some("S"));
+            }
+            other => panic!("not a compaction: {other:?}"),
+        }
+        fold_event_into_parts(&mut parts, &compaction(Some(30_000), None, None));
+        assert_eq!(parts.len(), 2, "a done compaction takes no new start");
+    }
 
     #[test]
     fn a_review_folds_onto_its_call_and_a_later_one_replaces_it() {

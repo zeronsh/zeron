@@ -196,6 +196,10 @@ function M.stop(id: string): any
 	return ui.call("chat.interrupt", id)
 end
 
+function M.compact_idle(id: string, compact: boolean?): any
+	return ui.call("sessions.compact_idle", { id = id, compact = compact })
+end
+
 function M.stop_waiting(id: string): any
 	return ui.call("chat.stop_waiting", id)
 end
