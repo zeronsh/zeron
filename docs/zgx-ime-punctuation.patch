@@ -1,0 +1,80 @@
+diff --git a/vendor/winit/src/platform_impl/macos/view.rs b/vendor/winit/src/platform_impl/macos/view.rs
+index 05e2d494..643c03de 100644
+--- a/vendor/winit/src/platform_impl/macos/view.rs
++++ b/vendor/winit/src/platform_impl/macos/view.rs
+@@ -131,6 +131,11 @@ pub struct ViewState {
+     /// to the application, even during IME
+     forward_key_to_app: Cell<bool>,
+ 
++    /// The characters of the key being handled, when it is a plain typing
++    /// key: an input method that inserts something else (a Chinese IME's
++    /// "\u{ff0c}" for a ",") has transformed it, and that is what it commits.
++    key_characters: RefCell<Option<String>>,
++
+     marked_text: RefCell<Retained<NSMutableAttributedString>>,
+     accepts_first_mouse: bool,
+ 
+@@ -454,8 +459,28 @@ declare_class!(
+ 
+             let is_control = string.chars().next().is_some_and(|c| c.is_control());
+ 
+-            // Commit only if we have marked text.
+-            if unsafe { self.hasMarkedText() } && self.is_ime_enabled() && !is_control {
++            // The input method transformed the key: it inserts what the key
++            // means to it, which is not the key's own characters (a Chinese
++            // IME's "\u{ff0c}" for a "," and "\u{3001}" for a "/"). Such a
++            // punctuation comes with no marked text at all, and dropped here
++            // the raw key's ASCII reaches the application instead.
++            let transformed = self
++                .ivars()
++                .key_characters
++                .borrow()
++                .as_ref()
++                .is_some_and(|characters| characters != &string);
++            let marked = unsafe { self.hasMarkedText() };
++
++            // Commit if we have marked text, or if the key was transformed.
++            if !is_control
++                && (marked && self.is_ime_enabled()
++                    || transformed && self.ivars().ime_allowed.get())
++            {
++                if self.ivars().ime_state.get() == ImeState::Disabled {
++                    *self.ivars().input_source.borrow_mut() = self.current_input_source();
++                    self.queue_event(WindowEvent::Ime(Ime::Enabled));
++                }
+                 self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+                 self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
+                 self.ivars().ime_state.set(ImeState::Committed);
+@@ -595,8 +620,24 @@ declare_class!(
+             // `doCommandBySelector`. (doCommandBySelector means that the keyboard input
+             // is not handled by IME and should be handled by the application)
+             if self.ivars().ime_allowed.get() {
++                // The key's own characters, for a plain typing key: an input
++                // method's insertText: with something else is its transform
++                // of this key (a Chinese IME's "\u{ff0c}" for a ","), which
++                // is committed as such. A paste is not a key (and is left to
++                // the application), so a key with a command held is none.
++                let modifiers = unsafe { event.modifierFlags() };
++                let plain = !modifiers
++                    .contains(objc2_app_kit::NSEventModifierFlags::NSEventModifierFlagCommand)
++                    && !modifiers
++                        .contains(objc2_app_kit::NSEventModifierFlags::NSEventModifierFlagControl);
++                *self.ivars().key_characters.borrow_mut() = if plain {
++                    unsafe { event.characters() }.map(|characters| characters.to_string())
++                } else {
++                    None
++                };
+                 let events_for_nsview = NSArray::from_slice(&[&*event]);
+                 unsafe { self.interpretKeyEvents(&events_for_nsview) };
++                *self.ivars().key_characters.borrow_mut() = None;
+ 
+                 // If the text was committed we must treat the next keyboard event as IME related.
+                 if self.ivars().ime_state.get() == ImeState::Committed {
+@@ -964,6 +1005,7 @@ impl WinitView {
+             input_source: Default::default(),
+             ime_allowed: Default::default(),
+             forward_key_to_app: Default::default(),
++            key_characters: Default::default(),
+             marked_text: Default::default(),
+             accepts_first_mouse,
+             _ns_window: WeakId::new(&window.retain()),
