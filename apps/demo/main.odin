@@ -10,7 +10,7 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
-import "libs:rivet/http"
+import "libs:odinlibs/http"
 import "libs:rivet"
 
 client: rivet.Client
