@@ -1,6 +1,7 @@
 pub mod attachment_store;
 pub mod budget;
 pub mod chat_client;
+pub mod chat_export;
 pub mod chat_relay;
 pub mod chat_frames;
 pub mod dial;
