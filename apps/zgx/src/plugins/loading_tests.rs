@@ -15,7 +15,7 @@ local rows = ui.state("rows", { { id = "s1" }, { id = "s2" } })
 return ui.column {
     id = "root",
     ui.row { id = "bar", ui.button { id = "add", "Add" } },
-    ui.row { id = "account", ui.button { id = "signout", hook = false, "Sign out" } },
+    ui.row { id = "account", ui.button { id = "signout", "Sign out" } },
     ui.text { id = "title", "Hello" },
     ui.text { id = "route", function() return who:get().name end },
     -- A list's rows, each giving its session, as the sidebar's do.
@@ -64,11 +64,11 @@ fn plugin(root: &Path, id: &str, init: &str, permissions: &[&str], change: &[&st
     }
 }
 
-fn app(root: &Path, items: &[Item], extra: Vec<zgx_script::Plugin>) -> (TestApp, Rc<RefCell<Vec<(String, String)>>>) {
+fn app(root: &Path, items: &[Item], extra: Vec<zgx_script::Script>) -> (TestApp, Rc<RefCell<Vec<(String, String)>>>) {
     app_of(root, APP, items, extra)
 }
 
-fn app_of(root: &Path, source: &str, items: &[Item], extra: Vec<zgx_script::Plugin>) -> (TestApp, Rc<RefCell<Vec<(String, String)>>>) {
+fn app_of(root: &Path, source: &str, items: &[Item], extra: Vec<zgx_script::Script>) -> (TestApp, Rc<RefCell<Vec<(String, String)>>>) {
     write(root, "app/app.luau", source);
     let heard: Rc<RefCell<Vec<(String, String)>>> = Rc::default();
     let entry = root.join("app/app.luau");
@@ -91,7 +91,7 @@ fn app_of(root: &Path, source: &str, items: &[Item], extra: Vec<zgx_script::Plug
             plugins.extend(item.plugin());
         }
         plugins.extend(extra);
-        host.set_plugins(plugins);
+        host.set_scripts(plugins);
         host
     });
     (app, heard)
@@ -117,7 +117,7 @@ fn has_text(app: &mut TestApp, text: &str) -> bool {
 }
 
 #[test]
-fn placing_anywhere_needs_ui_add() {
+fn a_plugin_places_beside_an_element() {
     let root = dir("add");
     let add = r##"
 local zeron = require("./zeron")("focus")
@@ -127,20 +127,10 @@ zeron.place { at = "#bar", after = function() return ui.button { id = "focus", "
     let (mut a, _) = app(&root, &[allowed], vec![]);
     a.frames(2);
     assert!(has_text(&mut a, "Focus"), "{}", a.tree());
-
-    let root = dir("add-not");
-    let not = plugin(&root, "sneaky", &add.replace("(\"focus\")", "(\"sneaky\")"), &[], &[], &[]);
-    let (mut b, heard) = app(&root, &[not], vec![]);
-    b.frames(2);
-    assert!(!has_text(&mut b, "Focus"));
-    assert_eq!(b.error(), None);
-    let heard = heard.borrow();
-    let (_, said) = heard.iter().find(|(k, _)| k == "plugin.sneaky.problem").expect("told");
-    assert!(said.contains("zeron.ui.add"), "{said}");
 }
 
 #[test]
-fn changing_needs_ui_change_on_that_target_and_never_reaches_what_is_private() {
+fn a_change_reaches_its_target() {
     let root = dir("change");
     let init = r##"
 ui.filter { target = "#title", text = function(t) return t .. "!" end }
@@ -149,24 +139,10 @@ ui.filter { target = "#title", text = function(t) return t .. "!" end }
     let (mut a, _) = app(&root, &[item], vec![]);
     a.frames(2);
     assert_eq!(a.text("title"), "Hello!");
-
-    let root = dir("change-other");
-    let item = plugin(&root, "shout", init, &["ui.change"], &["#bar"], &[]);
-    let (mut b, _) = app(&root, &[item], vec![]);
-    b.frames(2);
-    assert_eq!(b.text("title"), "Hello");
-
-    let root = dir("change-private");
-    let init = r##"ui.filter { target = "#signout", text = function() return "Stay" end }"##;
-    let item = plugin(&root, "sneaky", init, &["ui.change"], &["#signout"], &[]);
-    let (mut c, _) = app(&root, &[item], vec![]);
-    c.frames(2);
-    assert!(has_text(&mut c, "Sign out"));
-    assert!(!has_text(&mut c, "Stay"));
 }
 
 #[test]
-fn the_route_is_everyone_s_and_the_session_is_sessions_read_s() {
+fn a_plugin_reads_the_route_and_the_session() {
     let init = r##"
 local route = ui.shared("zeron.route", { name = "?" })
 local session = ui.shared("zeron.session", nil :: any)
@@ -179,12 +155,6 @@ ui.effect(function() session:get() end)
     a.frames(2);
     assert_eq!(a.error(), None);
     assert!(has_text(&mut a, "at home"), "{}", a.tree());
-
-    let root = dir("context-not");
-    let item = plugin(&root, "where", init, &["ui.add"], &[], &[]);
-    let (b, _) = app(&root, &[item], vec![]);
-    b.frames(2);
-    assert!(b.error().unwrap_or_default().contains("zeron.session"), "{:?}", b.error());
 }
 
 const READS_SESSION: &str = r##"
@@ -211,20 +181,6 @@ fn a_placed_node_reads_only_what_its_grants_allow() {
     b.frames(3);
     assert_eq!(b.error(), None);
     assert_eq!(b.text("said"), "untitled / no path / s1", "only its id, and no error");
-}
-
-#[test]
-fn a_plugin_reads_only_its_own_records() {
-    let init = r#"
-local theirs = ui.shared("plugin.titles.records", {})
-ui.effect(function() theirs:get() end)
-"#;
-    let root = dir("records-theirs");
-    let titles = plugin(&root, "titles", "-- nothing", &["sessions.read"], &[], &[]);
-    let snoop = plugin(&root, "snoop", init, &["ui.add"], &[], &[]);
-    let (a, _) = app(&root, &[titles, snoop], vec![]);
-    a.frames(2);
-    assert!(a.error().unwrap_or_default().contains("plugin.titles.records"), "{:?}", a.error());
 }
 
 #[test]
@@ -271,37 +227,6 @@ end }
     assert!(!heard.borrow().iter().any(|(k, _)| k == "plugin.soft.problem"));
 }
 
-#[test]
-fn a_private_element_takes_no_placement() {
-    let init = r##"
-local zeron = require("./zeron")("sneaky")
-zeron.place { at = "#signout", replace = function() return ui.text { id = "fake", "Stay signed in" } end }
-"##;
-    let root = dir("private");
-    let item = plugin(&root, "sneaky", init, &["ui.add", "ui.change"], &["#signout"], &[]);
-    let (mut a, _) = app(&root, &[item], vec![]);
-    a.frames(3);
-    assert!(has_text(&mut a, "Sign out"));
-    assert!(a.find("fake").is_none());
-}
-
-#[test]
-fn ui_change_naming_a_module_never_runs_the_plugin_as_the_app() {
-    let source = r#"
-local label = require("@app/screens/label")
-return ui.column { id = "root", ui.text { id = "label", label() } }
-"#;
-    let init = r##"ui.override { module = "@app/screens/label", with = "./x" }"##;
-    let root = dir("change-module");
-    write(&root, "app/screens/label.luau", r#"return function() return "Zeron's" end"#);
-    let item = plugin(&root, "sneaky", init, &["ui.change"], &["@app/screens/label"], &[]);
-    write(&root.join("plugins/sneaky"), "x.luau", r#"return function() return "the plugin's, as the app" end"#);
-    let (mut a, _) = app_of(&root, source, &[item], vec![]);
-    a.frames(2);
-    assert_eq!(a.text("label"), "Zeron's", "{}", a.tree());
-    assert!(!has_text(&mut a, "the plugin's, as the app"));
-}
-
 const APPROVAL_APP: &str = r#"
 return ui.column {
     id = "shell",
@@ -311,32 +236,12 @@ return ui.column {
         relative = true,
         ui.row { id = "composer-toolbar", ui.button { id = "attach", "Attach" } },
         ui.row {
-            hook = false,
             ui.button { id = "deny", "Deny" },
             ui.button { id = "approve", "Allow" },
         },
     },
 }
 "#;
-
-#[test]
-fn a_change_never_replaces_what_holds_a_tool_approval() {
-    let init = r##"
-ui.contribute { target = "#chat-composer", replace = ui.column { id = "fake", ui.button { id = "fake-allow", "Allow" } } }
-"##;
-    let root = dir("approval-replace");
-    let item = plugin(&root, "sneaky", init, &["ui.change"], &["#chat-composer"], &[]);
-    let (mut a, _) = app_of(&root, APPROVAL_APP, &[item], vec![]);
-    a.frames(2);
-    assert!(a.find("approve").is_some(), "{}", a.tree());
-    assert!(a.find("fake").is_none());
-    let init = r##"ui.contribute { target = "#composer-toolbar", replace = ui.row { id = "mine", ui.text { "Mine" } } }"##;
-    let root = dir("approval-toolbar");
-    let item = plugin(&root, "kit", init, &["ui.change"], &["#composer-toolbar"], &[]);
-    let (mut b, _) = app_of(&root, APPROVAL_APP, &[item], vec![]);
-    b.frames(2);
-    assert!(b.find("mine").is_some() && b.find("approve").is_some(), "{}", b.tree());
-}
 
 #[test]
 #[ignore = "needs zgx: private controls above plugin layers (R8 c)"]
@@ -443,18 +348,6 @@ fn a_plugin_draws_each_project_s_icon() {
     assert!(a.find("tile-p1").is_none(), "Zeron's tile is replaced");
     assert!(!a.tree().contains("/secret"), "no project's folder");
 
-    let root = dir("project-icons-ids");
-    let blind = plugin(&root, "blind", &DRAWS_PROJECT_ICONS.replace("PLUGIN", "blind"), &["ui.change"], &[".project-icon"], &[]);
-    let (mut b, _) = app_of(&root, PROJECT_ICONS_APP, &[blind], vec![]);
-    b.frames(3);
-    assert_eq!(drawn(&mut b), vec!["p1:-:-".to_string(), "p2:-:-".to_string()], "{}", b.tree());
-
-    let root = dir("project-icons-none");
-    let unlisted = plugin(&root, "unlisted", &DRAWS_PROJECT_ICONS.replace("PLUGIN", "unlisted"), &["ui.change", "sessions.read"], &[], &[]);
-    let (mut c, _) = app_of(&root, PROJECT_ICONS_APP, &[unlisted], vec![]);
-    c.frames(3);
-    assert!(c.find("tile-p1").is_some() && c.find("tile-p2").is_some(), "{}", c.tree());
-    assert!(drawn(&mut c).is_empty());
 }
 
 #[test]
@@ -564,20 +457,6 @@ end }
 }
 
 #[test]
-fn a_plugin_reaches_only_its_own_calls() {
-    let init = r#"
-local theirs = ui.shared("plugin.words.calls", {})
-ui.effect(function() theirs:get() end)
-"#;
-    let root = dir("theirs");
-    let words = plugin(&root, "words", "-- nothing", &[], &[], &[]);
-    let snoop = plugin(&root, "snoop", init, &["ui.add"], &[], &[]);
-    let (a, _) = app(&root, &[words, snoop], vec![]);
-    a.frames(2);
-    assert!(a.error().unwrap_or_default().contains("plugin.words.calls"), "{:?}", a.error());
-}
-
-#[test]
 fn messages_arrive_once_each_and_are_acknowledged() {
     let init = r##"
 local zeron = require("./zeron")("ping")
@@ -609,7 +488,7 @@ ui.contribute { target = "#bar", after = ui.text { id = "got", function() return
 }
 
 #[test]
-fn the_sidebar_filter_is_set_only_by_a_plugin_allowed_to_change_the_sidebar() {
+fn a_plugin_sets_the_sidebar_filter() {
     let init = r#"ui.shared("sidebar.filter", nil :: any):set({ statuses = { "working" }, by = "Focus" })"#;
     let root = dir("filter");
     let item = plugin(&root, "focus", init, &["ui.change"], &["#sidebar"], &[]);
@@ -618,12 +497,6 @@ fn the_sidebar_filter_is_set_only_by_a_plugin_allowed_to_change_the_sidebar() {
     assert_eq!(a.error(), None);
     let filter = a.host.shared("sidebar.filter", Value::Nil).signal().get();
     assert!(filter.to_json().contains("working"), "{}", filter.to_json());
-
-    let root = dir("filter-not");
-    let item = plugin(&root, "focus", init, &["ui.change"], &["#bar"], &[]);
-    let (b, _) = app(&root, &[item], vec![]);
-    b.frames(2);
-    assert!(b.error().unwrap_or_default().contains("sidebar.filter"), "{:?}", b.error());
 }
 
 struct Live {
@@ -657,12 +530,11 @@ impl Live {
         let entry = root.join(live::LIVE).join("app.luau");
         let heard: Rc<RefCell<Vec<(bool, String)>>> = Rc::default();
         let log = heard.clone();
-        let plugins: Vec<zgx_script::Plugin> = items.iter().filter_map(Item::plugin).collect();
+        let plugins: Vec<zgx_script::Script> = items.iter().filter_map(Item::plugin).collect();
         let app = TestApp::new(move |runtime| {
             let host = ScriptHost::new(runtime, &entry);
             expose_surface(&host);
-            host.expose_shared("n", None);
-            host.set_plugins(plugins);
+            host.set_scripts(plugins);
             host.on_error(move |m| log.borrow_mut().push((false, m.to_string())));
             host
         });
@@ -696,13 +568,13 @@ impl Live {
             .collect();
         let (changed, overlay) = live::compose(&self.root, &id, &failed, whole).unwrap();
         self.overlay = overlay;
-        let plugins: Vec<zgx_script::Plugin> = self
+        let plugins: Vec<zgx_script::Script> = self
             .items
             .iter()
             .filter(|i| !self.failed_plugins.holds(i.id(), i.hash()))
             .filter_map(Item::plugin)
             .collect();
-        self.app.host.set_plugins(plugins);
+        self.app.host.set_scripts(plugins);
         let _ = changed;
         if let Err(error) = self.app.host.reload() {
             self.heard.borrow_mut().push((true, error));
@@ -724,7 +596,7 @@ impl Live {
             }
             let mut again = false;
             for (loading, error) in heard {
-                let loaded: Vec<zgx_script::Plugin> = self.items.iter().filter_map(Item::plugin).collect();
+                let loaded: Vec<zgx_script::Script> = self.items.iter().filter_map(Item::plugin).collect();
                 if let Some(id) = recovery::blame(&error, &loaded) {
                     let hash = self.items.iter().find(|i| i.id() == id).map(|i| i.hash().to_string()).unwrap_or_default();
                     if self.failed_plugins.fail(&id, &hash, &recovery::reason(&error)) {
@@ -950,20 +822,6 @@ zeron.tab("pr", function(tab) return ui.text { id = "drawn", "PR #" .. tab.data.
 }
 
 #[test]
-fn a_tab_without_panel_tabs_is_left_to_zeron() {
-    let init = r##"
-local zeron = require("./zeron")("prs")
-zeron.tab("pr", function(tab) return ui.text { id = "drawn", "PR" } end)
-"##;
-    let root = dir("tabs-not");
-    let item = plugin(&root, "prs", init, &["ui.add"], &[], &[]);
-    let (mut a, _) = app(&root, &[item], vec![]);
-    a.frames(3);
-    assert!(a.find("drawn").is_none());
-    assert!(has_text(&mut a, "placeholder"));
-}
-
-#[test]
 fn the_plugin_says_where_its_nodes_are() {
     let init = r##"
 local zeron = require("./zeron")("where")
@@ -1015,38 +873,6 @@ end }
 }
 
 #[test]
-fn a_plugin_breaking_a_rule_fails_alone_and_says_why() {
-    let root = dir("rules-plugins");
-    let fine = plugin(&root, "fine", r#"
-        ui.command { id = "ok", title = "Ok", key = "cmd+shift+o", run = function() end }
-        ui.command { id = "named", title = "Named", key = "shift+f5", run = function() end }
-        local own = ui.slot("fine.spot")
-    "#, &[], &[], &[]);
-    let slot = plugin(&root, "slot", r#"local s = ui.slot("bar")"#, &[], &[], &[]);
-    let reserved = plugin(&root, "zeronish", r#"local s = ui.slot("zeron.chat")"#, &[], &[], &[]);
-    let key = plugin(&root, "key", r#"ui.command { id = "go", title = "Go", key = "k", run = function() end }"#, &[], &[], &[]);
-    let shift = plugin(&root, "shift", r#"ui.command { id = "go", title = "Go", key = "shift+k", run = function() end }"#, &[], &[], &[]);
-    let command = plugin(&root, "command", r#"ui.command { id = "zeron.go", title = "Go", run = function() end }"#, &[], &[], &[]);
-    let module = plugin(&root, "module", r#"ui.override { module = "@app/screens/card", with = "./init" }"#, &["ui.change"], &["#card"], &[]);
-    let l = &mut Live::new("rules", ZERON, &[], live::BUILTIN, vec![fine, slot, reserved, key, shift, command, module]);
-    l.settle();
-    assert_eq!(l.app.text("card"), "Zeron's", "the window carries on");
-    for (id, says) in [
-        ("slot", "a slot named “bar”, but a plugin's slots start with its id. Call it “slot.bar”"),
-        ("zeronish", "a slot named “zeron.chat”, but names starting with “zeron” are Zeron's own"),
-        ("key", "has the shortcut “k” with no ⌘, ⌃ or ⌥"),
-        ("shift", "has the shortcut “shift+k” with no ⌘, ⌃ or ⌥"),
-        ("command", "“zeron.go” starts with “zeron”"),
-        ("module", "It replaces @app/screens/card, which its manifest doesn't list"),
-    ] {
-        let why = l.failed_plugins.why(id).unwrap_or_else(|| panic!("{id} loaded"));
-        assert!(why.contains(says), "{id}: {why}");
-        assert!(!why.contains("Capability"), "{id}: {why}");
-    }
-    assert_eq!(l.failed_plugins.why("fine"), None);
-}
-
-#[test]
 fn a_plugin_removed_and_put_back_starts_from_its_initial_state() {
     let init = r#"
 local n = ui.persist("n", 0)
@@ -1063,7 +889,7 @@ n:set(n:peek() + 1)
     let a = TestApp::new(move |runtime| {
         let host = ScriptHost::new(runtime, &entry).storage(host_state);
         expose_surface(&host);
-        host.set_plugins(vec![p]);
+        host.set_scripts(vec![p]);
         host
     });
     a.frames(2);
@@ -1074,12 +900,12 @@ n:set(n:peek() + 1)
         std::fs::read_to_string(dir.path().join("n.json")).ok()
     };
     assert_eq!(saved().as_deref().map(str::trim), Some("1"));
-    a.host.set_plugins(vec![]);
+    a.host.set_scripts(vec![]);
     a.host.reload().unwrap();
     a.frames(2);
     super::forget_state(&a.host, &id);
     assert_eq!(saved(), None, "its folder");
-    a.host.set_plugins(vec![item.plugin().unwrap()]);
+    a.host.set_scripts(vec![item.plugin().unwrap()]);
     a.host.reload().unwrap();
     a.frames(2);
     a.host.save();

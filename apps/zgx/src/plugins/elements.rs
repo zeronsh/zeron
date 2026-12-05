@@ -118,9 +118,6 @@ pub fn from_report(report: &zgx_script::ElementsReport) -> (BTreeSet<String>, BT
                 if let Some(id) = &e.id {
                     out["id"] = serde_json::json!(format!("#{id}"));
                 }
-                if e.private {
-                    out["private"] = serde_json::json!(true);
-                }
                 if e.count > 1 {
                     out["count"] = serde_json::json!(e.count);
                 }

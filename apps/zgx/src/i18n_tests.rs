@@ -353,7 +353,7 @@ return ui.column {
 
 #[test]
 fn plugins_read_host_platform_for_file_manager_labels() {
-    use zgx_script::{Capability, Plugin, ScriptHost, testing::TestApp};
+    use zgx_script::{Script, ScriptHost, testing::TestApp};
 
     let dir = tempfile::tempdir().unwrap();
     let app_script = dir.path().join("app.luau");
@@ -378,12 +378,7 @@ ui.contribute {
         let host = crate::plugins::lend_design_system(ScriptHost::new(runtime, app_script), &entry);
         crate::plugins::expose_surface(&host);
         host.shared("platform", "linux");
-        let plugin = Plugin {
-            name: "probe-plugin".into(),
-            entry: plugin_script,
-            grants: vec![Capability::Named(crate::plugins::grants::UI_ADD.into())],
-        };
-        host.set_plugins(vec![plugin]);
+        host.set_scripts(vec![Script::file("probe-plugin", plugin_script)]);
         host
     });
     app.frames(5);

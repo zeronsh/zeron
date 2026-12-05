@@ -488,7 +488,13 @@ fn finished_in_zeron_app() -> bool {
 const LOAD_BUDGET: Duration = Duration::from_secs(5);
 
 fn script_limits() -> zgx_script::Limits {
-    zgx_script::Limits { load: LOAD_BUDGET, ..Default::default() }
+    zgx_script::Limits { memory: Some(1 << 30), load: Some(LOAD_BUDGET), ..zgx_script::Limits::app_budgets() }
+}
+
+/// A plugin's VM: the app's budgets, in a heap of its own that counts what
+/// its states hold, so one plugin's runaway allocation stops it alone.
+pub(crate) fn plugin_limits() -> zgx_script::Limits {
+    zgx_script::Limits { memory: Some(32 << 20), count_state: true, ..script_limits() }
 }
 
 fn script_host(cx: &mut WindowContext, entry: &str) -> ScriptHost {
@@ -867,7 +873,7 @@ fn serve_commands(cx: &mut WindowContext, host: &ScriptHost, role: menu_bar::Rol
         heard.set(now.cloned());
     });
     let listing = (role == menu_bar::Role::Bar).then(|| {
-        let listed = host.shared("app.menu_commands", Value::List(Rc::from([])));
+        let listed = host.shared("app.menu_commands", Value::List(zgx_script::Slice::from([])));
         let (commands, reserved, from, preview) = (host.commands(), host.reserved_keys(), host.clone(), preview.clone());
         cx.ui.runtime.effect(move || {
             let commands = commands.get();
@@ -925,10 +931,6 @@ fn run_menu_command(host: &ScriptHost, id: &str) {
         if id == plugins::USE_ZERON_TEMPLATE {
             plugins::host_command(id);
         }
-        return;
-    }
-    if id.contains('/') && plugins::preview::current().is_some() {
-        eprintln!("zeron-zgx: {id} waits until the template in preview is kept");
         return;
     }
     host.run_command(id);

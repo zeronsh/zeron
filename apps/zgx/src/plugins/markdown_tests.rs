@@ -31,7 +31,7 @@ fn reply(items: Vec<Item>) -> TestApp {
             }
             plugins.extend(item.plugin());
         }
-        host.set_plugins(plugins);
+        host.set_scripts(plugins);
         host
     });
     app.ui.scene.borrow_mut().resize(900., 1200.);

@@ -1047,7 +1047,6 @@ local function ask_card(t: Task, asked: () -> Ask?, props: Props): Node
 		}
 	end
 	return ui.column {
-		hook = false,
 		w_full = true,
 		pl = ui.raw(34, "under the row's words: its inset, the glyph and the gap"),
 		pr = "$space.2",

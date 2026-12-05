@@ -8875,9 +8875,9 @@ dependencies = [
  "base64 0.22.1",
  "gltf",
  "image",
- "mlua",
  "naga",
  "thiserror 2.0.20",
+ "zgx-mlua",
 ]
 
 [[package]]
@@ -8973,6 +8973,22 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.3",
+]
+
+[[package]]
+name = "zgx-mlua"
+version = "0.12.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f88ae04c8a4d90c7409c15562a42d68c0d1e8b72fa35c29ab11170a2e965f33"
+dependencies = [
+ "bstr",
+ "either",
+ "libc",
+ "luau0-src",
+ "mlua-sys",
+ "num-traits",
+ "parking_lot",
+ "rustc-hash 2.1.3",
 ]
 
 [[package]]
