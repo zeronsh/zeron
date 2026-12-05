@@ -3039,7 +3039,8 @@ impl View {
             "editorDeviceId": chats.here.borrow().clone(),
             "editorInstanceId": instance_id(),
         });
-        if let Some(t) = chats.target(&chat) {
+        let target = chats.target(&chat);
+        if let Some(t) = &target {
             params["targetDeviceId"] = json!(t);
         }
         let answer = engine::get()
@@ -3051,7 +3052,11 @@ impl View {
             Some("locked") if held_elsewhere(chats.here.borrow().as_deref(), answer["ownerDeviceId"].as_str().unwrap_or("")) => {
                 return Err("locked");
             }
-            _ => return Err("missing"),
+            _ => {
+                let open = self.open.borrow();
+                let queue = open.as_ref().filter(|o| o.id == id).map_or(&[][..], |o| &o.queue[..]);
+                return Err(edit_refusal(queue, &item));
+            }
         }
         let lease = Lease {
             item: item.clone(),
@@ -3062,7 +3067,7 @@ impl View {
             open.editing = Some(lease.clone());
         }
         self.publish_session();
-        self.keep_lease(id, lease, answer["expiresAtMs"].as_f64());
+        self.keep_lease(id, target, lease, answer["expiresAtMs"].as_f64());
         let attachments: Vec<Value> = answer["attachments"]
             .as_array()
             .into_iter()
@@ -3076,7 +3081,7 @@ impl View {
         ]))
     }
 
-    fn keep_lease(self: &Rc<Self>, chat: String, lease: Lease, expires: Option<f64>) {
+    fn keep_lease(self: &Rc<Self>, chat: String, target: Option<String>, lease: Lease, expires: Option<f64>) {
         let weak = Rc::downgrade(self);
         engine::get().spawn(async move {
             let mut expires = expires;
@@ -3095,10 +3100,7 @@ impl View {
                     return;
                 }
                 let answer = engine::get()
-                    .call(
-                        "RenewQueuedMessageEdit",
-                        json!({ "chatId": chat, "id": lease.item, "leaseId": lease.lease }),
-                    )
+                    .call("RenewQueuedMessageEdit", renew_params(&chat, target.as_deref(), &lease))
                     .await;
                 match answer {
                     Ok(a) if a["outcome"].as_str() == Some("renewed") => expires = a["expiresAtMs"].as_f64(),
@@ -6231,6 +6233,26 @@ fn held_elsewhere(here: Option<&str>, owner: &str) -> bool {
     here.is_some_and(|here| here != owner)
 }
 
+/// The lease lives on the chat's host, so renewing it has to reach the same device the
+/// edit began on, or the host lets it lapse a minute in.
+fn renew_params(chat: &str, target: Option<&str>, lease: &Lease) -> Json {
+    let mut params = json!({ "chatId": chat, "id": lease.item, "leaseId": lease.lease });
+    if let Some(t) = target {
+        params["targetDeviceId"] = json!(t);
+    }
+    params
+}
+
+/// Why an edit the host refused can't start: a row that has left the queue was sent (or
+/// removed) meanwhile; one still listed just can't be edited right now.
+fn edit_refusal(queue: &[Json], item: &str) -> Outcome {
+    if queue.iter().any(|q| q["id"].as_str() == Some(item)) {
+        "missing"
+    } else {
+        "gone"
+    }
+}
+
 fn instance_id() -> String {
     thread_local! {
         static ID: String = new_id();
@@ -6750,6 +6772,23 @@ mod tests {
         assert!(super::held_elsewhere(Some("mac"), "phone"));
         assert!(!super::held_elsewhere(Some("mac"), "mac"));
         assert!(!super::held_elsewhere(None, "mac"));
+    }
+
+    #[test]
+    fn a_remote_chats_edit_lease_is_renewed_on_its_host() {
+        let lease = super::Lease { item: "q1".into(), lease: "l1".into(), hash: serde_json::json!("h") };
+        let remote = super::renew_params("c1", Some("laptop"), &lease);
+        assert_eq!(remote["targetDeviceId"], "laptop");
+        assert_eq!((remote["chatId"].as_str(), remote["id"].as_str(), remote["leaseId"].as_str()), (Some("c1"), Some("q1"), Some("l1")));
+        assert!(super::renew_params("c1", None, &lease).get("targetDeviceId").is_none());
+    }
+
+    #[test]
+    fn a_refused_edit_of_a_row_that_left_the_queue_says_so() {
+        let queue = vec![serde_json::json!({ "id": "q2" })];
+        assert_eq!(super::edit_refusal(&queue, "q2"), "missing");
+        assert_eq!(super::edit_refusal(&queue, "q1"), "gone");
+        assert_eq!(super::edit_refusal(&[], "q1"), "gone");
     }
 
     #[test]
