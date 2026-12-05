@@ -81,6 +81,7 @@ if [[ -n "$ZGX_VERSION" ]]; then
     cp "$ROOT/apps/zgx/plugins-sdk/zeron.luau" "$dir/zeron.luau"
   done
   cp "$ROOT/apps/zgx/fonts/"*-OFL.txt "$STAGE/licenses/fonts/"
+  rsync -a "$ROOT/apps/zgx/licenses/merman/" "$STAGE/licenses/merman/"
   rm -rf "$OUT_DIR/.stable"
 fi
 

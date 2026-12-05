@@ -90,6 +90,7 @@ mkdir -p "$APP/Contents/Resources/licenses/fonts"
 cp "$ROOT/assets/fonts/licenses/"* "$ROOT/apps/zgx/fonts/"*-OFL.txt "$APP/Contents/Resources/licenses/fonts/"
 cp "$ROOT/THIRD_PARTY_NOTICES.md" "$ROOT/LICENSE" "$APP/Contents/Resources/licenses/"
 cp "$ROOT/crates/voice/NOTICE.md" "$APP/Contents/Resources/licenses/speech-models.txt"
+rsync -a "$ROOT/apps/zgx/licenses/merman/" "$APP/Contents/Resources/licenses/merman/"
 
 "$ROOT/scripts/macos-app-icon.sh" "$APP/Contents/Resources"
 

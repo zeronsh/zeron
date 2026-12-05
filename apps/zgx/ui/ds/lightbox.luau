@@ -15,13 +15,19 @@ export type Item = {
 	w: number?,
 	h: number?,
 	svg: string?,
+	bg: string?,
 	key: string?,
+	diagram: { [string]: any }?,
 }
 
 type Shown = { items: { Item }, index: number, group: string? }
 type Rect = { x: number, y: number, w: number, h: number }
 
 local OPEN = ui.state("open", nil :: Shown?)
+local HARBOR = ui.state("harbor", nil :: Shown?)
+local pending: Shown? = nil
+local back_to: any = nil
+local hosts = 0
 local LIFTED = ui.state("lifted", nil :: string?)
 
 local thumbs: { [string]: any } = {}
@@ -35,6 +41,14 @@ local DRAG = 4
 local SETTLE = 140
 local SVG_PIXELS = 8000000
 local IDLE = 1600
+local PREPARE = 64
+local UNSEEN = 0.001
+local ENTER_SCALE = 0.96
+
+local function is_vector(s: Shown): boolean
+	local it = s.items[s.index]
+	return it ~= nil and it.svg ~= nil
+end
 
 local FADE = 160
 local function fade_ms(): number
@@ -80,21 +94,34 @@ M.snapshot = function(el: any, max_width: number): string?
 	return el:snapshot(max_width)
 end
 
-function M.open(items: { Item }, index: number, group: string?)
+function M.open(items: { Item }, index: number, group: string?, back: any?)
 	if #items == 0 then
 		return
 	end
 	index = math.clamp(index, 1, #items)
-	local key = key_of(group, index, items)
-	local el = if key then thumbs[key] else nil
-	if el and el.mounted then
-		el:focus()
+	local want = { items = items, index = index, group = group }
+	if OPEN:peek() == nil then
+		back_to = back
 	end
-	OPEN:set({ items = items, index = index, group = group })
+	if OPEN:peek() ~= nil or hosts == 0 or (HARBOR:peek() ~= nil and pending == nil) then
+		pending = nil
+		OPEN:set(want)
+		return
+	end
+	pending = want
+	HARBOR:set(want)
 end
 
 function M.close()
+	if pending ~= nil then
+		pending = nil
+		HARBOR:set(nil)
+	end
 	OPEN:set(nil)
+end
+
+M.export = function(arg: { [string]: any }): any
+	return ui.call("mermaid.export", arg)
 end
 
 function M.is_open(): boolean
@@ -111,6 +138,34 @@ local function copy_image(item: Item)
 			toast.show { title = locale.s("ds.lightbox.copy_failed"), body = tostring(err), tone = "danger" }
 		end)
 	end
+end
+
+local function save_image(item: Item)
+	local diagram = item.diagram
+	if not item.svg or not diagram then
+		return
+	end
+	ui.task(function()
+		local file = ui.save_file({
+			title = locale.s("ds.lightbox.save_title"),
+			name = locale.s("ds.lightbox.save_name") .. ".png",
+			filters = { { "PNG", { "png" } }, { "SVG", { "svg" } } },
+		}):await()
+		if not file then
+			return
+		end
+		local ask = table.clone(diagram)
+		ask.format = if string.match(string.lower(file.path), "%.svg$") then "svg" else "png"
+		local ok, err = pcall(function()
+			local bytes = M.export(ask):await()
+			ui.write_file(file, { base64 = bytes }):await()
+		end)
+		if ok then
+			toast.show { title = locale.s("ds.lightbox.saved"), tone = "success" }
+		else
+			toast.show { title = locale.s("ds.lightbox.save_failed"), body = tostring(err), tone = "danger" }
+		end
+	end)
 end
 
 local function copy_path(item: Item)
@@ -191,12 +246,27 @@ local StageView = ui.component(function(st: Stage): Node
 		local foot = n("zeron.lightbox.foot", 72)
 		return inset, inset, math.max(1, size.width - inset * 2), math.max(1, size.height - inset - foot)
 	end
+	local function panel(): Rect?
+		local it = item()
+		if not it or not it.svg then
+			return nil
+		end
+		local x, y, w, h = room()
+		return { x = x, y = y, w = w, h = h }
+	end
+	local function panel_margin(): number
+		return n("zeron.lightbox.panel_margin", 24)
+	end
 	local function fit_scale(): number
 		local nat = natural()
 		if not nat then
 			return 1
 		end
 		local _, _, w, h = room()
+		if panel() then
+			local m = panel_margin()
+			w, h = math.max(1, w - m * 2), math.max(1, h - m * 2)
+		end
 		return math.min(1, w / nat.w, h / nat.h)
 	end
 	local function clamp_view()
@@ -211,6 +281,12 @@ local StageView = ui.component(function(st: Stage): Node
 				return math.clamp(home, extent / 2, span - extent / 2)
 			end
 			return math.clamp(c, span - extent / 2, extent / 2)
+		end
+		local p = panel()
+		if p then
+			view.cx = p.x + axis(view.cx - p.x, nat.w * view.s, p.w, p.w / 2)
+			view.cy = p.y + axis(view.cy - p.y, nat.h * view.s, p.h, p.h / 2)
+			return
 		end
 		view.cx = axis(view.cx, nat.w * view.s, size.width, x + w / 2)
 		view.cy = axis(view.cy, nat.h * view.s, size.height, y + h / 2)
@@ -252,7 +328,7 @@ local StageView = ui.component(function(st: Stage): Node
 		heading = nil
 	end
 	local stage_ref = ui.ref()
-	local standin = ui.use_state(false :: any) :: State<{ src: string, item: string, s0: number, cx0: number, cy0: number, ix: number, iy: number, iw: number, ih: number, w: number, h: number } | false>
+	local standin = ui.use_state(false :: any) :: State<{ src: string, item: string, s0: number, cx0: number, cy0: number, ix: number, iy: number, iw: number, ih: number, ox: number, oy: number, w: number, h: number } | false>
 	local rested_at, zoomed_at = 0, 0
 	local function hold()
 		local it = item()
@@ -272,13 +348,16 @@ local StageView = ui.component(function(st: Stage): Node
 			return
 		end
 		local size = window_size(false)
-		local shot = M.snapshot(el, math.ceil(size.width * 2))
+		local pan = panel()
+		local fx, fy = if pan then pan.x else 0, if pan then pan.y else 0
+		local fw, fh = if pan then pan.w else size.width, if pan then pan.h else size.height
+		local shot = M.snapshot(el, math.ceil(fw * 2))
 		if not shot or shot == "" then
 			return
 		end
 		local dw, dh = nat.w * view.s, nat.h * view.s
-		local x0, y0 = math.max(0, view.cx - dw / 2), math.max(0, view.cy - dh / 2)
-		local x1, y1 = math.min(size.width, view.cx + dw / 2), math.min(size.height, view.cy + dh / 2)
+		local x0, y0 = math.max(fx, view.cx - dw / 2), math.max(fy, view.cy - dh / 2)
+		local x1, y1 = math.min(fx + fw, view.cx + dw / 2), math.min(fy + fh, view.cy + dh / 2)
 		if x1 <= x0 or y1 <= y0 then
 			return
 		end
@@ -292,8 +371,10 @@ local StageView = ui.component(function(st: Stage): Node
 			iy = y0,
 			iw = x1 - x0,
 			ih = y1 - y0,
-			w = size.width,
-			h = size.height,
+			ox = fx,
+			oy = fy,
+			w = fw,
+			h = fh,
 		})
 	end
 
@@ -435,7 +516,7 @@ local StageView = ui.component(function(st: Stage): Node
 				pic_y = view.cy - nat.h * view.s / 2,
 			}
 		end
-		return { under = under, s = view.s, cx = view.cx, cy = view.cy, fitted = view.fitted, laid = laid:peek(), w = nat and nat.w, h = nat and nat.h, win_w = size.width, win_h = size.height, fit = fit_scale(), morphing = st.morphing:peek(), alpha = st.alpha:peek(), lift = st.lift:peek() }
+		return { under = under, s = view.s, cx = view.cx, cy = view.cy, fitted = view.fitted, laid = laid:peek(), w = nat and nat.w, h = nat and nat.h, win_w = size.width, win_h = size.height, fit = fit_scale(), morphing = st.morphing:peek(), alpha = st.alpha:peek(), lift = st.lift:peek(), leaving = st.leaving:peek() }
 	end
 	local broken = ui.use_state({} :: { [string]: boolean })
 	local function gone(): boolean
@@ -519,6 +600,32 @@ local StageView = ui.component(function(st: Stage): Node
 		local lw, lh = nat.w * laid:get(), nat.h * laid:get()
 		local rest = rest_rect() or { x = 0, y = 0, w = lw, h = lh }
 		local settle = st.settle:get()
+		local pan = panel()
+		local radius = n("zeron.dialog.radius", 16)
+		if pan and st.morphing:get() and st.from.rect then
+			local t = st.t:get()
+			local a = st.from.rect :: Rect
+			local cx, cy = lerp(a.x, pan.x, t), lerp(a.y, pan.y, t)
+			local cw, ch = math.max(1, lerp(a.w, pan.w, t)), math.max(1, lerp(a.h, pan.h, t))
+			local k0 = math.max(a.w / lw, a.h / lh)
+			local k = lerp(k0, rest.w / lw, t)
+			local px, py = lerp(a.x + a.w / 2, rest.x + rest.w / 2, t), lerp(a.y + a.h / 2, rest.y + rest.h / 2, t)
+			local sw, sh = a.w / k0 * k, a.h / k0 * k
+			return {
+				sn = { x = px - cx - sw / 2, y = py - cy - sh / 2, w = sw, h = sh },
+				cx = cx,
+				cy = cy,
+				cw = cw,
+				ch = ch,
+				r = lerp(st.from.radius, radius, t),
+				lw = lw,
+				lh = lh,
+				x = px - cx - lw / 2,
+				y = py - cy - lh / 2,
+				k = k,
+				d = { x = cx, y = cy, w = cw, h = ch },
+			}
+		end
 		if st.morphing:get() and st.from.rect then
 			local t = st.t:get()
 			local a = st.from.rect :: Rect
@@ -551,6 +658,24 @@ local StageView = ui.component(function(st: Stage): Node
 			local k0 = math.max(a.w / lw, a.h / lh)
 			local sw, sh = a.w / k0 * k, a.h / k0 * k
 			sn = { x = mx - sw / 2, y = my - sh / 2, w = sw, h = sh }
+		end
+		if pan then
+			local pw, ph = pan.w * settle, pan.h * settle
+			local px, py = pan.x + (pan.w - pw) / 2, pan.y + (pan.h - ph) / 2
+			return {
+				sn = { x = sn.x - px, y = sn.y - py, w = sn.w, h = sn.h },
+				cx = px,
+				cy = py,
+				cw = pw,
+				ch = ph,
+				r = radius,
+				lw = lw,
+				lh = lh,
+				x = mx - px - lw / 2,
+				y = my - py - lh / 2,
+				k = k,
+				d = { x = px, y = py, w = pw, h = ph },
+			}
 		end
 		return {
 			sn = sn,
@@ -621,11 +746,15 @@ local StageView = ui.component(function(st: Stage): Node
 	local press: { x: number, y: number, cx: number, cy: number, dragged: boolean, samples: { { number } } }? = nil
 	local last_move: { number }? = nil
 	local function inside(px: number, py: number): boolean
-		local r = rest_rect()
+		local r = panel() or rest_rect()
 		return r ~= nil and px >= r.x and px <= r.x + r.w and py >= r.y and py <= r.y + r.h
 	end
 	local function pannable(): boolean
 		local r = rest_rect()
+		local p = panel()
+		if r and p then
+			return r.w > p.w + 0.5 or r.h > p.h + 0.5
+		end
 		local size = window_size(false)
 		return r ~= nil and (r.w > size.width + 0.5 or r.h > size.height + 0.5)
 	end
@@ -698,6 +827,8 @@ local StageView = ui.component(function(st: Stage): Node
 			zoom_to(1, nil, nil, true)
 		elseif e.cmd and e.key == "c" and it then
 			copy_image(it)
+		elseif e.cmd and e.key == "s" and it and it.svg and it.diagram then
+			save_image(it)
 		elseif e.key == "Escape" then
 			st.close()
 		elseif e.key == " " and not e.editing then
@@ -840,6 +971,15 @@ local StageView = ui.component(function(st: Stage): Node
 			copy_image(it)
 		end
 	end))
+	table.insert(island_props, ui.show(function(): boolean
+		local it = item()
+		return it ~= nil and it.svg ~= nil and it.diagram ~= nil
+	end, button("download", "ds.lightbox.save_image", "cmd+s", function()
+		local it = item()
+		if it then
+			save_image(it)
+		end
+	end)))
 	table.insert(island_props, button("close", "common.close", "escape", function()
 		st.close()
 	end))
@@ -895,6 +1035,15 @@ local StageView = ui.component(function(st: Stage): Node
 					end,
 				},
 			}
+			if it.svg and it.diagram then
+				table.insert(items, ui.menu_item {
+					label = locale.t("ds.lightbox.save_image_menu"),
+					shortcut = "cmd+s",
+					on_click = function()
+						save_image(it)
+					end,
+				})
+			end
 			if it.path then
 				table.insert(items, ui.menu_item {
 					label = locale.t("ds.lightbox.show_in_finder", { platform = locale.platform() }),
@@ -1018,6 +1167,12 @@ local StageView = ui.component(function(st: Stage): Node
 		ui.div {
 			ref = stage_ref,
 			absolute = true,
+			bg = function(): any
+				local it = item()
+				return if it and it.svg and it.bg
+					then ui.raw(it.bg, "a diagram's own fill, drawn from the theme by the host")
+					else "#00000000"
+			end,
 			left = function(): number
 				return geo().cx
 			end,
@@ -1131,12 +1286,12 @@ local StageView = ui.component(function(st: Stage): Node
 						left = function(): number
 							tick:get()
 							local h = standin:get()
-							return if h then -h.ix * view.s / h.s0 else 0
+							return if h then (h.ox - h.ix) * view.s / h.s0 else 0
 						end,
 						top = function(): number
 							tick:get()
 							local h = standin:get()
-							return if h then -h.iy * view.s / h.s0 else 0
+							return if h then (h.oy - h.iy) * view.s / h.s0 else 0
 						end,
 						w = function(): number
 							tick:get()
@@ -1288,6 +1443,7 @@ local HostBody = ui.component(function(): Node
 	local from: { rect: Rect?, radius: number } = { rect = nil, radius = 0 }
 	local api: { rect: () -> Rect?, ready: () -> boolean, gone: () -> boolean }? = nil
 	local moving: { any } = {}
+	local prepare_gen = 0
 	local function stop()
 		for _, a in moving do
 			a:cancel()
@@ -1325,6 +1481,32 @@ local HostBody = ui.component(function(): Node
 		local key = if s then key_of(s.group, s.index, s.items) else nil
 		local rect, radius = thumb(s)
 		local snappy = Motion.SNAPPY
+		if s and is_vector(s) and not reduced() then
+			prepare_gen += 1
+			local gen = prepare_gen
+			local function enter()
+				animate(alpha, { value = 1, duration = ms(snappy.open), ease = snappy.ease })
+				animate(settle, { value = 1, duration = ms(snappy.open), ease = snappy.ease })
+				animate(lift, { value = 1, duration = ms(snappy.open * 0.8), ease = snappy.ease })
+			end
+			if resume then
+				enter()
+				return
+			end
+			ui.batch(function()
+				morphing:set(false)
+				snap:set("")
+				settle:set(ENTER_SCALE)
+				alpha:set(UNSEEN)
+				lift:set(0)
+			end)
+			ui.after(PREPARE, function()
+				if gen == prepare_gen and not leaving:peek() and shown:peek() == s then
+					enter()
+				end
+			end)
+			return
+		end
 		if resume and was_morphing then
 			animate(t, {
 				value = 1,
@@ -1376,21 +1558,39 @@ local HostBody = ui.component(function(): Node
 		local rect, radius = thumb(s)
 		local snappy = Motion.SNAPPY
 		local function done()
+			local again = OPEN:peek()
 			ui.batch(function()
 				LIFTED:set(nil)
 			end)
 			up:set(false)
-			local el = if s then thumbs[key_of(s.group, s.index, s.items) or ""] else nil
-			if el and el.mounted then
-				el:focus()
+			if not again then
+				local back = back_to
+				back_to = nil
+				local el = if s then thumbs[key_of(s.group, s.index, s.items) or ""] else nil
+				if back and back.mounted then
+					back:focus({ scroll = false })
+				elseif el and el.mounted then
+					el:focus({ scroll = false })
+				end
 			end
+			HARBOR:set(nil)
 			ui.batch(function()
 				shown:set(nil)
 				morphing:set(false)
 				snap:set("")
 			end)
+			if again then
+				OPEN:set(nil)
+				ui.after(0, function()
+					if OPEN:peek() == nil then
+						OPEN:set(again)
+					end
+				end)
+			end
 		end
-		if rect and api and api.ready() and not api.gone() and not reduced() then
+		prepare_gen += 1
+		local vector = s ~= nil and is_vector(s)
+		if rect and not vector and api and api.ready() and not api.gone() and not reduced() then
 			from.rect, from.radius = rect, radius
 			ui.batch(function()
 				if not was_morphing then
@@ -1409,7 +1609,7 @@ local HostBody = ui.component(function(): Node
 			morphing:set(false)
 			animate(alpha, { value = 0, duration = ms(fade_ms()), ease = "out(2)" })
 			if not reduced() then
-				animate(settle, { value = 0.96, duration = ms(fade_ms()), ease = "out(2)" })
+				animate(settle, { value = ENTER_SCALE, duration = ms(fade_ms()), ease = "out(2)" })
 			end
 			animate(lift, { value = 0, duration = ms(fade_ms()), ease = "out(2)", onComplete = done })
 		end
@@ -1430,9 +1630,12 @@ local HostBody = ui.component(function(): Node
 				shown:set(want)
 				up:set(true)
 			end)
-		elseif want and have and leaving:peek() and want.index == have.index then
-			shown:set(want)
-			arrive(true)
+		elseif want and have and leaving:peek() then
+			local a, b = want.items[want.index], have.items[have.index]
+			if want.index == have.index and a and b and a.src == b.src then
+				shown:set(want)
+				arrive(true)
+			end
 		elseif want and have then
 			ui.batch(function()
 				shown:set(want)
@@ -1480,8 +1683,39 @@ local HostBody = ui.component(function(): Node
 		end,
 		close = M.close,
 	}
+	hosts += 1
+	ui.on_cleanup(function()
+		hosts -= 1
+	end)
 	return ui.div {
 		theme = { backdrop = "#00000000" },
+		ui.show(
+			function(): boolean
+				return HARBOR:get() ~= nil
+			end,
+			ui.div {
+				absolute = true,
+				left = 0,
+				top = 0,
+				w = 1,
+				h = 1,
+				focusable = true,
+				aria_hidden = true,
+				pointer_events = "none",
+				on_mount = function(el)
+					local want = pending
+					pending = nil
+					if want then
+						el:focus({ scroll = false })
+						if OPEN:peek() == nil then
+							OPEN:set(want)
+						end
+					elseif OPEN:peek() == nil then
+						HARBOR:set(nil)
+					end
+				end,
+			}
+		),
 		ui.modal {
 			open = function(): boolean
 				return up:get()
@@ -1531,6 +1765,7 @@ function M.source(group: string, id: string | number, radius: number?): { [strin
 		opacity = function(): number
 			return if LIFTED:get() == key then 0 else 1
 		end,
+		focus_on_press = false,
 	}
 end
 
@@ -1581,10 +1816,6 @@ function M.Thumb(props: ThumbProps): Node
 		p[k] = v
 	end
 	p.on_click = function()
-		local el = thumbs[`{props.group}:{if first and first.key then first.key else props.index}`]
-		if el and el.mounted then
-			el:focus()
-		end
 		M.open(items(), props.index, props.group)
 	end
 	return ui.button(p :: any)
