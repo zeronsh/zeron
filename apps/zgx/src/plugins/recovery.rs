@@ -14,8 +14,8 @@ pub fn blame(error: &str, plugins: &[Script]) -> Option<String> {
 }
 
 fn located(error: &str) -> Option<&str> {
-    let line = error.lines().next()?;
-    let rest = line.split_once(" error: ").map_or(line, |(_, rest)| rest);
+    let error = error.rsplit("runtime error: ").next()?;
+    let rest = error.lines().next()?;
     let end = rest.find(".luau:")? + ".luau".len();
     rest[end + 1..].starts_with(|c: char| c.is_ascii_digit()).then(|| &rest[..end])
 }
@@ -102,8 +102,8 @@ fn rule_broken(line: &str) -> Option<String> {
 }
 
 pub fn first_line(error: &str) -> String {
+    let error = error.rsplit("runtime error: ").next().unwrap_or(error);
     let line = error.lines().next().unwrap_or(error);
-    let line = line.split(": runtime error: ").last().unwrap_or(line);
     let line = match line.find(".luau:") {
         Some(at) => {
             let start = line[..at].rfind(['/', ' ']).map(|i| i + 1).unwrap_or(0);
@@ -169,6 +169,8 @@ mod tests {
             "sidebar.luau:12: attempt to index nil"
         );
         assert_eq!(first_line("focus: runtime error: focus:3: filter broke"), "focus:3: filter broke");
+        let built = "app.luau: in the text function of ui.text (defined at screens/card.luau:3):\nruntime error: screens/card.luau:3: broke later\nstack traceback:\n…";
+        assert_eq!(first_line(built), "card.luau:3: broke later", "what broke, not where it was built from");
     }
 
     #[test]
