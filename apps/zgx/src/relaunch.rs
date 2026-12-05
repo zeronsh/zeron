@@ -1,7 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ pub struct Launch {
 
 static LAUNCH: OnceLock<Launch> = OnceLock::new();
 static ASKED: AtomicBool = AtomicBool::new(false);
+static ASKED_BY: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn remember() {
     let launch = Launch {
@@ -41,7 +42,10 @@ pub fn remember() {
     }
 }
 
-pub fn ask(quit: impl FnOnce()) {
+pub fn ask(by: Option<&str>, quit: impl FnOnce()) {
+    if let Ok(mut asked_by) = ASKED_BY.lock() {
+        *asked_by = by.map(str::to_owned);
+    }
     ASKED.store(true, Ordering::SeqCst);
     quit();
 }
@@ -54,20 +58,18 @@ pub fn after_quit() {
     if !ASKED.load(Ordering::SeqCst) {
         return;
     }
+    let by = ASKED_BY.lock().ok().and_then(|by| by.clone());
+    crate::exit_reason::note(&crate::exit_reason::relaunch_reason(by.as_deref()));
     let Some(launch) = LAUNCH.get() else {
-        eprintln!("zeron-zgx: relaunch: this launch wasn't remembered");
+        crate::exit_reason::note("relaunch: this launch wasn't remembered, so nothing starts after it");
         return;
     };
     let exe = program(std::env::current_exe().ok(), launch);
     let mut command = command(launch, &exe, std::process::id());
     detach(&mut command);
     match command.spawn() {
-        Ok(child) => eprintln!(
-            "zeron-zgx: relaunched as {} ({})",
-            child.id(),
-            exe.display()
-        ),
-        Err(error) => eprintln!("zeron-zgx: relaunch of {} failed: {error}", exe.display()),
+        Ok(child) => crate::exit_reason::note(&format!("relaunched as {} ({})", child.id(), exe.display())),
+        Err(error) => crate::exit_reason::note(&format!("relaunch of {} failed: {error}", exe.display())),
     }
 }
 
