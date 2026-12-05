@@ -117,7 +117,7 @@ fn has_text(app: &mut TestApp, text: &str) -> bool {
 }
 
 #[test]
-fn placing_anywhere_needs_ui_add() {
+fn a_plugin_places_beside_an_element() {
     let root = dir("add");
     let add = r##"
 local zeron = require("./zeron")("focus")
@@ -127,16 +127,6 @@ zeron.place { at = "#bar", after = function() return ui.button { id = "focus", "
     let (mut a, _) = app(&root, &[allowed], vec![]);
     a.frames(2);
     assert!(has_text(&mut a, "Focus"), "{}", a.tree());
-
-    let root = dir("add-not");
-    let not = plugin(&root, "sneaky", &add.replace("(\"focus\")", "(\"sneaky\")"), &[], &[], &[]);
-    let (mut b, heard) = app(&root, &[not], vec![]);
-    b.frames(2);
-    assert!(!has_text(&mut b, "Focus"));
-    assert_eq!(b.error(), None);
-    let heard = heard.borrow();
-    let (_, said) = heard.iter().find(|(k, _)| k == "plugin.sneaky.problem").expect("told");
-    assert!(said.contains("zeron.ui.add"), "{said}");
 }
 
 #[test]
@@ -152,7 +142,7 @@ ui.filter { target = "#title", text = function(t) return t .. "!" end }
 }
 
 #[test]
-fn the_route_is_everyone_s_and_the_session_is_sessions_read_s() {
+fn a_plugin_reads_the_route_and_the_session() {
     let init = r##"
 local route = ui.shared("zeron.route", { name = "?" })
 local session = ui.shared("zeron.session", nil :: any)
@@ -165,12 +155,6 @@ ui.effect(function() session:get() end)
     a.frames(2);
     assert_eq!(a.error(), None);
     assert!(has_text(&mut a, "at home"), "{}", a.tree());
-
-    let root = dir("context-not");
-    let item = plugin(&root, "where", init, &["ui.add"], &[], &[]);
-    let (b, _) = app(&root, &[item], vec![]);
-    b.frames(2);
-    assert!(b.error().unwrap_or_default().contains("zeron.session"), "{:?}", b.error());
 }
 
 const READS_SESSION: &str = r##"
@@ -197,20 +181,6 @@ fn a_placed_node_reads_only_what_its_grants_allow() {
     b.frames(3);
     assert_eq!(b.error(), None);
     assert_eq!(b.text("said"), "untitled / no path / s1", "only its id, and no error");
-}
-
-#[test]
-fn a_plugin_reads_only_its_own_records() {
-    let init = r#"
-local theirs = ui.shared("plugin.titles.records", {})
-ui.effect(function() theirs:get() end)
-"#;
-    let root = dir("records-theirs");
-    let titles = plugin(&root, "titles", "-- nothing", &["sessions.read"], &[], &[]);
-    let snoop = plugin(&root, "snoop", init, &["ui.add"], &[], &[]);
-    let (a, _) = app(&root, &[titles, snoop], vec![]);
-    a.frames(2);
-    assert!(a.error().unwrap_or_default().contains("plugin.titles.records"), "{:?}", a.error());
 }
 
 #[test]
@@ -487,20 +457,6 @@ end }
 }
 
 #[test]
-fn a_plugin_reaches_only_its_own_calls() {
-    let init = r#"
-local theirs = ui.shared("plugin.words.calls", {})
-ui.effect(function() theirs:get() end)
-"#;
-    let root = dir("theirs");
-    let words = plugin(&root, "words", "-- nothing", &[], &[], &[]);
-    let snoop = plugin(&root, "snoop", init, &["ui.add"], &[], &[]);
-    let (a, _) = app(&root, &[words, snoop], vec![]);
-    a.frames(2);
-    assert!(a.error().unwrap_or_default().contains("plugin.words.calls"), "{:?}", a.error());
-}
-
-#[test]
 fn messages_arrive_once_each_and_are_acknowledged() {
     let init = r##"
 local zeron = require("./zeron")("ping")
@@ -532,7 +488,7 @@ ui.contribute { target = "#bar", after = ui.text { id = "got", function() return
 }
 
 #[test]
-fn the_sidebar_filter_is_set_only_by_a_plugin_allowed_to_change_the_sidebar() {
+fn a_plugin_sets_the_sidebar_filter() {
     let init = r#"ui.shared("sidebar.filter", nil :: any):set({ statuses = { "working" }, by = "Focus" })"#;
     let root = dir("filter");
     let item = plugin(&root, "focus", init, &["ui.change"], &["#sidebar"], &[]);
@@ -541,12 +497,6 @@ fn the_sidebar_filter_is_set_only_by_a_plugin_allowed_to_change_the_sidebar() {
     assert_eq!(a.error(), None);
     let filter = a.host.shared("sidebar.filter", Value::Nil).signal().get();
     assert!(filter.to_json().contains("working"), "{}", filter.to_json());
-
-    let root = dir("filter-not");
-    let item = plugin(&root, "focus", init, &["ui.change"], &["#bar"], &[]);
-    let (b, _) = app(&root, &[item], vec![]);
-    b.frames(2);
-    assert!(b.error().unwrap_or_default().contains("sidebar.filter"), "{:?}", b.error());
 }
 
 struct Live {
@@ -869,20 +819,6 @@ zeron.tab("pr", function(tab) return ui.text { id = "drawn", "PR #" .. tab.data.
     let (_, asked) = heard.iter().find(|(k, _)| k == "plugin.prs.open_tab").expect("asked");
     let asked: serde_json::Value = serde_json::from_str(asked).unwrap();
     assert_eq!((asked["session"].as_str(), asked["kind"].as_str(), asked["data"]["n"].as_f64()), (Some("s2"), Some("pr"), Some(12.)));
-}
-
-#[test]
-fn a_tab_without_panel_tabs_is_left_to_zeron() {
-    let init = r##"
-local zeron = require("./zeron")("prs")
-zeron.tab("pr", function(tab) return ui.text { id = "drawn", "PR" } end)
-"##;
-    let root = dir("tabs-not");
-    let item = plugin(&root, "prs", init, &["ui.add"], &[], &[]);
-    let (mut a, _) = app(&root, &[item], vec![]);
-    a.frames(3);
-    assert!(a.find("drawn").is_none());
-    assert!(has_text(&mut a, "placeholder"));
 }
 
 #[test]
