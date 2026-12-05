@@ -26,6 +26,9 @@ M.LEDGER_FILE = {
 	dark = { background = "#2e3440", raised = "#434c5e", text = "#d8dee9", muted = "#aeb6c4", faint = "#7f899b", accent = "#88c0d0", danger = "#bf616a", warning = "#ebcb8b", success = "#a3be8c", syntax = { "#616e88", "#81a1c1", "#a3be8c", "#b48ead", "#8fbcbb", "#88c0d0", "#d08770", "#d8dee9", "#aeb6c4", "#81a1c1", "#8fbcbb", "#bf616a" } },
 }
 
+M.LEDGER_SHAPE = { tokens = { zeron = { menu = { blur = 7 } }, ["font.size.xl"] = 51 } }
+M.BAD_SHAPE = { tokens = { zeron = { menu = { blur = true } } } }
+
 M.HARBOR = {
 	id = "custom-harbor-night-harbor-night",
 	name = "Harbor Night",

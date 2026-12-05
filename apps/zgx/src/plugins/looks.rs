@@ -57,6 +57,9 @@ impl Cache {
             if palettes[scheme].is_object() {
                 entry.insert("palette".into(), palettes[scheme].clone());
             }
+            if palettes["tokens"].is_object() {
+                entry.insert("tokens".into(), palettes["tokens"].clone());
+            }
             if !entry.is_empty() {
                 out.insert(scheme.into(), Json::Object(entry));
             }
@@ -144,6 +147,29 @@ mod tests {
         assert!(ink["dark"].get("theme").is_none());
         assert_eq!(cache.theme_file(&t, "ink")["name"], "Ink");
         assert!(cache.theme_file(&t, "copy").is_null());
+    }
+
+    #[test]
+    fn a_template_s_own_values_are_in_both_schemes_of_its_look() {
+        let t = setup("values");
+        let cache = Cache::default();
+        write(&t, "ink/zeron-template.json", "{}");
+        write(&t, "ink/theme.luau", "return {\n\tname = \"Ink\",\n\tdark = { background = \"#1a1b26\" },\n\ttokens = { zeron = { menu = { blur = 24 } }, [\"font.sans\"] = \"System Font\" },\n}\n");
+        let ink = cache.look(&t, "ink");
+        assert_eq!(ink["dark"]["palette"]["background"], "#1a1b26");
+        for scheme in SCHEMES {
+            assert_eq!(ink[scheme]["tokens"]["zeron"]["menu"]["blur"].as_f64(), Some(24.0), "{scheme}");
+            assert_eq!(ink[scheme]["tokens"]["font.sans"], "System Font", "{scheme}");
+        }
+        assert!(ink["light"].get("palette").is_none());
+        write(&t, "shape/zeron-template.json", "{}");
+        write(&t, "shape/theme.luau", "return { tokens = { zeron = { list = { gap = 4 } } } }");
+        let shape = cache.look(&t, "shape");
+        assert!(shape["stamp"].is_string());
+        for scheme in SCHEMES {
+            assert_eq!(shape[scheme]["tokens"]["zeron"]["list"]["gap"].as_f64(), Some(4.0), "{scheme}");
+            assert!(shape[scheme].get("palette").is_none() && shape[scheme].get("theme").is_none());
+        }
     }
 
     #[test]
