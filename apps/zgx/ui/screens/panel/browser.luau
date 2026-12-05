@@ -156,12 +156,16 @@ end
 local finding = ui.state("panel_browser_finding", {} :: { [string]: boolean })
 local find_focus = ui.state("panel_browser_find_focus", 0)
 
-function M.has_keyboard(tab: Tab): boolean
+function M.page_has_keyboard(tab: Tab): boolean
 	local web = webs[tab.id]
 	local ok, focused = pcall(function(): any
 		return if web then web.focused else false
 	end)
-	return (ok and focused == true) or finding:peek()[tab.id] == true
+	return ok and focused == true
+end
+
+function M.has_keyboard(tab: Tab): boolean
+	return M.page_has_keyboard(tab) or finding:peek()[tab.id] == true
 end
 
 function M.open_find(tab: Tab)
