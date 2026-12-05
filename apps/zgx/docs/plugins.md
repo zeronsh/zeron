@@ -1,6 +1,6 @@
 # Writing a Zeron plugin
 
-A plugin is a folder: `zeron-plugin.json` (its manifest), `init.luau` (its code) and `zeron.luau` (Zeron's helpers, the SDK). It runs in Zeron's window in a sandbox of its own, with only what its manifest asks for and the person allowed. Agents make plugins through Zeron's MCP tools. This guide is the whole reference: read it once, then use the loop at the end.
+A plugin is a folder: `zeron-plugin.json` (its manifest), `init.luau` (its code) and `zeron.luau` (Zeron's helpers, the SDK). It runs in Zeron's window in a VM of its own. Inside the window it's trusted: it can read anything there and change anything, with no permission. Only reaching past the window (the internet, your files, programs) needs a permission the person allows. Agents make plugins through Zeron's MCP tools. This guide is the whole reference: read it once, then use the loop at the end.
 
 ## Manifest
 
@@ -12,7 +12,7 @@ A plugin is a folder: `zeron-plugin.json` (its manifest), `init.luau` (its code)
   "description": "A timer in a chat's header.",
   "icon": "icon.svg",
   "entry": "init.luau",
-  "permissions": ["ui.add", "sessions.read"],
+  "permissions": [],
   "ui": { "change": [], "replace": [] },
   "tools": []
 }
@@ -20,15 +20,13 @@ A plugin is a folder: `zeron-plugin.json` (its manifest), `init.luau` (its code)
 
 - `id`: 2 to 40 lowercase letters, digits and dashes. `templates`, `zeron` and `app` are taken.
 - `icon`: an SVG in your plugin's folder (`"icon.svg"`, 32 KB at most). Zeron draws it tinted in the text's colour on a neutral tile where your plugin is listed (Settings → Plugins, and your plugin's settings page), so draw it in one colour (`currentColor`) on a square viewBox. Without one, your plugin gets its initial on a coloured tile. GitHub's is the GitHub mark.
-- `permissions`: only what you use. The person allows them once, in Zeron. Asking for more later asks them again.
-- `ui.change`: the selectors you replace, each written exactly as in `zeron.place { at = … }`. Needs `"ui.change"`.
-- `ui.replace`: whole screens you replace (`"@app/screens/…"`; never `@app/screens/plugins` or `@app/screens/shell/settings`). Needs `"ui.replace"`. A screen replacement runs as Zeron's own code; prefer `ui.change`.
-- `tools`: tools agents can call, each `{ "name", "description", "input" }`. `name` is `^[a-z][a-z0-9_]{0,40}$` without `__`, and `input` is a JSON Schema. Needs `"tools"`.
-- `settings`: what the person can set for your plugin (see [Settings](#settings)). Needs no permission.
-- `commands`: the programs it runs as you (`["gh", "git"]`), each by its name as it's found on the PATH, never a path. Needs `"commands"`, and the person sees each name when allowing it (see [Programs and a database](#programs-and-a-database)).
-- `service`: its headless half (`"service.luau"`), which Zeron's engine runs on each device that allowed the plugin. Needs `"service"` (see [Services](#services)).
-- `network`: `{ "hosts": ["api.example.com", "*.example.org", "localhost:8080"] }`, the hosts its requests may reach, from its window and its service alike (see [Reaching the network](#reaching-the-network)). Without it, `network` reaches any public address and never this device, your network or a cloud's metadata address. With it, only those hosts; a private one (`localhost`, `10.…`, `nas.local`) is reachable only when it's named exactly, and the consent sheet says so. `Authorization` and `Cookie` headers go only to hosts named here. Needs `"network"`.
-- `mcp`: `{ "command": "./bin/server", "args": ["--quiet"], "env": { "LOG": "off" } }`, a program of its own that Zeron starts as an MCP server beside your agents on this device, named `plugin-<id>`. `command` is required: `./…` is a file in your plugin's folder, anything else runs as named. `args` is a list of text, `env` names and text values. Needs `"native"`.
+- `permissions`: which of `internet`, `files` and `programs` you use (see [Permissions](#permissions)), or `[]`, or leave it out. The person allows them once, in Zeron.
+- `ui.change`: the selectors you replace, each written exactly as in `zeron.place { at = … }`.
+- `ui.replace`: whole screens you replace (`"@app/screens/…"`; never `@app/screens/plugins` or `@app/screens/shell/settings`). A screen replacement runs as Zeron's own code; prefer `ui.change`.
+- `tools`: tools agents can call, each `{ "name", "description", "input" }`. `name` is `^[a-z][a-z0-9_]{0,40}$` without `__`, and `input` is a JSON Schema.
+- `settings`: what the person can set for your plugin (see [Settings](#settings)).
+- `service`: its headless half (`"service.luau"`), which Zeron's engine runs on each device that allowed the plugin. It means `programs` (see [Services](#services)).
+- `mcp`: `{ "command": "./bin/server", "args": ["--quiet"], "env": { "LOG": "off" } }`, a program of its own that Zeron starts as an MCP server beside your agents on this device, named `plugin-<id>`. `command` is required: `./…` is a file in your plugin's folder, anything else runs as named. `args` is a list of text, `env` names and text values. It means `programs`.
 - `settings_description`: a line under your settings page's title, in place of Zeron's own. Plain text, 200 characters at most; line breaks and runs of spaces become one space.
 - `author`: your name, as text. Optional. It's kept in the manifest (and signed with it), but Zeron never shows it as who made the plugin: that comes from the signature (see [Who made it](#who-made-it)).
 - `signature`: Zeron writes it when it signs the plugin; never write it yourself. `{ "key", "files", "sig" }`: `key` is the signer's public key (ed25519, base64url), `files` each file's path and its SHA-256 (hex), and `sig` the signature over the manifest with `key` and `files` in it. `files` covers every file in the folder except the manifest and anything whose name starts with a dot. Changing any file, or the manifest, breaks the signature until it's signed again.
@@ -37,62 +35,34 @@ Your own plugins are signed as yours, and re-signed and reloaded each time you s
 
 ### Permissions
 
+Inside Zeron's window a plugin asks nothing: placing and changing what's on screen, reading sessions, projects, your profile and a file's path, tabs, pages, menus, notifications, links, the composer and its draft, the clipboard, tools for agents, your other devices, your agents' usage, accounts and models, and sending messages. Only three things reach past the window, and only these are permissions:
+
 | permission | lets the plugin |
 |---|---|
-| `ui.add` | place nodes before or after Zeron's elements (`zeron.place`), add menu items |
-| `ui.change` | replace the elements listed in `ui.change` |
-| `ui.replace` | replace the screens listed in `ui.replace` |
-| `sessions.read` | read sessions' title, status, project, device, times, branch, worktree |
-| `messages.read` | read the open chat's messages (role, text) |
-| `profile.read` | read your id, name, username, avatar |
-| `account.email` | read your email (unless you hide email addresses) |
-| `files.read` | read file paths, and folders: a session's (`cwd`) and a project's (`path`) (without it a file is an id of the plugin's own) |
-| `panel.tabs` | open tabs of its own in a chat's panel |
-| `pages.add` | add pages of its own to the sidebar |
-| `navigate` | open chats and pages (`zeron.open`) |
-| `links.open` | open http(s) links (`zeron.open_url`), where you open links (Settings → Links) |
-| `notifications` | send you notifications (`zeron.notify`), as Zeron's own: Settings → Notifications decides whether they show, a few a minute at most |
-| `compose` | put text in the message box, after what's there or in place of its words (`zeron.compose`), or a review comment on it (`zeron.compose_comment`); you still send it |
-| `draft` | read the message box's draft as you type it (`zeron.draft`), or any chat's (`zeron.draft_of`), and take it whole, put it back, swap it or let it go (`zeron.take_draft`, `put_draft`, `swap_draft`, `drop_draft`). See [The composer's draft](#the-composers-draft) |
-| `github`, `github.write` | read (and write) GitHub through Zeron's engine (older calls; prefer `commands` with `gh`) |
-| `network` | the internet: `ui.fetch`, and remote images (`ui.image { src = "https://…" }`). See [Reaching the network](#reaching-the-network) |
-| `clipboard`, `files`, `web`, `windows` | zgx's clipboard, file dialogs, web views, windows |
-| `tools` | tools for agents (the manifest's `tools`) |
-| `devices` | send data to itself on your other devices |
-| `native` | run a program of its own (the manifest's `mcp`) |
-| `commands` | run the programs its manifest's `commands` names, as you, on this device (`zeron.run`) |
-| `service` | run its service (the manifest's `service`) on this device, with no window open, for its windows and agents here and on your other devices |
-| `usage.read` | read each agent account's usage: its windows (session, week, …), how much is used, when each resets, its plan. Not who the account is. See [Your agents](#your-agents-usage-accounts-and-models) |
-| `accounts.read` | read the saved agent accounts: which is active, which can be switched to, each one's email and name |
-| `accounts.switch` | make another saved account the active one for a provider, on this device or one it names. Always asked, even for your own plugins |
-| `accounts.pin` | run one chat on a saved account of its own, beside the active one (which stays as it is), and decide the account a new chat starts on. Always asked, even for your own plugins. See [Pinning chats](#pinning-chats-to-accounts) |
-| `models.read` | read each harness's models, efforts and options, and a chat's model |
-| `models.set` | set a chat's model, effort and options, and what new chats start with. Always asked, even for your own plugins |
-| `messages.send` | send a chat a message, start a chat, answer a chat's question, as you would from the composer. Always asked, even for your own plugins. See [Sending messages](#sending-messages) |
+| `internet` | reach the internet at all: `ui.fetch` and remote pictures (`ui.image { src = "https://…" }`) in its window, `zeron.fetch` in its service, and GitHub through Zeron's engine (`zeron.github…`). Any address, as Zeron's own requests do, this device and your network included. See [Reaching the internet](#reaching-the-internet) |
+| `files` | your files outside its own folder: a service's `zeron.watch`, and files attached to a message it sends |
+| `programs` | run programs as you: `zeron.run`, in its window and its service, runs any program by its name as it's found on the PATH. A `service` or an `mcp` in the manifest means `programs` |
 
-## Reaching the network
+**The open chat's messages.** Name `"messages.read"` in `permissions` to get the open chat's messages in your records (`messages`). It asks nothing: Zeron passes the messages as they stream only to plugins that name it, and spares every other plugin the traffic.
 
-In your plugin's window, `network` lets `ui.fetch` and remote pictures reach any address, as Zeron's own requests do; without it, they fail. Your service's `zeron.fetch` keeps to one rule, checked for the address you ask, each redirect, and every address a name resolves to, before anything connects.
+**Older names** still load, and count as one of the three or as nothing:
 
-| Where | Reached |
+| older name | counts as |
 |---|---|
-| A public address | Yes, unless the manifest names hosts, and then only those |
-| This device, your network (`localhost`, `127.…`, `::1`, `10.…`, `192.168.…`, `172.16–31.…`, `100.64–127.…`, `fc00::/7`) | Only if the manifest names it exactly (no `*.`) |
-| A cloud's metadata address and link-local space (`169.254.…`, `fe80::`), `0.0.0.0`, `::`, multicast | Never, even named |
+| `network`, `github`, `github.write`, `web` | `internet` |
+| `files`, `files.read` | `files` |
+| `commands`, `native`, `service` | `programs` |
+| any other (`ui.add`, `sessions.read`, `messages.send`, …) | nothing: accepted, asks nothing |
 
-**Naming a local host.** Write what the URL says, in `network.hosts`:
+A name Zeron doesn't know is a problem in the manifest. An older manifest's `commands` list and `network.hosts` are ignored: they limit nothing.
 
-```json
-"permissions": ["network"],
-"network": { "hosts": ["localhost:8080", "127.0.0.1:8080", "[::1]:8080", "nas.local"] }
-```
+**Asking.** The person allows your plugin's permissions once, in Zeron. They're asked again only when it asks for one of the three it wasn't allowed: never on a reload, an edit, a change to its files, an update that asks for the same, a new signing key, or new commands, tools, settings, UI targets or hosts. A plugin someone else made is allowed once before it runs, even if it asks for nothing. One the person said no to stays off until it asks for more. What was allowed under an older name carries over (`network` allowed is `internet` allowed, and so on). A template kept once stays kept when its files change.
 
-- With a port, only that port. Without one (`"localhost"`, `"nas.local"`), any port on that host, which suits a dev server that changes ports. There's no port wildcard or range.
-- `localhost` and `127.0.0.1` are different hosts: name the one you use.
-- Naming any host narrows the plugin to the hosts you name, public ones included: a plugin that reaches `localhost:8080` and the internet lists its public hosts too (`*.example.org` covers names under it, never a private address).
-- A host named exactly asks the person again when an update adds it, whatever it reads as, because it reaches where it resolves. The sheet says a named host can be on this computer or their network. A `*.` name never reaches a private address, so it needs no asking. A name like `box.tailnet.ts.net` that resolves to your network works once it's named and allowed.
+## Reaching the internet
 
-A refused request fails with an error that names what to add, such as `add "localhost:3000" to "network": { "hosts": [] } in its manifest`. `Host`, `Connection` and the like can't be set, and `Authorization` and `Cookie` go only to hosts named here. A program it runs (`commands`) isn't under this rule: what it can reach is what you can.
+With `internet`, your window's `ui.fetch` and remote pictures and your service's `zeron.fetch` reach any address, as Zeron's own requests do: public ones, this device and your network. Without it they fail, with an error that says to add `"internet"` to `"permissions"`.
+
+A service's `zeron.fetch` takes http and https, no credentials in the address, follows up to 10 redirects, and sends any headers you give. A program it runs (`programs`) reaches what you can.
 
 ## Placing by selector
 
@@ -141,7 +111,7 @@ ui.row { provide = { git_branch = branch }, zeron.slot("branch", { direction = "
 ```
 
 ```lua
--- GitHub: Create pull request there ("ui.add").
+-- GitHub: Create pull request there.
 zeron.place { at = "slot:git.branch", after = function(): Node
 	local branch = zeron.live("git_branch")   -- follows it as it changes
 	…
@@ -164,7 +134,7 @@ end, row }
 ```
 
 ```lua
--- GitHub ("ui.add"): an item in Git's menu; `run` gets the context Git gave.
+-- GitHub: an item in Git's menu; `run` gets the context Git gave.
 zeron.menu { kind = "git.commit", id = "view", label = zeron.s("view"), run = function(c) zeron.open_url(…c.sha…) end }
 ```
 
@@ -183,15 +153,15 @@ Read at the top of the build function and close over the value: a function run l
 
 **What a place provides is read-only.** Don't pass it to a component as its props (`Board(page)` fails: "attempt to modify a readonly table"). Give the component props of its own: `Board { page = page }`.
 
-Records hold only what you were allowed. A field you weren't allowed is absent, never an error.
+Records hold what the window shows, with no permission. The open chat's messages are the one exception: a message's `role` and `text` come only to a plugin that names `"messages.read"` (which asks nothing; see [Permissions](#permissions)).
 
 | name | value |
 |---|---|
-| `session` | `{ id }` + `title, status, project, device, updated, created, branch, worktree` with `sessions.read` |
-| `message` | `{ id }` + `role, text` with `messages.read` |
-| `project` | `{ id }` + `name, device, icon` (`{ emoji?, image?, hue? }`, as its people chose it) with `sessions.read` |
-| `profile` | `{}` + `id, name, username, avatar` with `profile.read`, `email` with `account.email` |
-| `file` | `{ id }` + `path, name` with `files.read` (else an id of your plugin's own) |
+| `session` | `{ id, title, status, project, device, updated, created, branch, worktree, cwd }` |
+| `message` | `{ id }` + `role, text` with `messages.read` named |
+| `project` | `{ id, name, device, path, icon }` (`icon`: `{ emoji?, image?, hue? }`, as its people chose it) |
+| `profile` | `{ id, name, username, avatar, email }` (no `email` when you hide email addresses) |
+| `file` | `{ id, path, name }` |
 | `panel` | `{ id, session, open_tab }` |
 | `code`, `tex` | plain data from the block |
 | `appearance` | `"light"` or `"dark"` |
@@ -213,33 +183,33 @@ Zeron draws that row on your settings page: "Use as wallpaper", and while it's o
 
 | call | what | needs |
 |---|---|---|
-| `zeron.open("home" \| { session = id } \| { settings = page })` | open a page | `navigate` |
-| `zeron.compose(text, { replace?, session? })` | text into a chat's draft: after what's there (on a line of its own), or in place of its words (`replace = true`, its chips kept); the chat shown's draft, or `session`'s ([below](#the-composers-draft)) | `compose` |
-| `zeron.compose_comment { file, line, note, to?, side?, snippet?, key?, session? }` | a review comment on a file or a diff, as a chip on a chat's draft (below) | `compose` |
-| `zeron.composed()` | in a build: your comments still on a draft, by `key`: `{ session, hovered }` | `compose` |
-| `zeron.draft()` | in a build: the message box's draft, `{ session?, text, attachments = { { kind, name } } }` (below) | `draft` |
-| `zeron.take_draft(key)`, `zeron.put_draft(key)`, `zeron.swap_draft(key)`, `zeron.drop_draft(key)` | the draft taken whole and kept by Zeron under your key; put back; traded with what the key keeps; let go (below) | `draft` |
-| `zeron.drafts()` | in a build: what Zeron keeps for you, by key: `{ session?, text, attachments, at }` | `draft` |
-| `zeron.draft_of(session)` | a promise of chat `session`'s draft as it is now, as `zeron.draft()` says it (`""`: a new chat's) | `draft` |
-| `zeron.toast(text)` | a short note at the window's foot | (always) |
-| `zeron.need("panel").open_tab { kind, title, icon?, data? }` | a tab of yours in the chat's panel; asked again, the one there is brought forward (found by `data.key` when you give one, else by its title) | `panel.tabs` |
-| `zeron.tab(kind, function(tab) return node end)` | how a kind of your tabs draws (`tab` = `{ kind, title, data }`) | `panel.tabs` |
-| `zeron.page { id, title, icon?, build = function(page) … end }` | a page of yours, in the sidebar (`title` may be `zeron.t("…")`, following the language) | `pages.add` |
-| `zeron.menu { kind = "session" \| "file" \| "<plugin>.<menu>", id, label, run }` | an item in a row's menu (`run` gets `{ id }` or `{ path, session }`), or in a menu another plugin offers (its context) | `ui.add` |
+| `zeron.open("home" \| { session = id } \| { settings = page })` | open a page | |
+| `zeron.compose(text, { replace?, session? })` | text into a chat's draft: after what's there (on a line of its own), or in place of its words (`replace = true`, its chips kept); the chat shown's draft, or `session`'s ([below](#the-composers-draft)) | |
+| `zeron.compose_comment { file, line, note, to?, side?, snippet?, key?, session? }` | a review comment on a file or a diff, as a chip on a chat's draft (below) | |
+| `zeron.composed()` | in a build: your comments still on a draft, by `key`: `{ session, hovered }` | |
+| `zeron.draft()` | in a build: the message box's draft, `{ session?, text, attachments = { { kind, name } } }` (below) | |
+| `zeron.take_draft(key)`, `zeron.put_draft(key)`, `zeron.swap_draft(key)`, `zeron.drop_draft(key)` | the draft taken whole and kept by Zeron under your key; put back; traded with what the key keeps; let go (below) | |
+| `zeron.drafts()` | in a build: what Zeron keeps for you, by key: `{ session?, text, attachments, at }` | |
+| `zeron.draft_of(session)` | a promise of chat `session`'s draft as it is now, as `zeron.draft()` says it (`""`: a new chat's) | |
+| `zeron.toast(text)` | a short note at the window's foot | |
+| `zeron.need("panel").open_tab { kind, title, icon?, data? }` | a tab of yours in the chat's panel; asked again, the one there is brought forward (found by `data.key` when you give one, else by its title) | |
+| `zeron.tab(kind, function(tab) return node end)` | how a kind of your tabs draws (`tab` = `{ kind, title, data }`) | |
+| `zeron.page { id, title, icon?, build = function(page) … end }` | a page of yours, in the sidebar (`title` may be `zeron.t("…")`, following the language) | |
+| `zeron.menu { kind = "session" \| "file" \| "<plugin>.<menu>", id, label, run }` | an item in a row's menu (`run` gets `{ id }` or `{ path, session }`), or in a menu another plugin offers (its context) | |
 | `zeron.menu_entries(name, context)` | the items others added to a menu of yours (`<id>.<name>`), as ContextMenu entries | |
-| `zeron.store(key, default)` | kept between runs (1 MB): `:get()`, `:peek()`, `:set(v)` | (always) |
-| `zeron.every(seconds, fn)` | now and then, 30 s at least; returns a stop function | (always) |
-| `zeron.window(peek?)` | `{ shown, active }`: whether the window shows (not hidden, minimised or covered) and is in front, read as states (an effect reading them runs again). Leave work no one would see for when it shows | (always) |
-| `zeron.db.exec(sql, params)`, `zeron.db.query(sql, params)` | its own SQLite database: promises of `{ changes, last_id }` and of rows | (always) |
-| `zeron.run(program, args, { cwd, stdin, timeout, env })` | a program its manifest names, as you: a promise of `{ status, stdout, stderr }` | `commands` |
-| `zeron.send(to, data)`, `zeron.on_message(fn)`, `zeron.devices()` | the same plugin on your other devices | `devices` |
-| `zeron.github.watch_pr(session_id)` | in a build: a function reading that session's PR `{ number, title, url, state, base, head }` | `github` |
-| `zeron.github.pr(url)`, `zeron.github.diff(url)` | promises of a PR's details or diff | `github` |
-| `zeron.github.at(session?, project?)` | the same calls, asked on the device that session's or project's checkout is on; also `.line_comment(url, { path, line, side, commit }, body)`, `.reply(url, thread, body)`, `.resolve(url, thread, resolved)`, `.comment(url, body)` | `github`, writes `github.write` |
-| `zeron.github.repository(project)`, `zeron.github.list(project, repository, { filter, after, refresh, cached })` | a project's repository (`owner/name`; its folder stays Zeron's) and its open PRs a page at a time | `github` |
-| `zeron.notify { title, body?, session? }` | a notification, as Zeron's own: under Settings → Notifications, a few a minute; a click opens `session`. A promise of `"posted"`, `"off"`, `"held"`, `"paced"` or `"unavailable"` | `notifications` |
-| `zeron.open_url(url)` | an http(s) link, where you open links (Settings → Links) | `links.open` |
-| `zeron.sessions()`, `zeron.projects()` | your sessions and projects by id, as they change | `sessions.read` |
+| `zeron.store(key, default)` | kept between runs (1 MB): `:get()`, `:peek()`, `:set(v)` | |
+| `zeron.every(seconds, fn)` | now and then, 30 s at least; returns a stop function | |
+| `zeron.window(peek?)` | `{ shown, active }`: whether the window shows (not hidden, minimised or covered) and is in front, read as states (an effect reading them runs again). Leave work no one would see for when it shows | |
+| `zeron.db.exec(sql, params)`, `zeron.db.query(sql, params)` | its own SQLite database: promises of `{ changes, last_id }` and of rows | |
+| `zeron.run(program, args, { cwd, stdin, timeout, env })` | any program, by its name as it's found on the PATH, as you: a promise of `{ status, stdout, stderr }` | `programs` |
+| `zeron.send(to, data)`, `zeron.on_message(fn)`, `zeron.devices()` | the same plugin on your other devices | |
+| `zeron.github.watch_pr(session_id)` | in a build: a function reading that session's PR `{ number, title, url, state, base, head }` | `internet` |
+| `zeron.github.pr(url)`, `zeron.github.diff(url)` | promises of a PR's details or diff | `internet` |
+| `zeron.github.at(session?, project?)` | the same calls, asked on the device that session's or project's checkout is on; also `.line_comment(url, { path, line, side, commit }, body)`, `.reply(url, thread, body)`, `.resolve(url, thread, resolved)`, `.comment(url, body)` | `internet` |
+| `zeron.github.repository(project)`, `zeron.github.list(project, repository, { filter, after, refresh, cached })` | a project's repository (`owner/name`; its folder stays Zeron's) and its open PRs a page at a time | `internet` |
+| `zeron.notify { title, body?, session? }` | a notification, as Zeron's own: under Settings → Notifications, a few a minute; a click opens `session`. A promise of `"posted"`, `"off"`, `"held"`, `"paced"` or `"unavailable"` | |
+| `zeron.open_url(url)` | an http(s) link, where you open links (Settings → Links) | |
+| `zeron.sessions()`, `zeron.projects()` | your sessions and projects by id, as they change | |
 
 **Cost.** Zeron times each build of your nodes. Past 1 ms a build (a row's badge) or 8 ms of builds in one frame, your row in Settings → Plugins says so ("Slow: 4.2 ms per row"), and `plugin_status` gives the numbers. Do the work outside the build (in `zeron.every`, or once per id), and read what changes in reactive functions.
 
@@ -247,7 +217,7 @@ Zeron draws that row on your settings page: "Use as wallpaper", and while it's o
 
 A key alone (`"k"`, `"enter"`, `"f5"`) takes that key from every field, page and terminal while your plugin is on. For letters while your own view has focus, use `on_key` on your element, or `panel_key` in the panel.
 
-**Tools for agents.** List each in the manifest's `tools` (and ask `"tools"`), then:
+**Tools for agents.** List each in the manifest's `tools`, then:
 
 ```lua
 zeron.tool { name = "count_words", run = function(args, call)
@@ -281,7 +251,7 @@ Give each a `key` of your own: `zeron.composed()` lists yours still on a draft b
 
 ### The composer's draft
 
-With `draft`, a plugin reads what you're typing and can set it aside and bring it back: a stash for a prompt written in the wrong chat, a counter of its length, a bar that says what it carries.
+A plugin reads what you're typing and can set it aside and bring it back: a stash for a prompt written in the wrong chat, a counter of its length, a bar that says what it carries.
 
 - **`zeron.draft()`**, read in a build or an effect, is the draft shown as it changes: `session` (the chat it's for; nil on a new chat), `text` (the words as typed) and `attachments`, each chip's `kind` (`"file"`, `"image"`, `"chat"`, `"comment"`, …) and `name`. A file's path is never in it.
 - **`zeron.take_draft(key)`** takes the draft shown whole (its words, its chips, the passages quoted in it) and clears the composer. Zeron keeps it, under your `key` (1 to 64 characters), so your plugin never holds a file's path. An empty draft isn't taken; taking under a key that's kept replaces what it kept. Up to 16 at once.
@@ -291,10 +261,10 @@ With `draft`, a plugin reads what you're typing and can set it aside and bring i
 - **`zeron.drafts()`**, read in a build, is what Zeron keeps for you, by key: `{ session?, text, attachments, at }` (`at` as `os.time()`). Drafts are kept while Zeron runs, as chats' own drafts are.
 - **`zeron.draft_of(session)`** reads another chat's draft once, shown or not: a promise of `{ session?, text, attachments }`, as `zeron.draft()` says it (`""` for a new chat's, with no session).
 
-With `compose` too, a plugin can change the words in place: **`zeron.compose(text, { replace = true })`** puts `text` in place of the draft's words, leaving its chips where they are, and `session` names another chat's draft. A rewrite or a snippet that expands is a read and a replace:
+A plugin can change the words in place too: **`zeron.compose(text, { replace = true })`** puts `text` in place of the draft's words, leaving its chips where they are, and `session` names another chat's draft. A rewrite or a snippet that expands is a read and a replace:
 
 ```lua
--- ("ui.add", "draft", "compose"): /bug alone in the box becomes the template.
+-- /bug alone in the box becomes the template.
 ui.effect(function()
 	local d = zeron.draft()
 	if d and d.text == "/bug" then
@@ -325,11 +295,10 @@ end }
 
 A plugin can do real work of its own: run the command-line tools you already use, and keep what it learns.
 
-**Programs** (`commands`). Name the programs in the manifest and ask for the permission. The person sees each one, and a shell or an interpreter (`sh`, `python3`, `node`) says plainly that it gives you full control of their computer, so name one only if you must:
+**Programs** (`programs`). Ask for the permission, then run any program by its name, as it's found on the PATH. A plugin with `programs` can do anything you can, so the person allows it only for a plugin they trust:
 
 ```json
-"permissions": ["commands"],
-"commands": ["gh"]
+"permissions": ["programs"]
 ```
 
 ```lua
@@ -338,12 +307,11 @@ zeron.run("gh", { "api", "user", "--jq", ".login" }):after(function(r)
 end)
 ```
 
-- Each runs as you, on this device, with your login shell's PATH and your sign-ins (gh's GitHub login, git's credentials). The consent sheet names the programs and says so. Most programs can run others or write any file, so the sheet says a plugin that names one (git, gh, a shell, an interpreter, or anything not known to be harmless) can do anything you can, and asks every time.
+- Each runs as you, on this device, with your login shell's PATH and your sign-ins (gh's GitHub login, git's credentials). Name the program, never a path to it.
 - No shell: `args` reach the program exactly as given, so nothing in them is expanded or split. `stdin` is written to it; `cwd` (an absolute folder) is where it runs.
 - `env` sets harmless variables over yours: `LANG`, `LC_…`, `TZ`, `TERM`, `NO_COLOR`, `FORCE_COLOR`, `COLUMNS`, `CI`, git's identity (`GIT_AUTHOR_…`, `GIT_COMMITTER_…`), `GIT_TERMINAL_PROMPT`, `GIT_OPTIONAL_LOCKS`, `GIT_INDEX_FILE` (a `.index` file in a repository's git folder), gh's quiet switches (`GH_PROMPT_DISABLED`, …, `GH_REPO`), and your own `ZERON_PLUGIN_…` names. Nothing that changes what runs or what loads into it (`PATH`, `GIT_SSH_COMMAND`, `BASH_ENV`, `NODE_OPTIONS`, `PYTHON…`, `DYLD_…`, …).
 - git runs as git's own commands only (no aliases, no `git-<x>` from the PATH), with `-c` only for how it prints (`core.quotepath`, `color.…`, `core.pager=cat`, `user.name`, …), never `--upload-pack`, `--exec`, `--output`, `--template` or `--config`, `-C` inside the run's `cwd`, and `git config` read only. Every run has a repository's own fsmonitor turned off, no `ext::` transport, no pager, editor or prompt. Hooks run only where git would run yours and Zeron knows the checkout: a commit, merge, pull, push, rebase or branch switch from a service, in one of this device's chats' or projects' folders. Reading, anything elsewhere, and runs from a window run none. gh runs its own commands only: never `alias`, `extension`, `codespace`, `auth` except `auth status` (without the token), or `config` except reading.
 - A run waits `timeout` seconds at most (60 unless you say, 300 at most), then is stopped (`status` -1). What it prints is kept up to 16 MB.
-- Only the programs you named run; anything else is refused.
 
 **A database** (`zeron.db`, no permission). Your plugin's own SQLite file: removed with the plugin, 100 MB at most, and no other file reachable through it. Use it for a cache, an index or a history, anything past what `zeron.store`'s small JSON file holds.
 
@@ -365,9 +333,10 @@ A service is your plugin's headless half: `service.luau`, run by Zeron's engine 
 
 ```json
 "service": "service.luau",
-"permissions": ["service", "commands"],
-"commands": ["git"]
+"permissions": ["programs"]
 ```
+
+A service runs as you, so having one means `programs`.
 
 ```lua
 -- service.luau
@@ -390,22 +359,22 @@ end, function(err)
 end)
 ```
 
-**Each device decides for itself.** A device runs your service only if the plugin is installed there, on, and allowed (with `service`), in the same version as the caller's, signed by the same author. Its `commands` run as the person on that device, with that device's sign-ins. The person allows it once per device, as with every plugin.
+**Each device decides for itself.** A device runs your service only if the plugin is installed there, on, and allowed, in the same version as the caller's, signed by the same author. Its programs run as the person on that device, with that device's sign-ins. The person allows it once per device, as with every plugin.
 
 **In service.luau**, `require("./zeron")(id)` gives the service's helpers (the window's `ui.*` isn't there):
 
 | call | what | needs |
 |---|---|---|
 | `zeron.serve(method, fn, { safe? })` | answer `zeron.service(…):call(method, args)`: `fn(args, call)` returns the answer, `error()` fails it. `call.from` is the calling device (`{ id, name }`). `safe = true`: running it twice does no harm (see below) | |
-| `zeron.tool { name, run }` | answer an agent's tool (one the manifest's `tools` lists), with no window open | `tools` |
+| `zeron.tool { name, run }` | answer an agent's tool (one the manifest's `tools` lists), with no window open | |
 | `zeron.every(seconds, fn)` | now and then (30 s at least), even while nothing calls it: Zeron starts the service to run it. Register timers at the top level, in the same order each time | |
 | `zeron.on_stop(fn)` | told before it stops (idle, an update, Zeron quitting) | |
 | `zeron.emit(event, data)` | to your windows: those on this device, and those watching from another (`:on`). 64 KB at most | |
-| `zeron.watch(folders, fn, { quiet? })` | changes under whole paths on this device, each all the way down: `fn(changed)` once a burst has been quiet `quiet` ms (250), `changed` by folder: its changed paths (relative, `/`-separated), or `true` when anything may have (as it starts, too many, events lost). Reads aren't changes. Returns a stop function; it lasts while the service runs. Pair it with `emit` to tell windows, instead of their polling | `files.read` |
-| `zeron.run(program, args, { cwd, stdin, timeout, env })` | a promise of `{ status, stdout, stderr }`, as the window's | `commands` |
-| `zeron.fetch(url, { method, headers, body, timeout })` | a promise of `{ status, headers, body }` (http and https; public addresses, or the manifest's `network.hosts`) | `network` |
-| `zeron.folders()` | a promise of this device's chats' and projects' folders (whole paths) | `sessions.read` |
-| `zeron.notify { title, body?, session? }` | as the window's | `notifications` |
+| `zeron.watch(folders, fn, { quiet? })` | changes under whole paths on this device, each all the way down: `fn(changed)` once a burst has been quiet `quiet` ms (250), `changed` by folder: its changed paths (relative, `/`-separated), or `true` when anything may have (as it starts, too many, events lost). Reads aren't changes. Returns a stop function; it lasts while the service runs. Pair it with `emit` to tell windows, instead of their polling | `files` |
+| `zeron.run(program, args, { cwd, stdin, timeout, env })` | a promise of `{ status, stdout, stderr }`, as the window's | `programs` |
+| `zeron.fetch(url, { method, headers, body, timeout })` | a promise of `{ status, headers, body }` (http and https, any address; see [Reaching the internet](#reaching-the-internet)) | `internet` |
+| `zeron.folders()` | a promise of this device's chats' and projects' folders (whole paths) | |
+| `zeron.notify { title, body?, session? }` | as the window's | |
 | `zeron.store(key, default)` | `:get()`, `:set(v)`: kept on this device between runs (1 MB), the service's own (not the window's store) | |
 | `zeron.sleep(seconds)`, `zeron.task(fn)` | a promise done later; run `fn` as a task of its own | |
 | `zeron.json.encode(v)`, `zeron.json.decode(text)`, `zeron.device` | JSON; this device's `{ id, name }` | |
@@ -424,7 +393,7 @@ Handlers, tools, timers and `:after` callbacks each run as a task, so `:await()`
 | reason | the device that was called… |
 |---|---|
 | `offline`, `timeout` | couldn't be reached, or didn't answer in time |
-| `not_installed`, `off`, `not_approved` | doesn't have the plugin, has it turned off, or hasn't allowed it (or its service) yet |
+| `not_installed`, `off`, `not_approved` | doesn't have the plugin, has it turned off, or hasn't allowed it yet |
 | `version_mismatch`, `other_author` | has another version of it, or someone else's plugin by the same id |
 | `no_service`, `not_loaded` | has a version with no service, or one whose service.luau failed to load (the message says why) |
 | `unknown_method`, `failed` | doesn't serve that method, or your handler failed (`error()`, or a refused program); the message is yours |
@@ -437,25 +406,25 @@ The one exception: when the service stops during a call (it ran out of memory, o
 
 A service has `zeron.on(event, fn, opts)` and the agent calls of [Your agents](#your-agents-usage-accounts-and-models) too: register listeners at the top level, in the same order each time (they're known by their place, as timers are), and Zeron starts the service to tell it, with no window open.
 
-Zeron's Git plugin (`plugins-builtin/git`) is built this way: its service does every piece of git work on the device a chat's checkout is on (status, what changed through an index of its own via `GIT_INDEX_FILE`, diffs, staging, commits, pushes, branches, history), and its window says each refusal in its own words. `plugins-dev/checkout-status` is the small version, whole: a session row's menu asks the service on that session's device for the checkout's branch and changes, and agents get the same through a tool.
+Zeron's Git plugin (`plugins-builtin/git`, asking for `files` and `programs`) is built this way: its service does every piece of git work on the device a chat's checkout is on (status, what changed through an index of its own via `GIT_INDEX_FILE`, diffs, staging, commits, pushes, branches, history), and its window says each refusal in its own words. `plugins-dev/checkout-status` is the small version, whole: a session row's menu asks the service on that session's device for the checkout's branch and changes, and agents get the same through a tool.
 
 ## Your agents: usage, accounts and models
 
-A plugin can watch how much of your agents' plans you've used, switch which saved account a provider uses (as Settings → Providers' switcher does), and choose a chat's model, and hear each of those change. The same calls work in a window and in `service.luau`; each is a promise, and a refusal fails it with `"<reason>: <words>"` (`zeron.reason(err)`).
+A plugin can watch how much of your agents' plans you've used, switch which saved account a provider uses (as Settings → Providers' switcher does), and choose a chat's model, and hear each of those change. None of it asks a permission: the plugin only has to be on. The same calls work in a window and in `service.luau`; each is a promise, and a refusal fails it with `"<reason>: <words>"` (`zeron.reason(err)`).
 
-| call | what | needs |
-|---|---|---|
-| `zeron.usage { provider?, device? }` | each account's usage, as Zeron last read it: `{ { provider, account, active, plan?, fetched_at?, error?, windows = { { label, used, remaining, resets_at? } } } }` (percent; `resets_at` in ms) | `usage.read` |
-| `zeron.usage_refresh { device? }` | read usage again now: once every 5 minutes per plugin (`paced` otherwise) | `usage.read` |
-| `zeron.accounts { provider?, device? }` | the saved accounts: `{ { provider, account, active, switchable, email?, name?, organization?, plan? } }` | `accounts.read` |
-| `zeron.switch_account { provider, account, when_idle?, device? }` | make a saved account the active one: a promise of `{ status = "switched" }`, or `"waiting"` with `when_idle` | `accounts.switch` |
-| `zeron.pin_account { provider, chat, account?, device? }` | run a chat on a saved account of its own, from its next run, while the active account stays as it is; no `account` takes the pin back: a promise of `{ provider, chat, account? }`, or `already` when nothing changes | `accounts.pin` |
-| `zeron.pins { provider?, device? }` | the chats pinned to an account: `{ { provider, account, since, chat? } }` (`chat` with `sessions.read`) | `accounts.read` |
-| `zeron.models(harness, { device? })` | a harness's models: `{ { id, label, efforts, options = { { id, label, default, choices } } } }` | `models.read` |
-| `zeron.chat_model(chat)` | a chat's `{ provider, model, effort, options }` | `models.read` |
-| `zeron.set_model { chat, model?, effort?, options? }` | a chat's model, effort or options, for its next turn, on the provider it has | `models.set` |
-| `zeron.set_default_model { harness, model, effort? }` | what a new chat starts with in this window (a window's call only) | `models.set` |
-| `zeron.on(event, fn, opts?)` | `fn(data, event)` for each event below; returns a function that stops it | the event's |
+| call | what |
+|---|---|
+| `zeron.usage { provider?, device? }` | each account's usage, as Zeron last read it: `{ { provider, account, active, plan?, fetched_at?, error?, windows = { { label, used, remaining, resets_at? } } } }` (percent; `resets_at` in ms) |
+| `zeron.usage_refresh { device? }` | read usage again now: once every 5 minutes per plugin (`paced` otherwise) |
+| `zeron.accounts { provider?, device? }` | the saved accounts: `{ { provider, account, active, switchable, email?, name?, organization?, plan? } }` |
+| `zeron.switch_account { provider, account, when_idle?, device? }` | make a saved account the active one: a promise of `{ status = "switched" }`, or `"waiting"` with `when_idle` |
+| `zeron.pin_account { provider, chat, account?, device? }` | run a chat on a saved account of its own, from its next run, while the active account stays as it is; no `account` takes the pin back: a promise of `{ provider, chat, account? }`, or `already` when nothing changes |
+| `zeron.pins { provider?, device? }` | the chats pinned to an account: `{ { provider, account, since, chat? } }` |
+| `zeron.models(harness, { device? })` | a harness's models: `{ { id, label, efforts, options = { { id, label, default, choices } } } }` |
+| `zeron.chat_model(chat)` | a chat's `{ provider, model, effort, options }` |
+| `zeron.set_model { chat, model?, effort?, options? }` | a chat's model, effort or options, for its next turn, on the provider it has |
+| `zeron.set_default_model { harness, model, effort? }` | what a new chat starts with in this window (a window's call only) |
+| `zeron.on(event, fn, opts?)` | `fn(data, event)` for each event below; returns a function that stops it |
 
 `provider` and `harness` are a harness's id (`"claude-code"`, `"codex"`, …); `account` is an account's id from `zeron.accounts` or `zeron.usage`.
 
@@ -463,37 +432,36 @@ A plugin can watch how much of your agents' plans you've used, switch which save
 
 **Switching.** A switch happens at once, chats running or not; pass `when_idle = true` to switch once that provider's chats on that device have finished (within 30 minutes). Switching to the account that's active already is refused (`already`). Each change says which plugin made it: in its event (`by = { plugin, name }`), and in `plugin_status` (`agents.actions`).
 
-**Another device.** Name it per call (`device = id`, a session's or project's `device`): that device decides with what it allowed your plugin there (installed, on, the same version by the same author, and the permission), as a service call does. A service acts on its own device; to act on another, call your service there.
+**Another device.** Name it per call (`device = id`, a session's or project's `device`): that device decides with what it allowed your plugin there (installed, on, the same version by the same author), as a service call does. A service acts on its own device; to act on another, call your service there.
 
 ### Events
 
 They're told as Zeron learns of a change, never by polling: when Settings, the composer's usage ring or a plugin reads accounts, a provider reports usage, a chat's status or config changes, or a catalog is listed. A window hears them while it's open; a service's `zeron.on` hears them with no window open.
 
-| event | data | needs |
-|---|---|---|
-| `usage.changed` | an account's usage, as `zeron.usage` gives it | `usage.read` |
-| `usage.threshold` | `{ provider, account, window, remaining, below, resets_at }`, once as remaining crosses under `opts.below` (percent), again only after it's back over | `usage.read` |
-| `usage.reset` | `{ provider, account, window, next_reset_at }`: a window reset | `usage.read` |
-| `limit.hit` | `{ provider, account?, window? }`, or `{ provider, blocked_turn = true, chat? }` when a turn was stopped by a limit | `usage.read` |
-| `account.switched` | `{ provider, account, from?, by? }` | `accounts.read` |
-| `account.pinned` | `{ provider, account, from?, by?, chat? }`: a chat now runs on `account` | `accounts.read` |
-| `account.unpinned` | `{ provider, account, by?, reason?, chat? }`: a pin was taken back, or (`reason = "removed"`) its account is gone | `accounts.read` |
-| `run.preparing` | `{ provider, chat? }`, asked of a service right before a chat's first run: what its listener returns is the answer. See [Pinning chats](#pinning-chats-to-accounts) | `accounts.pin` |
-| `account.signed_out`, `login.expired` | `{ provider, account?, chat? }` | `accounts.read` |
-| `model.changed` | `{ chat, provider, model, effort, options, by? }`, or `{ default = true, provider, model, effort, by }` | `models.read` |
-| `models.updated` | `{ provider, models }`: a catalog changed | `models.read` |
-| `turn.started` | `{ chat, by? }` (`by`: the plugin whose message set it off) | `sessions.read` |
-| `turn.finished`, `turn.errored` | `{ chat, outcome, by?, reply? }`: `completed`, `errored`, `interrupted` or `limited`; `reply`, its final words (the last 16 KB), with `messages.read` | `sessions.read` |
-| `chat.awaiting_input`, `chat.input_answered` | `{ chat, by? }`: an agent asked a question or needs approval, and was answered | `sessions.read` |
+| event | data |
+|---|---|
+| `usage.changed` | an account's usage, as `zeron.usage` gives it |
+| `usage.threshold` | `{ provider, account, window, remaining, below, resets_at }`, once as remaining crosses under `opts.below` (percent), again only after it's back over |
+| `usage.reset` | `{ provider, account, window, next_reset_at }`: a window reset |
+| `limit.hit` | `{ provider, account?, window? }`, or `{ provider, blocked_turn = true, chat? }` when a turn was stopped by a limit |
+| `account.switched` | `{ provider, account, from?, by? }` |
+| `account.pinned` | `{ provider, account, from?, by?, chat? }`: a chat now runs on `account` |
+| `account.unpinned` | `{ provider, account, by?, reason?, chat? }`: a pin was taken back, or (`reason = "removed"`) its account is gone |
+| `run.preparing` | `{ provider, chat? }`, asked of a service right before a chat's first run: what its listener returns is the answer. See [Pinning chats](#pinning-chats-to-accounts) |
+| `account.signed_out`, `login.expired` | `{ provider, account?, chat? }` |
+| `model.changed` | `{ chat, provider, model, effort, options, by? }`, or `{ default = true, provider, model, effort, by }` |
+| `models.updated` | `{ provider, models }`: a catalog changed |
+| `turn.started` | `{ chat, by? }` (`by`: the plugin whose message set it off) |
+| `turn.finished`, `turn.errored` | `{ chat, outcome, by?, reply? }`: `completed`, `errored`, `interrupted` or `limited`; `reply`, its final words (the last 16 KB) |
+| `chat.awaiting_input`, `chat.input_answered` | `{ chat, by? }`: an agent asked a question or needs approval, and was answered |
 
 - **Narrowing.** `opts.provider`, `opts.account`, `opts.window` and `opts.chat` let only matching events through. A threshold watches the active account unless `opts.account` names one.
 - **A threshold starts from what it sees.** The first reading only learns which side of the line each window is on, so read `zeron.usage()` as you start to act on how things stand now.
-- **Only what you were allowed.** A field your plugin wasn't allowed is left out, never blanked: `email` is there with `accounts.read`, `chat` with `sessions.read`, a turn's `provider` with `models.read`.
 - **A handler can't hold Zeron up.** Events are told after the change, never before it. A listener that fails (or takes past its time) stays on and hears the next event; your row in Settings → Plugins and `plugin_status` (`agents.notices`) say the latest failure and how many in a row.
 - **A loop is stopped.** A plugin told of its own change (`by` is it) that answers with another change, and so on 16 times in a row, has that next change refused (`loop`), and your row says so. A message counts as a change: a turn your message set off is told with your `by`, so sending again on its `turn.finished` is counted. What you heard last decides: answering anyone else's change starts the count over. How often you change things never counts, only your changes setting off your own.
 
 ```lua
--- service.luau ("service", "usage.read", "accounts.read", "accounts.switch")
+-- service.luau
 zeron.on("usage.threshold", function(e)
 	for _, a in zeron.accounts({ provider = e.provider }):await() do
 		if not a.active and a.switchable then
@@ -517,7 +485,7 @@ Switching moves everything on the device to another account at once. Pinning mov
 - **Attributed and stopped like a switch.** Each pin is recorded as the plugin's (`by`, `plugin_status`), and the loop guard counts it.
 
 ```lua
--- service.luau ("service", "accounts.read", "accounts.pin", "sessions.read")
+-- service.luau
 zeron.on("run.preparing", function(e)
 	for _, a in zeron.accounts({ provider = e.provider }):await() do
 		if a.pinnable and not a.signed_out then
@@ -532,22 +500,22 @@ end, { provider = "claude-code" })
 
 ## Sending messages
 
-With `messages.send`, a plugin talks to your agents as you do: it sends a chat a message, starts a chat, and answers a chat's question or approval. The same calls work in a window and in `service.luau`, and each goes the way the composer's would, so a chat behaves exactly as if you'd sent it: queued behind a running turn, steering it, or a turn of its own, wherever the chat runs (its host may be another of your devices).
+A plugin talks to your agents as you do: it sends a chat a message, starts a chat, and answers a chat's question or approval. The same calls work in a window and in `service.luau`, and each goes the way the composer's would, so a chat behaves exactly as if you'd sent it: queued behind a running turn, steering it, or a turn of its own, wherever the chat runs (its host may be another of your devices).
 
 | call | what | needs |
 |---|---|---|
-| `zeron.send_message { chat, text, attachments?, mode? }` | a message into `chat`: a turn of its own when nothing runs; while a turn runs, queued for its end (`mode = "queue"`, the default) or steering it (`"steer"`). A promise of `{ status = "sent", chat, delivery = "run" \| "queue" \| "steer", id }` | `messages.send`; `attachments` (files' paths on the chat's device) also `files.read` |
-| `zeron.new_chat { prompt, device?, project?, harness?, model?, effort?, cwd? }` | a new chat, sent `prompt` as its first message: on `device` or in `project` (a project's id), with `harness` (else this device's default) and `model` and `effort` from its catalog. A promise of `{ status, chat, id }`: `chat` is the new chat's id | `messages.send` |
-| `zeron.answer { chat, answers, request? }` | the question (or approval) `chat` waits on, answered as you would: `answers = { [question] = label }` (or `{ labels }`, or a list of `{ question, labels }`); `request` names one, else the latest. A promise of `{ status = "answered", chat, request }` | `messages.send` |
+| `zeron.send_message { chat, text, attachments?, mode? }` | a message into `chat`: a turn of its own when nothing runs; while a turn runs, queued for its end (`mode = "queue"`, the default) or steering it (`"steer"`). A promise of `{ status = "sent", chat, delivery = "run" \| "queue" \| "steer", id }` | `files` for `attachments` (files' paths on the chat's device) |
+| `zeron.new_chat { prompt, device?, project?, harness?, model?, effort?, cwd? }` | a new chat, sent `prompt` as its first message: on `device` or in `project` (a project's id), with `harness` (else this device's default) and `model` and `effort` from its catalog. A promise of `{ status, chat, id }`: `chat` is the new chat's id | |
+| `zeron.answer { chat, answers, request? }` | the question (or approval) `chat` waits on, answered as you would: `answers = { [question] = label }` (or `{ labels }`, or a list of `{ question, labels }`); `request` names one, else the latest. A promise of `{ status = "answered", chat, request }` | |
 
-- **What it sends is yours.** Your agents read it as your message, and do what it says, so `messages.send` is always asked, even for your own plugins, and the consent sheet says so plainly.
+- **What it sends is yours.** Your agents read it as your message, and do what it says. It asks no permission: the plugin only has to be on (on another device, installed and on there, in the same version by the same author).
 - **Who sent it is kept.** Each message a plugin sends is recorded as its (`{ plugin, name }`) beside the chat's transcript, synced with the chat, and in `plugin_status` (`agents.actions`). The transcript shows it as any message.
 - **Its turns say so.** The turn your message sets off (or, queued, the next one) is told with your `by`: `turn.started`, `chat.awaiting_input`, `turn.finished`, `turn.errored`.
 - **A loop is stopped**, as with switches: sending on your own message's `turn.finished`, 16 times in a row, has the next send refused (`loop`), and your row in Settings → Plugins says so. A send on something else (your own turn ending, say) starts the count over. How often you send never counts.
-- **Refusals.** `not_allowed` (the permission, or `files.read` for files), `not_found` (no such chat, model, effort or question waiting), `bad_call` (no text; `"steer"` while a chat waits for an answer: answer it, or queue), `loop`.
+- **Refusals.** `not_allowed` (the plugin isn't on there, or `files` for attachments), `not_found` (no such chat, model, effort or question waiting), `bad_call` (no text; `"steer"` while a chat waits for an answer: answer it, or queue), `loop`.
 
 ```lua
--- service.luau ("service", "sessions.read", "messages.read", "messages.send")
+-- service.luau
 zeron.on("turn.finished", function(e)
 	if e.outcome == "completed" and e.reply and string.find(e.reply, "%[continue%]%s*$") then
 		zeron.send_message({ chat = e.chat, text = "continue" }):await()
@@ -636,10 +604,10 @@ zeron.toast(zeron.s("timer.done"))
 
 ## The loop
 
-1. **`create_plugin { id, name, description, permissions }`** makes the folder and signs it as yours. Its reply gives the folder, its files and a link to this guide.
-2. **Edit `init.luau`** (and the manifest, for permissions). Zeron re-signs and reloads it on every save. If the manifest asks for something new, the person allows it in Zeron.
+1. **`create_plugin { id, name, description, permissions }`** makes the folder and signs it as yours. One that asks for nothing is on at once; one that asks for any of the three waits for the person, once. Its reply gives the folder, its files and a link to this guide.
+2. **Edit `init.luau`** (and the manifest, for permissions). Zeron re-signs and reloads it on every save, and an edit asks nothing. Only when the manifest asks for one of the three it wasn't allowed does the person allow it in Zeron.
 3. **`plugin_status { id, snapshot = true }`** answers without a person:
-   - its status (on, off, pending review, tampered, broken, and why) and what it was allowed;
+   - its status (on, off, pending, broken, and why) and what it was allowed;
    - each place it made: its selector, how many elements it matched and their boxes;
    - what its Settings row says (a need its place doesn't give, places this template lacks, an error);
    - with `snapshot`, a PNG of the window around its nodes. Read the file at `snapshot`.
@@ -655,14 +623,14 @@ A plugin travels as its folder, signed. The person installs it with Settings →
   - a link to a `.zeron-plugin` file;
   - a GitHub release (`…/releases/latest`, `…/releases/tag/<tag>`), from its `.zeron-plugin` asset;
   - a git repository: `owner/repo`, its GitHub page, `…/tree/<branch>/<folder>`, or any https git URL.
-- **`update_plugin { id? }`** only checks. It looks where a plugin installed from someone else came from (its file, link, release or repository) and reports any newer version: its version and the permissions it adds or removes (`added`, `removed`). Without `id`, it checks every one. It never installs anything: the person installs an update in Zeron, with Update on the plugin in Settings → Plugins. Tell them what you found. (`check = true` is still accepted and changes nothing.)
+- **`update_plugin { id? }`** only checks. It looks where a plugin installed from someone else came from (its file, link, release or repository) and reports any newer version: its version and which of `internet`, `files` and `programs` it adds or removes (`added`, `removed`). Without `id`, it checks every one. It never installs anything: the person installs an update in Zeron, with Update on the plugin in Settings → Plugins. Tell them what you found. (`check = true` is still accepted and changes nothing.)
 
 Zeron checks the signature over every file before anything is written, so an unsigned or changed plugin is refused.
 
 When installing or updating fails, the error reads `"<reason>: <words>"`, for example `rate_limited: GitHub is turning away requests…`. The reason is a stable word (`git_missing`, `repo_unreadable`, `rate_limited`, `release_not_found`, `no_package`, `download_failed`, `tampered`, `other_signer`, `not_newer`, …); Zeron's window says each one in the person's language. `rate_limited` means GitHub answered 403 or 429: wait, or sign in with `gh auth login` (Zeron looks up releases as you when `gh` is signed in, or `GITHUB_TOKEN`/`GH_TOKEN` is set). `git_missing` means installing from a repository needs git on that device; a release or a `.zeron-plugin` file doesn't.
-- **Signed with this device's key, installed from Zeron's window:** what it does inside its sandbox is allowed at once. Anything outside it (`commands`, `native`, `service`, `devices`, `ui.replace`, `accounts.switch`, `models.set`, `messages.send`) waits for the person. Installed by an agent, it waits.
-- **Signed by anyone else:** it waits until the person allows it in Zeron. The reply says `waiting`; you can't allow it for them.
-- **An update:** it must be signed by the same key as the installed version, or by another live key of the same account (the author on a new machine; an old key revoked still counts as theirs). One signed by a new key installs but waits for the person to allow it again. One that asks for a new permission still installs, but waits for the person to allow just that.
+- **Signed with this device's key, installed from Zeron's window:** `internet` and `files` are allowed at once; `programs` waits for the person. Installed by an agent, it waits. If this device's signing key is revoked, your own plugins that run programs wait to be allowed that again.
+- **Signed by anyone else:** it waits until the person allows it in Zeron, once, even if it asks for nothing. The reply says `waiting`; you can't allow it for them.
+- **An update:** it must be signed by the same key as the installed version, or by another live key of the same account (the author on a new machine; an old key revoked still counts as theirs). One signed by a new key installs and keeps what was allowed. One that asks for a new one of the three still installs, but waits for the person to allow just that.
 - **Removing a plugin** (Settings) takes away its folder, what it stored, its pages and its placements.
 
 ### Making a package
@@ -685,7 +653,6 @@ Zeron says who made a plugin from its signature, never from its manifest. Each d
 | Made on one of your devices | signed with your account's key from another of your devices. It's still asked, like anyone's |
 | by @username, Made by @username | signed with a key registered to the account that holds that username, and not revoked |
 | Unverified, Unknown author | Zeron can't confirm who made it: it's unsigned, its key was never registered or was revoked, its author has no username yet, or Zeron couldn't check (offline, signed out). The sheet says which, and where it came from |
-| Changed since you allowed it | its files changed after you allowed it, in a way its author's signature doesn't vouch for (edited on disk, or an unverified plugin replaced). It doesn't run, and it can't be allowed as it is: its sheet offers Remove, or Reinstall (fetched again from where it came from, then asked again) |
 
 **Claiming a username.** Your plugins read as "by @username" to others only once your account has a username. You claim it once, in Zeron's setup right after you sign in: 3 to 20 letters, digits, `_` or `-`, starting with a letter or digit, kept lowercase. It can't be changed afterwards, and names that look like Zeron's, its staff's or a brand's are reserved. Until you have one, your plugins show as Unverified to everyone else.
 
@@ -693,8 +660,9 @@ A plugin you wrote that shows as Unverified here (one you copied in unsigned, sa
 
 ## Trust model
 
-- A plugin you install is trusted inside Zeron's window: it runs in a VM of its own, and can read and change any part of the interface, as Zeron's own code can. What reaches past the window (the network, your files, programs) is what its permissions allow.
-- What you grant, it has. A plugin with `commands`, `native` or `service` runs programs as you, so it can do anything you can. Grant those only to a plugin you trust.
+- A plugin you install is trusted inside Zeron's window: it runs in a VM of its own, and can read any state there and change anything in it, as Zeron's own code can, with no permission.
+- Only three things reach past the window, and only those are permissions: `internet`, `files` and `programs`. What you allow, it has.
+- A plugin with `programs` runs programs as you, so it can do anything you can. Allow it only for a plugin you trust.
 - Only you allow a plugin, in Zeron's window. An agent can make and install plugins, but never allow one for you.
 - Code already running as you on your computer (for example an agent with a shell) is trusted the same as you. Zeron doesn't try to confine it.
 
@@ -703,8 +671,7 @@ A plugin you wrote that shows as Unverified here (one you copied in unsigned, sa
 ### A badge on each sidebar row
 
 ```json
-{ "id": "row-branch", "name": "Row branch", "version": "1.0.0", "entry": "init.luau",
-  "permissions": ["ui.add", "sessions.read"] }
+{ "id": "row-branch", "name": "Row branch", "version": "1.0.0", "entry": "init.luau" }
 ```
 
 ```lua
@@ -728,8 +695,7 @@ zeron.place {
 ### A widget in a chat's header
 
 ```json
-{ "id": "focus-timer", "name": "Focus timer", "version": "1.0.0", "entry": "init.luau",
-  "permissions": ["ui.add"] }
+{ "id": "focus-timer", "name": "Focus timer", "version": "1.0.0", "entry": "init.luau" }
 ```
 
 ```lua
@@ -763,7 +729,7 @@ Replies' fenced blocks are `.md-code.lang-<language>`, and each provides `code`.
 
 ```json
 { "id": "mermaid-view", "name": "Mermaid diagrams", "version": "1.0.0", "entry": "init.luau",
-  "permissions": ["ui.change"], "ui": { "change": [".md-code.lang-mermaid"] } }
+  "ui": { "change": [".md-code.lang-mermaid"] } }
 ```
 
 ```lua
@@ -807,14 +773,14 @@ end)
 ```
 
 - **Use them before drawing your own.** Text (`@ds/text`), buttons and icon buttons, fields, selects, tabs, badges, callouts, empty states, settings cards and rows, markdown, comments and threads (`@ds/comment`, `@ds/inline_block`), and the git pieces (`@ds/git`, `@ds/git_changes`). They hold the theme's spacing, corners, focus rings and motion, which is what makes a plugin look like part of Zeron rather than beside it. `ui/ds/*.luau` is their source, each with its usage at the top, and the gallery (`zeron-zgx gallery`) shows each one.
-- **In your plugin's own VM.** The modules load in your sandbox, with state of their own; nothing is shared with Zeron's copy or another plugin's. They lend no authority: what they do is limited by your permissions, as your own code is. Set a markdown link's destination with `require("@ds/links").opener = function(url) zeron.open_url(url) return true end` (`links.open`).
+- **In your plugin's own VM.** The modules load in your sandbox, with state of their own; nothing is shared with Zeron's copy or another plugin's. They lend no authority: what they do is limited by your permissions, as your own code is. Set a markdown link's destination with `require("@ds/links").opener = function(url) zeron.open_url(url) return true end`.
 - **Require a module, not `@ds` itself.** `@ds` loads every component Zeron has; `@ds/button` loads one.
 - **A tab or a page fills its room.** What `zeron.tab` and `zeron.page` build is given the room the panel or page has: `h_full` on it, then scroll inside (`ui.scroll`) or keep to the height and scroll in parts.
 
-- **Faces take a picture from anywhere you can reach.** A person (`{ id, name, src }`) shows `src` over their gradient, which shows until it arrives or if it never does; `src` may be a remote address with `network`.
+- **Faces take a picture from anywhere you can reach.** A person (`{ id, name, src }`) shows `src` over their gradient, which shows until it arrives or if it never does; `src` may be a remote address with `internet`.
 - **The lightbox works in a plugin.** Put one `require("@ds/lightbox").Host()` in what you build (a tab's, a page's); a markdown picture then opens whole over the window on a click, as a chat's does. (Zeron tells your plugin the window's size for it, as `ui.shared("zeron.window")`, since `ui.window` isn't a plugin's.)
 
-Zeron's GitHub plugin (`plugins-builtin/github`) is built this way throughout, with nothing of Zeron's made for it: its pull request viewer and board are the gallery's review design on `@ds/git`, its sidebar badge is `@ds/badge`'s, people's faces are their GitHub pictures (loaded with `network`), and everything it knows comes from GitHub through `gh` (`commands`), kept in its database. Its words are in `locales/en.json` (`zeron.t`, `zeron.s`), so it follows the language like the rest of Zeron.
+Zeron's GitHub plugin (`plugins-builtin/github`) is built this way throughout, with nothing of Zeron's made for it: its pull request viewer and board are the gallery's review design on `@ds/git`, its sidebar badge is `@ds/badge`'s, people's faces are their GitHub pictures (loaded with `internet`), and everything it knows comes from GitHub through `gh` (`programs`), kept in its database. It asks for `internet` and `programs`. Its words are in `locales/en.json` (`zeron.t`, `zeron.s`), so it follows the language like the rest of Zeron.
 
 ## Style
 

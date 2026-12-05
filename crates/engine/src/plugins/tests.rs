@@ -495,7 +495,7 @@ async fn plugins_list_is_sorted_and_reports_broken() {
     write_plugin(
         f.plugins.plugins_dir(),
         "bad",
-        serde_json::json!({ "name": "Gamma", "mcp": { "command": "./x" } }),
+        serde_json::json!({ "name": "Gamma", "permissions": ["root"] }),
         None,
     );
     std::fs::create_dir_all(f.plugins.plugins_dir().join("app")).unwrap();
@@ -531,7 +531,7 @@ async fn plugins_list_is_sorted_and_reports_broken() {
             .clone()
     };
     assert_eq!(by_id("bad")["status"], "broken");
-    assert!(by_id("bad")["error"].as_str().unwrap().contains("native"));
+    assert!(by_id("bad")["error"].as_str().unwrap().contains("\"root\""));
     assert_eq!(by_id("app")["error"], "Zeron already uses that name");
     #[cfg(unix)]
     assert_eq!(by_id("linky")["error"], files::LINK_ERROR);
@@ -761,6 +761,7 @@ async fn plugins_deliver_checks_on_the_receiving_side() {
         .unwrap();
     assert_eq!(r["outcome"], "not_installed");
     write_plugin(f.plugins.plugins_dir(), "chat", serde_json::json!({ "permissions": ["internet"] }), None);
+    f.plugins.rescan().await;
     let r = call(&f.plugins, methods::PLUGIN_DELIVER, deliver("chat", None))
         .await
         .unwrap();
@@ -1192,7 +1193,7 @@ async fn plugins_an_unknown_authors_update_keeps_consent_by_key() {
     std::fs::create_dir_all(&storage).unwrap();
     std::fs::write(storage.join("zed.json"), "{\"kept\":1}").unwrap();
     let again = call(&f.plugins, methods::INSTALL_PLUGIN, serde_json::json!({ "reinstall": "zed" })).await.unwrap();
-    assert_eq!((again["plugin"]["status"].as_str(), again["plugin"]["version"].as_str()), (Some("on"), Some("3")), "{again}");
+    assert_eq!((again["plugin"]["status"].as_str(), again["plugin"]["version"].as_str()), (Some("pending"), Some("3")), "a reinstall asks afresh: {again}");
     assert_eq!(std::fs::read_to_string(f.plugins.plugins_dir().join("zed/init.luau")).unwrap(), "return 3");
     assert!(storage.join("zed.json").exists(), "what it stored stays");
     let incoming = f.plugins.plugins_dir().join(install::INCOMING_DIR);

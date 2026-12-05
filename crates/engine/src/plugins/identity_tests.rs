@@ -202,7 +202,6 @@ async fn r3_an_edit_to_your_own_plugin_waits_only_when_it_asks_for_more() {
     let grown = item(&f.plugins, "mine").await;
     assert_eq!(grown["status"], "pending", "{grown}");
     assert_eq!(grown["ask"], serde_json::json!(["programs"]));
-    assert_eq!(grown["digest_diff"]["permissions_added"], serde_json::json!(["programs"]));
 }
 
 #[tokio::test]
