@@ -1591,7 +1591,7 @@ impl Bridge {
                     i.json["problem"] = Json::String(words.clone());
                 }
                 if i.status() == "on" {
-                    let mine: Vec<&zgx_script::ContributionReport> = contributions.iter().filter(|c| c.plugin == i.id()).collect();
+                    let mine: Vec<&zgx_script::ContributionReport> = contributions.iter().filter(|c| c.script == i.id()).collect();
                     let nowhere: std::collections::BTreeSet<String> = mine
                         .iter()
                         .filter(|c| c.matches == 0 && c.error.is_none() && !ids.is_empty())
@@ -1623,8 +1623,8 @@ impl Bridge {
             .collect();
         let mut page = page_value(self.state.get(), self.dirs.borrow().as_ref(), &items, &[]);
         if let Value::Map(fields) = &page {
-            let mut fields: Vec<(std::rc::Rc<str>, Value)> = fields.to_vec();
-            fields.push(("replaced".into(), vlist(self.replaced())));
+            let mut fields: Vec<zgx_script::Field> = fields.to_vec();
+            fields.push(("replaced", vlist(self.replaced())).into());
             page = Value::record(fields);
         }
         self.page.set(page);
@@ -2586,7 +2586,7 @@ impl Bridge {
             .host
             .contributions()
             .into_iter()
-            .filter(|c| c.plugin == plugin)
+            .filter(|c| c.script == plugin)
             .map(|c| json!({ "at": c.target, "how": c.place, "matches": c.matches, "error": c.error }))
             .collect();
         out["contributions"] = json!(contributions);

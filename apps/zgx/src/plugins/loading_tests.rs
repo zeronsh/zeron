@@ -661,7 +661,6 @@ impl Live {
         let app = TestApp::new(move |runtime| {
             let host = ScriptHost::new(runtime, &entry);
             expose_surface(&host);
-            host.expose_shared("n", None);
             host.set_scripts(plugins);
             host.on_error(move |m| log.borrow_mut().push((false, m.to_string())));
             host

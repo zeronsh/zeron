@@ -75,7 +75,7 @@ impl Bar {
             menus.add(at, command);
         }
         let find = |id: &str| commands.iter().position(|c| c.id == id);
-        for d in dropped.iter().filter(|d| !d.plugin.is_empty()) {
+        for d in dropped.iter().filter(|d| !d.script.is_empty()) {
             let why = match d.holder.split_once('/') {
                 _ if d.holder.is_empty() => Why::NoModifier,
                 Some((plugin, _)) => Why::Plugins(plugin.to_string()),
@@ -83,7 +83,7 @@ impl Bar {
             };
             let at = find(&d.command).unwrap_or(usize::MAX);
             let title = commands.get(at).map(|c| c.title.clone()).unwrap_or_default();
-            menus.dropped.push((at, Dropped { plugin: d.plugin.clone(), key: d.key.clone(), title, why }));
+            menus.dropped.push((at, Dropped { plugin: d.script.clone(), key: d.key.clone(), title, why }));
         }
         let mut reserved: Vec<MenuAccelerator> = reserved
             .iter()

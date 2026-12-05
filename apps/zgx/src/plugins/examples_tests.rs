@@ -3298,7 +3298,7 @@ fn big_diff(n: usize) -> String {
 fn a_large_diff_loads_within_a_plugin_s_memory() {
     let mut w = git_world();
     w["diff"]["text"] = json!(big_diff(8000));
-    let limits = zgx_script::Limits { load: std::time::Duration::from_secs(30), call: std::time::Duration::from_secs(30), ..Default::default() };
+    let limits = zgx_script::Limits { load: Some(std::time::Duration::from_secs(30)), call: Some(std::time::Duration::from_secs(30)), ..Default::default() };
     let (mut app, _heard, _) = git_tab_within(w, None, limits);
     assert!(app.wait_until(|app| app.find("#git-diff").is_some()), "{}", app.tree());
     for _ in 0..40 {
