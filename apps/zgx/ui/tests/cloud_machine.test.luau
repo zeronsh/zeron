@@ -599,6 +599,9 @@ end
 local function on_cloud(case: string, open: boolean?): any
 	local app = mount("chat_fixture.luau")
 	app:resize(960, 760)
+	-- Each case starts folded: the tray a chat had open is kept for it, past a mount.
+	app:set_state("chat_tray_by_chat", {})
+	app:set_state("chat_tray", nil)
 	app:command("go_s2")
 	app:frames(30)
 	app:command("cloud_stub.offer")

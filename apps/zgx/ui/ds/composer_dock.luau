@@ -84,6 +84,9 @@ export type Props = {
 	on_open_task: ((id: string) -> ())?,
 	on_answer_task: ((task: string, answer: string) -> ())?,
 	open: State<Tray?>?,
+	last: State<Tray?>?,
+	-- What the trays belong to (a chat): a tray open in one isn't taken as shown in the next.
+	scope: (() -> any)?,
 	narrow: (() -> boolean)?,
 	alerts: State<{ Alert }>?,
 	on_alert_action: ((id: string) -> ())?,
@@ -98,6 +101,8 @@ local function n(token: string, fallback: number): number
 end
 
 local FOLD_MS = 240
+-- How long a tray set open waits for its rows to come before it folds.
+local SETTLE_MS = 4000
 local FOLD: TweenOptions = { duration = FOLD_MS, ease = "out(3)" }
 local PLAN_FOLD_PAST, PLAN_FOLD_TO = 6, 3
 
@@ -222,7 +227,7 @@ local PILL_PAIR_GAP = 8
 M.PILL_PAIR_GAP = PILL_PAIR_GAP
 M.PILL_H, M.PILL_GAP = PILL_H, 6
 
-local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: number }, narrow: () -> boolean, aside: (() -> number?)?, on_pill_width: ((w: number?) -> ())?): (Node, Node)
+local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: number }, narrow: () -> boolean, aside: (() -> number?)?, on_pill_width: ((w: number?) -> ())?, kept_last: State<Tray?>?): (Node, Node)
 	local inset, tab_h, gap = geometry.inset, geometry.tab, geometry.tab_gap
 	local function present(): { Tab }
 		local out: { Tab } = {}
@@ -239,10 +244,10 @@ local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: num
 	local function many(): boolean
 		return #present() > 1
 	end
-	local last = ui.use_state(nil :: Tray?)
+	local last: State<Tray?> = kept_last or ui.use_state(nil :: Tray?)
 	ui.effect(function()
 		local o = open:get()
-		if o then
+		if o and last:peek() ~= o then
 			last:set(o)
 		end
 	end)
@@ -257,7 +262,16 @@ local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: num
 		return if list[1] then list[1].id else nil
 	end
 	local function is_open(): boolean
-		return open:get() ~= nil and any()
+		local o = open:get()
+		if o == nil then
+			return false
+		end
+		for _, t in present() do
+			if t.id == o then
+				return true
+			end
+		end
+		return false
 	end
 	local laid = ui.use_state(is_open())
 	local leaving: (() -> ())? = nil
@@ -1504,16 +1518,40 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 		end
 		return true
 	end
+	local function shows(now: Tray): boolean
+		if now == "queue" then
+			return has_queue()
+		elseif now == "todos" then
+			return has_todos() and not (all_done() and not live())
+		elseif now == "tasks" or now == "agents" then
+			return has(now)
+		elseif now == "alerts" then
+			return props.alerts ~= nil and loud_in(props.alerts:get())
+		end
+		return true
+	end
+	-- A tray folds once what it shows is gone. One set open before its rows have come (a chat's
+	-- remembered tray, as the chat opens) waits a moment for them before it folds.
+	local scope_seen: any = nil
+	local shown: Tray? = nil
 	ui.effect(function()
 		local now = open:get()
-		if now == "queue" and not has_queue() then
+		local scope = if props.scope then props.scope() else nil
+		if scope ~= scope_seen then
+			scope_seen, shown = scope, nil
+		end
+		if now == nil then
+			shown = nil
+		elseif shows(now) then
+			shown = now
+		elseif shown == now then
 			open:set(nil)
-		elseif now == "todos" and (not has_todos() or (all_done() and not live())) then
-			open:set(nil)
-		elseif (now == "tasks" or now == "agents") and not has(now) then
-			open:set(nil)
-		elseif now == "alerts" and (props.alerts == nil or not loud_in(props.alerts:get())) then
-			open:set(nil)
+		else
+			ui.after(SETTLE_MS, function()
+				if open:peek() == now and scope_seen == scope and shown ~= now and not shows(now) then
+					open:set(nil)
+				end
+			end)
 		end
 	end)
 
@@ -1989,7 +2027,7 @@ end
 
 function M.parts(props: Props): (Node, Node)
 	local tabs, open, geometry, narrow = build(props)
-	return deck(tabs, open, geometry, narrow, props.aside, props.on_pill_width)
+	return deck(tabs, open, geometry, narrow, props.aside, props.on_pill_width, props.last)
 end
 
 M.Dock = ui.component(function(props: Props): Node
