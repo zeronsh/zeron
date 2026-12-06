@@ -2174,6 +2174,7 @@ impl View {
                     open.waiting = item["items"].as_array().cloned().unwrap_or_default();
                 }
                 view.publish_session();
+                view.publish_messages();
             }
         });
         if let Some(open) = self.open.borrow_mut().as_mut() {

@@ -102,6 +102,36 @@ impl Drop for VoiceCall {
     }
 }
 
+struct TurnState {
+    generation: u64,
+    active: bool,
+    stop_requested_gen: Option<u64>,
+    redeliver_on_stop_gen: Option<u64>,
+}
+
+impl TurnState {
+    fn new(idle: bool) -> Self {
+        Self {
+            generation: if idle { 0 } else { 1 },
+            active: !idle,
+            stop_requested_gen: None,
+            redeliver_on_stop_gen: None,
+        }
+    }
+
+    fn assign_steer_generation(&mut self, preserve_post_stop: bool) -> u64 {
+        if !self.active {
+            self.generation += 1;
+            self.active = true;
+            self.generation
+        } else if preserve_post_stop && self.stop_requested_gen == Some(self.generation) {
+            self.generation + 1
+        } else {
+            self.generation
+        }
+    }
+}
+
 struct RunHandle {
     voice: Option<zeron_harness::codex::realtime::RealtimeHandle>,
     voice_active: Arc<VoiceActivity>,
@@ -114,7 +144,7 @@ struct RunHandle {
     stops_turn_in_place: bool,
     steer_stops_tool: bool,
     open_tools: Arc<std::sync::atomic::AtomicUsize>,
-    redeliver_on_stop: Arc<std::sync::atomic::AtomicBool>,
+    turn_state: Arc<Mutex<TurnState>>,
     redeliver: Arc<Mutex<Vec<RoutedSteer>>>,
     started: Arc<std::sync::atomic::AtomicBool>,
     cancel: watch::Sender<bool>,
@@ -234,6 +264,7 @@ struct RoutedSteer {
     fork_history: bool,
     after_stop: bool,
     request: Option<Box<RunRequest>>,
+    turn_gen: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1271,6 +1302,8 @@ impl SessionsEngine {
                 h.steerable && !h.retiring.load(std::sync::atomic::Ordering::Acquire),
                 h.runtime_config.route(harness_id, &request),
                 h.steer_tx.clone(),
+                h.turn.clone(),
+                h.turn_state.clone(),
                 h.routed_steers.clone(),
                 h.fork_history_sent.clone(),
                 h.retiring.clone(),
@@ -1290,6 +1323,8 @@ impl SessionsEngine {
             steerable,
             route,
             steer_tx,
+            turn,
+            turn_state,
             ledger,
             history_sent,
             retiring,
@@ -1347,20 +1382,31 @@ impl SessionsEngine {
                     config: reconfigure.then(|| Box::new(request.clone())),
                 };
                 if let Ok(permit) = steer_tx.reserve().await {
-                    self.inner
-                        .registry
-                        .while_update_clear(harness_id, || {
-                            let mut pending = lock(&ledger);
-                            pending.push_back(RoutedSteer {
-                                prompt: request.prompt.clone(),
-                                message_id: user_id.clone(),
-                                fork_history: bootstrap.is_some(),
-                                after_stop: retiring.load(std::sync::atomic::Ordering::Acquire),
-                                request: Some(Box::new(request.clone())),
-                            });
-                            permit.send(message);
-                        })
-                        .is_some()
+                    let handle = self.doc_handle(chat_id)?;
+                    match self.inner.registry.while_update_clear(harness_id, || {
+                        handle.write_user_message(&user_id, &request.prompt, now_ms())?;
+                        let mut st = lock(&turn_state);
+                        let mut pending = lock(&ledger);
+                        let scoped = turn.generation_scoped_stop();
+                        let turn_gen = st.assign_steer_generation(scoped);
+                        if scoped {
+                            turn.record_steer_gen(&user_id, turn_gen);
+                        }
+                        pending.push_back(RoutedSteer {
+                            prompt: request.prompt.clone(),
+                            message_id: user_id.clone(),
+                            fork_history: bootstrap.is_some(),
+                            after_stop: retiring.load(std::sync::atomic::Ordering::Acquire),
+                            request: Some(Box::new(request.clone())),
+                            turn_gen,
+                        });
+                        permit.send(message);
+                        Ok::<(), EngineError>(())
+                    }) {
+                        Some(Ok(())) => true,
+                        Some(Err(err)) => return Err(err),
+                        None => false,
+                    }
                 } else {
                     false
                 }
@@ -1377,8 +1423,6 @@ impl SessionsEngine {
                     }
                     lock(&self.inner.last_requests).insert(chat_id.to_string(), request.clone());
                 }
-                let handle = self.doc_handle(chat_id)?;
-                handle.write_user_message(&user_id, &request.prompt, now_ms())?;
                 self.note_turn_start(chat_id, &request.cwd);
                 if self.is_live(chat_id, &run_id) {
                     if bootstrap.is_some() {
@@ -1571,7 +1615,7 @@ impl SessionsEngine {
                     && harness.stops_turn_in_place()
                     && harness.steer_stops_tool(),
                 open_tools: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                redeliver_on_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                turn_state: Arc::new(Mutex::new(TurnState::new(idle))),
                 redeliver: Arc::new(Mutex::new(Vec::new())),
                 turn: turn.clone(),
                 started: started.clone(),
@@ -1887,12 +1931,16 @@ impl SessionsEngine {
                     h.run_id.clone(),
                     h.runtime_config.harness_id,
                     h.steer_tx.clone(),
+                    h.turn.clone(),
+                    h.turn_state.clone(),
                     h.routed_steers.clone(),
                     h.fork_history_sent.clone(),
                     h.retiring.clone(),
                 )
             });
-        let Some((run_id, harness_id, steer_tx, ledger, history_sent, retiring)) = target else {
+        let Some((run_id, harness_id, steer_tx, turn, turn_state, ledger, history_sent, retiring)) =
+            target
+        else {
             return Ok(SteerOutcome::NotSteerable);
         };
         zeron_proto::invocation::validate_harness_invocations(prompt, harness_id)
@@ -1918,22 +1966,31 @@ impl SessionsEngine {
         let Ok(permit) = steer_tx.reserve().await else {
             return Ok(SteerOutcome::NotSteerable);
         };
-        let accepted = self.inner.registry.while_update_clear(harness_id, || {
+        let handle = self.doc_handle(chat_id)?;
+        match self.inner.registry.while_update_clear(harness_id, || {
+            handle.write_user_message(&user_id, prompt, issued_at.min(now_ms()))?;
+            let mut st = lock(&turn_state);
             let mut pending = lock(&ledger);
+            let scoped = turn.generation_scoped_stop();
+            let turn_gen = st.assign_steer_generation(scoped);
+            if scoped {
+                turn.record_steer_gen(&user_id, turn_gen);
+            }
             pending.push_back(RoutedSteer {
                 prompt: prompt.to_string(),
                 message_id: user_id.clone(),
                 fork_history: bootstrap.is_some(),
                 after_stop: retiring.load(std::sync::atomic::Ordering::Acquire),
                 request: sent_with,
+                turn_gen,
             });
             permit.send(message);
-        });
-        if accepted.is_none() {
-            return Ok(SteerOutcome::DeferredByUpdate);
+            Ok::<(), EngineError>(())
+        }) {
+            None => return Ok(SteerOutcome::DeferredByUpdate),
+            Some(Err(err)) => return Err(err),
+            Some(Ok(())) => {}
         }
-        let handle = self.doc_handle(chat_id)?;
-        handle.write_user_message(&user_id, prompt, issued_at.min(now_ms()))?;
         if let Some(request) = self.last_request(chat_id) {
             self.note_turn_start(chat_id, &request.cwd);
         }
@@ -2015,40 +2072,53 @@ impl SessionsEngine {
     }
 
     async fn stop_turn_keeping_runtime(&self, chat_id: &str) -> bool {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        use std::sync::atomic::Ordering::Acquire;
         const STOP_SETTLE: std::time::Duration = std::time::Duration::from_secs(15);
-        let target = lock(&self.inner.runs)
-            .get(chat_id)
-            .filter(|h| {
-                h.stops_turn_in_place && h.started.load(Acquire) && !h.retiring.load(Acquire)
-            })
-            .map(|h| {
-                (
-                    h.run_id.clone(),
-                    h.turn.clone(),
-                    h.redeliver_on_stop.clone(),
-                )
-            });
-        let Some((run_id, turn, redeliver_on_stop)) = target else {
+        let target = {
+            let runs = lock(&self.inner.runs);
+            runs.get(chat_id)
+                .filter(|h| {
+                    h.stops_turn_in_place && h.started.load(Acquire) && !h.retiring.load(Acquire)
+                })
+                .and_then(|h| {
+                    let mut st = lock(&h.turn_state);
+                    if !st.active {
+                        return None;
+                    }
+                    let target_gen = st.generation;
+                    st.redeliver_on_stop_gen = Some(target_gen);
+                    h.turn.stop_turn_for(target_gen);
+                    Some((
+                        h.run_id.clone(),
+                        h.turn_state.clone(),
+                        target_gen,
+                    ))
+                })
+        };
+        let Some((run_id, turn_state, target_gen)) = target else {
             return false;
         };
-        if !self.turn_in_flight(chat_id) {
-            return false;
-        }
         self.note_user_stop(chat_id);
-        redeliver_on_stop.store(true, Release);
-        turn.stop_turn();
         let deadline = tokio::time::Instant::now() + STOP_SETTLE;
         while tokio::time::Instant::now() < deadline {
             if !self.is_live(chat_id, &run_id) {
                 return false;
             }
-            if !self.turn_in_flight(chat_id) {
+            let settled = {
+                let st = lock(&turn_state);
+                !st.active || st.generation != target_gen
+            };
+            if settled {
                 return true;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        redeliver_on_stop.swap(false, AcqRel);
+        {
+            let mut st = lock(&turn_state);
+            if st.redeliver_on_stop_gen == Some(target_gen) {
+                st.redeliver_on_stop_gen = None;
+            }
+        }
         tracing::warn!(chat = %chat_id, "a steer's turn stop did not settle; it waits for the turn");
         false
     }
@@ -2086,27 +2156,68 @@ impl SessionsEngine {
 
     pub async fn stop_turn(&self, chat_id: &str) -> Result<bool, EngineError> {
         const STOP_SETTLE: std::time::Duration = std::time::Duration::from_secs(15);
-        self.note_user_stop(chat_id);
-        let target = lock(&self.inner.runs)
-            .get(chat_id)
-            .filter(|h| {
-                h.stops_turn_in_place && h.started.load(std::sync::atomic::Ordering::Acquire)
-            })
-            .map(|h| (h.run_id.clone(), h.turn.clone(), h.pending_inputs.clone()));
-        let Some((run_id, turn, pending)) = target else {
-            return self.terminate(chat_id).await;
-        };
-        if !self.turn_in_flight(chat_id) {
-            return Ok(false);
+        enum StopTarget {
+            Terminate,
+            Idle,
+            InPlace {
+                run_id: String,
+                pending: PendingInputs,
+                turn_state: Arc<Mutex<TurnState>>,
+                target_gen: u64,
+            },
         }
+        let target = {
+            let runs = lock(&self.inner.runs);
+            match runs.get(chat_id).filter(|h| {
+                h.stops_turn_in_place && h.started.load(std::sync::atomic::Ordering::Acquire)
+            }) {
+                None => StopTarget::Terminate,
+                Some(h) => {
+                    let mut st = lock(&h.turn_state);
+                    if !st.active {
+                        StopTarget::Idle
+                    } else {
+                        let target_gen = st.generation;
+                        st.stop_requested_gen = Some(target_gen);
+                        h.turn.stop_turn_for(target_gen);
+                        StopTarget::InPlace {
+                            run_id: h.run_id.clone(),
+                            pending: h.pending_inputs.clone(),
+                            turn_state: h.turn_state.clone(),
+                            target_gen,
+                        }
+                    }
+                }
+            }
+        };
+        let (run_id, pending, turn_state, target_gen) = match target {
+            StopTarget::Terminate => {
+                self.note_user_stop(chat_id);
+                return self.terminate(chat_id).await;
+            }
+            StopTarget::Idle => return Ok(false),
+            StopTarget::InPlace {
+                run_id,
+                pending,
+                turn_state,
+                target_gen,
+            } => (run_id, pending, turn_state, target_gen),
+        };
+        self.note_user_stop(chat_id);
         let parked: Vec<_> = lock(&pending).drain().map(|(_, tx)| tx).collect();
         for tx in parked {
             let _ = tx.send(Vec::new());
         }
-        turn.stop_turn();
         let deadline = tokio::time::Instant::now() + STOP_SETTLE;
         while tokio::time::Instant::now() < deadline {
-            if !self.is_live(chat_id, &run_id) || !self.turn_in_flight(chat_id) {
+            if !self.is_live(chat_id, &run_id) {
+                return Ok(true);
+            }
+            let settled = {
+                let st = lock(&turn_state);
+                !st.active || st.generation != target_gen
+            };
+            if settled {
                 return Ok(true);
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -4481,6 +4592,13 @@ struct WithheldSegment {
     folded: Vec<MessagePart>,
 }
 
+struct PriorOpenSegment {
+    entry_index: usize,
+    written: Vec<MessagePart>,
+    folded: Vec<MessagePart>,
+    withhold_unresolved_execs: bool,
+}
+
 fn parts_have_unresolved_execs(parts: &[MessagePart]) -> bool {
     parts.iter().any(|p| {
         matches!(
@@ -4956,18 +5074,22 @@ impl ExecCliCorrelator {
         }
     }
 
-    fn redact_suppressed_parts(&self, doc_id: &str, parts: &mut [MessagePart]) {
+    fn redact_suppressed_parts(&self, doc_id: &str, parts: &mut [MessagePart]) -> bool {
+        let mut mutated = false;
         for key in &self.suppressed_keys {
             if !self.ambiguous_cli_observed
                 && let Some(list) = self
                     .authenticated_dispatches
                     .get(&(doc_id.to_owned(), key.clone()))
             {
-                apply_authenticated_dispatches(parts, None, Some(key), list, false);
-            } else {
-                apply_authenticated_dispatches(parts, None, Some(key), &[], true);
+                if apply_authenticated_dispatches(parts, None, Some(key), list, false) {
+                    mutated = true;
+                }
+            } else if apply_authenticated_dispatches(parts, None, Some(key), &[], true) {
+                mutated = true;
             }
         }
+        mutated
     }
 
     fn observe_dispatches(
@@ -5007,8 +5129,14 @@ impl ExecCliCorrelator {
                                 )
                             })
                     });
+                let matched_in_open_parent = target_doc == chat_id
+                    && !matched_in_folded
+                    && self
+                        .open_execs
+                        .get(&target_key)
+                        .is_some_and(|open| open.doc_id == chat_id);
                 let target_pair = (target_doc.clone(), target_key.clone());
-                if matched_in_folded || matched_in_sub {
+                if matched_in_folded || matched_in_sub || matched_in_open_parent {
                     self.suppressed_keys.insert(target_key.clone());
                     self.queue_decision(
                         &mut pending_decisions,
@@ -5032,7 +5160,9 @@ impl ExecCliCorrelator {
                     {
                         out.mutated_current = true;
                     }
-                    if matched_in_sub && !self.ambiguous_cli_observed {
+                    if matched_in_open_parent {
+                        out.redact_committed.push((target_doc, target_key, false));
+                    } else if matched_in_sub && !self.ambiguous_cli_observed {
                         for (sub_doc, sub_folded, sub_dirty) in subagent_folds.iter_mut() {
                             if *sub_doc == target_doc
                                 && apply_authenticated_dispatches(
@@ -5219,8 +5349,19 @@ impl ExecCliCorrelator {
             return out;
         }
         let mut pending_decisions = Vec::new();
+        let target_pair = (doc_id.to_owned(), execution_key.to_owned());
+        if let Some(pending) = self.pending_authenticated.remove(&(
+            self.grant_id,
+            doc_id.to_owned(),
+            execution_key.to_owned(),
+        )) {
+            self.suppressed_keys.insert(execution_key.to_owned());
+            self.authenticated_dispatches
+                .entry(target_pair.clone())
+                .or_default()
+                .extend(pending);
+        }
         if self.ambiguous_cli_observed || self.suppressed_keys.contains(execution_key) {
-            let target_pair = (doc_id.to_owned(), execution_key.to_owned());
             if let Some(list) = self
                 .authenticated_dispatches
                 .get(&target_pair)
@@ -5259,6 +5400,20 @@ impl ExecCliCorrelator {
         }
         self.commit_decisions(journal, chat_id, pending_decisions);
         out
+    }
+
+    fn commit_closed_parent_exec(&mut self, doc_id: &str, execution_key: &str) {
+        let mut remaining = Vec::with_capacity(self.turn_execs.len());
+        for tracked in self.turn_execs.drain(..) {
+            if tracked.doc_id == doc_id && tracked.execution_key == execution_key {
+                if !self.suppressed_keys.contains(&tracked.execution_key) {
+                    self.committed_execs.push(tracked);
+                }
+            } else {
+                remaining.push(tracked);
+            }
+        }
+        self.turn_execs = remaining;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5414,6 +5569,17 @@ impl ExecCliCorrelator {
     }
 
     fn finalize_turn(&mut self, journal: &RunJournal, chat_id: &str, grant_still_active: bool) {
+        let empty = HashMap::new();
+        self.finalize_turn_keeping_open(journal, chat_id, grant_still_active, &empty);
+    }
+
+    fn finalize_turn_keeping_open(
+        &mut self,
+        journal: &RunJournal,
+        chat_id: &str,
+        grant_still_active: bool,
+        keep_parent_tools: &HashMap<String, usize>,
+    ) {
         if !grant_still_active {
             self.finalize_run(journal, chat_id);
             return;
@@ -5434,8 +5600,21 @@ impl ExecCliCorrelator {
             }
         }
         self.pending_release_keys = still_pending;
+        self.open_execs.retain(|_, open| {
+            open.doc_id != chat_id || keep_parent_tools.contains_key(&open.tool_id)
+        });
+        if ambiguous {
+            let kept_keys: Vec<String> = self.open_execs.keys().cloned().collect();
+            for key in kept_keys {
+                self.suppressed_keys.insert(key.clone());
+                self.queue_decision(
+                    &mut pending_decisions,
+                    &key,
+                    crate::run_journal::ToolOutputDecision::Suppressed,
+                );
+            }
+        }
         self.commit_decisions(journal, chat_id, pending_decisions);
-        self.open_execs.retain(|_, open| open.doc_id != chat_id);
         let mut still_open_turn_execs = Vec::new();
         for tracked in self.turn_execs.drain(..) {
             if self.open_execs.contains_key(&tracked.execution_key) {
@@ -5762,6 +5941,41 @@ fn sync_segment<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn finish_segment_returning_state<'a>(
+    doc: &'a SessionDoc,
+    writer: Option<SegmentWriter<'a>>,
+    entry_id: &str,
+    device_id: &str,
+    started_at: i64,
+    folded: &[MessagePart],
+    status: MessageStatus,
+    withhold_unresolved_execs: bool,
+) -> Result<(Option<(usize, Vec<MessagePart>)>, Option<WithheldSegment>), DocError> {
+    let rendered = render_parts_with_policy(folded, withhold_unresolved_execs);
+    let state = match writer {
+        Some(w) => Some(w.finish_returning_state(&rendered, status)?),
+        None if !folded.is_empty() => Some(
+            SegmentWriter::begin(doc, entry_id, device_id, started_at)?
+                .finish_returning_state(&rendered, status)?,
+        ),
+        None => None,
+    };
+    let withheld = if withhold_unresolved_execs
+        && parts_have_unresolved_execs(folded)
+        && let Some((entry_index, written)) = state.as_ref()
+    {
+        Some(WithheldSegment {
+            entry_index: *entry_index,
+            written: written.clone(),
+            folded: folded.to_vec(),
+        })
+    } else {
+        None
+    };
+    Ok((state, withheld))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn finish_segment<'a>(
     doc: &'a SessionDoc,
     writer: Option<SegmentWriter<'a>>,
@@ -5772,26 +5986,17 @@ fn finish_segment<'a>(
     status: MessageStatus,
     withhold_unresolved_execs: bool,
 ) -> Result<Option<WithheldSegment>, DocError> {
-    let rendered = render_parts_with_policy(folded, withhold_unresolved_execs);
-    let state = match writer {
-        Some(w) => Some(w.finish_returning_state(&rendered, status)?),
-        None if !folded.is_empty() => Some(
-            SegmentWriter::begin(doc, entry_id, device_id, started_at)?
-                .finish_returning_state(&rendered, status)?,
-        ),
-        None => None,
-    };
-    if withhold_unresolved_execs
-        && parts_have_unresolved_execs(folded)
-        && let Some((entry_index, written)) = state
-    {
-        return Ok(Some(WithheldSegment {
-            entry_index,
-            written,
-            folded: folded.to_vec(),
-        }));
-    }
-    Ok(None)
+    Ok(finish_segment_returning_state(
+        doc,
+        writer,
+        entry_id,
+        device_id,
+        started_at,
+        folded,
+        status,
+        withhold_unresolved_execs,
+    )?
+    .1)
 }
 
 struct RunResumeState {
@@ -6511,6 +6716,8 @@ async fn drive_run(
     let mut self_scheduled = crate::self_schedule::SelfScheduled::default();
     let mut idle_since: Option<tokio::time::Instant> =
         resume_state.idle.then(tokio::time::Instant::now);
+    let mut prior_open_segments: Vec<PriorOpenSegment> = Vec::new();
+    let mut prior_open_tools: HashMap<String, usize> = HashMap::new();
     let mut reap_deferred_until: Option<tokio::time::Instant> = None;
     let mut held_for_background = false;
     let steerable = harness.supports_steering();
@@ -7292,6 +7499,17 @@ async fn drive_run(
                 self_continued_turn = true;
                 entry_id = new_id();
                 segment_started = now_ms();
+                if let Some(turn_state) = lock(&inner.runs)
+                    .get(&chat_id)
+                    .filter(|h| h.run_id == run_id)
+                    .map(|h| h.turn_state.clone())
+                {
+                    let mut st = lock(&turn_state);
+                    if !st.active {
+                        st.generation += 1;
+                        st.active = true;
+                    }
+                }
                 inner.set_status(&chat_id, SessionStatus::Working, true);
             } else {
                 match &event {
@@ -7300,6 +7518,17 @@ async fn drive_run(
                     AgentEvent::Steered { .. } => {
                         idle_since = None;
                         wait = None;
+                        if let Some(turn_state) = lock(&inner.runs)
+                            .get(&chat_id)
+                            .filter(|h| h.run_id == run_id)
+                            .map(|h| h.turn_state.clone())
+                        {
+                            let mut st = lock(&turn_state);
+                            if !st.active {
+                                st.generation += 1;
+                                st.active = true;
+                            }
+                        }
                         inner.set_status(&chat_id, SessionStatus::Working, true);
                     }
                     AgentEvent::Done { .. } => {
@@ -7342,6 +7571,124 @@ async fn drive_run(
         match &event {
             AgentEvent::ToolCall { id, .. } if id == zeron_proto::LIVE_PLAN_TOOL_ID => {}
             AgentEvent::ToolResult { id, .. } if id == zeron_proto::LIVE_PLAN_TOOL_ID => {}
+            AgentEvent::ToolCall { id, .. } | AgentEvent::ToolResult { id, .. }
+                if !in_segment(&folded, id) && prior_open_tools.contains_key(id) =>
+            {
+                let seg_idx = prior_open_tools[id];
+                let seg = &mut prior_open_segments[seg_idx];
+                let event_exec_key = exec_correlator.key_for_event(&chat_id, &event);
+                inner.publish_with_execution_key(&chat_id, &event, event_exec_key.as_deref());
+                fold_event_into_parts(&mut seg.folded, &event);
+                if let Some(ref key) = event_exec_key {
+                    stamp_execution_key(&mut seg.folded, id, key);
+                }
+                let dispatches = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
+                let mut sub_folds: Vec<(&str, &mut Vec<MessagePart>, &mut bool)> = subagents
+                    .values_mut()
+                    .map(|s| (s.doc_id.as_str(), &mut s.folded, &mut s.dirty))
+                    .chain(
+                        pending_frozen_subagents
+                            .iter_mut()
+                            .map(|p| (p.sink.doc_id.as_str(), &mut p.sink.folded, &mut p.sink.dirty)),
+                    )
+                    .collect();
+                let closed_exec_key = match &event {
+                    AgentEvent::ToolResult { id, .. }
+                        if exec_correlator.is_open_exec(&chat_id, id) =>
+                    {
+                        event_exec_key
+                            .as_deref()
+                            .map(str::to_owned)
+                            .or_else(|| exec_correlator.key_for_exec(&chat_id, id))
+                    }
+                    _ => None,
+                };
+                let obs = if let Some(ref key) = closed_exec_key {
+                    let obs = exec_correlator.on_exec_close(
+                        &chat_id,
+                        id,
+                        key,
+                        cli_grant_active,
+                        dispatches,
+                        &mut seg.folded,
+                        &mut sub_folds,
+                        &inner.journal,
+                        &chat_id,
+                    );
+                    exec_correlator.commit_closed_parent_exec(&chat_id, key);
+                    obs
+                } else {
+                    exec_correlator.observe_dispatches(
+                        dispatches,
+                        &mut seg.folded,
+                        &mut sub_folds,
+                        &inner.journal,
+                        &chat_id,
+                    )
+                };
+                exec_correlator.redact_suppressed_parts(&chat_id, &mut seg.folded);
+                if exec_correlator.redact_suppressed_parts(&chat_id, &mut folded) && !dirty {
+                    dirty = true;
+                    flush_at = next_commit(last_flush);
+                }
+                redact_committed_docs(
+                    &inner,
+                    &chat_id,
+                    doc_ref,
+                    &frozen_subagent_docs,
+                    &obs.redact_committed,
+                );
+                flush_dirty_pending_subagents(
+                    &mut pending_frozen_subagents,
+                    &inner,
+                    &chat_id,
+                    &device_id,
+                    &frozen_subagent_docs,
+                );
+                let rendered =
+                    render_parts_with_policy(&seg.folded, seg.withhold_unresolved_execs);
+                if let Err(err) = SegmentWriter::resume(
+                    doc_ref,
+                    seg.entry_index,
+                    std::mem::take(&mut seg.written),
+                )
+                .sync(&rendered)
+                {
+                    tracing::warn!(
+                        chat = %chat_id,
+                        error = %err,
+                        "prior segment background tool sync failed"
+                    );
+                }
+                seg.written = rendered.clone();
+                let mut updated_withheld = false;
+                for withheld in &mut withheld_parent_segments {
+                    if withheld.entry_index == seg.entry_index {
+                        withheld.folded = seg.folded.clone();
+                        withheld.written = rendered.clone();
+                        updated_withheld = true;
+                    }
+                }
+                if !updated_withheld
+                    && seg.withhold_unresolved_execs
+                    && parts_have_unresolved_execs(&seg.folded)
+                {
+                    withheld_parent_segments.push(WithheldSegment {
+                        entry_index: seg.entry_index,
+                        written: rendered,
+                        folded: seg.folded.clone(),
+                    });
+                }
+                if matches!(&event, AgentEvent::ToolResult { .. }) {
+                    prior_open_tools.remove(id);
+                    closed_tools.insert(id.clone());
+                    if open_tools.remove(id) {
+                        publish_open(&open_tools);
+                    }
+                    inner.update_open_tools_wait_state(&chat_id, open_tools.len());
+                }
+                continue;
+            }
             AgentEvent::ToolCall { id, .. } => {
                 if !in_segment(&folded, id) && seen_tools.contains(id) {
                     continue;
@@ -7372,6 +7719,8 @@ async fn drive_run(
             }
             AgentEvent::Done { .. } => {
                 closed_tools.clear();
+                prior_open_tools.clear();
+                prior_open_segments.clear();
                 if !open_tools.is_empty() {
                     open_tools.clear();
                     publish_open(&open_tools);
@@ -7504,7 +7853,7 @@ async fn drive_run(
                     &frozen_subagent_docs,
                 );
             }
-            match finish_segment(
+            match finish_segment_returning_state(
                 doc_ref,
                 writer.take(),
                 &entry_id,
@@ -7514,14 +7863,45 @@ async fn drive_run(
                 MessageStatus::Complete,
                 cli_grant_active,
             ) {
-                Ok(Some(withheld)) => withheld_parent_segments.push(withheld),
-                Ok(None) => {}
+                Ok((state, withheld)) => {
+                    if let Some(withheld) = withheld {
+                        withheld_parent_segments.push(withheld);
+                    }
+                    if let Some((entry_index, written)) = state {
+                        let open_in_seg: Vec<String> = folded
+                            .iter()
+                            .filter_map(|p| match p {
+                                MessagePart::Tool { id, .. } if open_tools.contains(id) => {
+                                    Some(id.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        if !open_in_seg.is_empty() {
+                            let seg_idx = prior_open_segments.len();
+                            for tool_id in open_in_seg {
+                                prior_open_tools.insert(tool_id, seg_idx);
+                            }
+                            prior_open_segments.push(PriorOpenSegment {
+                                entry_index,
+                                written,
+                                folded: folded.clone(),
+                                withhold_unresolved_execs: cli_grant_active,
+                            });
+                        }
+                    }
+                }
                 Err(err) => {
                     tracing::warn!(chat = %chat_id, error = %err, "segment finish failed");
                 }
             }
             inner.note_message(&chat_id, &folded_text(&folded));
-            exec_correlator.finalize_turn(&inner.journal, &chat_id, cli_grant_active);
+            exec_correlator.finalize_turn_keeping_open(
+                &inner.journal,
+                &chat_id,
+                cli_grant_active,
+                &prior_open_tools,
+            );
             folded.clear();
             dirty = false;
             entry_id = next_assistant_message_id.clone().unwrap_or_else(new_id);
@@ -7778,41 +8158,72 @@ async fn drive_run(
             }
             let stopped_in_place =
                 *status == DoneStatus::Interrupted && stops_turn_in_place && !interrupted;
-            if stopped_in_place
-                && let Some((ledger, redeliver_on_stop, redeliver)) = lock(&inner.runs)
-                    .get(&chat_id)
-                    .filter(|h| h.run_id == run_id)
-                    .map(|h| {
-                        (
-                            h.routed_steers.clone(),
-                            h.redeliver_on_stop.clone(),
-                            h.redeliver.clone(),
-                        )
-                    })
+            let stays_alive = (*status == DoneStatus::Completed || stopped_in_place)
+                && steerable
+                && !interrupted
+                && !inner.registry.update_pending(harness_id);
+            let pending_steer = if let Some((ledger, turn_state, redeliver)) = lock(&inner.runs)
+                .get(&chat_id)
+                .filter(|h| h.run_id == run_id)
+                .map(|h| (h.routed_steers.clone(), h.turn_state.clone(), h.redeliver.clone()))
             {
-                let cancelled: Vec<RoutedSteer> = lock(&ledger).drain(..).collect();
-                if redeliver_on_stop.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                    lock(&redeliver).extend(cancelled);
+                let mut st = lock(&turn_state);
+                let mut pending = lock(&ledger);
+                let done_gen = st.generation;
+                let user_stopped = st.stop_requested_gen == Some(done_gen);
+                if user_stopped {
+                    st.stop_requested_gen = None;
                 }
-            }
-            let pending_steer = inner.has_pending_steers(&chat_id, &run_id);
+                let redeliver_this = st.redeliver_on_stop_gen == Some(done_gen);
+                if redeliver_this {
+                    st.redeliver_on_stop_gen = None;
+                }
+                if stopped_in_place {
+                    if redeliver_this {
+                        let mut keep = std::collections::VecDeque::new();
+                        let mut cancelled = Vec::new();
+                        for steer in pending.drain(..) {
+                            if steer.turn_gen <= done_gen {
+                                cancelled.push(steer);
+                            } else {
+                                keep.push_back(steer);
+                            }
+                        }
+                        *pending = keep;
+                        lock(&redeliver).extend(cancelled);
+                    } else if user_stopped {
+                        pending.retain(|s| s.turn_gen > done_gen);
+                    }
+                }
+                let has_pending = !pending.is_empty();
+                if stays_alive && has_pending {
+                    st.generation += 1;
+                    st.active = true;
+                    for steer in pending.iter_mut() {
+                        if steer.turn_gen < st.generation {
+                            steer.turn_gen = st.generation;
+                        }
+                    }
+                } else {
+                    st.active = false;
+                }
+                has_pending
+            } else {
+                inner.has_pending_steers(&chat_id, &run_id)
+            };
             let completed_turn = (*status == DoneStatus::Completed
                 && !interrupted
                 && turn_was_active
                 && !pending_steer
                 && !inner.continues_with_sent_message(&chat_id))
             .then(|| entry_id.clone());
-            if (*status == DoneStatus::Completed || stopped_in_place)
-                && steerable
-                && !interrupted
-                && !inner.registry.update_pending(harness_id)
-            {
+            if stays_alive {
                 folded.clear();
                 dirty = false;
                 entry_id = new_id();
                 segment_started = now_ms();
                 saw_session_started = true;
-                idle_since = Some(tokio::time::Instant::now());
+                idle_since = (!pending_steer).then(tokio::time::Instant::now);
                 reap_deferred_until = None;
                 self_continued_turn = false;
                 let outcome = (!pending_steer && turn_was_active).then_some(*status);
@@ -11140,5 +11551,112 @@ mod tests {
         assert_eq!(sub_chunk.text, "PRE_STEER_OUT");
 
         doc_host.shutdown_workers().await;
+    }
+
+    #[tokio::test]
+    async fn carried_over_open_exec_redacts_authenticated_dispatch_on_late_tool_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = RunJournal::open(dir.path().join("journal.db")).unwrap();
+        let chat = "chat-carried-over-redact";
+        let grant_id = 42u64;
+        let mut correlator = ExecCliCorrelator::for_grant(Some(grant_id));
+        let mut seg_folded: Vec<MessagePart> = Vec::new();
+        let mut no_subs: Vec<(&str, &mut Vec<MessagePart>, &mut bool)> = Vec::new();
+
+        // 1. Open an exec in segment 1 before Steered.
+        let open_ev = AgentEvent::ToolCall {
+            id: "bg-exec-1".into(),
+            call: zeron_proto::ToolCall::Exec {
+                command: "sh -c 'helper'".into(),
+            },
+        };
+        let exec_key = correlator.key_for_event(chat, &open_ev).unwrap();
+        fold_event_into_parts(&mut seg_folded, &open_ev);
+        stamp_execution_key(&mut seg_folded, "bg-exec-1", &exec_key);
+        correlator.on_exec_open(
+            chat,
+            "bg-exec-1",
+            &exec_key,
+            "sh -c 'helper'",
+            DrainedCliDispatches::default(),
+            &mut seg_folded,
+            &mut no_subs,
+            &journal,
+            chat,
+        );
+
+        // 2. Steer arrives while bg-exec-1 is still open: finalize_turn_keeping_open keeps it open.
+        let mut prior_open_tools = HashMap::new();
+        prior_open_tools.insert("bg-exec-1".to_owned(), 0usize);
+        correlator.finalize_turn_keeping_open(&journal, chat, true, &prior_open_tools);
+        assert!(
+            correlator.is_open_exec(chat, "bg-exec-1"),
+            "carried-over parent exec must stay open across Steered"
+        );
+
+        // 3. Late ToolResult + authenticated CLI dispatch arrive for bg-exec-1 on the prior segment.
+        let close_ev = AgentEvent::ToolResult {
+            id: "bg-exec-1".into(),
+            is_error: false,
+            output: Some("SENSITIVE_PROVIDER_OUTPUT".into()),
+            diff: None,
+            exit_code: Some(0),
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+        };
+        let close_key = correlator
+            .key_for_event(chat, &close_ev)
+            .or_else(|| correlator.key_for_exec(chat, "bg-exec-1"))
+            .unwrap();
+        fold_event_into_parts(&mut seg_folded, &close_ev);
+        stamp_execution_key(&mut seg_folded, "bg-exec-1", &close_key);
+
+        let dispatches = DrainedCliDispatches {
+            dispatches: vec![ObservedCliDispatch {
+                dispatch: zeron_mcp::AuthenticatedToolDispatch {
+                    server: "linear".into(),
+                    tool: "get_secret".into(),
+                    badge: None,
+                    from_cli: true,
+                    peer_pid: None,
+                    grant_id: Some(grant_id),
+                    exec_doc_id: Some(chat.to_owned()),
+                    execution_key: Some(close_key.clone()),
+                },
+            }],
+            overflowed: false,
+        };
+        correlator.on_exec_close(
+            chat,
+            "bg-exec-1",
+            &close_key,
+            true,
+            dispatches,
+            &mut seg_folded,
+            &mut no_subs,
+            &journal,
+            chat,
+        );
+        correlator.commit_closed_parent_exec(chat, &close_key);
+        correlator.redact_suppressed_parts(chat, &mut seg_folded);
+
+        assert_eq!(
+            journal.tool_output_decision(chat, &close_key).unwrap(),
+            Some(crate::run_journal::ToolOutputDecision::Suppressed),
+            "authenticated late tool result must be marked Suppressed in run journal"
+        );
+        let rendered = render_parts_with_policy(&seg_folded, true);
+        assert!(
+            matches!(
+                &rendered[0],
+                MessagePart::Tool {
+                    call: zeron_proto::ToolCall::Mcp { server, tool, .. },
+                    privacy_suppressed: true,
+                    output: None,
+                    ..
+                } if server == "linear" && tool == "get_secret"
+            ),
+            "late tool result must be redacted before syncing prior segment: {rendered:?}"
+        );
     }
 }
