@@ -1305,17 +1305,78 @@ fn json_has_valid_access_token(value: &Value, pointer: &str) -> bool {
         .is_some_and(|s| !s.is_empty() && s != "expired")
 }
 
-pub fn antigravity_reads_token_file(home: &Path) -> bool {
-    let has_unified = std::fs::read(antigravity_oauth_token_file(home))
+fn canonical_lock_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for part in missing.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+pub fn with_antigravity_token_lock<R>(home: &Path, f: impl FnOnce() -> R) -> R {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let canonical = canonical_lock_key(home);
+    let mem_lock = {
+        let mut map = LOCKS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            map.entry(canonical)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    };
+    let _mem_guard = mem_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let dir = home.join("antigravity-acp");
+    let _file_guard = if dir.is_dir() {
+        let lock_path = dir.join(".token.lock");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&lock_path)
+            .ok()
+            .and_then(|file| file.lock().ok().map(|()| file))
+    } else {
+        None
+    };
+
+    f()
+}
+
+pub fn antigravity_reads_unified_token_file(home: &Path) -> bool {
+    std::fs::read(antigravity_oauth_token_file(home))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .is_some_and(|doc| {
             json_has_nonempty_str(&doc, "/token/refresh_token")
                 || json_has_valid_access_token(&doc, "/token/access_token")
-        });
-    if has_unified {
-        return true;
-    }
+        })
+}
+
+pub fn antigravity_reads_legacy_token_file(home: &Path) -> bool {
     std::fs::read(antigravity_token_file(home))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -1326,7 +1387,11 @@ pub fn antigravity_reads_token_file(home: &Path) -> bool {
         })
 }
 
-pub fn ensure_antigravity_oauth_token(home: &Path) {
+pub fn antigravity_reads_token_file(home: &Path) -> bool {
+    antigravity_reads_unified_token_file(home) || antigravity_reads_legacy_token_file(home)
+}
+
+fn ensure_antigravity_oauth_token_locked(home: &Path) {
     let dest = antigravity_oauth_token_file(home);
     let already_populated = std::fs::read(&dest)
         .ok()
@@ -1372,6 +1437,10 @@ pub fn ensure_antigravity_oauth_token(home: &Path) {
             let _ = std::fs::remove_file(&tmp);
         }
     }
+}
+
+pub fn ensure_antigravity_oauth_token(home: &Path) {
+    with_antigravity_token_lock(home, || ensure_antigravity_oauth_token_locked(home));
 }
 
 fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
@@ -3148,7 +3217,10 @@ impl AcpHarness {
                 .map(Ok)
                 .unwrap_or_else(antigravity_paths::home)?;
             if is_unified_antigravity_cli(&exe) {
-                ensure_antigravity_oauth_token(&effective_home);
+                let use_file_storage = with_antigravity_token_lock(&effective_home, || {
+                    ensure_antigravity_oauth_token_locked(&effective_home);
+                    antigravity_reads_unified_token_file(&effective_home)
+                });
                 cmd.arg("--gemini-dir")
                     .arg(&effective_home)
                     .args(["--app-data-dir", "antigravity-acp"]);
@@ -3156,10 +3228,14 @@ impl AcpHarness {
                     cmd.arg("--dangerously-skip-permissions");
                 }
                 cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
-                if antigravity_reads_token_file(&effective_home) {
+                if use_file_storage {
                     cmd.env("SSH_CONNECTION", ANTIGRAVITY_SSH_FILE_STORAGE_VALUE);
+                } else if std::env::var("SSH_CONNECTION").as_deref()
+                    == Ok(ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
+                {
+                    cmd.env_remove("SSH_CONNECTION");
                 }
-            } else if antigravity_reads_token_file(&effective_home) {
+            } else if antigravity_reads_legacy_token_file(&effective_home) {
                 cmd.env("AGY_ACP_FORCE_FILE_STORAGE", "1");
             }
             cmd.env("GEMINI_HOME", &effective_home);

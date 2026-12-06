@@ -3650,5 +3650,72 @@ for raw in sys.stdin:
         })
         .collect();
     assert_eq!(reply2, "append=|mode=auto|prompt=hello file|ssh=True");
+
+    // 3. Access-token-only legacy acp_token.json (no refresh_token, no unified oauth file)
+    //    must NOT force SSH_CONNECTION on a unified CLI launch (would block working Keychain auth).
+    let gemini_legacy = dir.path().join("gemini-legacy-at-only");
+    let acp_legacy_dir = gemini_legacy.join("antigravity-acp");
+    std::fs::create_dir_all(&acp_legacy_dir).unwrap();
+    std::fs::write(
+        acp_legacy_dir.join("acp_token.json"),
+        r#"{"token":"ya29.legacy-access-only","expiry":"2099-01-01T00:00:00"}"#,
+    )
+    .unwrap();
+    let mut req3 = request("hello keychain");
+    req3.access = AccessMode::Auto;
+    req3.auto_approve = false;
+    req3.env.insert(
+        "GEMINI_HOME".into(),
+        gemini_legacy.to_string_lossy().into_owned(),
+    );
+    req3.env
+        .insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
+    let (ctrl3, _, _) = controls();
+    let events3 = run_to_end(&harness, req3, ctrl3).await;
+    let reply3: String = events3
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reply3,
+        "append=|mode=auto|prompt=hello keychain|ssh=False",
+        "access-token-only legacy acp_token.json must not force SSH_CONNECTION on unified CLI"
+    );
+
+    // 4. Access-token-only unified file (Cloud Runner) DOES still force SSH_CONNECTION.
+    let gemini_cloud = dir.path().join("gemini-cloud-at-only");
+    let acp_cloud_dir = gemini_cloud.join("antigravity-acp");
+    std::fs::create_dir_all(&acp_cloud_dir).unwrap();
+    std::fs::write(
+        acp_cloud_dir.join("antigravity-oauth-token"),
+        r#"{"token":{"access_token":"ya29.cloud-access-only","refresh_token":""},"auth_method":"consumer"}"#,
+    )
+    .unwrap();
+    let mut req4 = request("hello cloud");
+    req4.access = AccessMode::Auto;
+    req4.auto_approve = false;
+    req4.env.insert(
+        "GEMINI_HOME".into(),
+        gemini_cloud.to_string_lossy().into_owned(),
+    );
+    req4.env
+        .insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
+    let (ctrl4, _, _) = controls();
+    let events4 = run_to_end(&harness, req4, ctrl4).await;
+    let reply4: String = events4
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reply4,
+        "append=|mode=auto|prompt=hello cloud|ssh=True",
+        "access-token-only unified Cloud Runner token file must still force SSH_CONNECTION"
+    );
 }
 
