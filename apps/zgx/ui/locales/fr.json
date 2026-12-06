@@ -1023,6 +1023,7 @@
       "key_provider": "Fournisseur",
       "key_body": "{agent} utilise cette clé pour les modèles {name}.",
       "key_field": "Clé API",
+      "key_base_url": "URL de base (facultatif)",
       "key_kept": "Enregistrée sur ce Mac, dans les réglages de {agent}.",
       "key_name_label": "Nom",
       "key_name_placeholder": "Travail, Personnel…",
@@ -2395,16 +2396,34 @@
       "dictation": {
         "label": "Dictée",
         "description": "Maintenez le micro, parlez, puis relâchez. Vous pouvez modifier le texte avant l’envoi.",
-        "needs_download": "L’activation télécharge un modèle vocal de {total} Mo.",
-        "downloading": "Téléchargement · {done} sur {total} Mo. Désactivez pour annuler."
+        "needs_download": "L’activation télécharge un modèle vocal de {total} Mo."
       },
       "shortcut": {
         "label": "Raccourci",
         "description": "Maintenez pour parler, relâchez pour transcrire."
       },
+      "keep": {
+        "label": "Garder le modèle prêt",
+        "description": "Tant qu’il est prêt, {name} occupe {memory} de mémoire. Une fois libéré, il se recharge dès que vous commencez à parler.",
+        "instant": "Jamais",
+        "s15": "15 secondes",
+        "m1": "1 minute",
+        "m5": "5 minutes",
+        "m15": "15 minutes",
+        "h1": "1 heure",
+        "always": "Toujours"
+      },
       "model": {
-        "label": "Modèle vocal",
-        "description": "Parakeet v3 · {total} Mo",
+        "title": "Modèles vocaux",
+        "about": "{size} · {n, plural, one {# langue} other {# langues}}",
+        "unsupported": "Le processeur de cet ordinateur ne peut pas exécuter les modèles vocaux (AVX2 requis).",
+        "downloading": "Téléchargement · {done} sur {total}",
+        "about_slow": "{size} · {n, plural, one {# langue} other {# langues}} · Plus lent sur cet ordinateur",
+        "mb": "{n} Mo",
+        "gb": "{n} Go",
+        "download": "Télécharger",
+        "use": "Utiliser",
+        "in_use": "Actif",
         "remove": "Supprimer"
       }
     },
@@ -3240,6 +3259,8 @@
       "hold": "Maintenir pour dicter",
       "hold_hint": "Maintenez le micro ou le raccourci pendant que vous parlez.",
       "no_speech": "Aucune parole détectée. Le brouillon reste inchangé.",
+      "late": "Transcription toujours en cours",
+      "late_body": "Le texte s’ajoutera à votre brouillon dès qu’il sera prêt. Appuyez sur Échap pour l’arrêter.",
       "transcribing": "Transcription…",
       "starting": "Démarrage…"
     },
