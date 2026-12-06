@@ -84,9 +84,10 @@ function M.Page(props: PageProps): Node
 	return ui.column {
 		w_full = true,
 		max_w = ui.theme.get("zeron.settings.measure") :: number?,
-		gap = "$space.6",
+		gap = "$space.5",
 		ui.row {
-			px = M.inset(),
+			pt = "$space.2",
+			pr = M.inset(),
 			gap = "$space.3",
 			items = "end",
 			flex_wrap = true,
@@ -172,6 +173,7 @@ function M.Group(props: GroupProps): Node
 		n += 1
 	end
 	return ui.column {
+		class = "settings-group",
 		w_full = true,
 		rounded = "$radius.xl",
 		bg = material.pick("$zeron.settings.tint", "$zeron.settings.card"),

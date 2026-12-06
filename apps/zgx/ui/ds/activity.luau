@@ -294,6 +294,7 @@ end
 local function thought_row(
 	now: () -> Tool,
 	below: () -> boolean,
+	inset: () -> number,
 	writing: Writing?,
 	group: string?,
 	resized: ((size: { w: number, h: number }) -> ())?
@@ -367,7 +368,7 @@ local function thought_row(
 		ui.div {
 			w_full = true,
 			min_w = 0,
-			pl = ui.raw(GUTTER, "where a tool's words start, past the tree's gutter"),
+			pl = inset,
 			py = ui.raw((ROW - line) / 2, "the first line's middle on the branch, as a tool's line is"),
 			ui.column {
 				relative = true,
@@ -472,16 +473,11 @@ local function row(
 	below: () -> boolean,
 	running: () -> boolean,
 	open_subagent: ((sub: any) -> ())?,
-	writing: Writing?,
-	group: string?,
 	resized: ((size: { w: number, h: number }) -> ())?,
 	settled: boolean?,
 	pictures: ReplyPicture.Pictures?
 ): Node
 	local t = now()
-	if t.kind == "thought" then
-		return thought_row(now, below, writing, group, resized)
-	end
 	local function tint(): string
 		return if now().failed then "$danger" else "$text.secondary"
 	end
@@ -700,6 +696,9 @@ return ui.component(function(props: Props): Node
 		end
 		return 0
 	end)
+	local function thought_inset(): number
+		return ui.raw(if last_branch:get() > 0 then GLYPH_LEFT else 0, "align with the tool glyphs when present")
+	end
 	local title = ui.computed(function(): string
 		local given = if props.summary then props.summary() else nil
 		local s = given or summary(tools:get())
@@ -788,14 +787,19 @@ return ui.component(function(props: Props): Node
 					heights:set_key(i, size.h)
 				end
 			end
+			local function now(): Tool
+				return item:get()
+			end
+			local function below(): boolean
+				return place() < last_branch:get()
+			end
 			local function made(): Node
-				return row(function(): Tool
-					return item:get()
-				end, function(): boolean
-					return place() < last_branch:get()
-				end, function(): boolean
+				if t.kind == "thought" then
+					return thought_row(now, below, thought_inset, props.thought, props.key, resized)
+				end
+				return row(now, below, function(): boolean
 					return live() and place() == count:get()
-				end, props.open_subagent, props.thought, props.key, resized, place() < count:peek(), props.pictures)
+				end, props.open_subagent, resized, place() < count:peek(), props.pictures)
 			end
 			if arriving[id] then
 				arriving[id] = nil
