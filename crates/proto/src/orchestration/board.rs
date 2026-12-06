@@ -87,7 +87,9 @@ pub enum CardStatus {
     Failed,
     /// Something to look at: an open PR, or a result to accept.
     Review,
-    /// Nothing is moving on it: continue, close or drop?
+    /// Nothing is moving on it (in Planned): its orchestrator is nudged
+    /// until it moves. (In Needs you only from an engine from before that,
+    /// which asked the person.)
     Stalled,
     // Running.
     Working,
@@ -124,7 +126,7 @@ impl CardStatus {
             CardStatus::Asked => "Waiting for you",
             CardStatus::Failed => "Failed",
             CardStatus::Review => "Review",
-            CardStatus::Stalled => "Nothing is moving",
+            CardStatus::Stalled => "Stalled",
             CardStatus::Working => "Working",
             CardStatus::Waiting => "Waiting on tests",
             CardStatus::Limited => "Waiting for usage limit",
@@ -360,22 +362,40 @@ pub struct Checking {
     pub why: CheckWhy,
 }
 
-/// The engine's own check of a card nothing moves on: its orchestrator
-/// woken once, then the person asked.
+/// A card nothing moves on: its orchestrator is nudged about it, again and
+/// again with backoff, until something does. Never a question to the
+/// person (the engine tells them once per orchestrator when it can't act).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Stall {
     /// When nothing was first found on it.
     pub since: DateTime<Utc>,
-    /// When its orchestrator was woken for it.
+    /// When its orchestrator was last nudged about it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub woken_at: Option<DateTime<Utc>>,
-    /// When that turn ended (or the wake was given up on).
+    /// Written by engines from before nudges repeated: when the one wake
+    /// turn ended. Never read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_at: Option<DateTime<Utc>>,
-    /// The ask raised for it.
+    /// The question an engine from before nudges asked the person about it
+    /// (closed as superseded now: a stall is its orchestrator's alone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<String>,
+    /// How many times its orchestrator was nudged about it (each nudge
+    /// waits longer: `NUDGE_BACKOFF_SECS` in the engine's `derive.rs`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub nudges: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl Stall {
+    /// Found at `since`, its orchestrator not nudged yet.
+    pub fn new(since: DateTime<Utc>) -> Self {
+        Stall { since, woken_at: None, settled_at: None, ask: None, nudges: 0 }
+    }
 }
 
 /// What a timeline line is.
@@ -601,6 +621,9 @@ pub fn old_state(place: Place, status: CardStatus) -> WorkState {
         // (A paused card was Blocked with `pausedAt`.)
         (Place::Planned, CardStatus::Paused) => WorkState::Blocked,
         (Place::Planned, CardStatus::Held) => WorkState::Inbox,
+        // (Stalled is its orchestrator's to move on: Now for an older reader,
+        // as it was while the engine checked it.)
+        (Place::Planned, CardStatus::Stalled) => WorkState::Active,
         (Place::Planned, _) => WorkState::Planned,
         (Place::Other, _) => WorkState::Other,
     }
@@ -658,6 +681,7 @@ mod tests {
         assert_eq!(old_state(P::Planned, S::Next), WorkState::Planned);
         assert_eq!(old_state(P::Planned, S::After), WorkState::Planned);
         assert_eq!(old_state(P::Planned, S::Held), WorkState::Inbox);
+        assert_eq!(old_state(P::Planned, S::Stalled), WorkState::Active);
         assert_eq!(old_state(P::Planned, S::Paused), WorkState::Blocked);
         assert_eq!(old_state(P::Done, S::Done), WorkState::Done);
         assert_eq!(old_state(P::Dropped, S::Dropped), WorkState::Dropped);

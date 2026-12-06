@@ -95,7 +95,9 @@ pub(crate) fn kept(
     // By its row; from before places, by its old column.
     let in_play = |i: &zeron_proto::orchestration::WorkItem| match state.cards.iter().find(|c| c.id == i.id) {
         Some(row) => {
+            // (A stalled card is its orchestrator's to send on: its thread stays.)
             row.place == Place::Running
+                || row.status == CardStatus::Stalled
                 || (matches!(row.place, Place::NeedsYou | Place::Snoozed) && row.status != CardStatus::Review)
                 || i.paused()
         }

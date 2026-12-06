@@ -15,7 +15,9 @@
 //!   number, where it came from and why, a timeline line), the old column
 //!   on its item for readers from before places, the engine's own asks
 //!   raised or resolved, and one message per orchestrator for its stalled
-//!   cards.
+//!   cards ([`EngineRpc::nudge_stalled`], again with backoff while they
+//!   stay stalled), and one notice to the person per orchestrator that
+//!   can't act on them ([`EngineRpc::sync_stall_notice`]).
 //! - **When**: in the same step as the op that changed a fact (the
 //!   person's and the agents' ops call [`EngineRpc::derive_cards`]
 //!   themselves); a moment after a session, ask, card or route row changes
@@ -225,6 +227,123 @@ pub(crate) fn pr_ask_id(orchestrator: Option<&str>) -> String {
     format!("prs-{}", orchestrator.unwrap_or("loose"))
 }
 
+/// The id of the notice the engine keeps for an orchestrator that can't act
+/// on its stalled cards.
+pub(crate) fn stall_notice_id(orchestrator: &str) -> String {
+    format!("stalls-{orchestrator}")
+}
+
+/// Whether `ask` is an orchestrator's stalled-cards notice (on no card).
+pub(crate) fn is_stall_notice(ask: &Ask) -> bool {
+    ask.origin == AskOrigin::Stall
+        && ask.item_id.is_none()
+        && ask.orchestrator_id.as_deref().is_some_and(|o| ask.id == stall_notice_id(o))
+}
+
+/// How long an orchestrator's stalled cards wait before the person is told
+/// it can't act on them (paused, stopped with its queue held, errored,
+/// limited): a moment's state (an error a nudge recovers from) isn't.
+pub(crate) const NOTICE_AFTER_SECS: i64 = 10 * 60;
+
+/// What a stalled card's orchestrator is told of it.
+fn said_of(row: &BoardCard) -> String {
+    row.word.as_ref().map_or_else(
+        || "its thread ended without a report".to_owned(),
+        |w| format!("its thread last reported {}: {}", w.state.as_str(), one_line(&w.summary, 100)),
+    )
+}
+
+/// An orchestrator as the stall notice reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OwnerState {
+    pub name: String,
+    pub paused: bool,
+    /// Archived, or its chat is.
+    pub archived: bool,
+    pub standing: Thread,
+    /// Stopped by its usage limit and waiting on its own account (no switch),
+    /// till when (if known).
+    pub limited: Option<Option<DateTime<Utc>>>,
+    /// When its latest turn started.
+    pub started_at: Option<DateTime<Utc>>,
+    /// Its queue is held (a stop or interrupt paused it).
+    pub queue_held: bool,
+}
+
+/// Why an orchestrator can't act on its stalled cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CantAct {
+    Archived,
+    Paused,
+    Limited(Option<DateTime<Utc>>),
+    Errored,
+    Stopped,
+    /// No turn of its own since its cards stalled, nudged all the while.
+    Silent,
+}
+
+/// Why `o` can't act on stalled cards stalled since `since` (the oldest)
+/// and nudged about (`nudged`), at `now`. `None`: it can, or it's too soon
+/// to say.
+pub(crate) fn cant_act(o: &OwnerState, since: DateTime<Utc>, nudged: bool, now: DateTime<Utc>) -> Option<CantAct> {
+    let waited = now - since >= TimeDelta::seconds(NOTICE_AFTER_SECS);
+    let reason = if o.archived {
+        CantAct::Archived
+    } else if o.paused {
+        CantAct::Paused
+    } else if let Some(until) = o.limited {
+        CantAct::Limited(until)
+    } else if o.standing.live() {
+        return None;
+    } else if matches!(o.standing, Thread::Errored { .. }) {
+        CantAct::Errored
+    } else if matches!(o.standing, Thread::Stopped { .. }) && o.queue_held {
+        CantAct::Stopped
+    } else if nudged
+        && o.started_at.is_none_or(|s| s <= since)
+        && now - since >= TimeDelta::seconds(derive::UNANSWERED_SECS)
+    {
+        return Some(CantAct::Silent);
+    } else {
+        return None;
+    };
+    waited.then_some(reason)
+}
+
+/// The option that resumes an orchestrator from its stalled-cards notice.
+pub(crate) const RESUME: &str = "Resume";
+
+/// The notice for orchestrator `name`, which can't act (`why`) on `cards`
+/// (their titles): its question, context and options.
+pub(crate) fn stall_notice(name: &str, why: CantAct, cards: &[String]) -> (String, String, Vec<AskOption>) {
+    let name = one_line(name, 60);
+    let question = format!("{name} isn't picking up its stalled cards ({})", cards.len());
+    let state = match why {
+        CantAct::Archived => "It's archived.".to_owned(),
+        CantAct::Paused => "It's paused.".to_owned(),
+        CantAct::Limited(Some(until)) => format!("It's waiting for its usage limit to reset, at {}.", local_time(until)),
+        CantAct::Limited(None) => "It's waiting for its usage limit to reset.".to_owned(),
+        CantAct::Errored => "Its last turn stopped on an error.".to_owned(),
+        CantAct::Stopped => "It was stopped, and its queue is paused.".to_owned(),
+        CantAct::Silent => "It hasn't taken a turn since they stalled.".to_owned(),
+    };
+    let mut context = state;
+    for title in cards.iter().take(20) {
+        context.push_str(&format!("\n- {}", one_line(title, 100)));
+    }
+    if cards.len() > 20 {
+        context.push_str(&format!("\n- and {} more", cards.len() - 20));
+    }
+    let options = match why {
+        CantAct::Paused | CantAct::Errored | CantAct::Stopped | CantAct::Silent => vec![AskOption {
+            detail: "Let it go on, and tell it which cards are stalled".into(),
+            ..AskOption::new(format!("{RESUME} {name}"))
+        }],
+        CantAct::Archived | CantAct::Limited(_) => Vec::new(),
+    };
+    (question, context, options)
+}
+
 /// A card's chats: its threads, else (none left) the chats it links: a
 /// thread the crew archive took off it works on it again when messaged.
 fn chats_of(item: &WorkItem) -> Vec<String> {
@@ -239,7 +358,7 @@ fn rows_of(doc: &zeron_doc::RegistryDoc, id: &str) -> Option<Rows> {
     let row = doc.board_card(id);
     let threads = item.threads.clone();
     let asks = doc.asks_where(|a| {
-        a.item_id.as_deref() == Some(id) || (a.item_id.is_none() && threads.contains(&a.from_chat))
+        a.item_id.as_deref() == Some(id) || (a.item_id.is_none() && threads.contains(&a.from_chat) && !is_stall_notice(a))
     });
     let owner = item.orchestrator_id.as_deref().and_then(|o| doc.orchestrator(o));
     let waits_on = item
@@ -511,7 +630,7 @@ fn move_words(from: Option<Place>, d: &Derived, actor: Mover) -> (String, MoveCa
         Why::Asked(question) => (format!("Asked you: {question}"), MoveCause::Asked, Mover::Engine),
         Why::AwaitingInput => ("Waiting for your answer in its thread".into(), MoveCause::Asked, Mover::Engine),
         Why::Failed => ("Its thread stopped on an error".into(), MoveCause::Failed, Mover::Engine),
-        Why::StallAsked => ("Nothing was moving on it".into(), MoveCause::Stalled, Mover::Engine),
+        Why::Stalled => ("Nothing is moving on it: its orchestrator is told".into(), MoveCause::Stalled, Mover::Engine),
         Why::Review => ("Ready for you to look at".into(), MoveCause::Asked, Mover::Engine),
         Why::ThreadLive | Why::WorkSent if answered => ("You answered".into(), MoveCause::Answered, Mover::You),
         Why::ThreadLive if reopened => ("Reopened: its thread is working again".into(), MoveCause::Reopened, Mover::Engine),
@@ -705,9 +824,26 @@ impl EngineRpc {
             .map(|d| d.id)
             .collect();
 
+        // Each orchestrator's last nudge about its stalled cards.
+        let nudged: HashMap<String, DateTime<Utc>> = orch.workspace().read_orchestration_with(|doc| {
+            let mut out: HashMap<String, DateTime<Utc>> = HashMap::new();
+            for c in doc.board_cards_where(|c| c.closed.is_none() && c.stall.as_ref().is_some_and(|s| s.woken_at.is_some())) {
+                let (Some(o), Some(at)) = (doc.work_item(&c.id).and_then(|i| i.orchestrator_id), c.stall.and_then(|s| s.woken_at))
+                else {
+                    continue;
+                };
+                let last = out.entry(o).or_insert(at);
+                *last = (*last).max(at);
+            }
+            out
+        });
+
         let mut moved = Vec::new();
-        // orchestrator → its cards nothing moves on.
-        let mut wakes: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
+        // The orchestrators nudged about their stalled cards this pass.
+        let mut wakes: HashSet<String> = HashSet::new();
+        // The orchestrators whose stalled cards this pass saw (their notice
+        // is kept true), as the notice reads them.
+        let mut stall_groups: HashMap<String, Option<OwnerState>> = HashMap::new();
         let mut pr_groups: HashSet<Option<String>> = HashSet::new();
         for (rows, linked) in all.iter().zip(&linked) {
             let item = &rows.item;
@@ -772,16 +908,28 @@ impl EngineRpc {
                 // card's thread any more.)
                 .filter(|t| !item.threads.is_empty() || t.standing.live())
                 .collect();
+            let mut owner_state = None;
             let owner = rows.owner.as_ref().map(|o| {
                 let chat = chats.get(&o.id);
                 let session = sessions.get(&o.id);
                 let standing = Thread::of(chat, session, rows.progress.get(&o.id), local.contains(&o.id), now);
                 let turn = session.is_some_and(|s| matches!(s.status, SessionStatus::Working | SessionStatus::AwaitingInput));
+                let archived = o.archived || chat.is_none_or(|c| c.archived);
+                owner_state = Some(OwnerState {
+                    name: o.name.clone(),
+                    paused: o.paused,
+                    archived,
+                    standing: standing.clone(),
+                    limited: session.and_then(|s| s.limited.as_ref()).filter(|l| l.waiting()).map(|l| l.until),
+                    started_at: session.and_then(|s| s.started_at),
+                    queue_held: local.contains(&o.id) && self.doc_host_ref().queue_held(&o.id),
+                });
                 Owner {
-                    wakeable: o.kind == OrchestratorKind::Standard && !o.archived && !o.paused && chat.is_some_and(|c| !c.archived),
+                    wakeable: o.kind == OrchestratorKind::Standard && !o.paused && !archived,
                     live: standing.live(),
                     started_at: session.and_then(|s| s.started_at),
                     ended_at: session.filter(|_| !turn).and_then(|s| s.last_turn_outcome.map(|o| o.finished_at)),
+                    nudged_at: nudged.get(&o.id).copied(),
                 }
             });
             let route = rows.route.as_ref().map(|(state, review, target, _)| RouteFact {
@@ -818,11 +966,6 @@ impl EngineRpc {
                 pr_ask: rows.pr_ask.as_ref(),
             };
             let derived = derive(&facts, now);
-            // (What a stalled card's orchestrator is told of it.)
-            let said = facts.card.word.as_ref().map_or_else(
-                || "its thread ended without a report".to_owned(),
-                |w| format!("its thread last reported {}: {}", w.state.as_str(), one_line(&w.summary, 100)),
-            );
             drop(facts);
             // Acts are the keeper's: a card this engine doesn't keep is left
             // to it (it works the card out when this op's rows reach it).
@@ -832,6 +975,7 @@ impl EngineRpc {
             if derived.acts.contains(&Act::JoinPrAsk) || row.finish.line == FinishKind::Pr {
                 pr_groups.insert(item.orchestrator_id.clone());
             }
+            let had_stall = row.stall.is_some();
             let applied = self.apply_derived(rows, row, seeded, &derived, actor, now);
             if applied.recheck_stale {
                 orch.board().touch(&item.id);
@@ -840,10 +984,15 @@ impl EngineRpc {
             if let Some(m) = applied.moved {
                 moved.push(m);
             }
-            if applied.wake
-                && let Some(o) = item.orchestrator_id.clone()
+            if let Some(o) = item.orchestrator_id.clone()
+                && keeps
             {
-                wakes.entry(o).or_default().push((item.id.clone(), item.title.clone(), said));
+                if applied.wake {
+                    wakes.insert(o.clone());
+                }
+                if had_stall || derived.status == CardStatus::Stalled {
+                    stall_groups.insert(o, owner_state);
+                }
             }
             for (ask, from, question) in applied.raised {
                 orch.comms().say(CommKind::Ask, &from, YOU, &question);
@@ -884,12 +1033,11 @@ impl EngineRpc {
         for group in pr_groups {
             self.sync_pr_ask(group.as_deref(), now);
         }
-        for (orchestrator, cards) in wakes {
-            let ids: Vec<&str> = cards.iter().map(|(id, _, _)| id.as_str()).collect();
-            let injected = zeron_doc::Injected::board_check(ids.iter().copied());
-            if let Err(error) = super::ops::deliver(self, &orchestrator, &stall_text(&cards), None, super::ops::When::Next, Some(injected)) {
-                tracing::warn!(%error, %orchestrator, "board: couldn't wake the orchestrator for its stalled cards");
-            }
+        for orchestrator in wakes {
+            self.nudge_stalled(&orchestrator, now);
+        }
+        for (orchestrator, state) in stall_groups {
+            self.sync_stall_notice(&orchestrator, state.as_ref(), now);
         }
         if !moved.is_empty() {
             tracing::info!(moved = %moved.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "), "board: cards moved");
@@ -958,24 +1106,15 @@ impl EngineRpc {
                         row.closed = Some(Closed { at: now, by: Mover::Engine, how: *how, note: note.clone() });
                     }
                     Act::ClearChecking => row.checking = None,
-                    Act::StallBegin { wake } => {
-                        row.stall = Some(Stall { since: now, woken_at: wake.then_some(now), settled_at: None, ask: None });
-                        if *wake {
-                            row.checking = Some(Checking { since: now, why: CheckWhy::Stall });
-                            applied.wake = true;
-                        }
-                    }
-                    Act::StallSettled { at } => {
-                        if let Some(s) = row.stall.as_mut() {
-                            s.settled_at = Some(*at);
-                        }
-                    }
+                    Act::StallBegin => row.stall = Some(Stall::new(now)),
+                    // (Its nudge, one message for every stalled card of its
+                    // orchestrator, goes after the pass: `nudge_stalled`.)
+                    Act::Nudge => applied.wake = true,
                     Act::ClearStall => row.stall = None,
                     Act::Unpause => {
                         item.paused_at = None;
                         unpaused_threads.extend(item.threads.iter().cloned());
                     }
-                    Act::Hold => row.held = true,
                     Act::DropThreads(gone) => {
                         for t in gone {
                             item.threads.retain(|x| x != t);
@@ -1011,7 +1150,6 @@ impl EngineRpc {
                             quiet: false,
                             origin: match raise {
                                 Raise::Failed => AskOrigin::BoardCheck,
-                                Raise::Stalled => AskOrigin::Stall,
                                 Raise::Review(_) => AskOrigin::Review,
                             },
                             turn_id: None,
@@ -1025,11 +1163,6 @@ impl EngineRpc {
                             deferred_until: None,
                         };
                         doc.upsert_ask(&ask);
-                        if *raise == Raise::Stalled
-                            && let Some(s) = row.stall.as_mut()
-                        {
-                            s.ask = Some(ask.id.clone());
-                        }
                         new_asks.push(ask.id.clone());
                         applied.raised.push((ask.id, from, question));
                     }
@@ -1307,6 +1440,184 @@ impl EngineRpc {
         if let Some((from, question)) = raised {
             orch.comms().say(CommKind::Ask, &from, YOU, &question);
         }
+    }
+
+    /// Nudges `orchestrator` about every stalled card of its, in one
+    /// message (`stall_text`), and moves each one's clock on: its next nudge
+    /// waits longer ([`derive::next_nudge`]). The cards told of.
+    pub(crate) fn nudge_stalled(&self, orchestrator: &str, now: DateTime<Utc>) -> Vec<String> {
+        let cards: Vec<(String, String, String)> = self.orchestration().workspace().write_orchestration(|doc| {
+            let mut out = Vec::new();
+            for item in doc.work_items_where(|i| !i.removed && i.orchestrator_id.as_deref() == Some(orchestrator)) {
+                let Some(mut row) = doc.board_card(&item.id) else { continue };
+                if row.closed.is_some() || row.status != CardStatus::Stalled || item.paused() {
+                    continue;
+                }
+                let Some(stall) = row.stall.as_mut() else { continue };
+                stall.woken_at = Some(now);
+                stall.nudges = stall.nudges.saturating_add(1);
+                row.updated_at = now;
+                doc.upsert_board_card(&row);
+                out.push((item.id.clone(), item.title.clone(), said_of(&row)));
+            }
+            out.sort();
+            out
+        });
+        if cards.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<String> = cards.iter().map(|(id, _, _)| id.clone()).collect();
+        let injected = zeron_doc::Injected::board_check(ids.iter().map(String::as_str));
+        if let Err(error) = super::ops::deliver(self, orchestrator, &stall_text(&cards), None, super::ops::When::Next, Some(injected)) {
+            tracing::warn!(%error, %orchestrator, "board: couldn't nudge the orchestrator about its stalled cards");
+        } else {
+            tracing::info!(%orchestrator, cards = ids.len(), "board: nudged the orchestrator about its stalled cards");
+        }
+        ids
+    }
+
+    /// Keeps the one notice to the person about `orchestrator`'s stalled
+    /// cards true (`state`: the orchestrator as this pass read it): open
+    /// while it can't act on them ([`cant_act`]), updated as they change,
+    /// closed "resolved" once it can or none is stalled. Told once: a
+    /// notice the person answered or dismissed isn't raised again while any
+    /// card stalled before that stays stalled.
+    pub(crate) fn sync_stall_notice(&self, orchestrator: &str, state: Option<&OwnerState>, now: DateTime<Utc>) {
+        let orch = self.orchestration();
+        let id = stall_notice_id(orchestrator);
+        let raised = orch.workspace().write_orchestration(|doc| {
+            let stalled: Vec<(WorkItem, BoardCard)> = doc
+                .work_items_where(|i| !i.removed && i.orchestrator_id.as_deref() == Some(orchestrator))
+                .into_iter()
+                .filter_map(|i| doc.board_card(&i.id).map(|c| (i, c)))
+                .filter(|(_, c)| c.closed.is_none() && c.status == CardStatus::Stalled && c.stall.is_some())
+                .collect();
+            let since = stalled.iter().filter_map(|(_, c)| c.stall.as_ref().map(|s| s.since)).min();
+            let nudged = stalled.iter().any(|(_, c)| c.stall.as_ref().is_some_and(|s| s.nudges > 0));
+            let why = since.zip(state).and_then(|(since, state)| cant_act(state, since, nudged, now));
+            let current = doc.ask(&id);
+            let open = current.as_ref().is_some_and(|a| a.state == AskState::Open);
+            let (Some(why), Some(since), Some(state)) = (why, since, state) else {
+                if let Some(mut a) = current.filter(|a| a.state == AskState::Open) {
+                    a.state = AskState::Answered;
+                    a.answer = Some(
+                        if stalled.is_empty() { "resolved: no card of its is stalled" } else { "resolved: it can act on them again" }.into(),
+                    );
+                    a.answered_at = Some(now);
+                    a.answered_via = Some(AnswerVia::Resolved);
+                    a.deferred_until = None;
+                    doc.upsert_ask(&a);
+                }
+                return None;
+            };
+            // Answered or dismissed by the person while these cards were
+            // stalled: told already.
+            if !open
+                && current.as_ref().is_some_and(|a| {
+                    a.answered_via != Some(AnswerVia::Resolved) && a.answered_at.is_some_and(|at| at >= since)
+                })
+            {
+                return None;
+            }
+            let titles: Vec<String> = stalled.iter().map(|(i, _)| i.title.clone()).collect();
+            let (question, context, options) = stall_notice(&state.name, why, &titles);
+            let mut ask = match current {
+                Some(a) if open => a,
+                // Opened anew.
+                _ => Ask {
+                    id: id.clone(),
+                    from_chat: orchestrator.to_owned(),
+                    orchestrator_id: Some(orchestrator.to_owned()),
+                    item_id: None,
+                    kind: AskKind::Decision,
+                    question: String::new(),
+                    options: Vec::new(),
+                    urgent: false,
+                    state: AskState::Open,
+                    answer: None,
+                    created_at: now,
+                    answered_at: None,
+                    dump_id: None,
+                    route_id: None,
+                    quiet: false,
+                    origin: AskOrigin::Stall,
+                    turn_id: None,
+                    updated_at: None,
+                    escalated_at: None,
+                    answered_via: None,
+                    images: Vec::new(),
+                    recommendation: None,
+                    links: Vec::new(),
+                    context: None,
+                    deferred_until: None,
+                },
+            };
+            let kind = if options.is_empty() { AskKind::Blocker } else { AskKind::Decision };
+            if open && ask.question == question && ask.context.as_deref() == Some(context.as_str()) && ask.options == options && ask.kind == kind {
+                return None;
+            }
+            if open {
+                ask.updated_at = Some(now);
+            }
+            ask.question = question.clone();
+            ask.context = Some(context);
+            ask.options = options;
+            ask.kind = kind;
+            doc.upsert_ask(&ask);
+            (!open).then(|| question)
+        });
+        if let Some(question) = raised {
+            orch.comms().say(CommKind::Ask, orchestrator, YOU, &question);
+            tracing::info!(%orchestrator, "board: told the person the orchestrator isn't picking up its stalled cards");
+        }
+    }
+
+    /// Asks the engines from before stalls became the orchestrator's alone
+    /// raised about stalled cards ("Nothing is moving on …"): closed as
+    /// superseded, once, at start. (The ones on open cards are closed by
+    /// their card's next pass too.)
+    pub(crate) fn supersede_stall_asks(&self, now: DateTime<Utc>) -> usize {
+        self.orchestration().workspace().write_orchestration(|doc| {
+            let old = doc.asks_where(|a| a.state == AskState::Open && a.origin == AskOrigin::Stall && a.item_id.is_some());
+            for mut a in old.iter().cloned() {
+                a.state = AskState::Answered;
+                a.answer = Some(format!("resolved: {}", derive::SUPERSEDED));
+                a.answered_at = Some(now);
+                a.answered_via = Some(AnswerVia::Resolved);
+                a.deferred_until = None;
+                doc.upsert_ask(&a);
+            }
+            old.len()
+        })
+    }
+
+    /// The person answered `orchestrator`'s stalled-cards notice with
+    /// `picked`: Resume lets it go on (unpaused, its queue released) and
+    /// nudges it about its stalled cards now. `true` when the engine did it.
+    fn answer_stall_notice(&self, orchestrator: &str, picked: Option<&str>, now: DateTime<Utc>) -> bool {
+        if !picked.is_some_and(|p| p == RESUME || p.starts_with(&format!("{RESUME} "))) {
+            return false;
+        }
+        let orch = self.orchestration();
+        orch.workspace().write_orchestration(|doc| {
+            if let Some(mut row) = doc.orchestrator(orchestrator).filter(|o| o.paused) {
+                row.paused = false;
+                row.updated_at = now;
+                doc.upsert_orchestrator(&row);
+            }
+        });
+        self.nudge_stalled(orchestrator, now);
+        if self.doc_host_ref().queue_held(orchestrator)
+            && let Some(rpc) = orch.rpc()
+        {
+            let chat = orchestrator.to_owned();
+            orch.spawn_cleanup(async move {
+                if let Err(error) = rpc.doc_host_ref().release_queue(&chat).await {
+                    tracing::warn!(%error, orchestrator = %chat, "board: the orchestrator's queue wasn't released");
+                }
+            });
+        }
+        true
     }
 
     /// The cards `chat` is a thread of (or, with a turn of its own on them,
@@ -1670,6 +1981,11 @@ impl EngineRpc {
     /// `picked` (an option's label) or `text`: the engine does it itself.
     /// `true` when it did (nothing is delivered to the asker then).
     pub(crate) fn answer_engine_ask(&self, ask: &Ask, picked: Option<&str>, text: &str, now: DateTime<Utc>) -> Result<bool, RpcError> {
+        if is_stall_notice(ask)
+            && let Some(o) = ask.orchestrator_id.as_deref()
+        {
+            return Ok(self.answer_stall_notice(o, picked, now));
+        }
         let Some(id) = ask.item_id.as_deref().filter(|_| ask.origin.engine()) else { return Ok(false) };
         let Some(card) = self.orchestration().item(id) else { return Ok(false) };
         let thread = card
@@ -1731,10 +2047,11 @@ struct Applied {
     recheck_stale: bool,
 }
 
-/// What a stalled card's orchestrator is told, once.
+/// What a stalled card's orchestrator is told: every stalled card of its, in
+/// one message, again with backoff while they stay stalled.
 pub(crate) fn stall_text(cards: &[(String, String, String)]) -> String {
     let mut out = String::from(
-        "[Board] Nothing is moving on these cards of yours. For each, do one: send its thread on (`send_message` in mode `queue` or `auto`, the default: neither cuts a turn it is in), ask the person what only they can decide (`ask`, on the card), or close it saying why (`item_close`). Any still unmoved 2 minutes after your turn goes to the person as a question.",
+        "[Board] Nothing is moving on these cards of yours. For each, do one: send its thread on (`send_message` in mode `queue` or `auto`, the default: neither cuts a turn it is in), ask the person what only they can decide (`ask`, on the card), or close it saying why (`item_close`). You'll be reminded while any stays unmoved; the person isn't asked about them.",
     );
     for (id, title, said) in cards {
         out.push_str(&format!("\n- \"{}\" ({}): {}", one_line(title, 80), one_line(id, 40), one_line(said, 160)));
@@ -1997,6 +2314,11 @@ pub(crate) fn start(orchestration: Orchestration) {
         // (`restart_resume.rs`); turned on after it, it's had here.
         if let Some(rpc) = orchestration.rpc() {
             rpc.resumes().started_up().await;
+            // (The person's Needs you loses the stall questions of before.)
+            let closed = rpc.supersede_stall_asks(Utc::now());
+            if closed > 0 {
+                tracing::info!(closed, "board: closed the stall questions of before as superseded");
+            }
         }
         if orchestration.take_start_up()
             && let Some(rpc) = orchestration.rpc()

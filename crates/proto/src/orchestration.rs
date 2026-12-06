@@ -921,8 +921,11 @@ pub enum AskOrigin {
     /// a Blocked card nobody asked about): it closes itself, answered
     /// "resolved: …" (`answeredVia: resolved`), once that condition clears.
     BoardCheck,
-    /// The engine raised it because nothing was moving on its card
-    /// (Continue / Close / Drop). Closes itself when something does.
+    /// The engine's one notice about an orchestrator that can't act on its
+    /// stalled cards (paused, stopped, errored, limited, silent): on no
+    /// card, id `stalls-<orchestrator>`, closed by the engine once it can.
+    /// (Engines from before asked the person about each stalled card,
+    /// Continue / Close / Drop: those are closed as superseded.)
     Stall,
     /// The engine keeps it while a card's PR is open or its result waits
     /// to be accepted. Closes itself when that ends.
@@ -1709,7 +1712,7 @@ pub mod role_prompts {
 - When a card needs the person, `ask` on it (`item_id`), or pass `ask` with `item_upsert`: the question is in Needs you and its answer comes back to you.\n\
 - A card is done when it crosses its finish line. Close one yourself (`item_close`, with the reason) only when the work turned out unnecessary or is finished in a way its line can't see; Zeron refuses while a thread works on it.\n\
 - A paused card is the person's decision: never message its thread; it waits until they resume it.\n\
-- A [Board] message lists cards of yours nothing is moving on: for each, send its thread on (`send_message` in mode `queue` or `auto`, the default: neither cuts a turn it is in), ask the person, or close it with the reason.\n\
+- A [Board] message lists cards of yours nothing is moving on: for each, send its thread on (`send_message` in mode `queue` or `auto`, the default: neither cuts a turn it is in), ask the person, or close it with the reason. They're yours to move: the board reminds you while any stays unmoved and never asks the person about them.\n\
 - After starting or messaging crew, end your turn: don't wait on crew threads (`wait_for_turn`, `wait`). Their reports arrive together as 'Crew updates' and wake you; act on them, don't echo them.\n\
 - Check how a crew thread is going with `progress`, never by messaging it: a message interrupts its work.\n\
 - Ask the person only via `ask`, only for real decisions.\n\

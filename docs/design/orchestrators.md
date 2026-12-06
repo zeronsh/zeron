@@ -351,7 +351,12 @@ Routes: `control "/control"` and `orchestrator "/orchestrator/:id"`.
    - any chip can be moved to another target from a menu.
    Older dumps collapse into a history list.
 2. **Needs you**: open asks plus chats awaiting input, urgent first. Each is answered inline (option
-   buttons, or a one-line field). Answered ones slide out.
+   buttons, or a one-line field). Answered ones slide out. A stalled card (started, nothing moving on
+   it) is never one: it shows "Stalled" in Planned and its orchestrator is nudged, all its stalled
+   cards in one [Board] message, again after 2, 10 and 30 minutes, then hourly, never mid-turn. Only
+   an orchestrator that can't act (paused, stopped with its queue held, errored, limited with no
+   switch, no turn for 2 hours) is one notice here, "Brain AI isn't picking up its stalled cards (N)",
+   with Resume where that fits; it closes itself once the orchestrator can act again.
 3. **Map**: the memorable piece. One lane per online device, labelled with name and a load bar.
    - Orchestrator nodes sit in their hue, on their host's lane.
    - Crew threads are pills on the lane of the machine they run on, joined to their orchestrator by a

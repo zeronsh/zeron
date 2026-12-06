@@ -90,7 +90,7 @@ pub(crate) fn finished(at: DateTime<Utc>) -> ThreadFact {
 }
 
 pub(crate) fn owner() -> Owner {
-    Owner { wakeable: true, live: false, started_at: None, ended_at: None }
+    Owner { wakeable: true, live: false, started_at: None, ended_at: None, nudged_at: None }
 }
 
 pub(crate) fn ask(id: &str, origin: AskOrigin, at: DateTime<Utc>) -> Ask {
@@ -162,16 +162,14 @@ impl Case {
                     self.row.closed = Some(Closed { at: now, by: Mover::Engine, how: *how, note: note.clone() })
                 }
                 Act::ClearChecking => self.row.checking = None,
-                Act::StallBegin { wake } => {
-                    self.row.stall = Some(Stall { since: now, woken_at: wake.then_some(now), settled_at: None, ask: None });
-                    if *wake {
-                        self.row.checking = Some(Checking { since: now, why: CheckWhy::Stall });
-                    }
+                Act::StallBegin => self.row.stall = Some(Stall::new(now)),
+                Act::Nudge => {
+                    let s = self.row.stall.as_mut().expect("a nudge is about a stalled card");
+                    s.woken_at = Some(now);
+                    s.nudges += 1;
                 }
-                Act::StallSettled { at } => self.row.stall.as_mut().unwrap().settled_at = Some(*at),
                 Act::ClearStall => self.row.stall = None,
                 Act::Unpause => self.item.paused_at = None,
-                Act::Hold => self.row.held = true,
                 Act::DropThreads(gone) => {
                     self.item.threads.retain(|t| !gone.contains(t));
                     self.threads.retain(|t| !gone.contains(&t.id));
@@ -182,13 +180,9 @@ impl Case {
                 Act::Raise(raise) => {
                     let origin = match raise {
                         Raise::Failed => AskOrigin::BoardCheck,
-                        Raise::Stalled => AskOrigin::Stall,
                         Raise::Review(_) => AskOrigin::Review,
                     };
                     let id = format!("raised-{}", self.asks.len());
-                    if *raise == Raise::Stalled {
-                        self.row.stall.as_mut().unwrap().ask = Some(id.clone());
-                    }
                     self.asks.push(ask(&id, origin, now));
                 }
                 Act::JoinPrAsk => {
@@ -498,7 +492,7 @@ fn work_on_its_way_is_running_until_the_thread_shows_it_or_the_wait_runs_out() {
     // Never picked up: no longer on its way (it stalls).
     let d = c.at(mins(1) + TimeDelta::seconds(IN_FLIGHT_SECS + 1));
     assert_ne!(d.status, CardStatus::Queued);
-    assert!(d.acts.contains(&Act::StallBegin { wake: true }));
+    assert!(d.acts.contains(&Act::StallBegin));
 }
 
 #[test]
@@ -605,8 +599,17 @@ fn a_paused_card_stays_paused_until_its_thread_starts_again() {
 
 // ── 6. Stalled ──────────────────────────────────────────────────────────────
 
+/// Whether `d` asked the person anything about the card itself.
+fn asked_the_person(d: &Derived) -> bool {
+    d.place == Place::NeedsYou || d.acts.iter().any(|a| matches!(a, Act::Raise(_)))
+}
+
+fn nudges(d: &Derived) -> usize {
+    d.acts.iter().filter(|a| **a == Act::Nudge).count()
+}
+
 #[test]
-fn a_stalled_card_wakes_its_orchestrator_once_then_asks_the_person() {
+fn a_stalled_card_nudges_its_orchestrator_with_backoff_and_never_asks_the_person() {
     // Its thread finished and reported nothing.
     let mut c = Case::with(finished(mins(5)));
     c.row.finish = Finish::of(FinishKind::Merged);
@@ -619,35 +622,55 @@ fn a_stalled_card_wakes_its_orchestrator_once_then_asks_the_person() {
         // (Looked at again when the wait runs out, at the latest.)
         assert!(d.recheck.is_some_and(|at| at <= mins(5) + TimeDelta::seconds(STALL_SETTLE_SECS)), "{after}s: {:?}", d.recheck);
     }
-    // Then its orchestrator is woken, once.
+    // Then it is stalled, quietly (Planned), and its orchestrator nudged.
     let woke = mins(5) + TimeDelta::seconds(STALL_SETTLE_SECS + 1);
     let d = c.step(woke);
-    assert_eq!(d.acts, [Act::StallBegin { wake: true }]);
-    assert_eq!((d.place, d.status), (Place::Running, CardStatus::Checking));
-    // Its turn runs.
+    assert_eq!(d.acts, [Act::StallBegin, Act::Nudge]);
+    assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Stalled));
+    assert_eq!(d.recheck, Some(woke + TimeDelta::seconds(NUDGE_BACKOFF_SECS[0])));
+    // Its turn runs: not nudged again meanwhile, whenever it's due.
     c.owner = Some(Owner { live: true, started_at: Some(woke + TimeDelta::seconds(2)), ..owner() });
-    let d = c.step(woke + TimeDelta::seconds(30));
-    assert_eq!((d.place, d.status), (Place::Running, CardStatus::Checking));
-    assert!(d.acts.is_empty(), "not woken again: {:?}", d.acts);
-    // It ended having done nothing about the card.
-    let ended = woke + TimeDelta::seconds(60);
+    for after in [30, NUDGE_BACKOFF_SECS[0] + 5, 900] {
+        let d = c.step(woke + TimeDelta::seconds(after));
+        assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Stalled));
+        assert!(d.acts.is_empty(), "never mid-turn: {:?}", d.acts);
+    }
+    // It ended having done nothing about the card: nudged again once its
+    // turn is over, then each gap longer, then hourly.
+    let ended = woke + TimeDelta::seconds(1000);
     c.owner = Some(Owner { started_at: Some(woke + TimeDelta::seconds(2)), ended_at: Some(ended), ..owner() });
-    let d = c.step(ended + TimeDelta::seconds(1));
-    assert_eq!((d.place, d.status), (Place::Running, CardStatus::Checking));
-    assert!(d.acts.contains(&Act::StallSettled { at: ended }));
-    assert!(!d.acts.iter().any(|a| matches!(a, Act::StallBegin { .. })), "one wake");
-    assert_eq!(d.recheck, Some(ended + TimeDelta::seconds(STALL_ASK_SECS)));
-    // Two minutes after that turn: the person is asked.
-    let d = c.step(ended + TimeDelta::seconds(STALL_ASK_SECS + 1));
-    assert_eq!((d.place, d.status), (Place::NeedsYou, CardStatus::Stalled));
-    assert!(d.acts.contains(&Act::Raise(Raise::Stalled)));
-    let (question, options, _) = raised_question(&c.item, &Raise::Stalled);
-    assert!(question.starts_with("Nothing is moving on"));
-    assert_eq!(options.iter().map(|(l, _)| *l).collect::<Vec<_>>(), [CONTINUE, CLOSE, DROP]);
-    // And stays asked, not asked again.
-    let d = c.step(ended + TimeDelta::seconds(STALL_ASK_SECS + 600));
-    assert_eq!((d.place, d.status), (Place::NeedsYou, CardStatus::Stalled));
-    assert!(!d.acts.iter().any(|a| matches!(a, Act::Raise(_))));
+    let mut at = ended + TimeDelta::seconds(1);
+    let mut sent = vec![];
+    for _ in 0..6 {
+        let d = c.step(at);
+        assert_eq!(nudges(&d), 1, "{at}: {:?}", d.acts);
+        assert!(!asked_the_person(&d), "{at}: {d:?}");
+        sent.push(at);
+        let next = d.recheck.expect("a next nudge");
+        // Not a moment before.
+        let d = c.step(next - TimeDelta::seconds(1));
+        assert_eq!(nudges(&d), 0, "{:?}", d.acts);
+        at = next;
+    }
+    let gaps: Vec<i64> = sent.windows(2).map(|w| (w[1] - w[0]).num_seconds()).collect();
+    // (The first two: 2 minutes from the first nudge to the one after its
+    // turn, then 10, 30, and hourly.)
+    assert_eq!((sent[0] - woke).num_seconds(), 1001);
+    assert_eq!(gaps, [600, 1800, 3600, 3600, 3600]);
+    assert_eq!(c.row.stall.as_ref().map(|s| s.nudges), Some(7));
+    assert!(c.asks.is_empty(), "nothing raised for the person");
+}
+
+#[test]
+fn a_card_stalling_just_after_another_waits_for_the_next_nudge() {
+    // Its orchestrator was nudged 30 s ago about another stalled card.
+    let mut c = Case::with(finished(mins(5)));
+    c.owner = Some(Owner { nudged_at: Some(mins(20) - TimeDelta::seconds(30)), ..owner() });
+    let d = c.step(mins(20));
+    assert_eq!(d.acts, [Act::StallBegin]);
+    assert_eq!(d.recheck, Some(mins(20) + TimeDelta::seconds(NUDGE_BACKOFF_SECS[0] - 30)));
+    let d = c.step(mins(20) + TimeDelta::seconds(NUDGE_BACKOFF_SECS[0] - 30));
+    assert_eq!(d.acts, [Act::Nudge]);
 }
 
 #[test]
@@ -664,46 +687,46 @@ fn a_stall_is_over_when_something_moves() {
 }
 
 #[test]
-fn with_no_orchestrator_to_wake_the_person_is_asked_after_the_wait() {
-    let mut c = Case::with(ThreadFact { ended_at: Some(mins(5)), active_at: Some(mins(5)), ..thread(Thread::Stopped { at: mins(5) }) });
-    c.owner = Some(Owner { wakeable: false, ..owner() });
-    let began = mins(7);
-    let d = c.step(began);
-    assert_eq!(d.acts, [Act::StallBegin { wake: false }]);
-    assert_eq!((d.place, d.status), (Place::Running, CardStatus::Checking));
-    let d = c.step(began + TimeDelta::seconds(STALL_ASK_SECS + 1));
-    assert_eq!((d.place, d.status), (Place::NeedsYou, CardStatus::Stalled));
+fn with_no_orchestrator_to_nudge_it_stays_quietly_stalled() {
+    for owner in [Some(Owner { wakeable: false, ..owner() }), None] {
+        let mut c = Case::with(ThreadFact { ended_at: Some(mins(5)), active_at: Some(mins(5)), ..thread(Thread::Stopped { at: mins(5) }) });
+        c.owner = owner.clone();
+        let d = c.step(mins(7));
+        assert_eq!(d.acts, [Act::StallBegin], "{owner:?}");
+        assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Stalled));
+        for at in [mins(10), mins(60), mins(600)] {
+            let d = c.step(at);
+            assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Stalled));
+            assert!(d.acts.is_empty(), "{owner:?} {at}: {:?}", d.acts);
+        }
+        assert!(c.asks.is_empty());
+    }
 }
 
 #[test]
-fn a_dismissed_stall_question_leaves_the_card_alone() {
+fn an_old_stall_question_is_closed_as_superseded() {
+    // An engine from before asked the person: open in Needs you.
     let mut c = Case::with(finished(mins(5)));
-    c.owner = Some(Owner { wakeable: false, ..owner() });
     c.row.finish = Finish::of(FinishKind::Merged);
-    c.step(mins(7));
-    c.step(mins(7) + TimeDelta::seconds(STALL_ASK_SECS + 1));
-    assert_eq!(c.asks.len(), 1);
-    // Dismissed by an app from before the hold (which sets `held` itself).
-    c.asks[0].state = AskState::Dismissed;
-    c.asks[0].answered_at = Some(mins(10));
-    let d = c.step(mins(10));
+    c.row.stall = Some(Stall { woken_at: Some(mins(7)), settled_at: Some(mins(8)), ask: Some("s1".into()), ..Stall::new(mins(7)) });
+    c.asks = vec![ask("s1", AskOrigin::Stall, mins(10))];
+    let d = c.step(mins(30));
+    assert!(d.acts.contains(&Act::Resolve { ask: "s1".into(), why: SUPERSEDED.into() }), "{:?}", d.acts);
+    assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Stalled));
+    // Its stall starts over, its orchestrator's.
+    assert_eq!(d.acts.iter().filter(|a| matches!(a, Act::ClearStall | Act::StallBegin | Act::Nudge)).count(), 3, "{:?}", d.acts);
+    assert_eq!(c.asks[0].state, AskState::Answered);
+    assert_eq!(c.row.stall.as_ref().map(|s| (s.ask.clone(), s.nudges)), Some((None, 1)));
+    // Already answered (or dismissed, which held the card): left as it is.
+    let mut held = Case::with(finished(mins(5)));
+    held.row.held = true;
+    held.row.stall = Some(Stall { ask: Some("s1".into()), ..Stall::new(mins(7)) });
+    let mut dismissed = ask("s1", AskOrigin::Stall, mins(10));
+    dismissed.state = AskState::Dismissed;
+    held.asks = vec![dismissed];
+    let d = held.step(mins(30));
     assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Held));
-    assert!(c.row.held);
-    let d = c.step(mins(60));
-    assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Held), "not asked again");
-    assert!(d.acts.is_empty());
-    // Its thread put to work is Running while it works, and held again
-    // after, with no question: left alone until the person lets it go (or
-    // answers Continue, or it is started again), which takes the hold off.
-    c.threads = vec![ThreadFact { active_at: Some(mins(61)), ..thread(Thread::Live { started_at: Some(mins(61)) }) }];
-    assert_eq!(c.step(mins(62)).place, Place::Running);
-    c.threads = vec![finished(mins(70))];
-    let d = c.step(mins(75));
-    assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Held));
-    assert!(d.acts.is_empty(), "{:?}", d.acts);
-    c.row.held = false;
-    let d = c.step(mins(76));
-    assert!(d.acts.contains(&Act::StallBegin { wake: false }), "let go, it is checked again: {:?}", d.acts);
+    assert!(!d.acts.iter().any(|a| matches!(a, Act::Resolve { .. } | Act::Nudge)), "{:?}", d.acts);
 }
 
 #[test]
@@ -715,7 +738,7 @@ fn an_archived_thread_comes_off_a_stalled_card_and_it_stays_started() {
     assert!(c.item.threads.is_empty());
     // Still a started card (its chat link says so): its stall goes on.
     let d = c.step(mins(31));
-    assert_eq!((d.place, d.status), (Place::Running, CardStatus::Checking));
+    assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Stalled));
     assert!(c.row.stall.is_some());
 }
 
@@ -730,7 +753,7 @@ fn quiet(t: ThreadFact) -> Case {
 }
 
 fn stalls(d: &Derived) -> bool {
-    d.acts.iter().any(|a| matches!(a, Act::StallBegin { .. } | Act::Raise(Raise::Stalled)))
+    d.acts.iter().any(|a| matches!(a, Act::StallBegin | Act::Nudge)) || d.status == CardStatus::Stalled
 }
 
 #[test]
@@ -772,20 +795,20 @@ fn a_thread_with_background_tasks_is_never_stalled() {
     }
     assert!(c.row.stall.is_none());
     // A stall already begun (nobody to wake) is over once the thread is
-    // seen busy, and the person isn't asked.
+    // seen busy.
     let mut c = quiet(finished(mins(5)));
     c.owner = Some(Owner { wakeable: false, ..owner() });
     c.step(mins(20));
     assert!(c.row.stall.is_some());
     c.threads[0].busy = Some("npm test".into());
-    let d = c.step(mins(20) + TimeDelta::seconds(STALL_ASK_SECS + 1));
+    let d = c.step(mins(22) + TimeDelta::seconds(1));
     assert!(d.acts.contains(&Act::ClearStall), "{:?}", d.acts);
     assert!(!stalls(&d), "{:?}", d.acts);
     assert!(c.row.stall.is_none());
     // Its task done, it is truly idle: the stall check runs again.
     c.threads[0].busy = None;
     let d = c.step(mins(30));
-    assert!(d.acts.contains(&Act::StallBegin { wake: false }), "{:?}", d.acts);
+    assert!(d.acts.contains(&Act::StallBegin), "{:?}", d.acts);
     // A done report still closes the card while a dev server runs on.
     let mut c = quiet(ThreadFact { busy: Some("npm run dev".into()), ..finished(mins(5)) });
     c.row.finish = Finish::of(FinishKind::Report);
@@ -812,15 +835,16 @@ fn a_truly_idle_thread_with_no_report_stalls_after_the_grace() {
     let d = c.step(mins(5) + TimeDelta::seconds(STALL_SETTLE_SECS - 1));
     assert!(!stalls(&d), "inside the grace: {:?}", d.acts);
     let d = c.step(mins(5) + TimeDelta::seconds(STALL_SETTLE_SECS + 1));
-    assert_eq!(d.acts, [Act::StallBegin { wake: true }]);
+    assert_eq!(d.acts, [Act::StallBegin, Act::Nudge]);
 }
 
 #[test]
-fn a_dismissed_stall_stays_left_alone_while_its_thread_is_busy() {
+fn a_held_card_stays_left_alone_while_its_thread_is_busy() {
     let mut c = quiet(ThreadFact { busy: Some("npm run dev".into()), ..finished(mins(5)) });
-    c.row.stall = Some(Stall { since: mins(10), woken_at: Some(mins(10)), settled_at: Some(mins(11)), ask: Some("s1".into()) });
+    c.row.held = true;
     let d = c.at(mins(20));
     assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Held));
+    assert!(!stalls(&d));
 }
 
 // ── Invariants ──────────────────────────────────────────────────────────────
@@ -869,10 +893,13 @@ fn every_case() -> Vec<(String, Case)> {
         ("work just sent", Box::new(|c| c.row.work_at = Some(mins(20) - TimeDelta::seconds(20)))),
         ("checking", Box::new(|c| c.row.checking = Some(Checking { since: mins(19), why: CheckWhy::Report }))),
         ("stalled woken", Box::new(|c| {
-            c.row.stall = Some(Stall { since: mins(10), woken_at: Some(mins(10)), settled_at: Some(mins(11)), ask: None })
+            c.row.stall = Some(Stall { woken_at: Some(mins(10)), nudges: 1, ..Stall::new(mins(10)) })
         })),
-        ("stall asked", Box::new(|c| {
-            c.row.stall = Some(Stall { since: mins(10), woken_at: Some(mins(10)), settled_at: Some(mins(11)), ask: Some("s1".into()) })
+        ("stall asked (before)", Box::new(|c| {
+            c.row.stall = Some(Stall { woken_at: Some(mins(10)), settled_at: Some(mins(11)), ask: Some("s1".into()), ..Stall::new(mins(10)) })
+        })),
+        ("stalled, nudged long ago", Box::new(|c| {
+            c.row.stall = Some(Stall { woken_at: Some(mins(10)), nudges: 4, ..Stall::new(mins(-200)) })
         })),
         ("held", Box::new(|c| c.row.held = true)),
         ("paused", Box::new(|c| c.item.paused_at = Some(mins(8)))),
@@ -938,11 +965,9 @@ fn something_is_on_it(c: &Case, now: DateTime<Utc>) -> bool {
         .filter_map(|t| t.ended_at)
         .chain(c.owner.as_ref().and_then(|o| o.ended_at))
         .any(|e| now - e < TimeDelta::seconds(HANDOFF_SECS));
-    // The engine's own check of a stalled card, which has a deadline.
-    let checking_a_stall = c.row.stall.as_ref().is_some_and(|s| s.ask.is_none());
     // Its session says a thread of it is busy (a background task, a wait).
     let busy = c.threads.iter().any(|t| t.busy.is_some() && !t.elsewhere);
-    live || busy || in_flight || resuming || owner_turn || just_ended || checking_a_stall
+    live || busy || in_flight || resuming || owner_turn || just_ended
 }
 
 #[test]
@@ -961,13 +986,16 @@ fn every_card_is_in_exactly_one_place_and_running_is_never_empty() {
         // The status belongs to the place.
         let fits = match d.place {
             Place::NeedsYou | Place::Snoozed => {
-                matches!(d.status, CardStatus::Asked | CardStatus::Failed | CardStatus::Review | CardStatus::Stalled)
+                matches!(d.status, CardStatus::Asked | CardStatus::Failed | CardStatus::Review)
             }
             Place::Running => matches!(
                 d.status,
                 CardStatus::Working | CardStatus::Waiting | CardStatus::Limited | CardStatus::Checking | CardStatus::Queued
             ),
-            Place::Planned => matches!(d.status, CardStatus::Next | CardStatus::Held | CardStatus::Paused | CardStatus::After),
+            Place::Planned => matches!(
+                d.status,
+                CardStatus::Next | CardStatus::Held | CardStatus::Paused | CardStatus::After | CardStatus::Stalled
+            ),
             Place::Done => d.status == CardStatus::Done,
             Place::Dropped => d.status == CardStatus::Dropped,
             Place::Other => false,
@@ -980,6 +1008,9 @@ fn every_card_is_in_exactly_one_place_and_running_is_never_empty() {
         if closed_stands {
             assert!(d.place.closed(), "{name}: closed, yet {:?}", d.place);
         }
+        // A stall is never the person's question.
+        assert!(!d.acts.iter().any(|a| matches!(a, Act::Raise(_))) || d.status != CardStatus::Stalled, "{name}");
+        assert!(!c.asks.iter().any(|a| a.origin == AskOrigin::Stall && a.state == AskState::Open && d.asks.contains(&a.id)), "{name}");
         if d.place == Place::NeedsYou {
             let asked = c.asks.iter().any(|a| a.state == AskState::Open && !a.deferred(now))
                 || d.acts.iter().any(|a| matches!(a, Act::Raise(_) | Act::JoinPrAsk))
@@ -992,8 +1023,7 @@ fn every_card_is_in_exactly_one_place_and_running_is_never_empty() {
         }
         // Nothing sits in Running with nothing provably on it.
         if d.place == Place::Running {
-            let beginning = d.acts.iter().any(|a| matches!(a, Act::StallBegin { .. }));
-            assert!(something_is_on_it(&c, now) || beginning, "{name}: Running on nothing ({:?}, {:?})", d.status, d.why);
+            assert!(something_is_on_it(&c, now), "{name}: Running on nothing ({:?}, {:?})", d.status, d.why);
         }
         // Applied, it is stable: worked out again at once, the same place
         // and nothing more to do.
@@ -1001,7 +1031,7 @@ fn every_card_is_in_exactly_one_place_and_running_is_never_empty() {
         let again = c.at(now);
         assert_eq!(again.place, d.place, "{name}: {:?} then {:?}", d.status, again.status);
         assert!(
-            !again.acts.iter().any(|a| matches!(a, Act::Raise(_) | Act::StallBegin { .. } | Act::Close { .. } | Act::Reopen)),
+            !again.acts.iter().any(|a| matches!(a, Act::Raise(_) | Act::StallBegin | Act::Nudge | Act::Close { .. } | Act::Reopen)),
             "{name}: acts twice: {:?}",
             again.acts
         );
@@ -1043,7 +1073,6 @@ fn the_engines_asks_carry_their_answers() {
     let it = item();
     for (raise, labels) in [
         (Raise::Failed, vec![RETRY, DROP]),
-        (Raise::Stalled, vec![CONTINUE, CLOSE, DROP]),
         (Raise::Review(Some("PR #7".into())), vec![LOOKS_GOOD]),
     ] {
         let (question, options, context) = raised_question(&it, &raise);
@@ -1082,20 +1111,21 @@ fn log_a_thread_that_finishes_silently_is_checked_once_and_never_put_up_for_revi
         assert!(d.acts.is_empty());
         steps.push(d);
     }
-    // Still nothing: its orchestrator is woken once, then the person asked.
+    // Still nothing: stalled, its orchestrator nudged; never the person.
     let woke = mins(24) + TimeDelta::seconds(STALL_SETTLE_SECS + 1);
     steps.push(c.step(woke));
     c.owner = Some(Owner { started_at: Some(woke + TimeDelta::seconds(3)), ended_at: Some(woke + TimeDelta::seconds(50)), ..owner() });
     steps.push(c.step(woke + TimeDelta::seconds(51)));
-    steps.push(c.step(woke + TimeDelta::seconds(50 + STALL_ASK_SECS + 1)));
+    steps.push(c.step(woke + TimeDelta::seconds(50 + NUDGE_BACKOFF_SECS[0] + 1)));
     // Ten minutes on (when the old check moved it to Review): where it was.
     steps.push(c.step(mins(35)));
     steps.push(c.step(mins(36)));
     let last = steps.last().unwrap();
-    assert_eq!((last.place, last.status), (Place::NeedsYou, CardStatus::Stalled));
+    assert_eq!((last.place, last.status), (Place::Planned, CardStatus::Stalled));
     let acts = acts_of(&steps);
-    assert_eq!(acts.iter().filter(|a| matches!(a, Act::StallBegin { wake: true })).count(), 1, "one wake");
-    assert_eq!(acts.iter().filter(|a| matches!(a, Act::Raise(Raise::Stalled))).count(), 1, "one question");
+    assert_eq!(acts.iter().filter(|a| matches!(a, Act::StallBegin)).count(), 1, "stalled once");
+    assert_eq!(acts.iter().filter(|a| matches!(a, Act::Nudge)).count(), 2, "nudged twice: {acts:?}");
+    assert!(!steps.iter().any(asked_the_person), "never asked");
     assert!(steps.iter().all(|d| d.status != CardStatus::Review), "never put up for review with nothing to review");
 }
 
@@ -1197,7 +1227,7 @@ fn log_a_lane_card_runs_each_job_and_rests_done_between_them() {
         steps.push(d);
     }
     let acts = acts_of(&steps);
-    assert!(!acts.iter().any(|a| matches!(a, Act::StallBegin { .. } | Act::Raise(_))), "never stalled, never asked: {acts:?}");
+    assert!(!acts.iter().any(|a| matches!(a, Act::StallBegin | Act::Nudge | Act::Raise(_))), "never stalled, never asked: {acts:?}");
 }
 
 /// `764f1ae0` "iOS: port Android's Live screen": corrected 34 times (stale,
@@ -1269,13 +1299,14 @@ fn log_a_dismissed_ask_alone_doesnt_put_a_card_to_work() {
     dismissed.state = AskState::Dismissed;
     dismissed.answered_at = Some(mins(0));
     c.asks = vec![dismissed];
-    // Nothing works on it: the engine checks (its orchestrator woken once),
-    // and with nothing still, asks.
+    // Nothing works on it: stalled, its orchestrator nudged, and nudged
+    // again while it stays so; the person is never asked about it.
     let d = c.step(mins(0) + TimeDelta::seconds(5));
-    assert_eq!(d.acts, [Act::StallBegin { wake: true }]);
-    assert_eq!((d.place, d.status), (Place::Running, CardStatus::Checking));
+    assert_eq!(d.acts, [Act::StallBegin, Act::Nudge]);
+    assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Stalled));
     let d = c.step(mins(0) + TimeDelta::seconds(CHECK_HANDOFF_SECS + 5));
-    assert!(d.acts.contains(&Act::ClearChecking), "the wake never came: {:?}", d.acts);
-    let d = c.step(mins(0) + TimeDelta::seconds(CHECK_HANDOFF_SECS + STALL_ASK_SECS + 10));
-    assert_eq!((d.place, d.status), (Place::NeedsYou, CardStatus::Stalled));
+    assert!(d.acts.is_empty(), "{:?}", d.acts);
+    let d = c.step(mins(0) + TimeDelta::seconds(NUDGE_BACKOFF_SECS[0] + 10));
+    assert_eq!(d.acts, [Act::Nudge]);
+    assert!(!asked_the_person(&d));
 }

@@ -8,7 +8,7 @@
 //! left something to look at.
 
 use zeron_proto::orchestration::{
-    CheckWhy, Checking, Dump, Mover, Place, Priority, Route, RouteIntent, RouteRef, RouteState, RouteTarget, WorkItemPatch,
+    CardStatus, CheckWhy, Checking, Dump, Mover, Place, Priority, Route, RouteIntent, RouteRef, RouteState, RouteTarget, WorkItemPatch,
     WorkState, prompt_text::one_line,
 };
 use zeron_rpc::RpcError;
@@ -335,7 +335,9 @@ impl EngineRpc {
                 // (Not closed, paused or waiting to start: by its row, else,
                 // from before places, its old column.)
                 let at_work = match state.cards.iter().find(|c| c.id == item) {
-                    Some(row) => matches!(row.place, Place::Running | Place::NeedsYou | Place::Snoozed),
+                    Some(row) => {
+                        matches!(row.place, Place::Running | Place::NeedsYou | Place::Snoozed) || row.status == CardStatus::Stalled
+                    }
                     None => card.state == WorkState::Active,
                 };
                 if !at_work

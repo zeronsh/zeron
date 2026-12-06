@@ -28,15 +28,17 @@
 //!    thread of it works, and never stalls: it waits until it is started,
 //!    resumed or let go.
 //! 6. **None of the above (started, nobody on it, nobody asked): stalled.**
-//!    The engine wakes its orchestrator once with the three real choices
-//!    (continue, ask, close); still stalled [`STALL_ASK_SECS`] after that
-//!    turn ends, the engine asks the person itself ("Nothing is moving on
-//!    this": Continue / Close / Drop), which is rung 2. While the engine's
-//!    own check runs the card reads "Orchestrator checking" in Running: the
-//!    check is on it, and it has a deadline. Never while a thread of it is
-//!    busy by its session (a background task, a blocked wait, its terminal
-//!    at work: Running, waiting on that), nor until
-//!    [`STALL_SETTLE_SECS`] after the last thing its threads did.
+//!    Quietly, in Planned ("Stalled"): never a question to the person. The
+//!    engine nudges its orchestrator with the three real choices (continue,
+//!    ask, close), every stalled card of that orchestrator in one message,
+//!    never while it is in a turn, and again while nothing moves on it:
+//!    [`NUDGE_BACKOFF_SECS`] apart, then hourly. Only when the orchestrator
+//!    itself can't act (paused, stopped with its queue held, errored,
+//!    limited with no switch, silent for [`UNANSWERED_SECS`]) is the person
+//!    told, once per orchestrator (`board.rs`, `sync_stall_notice`). Never
+//!    while a thread of it is busy by its session (a background task, a
+//!    blocked wait, its terminal at work: Running, waiting on that), nor
+//!    until [`STALL_SETTLE_SECS`] after the last thing its threads did.
 //!
 //! [`derive`] also says what the engine must do for the place to be true
 //! ([`Act`]): record a closing, raise or resolve one of its own asks, wake
@@ -64,9 +66,21 @@ pub(crate) const STALL_SETTLE_SECS: i64 = 90;
 pub(crate) const IN_FLIGHT_SECS: i64 = 120;
 /// How long an orchestrator woken for a card has to start that turn.
 pub(crate) const CHECK_HANDOFF_SECS: i64 = 90;
-/// How long after its orchestrator's turn on a stalled card ended (or, with
-/// no orchestrator to wake, after the stall was found) the person is asked.
-pub(crate) const STALL_ASK_SECS: i64 = 120;
+/// How long after a nudge about its stalled cards an orchestrator that
+/// hasn't moved them is nudged again: the first gap, the second, the third,
+/// then every one after.
+pub(crate) const NUDGE_BACKOFF_SECS: [i64; 4] = [2 * 60, 10 * 60, 30 * 60, 60 * 60];
+/// How long an orchestrator may leave every nudge unanswered (no turn
+/// started since its stalled cards were found) before the person is told it
+/// isn't picking them up.
+pub(crate) const UNANSWERED_SECS: i64 = 2 * 60 * 60;
+
+/// When an orchestrator told about stalled cards `nudges` times already is
+/// nudged again: [`NUDGE_BACKOFF_SECS`] after `last`.
+pub(crate) fn next_nudge(last: DateTime<Utc>, nudges: u32) -> DateTime<Utc> {
+    let i = (nudges.max(1) as usize - 1).min(NUDGE_BACKOFF_SECS.len() - 1);
+    last + TimeDelta::seconds(NUDGE_BACKOFF_SECS[i])
+}
 
 /// One of a card's threads, as the ladder reads it.
 #[derive(Debug, Clone, PartialEq)]
@@ -116,6 +130,9 @@ pub(crate) struct Owner {
     /// When its latest turn started, and when its last one ended.
     pub started_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
+    /// When it was last nudged about any stalled card of its (the nudge is
+    /// one message for all of them).
+    pub nudged_at: Option<DateTime<Utc>>,
 }
 
 /// The Brain dump route a card came from.
@@ -157,8 +174,6 @@ pub(crate) struct Facts<'a> {
 pub(crate) enum Raise {
     /// Its thread stopped on an error: Retry / Drop.
     Failed,
-    /// Nothing is moving on it: Continue / Close / Drop.
-    Stalled,
     /// A result to accept (its line, when its route left one): Looks good,
     /// or what to change.
     Review(Option<String>),
@@ -180,18 +195,15 @@ pub(crate) enum Act {
     /// An ask of the engine's own whose condition cleared: closed
     /// "resolved: why".
     Resolve { ask: String, why: String },
-    /// Nothing is moving on it: the check begins (its orchestrator woken,
-    /// when it has one to wake).
-    StallBegin { wake: bool },
-    /// The wake turn ended (or was given up on).
-    StallSettled { at: DateTime<Utc> },
-    /// Something moves on it again, or the person was asked and answered.
+    /// Nothing is moving on it: it is stalled from now.
+    StallBegin,
+    /// Its orchestrator is nudged about it now (with every other stalled
+    /// card of its, in one message).
+    Nudge,
+    /// Something moves on it again.
     ClearStall,
     /// Its thread works again, started after the pause: no longer paused.
     Unpause,
-    /// The engine asked about it and nothing came of the answer: left alone
-    /// until work is sent to it again.
-    Hold,
     /// Threads archived or gone: off the card, kept as chat links.
     DropThreads(Vec<String>),
 }
@@ -205,7 +217,8 @@ pub(crate) enum Why {
     /// Its thread waits for the person in its own chat.
     AwaitingInput,
     Failed,
-    StallAsked,
+    /// Nothing moves on it: its orchestrator is nudged.
+    Stalled,
     Review,
     ThreadLive,
     WorkSent,
@@ -342,14 +355,34 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
         });
     };
 
-    // ── 1. Its finish line ──────────────────────────────────────────────────
-    if let Some(c) = closed {
-        for origin in [AskOrigin::BoardCheck, AskOrigin::Stall, AskOrigin::Review] {
-            resolve(&mut open, &mut acts, origin, if c.dropped() { "the card was dropped" } else { "the card is done" });
+    // A question about its stall the engine asked the person before stalls
+    // became its orchestrator's alone: superseded, closed. (Its stall starts
+    // over, with nudges.)
+    let mut superseded = false;
+    open.retain(|a| {
+        let old = a.origin == AskOrigin::Stall && mine(a);
+        if old {
+            acts.push(Act::Resolve { ask: a.id.clone(), why: SUPERSEDED.to_owned() });
+            superseded = true;
         }
-        if card.stall.is_some() {
+        !old
+    });
+    let stall = card.stall.as_ref().filter(|s| !superseded && s.ask.is_none());
+    if card.stall.is_some() && stall.is_none() {
+        acts.push(Act::ClearStall);
+    }
+    let clear_stall = |acts: &mut Vec<Act>| {
+        if stall.is_some() && !acts.contains(&Act::ClearStall) {
             acts.push(Act::ClearStall);
         }
+    };
+
+    // ── 1. Its finish line ──────────────────────────────────────────────────
+    if let Some(c) = closed {
+        for origin in [AskOrigin::BoardCheck, AskOrigin::Review] {
+            resolve(&mut open, &mut acts, origin, if c.dropped() { "the card was dropped" } else { "the card is done" });
+        }
+        clear_stall(&mut acts);
         if card.checking.is_some() && !acts.contains(&Act::ClearChecking) {
             acts.push(Act::ClearChecking);
         }
@@ -398,12 +431,10 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
         }
     };
     if let Some((how, note)) = crossing {
-        for origin in [AskOrigin::BoardCheck, AskOrigin::Stall, AskOrigin::Review] {
+        for origin in [AskOrigin::BoardCheck, AskOrigin::Review] {
             resolve(&mut open, &mut acts, origin, "the card is done");
         }
-        if card.stall.is_some() {
-            acts.push(Act::ClearStall);
-        }
+        clear_stall(&mut acts);
         if card.checking.is_some() && !acts.contains(&Act::ClearChecking) {
             acts.push(Act::ClearChecking);
         }
@@ -417,7 +448,6 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
     // ── 2. Needs the person ─────────────────────────────────────────────────
     if working {
         resolve(&mut open, &mut acts, AskOrigin::BoardCheck, "its thread is working again");
-        resolve(&mut open, &mut acts, AskOrigin::Stall, "its thread is working again");
         resolve(&mut open, &mut acts, AskOrigin::Review, "its thread is working again");
     }
     let mut raised: Option<(CardStatus, Why)> = None;
@@ -475,20 +505,18 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
     let ask_ids: Vec<String> = awake.iter().chain(snoozed.iter()).map(|a| a.id.clone()).collect();
     let status_of = |a: &Ask| match a.origin {
         AskOrigin::BoardCheck => CardStatus::Failed,
-        AskOrigin::Stall => CardStatus::Stalled,
         AskOrigin::Review => CardStatus::Review,
         _ => CardStatus::Asked,
     };
     let why_of = |a: &Ask| match a.origin {
         AskOrigin::BoardCheck => Why::Failed,
-        AskOrigin::Stall => Why::StallAsked,
         AskOrigin::Review => Why::Review,
         _ => Why::Asked(one_line(&a.question, 100)),
     };
     // (The first put-off ask to come back moves it.)
     let returns = snoozed.first().and_then(|a| a.deferred_until);
     if let Some(first) = awake.first() {
-        // A stall the person is asked about is the ask's now.
+        clear_stall(&mut acts);
         return Derived {
             asks: ask_ids,
             acts,
@@ -497,13 +525,12 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
         };
     }
     if let Some((status, why)) = raised {
+        clear_stall(&mut acts);
         return Derived { asks: ask_ids, acts, recheck, ..Derived::at(Place::NeedsYou, status, why) };
     }
     if let Some(t) = here.iter().find(|t| t.awaiting_input && !t.elsewhere) {
         let _ = t;
-        if card.stall.is_some() {
-            acts.push(Act::ClearStall);
-        }
+        clear_stall(&mut acts);
         return Derived {
             asks: ask_ids,
             note: Some("Answer in its thread".into()),
@@ -520,8 +547,8 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
         // held: its thread answering a question isn't the card started, and
         // it goes back to Planned when the thread rests.
         let moving = !matches!(why, Why::OwnerChecking(CheckWhy::Stall) | Why::Settling);
-        if moving && card.stall.is_some() {
-            acts.push(Act::ClearStall);
+        if moving {
+            clear_stall(&mut acts);
         }
         Derived { note, until, asks: ask_ids.clone(), acts, recheck: sooner(recheck, returns), ..Derived::at(Place::Running, status, why) }
     };
@@ -566,6 +593,7 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
 
     // ── 4. Its asks are all put off ─────────────────────────────────────────
     if let Some(first) = snoozed.first() {
+        clear_stall(&mut acts);
         return Derived {
             until: first.deferred_until,
             asks: ask_ids,
@@ -577,9 +605,7 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
 
     // ── 5. Planned ──────────────────────────────────────────────────────────
     let planned = |status: CardStatus, why: Why, note: Option<String>, mut acts: Vec<Act>| {
-        if card.stall.is_some() {
-            acts.push(Act::ClearStall);
-        }
+        clear_stall(&mut acts);
         Derived { note, acts, recheck, ..Derived::at(Place::Planned, status, why) }
     };
     if item.paused() {
@@ -611,23 +637,15 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
     if !gone.is_empty() {
         acts.push(Act::DropThreads(gone));
     }
-    let wakeable = f.owner.as_ref().is_some_and(|o| o.wakeable);
     let checking_d = |acts: Vec<Act>, until: DateTime<Utc>| Derived {
         acts,
         recheck: sooner(recheck, Some(until)),
         ..Derived::at(Place::Running, CardStatus::Checking, Why::Settling)
     };
-    let ask_now = |mut acts: Vec<Act>| {
-        acts.push(Act::Raise(Raise::Stalled));
-        Derived { acts, recheck, ..Derived::at(Place::NeedsYou, CardStatus::Stalled, Why::StallAsked) }
-    };
     // A thread of it is busy with work of its own (a test suite in the
     // background, a blocked wait, its terminal): not stalled, and its
-    // orchestrator isn't told to send it on, which could cut that work. A
-    // stall the person was asked about and dismissed stays left alone.
-    if let Some(on) = here.iter().filter(|t| !t.elsewhere).find_map(|t| t.busy.clone())
-        && card.stall.as_ref().is_none_or(|s| s.ask.is_none())
-    {
+    // orchestrator isn't told to send it on, which could cut that work.
+    if let Some(on) = here.iter().filter(|t| !t.elsewhere).find_map(|t| t.busy.clone()) {
         let mut d = running(CardStatus::Waiting, Why::ThreadLive, Some(on).filter(|s| !s.is_empty()), None, acts);
         d.recheck = sooner(d.recheck, Some(now + TimeDelta::seconds(STALL_SETTLE_SECS)));
         return d;
@@ -642,39 +660,36 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
         .chain(f.owner.as_ref().and_then(|o| o.ended_at))
         .max();
     let settles = last_end.map(|e| e + TimeDelta::seconds(STALL_SETTLE_SECS)).filter(|until| now < *until);
-    match &card.stall {
-        // A turn on it ended a moment ago: what it ended on (a route's
-        // outcome, a thread it started, the next turn) may be on its way.
-        None if settles.is_some() => checking_d(acts, settles.unwrap_or(now)),
-        None => {
-            acts.push(Act::StallBegin { wake: wakeable });
-            // Woken: its orchestrator's turn is on it. With none to wake,
-            // the person is asked once the wait runs out.
-            let until = now + TimeDelta::seconds(if wakeable { CHECK_HANDOFF_SECS } else { STALL_ASK_SECS });
-            checking_d(acts, until)
-        }
-        // Asked already, and nothing came of the answer (or it was
-        // dismissed): left alone, not asked again until something moves.
-        Some(s) if s.ask.is_some() => {
-            acts.push(Act::Hold);
-            planned(CardStatus::Held, Why::Held, None, acts)
-        }
-        Some(s) => {
-            // The wake turn is over (its `checking` cleared above), or there
-            // was nobody to wake.
-            let settled = match (s.settled_at, s.woken_at) {
-                (Some(at), _) => at,
-                (None, Some(woken)) => {
-                    let at = f.owner.as_ref().and_then(|o| o.ended_at).filter(|e| *e > woken).unwrap_or(now);
-                    acts.push(Act::StallSettled { at });
-                    at
-                }
-                (None, None) => s.since,
-            };
-            let until = settled + TimeDelta::seconds(STALL_ASK_SECS);
-            if now < until { checking_d(acts, until) } else { ask_now(acts) }
+    // A turn on it ended a moment ago: what it ended on (a route's outcome,
+    // a thread it started, the next turn) may be on its way.
+    if stall.is_none()
+        && let Some(until) = settles
+    {
+        return checking_d(acts, until);
+    }
+    if stall.is_none() {
+        acts.push(Act::StallBegin);
+    }
+    // Its orchestrator is nudged: first as soon as it can be (a nudge about
+    // another card a moment ago waits out the first gap), then again with
+    // backoff while nothing moves. Never while it is in a turn: when that
+    // turn ends its cards are worked out again.
+    let mut until = None;
+    if let Some(owner) = f.owner.as_ref().filter(|o| o.wakeable) {
+        let due = match stall.and_then(|s| s.woken_at) {
+            Some(woken) => Some(next_nudge(woken, stall.map_or(1, |s| s.nudges))),
+            None => owner.nudged_at.map(|n| next_nudge(n, 1)),
+        };
+        if owner.live {
+            // (Its turn's end touches this card.)
+        } else if due.is_none_or(|at| at <= now) {
+            acts.push(Act::Nudge);
+            until = Some(next_nudge(now, stall.map_or(0, |s| s.nudges) + 1));
+        } else {
+            until = due;
         }
     }
+    Derived { acts, recheck: sooner(recheck, until), ..Derived::at(Place::Planned, CardStatus::Stalled, Why::Stalled) }
 }
 
 /// The question an engine-raised ask puts for `card`.
@@ -686,15 +701,6 @@ pub(crate) fn raised_question(item: &WorkItem, raise: &Raise) -> (String, Vec<(&
             vec![(RETRY, "Run its thread again"), (DROP, "Take it off the plan")],
             None,
         ),
-        Raise::Stalled => (
-            format!("Nothing is moving on \"{title}\". What now?"),
-            vec![
-                (CONTINUE, "Tell its thread to carry on"),
-                (CLOSE, "It's done: close it"),
-                (DROP, "Take it off the plan"),
-            ],
-            None,
-        ),
         Raise::Review(line) => (
             format!("\"{title}\" is ready for you to look at."),
             vec![(LOOKS_GOOD, "It's done")],
@@ -703,7 +709,12 @@ pub(crate) fn raised_question(item: &WorkItem, raise: &Raise) -> (String, Vec<(&
     }
 }
 
-/// The engine's asks' options.
+/// How a question about a stall asked of the person before stalls became
+/// the orchestrator's alone is closed.
+pub(crate) const SUPERSEDED: &str = "superseded: its orchestrator looks after stalled cards now";
+
+/// The engine's asks' options. (Continue and Close it answer the stall
+/// questions of before, still open in an app that hasn't seen them closed.)
 pub(crate) const RETRY: &str = "Retry";
 pub(crate) const DROP: &str = "Drop it";
 pub(crate) const CONTINUE: &str = "Continue";

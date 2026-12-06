@@ -301,6 +301,82 @@ fn the_stall_wake_suggests_queue_or_auto_never_run() {
 }
 
 #[test]
+fn the_stall_wake_never_promises_the_person_a_question() {
+    let text = stall_text(&[("c1".into(), "Phase 1".into(), "its thread ended without a report".into())]);
+    assert!(!text.contains("2 minutes") && !text.contains("as a question"), "{text}");
+    assert!(text.contains("the person isn't asked about them"), "{text}");
+    let brief = zeron_proto::orchestration::role_prompts::orchestrator("Ship", "ship it", "");
+    let line = brief.lines().find(|l| l.contains("[Board]")).unwrap();
+    assert!(line.contains("never asks the person about them"), "{line}");
+}
+
+fn owner_state(standing: Thread) -> OwnerState {
+    OwnerState {
+        name: "Brain AI".into(),
+        paused: false,
+        archived: false,
+        standing,
+        limited: None,
+        started_at: None,
+        queue_held: false,
+    }
+}
+
+#[test]
+fn an_orchestrator_cant_act_only_when_stopped_errored_limited_paused_or_silent() {
+    let since = t0();
+    let later = since + TimeDelta::seconds(NOTICE_AFTER_SECS + 1);
+    let soon = since + TimeDelta::seconds(NOTICE_AFTER_SECS - 1);
+    let finished = owner_state(Thread::Finished);
+    let live = owner_state(Thread::Live { started_at: Some(since) });
+    // At work, or idle and answering: it can.
+    assert_eq!(cant_act(&live, since, true, later + TimeDelta::hours(5)), None);
+    assert_eq!(cant_act(&finished, since, true, later), None);
+    assert_eq!(cant_act(&OwnerState { started_at: Some(since + TimeDelta::minutes(3)), ..finished.clone() }, since, true, since + TimeDelta::hours(3)), None);
+    // Each way it can't, once its cards have waited a while.
+    let cases = [
+        (OwnerState { paused: true, ..finished.clone() }, CantAct::Paused),
+        (OwnerState { archived: true, ..finished.clone() }, CantAct::Archived),
+        (owner_state(Thread::Errored { at: Some(since) }), CantAct::Errored),
+        (OwnerState { queue_held: true, ..owner_state(Thread::Stopped { at: since }) }, CantAct::Stopped),
+        (OwnerState { limited: Some(None), ..live.clone() }, CantAct::Limited(None)),
+    ];
+    for (state, why) in cases {
+        assert_eq!(cant_act(&state, since, true, soon), None, "{why:?}: too soon");
+        assert_eq!(cant_act(&state, since, true, later), Some(why));
+    }
+    // Stopped with its queue free: a nudge starts it, so it can.
+    assert_eq!(cant_act(&owner_state(Thread::Stopped { at: since }), since, true, later), None);
+    // Limited but switched to another account: it isn't limited.
+    // (`limited` is only set while it waits on its own account.)
+    // Silent: nudged, no turn since its cards stalled, for two hours.
+    let silent = OwnerState { started_at: Some(since - TimeDelta::minutes(5)), ..finished };
+    assert_eq!(cant_act(&silent, since, true, since + TimeDelta::seconds(derive::UNANSWERED_SECS - 1)), None);
+    assert_eq!(cant_act(&silent, since, true, since + TimeDelta::seconds(derive::UNANSWERED_SECS)), Some(CantAct::Silent));
+    assert_eq!(cant_act(&silent, since, false, since + TimeDelta::hours(5)), None, "never nudged: not silent");
+}
+
+#[test]
+fn the_stall_notice_is_one_plain_line_with_the_actions_that_fit() {
+    let cards = vec!["Phase 1".to_owned(), "Phase 2".to_owned()];
+    let (question, context, options) = stall_notice("Brain AI", CantAct::Paused, &cards);
+    assert_eq!(question, "Brain AI isn't picking up its stalled cards (2)");
+    assert_eq!(context, "It's paused.\n- Phase 1\n- Phase 2");
+    assert_eq!(options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Resume Brain AI"]);
+    for why in [CantAct::Errored, CantAct::Stopped, CantAct::Silent] {
+        assert_eq!(stall_notice("Brain AI", why, &cards).2.len(), 1, "{why:?}");
+    }
+    // Nothing the person can resume: the notice alone (its Open button).
+    for why in [CantAct::Limited(None), CantAct::Archived] {
+        assert!(stall_notice("Brain AI", why, &cards).2.is_empty(), "{why:?}");
+    }
+    for text in [&question, &context] {
+        assert!(!text.contains('\u{b7}'), "{text}");
+    }
+    assert_eq!(stall_notice_id("o1"), "stalls-o1");
+}
+
+#[test]
 fn the_pr_ask_has_one_id_per_orchestrator() {
     assert_eq!(pr_ask_id(Some("o1")), "prs-o1");
     assert_eq!(pr_ask_id(None), "prs-loose");

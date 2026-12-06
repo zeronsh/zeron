@@ -1721,7 +1721,10 @@ async fn a_thread_with_finished_cards_that_asks_waits_on_its_newest_card_and_non
     use zeron_proto::orchestration::{CardStatus, Place};
     assert_eq!(asks[0].item_id.as_deref(), Some(routes[2].1.as_str()));
     let at = |i: usize| placed(&core, &routes[i].1).place;
-    assert_eq!([at(0), at(1), at(2)], [Place::Done, Place::Running, Place::NeedsYou], "finished stays finished, an outcome so far stays at work, the asking one needs you");
+    // (Nothing works on the one with an outcome so far: it is quietly
+    // stalled, never the person's question.)
+    assert_eq!([at(0), at(1), at(2)], [Place::Done, Place::Planned, Place::NeedsYou], "finished stays finished, an outcome so far stays open, the asking one needs you");
+    assert_eq!(placed(&core, &routes[1].1).status, CardStatus::Stalled);
     assert_eq!(
         [card(&core, &routes[0].1), card(&core, &routes[1].1), card(&core, &routes[2].1)],
         [WorkState::Done, WorkState::Active, WorkState::Blocked],
@@ -3052,11 +3055,11 @@ async fn cards_from_before_places_are_mapped_by_the_table_once() {
     assert_eq!(found.closed.as_ref().map(|c| (c.how, c.note.as_deref())), Some((CloseHow::Report, Some("Fixed and tested"))));
     assert!(!found.unseen());
     assert_eq!(core.orchestration.item("said-done").unwrap().state, WorkState::Done);
-    // The silent one: nobody is on it, so the engine checks (its
-    // orchestrator woken, once).
+    // The silent one: nobody is on it, so it is stalled, quietly, and its
+    // orchestrator nudged.
     let silent = placed(&core, "silent");
-    assert_eq!((silent.place, silent.status), (Place::Running, CardStatus::Checking));
-    assert!(silent.stall.as_ref().is_some_and(|s| s.woken_at.is_some()));
+    assert_eq!((silent.place, silent.status), (Place::Planned, CardStatus::Stalled));
+    assert!(silent.stall.as_ref().is_some_and(|s| s.woken_at.is_some() && s.nudges == 1));
     assert_eq!(sent(&core, &o).iter().filter(|m| m.starts_with("[Board] Nothing is moving")).count(), 1, "{:?}", sent(&core, &o));
     assert!(sent(&core, &o).iter().any(|m| m.contains("\"Old silent\" (silent)")), "{:?}", sent(&core, &o));
     // Mapped, not moved: no move to animate, nothing shown as new, and its
@@ -3209,7 +3212,7 @@ async fn board_dry_run_on_copied_data() {
             c.status.label(),
             c.note.as_ref().map(|n| format!(" ({n})")).unwrap_or_default(),
             match &c.stall {
-                Some(s) if s.woken_at.is_some() => " [orchestrator woken]",
+                Some(s) if s.woken_at.is_some() => " [orchestrator nudged]",
                 Some(_) => " [nobody to wake]",
                 None => "",
             },
@@ -3267,7 +3270,12 @@ async fn a_crew_thread_at_work_when_the_engine_stopped_is_resumed_once() {
 
 /// `geese-t1`'s session row, as its host would write it.
 async fn geese_row(core: &crate::EngineCore, status: zeron_proto::SessionStatus, outcome: Option<zeron_proto::DoneStatus>) {
-    let mut row = idle("geese-t1");
+    chat_row(core, "geese-t1", status, outcome).await;
+}
+
+/// `chat`'s session row, as its host would write it.
+async fn chat_row(core: &crate::EngineCore, chat: &str, status: zeron_proto::SessionStatus, outcome: Option<zeron_proto::DoneStatus>) {
+    let mut row = idle(chat);
     row.device_id = core.orchestration.device_id().to_owned();
     row.status = status;
     row.updated_at = chrono::Utc::now();
@@ -3278,12 +3286,181 @@ async fn geese_row(core: &crate::EngineCore, status: zeron_proto::SessionStatus,
     // (Its watch publishes it a moment later.)
     let mut rows = core.orchestration.workspace().watch_session_rows();
     for _ in 0..200 {
-        if rows.borrow_and_update().iter().any(|s| s.chat_id == "geese-t1" && s.status == status) {
+        if rows.borrow_and_update().iter().any(|s| s.chat_id == chat && s.status == status) {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    panic!("geese-t1's row never showed {status:?}");
+    panic!("{chat}'s row never showed {status:?}");
+}
+
+// ── Stalled cards are their orchestrator's ──────────────────────────────────
+
+/// Geese express with two cards whose threads finished without a report:
+/// the orchestrator and the cards.
+async fn two_stalling(core: &crate::EngineCore) -> (String, Vec<String>) {
+    let (o, c1) = geese(core).await;
+    chat(core, "geese-t2", "Phase 2 thread", None).await;
+    op(core, Caller::Local, json!({"op":"addToCrew","orchestratorId":o,"chatId":"geese-t2"})).await.unwrap();
+    let c2 = op(core, agent(&o), json!({"op":"upsertItem","item":{"title":"Phase 2: test","state":"active","threads":["geese-t2"]}}))
+        .await
+        .unwrap();
+    for t in ["geese-t1", "geese-t2"] {
+        chat_row(core, t, zeron_proto::SessionStatus::Idle, Some(zeron_proto::DoneStatus::Completed)).await;
+    }
+    (o, vec![c1, c2])
+}
+
+/// The [Board] nudges `o` was sent.
+fn nudges_to(core: &crate::EngineCore, o: &str) -> Vec<String> {
+    sent(core, o).into_iter().filter(|m| m.starts_with("[Board] Nothing is moving")).collect()
+}
+
+/// The stall asks of any kind, open.
+fn open_stall_asks(core: &crate::EngineCore) -> Vec<zeron_proto::orchestration::Ask> {
+    use zeron_proto::orchestration::AskOrigin;
+    core.orchestration.state().asks.into_iter().filter(|a| a.origin == AskOrigin::Stall && a.state == AskState::Open).collect()
+}
+
+#[tokio::test]
+async fn stalled_cards_nudge_their_orchestrator_in_one_message_with_backoff_and_never_ask_the_person() {
+    use zeron_proto::orchestration::{CardStatus, Place};
+    let (_temp, core) = core().await;
+    let (o, ids) = two_stalling(&core).await;
+    let rpc = core.rpc_service();
+    let t0 = chrono::Utc::now() + chrono::Duration::minutes(5);
+    let at = |secs: i64| t0 + chrono::Duration::seconds(secs);
+    rpc.derive_all(&ids, t0);
+    for id in &ids {
+        let row = placed(&core, id);
+        assert_eq!((row.place, row.status), (Place::Planned, CardStatus::Stalled), "{id}");
+    }
+    // One message for both cards.
+    let said = nudges_to(&core, &o);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("\"Phase 1: ship\"") && said[0].contains("\"Phase 2: test\""), "{}", said[0]);
+    // Again while nothing moves: 2 minutes on, then 10, then 30.
+    for (secs, total) in [(60, 1), (121, 2), (300, 2), (121 + 601, 3), (121 + 601 + 1700, 3), (121 + 601 + 1801, 4)] {
+        rpc.derive_all(&ids, at(secs));
+        assert_eq!(nudges_to(&core, &o).len(), total, "at {secs}s");
+    }
+    assert!(open_stall_asks(&core).is_empty(), "nothing for the person");
+    assert!(core.orchestration.state().asks.iter().all(|a| a.item_id.is_none() || a.origin != zeron_proto::orchestration::AskOrigin::Stall));
+    // Its orchestrator closes one: that card is off the next nudge.
+    op(&core, agent(&o), json!({"op":"closeItem","id":ids[1],"reason":"not needed"})).await.unwrap();
+    rpc.derive_all(&ids, at(3001));
+    assert_eq!(placed(&core, &ids[1]).place, Place::Done);
+    rpc.derive_all(&ids, at(121 + 601 + 1801 + 3601));
+    let said = nudges_to(&core, &o);
+    assert_eq!(said.len(), 5, "{said:?}");
+    assert!(!said[4].contains("Phase 2: test"), "{}", said[4]);
+}
+
+#[tokio::test]
+async fn a_paused_orchestrator_is_one_notice_that_closes_when_it_resumes() {
+    use zeron_proto::orchestration::{AnswerVia, CardStatus, Place};
+    let (_temp, core) = core().await;
+    let (o, ids) = two_stalling(&core).await;
+    let rpc = core.rpc_service();
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":o,"paused":true})).await.unwrap();
+    let t0 = chrono::Utc::now() + chrono::Duration::minutes(5);
+    let at = |mins: i64| t0 + chrono::Duration::minutes(mins);
+    let notice = super::board::stall_notice_id(&o);
+    let ask = |core: &crate::EngineCore| core.orchestration.state().asks.into_iter().find(|a| a.id == notice);
+    rpc.derive_all(&ids, t0);
+    assert_eq!(placed(&core, &ids[0]).status, CardStatus::Stalled);
+    assert!(nudges_to(&core, &o).is_empty(), "paused: not nudged");
+    assert!(ask(&core).is_none(), "too soon to tell");
+    // Still paused ten minutes on: one notice for the orchestrator.
+    rpc.derive_all(&ids, at(11));
+    let a = ask(&core).expect("the notice");
+    assert_eq!(a.state, AskState::Open);
+    assert_eq!(a.question, "Geese express isn't picking up its stalled cards (2)");
+    assert_eq!(a.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Resume Geese express"]);
+    assert_eq!((a.item_id.as_deref(), a.from_chat.as_str()), (None, o.as_str()));
+    assert!(a.context.as_deref().is_some_and(|c| c.starts_with("It's paused.")), "{:?}", a.context);
+    // Not per card, not repeated, and no card in Needs you.
+    rpc.derive_all(&ids, at(30));
+    assert_eq!(open_stall_asks(&core).len(), 1);
+    assert_eq!(ask(&core).unwrap().created_at, a.created_at);
+    for id in &ids {
+        assert_eq!(placed(&core, id).place, Place::Planned);
+    }
+    // Resumed by the person: the notice closes itself and the nudge goes.
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":o,"paused":false})).await.unwrap();
+    rpc.derive_all(&ids, at(31));
+    let a = ask(&core).unwrap();
+    assert_eq!((a.state, a.answered_via), (AskState::Answered, Some(AnswerVia::Resolved)));
+    assert_eq!(nudges_to(&core, &o).len(), 1);
+    // Paused again: told again; Resume answers it.
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":o,"paused":true})).await.unwrap();
+    rpc.derive_all(&ids, at(45));
+    assert_eq!(ask(&core).unwrap().state, AskState::Open);
+    op(&core, Caller::Local, json!({"op":"answerAsk","id":notice,"option":0})).await.unwrap();
+    assert!(!core.orchestration.state().orchestrators.iter().find(|x| x.id == o).unwrap().paused, "resumed");
+    assert_eq!(nudges_to(&core, &o).len(), 2, "nudged at once");
+    assert_eq!(ask(&core).unwrap().answered_via, Some(AnswerVia::Person));
+    rpc.derive_all(&ids, at(46));
+    assert!(open_stall_asks(&core).is_empty());
+}
+
+#[tokio::test]
+async fn an_errored_orchestrator_is_one_notice_until_it_recovers() {
+    let (_temp, core) = core().await;
+    let (o, ids) = two_stalling(&core).await;
+    let rpc = core.rpc_service();
+    chat_row(&core, &o, zeron_proto::SessionStatus::Errored, Some(zeron_proto::DoneStatus::Errored)).await;
+    let t0 = chrono::Utc::now() + chrono::Duration::minutes(5);
+    let at = |mins: i64| t0 + chrono::Duration::minutes(mins);
+    rpc.derive_all(&ids, t0);
+    assert_eq!(nudges_to(&core, &o).len(), 1, "nudged all the same");
+    assert!(open_stall_asks(&core).is_empty(), "too soon to tell");
+    rpc.derive_all(&ids, at(11));
+    let open = open_stall_asks(&core);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].question, "Geese express isn't picking up its stalled cards (2)");
+    assert!(open[0].context.as_deref().is_some_and(|c| c.starts_with("Its last turn stopped on an error.")), "{:?}", open[0].context);
+    // Recovered: its next turn completed.
+    chat_row(&core, &o, zeron_proto::SessionStatus::Idle, Some(zeron_proto::DoneStatus::Completed)).await;
+    rpc.derive_all(&ids, at(12));
+    assert!(open_stall_asks(&core).is_empty());
+}
+
+#[tokio::test]
+async fn old_stall_asks_are_closed_as_superseded_on_upgrade() {
+    use zeron_proto::orchestration::{AnswerVia, AskOrigin, CardStatus, Place, Stall};
+    let (_temp, core) = core().await;
+    let (o, card) = geese(&core).await;
+    chat_row(&core, "geese-t1", zeron_proto::SessionStatus::Idle, Some(zeron_proto::DoneStatus::Completed)).await;
+    let rpc = core.rpc_service();
+    let now = chrono::Utc::now();
+    // What an engine from before left: "Nothing is moving on …" in Needs
+    // you, one on this card and one on a card since removed.
+    for (id, on) in [("s-old", card.as_str()), ("s-gone", "gone-card")] {
+        let mut a = super::derive::tests::ask(id, AskOrigin::Stall, now - chrono::Duration::minutes(50));
+        a.item_id = Some(on.to_owned());
+        a.from_chat = o.clone();
+        a.orchestrator_id = Some(o.clone());
+        a.question = "Nothing is moving on \"Phase 1: ship\". What now?".into();
+        core.orchestration.workspace().write_orchestration(|doc| doc.upsert_ask(&a));
+    }
+    rpc.with_card(&card, now, |row, _| {
+        row.stall = Some(Stall { ask: Some("s-old".into()), ..Stall::new(now - chrono::Duration::minutes(52)) })
+    });
+    assert_eq!(open_stall_asks(&core).len(), 2);
+    assert_eq!(rpc.supersede_stall_asks(now), 2);
+    assert!(open_stall_asks(&core).is_empty());
+    for a in core.orchestration.state().asks.iter().filter(|a| a.origin == AskOrigin::Stall) {
+        assert_eq!(a.answered_via, Some(AnswerVia::Resolved), "{}", a.id);
+        assert!(a.answer.as_deref().is_some_and(|t| t.starts_with("resolved: superseded")), "{:?}", a.answer);
+    }
+    assert_eq!(rpc.supersede_stall_asks(now), 0, "once");
+    // The card's stall is its orchestrator's now.
+    rpc.derive_all(std::slice::from_ref(&card), now + chrono::Duration::minutes(5));
+    let row = placed(&core, &card);
+    assert_eq!((row.place, row.status), (Place::Planned, CardStatus::Stalled));
+    assert!(row.stall.as_ref().is_some_and(|s| s.ask.is_none() && s.nudges == 1));
+    assert_eq!(nudges_to(&core, &o).len(), 1);
 }
 
 #[tokio::test]
