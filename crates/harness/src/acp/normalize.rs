@@ -144,6 +144,20 @@ fn slice_line_cap(text: &str, cap: usize) -> &str {
     }
 }
 
+fn take_slices_within_budget(slices: &[&str], budget: usize) -> String {
+    let mut out = String::new();
+    for s in slices {
+        if out.len() + s.len() > budget {
+            break;
+        }
+        out.push_str(s);
+    }
+    if out.is_empty() && !slices.is_empty() && budget > 0 {
+        out.push_str(slice_line_cap(slices[0], budget));
+    }
+    out
+}
+
 fn cap_diff_window(
     old_win: &str,
     new_win: &str,
@@ -169,6 +183,7 @@ fn cap_diff_window(
     let mut fit_old_bytes = 0usize;
     let mut fit_new_bytes = 0usize;
     let mut kept_change = false;
+    let mut oversized_op: Option<similar::DiffOp> = None;
     for op in text_diff.ops() {
         let old_range = op.old_range();
         let new_range = op.new_range();
@@ -197,6 +212,8 @@ fn cap_diff_window(
                     fit_old_bytes += ol.len();
                     fit_new_bytes += nl.len();
                 }
+            } else if !kept_change {
+                oversized_op = Some(*op);
             }
             break;
         }
@@ -206,11 +223,30 @@ fn cap_diff_window(
             old_win[..fit_old_bytes].to_owned(),
             new_win[..fit_new_bytes].to_owned(),
         )
+    } else if let Some(op) = oversized_op
+        && op.tag() != similar::DiffTag::Equal
+    {
+        // Build the partial preview strictly from the aligned oversized op so we never
+        // clip unrelated subsequent lines (e.g., showing unchanged lines as deleted).
+        let rem_old = DIFF_TEXT_CAP.saturating_sub(fit_old_bytes);
+        let rem_new = DIFF_TEXT_CAP.saturating_sub(fit_new_bytes);
+        let mut old_out = old_win[..fit_old_bytes].to_owned();
+        let mut new_out = new_win[..fit_new_bytes].to_owned();
+        if !op.old_range().is_empty() {
+            old_out.push_str(&take_slices_within_budget(
+                &old_slices[op.old_range()],
+                rem_old,
+            ));
+        }
+        if !op.new_range().is_empty() {
+            new_out.push_str(&take_slices_within_budget(
+                &new_slices[op.new_range()],
+                rem_new,
+            ));
+        }
+        (old_out, new_out)
     } else {
-        (
-            slice_line_cap(old_win, DIFF_TEXT_CAP).to_owned(),
-            slice_line_cap(new_win, DIFF_TEXT_CAP).to_owned(),
-        )
+        (String::new(), String::new())
     };
     (
         old_excerpt,
@@ -1381,6 +1417,31 @@ mod tests {
         assert_ne!(s_old, s_new, "oversized single change must not collapse to identical context");
         assert!(s_old.contains("old_line_0000"));
         assert!(s_new.contains("new_line_0000"));
+
+        // 3. Oversized (> 64 KiB) leading insertion before unchanged `keep` and `before -> after`
+        // must keep old/new excerpts aligned (never fabricating deletions of unchanged `keep`).
+        let mut big_insert = String::new();
+        for i in 0..2000 {
+            big_insert.push_str(&format!("// inserted line {i:04} padding padding padding\n"));
+        }
+        assert!(big_insert.len() > DIFF_TEXT_CAP);
+        let ins_old = "keep\nbefore\n";
+        let ins_new = format!("{big_insert}keep\nafter\n");
+        let (i_old, i_new, i_trunc, i_adds, i_dels) = cap_diff_window(ins_old, &ins_new);
+        assert!(i_trunc);
+        assert_eq!(i_adds, Some(2001));
+        assert_eq!(i_dels, Some(1));
+        assert!(i_old.is_empty(), "oversized leading insertion must not include `keep` in old excerpt: {i_old:?}");
+        assert!(i_new.len() <= DIFF_TEXT_CAP && i_new.contains("// inserted line 0000"));
+        let preview_diff = similar::TextDiff::from_lines(&i_old, &i_new);
+        let fabricated_deletions = preview_diff
+            .iter_all_changes()
+            .filter(|c| c.tag() == similar::ChangeTag::Delete)
+            .count();
+        assert_eq!(
+            fabricated_deletions, 0,
+            "capped insertion preview must not fabricate deletions of unchanged lines"
+        );
     }
 }
 

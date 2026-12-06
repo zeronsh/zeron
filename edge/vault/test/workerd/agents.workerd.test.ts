@@ -524,4 +524,77 @@ describe("Hermes, Antigravity and Muse sign-ins", () => {
     expect(refreshedB.accessToken).toBe("xai-b-refreshed");
     expect(refreshCalls).toBe(1);
   });
+
+  it("returns slot_mismatch instead of needs_reconnect when the active account switches during refreshOnce", async () => {
+    const ctx = await setup();
+    const putGrok = async (email: string, userId: string, access: string, refresh: string) =>
+      value(
+        await vault().putCredential(ctx.caller, "grok", {
+          material: {
+            grokAuth: {
+              key: access,
+              refresh_token: refresh,
+              expires_at: new Date(Date.now() + 2 * HOUR).toISOString(),
+              oidc_issuer: "https://auth.x.ai",
+              oidc_client_id: "client-1",
+              user_id: userId,
+              email
+            },
+            scope: "https://auth.x.ai::client-1"
+          } as never,
+          authorizedDevices: [ctx.device.deviceId],
+          profile: { email }
+        })
+      );
+
+    await putGrok("slot-a@x.ai", "user-a", "xai-a-old", "xai-rt-a-revoked");
+    const firstGrant = value(await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "grok")));
+    const slotA = firstGrant.slot!;
+
+    await putGrok("slot-b@x.ai", "user-b", "xai-b-healthy", "xai-rt-b-ok");
+    const allAccounts = value(await vault().accounts(ctx.caller, "grok"));
+    const slotB = allAccounts.find((a) => a.slot !== slotA)!.slot;
+    // Keep slot A active when the forced refresh starts.
+    value(await vault().activateAccount(ctx.caller, "grok", slotA));
+
+    let enteredRefresh!: () => void;
+    let releaseRefresh!: () => void;
+    const refreshStarted = new Promise<void>((resolve) => {
+      enteredRefresh = resolve;
+    });
+    const refreshGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    mockUpstream({
+      [TOKEN_URL]: async () => {
+        enteredRefresh();
+        await refreshGate;
+        return json({ error: "invalid_grant" }, 400);
+      }
+    });
+
+    const ts = nextTs();
+    const forcedPromise = vault().grant(ctx.caller, {
+      provider: "grok",
+      deviceId: ctx.device.deviceId,
+      ts,
+      sig: await ctx.device.grantSig(ctx.userId, `grok:refresh:${slotA}`, ts),
+      forceRefresh: true,
+      slot: slotA
+    });
+
+    await refreshStarted;
+    // Switch active account to slot B while slot A's refresh is still awaiting upstream.
+    value(await vault().activateAccount(ctx.caller, "grok", slotB));
+    releaseRefresh();
+
+    // Must return slot_mismatch (409) instead of needs_reconnect so the runner does not
+    // negative-cache Missing for the newly active slot B.
+    const outcome = await forcedPromise;
+    expect(outcome).toMatchObject({ ok: false, error: "slot_mismatch", status: 409 });
+
+    const grantB = value(await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "grok")));
+    expect(grantB.slot).toBe(slotB);
+    expect(grantB.accessToken).toBe("xai-b-healthy");
+  });
 });

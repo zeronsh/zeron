@@ -1232,14 +1232,14 @@ export class VaultAccount extends DurableObject<Env> {
       if (stillValid && now - (latest.last_attempt_at ?? 0) < REFRESH_BACKOFF_MS) return ok(current);
 
       const done = await this.refreshOnce(latest, secret);
+      if (requireActive && this.getMeta("active") !== slot) {
+        return fail("slot_mismatch", `active ${provider} account changed`);
+      }
       if (done.kind === "ok") {
         refreshed = true;
         continue;
       }
       if (done.kind === "reconnect") return fail("needs_reconnect", `${provider} refresh was rejected: ${done.reason}`);
-      if (requireActive && this.getMeta("active") !== slot) {
-        return fail("slot_mismatch", `active ${provider} account changed`);
-      }
       const afterRefresh = this.row(slot);
       if (!afterRefresh) return fail("not_found", `no such ${provider} account`);
       if (afterRefresh.status !== "connected") return fail("needs_reconnect", `${provider} must be reconnected`);

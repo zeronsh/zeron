@@ -162,13 +162,38 @@ struct ParsedRequest {
     body: Vec<u8>,
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<ParsedRequest>> {
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).await?;
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    too_large_msg: &'static str,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1) as u64;
+    let n = reader.take(limit).read_until(b'\n', &mut buf).await?;
     if n == 0 {
         return Ok(None);
     }
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            too_large_msg,
+        ));
+    }
+    let line = String::from_utf8(buf).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid UTF-8 in HTTP framing")
+    })?;
+    Ok(Some(line))
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<ParsedRequest>> {
+    let mut reader = BufReader::new(stream);
+    let mut remaining = MAX_HEADER_BYTES;
+    let Some(request_line) =
+        read_bounded_line(&mut reader, remaining, "HTTP headers too large").await?
+    else {
+        return Ok(None);
+    };
+    remaining = remaining.saturating_sub(request_line.len());
     let trimmed = request_line.trim_end_matches(['\r', '\n']);
     let mut parts = trimmed.split_whitespace();
     let Some(method) = parts.next() else {
@@ -181,22 +206,14 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<Par
     let target = target.to_owned();
 
     let mut headers = Vec::new();
-    let mut total_header_bytes = request_line.len();
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
-        if read == 0 {
+        let Some(line) = read_bounded_line(&mut reader, remaining, "HTTP headers too large").await?
+        else {
             break;
-        }
-        total_header_bytes += read;
-        if total_header_bytes > MAX_HEADER_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "HTTP headers too large",
-            ));
-        }
+        };
+        remaining = remaining.saturating_sub(line.len());
         let line_trimmed = line.trim_end_matches(['\r', '\n']);
         if line_trimmed.is_empty() {
             break;
@@ -243,11 +260,15 @@ async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
+    let mut remaining_budget = MAX_BODY_BYTES;
     loop {
-        let mut size_line = String::new();
-        if reader.read_line(&mut size_line).await? == 0 {
+        let line_cap = remaining_budget.min(MAX_HEADER_BYTES);
+        let Some(size_line) =
+            read_bounded_line(reader, line_cap, "HTTP body too large").await?
+        else {
             break;
-        }
+        };
+        remaining_budget = remaining_budget.saturating_sub(size_line.len());
         let size_hex = size_line
             .trim()
             .split(';')
@@ -258,26 +279,33 @@ async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
             std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size")
         })?;
         if size == 0 {
+            let mut trailer_budget = remaining_budget.min(MAX_HEADER_BYTES);
             loop {
-                let mut trailer = String::new();
-                if reader.read_line(&mut trailer).await? == 0 {
+                let Some(trailer) =
+                    read_bounded_line(reader, trailer_budget, "HTTP body too large").await?
+                else {
                     break;
-                }
+                };
+                trailer_budget = trailer_budget.saturating_sub(trailer.len());
                 if trailer.trim_end_matches(['\r', '\n']).is_empty() {
                     break;
                 }
             }
             break;
         }
-        let next_len = out.len().checked_add(size).ok_or_else(|| {
+        let frame_bytes = size.checked_add(2).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "HTTP body too large")
         })?;
-        if next_len > MAX_BODY_BYTES {
+        if frame_bytes > remaining_budget {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "HTTP body too large",
             ));
         }
+        remaining_budget -= frame_bytes;
+        let next_len = out.len().checked_add(size).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "HTTP body too large")
+        })?;
         let start = out.len();
         out.resize(next_len, 0);
         reader.read_exact(&mut out[start..]).await?;
@@ -553,6 +581,15 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) -> std
     {
         Ok(Ok(Some(req))) => req,
         Ok(Ok(None)) => return Ok(()),
+        Ok(Err(err)) if err.to_string().contains("headers too large") => {
+            return write_error_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                "HTTP headers too large",
+            )
+            .await;
+        }
         Ok(Err(err)) if err.to_string().contains("body too large") => {
             return write_error_response(&mut stream, 413, "Payload Too Large", "Body too large")
                 .await;
@@ -862,6 +899,67 @@ mod tests {
         sock.write_all(req.as_bytes()).await.unwrap();
         let mut resp = String::new();
         sock.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 413"), "unexpected response: {resp}");
+    }
+
+    #[tokio::test]
+    async fn bounds_request_line_header_chunk_size_and_trailer_framing() {
+        let proxy = ThoughtsProxy::start_with_upstream(Some("http://127.0.0.1:1".into()))
+            .await
+            .unwrap();
+        let addr = proxy.base_url().strip_prefix("http://").unwrap();
+
+        // 1. Oversized request line without newline -> 431 immediately.
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let huge_req = format!("POST /{} ", "a".repeat(MAX_HEADER_BYTES + 128));
+        let _ = sock.write_all(huge_req.as_bytes()).await;
+        let mut resp = String::new();
+        tokio::time::timeout(Duration::from_secs(3), sock.read_to_string(&mut resp))
+            .await
+            .expect("oversized request line must not hang")
+            .unwrap();
+        assert!(resp.starts_with("HTTP/1.1 431"), "unexpected response: {resp}");
+
+        // 2. Oversized header line without newline -> 431 immediately.
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let huge_hdr = format!(
+            "POST /v1internal:generateContent HTTP/1.1\r\nX-Big: {}",
+            "b".repeat(MAX_HEADER_BYTES + 128)
+        );
+        let _ = sock.write_all(huge_hdr.as_bytes()).await;
+        let mut resp = String::new();
+        tokio::time::timeout(Duration::from_secs(3), sock.read_to_string(&mut resp))
+            .await
+            .expect("oversized header line must not hang")
+            .unwrap();
+        assert!(resp.starts_with("HTTP/1.1 431"), "unexpected response: {resp}");
+
+        // 3. Oversized chunk-size line -> 413 immediately.
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let huge_chunk = format!(
+            "POST /v1internal:generateContent HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\n\r\n1;{}",
+            "z".repeat(MAX_HEADER_BYTES + 128)
+        );
+        let _ = sock.write_all(huge_chunk.as_bytes()).await;
+        let mut resp = String::new();
+        tokio::time::timeout(Duration::from_secs(3), sock.read_to_string(&mut resp))
+            .await
+            .expect("oversized chunk-size line must not hang")
+            .unwrap();
+        assert!(resp.starts_with("HTTP/1.1 413"), "unexpected response: {resp}");
+
+        // 4. Oversized trailer line -> 413 immediately.
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let huge_trailer = format!(
+            "POST /v1internal:generateContent HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: {}",
+            "t".repeat(MAX_HEADER_BYTES + 128)
+        );
+        let _ = sock.write_all(huge_trailer.as_bytes()).await;
+        let mut resp = String::new();
+        tokio::time::timeout(Duration::from_secs(3), sock.read_to_string(&mut resp))
+            .await
+            .expect("oversized trailer line must not hang")
+            .unwrap();
         assert!(resp.starts_with("HTTP/1.1 413"), "unexpected response: {resp}");
     }
 }
