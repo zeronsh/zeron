@@ -20,7 +20,7 @@
     }
   },
   "overrides": {
-    "rivetkit": "3.1.1"
+    "rivetkit": "3.1.2"
   },
   "scripts": {
     "deploy": "bun run --cwd infra deploy",

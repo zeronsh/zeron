@@ -23,7 +23,7 @@
     },
   },
   "overrides": {
-    "rivetkit": "3.1.1",
+    "rivetkit": "3.1.2",
   },
   "catalog": {
     "@alchemy.run/docker": "2.0.0-beta.88",
@@ -107,43 +107,43 @@
 
     "@rivetkit/bare-ts": ["@rivetkit/bare-ts@0.6.2", "", {}, "sha512-3qndQUQXLdwafMEqfhz24hUtDPcsf1Bu3q52Kb8MqeH8JUh3h6R4HYW3ZJXiQsLcyYyFM68PuIwlLRlg1xDEpg=="],
 
-    "@rivetkit/engine-api-full": ["@rivetkit/engine-api-full@3.1.1", "", { "dependencies": { "form-data": "^4.0.4", "js-base64": "^3.7.8", "node-fetch": "^2.7.0", "qs": "^6.14.0", "readable-stream": "^4.7.0", "url-join": "^5.0.0" } }, "sha512-y1wklOGVamEC8pLjFSL51urMno1LJPwD6p236XyGadka3f7FcKBCunCgQN6ureZyI502Q5qQ48KsFhFFD7Buzw=="],
+    "@rivetkit/engine-api-full": ["@rivetkit/engine-api-full@3.1.2", "", { "dependencies": { "form-data": "^4.0.4", "js-base64": "^3.7.8", "node-fetch": "^2.7.0", "qs": "^6.14.0", "readable-stream": "^4.7.0", "url-join": "^5.0.0" } }, "sha512-tvAAe+3TvIp0f0SFTgnseq/MDJnI6QIY5H68JQvn6/IPHAmEKa979D5AvCQ5GsVo+mNJqbDBV1ZRo8rQRDulNw=="],
 
-    "@rivetkit/engine-cli": ["@rivetkit/engine-cli@3.1.1", "", { "optionalDependencies": { "@rivetkit/engine-cli-darwin-arm64": "3.1.1", "@rivetkit/engine-cli-darwin-x64": "3.1.1", "@rivetkit/engine-cli-linux-arm64-musl": "3.1.1", "@rivetkit/engine-cli-linux-x64-musl": "3.1.1" } }, "sha512-GEit/mPb3yxo9LpXV5h7trmNST3wLodYX/opKAhj9h26iw+ltqfTJoMgptAiiYGU4F9OI0G7bbpO9n/evTN2KQ=="],
+    "@rivetkit/engine-cli": ["@rivetkit/engine-cli@3.1.2", "", { "optionalDependencies": { "@rivetkit/engine-cli-darwin-arm64": "3.1.2", "@rivetkit/engine-cli-darwin-x64": "3.1.2", "@rivetkit/engine-cli-linux-arm64-musl": "3.1.2", "@rivetkit/engine-cli-linux-x64-musl": "3.1.2" } }, "sha512-WxTj0zvGBSgOHjOnkAZ9avI/GsbuYaQp9T28/8yKs+R0s7UB+oVLwxtG6gwoIYTFfVXBQI50dY1Y/k/mzAcU4Q=="],
 
-    "@rivetkit/engine-cli-darwin-arm64": ["@rivetkit/engine-cli-darwin-arm64@3.1.1", "", { "os": "darwin", "cpu": "arm64", "bin": { "rivet-engine": "rivet-engine" } }, "sha512-F+RsEReO6Lnh3W3CRFcCX9EJogcxEMcRtOtVHSRt6W0apP4gj+WL25KJf/Xs7Oq473ToX3mASt2DB/u2FMDibw=="],
+    "@rivetkit/engine-cli-darwin-arm64": ["@rivetkit/engine-cli-darwin-arm64@3.1.2", "", { "os": "darwin", "cpu": "arm64", "bin": { "rivet-engine": "rivet-engine" } }, "sha512-AaAyfzs5ifFmyTpfWjEm7IF/gdkpsdWIKER6TaY/6m7kaJXnowf5iJxCcqda3BGEigBy7+prsXEwHzkNhMaGVA=="],
 
-    "@rivetkit/engine-cli-darwin-x64": ["@rivetkit/engine-cli-darwin-x64@3.1.1", "", { "os": "darwin", "cpu": "x64", "bin": { "rivet-engine": "rivet-engine" } }, "sha512-X0tjdggFEAvzZq9UPYkPx4OCmL44veTCRcN7FDlo1SurLIg2F5DAYGwqzFeIDX7R+EDLSJ080aPQ3nhjbLJEVA=="],
+    "@rivetkit/engine-cli-darwin-x64": ["@rivetkit/engine-cli-darwin-x64@3.1.2", "", { "os": "darwin", "cpu": "x64", "bin": { "rivet-engine": "rivet-engine" } }, "sha512-wl824kP3loSdYXtLkLCM8hAFbpF6q8QBL+khcNUtfJVay0l69s1aoZUzjKjCJX1AjwpBsq4e0d0O4ckn0j7uzw=="],
 
-    "@rivetkit/engine-cli-linux-arm64-musl": ["@rivetkit/engine-cli-linux-arm64-musl@3.1.1", "", { "os": "linux", "cpu": "arm64", "bin": { "rivet-engine": "rivet-engine" } }, "sha512-ZN8NNQtSrN+4dCmQd4CYFdHTKa67LIq0k37AFQvA0XDDJnX0vr5q8v+AGO9DLuzASQXRMqZ8JOTML9vzCJRodQ=="],
+    "@rivetkit/engine-cli-linux-arm64-musl": ["@rivetkit/engine-cli-linux-arm64-musl@3.1.2", "", { "os": "linux", "cpu": "arm64", "bin": { "rivet-engine": "rivet-engine" } }, "sha512-dzUSpHKpnyJc5szro6xks9xJKLdHAAmQuVzSGw2DT0PAup3ggbYiLXE4WwATC6oEuIQqaX1/aIZEgv0mLN7KTQ=="],
 
-    "@rivetkit/engine-cli-linux-x64-musl": ["@rivetkit/engine-cli-linux-x64-musl@3.1.1", "", { "os": "linux", "cpu": "x64", "bin": { "rivet-engine": "rivet-engine" } }, "sha512-/It+SssM2e8D7t6Qqqt2uID96cEUY2gIAvbTGVFg3vNMLeQ7Bm2TSObcBm1HBQ74Ux18uJQfVfZ7JZFJvOsvbQ=="],
+    "@rivetkit/engine-cli-linux-x64-musl": ["@rivetkit/engine-cli-linux-x64-musl@3.1.2", "", { "os": "linux", "cpu": "x64", "bin": { "rivet-engine": "rivet-engine" } }, "sha512-aK1Hi9XHCDdD1EoMIo3oPhV5s5V7MwTeA0t5uXS/gY9zV6QN7e/9D23rSbnU4WpvJdVeOFmVFEhWW2+aIs+EsA=="],
 
-    "@rivetkit/engine-envoy-protocol": ["@rivetkit/engine-envoy-protocol@3.1.1", "", { "dependencies": { "@rivetkit/bare-ts": "^0.6.2" } }, "sha512-DsWyEaVodZ3Lj04JgzRoghOBPm4cJpoVyszSzRt7jbLw07TNWGP5nijLU2Uwf6E3FjEEXrEDMiEO551b2TpSBw=="],
+    "@rivetkit/engine-envoy-protocol": ["@rivetkit/engine-envoy-protocol@3.1.2", "", { "dependencies": { "@rivetkit/bare-ts": "^0.6.2" } }, "sha512-QuXjk/m4Zt+f7fB1a5DBhi5IFEeW0Y4y09g8BKHt9F9pKv7bLZSLfJK83KRC+GaXy+WR7eXWf0Nna2evMwta9g=="],
 
     "@rivetkit/on-change": ["@rivetkit/on-change@6.0.1", "", {}, "sha512-QBN/KRBXLJdCgN4gBTL3XAc/zKm58atSnieXWMOyFSPmo6F1/yIVV/LTRdvAktfCttrGx7W6c32i/lwqCHWnsQ=="],
 
-    "@rivetkit/rivetkit-napi": ["@rivetkit/rivetkit-napi@3.1.1", "", { "dependencies": { "@rivetkit/engine-envoy-protocol": "3.1.1" }, "optionalDependencies": { "@rivetkit/rivetkit-napi-darwin-arm64": "3.1.1", "@rivetkit/rivetkit-napi-darwin-x64": "3.1.1", "@rivetkit/rivetkit-napi-linux-arm64-gnu": "3.1.1", "@rivetkit/rivetkit-napi-linux-arm64-musl": "3.1.1", "@rivetkit/rivetkit-napi-linux-x64-gnu": "3.1.1", "@rivetkit/rivetkit-napi-linux-x64-musl": "3.1.1" } }, "sha512-5ZEO77oT4F1eqfOxGLlqDsJjWQWDIPbA854dDiGLF67JZMrzQ4GXNiGRkmjiIA/f7PIi0r6ByuEpJR+HiP1S3g=="],
+    "@rivetkit/rivetkit-napi": ["@rivetkit/rivetkit-napi@3.1.2", "", { "dependencies": { "@rivetkit/engine-envoy-protocol": "3.1.2" }, "optionalDependencies": { "@rivetkit/rivetkit-napi-darwin-arm64": "3.1.2", "@rivetkit/rivetkit-napi-darwin-x64": "3.1.2", "@rivetkit/rivetkit-napi-linux-arm64-gnu": "3.1.2", "@rivetkit/rivetkit-napi-linux-arm64-musl": "3.1.2", "@rivetkit/rivetkit-napi-linux-x64-gnu": "3.1.2", "@rivetkit/rivetkit-napi-linux-x64-musl": "3.1.2" } }, "sha512-XeTx+/xDMA+1PDWh6uZ3IyjFcJ+x6OwPlyPkLfnkqHef3loJ3usfFIQmdNYxmYG9yW+kKG7y3oPUI1HuX0jCcg=="],
 
-    "@rivetkit/rivetkit-napi-darwin-arm64": ["@rivetkit/rivetkit-napi-darwin-arm64@3.1.1", "", { "os": "darwin", "cpu": "arm64" }, "sha512-Np0j45oa0A5ZW8g08G/zc2F7o0gSU5HZACTjCNP1HBkA3BiaCe9BBjJaCGyOkNivETB1oqDrlUveAjN46udn0A=="],
+    "@rivetkit/rivetkit-napi-darwin-arm64": ["@rivetkit/rivetkit-napi-darwin-arm64@3.1.2", "", { "os": "darwin", "cpu": "arm64" }, "sha512-1u2aTIE/7pNcFZUPDwruwbfbiyLP0VgRkQ+KNixFxNvaozp0FheUajQIywTmEHEmBgASIqbtKsrJqaSxx9xOqg=="],
 
-    "@rivetkit/rivetkit-napi-darwin-x64": ["@rivetkit/rivetkit-napi-darwin-x64@3.1.1", "", { "os": "darwin", "cpu": "x64" }, "sha512-+TyJaNsaN0J/geq41vMk2p1qQceTh4sObhs/llxdNnAzevC/fDgdYeHpXussUAZrykoi4Y5KVaKNDBnBBq5xyA=="],
+    "@rivetkit/rivetkit-napi-darwin-x64": ["@rivetkit/rivetkit-napi-darwin-x64@3.1.2", "", { "os": "darwin", "cpu": "x64" }, "sha512-FEebPlZbnrGXIq0GBf7lGGiYVYNJrTcQz+KBSZjSLxR+KasIHIqAtFsLw1Ouqqe0GK8jVl4scT1AU93XEHoj7Q=="],
 
-    "@rivetkit/rivetkit-napi-linux-arm64-gnu": ["@rivetkit/rivetkit-napi-linux-arm64-gnu@3.1.1", "", { "os": "linux", "cpu": "arm64", "libc": "glibc" }, "sha512-h16t1VTgfyZYFVXJIdonH8myQD91PVnAkxDYkA18Qe2U06LD9MAuxdjL3LPnv6gb2IvMe4w6bTKl/kvq+vDfUg=="],
+    "@rivetkit/rivetkit-napi-linux-arm64-gnu": ["@rivetkit/rivetkit-napi-linux-arm64-gnu@3.1.2", "", { "os": "linux", "cpu": "arm64", "libc": "glibc" }, "sha512-UMKMcfAO3VxYDJW89DBNKBtTarD1DGuy51eetn2OtZRf3tQ8WxoiOTAkMExJ7Z/twqXgyIsBsc2CEAW7n7qhDQ=="],
 
-    "@rivetkit/rivetkit-napi-linux-arm64-musl": ["@rivetkit/rivetkit-napi-linux-arm64-musl@3.1.1", "", { "os": "linux", "cpu": "arm64", "libc": "musl" }, "sha512-kjSkxEmp9f1OL0F7u/uisP/9e165/3wKbYij+J+xG7M2pWzqqvtXg3NKTEKn/MKXGoFOSB3SB0a4a7sw1LBtuw=="],
+    "@rivetkit/rivetkit-napi-linux-arm64-musl": ["@rivetkit/rivetkit-napi-linux-arm64-musl@3.1.2", "", { "os": "linux", "cpu": "arm64", "libc": "musl" }, "sha512-Kms+1/HfSfF6rY+ZNk0VDPzAoLq1fMLsZsfsn2DLnMJY0eXsXBcWSMb8GqZsAc3A4kfgrFcZ6pWR5zRNnMdubg=="],
 
-    "@rivetkit/rivetkit-napi-linux-x64-gnu": ["@rivetkit/rivetkit-napi-linux-x64-gnu@3.1.1", "", { "os": "linux", "cpu": "x64", "libc": "glibc" }, "sha512-AcSQdzoiqioRKeKpsi2F+uM6tI62HCJczlOTEMF/acK4PILjT1F49rbxMqGLYH8bD9jsVY55Fxg2Pbd0G7pa1A=="],
+    "@rivetkit/rivetkit-napi-linux-x64-gnu": ["@rivetkit/rivetkit-napi-linux-x64-gnu@3.1.2", "", { "os": "linux", "cpu": "x64", "libc": "glibc" }, "sha512-ce3/Cf7MGIcqcgDL3TRiiu2/qA2qdLMKHMlzKJZcu1aWgO3lGNMuz/GywernHj+mxYlwfV4b48eNNX3Z8wh/nQ=="],
 
-    "@rivetkit/rivetkit-napi-linux-x64-musl": ["@rivetkit/rivetkit-napi-linux-x64-musl@3.1.1", "", { "os": "linux", "cpu": "x64", "libc": "musl" }, "sha512-66+232yqUwmyUrU6snTIUCOq45ztFdNg7GZXrVDN10shI+A7HZDZFmk2QMFwTg+sb3jHd7CKdu/50t5UxkMgkw=="],
+    "@rivetkit/rivetkit-napi-linux-x64-musl": ["@rivetkit/rivetkit-napi-linux-x64-musl@3.1.2", "", { "os": "linux", "cpu": "x64", "libc": "musl" }, "sha512-BcPQCmqFGAMY49zptFjfS/zyFaeHAo+Ln6GRzSq2h17oNqgXa1mzpiiMMds1d6LNa2R6lyyecni91gFmDPqP7g=="],
 
-    "@rivetkit/rivetkit-wasm": ["@rivetkit/rivetkit-wasm@3.1.1", "", {}, "sha512-V2ZoXoElFNV86dZhTPx1GbV1+tNMnwQTVksE8+ERG5YopE9rrqki3YIrQjZykkyEujTYFdj3UJAXnuKx5CkXxA=="],
+    "@rivetkit/rivetkit-wasm": ["@rivetkit/rivetkit-wasm@3.1.2", "", {}, "sha512-DWa61tTAwOAn3zBauB2Bh68ugXecCOdr2BSBWBkzBr+Ps9gmyCIuJrPN++HiZZwziWOVFWokrvJT7hkl3XX0dg=="],
 
-    "@rivetkit/traces": ["@rivetkit/traces@3.1.1", "", { "dependencies": { "@rivetkit/bare-ts": "^0.6.2", "cbor-x": "^1.6.0", "fdb-tuple": "^1.0.0", "vbare": "^0.0.4" } }, "sha512-aiqUcUozepm8iAk0WlPXb9FClOgRdjhNue8QrxuWGKcsQZ08paXZgveNLYToXgJCtVVRFEzSHgsS/DIa8nv4HA=="],
+    "@rivetkit/traces": ["@rivetkit/traces@3.1.2", "", { "dependencies": { "@rivetkit/bare-ts": "^0.6.2", "cbor-x": "^1.6.6", "fdb-tuple": "^1.0.0", "vbare": "^0.0.4" } }, "sha512-vOc953D3gI+T3i+CpcS4/A9dqqYgWxTZQJHrrVSubThMjMY5Sob9cNPQ/Kkpl/5xed3UJrSI+7zhZq5IYe9LbA=="],
 
-    "@rivetkit/virtual-websocket": ["@rivetkit/virtual-websocket@3.1.1", "", {}, "sha512-88ye0KZurys1I1N6vhaoye5uA6rpHk8jOUbyZFbQFJGmhrDJIWQHwEKUNlrWvUwkJdJkUumVXloQyT8andrS2w=="],
+    "@rivetkit/virtual-websocket": ["@rivetkit/virtual-websocket@3.1.2", "", {}, "sha512-s0Cl3Qywc7Rl1SyVH3MXGBRDSU300f7oISmdj41YepDzMAI3JkcPWWDBZMJy5nSbOPBjPZ7j0Pdqwui1MzevdA=="],
 
-    "@rivetkit/workflow-engine": ["@rivetkit/workflow-engine@3.1.1", "", { "dependencies": { "@rivetkit/bare-ts": "^0.6.2", "cbor-x": "^1.6.0", "fdb-tuple": "^1.0.0", "pino": "^9.6.0", "vbare": "^0.0.4" } }, "sha512-OV5DUWKs4LCdL8YvB9XVbkQFlYXCtGAmMJ/5Q9fWKsBsBAfTw9qlUkwfIzJuY7Yi/eRSmT8CsYG68B9DnXb28A=="],
+    "@rivetkit/workflow-engine": ["@rivetkit/workflow-engine@3.1.2", "", { "dependencies": { "@rivetkit/bare-ts": "^0.6.2", "cbor-x": "^1.6.6", "fdb-tuple": "^1.0.0", "pino": "^9.6.0", "vbare": "^0.0.4" } }, "sha512-LKWE1ho9cxvhFvxZDRfdq1wGNJEAV89vDqYbJZEEd9wQOPKMzMdatYA3l3dw9uDEO67e8GChLETMWTmVl49UOQ=="],
 
     "@rolldown/binding-android-arm-eabi": ["@rolldown/binding-android-arm-eabi@1.2.16", "", { "os": "android", "cpu": "arm" }, "sha512-ia3DwAs0OsMGS7+IConptSiyk9pEXkOx/AbJ2n/lAGxH3QkWQus1t8d7gnAT38FCU2sQu8lUbeR6AiZFv4JxaA=="],
 
@@ -319,7 +319,7 @@
 
     "retry": ["retry@0.13.1", "", {}, "sha512-XQBQ3I8W1Cge0Seh+6gjj03LbmRFWuoszgK9ooCpwYIrhhoO80pfq4cUkU5DkknwfOfFteRwlZ56PYOGYyFWdg=="],
 
-    "rivetkit": ["rivetkit@3.1.1", "", { "dependencies": { "@hono/zod-openapi": "^1.1.5", "@opentelemetry/api": "^1.1.0", "@rivetkit/bare-ts": "^0.6.2", "@rivetkit/engine-api-full": "3.1.1", "@rivetkit/engine-cli": "3.1.1", "@rivetkit/engine-envoy-protocol": "3.1.1", "@rivetkit/on-change": "6.0.1", "@rivetkit/rivetkit-napi": "3.1.1", "@rivetkit/rivetkit-wasm": "3.1.1", "@rivetkit/traces": "3.1.1", "@rivetkit/virtual-websocket": "3.1.1", "@rivetkit/workflow-engine": "3.1.1", "cbor-x": "^1.6.0", "drizzle-orm": "0.45.2", "hono": "^4.7.0", "invariant": "^2.2.4", "p-retry": "^6.2.1", "pino": "^9.5.0", "uuid": "^12.0.0", "vbare": "^0.0.4", "zod": "^4.1.0" }, "optionalDependencies": { "@rivet-dev/services": "^0.2.5" }, "peerDependencies": { "drizzle-kit": "^0.31.2", "eventsource": "^4.0.0", "ws": "^8.0.0" }, "optionalPeers": ["drizzle-kit", "eventsource", "ws"] }, "sha512-2geGGxqcmzHyUYtkijRRJzSHqxyDowZLlitT1AAtoD1RL+ZEUt5gapsIXDNyhsQxtKcnR1HB6EegNn5Uoso9ow=="],
+    "rivetkit": ["rivetkit@3.1.2", "", { "dependencies": { "@hono/zod-openapi": "^1.1.5", "@opentelemetry/api": "^1.1.0", "@rivetkit/bare-ts": "^0.6.2", "@rivetkit/engine-api-full": "3.1.2", "@rivetkit/engine-cli": "3.1.2", "@rivetkit/engine-envoy-protocol": "3.1.2", "@rivetkit/on-change": "6.0.1", "@rivetkit/rivetkit-napi": "3.1.2", "@rivetkit/rivetkit-wasm": "3.1.2", "@rivetkit/traces": "3.1.2", "@rivetkit/virtual-websocket": "3.1.2", "@rivetkit/workflow-engine": "3.1.2", "cbor-x": "^1.6.6", "drizzle-orm": "0.45.2", "hono": "^4.7.0", "invariant": "^2.2.4", "p-retry": "^6.2.1", "pino": "^9.5.0", "uuid": "^12.0.0", "vbare": "^0.0.4", "zod": "^4.1.0" }, "optionalDependencies": { "@rivet-dev/services": "^0.2.5" }, "peerDependencies": { "drizzle-kit": "^0.31.2", "eventsource": "^4.0.0", "ws": "^8.0.0" }, "optionalPeers": ["drizzle-kit", "eventsource", "ws"] }, "sha512-++LaLUc5zUDP02Nn5/fywr081ARi/cfBjkfSwNEp6yMEubNr174z9BkER9Jq5LpvDGfAiGjsHxlnfDRVlcFptw=="],
 
     "rolldown": ["rolldown@1.2.16", "", { "dependencies": { "@oxc-project/types": "=0.156.0", "@rolldown/pluginutils": "^1.0.0" }, "optionalDependencies": { "@rolldown/binding-android-arm-eabi": "1.2.16", "@rolldown/binding-android-arm64": "1.2.16", "@rolldown/binding-darwin-arm64": "1.2.16", "@rolldown/binding-darwin-x64": "1.2.16", "@rolldown/binding-freebsd-x64": "1.2.16", "@rolldown/binding-linux-arm-gnueabihf": "1.2.16", "@rolldown/binding-linux-arm64-gnu": "1.2.16", "@rolldown/binding-linux-arm64-musl": "1.2.16", "@rolldown/binding-linux-ppc64-gnu": "1.2.16", "@rolldown/binding-linux-s390x-gnu": "1.2.16", "@rolldown/binding-linux-x64-gnu": "1.2.16", "@rolldown/binding-linux-x64-musl": "1.2.16", "@rolldown/binding-openharmony-arm64": "1.2.16", "@rolldown/binding-win32-arm64-msvc": "1.2.16", "@rolldown/binding-win32-x64-msvc": "1.2.16" }, "bin": { "rolldown": "./bin/cli.mjs" } }, "sha512-bWvlMpFKiTfDKfnK7FC2MPgPeWCf/Kpwsq49ApdW+FQaBZb6O6dZ4MAPbPUjp7hYQrw/RobqCzn64BRrQecGHw=="],
 
