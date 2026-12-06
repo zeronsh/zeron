@@ -73,6 +73,35 @@ impl Uploads {
         }
     }
 
+    /// Put a previously taken upload back when installation fails due to a
+    /// transient root or state unavailability error, so retrying with the same
+    /// upload id succeeds once the plugins root recovers.
+    pub fn restore(&mut self, upload: String, origin: Origin, bytes: Vec<u8>) {
+        self.prune();
+        if self.open.contains_key(&upload) {
+            return;
+        }
+        while self.open.len() >= MAX {
+            let Some(oldest) = self
+                .open
+                .iter()
+                .min_by_key(|(_, u)| u.at)
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            self.open.remove(&oldest);
+        }
+        self.open.insert(
+            upload,
+            Upload {
+                origin,
+                bytes,
+                at: Instant::now(),
+            },
+        );
+    }
+
     fn prune(&mut self) {
         self.open.retain(|_, u| u.at.elapsed() < TTL);
     }

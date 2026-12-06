@@ -6,13 +6,90 @@ use serde::{Deserialize, Serialize};
 use super::capability;
 
 pub const STATE_FILE: &str = ".state.json";
+/// Pre-commit rollback journal written beside `.state.json` during atomic
+/// `NewPlugin` publication: if publishing the new plugin directory fails (or
+/// crashes before completion) and even restoring `.state.json` cannot write to
+/// a read-only filesystem, `State::load_checked` always recovers this file
+/// first so a failed `NewPlugin` can never leave a durable `own[id]` grant.
+pub const STATE_ROLLBACK_FILE: &str = ".state.json.rollback";
+
+fn deserialize_unique_decisions<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Decision>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct UniqueDecisionsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for UniqueDecisionsVisitor {
+        type Value = BTreeMap<String, Decision>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of plugin decisions with unique keys")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out = BTreeMap::new();
+            while let Some((key, value)) = access.next_entry::<String, Decision>()? {
+                if out.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate decision key `{key}`"
+                    )));
+                }
+                out.insert(key, value);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueDecisionsVisitor)
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
     pub own: BTreeSet<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_unique_decisions")]
     pub decisions: BTreeMap<String, Decision>,
+    /// Built-in plugin ids the user turned off. Stored separately from
+    /// user-plugin trust `decisions` so missing user plugin grants are always
+    /// pruned immediately while built-in `off` switches survive startup or
+    /// setup delays before `SetBuiltinPlugins` arrives (or unreadable dirs).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub builtin_off: BTreeSet<String>,
+    /// Whether any legacy ≤0.3.23 built-in `off` switches stored in `decisions`
+    /// have been migrated into `builtin_off`. Until migrated once against an
+    /// authoritative `builtin_dir`, legacy `off: true` / `author_key: None`
+    /// entries are retained across startup before `SetBuiltinPlugins` arrives.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub builtin_off_migrated: bool,
+    /// Highest device signing-key revocation generation whose outside-sandbox
+    /// permission reset has been durably applied to THIS plugins root's
+    /// `.state.json`. Any root whose `revocation_epoch` is behind the device's
+    /// monotonic `<data_dir>/plugin-revocation-epoch` MUST have owned-plugin
+    /// outside-sandbox grants stripped and persisted before granting or
+    /// re-signing.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub revocation_epoch: u64,
+    /// Owned plugin IDs whose manifests still need to be re-signed with the
+    /// current replacement device key after a signing-key revocation. Persisted
+    /// atomically alongside `revocation_epoch` so a crash after updating
+    /// `.state.json` and before finishing re-signing still completes on restart.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pending_resign: BTreeSet<String>,
+    /// Random per-root provenance identifier stamped into `.state.json` on
+    /// write so platforms without long-lived directory handles (Windows, where
+    /// file IDs may be reused across directory deletion/recreation) can still
+    /// verify root continuity across reloads and deferred-state restoration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -38,17 +115,323 @@ impl Decision {
     }
 }
 
+/// Outcome of reading `.state.json` from disk.
+///
+/// - [`LoadState::Loaded`]: `.state.json` was read and parsed cleanly, or did
+///   not exist inside an accessible real `plugins_dir`.
+/// - [`LoadState::RootMissing`]: `plugins_dir` itself does not exist yet
+///   (normal on a fresh install, but NOT proof that a previously unreadable
+///   `.state.json` is gone when `plugins_dir` temporarily disappears).
+/// - [`LoadState::Unreadable`]: `.state.json` (or `plugins_dir`) hit an OS I/O
+///   error, was not a real directory, or failed JSON deserialization; callers
+///   must preserve the file untouched and withhold runnable plugins until
+///   readable again.
+pub enum LoadState {
+    Loaded {
+        state: State,
+        /// `true` when startup recovered from a pending transaction journal
+        /// (`.state.json.rollback`) that could not yet be healed on disk (e.g.
+        /// read-only filesystem or Windows sharing lock).
+        journal_pending: bool,
+        /// `true` when this exact pinned root load recovered from
+        /// `.state.json.rollback` (whether or not healing unlinked the journal).
+        had_journal: bool,
+        /// Pinned OS directory handle/identity for the `plugins_dir` from which
+        /// `state` was loaded (retains an open fd on Unix to prevent inode reuse).
+        root_pin: super::snapshot::RootPin,
+    },
+    RootMissing,
+    Unreadable(String),
+}
+
+/// Durable pre-commit transaction journal written to `.state.json.rollback`
+/// during `NewPlugin`: records BOTH the pre-transaction state (`previous`) and
+/// post-transaction state (`committed`) together with the exact staged
+/// directory identity, per-transaction publish token (written to a hidden
+/// dotfile inside the staged directory before publication so normal edits to
+/// plugin files or `zeron-plugin.json` never invalidate publication evidence),
+/// original signed manifest digest, and this device's Ed25519 public key.
+/// Crash/restart recovery commits `committed` if and only if THIS exact staged
+/// directory was published at `<plugins>/<pending_id>`, and rolls back to
+/// `previous` otherwise.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateRollbackJournal {
+    pub previous: State,
+    pub committed: State,
+    pub pending_id: String,
+    pub staged_dir_dev: u64,
+    pub staged_dir_ino: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_token: Option<String>,
+    pub manifest_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_key: Option<String>,
+}
+
+/// Reject duplicate keys inside any JSON object at any nesting depth (including
+/// `Decision.grants` `serde_json::Value` payloads, where `serde_json::Value`
+/// deserialization otherwise silently overwrites earlier keys).
+fn reject_duplicate_json_keys(bytes: &[u8]) -> Result<(), String> {
+    struct UniqueJson;
+
+    impl<'de> serde::Deserialize<'de> for UniqueJson {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Visitor;
+
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = UniqueJson;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a JSON value without duplicate object keys")
+                }
+
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+
+                fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+
+                fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(UniqueJson)
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<UniqueJson>()?.is_some() {}
+                    Ok(UniqueJson)
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut seen = std::collections::HashSet::new();
+                    while let Some((key, _)) = map.next_entry::<String, UniqueJson>()? {
+                        if !seen.insert(key.clone()) {
+                            return Err(serde::de::Error::custom(format!(
+                                "duplicate JSON key `{key}`"
+                            )));
+                        }
+                    }
+                    Ok(UniqueJson)
+                }
+            }
+
+            deserializer.deserialize_any(Visitor)
+        }
+    }
+
+    serde_json::from_slice::<UniqueJson>(bytes)
+        .map(|_| ())
+        .map_err(|err| format!("invalid {STATE_FILE}: {err}"))
+}
+
+fn validate_state_json_object(value: &serde_json::Value, label: &str) -> Result<(), String> {
+    let Some(root) = value.as_object() else {
+        return Err(format!("invalid {label}: expected JSON object"));
+    };
+    if let Some(decisions) = root.get("decisions") {
+        let Some(map) = decisions.as_object() else {
+            return Err(format!(
+                "invalid {label}: expected `decisions` to be a JSON object"
+            ));
+        };
+        for (id, entry) in map {
+            if !entry.is_object() {
+                return Err(format!(
+                    "invalid {label}: expected decision for `{id}` to be a JSON object"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_state_strict(bytes: &[u8]) -> Result<State, String> {
+    reject_duplicate_json_keys(bytes)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|err| format!("invalid {STATE_FILE}: {err}"))?;
+    validate_state_json_object(&value, STATE_FILE)?;
+    serde_json::from_slice::<State>(bytes).map_err(|err| format!("invalid {STATE_FILE}: {err}"))
+}
+
+fn parse_rollback_journal_strict(
+    bytes: &[u8],
+) -> Result<(super::snapshot::JournalProbe, State, State, Vec<u8>, Vec<u8>), String> {
+    reject_duplicate_json_keys(bytes)?;
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|err| format!("invalid {STATE_ROLLBACK_FILE}: {err}"))?;
+    let Some(root) = value.as_object() else {
+        return Err(format!("invalid {STATE_ROLLBACK_FILE}: expected JSON object"));
+    };
+    let Some(prev_val) = root.get("previous") else {
+        return Err(format!(
+            "invalid {STATE_ROLLBACK_FILE}: missing `previous`"
+        ));
+    };
+    validate_state_json_object(prev_val, STATE_ROLLBACK_FILE)?;
+    let Some(comm_val) = root.get("committed") else {
+        return Err(format!(
+            "invalid {STATE_ROLLBACK_FILE}: missing `committed`"
+        ));
+    };
+    validate_state_json_object(comm_val, STATE_ROLLBACK_FILE)?;
+    let journal: StateRollbackJournal = serde_json::from_slice(bytes)
+        .map_err(|err| format!("invalid {STATE_ROLLBACK_FILE}: {err}"))?;
+    super::manifest::check_id(&journal.pending_id)
+        .map_err(|err| format!("invalid {STATE_ROLLBACK_FILE}: {err}"))?;
+    if let Some(ref publish_token) = journal.publish_token
+        && (publish_token.is_empty()
+            || publish_token.len() > 128
+            || !publish_token.bytes().all(|b| b.is_ascii_graphic()))
+    {
+        return Err(format!(
+            "invalid {STATE_ROLLBACK_FILE}: invalid publish_token"
+        ));
+    }
+    if journal.manifest_sha256.len() != 64
+        || !journal
+            .manifest_sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!(
+            "invalid {STATE_ROLLBACK_FILE}: invalid manifest_sha256"
+        ));
+    }
+    if let Some(ref signing_key) = journal.signing_key
+        && !super::signing::is_valid_public_key(signing_key)
+    {
+        return Err(format!(
+            "invalid {STATE_ROLLBACK_FILE}: invalid signing_key"
+        ));
+    }
+    // A `NewPlugin` journal is only written for a confirmed-absent target ID:
+    // scrub any stale unpruned ownership/decision for `pending_id` from
+    // `previous` AND any stale same-ID `decision` from `committed` (including
+    // for journals already written by an earlier build) so neither rollback nor
+    // completed-publication recovery can restore stale grants onto a replacement
+    // or newly created plugin.
+    let mut previous = journal.previous;
+    previous.own.remove(&journal.pending_id);
+    previous.decisions.remove(&journal.pending_id);
+    let mut committed = journal.committed;
+    committed.decisions.remove(&journal.pending_id);
+    let prev_bytes = serde_json::to_vec_pretty(&previous).unwrap_or_default();
+    let committed_bytes = serde_json::to_vec_pretty(&committed).unwrap_or_default();
+    let probe = super::snapshot::JournalProbe {
+        pending_id: journal.pending_id,
+        staged_identity: (journal.staged_dir_dev, journal.staged_dir_ino),
+        publish_token: journal.publish_token,
+        manifest_sha256: journal.manifest_sha256,
+        signing_key: journal.signing_key,
+    };
+    Ok((
+        probe,
+        previous,
+        committed,
+        prev_bytes,
+        committed_bytes,
+    ))
+}
+
 impl State {
+    /// Fresh in-memory state when no pre-existing `.state.json` exists on disk:
+    /// already marked `builtin_off_migrated = true` so newly saved user-plugin
+    /// decisions sharing a future built-in ID are never misclassified as legacy
+    /// ≤0.3.23 built-in disable switches.
+    pub fn fresh() -> Self {
+        Self {
+            builtin_off_migrated: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn load_checked(plugins_dir: &Path) -> LoadState {
+        match super::snapshot::load_and_recover_state_in_real_dir(
+            plugins_dir,
+            STATE_FILE,
+            STATE_ROLLBACK_FILE,
+            parse_state_strict,
+            parse_rollback_journal_strict,
+        ) {
+            super::snapshot::LoadRecovered::Loaded {
+                value: state,
+                journal_pending,
+                had_journal,
+                root_pin,
+            } => {
+                let root_pin = root_pin.with_state_provenance(true, state.root_id.as_deref());
+                LoadState::Loaded {
+                    state,
+                    journal_pending,
+                    had_journal,
+                    root_pin,
+                }
+            }
+            super::snapshot::LoadRecovered::FileMissing { root_pin } => {
+                let root_pin = root_pin.with_state_provenance(false, None);
+                LoadState::Loaded {
+                    state: State::fresh(),
+                    journal_pending: false,
+                    had_journal: false,
+                    root_pin,
+                }
+            }
+            super::snapshot::LoadRecovered::DirMissing => LoadState::RootMissing,
+            super::snapshot::LoadRecovered::Error(err) => LoadState::Unreadable(err),
+        }
+    }
+
     pub fn load(plugins_dir: &Path) -> Self {
-        std::fs::read(plugins_dir.join(STATE_FILE))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        match Self::load_checked(plugins_dir) {
+            LoadState::Loaded { state, .. } => state,
+            LoadState::RootMissing | LoadState::Unreadable(_) => Self::default(),
+        }
     }
 
     pub fn save(&self, plugins_dir: &Path) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(self).unwrap_or_default();
         crate::runner::write_private_atomic(&plugins_dir.join(STATE_FILE), &bytes)
+            .map_err(|_| "Couldn't save your plugin choices".to_string())?;
+        let _ = std::fs::remove_file(plugins_dir.join(STATE_ROLLBACK_FILE));
+        Ok(())
+    }
+
+    /// Persist state strictly inside an ALREADY-EXISTING real `plugins_dir`
+    /// without ever calling `create_dir_all` (used by `prune_state_with` so
+    /// pruning can never recreate a temporarily missing user root empty).
+    /// Never removes `.state.json.rollback` directly: pending transaction
+    /// journals must always be reconciled via [`State::load_checked`] against
+    /// their recorded directory identity and publication evidence first.
+    pub fn save_in_existing_dir(&self, plugins_dir: &Path) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(self).unwrap_or_default();
+        super::snapshot::write_private_in_existing_dir(plugins_dir, STATE_FILE, &bytes)
             .map_err(|_| "Couldn't save your plugin choices".to_string())
     }
 

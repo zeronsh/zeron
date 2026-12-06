@@ -1,5 +1,6 @@
 import type { Verified } from "./auth";
 import { AUTH_USER_HEADER, ROOM_KIND_HEADER, type Env } from "./env";
+import { fetchDurableObject } from "./forward";
 import { PREVIEW_PUBLISHER_HEADER, PREVIEW_SIGN_IN_HEADER } from "./preview-room";
 export function previewRoute(request: Request, env: Pick<Env, "PREVIEW_ROOMS">, auth: Verified): Promise<Response> | Response | undefined {
   const url = new URL(request.url);
@@ -11,12 +12,17 @@ export function previewRoute(request: Request, env: Pick<Env, "PREVIEW_ROOMS">, 
   const device = runner ? (auth.deviceId ?? "") : (url.searchParams.get("device") ?? "");
   if (!id.test(device)) return new Response("Invalid device", { status: 400 });
   const signIn = !runner && url.searchParams.get("signIn") === "1";
-  const room = env.PREVIEW_ROOMS.get(env.PREVIEW_ROOMS.idFromName(`preview1/${parts[1]}/${auth.userId}`));
   url.pathname = "/ws"; url.search = `?device=${device}`;
   const headers = new Headers(request.headers);
   headers.set(AUTH_USER_HEADER, auth.userId); headers.delete(ROOM_KIND_HEADER);
   headers.delete(PREVIEW_PUBLISHER_HEADER); headers.delete(PREVIEW_SIGN_IN_HEADER);
   if (runner) headers.set(PREVIEW_PUBLISHER_HEADER, "1");
   if (signIn) headers.set(PREVIEW_SIGN_IN_HEADER, "1");
-  return room.fetch(new Request(url, { method: request.method, headers }));
+  const target = url.toString();
+  return fetchDurableObject(
+    env.PREVIEW_ROOMS,
+    `preview1/${parts[1]}/${auth.userId}`,
+    request,
+    () => new Request(target, { method: request.method, headers })
+  );
 }
