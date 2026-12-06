@@ -19,6 +19,7 @@ export type Chat = {
 	working_side_chats: number?,
 	waiting: { WaitingOn }?,
 	waiting_since: number?,
+	working_since: number?,
 	sleep_until: number?,
 	woke: number?,
 	turn: string?,
