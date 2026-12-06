@@ -82,6 +82,12 @@ struct DocPartJson {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     to_harness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pre_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    post_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     diff: Option<serde_json::Value>,
@@ -250,6 +256,19 @@ fn to_doc_part(part: &MessagePart) -> Result<DocPartJson, DocError> {
             to_harness: to_harness.clone(),
             ..Default::default()
         },
+        MessagePart::Compaction {
+            id,
+            pre_tokens,
+            post_tokens,
+            summary,
+        } => DocPartJson {
+            id: id.clone(),
+            kind: "compaction".into(),
+            pre_tokens: *pre_tokens,
+            post_tokens: *post_tokens,
+            summary: summary.clone(),
+            ..Default::default()
+        },
     })
 }
 
@@ -332,6 +351,12 @@ fn from_doc_part(p: DocPartJson) -> MessagePart {
             to: p.to_provider.unwrap_or_default(),
             from_harness: p.from_harness,
             to_harness: p.to_harness,
+        },
+        "compaction" => MessagePart::Compaction {
+            id: p.id,
+            pre_tokens: p.pre_tokens,
+            post_tokens: p.post_tokens,
+            summary: p.summary,
         },
         _ => MessagePart::Text {
             id: p.id,
@@ -609,7 +634,27 @@ impl SessionDoc {
         let next = zeron_proto::ContextUsage {
             tokens: tokens.or(previous.tokens),
             window: window.filter(|n| *n > 0).or(previous.window),
+            ..previous
         };
+        self.write_context_usage(previous, next)
+    }
+
+    /// Record when the provider's prompt cache over this context expires
+    /// (Unix ms), or that it isn't known (`None`).
+    pub fn set_cache_expiry(&self, expires_at: Option<i64>) -> Result<(), DocError> {
+        let previous = self.context_usage().unwrap_or_default();
+        let next = zeron_proto::ContextUsage {
+            cache_expires_at: expires_at,
+            ..previous
+        };
+        self.write_context_usage(previous, next)
+    }
+
+    fn write_context_usage(
+        &self,
+        previous: zeron_proto::ContextUsage,
+        next: zeron_proto::ContextUsage,
+    ) -> Result<(), DocError> {
         if next != previous {
             self.doc
                 .get_map("meta")
@@ -1548,6 +1593,20 @@ fn push_part(parts: &LoroList, part: &MessagePart) -> Result<(), DocError> {
     if let Some(execution_key) = &doc_part.execution_key {
         map.insert("executionKey", execution_key.as_str())?;
     }
+    write_compaction_fields(&map, &doc_part)?;
+    Ok(())
+}
+
+fn write_compaction_fields(map: &LoroMap, doc_part: &DocPartJson) -> Result<(), DocError> {
+    if let Some(tokens) = doc_part.pre_tokens {
+        map.insert("preTokens", tokens as i64)?;
+    }
+    if let Some(tokens) = doc_part.post_tokens {
+        map.insert("postTokens", tokens as i64)?;
+    }
+    if let Some(summary) = &doc_part.summary {
+        map.insert("summary", summary.as_str())?;
+    }
     Ok(())
 }
 
@@ -2079,6 +2138,7 @@ fn update_part_fields(map: &LoroMap, part: &MessagePart) -> Result<(), DocError>
     if let Some(execution_key) = &doc_part.execution_key {
         map.insert("executionKey", execution_key.as_str())?;
     }
+    write_compaction_fields(map, &doc_part)?;
     if let Some(text) = &doc_part.text {
         if let Some(loro::ValueOrContainer::Container(loro::Container::Text(t))) = map.get("text") {
             t.update(text, Default::default())
@@ -3615,7 +3675,8 @@ mod context_usage_tests {
             replica.context_usage(),
             Some(zeron_proto::ContextUsage {
                 tokens: Some(0),
-                window: Some(200_000)
+                window: Some(200_000),
+                ..Default::default()
             })
         );
         host.update_context_usage(None, Some(1_000_000)).unwrap();

@@ -1040,6 +1040,18 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.set_chat_sleep(chat_id, until, Utc::now()))?)
     }
 
+    pub fn set_chat_compact_idle(
+        &self,
+        chat_id: &str,
+        compact: Option<bool>,
+    ) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| doc.set_chat_compact_idle(chat_id, compact))?)
+    }
+
+    pub fn chat_compact_idle(&self, chat_id: &str) -> Option<bool> {
+        self.read(|doc| doc.chat_compact_idle(chat_id))
+    }
+
     pub fn wake_chat(&self, chat_id: &str, at: chrono::DateTime<Utc>) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.wake_chat(chat_id, at))?)
     }

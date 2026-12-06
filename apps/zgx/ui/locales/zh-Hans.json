@@ -779,6 +779,13 @@
         "asks": "有问题",
         "failed": "失败",
         "untitled": "子代理"
+      },
+      "compaction": {
+        "running": "正在压缩 {n} 个 token…",
+        "running_unknown": "正在压缩…",
+        "done": "已压缩 {pre} → {post} 个 token",
+        "done_to": "已压缩至 {post} 个 token",
+        "stopped": "压缩已停止"
       }
     },
     "user_message": {
@@ -1238,6 +1245,11 @@
         "label": "在后台委派",
         "description": "代理将工作交给任意提供方或设备上的子代理，结束自己的回合，并在有结果时被唤醒。关闭后，代理会逐个等待。对每个对话的下一回合生效。",
         "terms": "子代理, 编排, 等待, 异步"
+      },
+      "compact_idle": {
+        "label": "压缩闲置对话",
+        "description": "在提示缓存过期前，压缩超过 20 万 token 的对话。",
+        "terms": "压缩 上下文 缓存 提示缓存 token 闲置 摘要 compact cache"
       }
     },
     "engine": {
@@ -2678,7 +2690,9 @@
         "delete": "删除…",
         "rename": "重命名…",
         "remove": "移除…",
-        "edit_project": "编辑项目…"
+        "edit_project": "编辑项目…",
+        "compact_idle": "闲置时压缩",
+        "compact_idle_failed": "无法更改“闲置时压缩”"
       },
       "project": {
         "rename_title": "重命名项目",
@@ -3250,6 +3264,10 @@
         "appshot": "应用截图",
         "image": "图片",
         "file": "文件"
+      },
+      "idle_compact": {
+        "title": "下一条消息将重新发送 {n} 个 token",
+        "action": "压缩对话"
       }
     },
     "dictation": {

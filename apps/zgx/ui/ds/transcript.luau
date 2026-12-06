@@ -16,13 +16,14 @@ local control = require("@self/control")
 local Quote = require("@self/quote")
 local SelectionMenu = require("@self/selection_menu")
 local Rail = require("@self/rail")
+local Compaction = require("@self/compaction")
 local motion = require("@self/motion")
 local locale = require("@self/locale")
 
 export type Tool = Activity.Tool
 export type Message = {
 	id: string,
-	role: "user" | "assistant" | "switch" | "wake",
+	role: "user" | "assistant" | "switch" | "wake" | "compaction",
 	text: string,
 	attachments: { UserMessage.Attachment }?,
 	at: string?,
@@ -43,6 +44,11 @@ export type Message = {
 	from_mark: Mark.Name?,
 	to_mark: Mark.Name?,
 	sender: { chat: string, title: string }?,
+	pre: number?,
+	post: number?,
+	summary: string?,
+	live: boolean?,
+	stopped: boolean?,
 }
 
 export type Props = {
@@ -85,7 +91,7 @@ export type TranscriptFind = {
 export type Draft = { id: string, text: string, part: string?, part_text: string?, thought: string?, thought_text: string? }
 export type Block = {
 	id: string,
-	kind: "text" | "tools" | "work" | "visual" | "display_failed" | "images" | "delegated",
+	kind: "text" | "tools" | "work" | "visual" | "display_failed" | "images" | "delegated" | "compaction",
 	text: string?,
 	images: { { id: string, path: string, name: string? } }?,
 	path: string?,
@@ -114,6 +120,7 @@ local ROW_ESTIMATE: any = {
 	cases = {
 		user = { height = 64, text = { field = "text", size = 15, line = 24, most = 520 } },
 		wake = { height = 0 },
+		compaction = { height = 40 },
 		assistant = {
 			height = 40,
 			has = {
@@ -127,6 +134,7 @@ local ROW_ESTIMATE: any = {
 							work = { height = 38 },
 							display_failed = { height = 36 },
 							delegated = { height = 82 },
+							compaction = { height = 32 },
 						},
 						default = { height = 320 },
 					},
@@ -700,6 +708,14 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 			return delegated_row(function(): Block
 				return brow:get()
 			end, if view then view.chat_of else nil, if view then view.open_chat else nil)
+		end
+		if b.kind == "compaction" then
+			return Compaction.Compaction {
+				id = `{m.id}:{b.id}`,
+				now = function(): any
+					return brow:get()
+				end,
+			}
 		end
 		if b.kind == "visual" then
 			return Visual { id = b.id, path = b.path, source = b.source, title = b.title, device = b.device }
@@ -2118,7 +2134,7 @@ local function Transcript(props: Props): Node
 				w_full = true,
 				max_w = measure,
 				min_w = 0,
-				on_hover = if m.role == "switch"
+				on_hover = if m.role == "switch" or m.role == "compaction"
 					then nil
 					else function(inside: boolean)
 						if inside then
@@ -2132,6 +2148,12 @@ local function Transcript(props: Props): Node
 						w_full = true,
 						provide = { message = m.id },
 						waiting_line(state, nil, props.turn_state),
+					}
+					elseif m.role == "compaction" then Compaction.Compaction {
+						id = m.id,
+						now = function(): any
+							return state:get()
+						end,
 					}
 					elseif mine then ui.column {
 						hook = "chat.message.prompt",

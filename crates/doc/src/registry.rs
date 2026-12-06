@@ -1540,6 +1540,31 @@ impl RegistryDoc {
         Ok(true)
     }
 
+    /// The chat's own choice on compacting it when idle: `None` follows the
+    /// device's setting. `false` when no such row.
+    pub fn set_chat_compact_idle(
+        &mut self,
+        chat_id: &str,
+        compact: Option<bool>,
+    ) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([("compactIdle", json!(compact))]),
+        );
+        Ok(true)
+    }
+
+    /// [`Self::set_chat_compact_idle`]'s choice, `None` for none (or no row).
+    pub fn chat_compact_idle(&self, chat_id: &str) -> Option<bool> {
+        self.overlay_row(KIND_CHATS, chat_id)
+            .and_then(|row| row.fields.get("compactIdle").and_then(Value::as_bool))
+    }
+
     pub fn chat(&self, chat_id: &str) -> Result<Option<Chat>, DocError> {
         Ok(self
             .overlay_row(KIND_CHATS, chat_id)

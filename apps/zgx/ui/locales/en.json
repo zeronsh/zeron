@@ -779,6 +779,13 @@
         "asks": "Has a question",
         "failed": "Failed",
         "untitled": "Subagent"
+      },
+      "compaction": {
+        "running": "Compacting {n} tokens…",
+        "running_unknown": "Compacting…",
+        "done": "Compacted {pre} → {post} tokens",
+        "done_to": "Compacted to {post} tokens",
+        "stopped": "Compaction stopped"
       }
     },
     "user_message": {
@@ -1239,6 +1246,11 @@
         "label": "Delegate in the background",
         "description": "Agents hand work to subagents on any provider or device, end their turn, and are woken with the results. Off, they wait for each one. Applies to each chat's next turn.",
         "terms": "subagents, orchestration, waiting, async"
+      },
+      "compact_idle": {
+        "label": "Compact idle chats",
+        "description": "Before the prompt cache expires, on chats over 200k tokens.",
+        "terms": "compact compaction context cache prompt cache tokens idle claude summary"
       }
     },
     "engine": {
@@ -2679,7 +2691,9 @@
         "delete": "Delete…",
         "rename": "Rename…",
         "remove": "Remove…",
-        "edit_project": "Edit project…"
+        "edit_project": "Edit project…",
+        "compact_idle": "Compact when idle",
+        "compact_idle_failed": "Couldn't change Compact when idle"
       },
       "project": {
         "rename_title": "Rename project",
@@ -3251,6 +3265,10 @@
         "appshot": "Appshot",
         "image": "Image",
         "file": "File"
+      },
+      "idle_compact": {
+        "title": "Next message resends {n} tokens",
+        "action": "Compact chat"
       }
     },
     "dictation": {
