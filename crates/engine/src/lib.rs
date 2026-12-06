@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+pub use zeron_harness::process::owned::scrub_inherited_antigravity_env;
 pub use zeron_proto::{EngineInfo, HarnessId, WorkspaceScope};
 use zeron_rpc::{RpcError, RpcReply, RpcService, methods};
 

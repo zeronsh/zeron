@@ -137,7 +137,13 @@ fn configured_upstream(run_env: &BTreeMap<String, String>) -> Option<String> {
             run_env
                 .get(key)
                 .cloned()
-                .or_else(|| std::env::var(key).ok())
+                // An inherited loopback proxy is another session's, likely
+                // gone: never this run's upstream.
+                .or_else(|| {
+                    std::env::var(key).ok().filter(|value| {
+                        !crate::process::owned::is_inherited_antigravity_marker(key, value)
+                    })
+                })
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
         })

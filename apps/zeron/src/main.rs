@@ -7,6 +7,8 @@ fn main() -> anyhow::Result<()> {
     if let Some(result) = zeron_mcp::cli::try_fast_path() {
         return result;
     }
+    // As zeron-engine's main: no inherited Antigravity session's proxy.
+    zeron_engine::scrub_inherited_antigravity_env();
     match zeron_cli::run(zeron_update::current_version(), Engines::InProcess) {
         Launch::Done(result) => result,
         Launch::Engine(command) => zeron_app::run_engine_command(command),
