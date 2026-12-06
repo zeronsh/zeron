@@ -43,6 +43,25 @@ struct PendingInput {
 
 type PendingInputs = Arc<Mutex<HashMap<String, PendingInput>>>;
 
+fn release_deferred_inputs(
+    deferred: &mut std::collections::VecDeque<(u64, AgentEvent)>,
+    prepared: &mut std::collections::VecDeque<AgentEvent>,
+    current_gen: u64,
+) {
+    if deferred.is_empty() {
+        return;
+    }
+    let mut keep = std::collections::VecDeque::new();
+    while let Some((entry_gen, ev)) = deferred.pop_front() {
+        if entry_gen <= current_gen {
+            prepared.push_back(ev);
+        } else {
+            keep.push_back((entry_gen, ev));
+        }
+    }
+    *deferred = keep;
+}
+
 fn drain_pending_inputs_up_to(
     pending: &PendingInputs,
     max_gen: u64,
@@ -1552,21 +1571,32 @@ impl SessionsEngine {
         let (engine_tx, engine_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let pending_inputs: PendingInputs = Arc::new(Mutex::new(HashMap::new()));
         let turn_state = Arc::new(Mutex::new(TurnState::new(idle)));
+        let turn = TurnControl::default();
 
         let request_input = {
             let pending = pending_inputs.clone();
             let engine_tx = engine_tx.clone();
             let turn_state = turn_state.clone();
+            let turn_for_input = turn.clone();
             Box::new(move |questions: Vec<UserInputQuestion>| {
                 let (mut tx, rx) = oneshot::channel();
                 let (answer_tx, answer_rx) = oneshot::channel();
                 let request_id = new_id();
                 {
                     let st = lock(&turn_state);
+                    // Prefer the harness's active turn generation when tracked so a question
+                    // raised immediately by a preserved post-Stop steer (G+1) before drive_run
+                    // processes Done(Interrupted) for G is tagged G+1 instead of G.
+                    let harness_gen = turn_for_input.turn_gen();
+                    let turn_gen = if harness_gen > 0 {
+                        harness_gen.max(st.generation)
+                    } else {
+                        st.generation
+                    };
                     lock(&pending).insert(
                         request_id.clone(),
                         PendingInput {
-                            turn_gen: st.generation,
+                            turn_gen,
                             tx: answer_tx,
                         },
                     );
@@ -1593,7 +1623,6 @@ impl SessionsEngine {
             })
         };
         let interrupt_token = CancellationToken::new();
-        let turn = TurnControl::default();
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fork_history_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (voice_handle, realtime, _voice_events) = zeron_harness::codex::realtime::channel();
@@ -6529,6 +6558,9 @@ async fn drive_run(
         }
     }
     let mut prepared_events = std::collections::VecDeque::new();
+    let mut deferred_future_inputs: std::collections::VecDeque<(u64, AgentEvent)> =
+        std::collections::VecDeque::new();
+    let mut awaiting_promoted_steered = false;
     if !resume_state.idle
         && resumed_session.is_none()
         && lock(&inner.fresh_start_notices).remove(&chat_id)
@@ -7636,18 +7668,29 @@ async fn drive_run(
         inner.touch_session(&chat_id);
         last_stream_activity = tokio::time::Instant::now();
         if let AgentEvent::InputRequested { request_id, .. } = &event {
-            let pending = lock(&inner.runs)
-                .get(&chat_id)
-                .map(|h| h.pending_inputs.clone());
-            let known = pending.is_some_and(|p| lock(&p).contains_key(request_id));
-            if !known {
-                tracing::warn!(
-                    chat = %chat_id,
-                    request = %request_id,
-                    "dropping harness-emitted InputRequested (unknown id; \
-                     the engine input bridge owns this lifecycle)"
-                );
-                continue;
+            let input_state = lock(&inner.runs).get(&chat_id).map(|h| {
+                let st = lock(&h.turn_state);
+                let entry_gen = lock(&h.pending_inputs).get(request_id).map(|e| e.turn_gen);
+                (st.generation, entry_gen)
+            });
+            match input_state {
+                Some((cur_gen, Some(entry_gen)))
+                    if entry_gen > cur_gen
+                        || (awaiting_promoted_steered && entry_gen == cur_gen) =>
+                {
+                    deferred_future_inputs.push_back((entry_gen, event));
+                    continue;
+                }
+                Some((_, Some(_))) => {}
+                _ => {
+                    tracing::warn!(
+                        chat = %chat_id,
+                        request = %request_id,
+                        "dropping harness-emitted InputRequested (unknown id; \
+                         the engine input bridge owns this lifecycle)"
+                    );
+                    continue;
+                }
             }
         }
         if let AgentEvent::PlanUsage {
@@ -7700,11 +7743,19 @@ async fn drive_run(
                     .filter(|h| h.run_id == run_id)
                     .map(|h| h.turn_state.clone())
                 {
-                    let mut st = lock(&turn_state);
-                    if !st.active {
-                        st.generation += 1;
-                        st.active = true;
-                    }
+                    let new_gen = {
+                        let mut st = lock(&turn_state);
+                        if !st.active {
+                            st.generation += 1;
+                            st.active = true;
+                        }
+                        st.generation
+                    };
+                    release_deferred_inputs(
+                        &mut deferred_future_inputs,
+                        &mut prepared_events,
+                        new_gen,
+                    );
                 }
                 inner.set_status(&chat_id, SessionStatus::Working, true);
             } else {
@@ -8105,10 +8156,23 @@ async fn drive_run(
             entry_id = next_assistant_message_id.clone().unwrap_or_else(new_id);
             segment_started = now_ms();
             inner.set_status(&chat_id, SessionStatus::Working, true);
-            let confirmed = lock(&inner.runs)
+            awaiting_promoted_steered = false;
+            let (confirmed, cur_gen) = lock(&inner.runs)
                 .get(&chat_id)
                 .filter(|h| h.run_id == run_id)
-                .and_then(|h| lock(&h.routed_steers).entries.pop_front());
+                .map(|h| {
+                    let cur_gen = lock(&h.turn_state).generation;
+                    let confirmed = lock(&h.routed_steers).entries.pop_front();
+                    (confirmed, Some(cur_gen))
+                })
+                .unwrap_or((None, None));
+            if let Some(cur_gen) = cur_gen {
+                release_deferred_inputs(
+                    &mut deferred_future_inputs,
+                    &mut prepared_events,
+                    cur_gen,
+                );
+            }
             if confirmed.is_some_and(|steer| steer.fork_history)
                 && let Some(session) = lock(&inner.harness_sessions)
                     .get(&chat_id)
@@ -8118,6 +8182,28 @@ async fn drive_run(
                 let _ = doc.set_fork_history_session(&session);
             }
             continue;
+        }
+
+        if awaiting_promoted_steered
+            && matches!(
+                &event,
+                AgentEvent::TextDelta { .. }
+                    | AgentEvent::ReasoningDelta { .. }
+                    | AgentEvent::ToolCall { .. }
+            )
+        {
+            awaiting_promoted_steered = false;
+            if let Some(cur_gen) = lock(&inner.runs)
+                .get(&chat_id)
+                .filter(|h| h.run_id == run_id)
+                .map(|h| lock(&h.turn_state).generation)
+            {
+                release_deferred_inputs(
+                    &mut deferred_future_inputs,
+                    &mut prepared_events,
+                    cur_gen,
+                );
+            }
         }
 
         match &event {
@@ -8441,6 +8527,7 @@ async fn drive_run(
                 if stays_alive && has_pending {
                     st.generation += 1;
                     st.active = true;
+                    awaiting_promoted_steered = true;
                     for steer in pending.entries.iter_mut() {
                         if steer.turn_gen < st.generation {
                             steer.turn_gen = st.generation;
@@ -8448,6 +8535,7 @@ async fn drive_run(
                     }
                 } else {
                     st.active = false;
+                    awaiting_promoted_steered = false;
                 }
                 has_pending
             } else {

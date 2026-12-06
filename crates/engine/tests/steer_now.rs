@@ -1794,6 +1794,7 @@ async fn stop_turn_never_cancels_preserved_post_stop_turn_input_request() {
             let release_done1 = self.release_done1.clone();
             let (tx, rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(32);
             tokio::spawn(async move {
+                controls.turn.set_turn_gen(1);
                 let _ = tx
                     .send(Ok(AgentEvent::SessionStarted {
                         harness: HarnessId::Mock,
@@ -1828,17 +1829,19 @@ async fn stop_turn_never_cancels_preserved_post_stop_turn_input_request() {
                 release_done1.notified().await;
                 let _ = tx.send(Ok(done(DoneStatus::Interrupted))).await;
 
-                // Receive the preserved post-Stop steer (gen 2), emit Steered, and register Q2.
+                // Receive the preserved post-Stop steer (gen 2), advance turn_gen, emit Steered,
+                // and IMMEDIATELY register Q2 without yielding so Q2 races directly with drive_run's
+                // Done(Interrupted) handling for generation 1.
                 let Some(_post_stop) = controls.steering.recv().await else {
                     return;
                 };
+                controls.turn.set_turn_gen(2);
                 let _ = tx
                     .send(Ok(AgentEvent::Steered {
                         assistant_message_id: None,
                         next_assistant_message_id: Some("seg-2".into()),
                     }))
                     .await;
-                tokio::time::sleep(Duration::from_millis(20)).await;
                 let q2_rx = (controls.request_input)(vec![zeron_proto::UserInputQuestion {
                     id: "q2".into(),
                     header: "Q2".into(),

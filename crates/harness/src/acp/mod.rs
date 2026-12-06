@@ -6191,6 +6191,7 @@ async fn run_session(session: Session) {
     let mut current_rpc_barrier: Option<(i64, Result<Value, String>)> = None;
     let mut turn: Option<BoxFuture<'static, Result<Value, HarnessError>>> = Some(initial_turn);
     let mut turn_gen: u64 = 1;
+    turn_control.set_turn_gen(turn_gen);
     let mut completed_turn_gen: u64 = 0;
     let mut stopped_through_gen: Option<u64> = None;
     let mut superseded_prompts: std::collections::HashMap<i64, SupersededPrompt> =
@@ -6756,6 +6757,7 @@ async fn run_session(session: Session) {
                 if !queued_steers.is_empty() {
                     if !preempted {
                         turn_gen += 1;
+                        turn_control.set_turn_gen(turn_gen);
                         if turn_control.take_pending_stop_for(turn_gen) {
                             note_stopped_gen(&mut stopped_through_gen, turn_gen);
                             queued_steers.retain(|p| keep_after_stop(p.turn_gen, Some(turn_gen)));
@@ -7342,6 +7344,7 @@ async fn run_session(session: Session) {
                         continue 'main;
                     }
                     turn_gen += 1;
+                    turn_control.set_turn_gen(turn_gen);
                     if turn_control.take_pending_stop_for(turn_gen) {
                         note_stopped_gen(&mut stopped_through_gen, turn_gen);
                         if keep_after_stop(text.turn_gen, Some(turn_gen)) {
@@ -7429,6 +7432,7 @@ async fn run_session(session: Session) {
                     && let Some(mut text) = queued_steers.pop_front()
                 {
                     turn_gen += 1;
+                    turn_control.set_turn_gen(turn_gen);
                     if turn_control.take_pending_stop_for(turn_gen) {
                         note_stopped_gen(&mut stopped_through_gen, turn_gen);
                         if keep_after_stop(text.turn_gen, Some(turn_gen)) {
@@ -7554,6 +7558,7 @@ async fn run_session(session: Session) {
                 queued_steers.retain(|p| !is_stopped_steer(p.turn_gen, stopped_through_gen));
                 if let Some(mut text) = queued_steers.pop_front() {
                     turn_gen += 1;
+                    turn_control.set_turn_gen(turn_gen);
                     if turn_control.take_pending_stop_for(turn_gen) {
                         note_stopped_gen(&mut stopped_through_gen, turn_gen);
                         if keep_after_stop(text.turn_gen, Some(turn_gen)) {
@@ -7727,6 +7732,7 @@ async fn run_session(session: Session) {
                                 let message = e.to_string();
                                 done_current = true;
                                 turn_gen += 1;
+                                turn_control.set_turn_gen(turn_gen);
                                 completed_turn_gen = turn_gen;
                                 if !send(&event_tx, AgentEvent::Steered {
                                     assistant_message_id: Some(prev),
@@ -7772,6 +7778,7 @@ async fn run_session(session: Session) {
                             Some(tokio::time::Instant::now() + CANCEL_FLUSH);
                     } else if turn.is_none() {
                         turn_gen += 1;
+                        turn_control.set_turn_gen(turn_gen);
                         if turn_control.take_pending_stop_for(turn_gen) {
                             note_stopped_gen(&mut stopped_through_gen, turn_gen);
                             if keep_after_stop(prompt.turn_gen, Some(turn_gen)) {
@@ -7932,6 +7939,7 @@ async fn run_session(session: Session) {
                             }
                         }
                         turn_gen = turn_gen.max(target);
+                        turn_control.set_turn_gen(turn_gen);
                     }
                     while let Some(next_text) = steer_backlog.pop_front() {
                         if !is_stopped_steer(next_text.turn_gen, stopped_through_gen) {

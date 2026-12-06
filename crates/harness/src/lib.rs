@@ -55,6 +55,7 @@ pub struct TurnControl {
     stop: std::sync::Arc<tokio::sync::Notify>,
     stop_state: std::sync::Arc<std::sync::Mutex<StopRequestState>>,
     generation_scoped_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    active_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     steer_generations: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
     background: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     processes: std::sync::Arc<background::BackgroundWork>,
@@ -70,6 +71,16 @@ impl TurnControl {
 
     pub fn generation_scoped_stop(&self) -> bool {
         self.generation_scoped_stop
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set_turn_gen(&self, generation: u64) {
+        self.active_generation
+            .store(generation, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn turn_gen(&self) -> u64 {
+        self.active_generation
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
