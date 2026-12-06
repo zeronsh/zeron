@@ -600,7 +600,7 @@ local function actions(props: Props, sid: string): Node
 			on_click = save,
 		},
 		ds.TextField { value = name, label = locale.t("panel.home.editor.name"), w_full = true, autofocus = true },
-		ds.TextArea { value = command, label = locale.t("panel.home.editor.command"), rows = 3, max_rows = 8, w_full = true, font = "$font.mono" },
+		ds.TextArea { value = command, label = locale.t("panel.home.editor.command"), rows = 3, max_rows = 8, w_full = true, mono = true },
 		ui.column {
 			w_full = true,
 			gap = "$space.2",
