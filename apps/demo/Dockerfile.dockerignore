@@ -1,0 +1,6 @@
+*
+!odin.toml
+!odin.lock
+!actors
+!apps/demo
+actors/rust

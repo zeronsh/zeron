@@ -1,0 +1,7 @@
+*
+!actors/rust
+!apps/demo/index.html
+!apps/demo/counter.html
+!apps/demo-rust
+actors/rust/target
+apps/demo-rust/target

@@ -1,0 +1,26 @@
+{
+  "name": "@zeron/infra",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "alchemy deploy",
+    "destroy": "alchemy destroy",
+    "deploy:dev": "alchemy deploy --stage dev --profile dev",
+    "destroy:dev": "alchemy destroy --stage dev --profile dev",
+    "deploy:prod": "alchemy deploy --stage prod --profile prod",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@alchemy.run/docker": "catalog:",
+    "@alchemy.run/hetzner": "catalog:",
+    "@alchemy.run/rivet": "catalog:",
+    "@effect/platform-bun": "catalog:",
+    "@effect/platform-node": "catalog:",
+    "alchemy": "catalog:",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@types/bun": "catalog:",
+    "typescript": "catalog:"
+  }
+}
