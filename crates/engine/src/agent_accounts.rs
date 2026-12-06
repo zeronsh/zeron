@@ -583,7 +583,7 @@ struct Inner {
     config: AgentAccountsConfig,
     http: reqwest::Client,
     endpoints: ProbeEndpoints,
-    ops: tokio::sync::Mutex<()>,
+    ops: Arc<tokio::sync::Mutex<()>>,
     flows: Mutex<HashMap<String, LoginFlow>>,
     usage: Mutex<HashMap<String, UsageEntry>>,
     inflight_probes: Mutex<std::collections::HashSet<String>>,
@@ -597,6 +597,17 @@ struct Inner {
     pins: Mutex<pins::PinState>,
     pin_hook: Mutex<Option<PinHook>>,
 }
+
+#[cfg(test)]
+type AntigravityForgetTestHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static ANTIGRAVITY_FORGET_BEFORE_LOCK_HOOK: Mutex<Option<AntigravityForgetTestHook>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+static ANTIGRAVITY_FORGET_AFTER_LIVE_DELETE_HOOK: Mutex<Option<AntigravityForgetTestHook>> =
+    Mutex::new(None);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -667,7 +678,7 @@ impl AgentAccounts {
                 config,
                 http,
                 endpoints,
-                ops: tokio::sync::Mutex::new(()),
+                ops: Arc::new(tokio::sync::Mutex::new(())),
                 flows: Mutex::new(HashMap::new()),
                 usage: Mutex::new(usage),
                 inflight_probes: Mutex::new(std::collections::HashSet::new()),
@@ -1005,7 +1016,7 @@ impl AgentAccounts {
                 self.write_grok_entry(slot.store_key.as_deref(), &slot.credentials)?
             }
             HarnessId::Devin => self.write_devin_credentials(&slot.credentials)?,
-            HarnessId::Antigravity => self.write_antigravity_token(&slot.credentials)?,
+            HarnessId::Antigravity => self.write_antigravity_token(&slot.credentials).await?,
             HarnessId::Muse => self.set_muse_active(Some(&slot.id))?,
             HarnessId::Opencode | HarnessId::Pi => {
                 let key = slot.store_key.as_deref().ok_or_else(|| {
@@ -1200,7 +1211,7 @@ impl AgentAccounts {
             HarnessId::Cursor => self.write_cursor_auth(&slot.credentials)?,
             HarnessId::Grok => self.write_grok_entry(store_key, &slot.credentials)?,
             HarnessId::Devin => self.write_devin_credentials(&slot.credentials)?,
-            HarnessId::Antigravity => self.write_antigravity_token(&slot.credentials)?,
+            HarnessId::Antigravity => self.write_antigravity_token(&slot.credentials).await?,
             HarnessId::Opencode | HarnessId::Pi => {
                 if let Some(key) = store_key {
                     self.write_keyed_entry(slot.harness, key, Some(&slot.credentials))?;
@@ -1312,7 +1323,7 @@ impl AgentAccounts {
                     .into(),
             ));
         }
-        let _ops = self.inner.ops.lock().await;
+        let mut ops = Arc::clone(&self.inner.ops).lock_owned().await;
         if harness == HarnessId::Muse {
             self.forget_muse(account_id).await?;
             return self.list_locked(false).await;
@@ -1323,15 +1334,17 @@ impl AgentAccounts {
             .iter()
             .find(|a| a.harness == harness && a.id == account_id);
         let store_key = row.and_then(|a| a.provider.clone());
+        let file = self.slots_dir(harness)?.join(format!("{account_id}.json"));
+        let mut slot_removed = false;
         if row.is_some_and(|a| a.active) {
             let expected = self
                 .live_account_key(harness, store_key.as_deref())
                 .await
                 .ok_or_else(|| {
                     EngineError::Other(
-                    "The live login changed while it was being removed — refresh and try again."
-                        .into(),
-                )
+                        "The live login changed while it was being removed — refresh and try again."
+                            .into(),
+                    )
                 })?;
             if slot_id_for(harness, &expected) != account_id {
                 return Err(EngineError::Other(
@@ -1339,14 +1352,23 @@ impl AgentAccounts {
                         .into(),
                 ));
             }
-            self.sign_out(harness, store_key.as_deref(), &expected)
-                .await?;
+            if harness == HarnessId::Antigravity {
+                ops = self
+                    .sign_out_antigravity_locked(Some(ops), &expected, Some(file.clone()))
+                    .await?
+                    .expect("ops guard preserved across Antigravity forget commit");
+                slot_removed = true;
+            } else {
+                self.sign_out(harness, store_key.as_deref(), &expected)
+                    .await?;
+            }
         }
-        let file = self.slots_dir(harness)?.join(format!("{account_id}.json"));
-        if file.exists() {
+        if !slot_removed && file.exists() {
             std::fs::remove_file(&file)?;
         }
-        self.list_locked(false).await
+        let result = self.list_locked(false).await;
+        drop(ops);
+        result
     }
 
     pub async fn start_login(&self, harness: HarnessId) -> Result<AgentLoginStart, EngineError> {
@@ -3228,76 +3250,142 @@ impl AgentAccounts {
         })
     }
 
-    fn write_antigravity_token(&self, token: &serde_json::Value) -> Result<(), EngineError> {
-        let home = self.antigravity_home()?;
-        let oauth_file = zeron_harness::acp::antigravity_oauth_token_file(home);
-        let legacy_file = zeron_harness::acp::antigravity_token_file(home);
-        if let Some(dir) = oauth_file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        zeron_harness::acp::with_antigravity_token_lock(home, || {
-            let oauth_doc = antigravity_oauth_token_from_slot(token);
-            if let Some(ref oauth_doc) = oauth_doc {
-                write_file_atomic(&oauth_file, oauth_doc.to_string().as_bytes(), true)?;
-            }
-            if str_field(token, "refresh_token").is_some()
-                && str_field(token, "client_id").is_some()
-            {
-                write_file_atomic(&legacy_file, token.to_string().as_bytes(), true)?;
-            } else {
-                remove_if_exists(&legacy_file)?;
-            }
-            let settings_file = home.join("antigravity-acp").join("settings.json");
-            let mut settings = read_json(&settings_file)
-                .filter(serde_json::Value::is_object)
-                .unwrap_or_else(|| serde_json::json!({}));
-            if settings["auth"]["type"].as_str() != Some("oauth-personal") {
-                if !settings["auth"].is_object() {
-                    settings["auth"] = serde_json::json!({});
+    async fn write_antigravity_token(&self, token: &serde_json::Value) -> Result<(), EngineError> {
+        let home = self.antigravity_home()?.to_path_buf();
+        let token = token.clone();
+        tokio::task::spawn_blocking(move || {
+            let oauth_file = zeron_harness::acp::antigravity_oauth_token_file(&home);
+            let legacy_file = zeron_harness::acp::antigravity_token_file(&home);
+            zeron_harness::acp::with_antigravity_token_lock(&home, || -> Result<(), EngineError> {
+                let oauth_doc = antigravity_oauth_token_from_slot(&token);
+                if let Some(ref oauth_doc) = oauth_doc {
+                    write_file_atomic(&oauth_file, oauth_doc.to_string().as_bytes(), true)?;
                 }
-                settings["auth"]["type"] = serde_json::json!("oauth-personal");
-                write_file_atomic(&settings_file, settings.to_string().as_bytes(), true)?;
-            }
-            Ok(())
+                if str_field(&token, "refresh_token").is_some()
+                    && str_field(&token, "client_id").is_some()
+                {
+                    write_file_atomic(&legacy_file, token.to_string().as_bytes(), true)?;
+                } else {
+                    remove_if_exists(&legacy_file)?;
+                }
+                let settings_file = home.join("antigravity-acp").join("settings.json");
+                let mut settings = read_json(&settings_file)
+                    .filter(serde_json::Value::is_object)
+                    .unwrap_or_else(|| serde_json::json!({}));
+                if settings["auth"]["type"].as_str() != Some("oauth-personal") {
+                    if !settings["auth"].is_object() {
+                        settings["auth"] = serde_json::json!({});
+                    }
+                    settings["auth"]["type"] = serde_json::json!("oauth-personal");
+                    write_file_atomic(&settings_file, settings.to_string().as_bytes(), true)?;
+                }
+                Ok(())
+            })?
         })
+        .await
+        .map_err(|err| EngineError::Other(format!("antigravity token write task failed: {err}")))?
     }
 
     async fn sign_out_antigravity(&self, expected_account_key: &str) -> Result<(), EngineError> {
+        self.sign_out_antigravity_locked(None, expected_account_key, None)
+            .await?;
+        Ok(())
+    }
+
+    async fn sign_out_antigravity_locked(
+        &self,
+        ops: Option<tokio::sync::OwnedMutexGuard<()>>,
+        expected_account_key: &str,
+        slot_file: Option<PathBuf>,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, EngineError> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct CancelOnDrop {
+            cancelled: Arc<AtomicBool>,
+            disarmed: bool,
+        }
+
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    self.cancelled.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
         let home = self.antigravity_home()?.to_path_buf();
         if self.inner.config.antigravity_keychain {
             check_antigravity_keychain_for_sign_out(expected_account_key).await?;
         }
         let expected = expected_account_key.to_owned();
-        tokio::task::spawn_blocking(move || {
-            zeron_harness::acp::with_antigravity_token_lock(&home, || {
-                let oauth_file = zeron_harness::acp::antigravity_oauth_token_file(&home);
-                let legacy_file = zeron_harness::acp::antigravity_token_file(&home);
-                let oauth_matches = read_json(&oauth_file)
-                    .filter(is_unified_antigravity_token)
-                    .and_then(|doc| antigravity_account_key(&doc))
-                    .as_deref()
-                    == Some(expected.as_str());
-                let legacy_matches = read_json(&legacy_file)
-                    .and_then(|doc| antigravity_account_key(&doc))
-                    .as_deref()
-                    == Some(expected.as_str());
-                if !oauth_matches && !legacy_matches {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut cancel_guard = CancelOnDrop {
+            cancelled: Arc::clone(&cancelled),
+            disarmed: false,
+        };
+        let cancelled_for_worker = Arc::clone(&cancelled);
+        let (ops, result) = tokio::task::spawn_blocking(move || {
+            let result = (|| -> Result<(), EngineError> {
+                if cancelled_for_worker.load(Ordering::SeqCst) {
                     return Err(EngineError::Other(
-                        "The live login changed while it was being removed — refresh and try again."
-                            .into(),
+                        "Antigravity sign-out was cancelled before deleting credentials.".into(),
                     ));
                 }
-                if oauth_matches {
-                    remove_if_exists(&oauth_file)?;
+                #[cfg(test)]
+                if let Some(hook) = lock(&ANTIGRAVITY_FORGET_BEFORE_LOCK_HOOK).take() {
+                    hook();
                 }
-                if legacy_matches {
-                    remove_if_exists(&legacy_file)?;
-                }
-                Ok(())
-            })
+                zeron_harness::acp::with_antigravity_token_lock(
+                    &home,
+                    || -> Result<(), EngineError> {
+                        if cancelled_for_worker.load(Ordering::SeqCst) {
+                            return Err(EngineError::Other(
+                                "Antigravity sign-out was cancelled before deleting credentials."
+                                    .into(),
+                            ));
+                        }
+                        let oauth_file = zeron_harness::acp::antigravity_oauth_token_file(&home);
+                        let legacy_file = zeron_harness::acp::antigravity_token_file(&home);
+                        let oauth_matches = read_json(&oauth_file)
+                            .filter(is_unified_antigravity_token)
+                            .and_then(|doc| antigravity_account_key(&doc))
+                            .as_deref()
+                            == Some(expected.as_str());
+                        let legacy_matches = read_json(&legacy_file)
+                            .and_then(|doc| antigravity_account_key(&doc))
+                            .as_deref()
+                            == Some(expected.as_str());
+                        if !oauth_matches && !legacy_matches {
+                            return Err(EngineError::Other(
+                                "The live login changed while it was being removed — refresh and try again."
+                                    .into(),
+                            ));
+                        }
+                        if oauth_matches {
+                            remove_if_exists(&oauth_file)?;
+                        }
+                        if legacy_matches {
+                            remove_if_exists(&legacy_file)?;
+                        }
+                        #[cfg(test)]
+                        if let Some(hook) = lock(&ANTIGRAVITY_FORGET_AFTER_LIVE_DELETE_HOOK).take()
+                        {
+                            hook();
+                        }
+                        if let Some(slot_file) = slot_file.as_deref() {
+                            remove_if_exists(slot_file)?;
+                        }
+                        Ok(())
+                    },
+                )?
+            })();
+            (ops, result)
         })
         .await
-        .map_err(|err| EngineError::Other(format!("antigravity sign-out task failed: {err}")))?
+        .map_err(|err| EngineError::Other(format!("antigravity sign-out task failed: {err}")))?;
+        cancel_guard.disarmed = true;
+        result?;
+        Ok(ops)
     }
 
     async fn detect_antigravity(&self) -> Option<AntigravityLogin> {
@@ -4357,7 +4445,7 @@ fn decode_hex_utf8(hex: &str) -> Option<String> {
         return None;
     }
     let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().chunks_exact(2) {
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
         let text = std::str::from_utf8(pair).ok()?;
         bytes.push(u8::from_str_radix(text, 16).ok()?);
     }
@@ -4542,9 +4630,14 @@ async fn check_antigravity_keychain_for_sign_out(
                 )));
             }
             keychain::AccountSecretLookup::Found(raw) => {
-                if let Some(token) = parse_antigravity_keychain_token(&raw)
-                    && antigravity_account_key(&token).as_deref() == Some(expected_account_key)
-                {
+                let Some(found_key) = parse_antigravity_keychain_token(&raw)
+                    .and_then(|token| antigravity_account_key(&token))
+                else {
+                    return Err(EngineError::Other(format!(
+                        "Could not verify Antigravity macOS Keychain login (`{ANTIGRAVITY_KEYCHAIN_SERVICE}` / `{account}` has an unrecognized format) — sign out inside Antigravity with `/logout` or inspect it in Keychain Access first, then forget it here."
+                    )));
+                };
+                if found_key == expected_account_key {
                     let msg = if account == ANTIGRAVITY_KEYCHAIN_LEGACY_ACCOUNT {
                         "This Antigravity login is stored in macOS Keychain (`gemini` / `antigravity-acp`) — sign out inside Antigravity with `/logout` or remove it in Keychain Access first, then forget it here."
                     } else {
@@ -6190,7 +6283,7 @@ sys.exit(run(sys.argv[1:]))
 
         // 2. Switching to Account B (both file capture and public `activate`) writes
         //    file-backed oauth_token.json without clobbering Account A in macOS Keychain.
-        accounts.write_antigravity_token(&account_b).unwrap();
+        accounts.write_antigravity_token(&account_b).await.unwrap();
         assert_eq!(read_antigravity_keychain_token().await, Some(account_a.clone()));
         let snap = accounts.list_locked(false).await.unwrap();
         assert!(
@@ -6232,7 +6325,7 @@ sys.exit(run(sys.argv[1:]))
 
         // 4. When Account A is present in both oauth_token.json and Keychain, a denied/locked
         //    Keychain read MUST fail forget before removing either the file or the saved slot.
-        accounts.write_antigravity_token(&account_a).unwrap();
+        accounts.write_antigravity_token(&account_a).await.unwrap();
         std::fs::write(&deny_read, "deny").unwrap();
         let err = accounts
             .forget(HarnessId::Antigravity, &id_a)
@@ -6370,7 +6463,7 @@ sys.exit(44)
 
         // Part A: File switches from A -> B during Keychain verification.
         // sign_out_antigravity MUST revalidate under the token lock and refuse to delete B.
-        accounts.write_antigravity_token(&account_a).unwrap();
+        accounts.write_antigravity_token(&account_a).await.unwrap();
         std::fs::write(&swap_payload, account_b.to_string()).unwrap();
         let err = accounts
             .sign_out_antigravity(&key_a)
@@ -6405,7 +6498,8 @@ sys.exit(44)
                 entered_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
                 std::fs::write(&oauth_for_thread, migrated_payload).unwrap();
-            });
+            })
+            .unwrap();
         });
         entered_rx.recv().unwrap();
 
@@ -6434,6 +6528,339 @@ sys.exit(44)
         assert!(
             !oauth_file.exists(),
             "concurrently migrated antigravity-oauth-token must also be removed"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn antigravity_forget_fails_when_keychain_item_cannot_be_identified() {
+        let _lock = SECURITY_TEST_LOCK.lock().await;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct SecurityOverrideGuard;
+        impl Drop for SecurityOverrideGuard {
+            fn drop(&mut self) {
+                *keychain::SECURITY_OVERRIDE.lock().unwrap() = None;
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("keychain_store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let security = dir.path().join("security");
+        std::fs::write(
+            &security,
+            format!(
+                r#"#!/usr/bin/env python3
+import os, sys
+
+store = {store:?}
+args = sys.argv[1:]
+if not args or args[0] != "find-generic-password":
+    sys.exit(1)
+
+service = account = None
+want_secret = False
+i = 1
+while i < len(args):
+    if args[i] == "-s" and i + 1 < len(args):
+        service = args[i + 1]; i += 2
+    elif args[i] == "-a" and i + 1 < len(args):
+        account = args[i + 1]; i += 2
+    elif args[i] == "-w":
+        want_secret = True; i += 1
+    else:
+        i += 1
+
+path = os.path.join(store, f"{{service}}__{{account}}")
+if not os.path.exists(path):
+    sys.exit(44)
+if want_secret:
+    sys.stdout.write(open(path, "r").read())
+sys.exit(0)
+"#,
+                store = store_dir.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).unwrap();
+        *keychain::SECURITY_OVERRIDE.lock().unwrap() = Some(security);
+        let _override_guard = SecurityOverrideGuard;
+
+        let account_a = serde_json::json!({
+            "token": {
+                "access_token": "ya29.unidentified-a",
+                "token_type": "Bearer",
+                "refresh_token": "1//unidentified-refresh-a",
+                "expiry": "2099-01-01T00:00:00Z"
+            },
+            "auth_method": "consumer"
+        });
+        let key_a = antigravity_account_key(&account_a).unwrap();
+        let id_a = slot_id_for(HarnessId::Antigravity, &key_a);
+
+        let gemini_home = dir.path().join("gemini");
+        let mut config = AgentAccountsConfig::isolated(&dir.path().join("root"));
+        config.antigravity_home = Some(gemini_home.clone());
+        config.antigravity_keychain = true;
+        let endpoints = ProbeEndpoints {
+            google_userinfo: "http://127.0.0.1:1/userinfo".into(),
+            google_token: "http://127.0.0.1:1/token".into(),
+            allow_slot_refresh: false,
+            ..ProbeEndpoints::default()
+        };
+        let accounts = AgentAccounts::with_endpoints(config, endpoints, Default::default());
+        accounts.write_antigravity_token(&account_a).await.unwrap();
+        let snap = accounts.list_locked(false).await.unwrap();
+        assert!(
+            snap.accounts
+                .iter()
+                .any(|row| row.harness == HarnessId::Antigravity && row.id == id_a && row.active)
+        );
+        let oauth_file = zeron_harness::acp::antigravity_oauth_token_file(&gemini_home);
+        let slot_file = accounts
+            .slots_dir(HarnessId::Antigravity)
+            .unwrap()
+            .join(format!("{id_a}.json"));
+        assert!(oauth_file.exists());
+        assert!(slot_file.exists());
+
+        // 1. Present Keychain item with an unrecognized/unparseable format must fail forget
+        //    and preserve both the live token file and saved slot.
+        std::fs::write(store_dir.join("gemini__antigravity"), "unrecognized-format-blob").unwrap();
+        let err = accounts
+            .forget(HarnessId::Antigravity, &id_a)
+            .await
+            .expect_err("unparseable present Keychain item must fail forget");
+        assert!(
+            err.to_string().contains("Could not verify Antigravity macOS Keychain login"),
+            "{err}"
+        );
+        assert!(oauth_file.exists(), "live token file must be preserved");
+        assert!(slot_file.exists(), "saved slot must be preserved");
+
+        // 2. Present Keychain item with valid JSON that cannot be keyed (no refresh_token)
+        //    must also fail forget and preserve both the live token file and saved slot.
+        std::fs::write(
+            store_dir.join("gemini__antigravity"),
+            encode_go_keyring_secret(r#"{"token":{"access_token":"ya29.no-refresh"}}"#),
+        )
+        .unwrap();
+        let err = accounts
+            .forget(HarnessId::Antigravity, &id_a)
+            .await
+            .expect_err("unkeyable present Keychain item must fail forget");
+        assert!(
+            err.to_string().contains("Could not verify Antigravity macOS Keychain login"),
+            "{err}"
+        );
+        assert!(oauth_file.exists(), "live token file must be preserved");
+        assert!(slot_file.exists(), "saved slot must be preserved");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn antigravity_write_token_does_not_block_tokio_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_home = dir.path().join("gemini");
+        let mut config = AgentAccountsConfig::isolated(&dir.path().join("root"));
+        config.antigravity_home = Some(gemini_home.clone());
+        let accounts =
+            AgentAccounts::with_endpoints(config, ProbeEndpoints::default(), Default::default());
+
+        let token = serde_json::json!({
+            "token": {
+                "access_token": "ya29.nonblocking",
+                "token_type": "Bearer",
+                "refresh_token": "1//nonblocking-refresh",
+                "expiry": "2099-01-01T00:00:00Z"
+            },
+            "auth_method": "consumer"
+        });
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let home_holder = gemini_home.clone();
+        let holder = std::thread::spawn(move || {
+            zeron_harness::acp::with_antigravity_token_lock(&home_holder, || {
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+            .unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let accounts_for_write = accounts.clone();
+        let token_for_write = token.clone();
+        let write_task =
+            tokio::spawn(async move { accounts_for_write.write_antigravity_token(&token_for_write).await });
+
+        // On a single-threaded Tokio runtime, if write_antigravity_token blocked the worker on
+        // `.token.lock`, this concurrent task could not make progress until the lock released.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::spawn(async { tokio::time::sleep(Duration::from_millis(40)).await }),
+        )
+        .await
+        .expect("Tokio worker must stay responsive while write_antigravity_token waits for lock")
+        .unwrap();
+        assert!(
+            !write_task.is_finished(),
+            "write_antigravity_token must still wait for the held token lock"
+        );
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        write_task
+            .await
+            .unwrap()
+            .expect("write_antigravity_token completes once lock is released");
+        assert!(zeron_harness::acp::antigravity_oauth_token_file(&gemini_home).exists());
+    }
+
+    #[tokio::test]
+    async fn antigravity_forget_cancellation_is_atomic_before_and_after_commit() {
+        static HOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _hook_lock = HOOK_TEST_LOCK.lock().await;
+
+        struct HookCleanupGuard;
+        impl Drop for HookCleanupGuard {
+            fn drop(&mut self) {
+                *lock(&ANTIGRAVITY_FORGET_BEFORE_LOCK_HOOK) = None;
+                *lock(&ANTIGRAVITY_FORGET_AFTER_LIVE_DELETE_HOOK) = None;
+            }
+        }
+        let _cleanup = HookCleanupGuard;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_home = dir.path().join("gemini");
+        let mut config = AgentAccountsConfig::isolated(&dir.path().join("root"));
+        config.antigravity_home = Some(gemini_home.clone());
+        config.antigravity_keychain = false;
+        let endpoints = ProbeEndpoints {
+            google_userinfo: "http://127.0.0.1:1/userinfo".into(),
+            google_token: "http://127.0.0.1:1/token".into(),
+            allow_slot_refresh: false,
+            ..ProbeEndpoints::default()
+        };
+        let accounts = AgentAccounts::with_endpoints(config, endpoints, Default::default());
+
+        let account_a = serde_json::json!({
+            "token": "ya29.cancel-a",
+            "refresh_token": "1//cancel-refresh-a",
+            "client_id": "test-client",
+            "expiry": "2099-01-01T00:00:00"
+        });
+        let key_a = antigravity_account_key(&account_a).unwrap();
+        let id_a = slot_id_for(HarnessId::Antigravity, &key_a);
+        accounts.write_antigravity_token(&account_a).await.unwrap();
+        let snap = accounts.list_locked(false).await.unwrap();
+        assert!(
+            snap.accounts
+                .iter()
+                .any(|row| row.harness == HarnessId::Antigravity && row.id == id_a && row.active)
+        );
+        let oauth_file = zeron_harness::acp::antigravity_oauth_token_file(&gemini_home);
+        let legacy_file = zeron_harness::acp::antigravity_token_file(&gemini_home);
+        let slot_file = accounts
+            .slots_dir(HarnessId::Antigravity)
+            .unwrap()
+            .join(format!("{id_a}.json"));
+        assert!(oauth_file.exists());
+        assert!(legacy_file.exists());
+        assert!(slot_file.exists());
+
+        // Part A: Drop/cancel `forget` while another holder owns `.token.lock` (after the
+        // blocking worker has started and is about to block on `.token.lock`). Once the lock
+        // is released, the worker must observe cancellation before deleting anything: neither
+        // live files nor saved slot are removed, and the ops guard is released cleanly.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let home_holder = gemini_home.clone();
+        let holder = std::thread::spawn(move || {
+            zeron_harness::acp::with_antigravity_token_lock(&home_holder, || {
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+            .unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let (before_lock_tx, before_lock_rx) = tokio::sync::oneshot::channel();
+        *lock(&ANTIGRAVITY_FORGET_BEFORE_LOCK_HOOK) = Some(Box::new(move || {
+            let _ = before_lock_tx.send(());
+        }));
+        {
+            let forget_fut = accounts.forget(HarnessId::Antigravity, &id_a);
+            tokio::pin!(forget_fut);
+            tokio::select! {
+                res = &mut forget_fut => panic!("forget finished while token lock was held: {res:?}"),
+                _ = before_lock_rx => {
+                    // Yield briefly so the blocking worker enters with_antigravity_token_lock.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        } // `forget_fut` dropped here while blocking worker waits on `.token.lock`.
+        assert!(
+            accounts.inner.ops.try_lock().is_err(),
+            "ops guard must remain held while the blocking worker is still waiting on .token.lock"
+        );
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        // Wait for the cancelled worker to observe cancellation, exit, and release `ops`.
+        let ops_after_cancel = tokio::time::timeout(
+            Duration::from_secs(2),
+            accounts.inner.ops.lock(),
+        )
+        .await
+        .expect("ops guard must be released once cancelled worker exits");
+        drop(ops_after_cancel);
+
+        assert!(oauth_file.exists(), "cancelled forget must preserve unified token file");
+        assert!(legacy_file.exists(), "cancelled forget must preserve legacy token file");
+        assert!(slot_file.exists(), "cancelled forget must preserve saved credential slot");
+
+        // Part B: Drop/cancel `forget` AFTER commit has begun (live files removed, saved slot
+        // not yet removed). The ops guard must stay held and the supervised blocking commit must
+        // finish deleting the saved slot too so forget cannot leave a split state.
+        let (after_live_tx, after_live_rx) = tokio::sync::oneshot::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        *lock(&ANTIGRAVITY_FORGET_AFTER_LIVE_DELETE_HOOK) = Some(Box::new(move || {
+            let _ = after_live_tx.send(());
+            proceed_rx.recv().unwrap();
+        }));
+        {
+            let forget_fut = accounts.forget(HarnessId::Antigravity, &id_a);
+            tokio::pin!(forget_fut);
+            tokio::select! {
+                res = &mut forget_fut => panic!("forget finished before hook released: {res:?}"),
+                _ = after_live_rx => {}
+            }
+        } // `forget_fut` dropped mid-commit!
+
+        assert!(!oauth_file.exists(), "live unified file was already removed in commit");
+        assert!(!legacy_file.exists(), "live legacy file was already removed in commit");
+        assert!(slot_file.exists(), "saved slot not removed until hook releases");
+        assert!(
+            accounts.inner.ops.try_lock().is_err(),
+            "ops guard must stay held across live-file and saved-slot commit even after caller drop"
+        );
+
+        proceed_tx.send(()).unwrap();
+
+        let ops_after_commit = tokio::time::timeout(
+            Duration::from_secs(2),
+            accounts.inner.ops.lock(),
+        )
+        .await
+        .expect("ops guard must be released once supervised commit completes");
+        drop(ops_after_commit);
+
+        assert!(
+            !slot_file.exists(),
+            "supervised commit must finish removing saved slot even when caller dropped forget"
         );
     }
 

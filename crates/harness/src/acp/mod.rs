@@ -1305,6 +1305,44 @@ fn json_has_valid_access_token(value: &Value, pointer: &str) -> bool {
         .is_some_and(|s| !s.is_empty() && s != "expired")
 }
 
+fn parse_antigravity_expiry(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(naive.and_utc());
+    }
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S") {
+        return Some(naive.and_utc());
+    }
+    None
+}
+
+fn json_expiry_is_elapsed(value: &Value, pointer: &str) -> bool {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .and_then(parse_antigravity_expiry)
+        .is_some_and(|expiry| expiry <= chrono::Utc::now())
+}
+
+fn antigravity_unified_token_doc_usable(doc: &Value) -> bool {
+    if json_has_nonempty_str(doc, "/token/refresh_token") {
+        return true;
+    }
+    json_has_valid_access_token(doc, "/token/access_token")
+        && !json_expiry_is_elapsed(doc, "/token/expiry")
+}
+
+fn antigravity_legacy_token_doc_usable(token: &Value) -> bool {
+    if json_has_nonempty_str(token, "/refresh_token") {
+        return true;
+    }
+    (json_has_valid_access_token(token, "/token")
+        || json_has_valid_access_token(token, "/access_token"))
+        && !json_expiry_is_elapsed(token, "/expiry")
+}
+
 fn canonical_lock_key(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
@@ -1326,12 +1364,18 @@ fn canonical_lock_key(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-pub fn with_antigravity_token_lock<R>(home: &Path, f: impl FnOnce() -> R) -> R {
+pub fn with_antigravity_token_lock<R>(
+    home: &Path,
+    f: impl FnOnce() -> R,
+) -> std::io::Result<R> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
 
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    let canonical = canonical_lock_key(home);
+    let dir = home.join("antigravity-acp");
+    std::fs::create_dir_all(&dir)?;
+
+    let canonical = canonical_lock_key(&dir);
     let mem_lock = {
         let mut map = LOCKS
             .get_or_init(|| Mutex::new(HashMap::new()))
@@ -1346,45 +1390,33 @@ pub fn with_antigravity_token_lock<R>(home: &Path, f: impl FnOnce() -> R) -> R {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let dir = home.join("antigravity-acp");
-    let _file_guard = if dir.is_dir() {
-        let lock_path = dir.join(".token.lock");
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        opts.open(&lock_path)
-            .ok()
-            .and_then(|file| file.lock().ok().map(|()| file))
-    } else {
-        None
-    };
+    let lock_path = dir.join(".token.lock");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path)?;
+    file.lock()?;
+    let _file_guard = file;
 
-    f()
+    Ok(f())
 }
 
 pub fn antigravity_reads_unified_token_file(home: &Path) -> bool {
     std::fs::read(antigravity_oauth_token_file(home))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|doc| {
-            json_has_nonempty_str(&doc, "/token/refresh_token")
-                || json_has_valid_access_token(&doc, "/token/access_token")
-        })
+        .is_some_and(|doc| antigravity_unified_token_doc_usable(&doc))
 }
 
 pub fn antigravity_reads_legacy_token_file(home: &Path) -> bool {
     std::fs::read(antigravity_token_file(home))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|token| {
-            json_has_nonempty_str(&token, "/refresh_token")
-                || json_has_valid_access_token(&token, "/token")
-                || json_has_valid_access_token(&token, "/access_token")
-        })
+        .is_some_and(|token| antigravity_legacy_token_doc_usable(&token))
 }
 
 pub fn antigravity_reads_token_file(home: &Path) -> bool {
@@ -1392,17 +1424,10 @@ pub fn antigravity_reads_token_file(home: &Path) -> bool {
 }
 
 fn ensure_antigravity_oauth_token_locked(home: &Path) {
-    let dest = antigravity_oauth_token_file(home);
-    let already_populated = std::fs::read(&dest)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|doc| {
-            json_has_nonempty_str(&doc, "/token/refresh_token")
-                || json_has_nonempty_str(&doc, "/token/access_token")
-        });
-    if already_populated {
+    if antigravity_reads_unified_token_file(home) {
         return;
     }
+    let dest = antigravity_oauth_token_file(home);
     let Ok(bytes) = std::fs::read(antigravity_token_file(home)) else {
         return;
     };
@@ -1439,8 +1464,8 @@ fn ensure_antigravity_oauth_token_locked(home: &Path) {
     }
 }
 
-pub fn ensure_antigravity_oauth_token(home: &Path) {
-    with_antigravity_token_lock(home, || ensure_antigravity_oauth_token_locked(home));
+pub fn ensure_antigravity_oauth_token(home: &Path) -> std::io::Result<()> {
+    with_antigravity_token_lock(home, || ensure_antigravity_oauth_token_locked(home))
 }
 
 fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
@@ -3217,10 +3242,17 @@ impl AcpHarness {
                 .map(Ok)
                 .unwrap_or_else(antigravity_paths::home)?;
             if is_unified_antigravity_cli(&exe) {
-                let use_file_storage = with_antigravity_token_lock(&effective_home, || {
-                    ensure_antigravity_oauth_token_locked(&effective_home);
-                    antigravity_reads_unified_token_file(&effective_home)
-                });
+                let home_for_lock = effective_home.clone();
+                let use_file_storage = tokio::task::spawn_blocking(move || {
+                    with_antigravity_token_lock(&home_for_lock, || {
+                        ensure_antigravity_oauth_token_locked(&home_for_lock);
+                        antigravity_reads_unified_token_file(&home_for_lock)
+                    })
+                })
+                .await
+                .map_err(|err| {
+                    HarnessError::Protocol(format!("antigravity token preparation failed: {err}"))
+                })??;
                 cmd.arg("--gemini-dir")
                     .arg(&effective_home)
                     .args(["--app-data-dir", "antigravity-acp"]);
@@ -7406,7 +7438,7 @@ mod tests {
         std::fs::write(&file, r#"{"refresh_token":"grt","client_id":"c"}"#).unwrap();
         assert!(antigravity_reads_token_file(home.path()));
 
-        ensure_antigravity_oauth_token(home.path());
+        ensure_antigravity_oauth_token(home.path()).unwrap();
         let migrated: Value = serde_json::from_slice(
             &std::fs::read(antigravity_oauth_token_file(home.path())).unwrap(),
         )
@@ -7418,13 +7450,49 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         assert!(antigravity_reads_token_file(home.path()));
 
-        // Cloud Runner writes access-token-only files without a refresh_token.
+        // Cloud Runner writes access-token-only files without a refresh_token (no expiry or future expiry).
         std::fs::write(
             antigravity_oauth_token_file(home.path()),
             r#"{"token":{"access_token":"ya29.cloud","refresh_token":""},"auth_method":"consumer"}"#,
         )
         .unwrap();
         assert!(antigravity_reads_token_file(home.path()));
+        std::fs::write(
+            antigravity_oauth_token_file(home.path()),
+            r#"{"token":{"access_token":"ya29.cloud","refresh_token":"","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer"}"#,
+        )
+        .unwrap();
+        assert!(antigravity_reads_token_file(home.path()));
+
+        // Explicitly elapsed access-only credentials must NOT force file storage / block Keychain,
+        // and migration must overwrite them when a valid legacy refresh_token exists.
+        std::fs::write(
+            antigravity_oauth_token_file(home.path()),
+            r#"{"token":{"access_token":"ya29.stale","refresh_token":"","expiry":"2020-01-01T00:00:00Z"},"auth_method":"consumer"}"#,
+        )
+        .unwrap();
+        assert!(!antigravity_reads_unified_token_file(home.path()));
+        assert!(!antigravity_reads_token_file(home.path()));
+
+        // Legacy access-only file with explicitly elapsed expiry is also unusable.
+        std::fs::write(
+            &file,
+            r#"{"token":"ya29.legacy-stale","refresh_token":"","expiry":"2020-01-01T00:00:00"}"#,
+        )
+        .unwrap();
+        assert!(!antigravity_reads_legacy_token_file(home.path()));
+        assert!(!antigravity_reads_token_file(home.path()));
+
+        // Migration replaces an elapsed access-only unified file when a valid legacy refresh_token exists.
+        std::fs::write(&file, r#"{"refresh_token":"grt-migrated","client_id":"c"}"#).unwrap();
+        ensure_antigravity_oauth_token(home.path()).unwrap();
+        let replaced: Value = serde_json::from_slice(
+            &std::fs::read(antigravity_oauth_token_file(home.path())).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(replaced["token"]["refresh_token"], "grt-migrated");
+        assert!(antigravity_reads_unified_token_file(home.path()));
+        std::fs::remove_file(&file).unwrap();
 
         // Empty, corrupt, or expired-sentinel-only files must NOT force file storage / block Keychain.
         std::fs::write(
@@ -7435,6 +7503,69 @@ mod tests {
         assert!(!antigravity_reads_token_file(home.path()));
         std::fs::write(antigravity_oauth_token_file(home.path()), "not json").unwrap();
         assert!(!antigravity_reads_token_file(home.path()));
+    }
+
+    #[test]
+    fn with_antigravity_token_lock_creates_lock_dir_and_propagates_lock_errors() {
+        // 1. Fresh home without `antigravity-acp` still creates and acquires `.token.lock`.
+        let fresh_home = tempfile::tempdir().unwrap();
+        let lock_path = fresh_home.path().join("antigravity-acp").join(".token.lock");
+        assert!(!lock_path.parent().unwrap().exists());
+        let ran = with_antigravity_token_lock(fresh_home.path(), || {
+            assert!(lock_path.is_file(), ".token.lock must exist while locked");
+            let probe = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            assert!(
+                matches!(
+                    probe.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ),
+                "OS file lock must be held even when antigravity-acp did not exist beforehand"
+            );
+            true
+        })
+        .expect("fresh home lock succeeds");
+        assert!(ran);
+
+        // 2. When `.token.lock` cannot be opened (e.g. it is a directory), the lock returns Err
+        //    and never executes the closure or mutates token files.
+        let blocked_home = tempfile::tempdir().unwrap();
+        let acp_dir = blocked_home.path().join("antigravity-acp");
+        std::fs::create_dir_all(acp_dir.join(".token.lock")).unwrap();
+        std::fs::write(
+            antigravity_token_file(blocked_home.path()),
+            r#"{"refresh_token":"1//should-not-migrate","client_id":"c"}"#,
+        )
+        .unwrap();
+        let mut closure_ran = false;
+        let err = with_antigravity_token_lock(blocked_home.path(), || {
+            closure_ran = true;
+        })
+        .expect_err("unopenable .token.lock must fail");
+        assert!(!closure_ran, "closure must not run without the lock ({err})");
+        assert!(
+            ensure_antigravity_oauth_token(blocked_home.path()).is_err(),
+            "migration must propagate lock error"
+        );
+        assert!(
+            !antigravity_oauth_token_file(blocked_home.path()).exists(),
+            "token file must not be created when lock acquisition fails"
+        );
+
+        // 3. When `antigravity-acp` is a regular file, create_dir_all fails and closure never runs.
+        let file_collision_home = tempfile::tempdir().unwrap();
+        std::fs::write(file_collision_home.path().join("antigravity-acp"), "blocker").unwrap();
+        let mut collision_ran = false;
+        assert!(
+            with_antigravity_token_lock(file_collision_home.path(), || {
+                collision_ran = true;
+            })
+            .is_err()
+        );
+        assert!(!collision_ran);
     }
 
     #[test]

@@ -665,7 +665,8 @@ async fn antigravity_live_unified_cli_install_paste_login_and_refresh() {
 
     eprintln!("[3/4] Testing live isolated OAuth token refresh...");
     let isolated_home = prepare_isolated_gemini_home(&tmp);
-    zeron_harness::acp::ensure_antigravity_oauth_token(&isolated_home);
+    zeron_harness::acp::ensure_antigravity_oauth_token(&isolated_home)
+        .expect("migrate isolated antigravity oauth token");
     let migrated_path = zeron_harness::acp::antigravity_oauth_token_file(&isolated_home);
     let mut doc: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(&migrated_path).expect("read migrated token"),
