@@ -255,9 +255,10 @@ pub fn install(host: &ScriptHost) {
         let provider = args.field("provider").map(text).unwrap_or_default();
         let key = args.field("key").map(text).unwrap_or_default();
         let name = args.field("name").map(text).filter(|n| !n.trim().is_empty());
+        let base_url = args.field("baseUrl").map(text).filter(|url| !url.trim().is_empty());
         { let allowed = crate::plugins::preview::refuse("agents.add_key"); async move {
             allowed?;
-            a.add_key(id, provider, key, name).await
+            a.add_key(id, provider, key, name, base_url).await
         } }
     });
     let a = agents.clone();
@@ -462,7 +463,7 @@ fn provider_groups_on(harness: zeron_proto::HarnessId, accounts: &[Json], cloud:
                 (cloud_login(&provider).or(only), keys.first().and_then(|c| c.vault.key_vendor()).map(String::from))
             } else {
                 (
-                    login_option(harness, &provider).map(|o| o.label.to_owned()),
+                    login_option(harness, &provider).or_else(|| (harness == zeron_proto::HarnessId::ClaudeCode).then(|| login_options(harness)[0])).map(|o| o.label.to_owned()),
                     api_key_option(harness, &provider).map(|o| o.label.to_owned()),
                 )
             };
@@ -574,7 +575,7 @@ impl Agents {
                     Some(login) if login.failed => "failed",
                     _ => "idle",
                 };
-                let groups = harness_id(id).filter(|h| cloud || zeron_proto::providers::groups_by_provider(*h)).map(|harness| {
+                let groups = harness_id(id).filter(|h| cloud || *h == zeron_proto::HarnessId::ClaudeCode || zeron_proto::providers::groups_by_provider(*h)).map(|harness| {
                     let list = accounts.get(id).map(Vec::as_slice).unwrap_or_default();
                     let read_only = !cloud && !zeron_proto::providers::switches_accounts(harness);
                     let groups: Vec<Value> = provider_groups_on(harness, list, cloud)
@@ -1256,14 +1257,15 @@ impl Agents {
         }
     }
 
-    async fn add_key(&self, id: String, provider: String, key: String, name: Option<String>) -> Result<Value, String> {
+    async fn add_key(&self, id: String, provider: String, key: String, name: Option<String>, base_url: Option<String>) -> Result<Value, String> {
         if self.target.borrow().as_deref() == Some(zeron_proto::CLOUD_ACCOUNTS_DEVICE) {
-            return self.add_cloud_key(&id, &provider, key.trim()).await;
+            return self.add_cloud_key(&id, &provider, key.trim(), base_url).await;
         }
         if self.target.borrow().is_some() {
             return Err("remote".into());
         }
-        let params = json!({ "harness": id, "provider": provider, "key": key, "name": name });
+        let mut params = json!({ "harness": id, "provider": provider, "name": name, "baseUrl": base_url });
+        params[if base_url.is_some() { "endpointKey" } else { "key" }] = json!(key);
         match engine::get().call("AddAgentApiKey", params).await {
             Ok(snapshot) => {
                 self.take_accounts(&snapshot);
@@ -1274,12 +1276,13 @@ impl Agents {
         }
     }
 
-    async fn add_cloud_key(&self, id: &str, group: &str, key: &str) -> Result<Value, String> {
+    async fn add_cloud_key(&self, id: &str, group: &str, key: &str, base_url: Option<String>) -> Result<Value, String> {
         let provider = cloud_key_provider(id, group).ok_or("Cloud doesn't take that kind of key")?;
         if key.is_empty() || key.len() > 4096 || key.chars().any(char::is_control) {
             return Err("That isn't an API key".into());
         }
-        let params = json!({ "provider": provider.as_str(), "key": key });
+        let mut params = json!({ "provider": provider.as_str(), "baseUrl": base_url });
+        params[if base_url.is_some() { "endpointKey" } else { "key" }] = json!(key);
         engine::get().call("VaultPutApiKey", params).await.map_err(|error| engine::outcome(&error).to_string())?;
         self.load_accounts(true).await;
         Ok(Value::Nil)
@@ -1518,6 +1521,8 @@ fn account_value(account: &Json, reset: Option<&Reset>, cloud: bool) -> Value {
         ("id", Value::from(account["id"].as_str().unwrap_or_default())),
         ("email", Value::from(who)),
         ("plan", Value::from(account["planLabel"].as_str().unwrap_or(""))),
+        ("credit_meter", Value::Bool(account["authKind"].as_str() == Some("api-key")
+            && windows.first().and_then(|w| w["label"].as_str()) == Some("Credit used"))),
         ("session", Value::from(session)),
         ("week", Value::from(week_used)),
         ("active", Value::Bool(account["active"].as_bool().unwrap_or(false))),

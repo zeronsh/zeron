@@ -254,6 +254,7 @@ export const handleVaultRoute = async (
       inheritFrom = await cloud?.parentDeviceOf(owner, deviceId);
     }
     const req: GrantRequest = {
+      ...(b.supportsClaudeBaseUrl === true ? { supportsClaudeBaseUrl: true } : {}),
       provider,
       deviceId,
       ts,
@@ -282,7 +283,7 @@ export const handleVaultRoute = async (
     if (auth.kind === "runner" && deviceId !== auth.deviceId) {
       return json({ error: "forbidden", message: "A runner may only request grants for itself." }, 403);
     }
-    const req: GrantManyRequest = { providers: providers as VaultProviderId[], deviceId, ts, sig };
+    const req: GrantManyRequest = { providers: providers as VaultProviderId[], deviceId, ts, sig, ...(b.supportsClaudeBaseUrl === true ? { supportsClaudeBaseUrl: true } : {}) };
     return call(() => vault.grantMany(caller, req));
   }
 

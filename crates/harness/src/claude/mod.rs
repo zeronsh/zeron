@@ -484,6 +484,10 @@ impl ClaudeHarness {
             cmd.env("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
         }
         crate::apply_run_env(&mut cmd, &request.env);
+        if request.env.contains_key("ANTHROPIC_API_KEY") && request.env.contains_key("ANTHROPIC_BASE_URL") {
+            cmd.env_remove("ANTHROPIC_AUTH_TOKEN");
+            cmd.env_remove("CLAUDE_CODE_OAUTH_TOKEN");
+        }
         cmd.args(Self::launch_args(request));
         if let Some(resume) = &request.resume {
             cmd.arg(format!("--resume={resume}"));

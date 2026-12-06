@@ -242,7 +242,7 @@ async fn snapshot(
         .flat_map(|(provider, accounts)| {
             accounts
                 .iter()
-                .filter(|a| a.kind == "oauth" && a.status == VaultConnectionStatus::Connected)
+                .filter(|a| (a.kind == "oauth" || *provider == VaultProvider::AnthropicKey) && a.status == VaultConnectionStatus::Connected)
                 .map(move |a| (*provider, a.slot.clone()))
         })
         .collect();
@@ -266,7 +266,7 @@ async fn snapshot(
 
 fn usage_harness(provider: VaultProvider) -> Option<HarnessId> {
     match provider {
-        VaultProvider::Claude => Some(HarnessId::ClaudeCode),
+        VaultProvider::Claude | VaultProvider::AnthropicKey => Some(HarnessId::ClaudeCode),
         VaultProvider::Codex => Some(HarnessId::Codex),
         VaultProvider::Antigravity => Some(HarnessId::Antigravity),
         _ => None,
@@ -457,6 +457,9 @@ async fn usage(
         return cached.clone();
     }
     let fresh = match cloud.vault_usage(provider, slot).await {
+        Ok(body) if provider == VaultProvider::AnthropicKey && body.get("supported").and_then(|v| v.as_bool()) == Some(false) => CachedUsage {
+            windows: Vec::new(), plan: None, error: None, at: Instant::now(), fetched_at: crate::now_ms(),
+        },
         Ok(body) => match crate::agent_accounts::usage_windows_from_reply(harness, &body) {
             Some((windows, plan)) => CachedUsage {
                 windows,
@@ -469,6 +472,10 @@ async fn usage(
                 error: Some("Usage unavailable".into()),
                 ..stale(cached.as_ref())
             },
+        },
+        Err(error) if provider == VaultProvider::AnthropicKey => CachedUsage {
+            error: Some(error.to_string()),
+            ..stale(cached.as_ref())
         },
         Err(error) => match reported_usage(cloud, provider, slot).await {
             Some(reported) => reported,

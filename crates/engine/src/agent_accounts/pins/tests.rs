@@ -122,6 +122,24 @@ async fn prepared(env: &PinRunEnvironment, chat: &str) -> Result<zeron_proto::Ru
 }
 
 #[tokio::test]
+async fn custom_claude_endpoint_follows_the_selected_key() {
+    let d = device();
+    let env = PinRunEnvironment(d.accounts.clone());
+    let snapshot = d.accounts.add_key_at(HarnessId::ClaudeCode, "anthropic", "test-gateway-key", Some("Gateway"), Some("https://gateway.example/claude/")).await.unwrap();
+    let active = snapshot.accounts.iter().find(|row| row.harness == HarnessId::ClaudeCode && row.active).unwrap();
+    assert_eq!(active.auth_kind, Some(AgentAuthKind::ApiKey));
+    let run = prepared(&env, "chat").await.unwrap();
+    assert_eq!(run.env["ANTHROPIC_API_KEY"], "test-gateway-key");
+    assert_eq!(run.env["ANTHROPIC_BASE_URL"], "https://gateway.example/claude");
+    d.accounts.set_pin(HarnessId::ClaudeCode, "pinned", Some(&d.live));
+    let pinned = prepared(&env, "pinned").await.unwrap();
+    assert_eq!(pinned.env[TOKEN_ENV], "live-token");
+    assert!(!pinned.env.contains_key("ANTHROPIC_BASE_URL"));
+    d.accounts.forget(HarnessId::ClaudeCode, &active.id).await.unwrap();
+    assert!(prepared(&env, "chat").await.unwrap().env.is_empty());
+}
+
+#[tokio::test]
 async fn a_pinned_claude_chat_runs_on_its_saved_accounts_token_and_the_live_login_stays() {
     let d = device();
     let env = PinRunEnvironment(d.accounts.clone());

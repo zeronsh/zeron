@@ -762,6 +762,20 @@ impl AgentAccounts {
         self.published(listed)
     }
 
+    fn claude_key(&self) -> Option<Slot> {
+        let path = self.inner.config.private_root().ok()?.join("active-claude-key");
+        let id = std::fs::read_to_string(path).ok()?;
+        self.read_slot(HarnessId::ClaudeCode, &id)
+    }
+
+    fn set_claude_key(&self, id: Option<&str>) -> Result<(), EngineError> {
+        let path = self.inner.config.private_root()?.join("active-claude-key");
+        match id {
+            Some(id) => write_file_atomic(&path, id.as_bytes(), true),
+            None => remove_if_exists(&path),
+        }
+    }
+
     async fn list_locked(&self, force_usage: bool) -> Result<AgentAccountsSnapshot, EngineError> {
         let mut warnings: Vec<AgentAccountWarning> = Vec::new();
         let mut active_keys: HashMap<HarnessId, std::collections::HashSet<String>> = HashMap::new();
@@ -856,6 +870,9 @@ impl AgentAccounts {
         .into_iter()
         .map(|harness| (harness, self.read_slots(harness)))
         .collect();
+        if let Some(slot) = self.claude_key() {
+            active_keys.insert(HarnessId::ClaudeCode, [slot.account_key].into_iter().collect());
+        }
         if let Some(slot) = self.muse_active() {
             active_keys
                 .entry(HarnessId::Muse)
@@ -996,8 +1013,13 @@ impl AgentAccounts {
             })?;
         match harness {
             HarnessId::ClaudeCode => {
-                let slot = self.revive_claude_slot(slot).await?;
-                self.activate_claude(&slot).await?
+                if slot.profile.auth_kind == AgentAuthKind::ApiKey {
+                    self.set_claude_key(Some(&slot.id))?;
+                } else {
+                    let slot = self.revive_claude_slot(slot).await?;
+                    self.activate_claude(&slot).await?;
+                    self.set_claude_key(None)?;
+                }
             }
             HarnessId::Codex => self.activate_codex(&slot)?,
             HarnessId::Cursor => self.write_cursor_auth(&slot.credentials)?,
@@ -1325,7 +1347,9 @@ impl AgentAccounts {
             .iter()
             .find(|a| a.harness == harness && a.id == account_id);
         let store_key = row.and_then(|a| a.provider.clone());
-        if row.is_some_and(|a| a.active) {
+        if harness == HarnessId::ClaudeCode && row.is_some_and(|a| a.active && a.auth_kind == Some(AgentAuthKind::ApiKey)) {
+            self.set_claude_key(None)?;
+        } else if row.is_some_and(|a| a.active) {
             let expected = self
                 .live_account_key(harness, store_key.as_deref())
                 .await
@@ -3546,6 +3570,7 @@ impl AgentAccounts {
         is_active: bool,
     ) -> Result<UsageSnapshot, ProbeError> {
         let result = match harness {
+            HarnessId::ClaudeCode if slot.profile.auth_kind == AgentAuthKind::ApiKey => self.claude_key_usage(slot).await,
             HarnessId::ClaudeCode => self.claude_usage(slot, is_active).await,
             HarnessId::Codex => self.codex_usage(slot).await,
             HarnessId::Cursor => self.cursor_usage(slot).await,
@@ -3573,6 +3598,35 @@ impl AgentAccounts {
             }
         }
         result
+    }
+
+    async fn claude_key_usage(&self, slot: &Slot) -> Result<UsageSnapshot, ProbeError> {
+        let base = crate::cloud_client::claude_base_url(true, slot.credentials["baseUrl"].as_str())
+            .map_err(|_| ProbeError::UntrustedEndpoint)?
+            .ok_or(ProbeError::NoCredentials { why: NoCredentials::ApiKey })?;
+        let key = slot.credentials["key"].as_str()
+            .ok_or(ProbeError::NoCredentials { why: NoCredentials::Missing })?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(HTTP_TIMEOUT)
+            .build().map_err(|_| ProbeError::Network { timeout: false })?;
+        let mut reply = client.get(format!("{base}/usage")).header("x-api-key", key)
+            .send().await.map_err(|e| ProbeError::Network { timeout: e.is_timeout() })?;
+        if !reply.status().is_success() {
+            if reply.status().as_u16() == 404 {
+                return Err(ProbeError::NoCredentials { why: NoCredentials::Unsupported });
+            }
+            return Err(classify_status(reply.status().as_u16(), retry_after_secs(reply.headers(), Utc::now())));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = reply.chunk().await.map_err(|e| ProbeError::Network { timeout: e.is_timeout() })? {
+            if bytes.len() + chunk.len() > 64 * 1024 {
+                return Err(ProbeError::Schema);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let body = serde_json::from_slice(&bytes).map_err(|_| ProbeError::Schema)?;
+        claude_usage_windows(&body).ok_or(ProbeError::Schema)
     }
 
     async fn claude_usage(
@@ -4784,9 +4838,9 @@ fn codex_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnapshot> {
 }
 
 fn claude_usage_windows(body: &serde_json::Value) -> Option<UsageSnapshot> {
-    zeron_proto::plan_usage::claude(body).map(|windows| UsageSnapshot {
+    zeron_proto::plan_usage::from_reply(HarnessId::ClaudeCode, body).map(|(windows, plan_label)| UsageSnapshot {
         windows,
-        plan_label: None,
+        plan_label,
         codex_reset_credits: None,
     })
 }
