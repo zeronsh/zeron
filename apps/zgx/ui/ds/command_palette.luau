@@ -62,6 +62,7 @@ export type Page = {
 	loading: Note?,
 	empty: Note?,
 	search: ((query: string) -> any)?,
+	search_min: number?,
 	path: (() -> string?)?,
 	typed: ((query: string) -> Page?)?,
 	complete: ((query: string) -> string?)?,
@@ -555,6 +556,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 	ui.effect(function()
 		local q = query:get()
 		depth:get()
+		loading:get()
 		local on = page()
 		if search_cancel then
 			search_cancel()
@@ -562,7 +564,8 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		end
 		local ask = on.search
 		local wanted = string.match(q, "^%s*(.-)%s*$") or ""
-		if not ask or (wanted ~= "" and #wanted < SEARCH_MIN) then
+		local min = on.search_min or SEARCH_MIN
+		if not ask or (wanted ~= "" and #wanted < min) then
 			searching:set(false)
 			if #found_far.items > 0 then
 				found("", {})
@@ -1073,6 +1076,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 	ui.effect(function()
 		local q = query:get()
 		depth:get()
+		loading:get()
 		local on = page()
 		local typed = on.typed
 		if q == "" or not typed then

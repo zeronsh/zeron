@@ -517,7 +517,10 @@ stub.set_project_icon = function(id: string, icon: any): any
 end
 
 local projects_stub = require("@account/projects") :: any
+local cloud = require("@account/cloud")
 local answer_ms = 0
+local home_search_ms = ui.state("fixture_home_search_ms", 0)
+local pathless_home = false
 ui.command {
 	id = "fixture.slow_folders",
 	title = "Fixture: an engine slow to list folders",
@@ -525,10 +528,34 @@ ui.command {
 		answer_ms = 600
 	end,
 }
-local function answer(value: any): any
+ui.command {
+	id = "fixture.slow_home_search",
+	title = "Fixture: an engine slow to search Home",
+	run = function()
+		home_search_ms:set(300)
+	end,
+}
+ui.command {
+	id = "fixture.pathless_home",
+	title = "Fixture: a Home listing without its path",
+	run = function()
+		pathless_home = true
+	end,
+}
+ui.command {
+	id = "fixture.github_repos",
+	title = "Fixture: a GitHub repository for short-search tests",
+	run = function()
+		cloud.now:set({
+			phase = "connected",
+			repos = { { name = "dotfiles", clone_url = "https://github.com/acme/dotfiles.git" } },
+		} :: any)
+	end,
+}
+local function answer(value: any, wait_ms: number?): any
 	return {
 		after = function(_, ok: (any) -> (), fail: ((any) -> ())?)
-			ui.after(answer_ms, function()
+			ui.after(wait_ms or answer_ms, function()
 				if type(value) == "table" and value.refused then
 					if fail then
 						fail(value.refused)
@@ -549,12 +576,14 @@ projects_stub.folders = function(device: string, path: string?): any
 	end
 	if at == HOMES[device] then
 		return answer({
-			path = at,
+			path = if pathless_home then nil else at,
 			truncated = false,
 			entries = {
 				{ name = "code", is_dir = true, is_repo = false },
 				{ name = "notes", is_dir = true, is_repo = true },
 				{ name = ".cache", is_dir = true, is_repo = false },
+				{ name = ".config", is_dir = true, is_repo = false },
+				{ name = ".dotfiles", is_dir = true, is_repo = true },
 				{ name = "todo.txt", is_dir = false, is_repo = false },
 			},
 		})
@@ -567,7 +596,7 @@ projects_stub.folders = function(device: string, path: string?): any
 		})
 	end
 	if at == "/work" then
-		return answer({ path = at, truncated = false, entries = { { name = "atlas", is_dir = true, is_repo = true } } })
+		return answer({ path = at, truncated = false, entries = { { name = "atlas", is_dir = true, is_repo = true }, { name = ".dotfiles", is_dir = true, is_repo = false } } })
 	end
 	return answer({ path = at, truncated = false, entries = { { name = "zephyr", is_dir = true, is_repo = true } } })
 end
@@ -580,16 +609,20 @@ projects_stub.search_home = function(device: string, query: string): any
 	note(`search_home:{device}:{query}`)
 	searched[query] = (searched[query] or 0) + 1
 	if query == "" or searched[query] == 1 then
-		return answer({ matches = {}, indexing = query ~= "" })
+		return answer({ matches = {}, indexing = query ~= "" }, home_search_ms:peek())
 	end
 	local home = HOMES[device]
+	local matches = {
+		{ path = `{home}/code/zephyr`, relative = "code/zephyr", is_repo = true },
+		{ path = `{home}/code`, relative = "code", is_repo = false },
+	}
+	if string.sub(query, 1, 1) == "." or string.find(".dotfiles", query, 1, true) then
+		table.insert(matches, { path = `{home}/.dotfiles`, relative = ".dotfiles", is_repo = true })
+	end
 	return answer({
-		matches = {
-			{ path = `{home}/code/zephyr`, relative = "code/zephyr", is_repo = true },
-			{ path = `{home}/code`, relative = "code", is_repo = false },
-		},
+		matches = matches,
 		indexing = false,
-	})
+	}, home_search_ms:peek())
 end
 projects_stub.release_home = function(device: string)
 	note(`release_home:{device}`)
