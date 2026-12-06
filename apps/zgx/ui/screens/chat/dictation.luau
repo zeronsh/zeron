@@ -1,6 +1,7 @@
 -- Dictation: hold the microphone or its shortcut, speak, let go, and the words land in the draft you can still edit (src/dictation.rs records and transcribes; Set
 
 local Button = require("@ds/button")
+local DsDictation = require("@ds/dictation")
 local Icon = require("@ds/icon")
 local toast = require("@ds/toast")
 local keys = require("@app/screens/shell/keys")
@@ -154,18 +155,17 @@ ui.command {
 	id = command.id, title = keys.title(command), menu = command.menu, key = keys.key(command.id),
 	run = function() start(keys.combo(command.id)) end,
 }
-local function Mic(target: string): Node
+local function press(target: string): DsDictation.Press
 	local released = -1000
-	return Button {
-		id = "dictation-microphone", label = ui.t("chat.dictation.hold"), tone = "ghost", shape = "pill", size = "sm", icon = true,
+	return {
 		on_press = function() start(nil, target) end,
 		on_release = function() released = ui.now(); finish() end,
-		on_key = function(e)
+		on_key = function(e: any): boolean
 			if e.key == "Escape" then M.cancel(); return true end
 			if e.key == "Enter" or e.key == "Space" then if not e["repeat"] then start(e.key, target) end; return true end
 			return false
 		end,
-		on_key_up = function(e)
+		on_key_up = function(e: any): boolean
 			if e.key == "Enter" or e.key == "Space" then finish(); return true end
 			return false
 		end,
@@ -173,6 +173,13 @@ local function Mic(target: string): Node
 			if ui.now() - released < 100 then return end
 			if M.active:peek() then op("stop") else start(nil, target) end
 		end,
+	}
+end
+local function Mic(target: string): Node
+	local p = press(target)
+	return Button {
+		id = "dictation-microphone", label = ui.t("chat.dictation.hold"), tone = "ghost", shape = "pill", size = "sm", icon = true,
+		on_press = p.on_press, on_release = p.on_release, on_key = p.on_key, on_key_up = p.on_key_up, on_click = p.on_click,
 		Icon { name = "microphone", size = 18 },
 	}
 end
@@ -182,6 +189,7 @@ function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: strin
 		editor = ui.ref(), value = value, key = key, blocked = blocked, id = id,
 		dictating = active_for(id),
 		mic = function(): Node return Mic(id) end,
+		press = press(id),
 		levels = M.levels, phase = M.phase,
 		status = function(): string
 			local p = M.state:get().phase
@@ -212,6 +220,11 @@ function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: strin
 		before_send = function(): boolean return M.before_send(id) end,
 	}
 	own.on_focus = function()
+		local at = table.find(bindings, own)
+		if at then
+			table.remove(bindings, at)
+			table.insert(bindings, own)
+		end
 		if binding ~= own then
 			if pending then M.cancel() end
 			binding = own
@@ -232,12 +245,22 @@ function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: strin
 		local at = table.find(bindings, own)
 		if at then table.remove(bindings, at) end
 		if binding == own then
-			binding = nil
+			binding = bindings[#bindings]
 			M.cancel()
 		end
 	end)
 	return own
 end
+
+local fields = 0
+function M.field(value: State<string>, blocked: () -> boolean): DsDictation.Binding
+	fields += 1
+	local id = `field-{fields}`
+	local own = M.bind(value, function(): string return id end, blocked, id)
+	own.enabled = function(): boolean return prefs.dictation:get() end
+	return own
+end
+DsDictation.provide(M.field)
 
 local function composing(): boolean
 	local ok, yes = pcall(ui.call_sync, "dictation.composing")
