@@ -2634,6 +2634,8 @@ async fn antigravity_detection_subprocess() {
         let (_, args) = harness.resolve_program(false).await.unwrap();
         if scenario == "cli-only" {
             assert_eq!(args, ["acp", "--process-per-session", "--disable-telemetry"]);
+        } else if cfg!(target_os = "linux") {
+            assert_eq!(args, ["--uid="]);
         } else {
             assert!(args.is_empty());
         }
