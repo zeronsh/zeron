@@ -596,3 +596,162 @@ async fn a_commit_in_your_checkout_runs_its_hooks_and_reading_runs_none() {
     assert_ne!(refused["ok"], true, "{refused}");
     assert_eq!(git(&repo, &["log", "-1", "--format=%s"]).trim(), "Second");
 }
+
+#[tokio::test]
+async fn discovered_builtin_git_starts_headlessly_and_set_builtin_plugins_can_override_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let plugins_dir = data.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    let mut state = State::default();
+    state.decisions.insert(
+        "git".into(),
+        super::status::Decision {
+            allowed: true,
+            author_key: None,
+            permissions: vec!["service".into()],
+            content_hash: None,
+            off: false,
+            grants: None,
+            reask: false,
+        },
+    );
+    state.save(&plugins_dir).unwrap();
+
+    let exe = dir.path().join("release/zeron");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, "executable").unwrap();
+    let builtin = exe.parent().unwrap().join("plugins-builtin");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/zgx/plugins-builtin/git");
+    let git_plugin = builtin.join("git");
+    std::fs::create_dir_all(&git_plugin).unwrap();
+    for file in ["zeron-plugin.json", "init.luau", "service.luau", "icon.svg"] {
+        std::fs::copy(source.join(file), git_plugin.join(file)).unwrap();
+    }
+    std::fs::write(git_plugin.join("zeron.luau"), scaffold::SDK).unwrap();
+
+    let plugins = Plugins::with_services_at_exe(
+        &data,
+        "dev-1",
+        super::service::Config::default(),
+        &exe,
+    );
+    let scratch = tempfile::tempdir().unwrap();
+    let known = scratch.path().display().to_string();
+    plugins.set_folders(move || vec![known.clone()]);
+    plugins.start();
+    assert!(
+        plugins.inner.builtin_watch.lock().unwrap().is_some(),
+        "startup installs a watcher for discovered built-ins"
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !plugins.inner.scanned.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("startup scanned the discovered built-in directory");
+
+    let listed = call(&plugins, methods::LIST_PLUGINS, json!({})).await;
+    let git_item = listed["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["id"] == "git")
+        .unwrap();
+    assert_eq!(
+        (git_item["builtin"].as_bool(), git_item["status"].as_str()),
+        (Some(true), Some("on"))
+    );
+    assert_eq!(
+        State::load(&plugins_dir).decisions.get("git"),
+        state.decisions.get("git"),
+        "startup pruning retains decisions for discovered built-ins"
+    );
+
+    let discovered_builtin = plugins.inner.builtin_dir.lock().unwrap().clone().unwrap();
+    let same_dir = call(
+        &plugins,
+        methods::SET_BUILTIN_PLUGINS,
+        json!({ "dir": discovered_builtin.display().to_string() }),
+    )
+    .await;
+    assert!(same_dir.get("rpc_error").is_none(), "{same_dir}");
+    assert!(plugins.inner.builtin_watch.lock().unwrap().is_some());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let alias = dir.path().join("builtin-alias");
+        symlink(&discovered_builtin, &alias).unwrap();
+        let same_alias = call(
+            &plugins,
+            methods::SET_BUILTIN_PLUGINS,
+            json!({ "dir": alias }),
+        )
+        .await;
+        assert!(same_alias.get("rpc_error").is_none(), "{same_alias}");
+        assert_eq!(
+            plugins.inner.builtin_dir.lock().unwrap().as_deref(),
+            Some(discovered_builtin.as_path()),
+            "an alias to the same built-in directory does not replace it"
+        );
+        assert!(plugins.inner.builtin_watch.lock().unwrap().is_some());
+    }
+
+    plugins.inner.builtin_watch.lock().unwrap().take();
+    let restored_watch = call(
+        &plugins,
+        methods::SET_BUILTIN_PLUGINS,
+        json!({ "dir": discovered_builtin.display().to_string() }),
+    )
+    .await;
+    assert!(restored_watch.get("rpc_error").is_none(), "{restored_watch}");
+    assert!(plugins.inner.builtin_watch.lock().unwrap().is_some());
+
+    let f = Fixture {
+        _dir: dir,
+        plugins: plugins.clone(),
+        scratch,
+    };
+    let repo = f.repo("headless");
+    let status = f.ok("status", json!({ "cwd": cwd(&repo) })).await;
+    assert_eq!(status["branch"], "main", "{status}");
+
+    let alternate = f._dir.path().join("alternate/plugins-builtin");
+    let other = alternate.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("init.luau"), "return nil").unwrap();
+    std::fs::write(
+        other.join("zeron-plugin.json"),
+        json!({ "id": "other", "name": "Other", "version": "1.0.0", "entry": "init.luau" }).to_string(),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let changed = call(
+            &plugins,
+            methods::SET_BUILTIN_PLUGINS,
+            json!({ "dir": alternate }),
+        )
+        .await;
+        assert!(changed.get("rpc_error").is_none(), "{changed}");
+    }
+    let overridden = call(&plugins, methods::LIST_PLUGINS, json!({})).await;
+    let other_item = overridden["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["id"] == "other")
+        .unwrap();
+    assert_eq!(
+        (other_item["builtin"].as_bool(), other_item["status"].as_str()),
+        (Some(true), Some("on"))
+    );
+    assert!(
+        overridden["plugins"].as_array().unwrap().iter().all(|plugin| plugin["id"] != "git"),
+        "{overridden}"
+    );
+    assert!(plugins.inner.builtin_watch.lock().unwrap().is_some());
+    plugins.shutdown();
+}

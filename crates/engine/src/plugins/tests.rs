@@ -1429,3 +1429,148 @@ async fn plugins_storage_and_removed_folders_go_with_the_plugin() {
     sweep_removed(f.plugins.plugins_dir());
     assert_eq!(std::fs::read_dir(&removed).unwrap().count(), 0);
 }
+
+fn write_discovery_plugin(builtin_dir: &Path) {
+    let plugin = builtin_dir.join("git");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join(MANIFEST_FILE),
+        serde_json::json!({ "id": "git", "version": "1.0.0", "entry": "init.luau" }).to_string(),
+    )
+    .unwrap();
+}
+
+fn write_discovery_fixture(exe: &Path, builtin_dir: &Path) {
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(exe, "executable").unwrap();
+    write_discovery_plugin(builtin_dir);
+}
+
+#[test]
+fn discover_builtin_dir_from_exe_finds_packaged_platform_layouts() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    let linux_exe = root.join("linux/zeron");
+    let linux_plugins = root.join("linux/plugins-builtin");
+    write_discovery_fixture(&linux_exe, &linux_plugins);
+    assert_eq!(
+        super::discover_builtin_dir_from_exe(&linux_exe),
+        Some(linux_plugins.canonicalize().unwrap())
+    );
+
+    let windows_exe = root.join("windows/1.2/engine/zeron.exe");
+    let windows_plugins = root.join("windows/1.2/plugins-builtin");
+    write_discovery_fixture(&windows_exe, &windows_plugins);
+    assert_eq!(
+        super::discover_builtin_dir_from_exe(&windows_exe),
+        Some(windows_plugins.canonicalize().unwrap())
+    );
+
+    let flat_windows_exe = root.join("windows-flat/zeron.exe");
+    let flat_windows_plugins = root.join("windows-flat/plugins-builtin");
+    write_discovery_fixture(&flat_windows_exe, &flat_windows_plugins);
+    assert_eq!(
+        super::discover_builtin_dir_from_exe(&flat_windows_exe),
+        Some(flat_windows_plugins.canonicalize().unwrap())
+    );
+
+    let macos_exe = root.join("Zeron.app/Contents/MacOS/Zeron Engine");
+    let macos_plugins = root.join("Zeron.app/Contents/Resources/plugins-builtin");
+    write_discovery_fixture(&macos_exe, &macos_plugins);
+    assert_eq!(
+        super::discover_builtin_dir_from_exe(&macos_exe),
+        Some(macos_plugins.canonicalize().unwrap())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_builtin_dir_from_exe_resolves_a_symlinked_binary() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let release_exe = temp.path().join("release/zeron");
+    let release_plugins = temp.path().join("release/plugins-builtin");
+    write_discovery_fixture(&release_exe, &release_plugins);
+    let symlinked_exe = temp.path().join(".local/bin/zeron");
+    std::fs::create_dir_all(symlinked_exe.parent().unwrap()).unwrap();
+    symlink(&release_exe, &symlinked_exe).unwrap();
+
+    assert_eq!(
+        super::discover_builtin_dir_from_exe(&symlinked_exe),
+        Some(release_plugins.canonicalize().unwrap())
+    );
+}
+
+#[test]
+fn discover_builtin_dir_from_exe_rejects_missing_nonpackaged_and_empty_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let missing_exe = root.join("missing/zeron");
+    let missing_plugins = root.join("missing/plugins-builtin");
+    std::fs::create_dir_all(&missing_plugins).unwrap();
+    assert_eq!(super::discover_builtin_dir_from_exe(&missing_exe), None);
+
+    let nonpackaged_exe = root.join("ordinary/zeron");
+    std::fs::create_dir_all(nonpackaged_exe.parent().unwrap()).unwrap();
+    std::fs::write(&nonpackaged_exe, "executable").unwrap();
+    assert_eq!(super::discover_builtin_dir_from_exe(&nonpackaged_exe), None);
+
+    let empty_exe = root.join("empty/zeron");
+    let empty_plugins = root.join("empty/plugins-builtin");
+    std::fs::create_dir_all(&empty_plugins).unwrap();
+    std::fs::write(&empty_exe, "executable").unwrap();
+    assert_eq!(super::discover_builtin_dir_from_exe(&empty_exe), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_builtin_dir_from_exe_uses_the_raw_symlink_location_as_fallback() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let target_exe = temp.path().join("release/zeron");
+    std::fs::create_dir_all(target_exe.parent().unwrap()).unwrap();
+    std::fs::write(&target_exe, "executable").unwrap();
+    let symlinked_exe = temp.path().join("bin/zeron");
+    std::fs::create_dir_all(symlinked_exe.parent().unwrap()).unwrap();
+    symlink(&target_exe, &symlinked_exe).unwrap();
+    let symlink_plugins = symlinked_exe.parent().unwrap().join("plugins-builtin");
+    write_discovery_plugin(&symlink_plugins);
+
+    assert_eq!(
+        super::discover_builtin_dir_from_exe(&symlinked_exe),
+        Some(symlink_plugins.canonicalize().unwrap())
+    );
+}
+
+#[test]
+fn discover_builtin_dir_from_exe_does_not_probe_arbitrary_parent_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    let exe = temp.path().join("bin/zeron");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, "executable").unwrap();
+    write_discovery_plugin(&temp.path().join("plugins-builtin"));
+    write_discovery_plugin(&temp.path().join("Resources/plugins-builtin"));
+
+    assert_eq!(super::discover_builtin_dir_from_exe(&exe), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_builtin_dir_from_exe_rejects_a_symlinked_manifest() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let exe = temp.path().join("zeron");
+    let builtin = temp.path().join("plugins-builtin");
+    write_discovery_fixture(&exe, &builtin);
+    let manifest = builtin.join("git").join(MANIFEST_FILE);
+    let outside_manifest = temp.path().join("outside.json");
+    std::fs::write(&outside_manifest, std::fs::read(&manifest).unwrap()).unwrap();
+    std::fs::remove_file(&manifest).unwrap();
+    symlink(&outside_manifest, &manifest).unwrap();
+
+    assert_eq!(super::discover_builtin_dir_from_exe(&exe), None);
+}
