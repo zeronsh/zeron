@@ -818,10 +818,15 @@ impl HarnessRegistry {
                         descriptor,
                         installed,
                         ..
-                    }) => HarnessDescriptor {
-                        installed: installed(),
-                        ..descriptor.clone()
-                    },
+                    }) => {
+                        let mut descriptor = descriptor.clone();
+                        descriptor.installed = installed();
+                        if *id == HarnessId::Antigravity {
+                            descriptor.supports_plan =
+                                zeron_harness::AcpHarness::antigravity().supports_plan();
+                        }
+                        descriptor
+                    }
                     None => return None,
                 };
                 descriptor.enabled = Some(enabled.contains(id));
@@ -1090,7 +1095,7 @@ fn full_registry() -> HarnessRegistry {
             installed: true,
             can_install: false,
             enabled: None,
-            access_modes: AccessMode::ALL.to_vec(),
+            access_modes: AccessMode::WITH_AUTO.to_vec(),
             supports_plan: false,
         },
         Box::new(|| zeron_harness::AcpHarness::antigravity().installed()),
@@ -1443,40 +1448,66 @@ mod tests {
         assert_eq!(reloaded.enabled_set(), vec![HarnessId::ClaudeCode]);
     }
 
-    #[cfg(unix)]
     #[test]
     fn antigravity_detection_subprocess() {
         let Ok(expected) = std::env::var("ZERON_TEST_AGY_INSTALLED") else {
             return;
         };
-        let registry = HarnessRegistry::new();
+        let registry = full_registry();
         let data = tempfile::tempdir().unwrap();
         registry.load_prefs(data.path());
-        registry.register(Arc::new(zeron_harness::AcpHarness::antigravity()));
         let expected = expected == "true";
-        assert_eq!(registry.descriptors()[0].installed, expected);
+        let descriptor = || {
+            registry
+                .descriptors_for(false)
+                .into_iter()
+                .find(|entry| entry.id == HarnessId::Antigravity)
+                .unwrap()
+        };
+        let lazy = descriptor();
+        assert_eq!(lazy.installed, expected);
         assert_eq!(
             registry.enabled_set().contains(&HarnessId::Antigravity),
             expected
         );
-        assert_eq!(descriptor_enabled(&registry.descriptors()[0]), expected);
+        assert_eq!(descriptor_enabled(&lazy), expected);
+        if let Ok(plan) = std::env::var("ZERON_TEST_AGY_PLAN") {
+            assert_eq!(lazy.supports_plan, plan == "true");
+            registry.resolve(HarnessId::Antigravity).unwrap();
+            assert_eq!(descriptor().supports_plan, lazy.supports_plan);
+        }
+    }
+
+    #[test]
+    fn antigravity_lazy_descriptor_matches_the_selected_executables_plan_support() {
+        let dir = tempfile::tempdir().unwrap();
+        for (binary, supports_plan) in [("agy_acp_server", false), ("agy", true)] {
+            let executable = dir.path().join(format!("{binary}{}", std::env::consts::EXE_SUFFIX));
+            std::fs::File::create(&executable).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "registry::tests::antigravity_detection_subprocess"])
+                .env("ANTIGRAVITY_ACP_EXECUTABLE", executable)
+                .env("ZERON_TEST_AGY_INSTALLED", "true")
+                .env("ZERON_TEST_AGY_PLAN", supports_plan.to_string())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        }
     }
 
     #[cfg(unix)]
     #[test]
-    fn antigravity_server_path_controls_detection_and_enablement() {
+    fn antigravity_cli_or_server_controls_detection_and_enablement() {
         use std::os::unix::fs::PermissionsExt;
-        let home = tempfile::tempdir().unwrap();
-        let bin = home.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        let cli = bin.join("agy");
-        std::fs::write(&cli, "#!/bin/sh\nexit 91\n").unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let server = bin.join("agy_acp_server.par");
-        for installed in [false, true] {
-            if installed {
-                std::fs::write(&server, "#!/bin/sh\nexit 91\n").unwrap();
-                std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for binary in [None, Some("agy"), Some("agy_acp_server.par")] {
+            let home = tempfile::tempdir().unwrap();
+            let bin = home.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            if let Some(binary) = binary {
+                let executable = bin.join(binary);
+                std::fs::write(&executable, "#!/bin/sh\nexit 91\n").unwrap();
+                std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
             }
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -1486,9 +1517,10 @@ mod tests {
                 ])
                 .env("HOME", home.path())
                 .env("PATH", &bin)
+                .env("ZERON_ADAPTERS_DIR", home.path().join("adapters"))
                 .env_remove("ANTIGRAVITY_ACP_EXECUTABLE")
                 .env("ZERON_NO_LOGIN_SHELL", "1")
-                .env("ZERON_TEST_AGY_INSTALLED", installed.to_string())
+                .env("ZERON_TEST_AGY_INSTALLED", binary.is_some().to_string())
                 .output()
                 .unwrap();
             assert!(

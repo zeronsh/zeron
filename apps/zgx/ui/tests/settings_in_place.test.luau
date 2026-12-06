@@ -598,6 +598,34 @@ test("an account whose window is used up says when it starts over, in this compu
 	expect(shows(app, PAGE, `Max · Limit reached, resets {clock}`)).to_be(true)
 end)
 
+test("Providers shows Antigravity's first usage error before an account is listed", function()
+	local app = open("Providers")
+	local warning = "Antigravity didn't respond"
+	local agent: any = {
+		id = "antigravity",
+		name = "Antigravity",
+		mark = "antigravity",
+		installed = true,
+		enabled = true,
+		login = "idle",
+		accounts = {},
+		account_warning = warning,
+	}
+	app:set_state("agents", { state = "ready", list = { agent } })
+	app:frames(10)
+	expect(shows(app, PAGE, warning)).to_be(true)
+
+	local recovered = table.clone(agent)
+	recovered.account_warning = nil
+	recovered.accounts = {
+		{ id = "google", email = "Google account", plan = "", session = 0.2, week = 0.5, active = true },
+	}
+	app:set_state("agents", { state = "ready", list = { recovered } })
+	app:frames(10)
+	expect(shows(app, PAGE, "Google account")).to_be(true)
+	expect(shows(app, PAGE, warning)).to_be(false)
+end)
+
 test("Reduce motion in Appearance is the one setting every move asks", function()
 	local app = open("Appearance")
 	expect(app:state("motion_reduce")).to_be(false)

@@ -104,14 +104,7 @@ pub async fn print_discovered(harness: &str) -> anyhow::Result<()> {
 pub fn home_env(harness: HarnessId, home: &Path) -> Vec<(String, OsString)> {
     let at = |path: PathBuf| path.into_os_string();
     match harness {
-        HarnessId::Antigravity => vec![
-            ("GEMINI_HOME".into(), at(home.to_path_buf())),
-            ("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into()),
-            (
-                "SSH_CONNECTION".into(),
-                zeron_harness::acp::ANTIGRAVITY_SSH_FILE_STORAGE_VALUE.into(),
-            ),
-        ],
+        HarnessId::Antigravity => vec![("GEMINI_HOME".into(), at(home.to_path_buf()))],
         HarnessId::Grok => vec![("GROK_HOME".into(), at(home.to_path_buf()))],
         HarnessId::Devin => vec![
             ("XDG_DATA_HOME".into(), at(home.join("data"))),

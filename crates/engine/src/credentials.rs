@@ -1,5 +1,3 @@
-mod antigravity_proxy;
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -10,7 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use zeron_proto::providers::{CloudDelivery, cloud_credentials};
+use zeron_proto::providers::{CloudCredential, CloudDelivery, cloud_credentials};
 use zeron_proto::{GithubRepo, HarnessId, RunRequest, VaultProvider};
 
 use crate::http_error::describe_http_error;
@@ -285,8 +283,6 @@ struct Inner {
     codex_check: tokio::sync::Mutex<CodexCheck>,
     installs: Mutex<HashMap<HarnessId, Arc<tokio::sync::Mutex<InstallCheck>>>>,
     usage_reported: Mutex<HashMap<String, (Instant, String)>>,
-    antigravity_proxy: Mutex<Option<antigravity_proxy::AntigravityProxy>>,
-    antigravity_proxy_init: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -337,8 +333,6 @@ impl CredentialBroker {
                 codex_check: tokio::sync::Mutex::new(CodexCheck::Unchecked),
                 installs: Mutex::new(HashMap::new()),
                 usage_reported: Mutex::new(HashMap::new()),
-                antigravity_proxy: Mutex::new(None),
-                antigravity_proxy_init: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -409,51 +403,6 @@ impl CredentialBroker {
         if let Some(task) = lock(&self.inner.refresher).take() {
             task.abort();
         }
-        let _ = lock(&self.inner.antigravity_proxy).take();
-    }
-
-    fn has_antigravity_proxy(&self) -> bool {
-        lock(&self.inner.antigravity_proxy).is_some()
-    }
-
-    async fn ensure_antigravity_proxy(&self, fixed_upstream: Option<String>) -> Option<String> {
-        if let Some(proxy) = lock(&self.inner.antigravity_proxy).as_ref() {
-            return Some(proxy.base_url().to_owned());
-        }
-        let _guard = self.inner.antigravity_proxy_init.lock().await;
-        if let Some(proxy) = lock(&self.inner.antigravity_proxy).as_ref() {
-            return Some(proxy.base_url().to_owned());
-        }
-        match antigravity_proxy::AntigravityProxy::start(
-            Arc::downgrade(&self.inner),
-            fixed_upstream,
-        )
-        .await
-        {
-            Ok(proxy) => {
-                let url = proxy.base_url().to_owned();
-                *lock(&self.inner.antigravity_proxy) = Some(proxy);
-                Some(url)
-            }
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "credentials: failed to start Antigravity CCPA auth proxy; falling back to static token"
-                );
-                None
-            }
-        }
-    }
-
-    async fn antigravity_proxy_grant(&self, force_refresh: bool) -> GrantOutcome {
-        if !force_refresh {
-            return self
-                .grant_within(VaultProvider::Antigravity, GRANT_SLACK, Some(RUN_REVALIDATE))
-                .await;
-        }
-        let _gate = self.inner.identity.lock_grant().await;
-        let fetched = self.fetch(VaultProvider::Antigravity).await;
-        self.record(VaultProvider::Antigravity, fetched)
     }
 
     pub async fn grant(&self, provider: VaultProvider) -> GrantOutcome {
@@ -778,7 +727,9 @@ impl CredentialBroker {
         harness: HarnessId,
         request: &mut RunRequest,
     ) -> Result<(), String> {
-        let plan = self.plan(harness).await;
+        let unified_antigravity =
+            harness == HarnessId::Antigravity && uses_unified_antigravity_cli();
+        let plan = self.plan(harness, unified_antigravity).await;
         let mut handoffs: Vec<Value> = Vec::new();
         for (credential, grant) in &plan.use_grants {
             match credential.delivery {
@@ -794,29 +745,6 @@ impl CredentialBroker {
                         request
                             .env
                             .insert("GEMINI_API_KEY".into(), grant.access_token.clone());
-                    }
-                    if harness == HarnessId::Antigravity
-                        && credential.vault == VaultProvider::Antigravity
-                    {
-                        let caller_upstream = request
-                            .env
-                            .get(antigravity_proxy::CLOUD_CODE_URL_ENV)
-                            .or_else(|| request.env.get(antigravity_proxy::CCPA_BASE_URL_ENV))
-                            .cloned()
-                            .filter(|u| !u.trim().is_empty());
-                        if let Some(proxy_url) =
-                            self.ensure_antigravity_proxy(caller_upstream).await
-                        {
-                            request
-                                .env
-                                .insert(antigravity_proxy::CCPA_BASE_URL_ENV.into(), proxy_url.clone());
-                            request
-                                .env
-                                .insert(antigravity_proxy::CLOUD_CODE_URL_ENV.into(), proxy_url);
-                        }
-                        request.env.entry("SSH_CONNECTION".into()).or_insert_with(|| {
-                            zeron_harness::acp::ANTIGRAVITY_SSH_FILE_STORAGE_VALUE.into()
-                        });
                     }
                     self.write_agent_file(harness, credential.vault, grant)
                         .await;
@@ -860,15 +788,20 @@ impl CredentialBroker {
         for vault in &plan.cleared_files {
             self.clear_agent_file(harness, *vault).await;
         }
-        if plan.use_grants.is_empty() && !plan.unavailable && !self.agent_native_login(harness) {
+        // agy checks its own keyring when ACP opens the session.
+        if plan.use_grants.is_empty()
+            && !plan.unavailable
+            && !unified_antigravity
+            && !self.agent_native_login(harness)
+        {
             return Err(not_signed_in(harness));
         }
         Ok(())
     }
 
-    async fn plan(&self, harness: HarnessId) -> AgentPlan {
-        let credentials = cloud_credentials(harness);
-        let providers: Vec<VaultProvider> = credentials.iter().map(|c| c.vault).collect();
+    async fn plan(&self, harness: HarnessId, unified_antigravity: bool) -> AgentPlan {
+        let credentials = agent_credentials(harness, unified_antigravity);
+        let providers: Vec<VaultProvider> = credentials.clone().map(|c| c.vault).collect();
         let outcomes = self.grants_for_run(&providers).await;
         let mut plan = AgentPlan::default();
         let mut filled: HashSet<&str> = HashSet::new();
@@ -892,7 +825,7 @@ impl CredentialBroker {
                         continue;
                     }
                     filled.insert(credential.group);
-                    plan.use_grants.push((*credential, grant.clone()));
+                    plan.use_grants.push((credential, grant.clone()));
                 }
                 Some(GrantOutcome::NotConnected(_)) => {
                     if credential.delivery == CloudDelivery::File {
@@ -918,7 +851,9 @@ impl CredentialBroker {
                 self.claude_native_login(),
             ),
             other if !cloud_credentials(other).is_empty() => {
-                let plan = self.plan(other).await;
+                let unified_antigravity =
+                    other == HarnessId::Antigravity && uses_unified_antigravity_cli();
+                let plan = self.plan(other, unified_antigravity).await;
                 let mut used: Vec<String> = plan
                     .use_grants
                     .iter()
@@ -940,7 +875,7 @@ impl CredentialBroker {
                     return None;
                 }
                 return Some(
-                    if plan.native || self.agent_native_login(other) {
+                    if plan.native || unified_antigravity || self.agent_native_login(other) {
                         "native"
                     } else {
                         "none"
@@ -1386,6 +1321,9 @@ impl CredentialBroker {
             (HarnessId::Hermes, VaultProvider::Nous),
             (HarnessId::Antigravity, VaultProvider::Antigravity),
         ] {
+            if provider == VaultProvider::Antigravity && uses_unified_antigravity_cli() {
+                continue;
+            }
             let ahead = refresh_ahead(provider);
             let Some(grant) = self.cached_grant(provider) else {
                 continue;
@@ -1510,7 +1448,6 @@ impl CredentialBroker {
         let record = devin_record(&self.inner.config.data_dir);
         let grant = grant.clone();
         let muse_record = muse_record(&self.inner.config.data_dir);
-        let antigravity_proxied = self.has_antigravity_proxy();
         let written = tokio::task::spawn_blocking(move || match (harness, vault) {
             (HarnessId::Grok, VaultProvider::Grok) => write_grok_entry(&agents.grok_home, &grant),
             (HarnessId::Pi, VaultProvider::Codex) => write_pi_codex(&agents.pi_agent_dir, &grant),
@@ -1523,7 +1460,7 @@ impl CredentialBroker {
                 write_hermes(&agents.hermes_home, vault, &grant, chrono::Utc::now())
             }
             (HarnessId::Antigravity, VaultProvider::Antigravity) => match &agents.antigravity_home {
-                Some(home) => write_antigravity_login(home, &grant, antigravity_proxied),
+                Some(home) => write_antigravity_login(home, &grant),
                 None => Ok(()),
             },
             (HarnessId::Muse, VaultProvider::Muse) => {
@@ -2256,6 +2193,49 @@ fn antigravity_token_file(home: &Path) -> PathBuf {
     home.join("antigravity-acp").join("acp_token.json")
 }
 
+fn uses_unified_antigravity_cli() -> bool {
+    zeron_harness::AcpHarness::antigravity().uses_unified_antigravity_cli()
+}
+
+fn agent_credentials(
+    harness: HarnessId,
+    unified_antigravity: bool,
+) -> impl Iterator<Item = CloudCredential> + Clone {
+    cloud_credentials(harness)
+        .iter()
+        .copied()
+        .filter_map(move |mut credential| {
+            if unified_antigravity {
+                match credential.vault {
+                    VaultProvider::Antigravity => return None,
+                    VaultProvider::GeminiKey => {
+                        credential.delivery = CloudDelivery::Env(&["GEMINI_API_KEY"]);
+                    }
+                    _ => {}
+                }
+            }
+            Some(credential)
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn antigravity_cli_cloud_uses_only_the_gemini_environment_key() {
+    let cli: Vec<_> = agent_credentials(HarnessId::Antigravity, true).collect();
+    assert_eq!(
+        cli,
+        vec![CloudCredential {
+            vault: VaultProvider::GeminiKey,
+            group: "gemini",
+            delivery: CloudDelivery::Env(&["GEMINI_API_KEY"]),
+        }]
+    );
+    assert_eq!(
+        agent_credentials(HarnessId::Antigravity, false).collect::<Vec<_>>(),
+        cloud_credentials(HarnessId::Antigravity)
+    );
+}
+
 fn antigravity_oauth_token_file(home: &Path) -> PathBuf {
     zeron_harness::acp::antigravity_oauth_token_file(home)
 }
@@ -2289,15 +2269,11 @@ fn write_antigravity_key_method(home: &Path) -> Result<(), String> {
     write_antigravity_method(home, "gemini-api-key")
 }
 
-fn antigravity_token_json(grant: &Grant, proxied: bool) -> Value {
-    let expiry = if proxied {
-        antigravity_proxy::PROXIED_TOKEN_EXPIRY.to_owned()
-    } else {
-        chrono::DateTime::from_timestamp_millis(grant.expires_at)
-            .unwrap_or_default()
-            .format("%Y-%m-%dT%H:%M:%S")
-            .to_string()
-    };
+fn antigravity_token_json(grant: &Grant) -> Value {
+    let expiry = chrono::DateTime::from_timestamp_millis(grant.expires_at)
+        .unwrap_or_default()
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string();
     let scopes: Vec<&str> = grant
         .settings
         .get("scopes")
@@ -2314,15 +2290,11 @@ fn antigravity_token_json(grant: &Grant, proxied: bool) -> Value {
     })
 }
 
-fn antigravity_oauth_token_json(grant: &Grant, proxied: bool) -> Value {
-    let expiry = if proxied {
-        antigravity_proxy::PROXIED_TOKEN_EXPIRY_RFC3339.to_owned()
-    } else {
-        chrono::DateTime::from_timestamp_millis(grant.expires_at)
-            .unwrap_or_default()
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string()
-    };
+fn antigravity_oauth_token_json(grant: &Grant) -> Value {
+    let expiry = chrono::DateTime::from_timestamp_millis(grant.expires_at)
+        .unwrap_or_default()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     json!({
         "token": {
             "access_token": grant.access_token,
@@ -2333,18 +2305,18 @@ fn antigravity_oauth_token_json(grant: &Grant, proxied: bool) -> Value {
     })
 }
 
-fn write_antigravity_login(home: &Path, grant: &Grant, proxied: bool) -> Result<(), String> {
+fn write_antigravity_login(home: &Path, grant: &Grant) -> Result<(), String> {
     if antigravity_token_exists(home) {
         return Ok(());
     }
     for (file, desired) in [
         (
             antigravity_oauth_token_file(home),
-            antigravity_oauth_token_json(grant, proxied),
+            antigravity_oauth_token_json(grant),
         ),
         (
             antigravity_token_file(home),
-            antigravity_token_json(grant, proxied),
+            antigravity_token_json(grant),
         ),
     ] {
         if read_json(&file).as_ref() != Some(&desired) {
@@ -3552,7 +3524,7 @@ mod tests {
             ("project_id".to_string(), "proj-1".to_string()),
             ("scopes".to_string(), "https://www.googleapis.com/auth/cloud-platform openid".to_string()),
         ]);
-        write_antigravity_login(home, &g, false).unwrap();
+        write_antigravity_login(home, &g).unwrap();
         let token = read_json(&antigravity_token_file(home)).unwrap();
         assert_eq!(
             token,
@@ -3578,19 +3550,6 @@ mod tests {
                 "auth_method": "consumer",
             })
         );
-        write_antigravity_login(home, &g, true).unwrap();
-        let proxied_token = read_json(&antigravity_token_file(home)).unwrap();
-        assert_eq!(proxied_token["expiry"], antigravity_proxy::PROXIED_TOKEN_EXPIRY);
-        assert_eq!(proxied_token["token"], "ya29.token");
-        assert_eq!(proxied_token["refresh_token"], "");
-        let proxied_oauth = read_json(&antigravity_oauth_token_file(home)).unwrap();
-        assert_eq!(
-            proxied_oauth["token"]["expiry"],
-            antigravity_proxy::PROXIED_TOKEN_EXPIRY_RFC3339
-        );
-        assert_eq!(proxied_oauth["token"]["access_token"], "ya29.token");
-        assert_eq!(proxied_oauth["auth_method"], "consumer");
-        assert!(proxied_oauth["token"].get("refresh_token").is_none());
         let settings = read_json(&home.join("antigravity-acp/settings.json")).unwrap();
         assert_eq!(settings["auth"]["type"], "oauth-personal");
         assert!(!antigravity_token_exists(home));
@@ -3599,7 +3558,7 @@ mod tests {
         assert!(!antigravity_oauth_token_file(home).exists());
         std::fs::write(antigravity_token_file(home), r#"{"refresh_token":"1//own"}"#).unwrap();
         assert!(antigravity_token_exists(home));
-        write_antigravity_login(home, &g, true).unwrap();
+        write_antigravity_login(home, &g).unwrap();
         clear_antigravity_login(home);
         assert_eq!(read_json(&antigravity_token_file(home)).unwrap()["refresh_token"], "1//own");
         std::fs::remove_file(antigravity_token_file(home)).unwrap();
@@ -3609,7 +3568,7 @@ mod tests {
         )
         .unwrap();
         assert!(antigravity_token_exists(home));
-        write_antigravity_login(home, &g, true).unwrap();
+        write_antigravity_login(home, &g).unwrap();
         clear_antigravity_login(home);
         assert_eq!(
             read_json(&antigravity_oauth_token_file(home)).unwrap()["token"]["refresh_token"],

@@ -950,6 +950,32 @@ fn antigravity_harness() -> AcpHarness {
     AcpHarness::antigravity().with_executable(path)
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_server_without_plan_rejects_the_turn() {
+    let (controls, _, _) = controls();
+    let mut req = request("hi");
+    req.model = None;
+    req.plan = true;
+    let events = run_to_end(&antigravity_harness(), req, controls).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TextDelta { .. })),
+        "{events:?}"
+    );
+    let done = dones(&events);
+    assert_eq!(done.len(), 1, "{events:?}");
+    assert_eq!(done[0].0, DoneStatus::Errored);
+    assert!(
+        done[0]
+            .1
+            .as_deref()
+            .is_some_and(|error| error.contains("did not activate Plan mode")),
+        "{events:?}"
+    );
+}
+
 async fn antigravity_config_sets(
     model: &str,
     reasoning: Option<ReasoningLevel>,
@@ -1327,7 +1353,10 @@ async fn antigravity_models_group_effort_variants_into_one_row() {
 
 #[test]
 fn only_antigravity_offers_access_modes_beyond_full_access() {
-    assert_eq!(AcpHarness::antigravity().access_modes(), AccessMode::ALL);
+    assert_eq!(
+        AcpHarness::antigravity().access_modes(),
+        AccessMode::WITH_AUTO
+    );
     assert_eq!(
         AcpHarness::grok().access_modes(),
         [AccessMode::Auto, AccessMode::FullAccess]
@@ -1341,7 +1370,6 @@ fn only_antigravity_offers_access_modes_beyond_full_access() {
         );
     }
     for harness in [
-        AcpHarness::antigravity(),
         AcpHarness::grok(),
         AcpHarness::devin(),
         AcpHarness::hermes(),
@@ -2414,12 +2442,10 @@ async fn dropping_idle_stream_reaps_warm_adapter() {
 }
 
 #[tokio::test]
-async fn antigravity_stdout_sign_in_and_sibling_environment_on_every_spawn() {
+async fn antigravity_stdout_sign_in_works_without_private_harness_env() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let server = dir.path().join("server");
-    let sibling = dir.path().join("localharness_external");
-    std::fs::write(&sibling, "fixture").unwrap();
     let fixture =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-antigravity-acp.sh");
     let original = std::fs::read_to_string(fixture).unwrap();
@@ -2428,10 +2454,7 @@ async fn antigravity_stdout_sign_in_and_sibling_environment_on_every_spawn() {
         "printf 'Open the following link to authenticate the ACP server: https://accounts.google.com/o/oauth2/auth?client_id=fake\\n'",
     );
     assert_ne!(original, modified);
-    let checks = format!(
-        "[ \"$ANTIGRAVITY_HARNESS_PATH\" = '{}' ] || exit 3\n[ \"$PYTHONUNBUFFERED\" = 1 ] || exit 4\n",
-        sibling.display(),
-    );
+    let checks = "[ -z \"$ANTIGRAVITY_HARNESS_PATH\" ] || exit 3\n";
     std::fs::write(
         &server,
         modified.replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{checks}"), 1),
@@ -2557,6 +2580,7 @@ fn antigravity_detection_and_missing_server_never_install() {
             "par" => "agy_acp_server.par",
             "exe" => "agy_acp_server.exe",
             "override" => "custom-server",
+            "partial" => "antigravity",
             _ => "agy",
         };
         let exe = bin.join(name);
@@ -2574,6 +2598,7 @@ fn antigravity_detection_and_missing_server_never_install() {
             .env("HOME", dir.path())
             .env("PATH", &bin)
             .env("SHELL", "/nonexistent-shell")
+            .env("ZERON_NO_LOGIN_SHELL", "1")
             .env("ZERON_ADAPTERS_DIR", &adapters)
             .env("ZERON_TEST_DETECTION", scenario)
             .env_remove("ANTIGRAVITY_ACP_EXECUTABLE");
@@ -2600,10 +2625,20 @@ async fn antigravity_detection_subprocess() {
         return;
     };
     let harness = AcpHarness::antigravity();
-    let installed = matches!(scenario.as_str(), "server" | "par" | "exe" | "override");
+    let installed = matches!(
+        scenario.as_str(),
+        "cli-only" | "server" | "par" | "exe" | "override"
+    );
     assert_eq!(harness.installed(), installed);
     if installed {
-        assert!(harness.resolve_program(false).await.is_ok());
+        let (_, args) = harness.resolve_program(false).await.unwrap();
+        if scenario == "cli-only" {
+            assert_eq!(args, ["acp", "--process-per-session", "--disable-telemetry"]);
+        } else if cfg!(target_os = "linux") {
+            assert_eq!(args, ["--uid="]);
+        } else {
+            assert!(args.is_empty());
+        }
         return;
     }
     for block in [false, true] {
@@ -3515,8 +3550,8 @@ for raw in sys.stdin:
         })
         .collect();
     assert!(
-        texts.iter().any(|t| t.starts_with("WORKING:http://127.0.0.1:")),
-        "expected loopback AGY_ACP_CCPA_BASE_URL proxy in child env: {texts:?}"
+        texts.iter().any(|t| *t == "WORKING:"),
+        "expected no AGY_ACP_CCPA_BASE_URL proxy in child env: {texts:?}"
     );
     assert!(
         !texts.iter().any(|t| t.contains("cancelled by the client")),

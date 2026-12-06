@@ -434,6 +434,31 @@ fn run_request() -> RunRequest {
     .unwrap()
 }
 
+fn in_antigravity_fixture(test: &str, binary: &str) -> bool {
+    let fixture = "ZERON_TEST_ANTIGRAVITY_CLOUD";
+    if std::env::var(fixture).is_ok_and(|name| name == test) {
+        return true;
+    }
+    // The broker resolves the adapter from its process environment.
+    let temp = tempfile::tempdir().unwrap();
+    let executable = temp.path().join(binary);
+    std::fs::write(&executable, "#!/bin/sh\nexit 91\n").unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(fixture, test)
+        .env("ANTIGRAVITY_ACP_EXECUTABLE", executable)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
@@ -1854,6 +1879,9 @@ async fn devin_gets_its_credentials_file_and_only_ours_is_removed() {
 
 #[tokio::test]
 async fn antigravity_signs_in_with_the_gemini_key() {
+    if !in_antigravity_fixture("antigravity_signs_in_with_the_gemini_key", "agy_acp_server") {
+        return;
+    }
     let rig = Rig::new().await;
     let identity = rig.enrolled().await;
     rig.grant("gemini-key", 200, key_grant("gemini-key", "AIza-1", 1));
@@ -1877,6 +1905,45 @@ async fn antigravity_signs_in_with_the_gemini_key() {
     let value = read(&settings);
     assert_eq!(value["auth"]["type"], "gemini-api-key");
     assert_eq!(value["theme"], "dark");
+}
+
+#[tokio::test]
+async fn antigravity_cli_receives_the_gemini_key_without_using_vault_oauth() {
+    if !in_antigravity_fixture(
+        "antigravity_cli_receives_the_gemini_key_without_using_vault_oauth",
+        "agy",
+    ) {
+        return;
+    }
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    rig.grant("antigravity", 200, key_grant("antigravity", "unused-oauth", 1));
+    rig.grant("gemini-key", 200, key_grant("gemini-key", "AIza-2", 2));
+    let broker = rig.broker(identity, "http://127.0.0.1:9");
+    let mut request = run_request();
+    broker
+        .prepare(HarnessId::Antigravity, &mut request)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        request.env.get("GEMINI_API_KEY").map(String::as_str),
+        Some("AIza-2")
+    );
+    assert_eq!(
+        broker.credential(HarnessId::Antigravity).await.as_deref(),
+        Some("gemini-key:2")
+    );
+    assert!(!rig.home.join(".gemini/antigravity-acp").exists());
+    let edge = rig.state.lock().unwrap();
+    assert!(!edge.grant_requests.contains_key("antigravity"));
+    assert!(
+        !edge
+            .batches
+            .iter()
+            .flatten()
+            .any(|provider| provider == "antigravity")
+    );
 }
 
 #[tokio::test]
@@ -2244,6 +2311,12 @@ async fn pi_takes_the_claude_login_before_an_anthropic_key() {
 
 #[tokio::test]
 async fn antigravity_runs_on_the_google_login_and_never_outlives_its_token() {
+    if !in_antigravity_fixture(
+        "antigravity_runs_on_the_google_login_and_never_outlives_its_token",
+        "agy_acp_server",
+    ) {
+        return;
+    }
     let rig = Rig::new().await;
     let identity = rig.enrolled().await;
     let google = |token: &str, secs: i64, generation: i64| {
@@ -2325,6 +2398,12 @@ async fn muse_runs_on_its_login_document_from_a_file_store() {
 
 #[tokio::test]
 async fn background_refresh_replaces_logins_agents_would_refresh_themselves() {
+    if !in_antigravity_fixture(
+        "background_refresh_replaces_logins_agents_would_refresh_themselves",
+        "agy_acp_server",
+    ) {
+        return;
+    }
     let rig = Rig::new().await;
     let identity = rig.enrolled().await;
     let xai = |token: &str, secs: i64| {
@@ -2366,9 +2445,13 @@ async fn background_refresh_replaces_logins_agents_would_refresh_themselves() {
 }
 
 #[tokio::test]
-async fn antigravity_ccpa_proxy_rotates_vault_tokens_mid_turn() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
+async fn antigravity_prepare_writes_real_expiry_without_proxy_or_ssh_spoofing() {
+    if !in_antigravity_fixture(
+        "antigravity_prepare_writes_real_expiry_without_proxy_or_ssh_spoofing",
+        "agy_acp_server",
+    ) {
+        return;
+    }
     let rig = Rig::new().await;
     let identity = rig.enrolled().await;
     let google = |token: &str, secs: i64, generation: i64| {
@@ -2378,50 +2461,8 @@ async fn antigravity_ccpa_proxy_rotates_vault_tokens_mid_turn() {
     };
     rig.grant("antigravity", 200, google("ya29.initial", 3600, 1));
 
-    let seen_auth = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let seen_auth_clone = seen_auth.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let upstream_addr = listener.local_addr().unwrap();
-    let upstream_task = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let seen = seen_auth_clone.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let text = String::from_utf8_lossy(&buf[..n]);
-                let auth = text
-                    .lines()
-                    .find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        k.eq_ignore_ascii_case("authorization")
-                            .then(|| v.trim().to_owned())
-                    })
-                    .unwrap_or_default();
-                seen.lock().unwrap().push(auth.clone());
-                let (status_line, ct, body) = if auth == "Bearer ya29.rotated" {
-                    ("200 OK", "text/event-stream", "data: {\"ok\":true}\n\n")
-                } else {
-                    ("401 Unauthorized", "application/json", "{\"error\":\"expired\"}")
-                };
-                let resp = format!(
-                    "HTTP/1.1 {status_line}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-                let _ = stream.flush().await;
-            });
-        }
-    });
-
     let broker = rig.broker(identity, "http://127.0.0.1:9");
     let mut request = run_request();
-    request.env.insert(
-        "AGY_ACP_CCPA_BASE_URL".into(),
-        format!("http://{upstream_addr}"),
-    );
     broker
         .prepare(HarnessId::Antigravity, &mut request)
         .await
@@ -2430,37 +2471,10 @@ async fn antigravity_ccpa_proxy_rotates_vault_tokens_mid_turn() {
     let token_doc = read(&rig.home.join(".gemini/antigravity-acp/acp_token.json"));
     assert_eq!(token_doc["token"], "ya29.initial");
     assert_eq!(token_doc["refresh_token"], "");
-    assert_eq!(token_doc["expiry"], "2099-01-01T00:00:00");
-    let proxy_url = request
-        .env
-        .get("AGY_ACP_CCPA_BASE_URL")
-        .expect("broker sets AGY_ACP_CCPA_BASE_URL")
-        .clone();
-    assert!(
-        proxy_url.starts_with("http://127.0.0.1:") && proxy_url != format!("http://{upstream_addr}"),
-        "expected loopback proxy URL, got {proxy_url}"
-    );
-
-    rig.grant("antigravity", 200, google("ya29.rotated", 3600, 2));
-
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!(
-            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
-        ))
-        .header("authorization", "Bearer ya29.initial")
-        .header("content-type", "application/json")
-        .body(r#"{"model":"gemini-4-neon"}"#)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), reqwest::StatusCode::OK);
-    assert_eq!(resp.text().await.unwrap(), "data: {\"ok\":true}\n\n");
-    assert_eq!(
-        *seen_auth.lock().unwrap(),
-        vec!["Bearer ya29.initial", "Bearer ya29.rotated"]
-    );
+    assert_ne!(token_doc["expiry"], "2099-01-01T00:00:00");
+    assert!(!request.env.contains_key("AGY_ACP_CCPA_BASE_URL"));
+    assert!(!request.env.contains_key("CLOUD_CODE_URL"));
+    assert!(!request.env.contains_key("SSH_CONNECTION"));
 
     broker.shutdown();
-    upstream_task.abort();
 }

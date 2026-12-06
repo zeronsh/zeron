@@ -1,10 +1,9 @@
 # Explicit agent installation
 
 Settings → Providers → **Install** runs on the selected device, as its user. Merely
-listing or detecting agents never invokes these CLI installers. The table below
-was checked with `curl -fsSL` against the linked vendor documentation on
-2026-09-21. Commands download the vendor's current release (for Antigravity,
-via the ACP registry with the bundled archive pin as an offline fallback).
+listing or detecting agents never invokes these installers. The shell commands
+below were checked with `curl -fsSL` against the linked vendor documentation on
+2026-09-21 and download the vendor's current release.
 
 | Agent / documentation | Unix command (Linux and macOS) | Native Windows command |
 | --- | --- | --- |
@@ -18,7 +17,7 @@ via the ACP registry with the bundled archive pin as an offline fallback).
 | [Devin](https://cli.devin.ai/) | macOS, when brew resolves: `brew install --cask devin-cli`; otherwise `curl -fsSL https://cli.devin.ai/install.sh \| bash` | `irm https://static.devin.ai/cli/setup.ps1 \| iex` |
 | [Muse Code](https://dev.meta.ai/docs/muse-code/) | `curl -fsSL https://dev.meta.ai/install.sh \| bash` | `irm https://dev.meta.ai/install.ps1 \| iex` |
 | [fx](https://fx.sh/docs) | `curl -fsSL https://fx.sh/setup.sh \| bash` | Manual setup (no native Windows installer) |
-| Antigravity | Latest verified Google-hosted release from the ACP registry (falling back to the bundled archive pin in `acp::antigravity_archive`); no shell command | Same registry-backed archive path on supported architectures |
+| [Antigravity](https://antigravity.google/docs/install?tab=cli) | Verified Google-hosted `antigravity-acp` archive from the ACP Registry, with a bundled release pin if lookup fails or returns an unusable release | Same archive installation on supported architectures |
 
 Unix shell commands run through `sh -c`, with PATH augmented from the user's login
 shell and npm toolchain. Native Windows `irm` commands run through
@@ -49,6 +48,16 @@ the normal installed probe runs again. A missing binary produces PATH guidance;
 the running app's login-shell snapshot is not refreshed. Authentication remains a
 separate step. Hermes may additionally require its documented ACP Python extra
 for agent sessions; the Install action checks CLI detection only.
+
+Zeron prefers an installed Antigravity CLI and starts it with
+`agy acp --process-per-session`. The standalone server from the ACP Registry is
+available when the CLI is absent. Update the CLI through its package manager or
+run `agy update` for a direct install. Zeron checks standalone server updates
+against the ACP Registry.
+
+Antigravity CLI keeps Google sign-ins in the operating system keyring. Connect
+a Gemini API key in Settings → Providers → Cloud to run the CLI on Cloud.
+Existing Vault Google logins can still be used with the standalone ACP server.
 
 ## Muse Code
 

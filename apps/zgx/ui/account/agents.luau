@@ -37,6 +37,7 @@ export type Agent = {
 	installing: boolean,
 	login: string,
 	accounts: { Account },
+	account_warning: string?,
 	groups: { Group }?,
 	login_for: string?,
 	can_add: boolean?,
