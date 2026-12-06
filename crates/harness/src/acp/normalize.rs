@@ -71,6 +71,19 @@ fn tool_diff(update: &Value) -> Option<ToolDiff> {
     })
 }
 
+pub(crate) fn file_diff(path: String, old_text: Option<&str>, new_text: &str) -> Option<ToolDiff> {
+    let old_text = old_text.map(|t| cap_text(t, DIFF_TEXT_CAP));
+    let new_text = cap_text(new_text, DIFF_TEXT_CAP);
+    if old_text.as_deref().unwrap_or("") == new_text {
+        return None;
+    }
+    Some(ToolDiff {
+        path,
+        old_text,
+        new_text,
+    })
+}
+
 pub(crate) fn xai_tool_name(update: &Value) -> Option<&str> {
     update.get("_meta")?.get("x.ai/tool")?.get("name")?.as_str()
 }
