@@ -625,6 +625,7 @@ struct View {
     pending: RefCell<HashMap<String, Vec<Pending>>>,
     generation: Cell<u64>,
     snapshot: Cell<bool>,
+    focus_pending: Cell<bool>,
 }
 
 struct Pending {
@@ -904,6 +905,7 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
         pending: RefCell::default(),
         generation: Cell::new(0),
         snapshot: Cell::new(false),
+        focus_pending: Cell::new(false),
     });
     chats.views.borrow_mut().push(Rc::downgrade(&view));
     if chats.views.borrow().len() == 1 {
@@ -923,9 +925,7 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
     let weak = Rc::downgrade(&view);
     engine::get().on_connect(move |rpc| {
         if let Some(view) = weak.upgrade() {
-            *view.rpc.borrow_mut() = Some(rpc.clone());
-            view.hold_rows();
-            view.subscribe();
+            view.connected(rpc);
         }
     });
 
@@ -1124,6 +1124,13 @@ fn snapshot_frame(reply: &Json) -> Option<Json> {
     entries.is_array().then(|| json!({ "reset": entries }))
 }
 
+fn send_focus(rpc: Rpc, id: String) {
+    let call = rpc.call("FocusChat", json!({ "chatId": id }));
+    engine::get().spawn(async move {
+        let _ = call.await;
+    });
+}
+
 fn lane_view(host: &ScriptHost, slot: &str) -> Rc<View> {
     let chats = CHATS.with(Rc::clone);
     let view = Rc::new(View {
@@ -1136,14 +1143,13 @@ fn lane_view(host: &ScriptHost, slot: &str) -> Rc<View> {
         pending: RefCell::default(),
         generation: Cell::new(0),
         snapshot: Cell::new(false),
+        focus_pending: Cell::new(false),
     });
     chats.views.borrow_mut().push(Rc::downgrade(&view));
     let weak = Rc::downgrade(&view);
     engine::get().on_connect(move |rpc| {
         if let Some(view) = weak.upgrade() {
-            *view.rpc.borrow_mut() = Some(rpc.clone());
-            view.hold_rows();
-            view.subscribe();
+            view.connected(rpc);
         }
     });
     view
@@ -2062,6 +2068,7 @@ impl View {
             return;
         }
         let chats = CHATS.with(Rc::clone);
+        self.focus_pending.set(false);
         let was_snapshot = self.snapshot.replace(false);
         self.generation.set(self.generation.get() + 1);
         let next = id.map(|id| {
@@ -2080,11 +2087,23 @@ impl View {
             self.subagents.set(Value::List(Rc::from([])));
         }
         self.draft.set(draft_value("", ""));
-        self.subscribe();
         let held = chats.held.borrow().clone();
         self.follow_held(&held);
         self.publish_messages();
         self.publish_session();
+        let creating = chats.creating.borrow();
+        let focus_id = self
+            .open_id()
+            .filter(|id| !id.is_empty() && !creating.contains_key(id));
+        drop(creating);
+        if let Some(id) = focus_id {
+            if let Some(rpc) = self.rpc.borrow().clone().filter(|rpc| !rpc.is_closed()) {
+                send_focus(rpc, id);
+            } else {
+                self.focus_pending.set(true);
+            }
+        }
+        self.subscribe();
         if let Some(id) = self.open_id().filter(|id| chats.marks_seen(id)) {
             engine::get().spawn(async move {
                 let _ = engine::get().call("Mutate", json!({ "op": "markChatSeen", "chatId": id })).await;
@@ -2096,6 +2115,7 @@ impl View {
         if self.open_id().as_deref() == Some(id.as_str()) {
             return;
         }
+        self.focus_pending.set(false);
         self.generation.set(self.generation.get() + 1);
         self.snapshot.set(true);
         *self.open.borrow_mut() = Some(Open { id: id.clone(), ..Open::default() });
@@ -2124,6 +2144,20 @@ impl View {
 
     fn open_id(&self) -> Option<String> {
         self.open.borrow().as_ref().map(|o| o.id.clone())
+    }
+
+    fn connected(self: &Rc<Self>, rpc: &Rpc) {
+        *self.rpc.borrow_mut() = Some(rpc.clone());
+        self.hold_rows();
+        if !rpc.is_closed()
+            && !self.snapshot.get()
+            && self.focus_pending.replace(false)
+            && let Some(id) = self.open_id().filter(|id| !id.is_empty())
+            && !CHATS.with(|chats| chats.creating.borrow().contains_key(&id))
+        {
+            send_focus(rpc.clone(), id);
+        }
+        self.subscribe();
     }
 
     fn subscribe(self: &Rc<Self>) {
@@ -6280,6 +6314,10 @@ mod pending_tests;
 mod stream_tests;
 
 #[cfg(test)]
+#[path = "chat_focus_tests.rs"]
+mod focus_tests;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn a_messages_time_reads_like_the_shipping_apps_on_every_platform() {
@@ -7915,6 +7953,7 @@ mod tests {
                 pending: RefCell::default(),
                 generation: Cell::new(0),
                 snapshot: Cell::new(false),
+                focus_pending: Cell::new(false),
             })
         };
         let time = |label: &str, view: &Rc<View>, frame: serde_json::Value| {
@@ -7961,6 +8000,7 @@ mod tests {
             pending: RefCell::default(),
             generation: Cell::new(0),
             snapshot: Cell::new(false),
+            focus_pending: Cell::new(false),
         });
         for (n, step) in fixture["steps"].as_array().unwrap().iter().enumerate() {
             view.heard_frame(step["frame"].clone());
@@ -7999,6 +8039,7 @@ mod tests {
             pending: RefCell::default(),
             generation: Cell::new(0),
             snapshot: Cell::new(false),
+            focus_pending: Cell::new(false),
         });
         let rows = || format!("{:?}", view.messages.signal().with_untracked(Clone::clone));
         let known: Vec<(String, u64)> = view.open.borrow().as_ref().unwrap().entries.iter().map(|e| (e.id.to_string(), e.sum())).collect();
@@ -8078,6 +8119,7 @@ mod tests {
             pending: RefCell::default(),
             generation: Cell::new(0),
             snapshot: Cell::new(false),
+            focus_pending: Cell::new(false),
         });
         let draft = || format!("{:?}", view.draft.signal().with_untracked(Clone::clone));
         let rows = || format!("{:?}", view.messages.signal().with_untracked(Clone::clone));
@@ -8118,6 +8160,7 @@ mod tests {
             pending: RefCell::default(),
             generation: Cell::new(0),
             snapshot: Cell::new(false),
+            focus_pending: Cell::new(false),
         });
         let ids = || view.open.borrow().as_ref().unwrap().entries.iter().map(|e| e.id.to_string()).collect::<Vec<_>>();
         let rows = || format!("{:?}", view.messages.signal().with_untracked(Clone::clone));
@@ -8166,6 +8209,7 @@ mod tests {
             pending: RefCell::default(),
             generation: Cell::new(0),
             snapshot: Cell::new(false),
+            focus_pending: Cell::new(false),
         });
         view.pending.borrow_mut().insert(
             "c".into(),
