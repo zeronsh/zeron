@@ -114,6 +114,29 @@ describe("multiple accounts per provider", () => {
     expect(JSON.stringify(accounts)).not.toContain("sk-ant-api03");
   });
 
+  it("uses the custom key only at its gateway and returns the usage summary", async () => {
+    const ctx = await setup();
+    const put = async (material: { key: string } | { endpointKey: string; baseUrl: string }) => value(await vault().putCredential(ctx.caller, "anthropic-key", {
+      material, authorizedDevices: [ctx.device.deviceId]
+    }));
+    await put({ key: "ordinary-test-key" });
+    const direct = value(await vault().accounts(ctx.caller, "anthropic-key"))[0]!.slot;
+    const upstream = mockUpstream({ "https://gateway.example/prefix/usage": () => json({
+      schema: "zeron.claude-usage.v1", active_key: "Key 1", privateField: "omit",
+      keys: [{ label: "Key 1", starting_credit_usd: 200, estimated_remaining_usd: 190, month: { requests: 4 } }]
+    }) });
+    expect(value(await vault().accountUsage(ctx.caller, "anthropic-key", direct)).body).toEqual({ supported: false });
+    expect(upstream.calls).toHaveLength(0);
+    await put({ endpointKey: "test-gateway-token", baseUrl: "https://gateway.example/prefix" });
+    const slot = value(await vault().accounts(ctx.caller, "anthropic-key")).find(a => a.active)!.slot;
+    const summary = value(await vault().accountUsage(ctx.caller, "anthropic-key", slot)).body;
+    expect(summary.active_key).toBe("Key 1");
+    expect(summary.privateField).toBeUndefined();
+    expect(upstream.calls).toHaveLength(1);
+    expect(upstream.calls[0]!.init?.redirect).toBe("manual");
+    expect(new Headers(upstream.calls[0]!.init?.headers).get("x-api-key")).toBe("test-gateway-token");
+  });
+
   it("usage is read by the vault for one login; a rejection never marks it", async () => {
     const ctx = await setup();
     const ada = codexLogin("ada@example.com");

@@ -1,0 +1,13 @@
+{
+  "name": "zeron-claude-gateway-staging",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-07-01",
+  "account_id": "b57dde68ee5964dccc025437b5478a5b",
+  "workers_dev": true,
+  "preview_urls": false,
+  "durable_objects": {
+    "bindings": [{ "name": "POOL", "class_name": "ClaudePool" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ClaudePool"] }],
+  "vars": { "STARTING_CREDIT_USD": "200" }
+}

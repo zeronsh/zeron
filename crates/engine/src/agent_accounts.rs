@@ -3570,7 +3570,7 @@ impl AgentAccounts {
         is_active: bool,
     ) -> Result<UsageSnapshot, ProbeError> {
         let result = match harness {
-            HarnessId::ClaudeCode if slot.profile.auth_kind == AgentAuthKind::ApiKey => Err(ProbeError::NoCredentials { why: NoCredentials::ApiKey }),
+            HarnessId::ClaudeCode if slot.profile.auth_kind == AgentAuthKind::ApiKey => self.claude_key_usage(slot).await,
             HarnessId::ClaudeCode => self.claude_usage(slot, is_active).await,
             HarnessId::Codex => self.codex_usage(slot).await,
             HarnessId::Cursor => self.cursor_usage(slot).await,
@@ -3598,6 +3598,35 @@ impl AgentAccounts {
             }
         }
         result
+    }
+
+    async fn claude_key_usage(&self, slot: &Slot) -> Result<UsageSnapshot, ProbeError> {
+        let base = crate::cloud_client::claude_base_url(true, slot.credentials["baseUrl"].as_str())
+            .map_err(|_| ProbeError::UntrustedEndpoint)?
+            .ok_or(ProbeError::NoCredentials { why: NoCredentials::ApiKey })?;
+        let key = slot.credentials["key"].as_str()
+            .ok_or(ProbeError::NoCredentials { why: NoCredentials::Missing })?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(HTTP_TIMEOUT)
+            .build().map_err(|_| ProbeError::Network { timeout: false })?;
+        let mut reply = client.get(format!("{base}/usage")).header("x-api-key", key)
+            .send().await.map_err(|e| ProbeError::Network { timeout: e.is_timeout() })?;
+        if !reply.status().is_success() {
+            if reply.status().as_u16() == 404 {
+                return Err(ProbeError::NoCredentials { why: NoCredentials::Unsupported });
+            }
+            return Err(classify_status(reply.status().as_u16(), retry_after_secs(reply.headers(), Utc::now())));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = reply.chunk().await.map_err(|e| ProbeError::Network { timeout: e.is_timeout() })? {
+            if bytes.len() + chunk.len() > 64 * 1024 {
+                return Err(ProbeError::Schema);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let body = serde_json::from_slice(&bytes).map_err(|_| ProbeError::Schema)?;
+        claude_usage_windows(&body).ok_or(ProbeError::Schema)
     }
 
     async fn claude_usage(
@@ -4809,9 +4838,9 @@ fn codex_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnapshot> {
 }
 
 fn claude_usage_windows(body: &serde_json::Value) -> Option<UsageSnapshot> {
-    zeron_proto::plan_usage::claude(body).map(|windows| UsageSnapshot {
+    zeron_proto::plan_usage::from_reply(HarnessId::ClaudeCode, body).map(|(windows, plan_label)| UsageSnapshot {
         windows,
-        plan_label: None,
+        plan_label,
         codex_reset_credits: None,
     })
 }

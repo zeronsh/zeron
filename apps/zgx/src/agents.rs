@@ -1521,6 +1521,8 @@ fn account_value(account: &Json, reset: Option<&Reset>, cloud: bool) -> Value {
         ("id", Value::from(account["id"].as_str().unwrap_or_default())),
         ("email", Value::from(who)),
         ("plan", Value::from(account["planLabel"].as_str().unwrap_or(""))),
+        ("credit_meter", Value::Bool(account["authKind"].as_str() == Some("api-key")
+            && windows.first().and_then(|w| w["label"].as_str()) == Some("Credit used"))),
         ("session", Value::from(session)),
         ("week", Value::from(week_used)),
         ("active", Value::Bool(account["active"].as_bool().unwrap_or(false))),

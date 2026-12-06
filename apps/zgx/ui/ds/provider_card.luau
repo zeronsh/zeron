@@ -40,6 +40,7 @@ export type Account = {
 	active: boolean?,
 	switchable: boolean?,
 	key: boolean?,
+	credit_meter: boolean?,
 	provider: string?,
 }
 
@@ -367,6 +368,9 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 				meter("ds.provider_card.session", session),
 				meter("ds.provider_card.week", week),
 			}),
+			ui.show(function(): boolean
+				return row:get().credit_meter == true
+			end, meter("ds.provider_card.credit", session)),
 			if group and group.read_only
 				then ui.div { w = ui.raw(24, "the actions button's width"), shrink = 0, aria_hidden = true }
 				else Actions { card = c, account = row, rename = if group then group.rename else nil },

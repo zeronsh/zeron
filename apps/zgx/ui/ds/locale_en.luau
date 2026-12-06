@@ -750,6 +750,7 @@ return {
 	["ds.provider_card.limit_reached_plan"] = "{plan} · Limit reached, {words}",
 	["ds.provider_card.limit_reached"] = "Limit reached, {words}",
 	["ds.provider_card.window_resets"] = "{window}: {words}",
+	["ds.provider_card.credit"] = "Credit used",
 	["ds.provider_card.windows"] = "Session · Week",
 	["ds.provider_card.account"] = "Account",
 	["ds.provider_card.in_use"] = "In use",
