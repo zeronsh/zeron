@@ -279,7 +279,7 @@ local function cell(name: string): Node
 		on_click = function()
 			copy(name)
 		end,
-		ds.Icon { name = name, size = "xl" },
+		ds.Icon { name = name :: any, size = "xl" },
 		ui.div {
 			self = "stretch",
 			min_w = 0,
