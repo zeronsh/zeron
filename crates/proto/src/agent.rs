@@ -656,6 +656,8 @@ impl McpServer {
 
     pub const CHAT_ID_ENV: &'static str = "ZERON_CHAT_ID";
 
+    pub const SIDE_OF_ENV: &'static str = "ZERON_SIDE_OF";
+
     pub const WAITS_ON_BACKGROUND_ENV: &'static str = "ZERON_WAITS_ON_BACKGROUND";
 
     pub fn waits_on_background(&self) -> bool {
