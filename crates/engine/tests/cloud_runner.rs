@@ -1022,6 +1022,23 @@ async fn claude_grant_is_written_to_the_cli_credentials_without_a_refresh_token(
 }
 
 #[tokio::test]
+async fn custom_claude_endpoint_keys_are_only_delivered_to_claude() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    let mut grant = key_grant("anthropic-key", "gateway-test-key", 1);
+    grant["settings"] = json!({"baseUrl": "https://gateway.example/claude"});
+    rig.grant("anthropic-key", 200, grant);
+    let broker = rig.broker(identity, "http://127.0.0.1:9");
+    let mut claude = run_request();
+    broker.prepare(HarnessId::ClaudeCode, &mut claude).await.unwrap();
+    assert_eq!(claude.env["ANTHROPIC_API_KEY"], "gateway-test-key");
+    assert_eq!(claude.env["ANTHROPIC_BASE_URL"], "https://gateway.example/claude");
+    let mut pi = run_request();
+    let _ = broker.prepare(HarnessId::Pi, &mut pi).await;
+    assert!(!pi.env.contains_key("ANTHROPIC_API_KEY"));
+}
+
+#[tokio::test]
 async fn native_claude_login_is_left_alone_then_api_key_is_the_fallback() {
     let rig = Rig::new().await;
     let identity = rig.enrolled().await;

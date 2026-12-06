@@ -98,8 +98,8 @@ local function card(row: State<agents.Agent>): Node
 		on_add_to = function(provider: string)
 			agents.sign_in_to(id, provider)
 		end,
-		on_add_key = function(provider: string, key: string, name: string?): any
-			return agents.add_key(id, provider, key, name)
+		on_add_key = function(provider: string, key: string, name: string?, base_url: string?): any
+			return agents.add_key(id, provider, key, name, base_url)
 		end,
 		on_rename = function(acc, name: string): any
 			return agents.rename(id, acc.id, name)

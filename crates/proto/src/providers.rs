@@ -93,6 +93,7 @@ pub struct ApiKeyOption {
 pub fn api_key_options(harness: HarnessId) -> Vec<ApiKeyOption> {
     let key = |provider, label| ApiKeyOption { provider, label };
     match harness {
+        HarnessId::ClaudeCode => vec![key("anthropic", "Anthropic")],
         HarnessId::Pi | HarnessId::Opencode => vec![
             key("anthropic", "Anthropic"),
             key("openai", "OpenAI"),
@@ -468,7 +469,7 @@ mod tests {
         }
         for harness in [HarnessId::ClaudeCode, HarnessId::Codex, HarnessId::Grok] {
             assert!(!groups_by_provider(harness), "{harness:?}");
-            assert!(api_key_options(harness).is_empty(), "{harness:?}");
+            assert_eq!(api_key_options(harness).is_empty(), harness != HarnessId::ClaudeCode);
         }
         let pi: Vec<_> = login_options(HarnessId::Pi)
             .iter()

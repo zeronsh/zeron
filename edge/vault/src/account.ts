@@ -482,7 +482,8 @@ export class VaultAccount extends DurableObject<Env> {
     deviceId: string,
     parentId?: string,
     repo?: string,
-    inheritFrom?: string
+    inheritFrom?: string,
+    supportsClaudeBaseUrl = false
   ): Promise<VaultResult<Grant>> {
     const owner = this.claim(userId, provider);
     if (owner) return Promise.resolve(owner);
@@ -503,6 +504,9 @@ export class VaultAccount extends DurableObject<Env> {
       }
       const usable = await this.usableMaterial(active.slot, allowed);
       if (!usable.ok) return usable;
+      if (provider === "anthropic-key" && usable.value.material.settings?.baseUrl && !supportsClaudeBaseUrl) {
+        return fail("not_found", "This Claude API endpoint requires an updated runner");
+      }
       return ok(this.toGrant(usable.value.generation, usable.value.material, active.slot));
     });
   }
@@ -1392,6 +1396,9 @@ export class VaultAccount extends DurableObject<Env> {
     const adapter = this.adapter();
     if (adapter.identity) return adapter.identity(secret, profile);
     if (isKeyProvider(this.provider)) {
+      if (this.provider === "anthropic-key" && typeof value.baseUrl === "string" && typeof value.key === "string") {
+        return `key:${await keyId(utf8(JSON.stringify([value.baseUrl, value.key])))}`;
+      }
       return typeof value.key === "string" ? `key:${await keyId(utf8(value.key))}` : undefined;
     }
     switch (this.provider) {

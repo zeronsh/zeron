@@ -295,6 +295,18 @@ describe("api keys", () => {
     });
   });
 
+  it("keeps a custom Claude key paired with its endpoint", () => {
+    const input = { endpointKey: "gateway-key", baseUrl: "https://gateway.example/claude/" };
+    const parsed = anthropicKeyAdapter.parseUpload!(input, NOW);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(anthropicKeyAdapter.grant(parsed.secret, NOW)).toMatchObject({
+      accessToken: "gateway-key", settings: { baseUrl: "https://gateway.example/claude" }
+    });
+    expect(openaiKeyAdapter.parseUpload!(input, NOW).ok).toBe(false);
+    expect(anthropicKeyAdapter.parseUpload!({ ...input, baseUrl: "https://user:pass@example.com/" }, NOW).ok).toBe(false);
+  });
+
   it("rejects malformed keys and the wrong material", () => {
     expect(openaiKeyAdapter.parseUpload!({ key: "short" }, NOW).ok).toBe(false);
     expect(openaiKeyAdapter.parseUpload!({ key: "sk-has space-in-it" }, NOW).ok).toBe(false);
