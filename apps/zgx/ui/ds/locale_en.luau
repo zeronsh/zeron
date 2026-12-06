@@ -827,6 +827,7 @@ return {
 	["ds.provider_card.key_provider"] = "Provider",
 	["ds.provider_card.key_body"] = "{agent} uses this key for {name} models.",
 	["ds.provider_card.key_field"] = "API key",
+	["ds.provider_card.key_base_url"] = "Base URL (optional)",
 	["ds.provider_card.key_kept"] = "Stored on this computer in {agent}'s settings.",
 	["ds.provider_card.key_name_label"] = "Name",
 	["ds.provider_card.key_name_placeholder"] = "Work, Personal…",

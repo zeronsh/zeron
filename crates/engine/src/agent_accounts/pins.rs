@@ -202,6 +202,13 @@ impl crate::registry::RunEnvironment for PinRunEnvironment {
             }
             return Ok(());
         }
+        if harness == HarnessId::ClaudeCode && !request.env.contains_key("ANTHROPIC_API_KEY")
+            && let Some(slot) = self.0.claude_key()
+            && let Some(key) = str_field(&slot.credentials, "key")
+        {
+            request.env.insert("ANTHROPIC_API_KEY".into(), key);
+            request.env.insert("ANTHROPIC_BASE_URL".into(), str_field(&slot.credentials, "baseUrl").unwrap_or_else(|| "https://api.anthropic.com".into()));
+        }
         MuseRunEnvironment(self.0.clone()).prepare(harness, chat_id, request).await
     }
 
@@ -220,6 +227,9 @@ impl crate::registry::RunEnvironment for PinRunEnvironment {
             if harness != HarnessId::Muse {
                 return Some(LIVE.to_owned());
             }
+        }
+        if harness == HarnessId::ClaudeCode && let Some(slot) = self.0.claude_key() {
+            return Some(slot.id);
         }
         MuseRunEnvironment(self.0.clone()).credential(harness, chat_id).await
     }

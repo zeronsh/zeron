@@ -176,7 +176,7 @@ export type CardProps = {
 	groups: (() -> { AccountGroup })?,
 	login_for: (() -> string?)?,
 	on_add_to: ((provider: string) -> ())?,
-	on_add_key: ((provider: string, key: string, name: string?) -> any)?,
+	on_add_key: ((provider: string, key: string, name: string?, base_url: string?) -> any)?,
 	on_rename: ((a: Account, name: string) -> any)?,
 	keys_here: (() -> boolean)?,
 	keys_kept: (() -> string)?,
@@ -866,6 +866,7 @@ end
 local function key_dialog(c: CardProps, open: State<boolean>, choice: State<string>, keyed: () -> { AccountGroup }): Node
 	return ui.component(function(): Node
 		local key = ui.use_state("")
+		local base_url = ui.use_state("")
 		local name = ui.use_state("")
 		local busy = ui.use_state(false)
 		local why = ui.use_state("")
@@ -873,6 +874,7 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 		ui.effect(function()
 			if not open:get() then
 				key:set("")
+				base_url:set("")
 				name:set("")
 				why:set("")
 				busy:set(false)
@@ -910,7 +912,7 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 			busy:set(true)
 			why:set("")
 			local called = string.gsub(name:peek(), "^%s*(.-)%s*$", "%1")
-			c.on_add_key(provider, value, if called == "" then nil else called):after(function()
+			c.on_add_key(provider, value, if called == "" then nil else called, base_url:peek()):after(function()
 				key:set("")
 				busy:set(false)
 				open:set(false)
@@ -1003,6 +1005,16 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 							return nil
 						end,
 					},
+					if c.provider.id == "claude-code" then TextField {
+						value = base_url,
+						label = locale.t("ds.provider_card.key_base_url"),
+						placeholder = "https://api.anthropic.com",
+						size = "md",
+						w_full = true,
+						disabled = function(): boolean
+							return busy:get()
+						end,
+					} else nil,
 					if c.keys_kept then nil else TextField {
 						value = name,
 						label = locale.t("ds.provider_card.key_name_optional"),

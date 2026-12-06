@@ -762,6 +762,20 @@ impl AgentAccounts {
         self.published(listed)
     }
 
+    fn claude_key(&self) -> Option<Slot> {
+        let path = self.inner.config.private_root().ok()?.join("active-claude-key");
+        let id = std::fs::read_to_string(path).ok()?;
+        self.read_slot(HarnessId::ClaudeCode, &id)
+    }
+
+    fn set_claude_key(&self, id: Option<&str>) -> Result<(), EngineError> {
+        let path = self.inner.config.private_root()?.join("active-claude-key");
+        match id {
+            Some(id) => write_file_atomic(&path, id.as_bytes(), true),
+            None => remove_if_exists(&path),
+        }
+    }
+
     async fn list_locked(&self, force_usage: bool) -> Result<AgentAccountsSnapshot, EngineError> {
         let mut warnings: Vec<AgentAccountWarning> = Vec::new();
         let mut active_keys: HashMap<HarnessId, std::collections::HashSet<String>> = HashMap::new();
@@ -856,6 +870,9 @@ impl AgentAccounts {
         .into_iter()
         .map(|harness| (harness, self.read_slots(harness)))
         .collect();
+        if let Some(slot) = self.claude_key() {
+            active_keys.insert(HarnessId::ClaudeCode, [slot.account_key].into_iter().collect());
+        }
         if let Some(slot) = self.muse_active() {
             active_keys
                 .entry(HarnessId::Muse)
@@ -996,8 +1013,13 @@ impl AgentAccounts {
             })?;
         match harness {
             HarnessId::ClaudeCode => {
-                let slot = self.revive_claude_slot(slot).await?;
-                self.activate_claude(&slot).await?
+                if slot.profile.auth_kind == AgentAuthKind::ApiKey {
+                    self.set_claude_key(Some(&slot.id))?;
+                } else {
+                    let slot = self.revive_claude_slot(slot).await?;
+                    self.activate_claude(&slot).await?;
+                    self.set_claude_key(None)?;
+                }
             }
             HarnessId::Codex => self.activate_codex(&slot)?,
             HarnessId::Cursor => self.write_cursor_auth(&slot.credentials)?,
@@ -1325,7 +1347,9 @@ impl AgentAccounts {
             .iter()
             .find(|a| a.harness == harness && a.id == account_id);
         let store_key = row.and_then(|a| a.provider.clone());
-        if row.is_some_and(|a| a.active) {
+        if harness == HarnessId::ClaudeCode && row.is_some_and(|a| a.active && a.auth_kind == Some(AgentAuthKind::ApiKey)) {
+            self.set_claude_key(None)?;
+        } else if row.is_some_and(|a| a.active) {
             let expected = self
                 .live_account_key(harness, store_key.as_deref())
                 .await
@@ -3546,6 +3570,7 @@ impl AgentAccounts {
         is_active: bool,
     ) -> Result<UsageSnapshot, ProbeError> {
         let result = match harness {
+            HarnessId::ClaudeCode if slot.profile.auth_kind == AgentAuthKind::ApiKey => Err(ProbeError::NoCredentials { why: NoCredentials::ApiKey }),
             HarnessId::ClaudeCode => self.claude_usage(slot, is_active).await,
             HarnessId::Codex => self.codex_usage(slot).await,
             HarnessId::Cursor => self.cursor_usage(slot).await,
