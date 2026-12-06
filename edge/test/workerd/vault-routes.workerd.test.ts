@@ -132,6 +132,7 @@ describe("/vault routes → VAULT service binding", () => {
     await bad("POST", "/vault/org1/grant", { provider: "codex", deviceId: "d", ts: "1", sig: "s" });
     await bad("POST", "/vault/org1/grant", { provider: "github", deviceId: "d", ts: 1, sig: "c2ln", repo: 7 });
     await bad("POST", "/vault/org1/grant", { provider: "antigravity", deviceId: "d", ts: 1, sig: "c2ln", forceRefresh: "yes" });
+    await bad("POST", "/vault/org1/grant", { provider: "antigravity", deviceId: "d", ts: 1, sig: "c2ln", slot: "bad slot!" });
     await bad("GET", "/vault/org1/github/branches");
     await bad("GET", "/vault/org1/accounts/bogus");
     await bad("POST", "/vault/org1/accounts/codex/active", { slot: "bad id!" });

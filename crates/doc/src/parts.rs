@@ -118,21 +118,24 @@ pub struct ToolDiffStat {
 }
 
 pub fn diff_stat(diff: &ToolDiff) -> ToolDiffStat {
-    let (additions, deletions) = match &diff.old_text {
-        None => (diff.new_text.lines().count() as u64, 0),
-        Some(old) => {
-            let text_diff = similar::TextDiff::from_lines(old.as_str(), diff.new_text.as_str());
-            let mut additions = 0u64;
-            let mut deletions = 0u64;
-            for change in text_diff.iter_all_changes() {
-                match change.tag() {
-                    similar::ChangeTag::Insert => additions += 1,
-                    similar::ChangeTag::Delete => deletions += 1,
-                    similar::ChangeTag::Equal => {}
+    let (additions, deletions) = match (diff.total_additions, diff.total_deletions) {
+        (Some(additions), Some(deletions)) => (additions, deletions),
+        _ => match &diff.old_text {
+            None => (diff.new_text.lines().count() as u64, 0),
+            Some(old) => {
+                let text_diff = similar::TextDiff::from_lines(old.as_str(), diff.new_text.as_str());
+                let mut additions = 0u64;
+                let mut deletions = 0u64;
+                for change in text_diff.iter_all_changes() {
+                    match change.tag() {
+                        similar::ChangeTag::Insert => additions += 1,
+                        similar::ChangeTag::Delete => deletions += 1,
+                        similar::ChangeTag::Equal => {}
+                    }
                 }
+                (additions, deletions)
             }
-            (additions, deletions)
-        }
+        },
     };
     ToolDiffStat {
         path: diff.path.clone(),
@@ -1449,6 +1452,9 @@ mod tests {
             old_text: Some("a\nb\nc\n".into()),
             new_text: "a\nB\nc\nd\n".into(),
             start_line: None,
+            truncated: false,
+            total_additions: None,
+            total_deletions: None,
         });
         assert_eq!(stat.path, "/w/a.rs");
         assert_eq!(stat.additions, 2);
@@ -1458,8 +1464,21 @@ mod tests {
             old_text: None,
             new_text: "one\ntwo\n".into(),
             start_line: None,
+            truncated: false,
+            total_additions: None,
+            total_deletions: None,
         });
         assert_eq!((stat.additions, stat.deletions), (2, 0));
+        let truncated_stat = diff_stat(&ToolDiff {
+            path: "/w/big.rs".into(),
+            old_text: Some("a\n".into()),
+            new_text: "b\n".into(),
+            start_line: Some(10),
+            truncated: true,
+            total_additions: Some(9),
+            total_deletions: Some(4),
+        });
+        assert_eq!((truncated_stat.additions, truncated_stat.deletions), (9, 4));
     }
 
     fn fold_command(output: &str, exit_code: Option<i32>) -> MessagePart {
@@ -1716,6 +1735,9 @@ mod tests {
                     old_text: Some("a\n".into()),
                     new_text: "b\n".into(),
                     start_line: None,
+                    truncated: false,
+                    total_additions: None,
+                    total_deletions: None,
                 }),
                 preview_paths: Vec::new(),
                 image_payloads: Vec::new(),
@@ -1774,6 +1796,9 @@ mod tests {
                     old_text: None,
                     new_text: "x\n".into(),
                     start_line: None,
+                    truncated: false,
+                    total_additions: None,
+                    total_deletions: None,
                 }),
                 preview_paths: Vec::new(),
                 image_payloads: Vec::new(),

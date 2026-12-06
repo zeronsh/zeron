@@ -2694,7 +2694,7 @@ impl AgentAccounts {
                     paste
                         .complete(trimmed)
                         .await
-                        .map_err(|err| EngineError::Other(err.to_string()))?;
+                        .map_err(|err| EngineError::Other(format!("{err} — start again.")))?;
                 } else if antigravity_capture(home_guard.path()).ok().flatten().is_none() {
                     return Err(EngineError::Other(
                         "This sign-in attempt already completed — start again.".into(),
@@ -2769,7 +2769,12 @@ impl AgentAccounts {
                 if !restored && cancelled.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(EngineError::Other("Sign-in cancelled.".into()));
                 }
-                outcome.map_err(EngineError::Other)?;
+                if let Err(err) = outcome {
+                    if restored && !err.to_ascii_lowercase().contains("try again") {
+                        return Err(EngineError::Other(format!("{err} — try again.")));
+                    }
+                    return Err(EngineError::Other(err));
+                }
             } else {
                 let token = upload["material"]["antigravityToken"].clone();
                 drop(home_guard);
@@ -2780,12 +2785,33 @@ impl AgentAccounts {
                 let detected = antigravity_file_login(&token, email).ok_or_else(|| {
                     EngineError::Other("Antigravity saved a Google login zeron can't read.".into())
                 })?;
-                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                // Keep the committing flow registered while waiting for the ops lock so
+                // cancel_login can still cancel this save before it commits.
+                let ops = self.inner.ops.lock().await;
+                let claimed = {
+                    let mut flows = lock(&self.inner.flows);
+                    let is_mine = !cancelled.load(std::sync::atomic::Ordering::Acquire)
+                        && matches!(
+                            flows.get(login_id),
+                            Some(LoginFlow::AntigravityPaste {
+                                state: AntigravityPasteState::Committing { cancelled: cur },
+                                ..
+                            }) if Arc::ptr_eq(cur, &cancelled)
+                        );
+                    if is_mine {
+                        flows.remove(login_id);
+                        flow_guard.active = false;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !claimed {
                     return Err(EngineError::Other("Sign-in cancelled.".into()));
                 }
-                drop(flow_guard);
-                self.save_new_login(HarnessId::Antigravity, &detected)
+                self.save_new_login_locked(&ops, HarnessId::Antigravity, &detected)
                     .await?;
+                drop(ops);
             }
             return self.list(false).await;
         }
@@ -3349,7 +3375,32 @@ impl AgentAccounts {
         }
         let token = read_antigravity_token_file(home)?;
         let email = self.antigravity_email(&token).await;
-        antigravity_file_login(&token, email)
+        let mut detected = antigravity_file_login(&token, email)?;
+        if !detected.identity_known {
+            let live_fp = antigravity_credential_fingerprint(&token);
+            let live_refresh = antigravity_refresh_token(&token);
+            let saved = self.read_slots(HarnessId::Antigravity);
+            let matched = saved
+                .iter()
+                .filter(|slot| slot.source_fingerprint.as_deref() == Some(live_fp.as_str()))
+                .max_by_key(|slot| antigravity_slot_quality(slot))
+                .or_else(|| {
+                    let live_refresh = live_refresh.as_deref()?;
+                    saved
+                        .iter()
+                        .filter(|slot| {
+                            antigravity_refresh_token(&slot.credentials).as_deref()
+                                == Some(live_refresh)
+                        })
+                        .max_by_key(|slot| antigravity_slot_quality(slot))
+                });
+            if let Some(slot) = matched {
+                detected.account_key = slot.account_key.clone();
+                detected.profile = slot.profile.clone();
+                detected.identity_known = slot.profile.email.trim().contains('@');
+            }
+        }
+        Some(detected)
     }
 
     async fn antigravity_email(&self, token: &serde_json::Value) -> Option<String> {
@@ -3446,25 +3497,57 @@ impl AgentAccounts {
     }
 
     fn migrate_antigravity_slot_keys(&self) -> Result<(), EngineError> {
+        let mut by_email: HashMap<String, Vec<Slot>> = HashMap::new();
         for slot in self.read_slots(HarnessId::Antigravity) {
             let email = slot.profile.email.trim();
             if !email.contains('@') {
                 continue;
             }
             let email_key = format!("google:{}", email.to_ascii_lowercase());
-            if slot.account_key == email_key {
+            by_email.entry(email_key).or_default().push(slot);
+        }
+        if by_email.is_empty() {
+            return Ok(());
+        }
+        let dir = self.slots_dir(HarnessId::Antigravity)?;
+        for (email_key, mut group) in by_email {
+            if group.iter().all(|s| s.account_key == email_key) {
                 continue;
             }
-            let dir = self.slots_dir(HarnessId::Antigravity)?;
+            group.sort_by(|a, b| {
+                antigravity_slot_quality(b)
+                    .cmp(&antigravity_slot_quality(a))
+                    .then_with(|| (b.account_key == email_key).cmp(&(a.account_key == email_key)))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
             let id = slot_id_for(HarnessId::Antigravity, &email_key);
-            if !dir.join(format!("{id}.json")).exists() {
-                let mut moved = slot.clone();
-                moved.id = id;
+            let best = group[0].clone();
+            let best_quality = antigravity_slot_quality(&best);
+            let best_refresh = antigravity_refresh_token(&best.credentials);
+            let earliest_created = group
+                .iter()
+                .filter_map(|s| s.created_at.or(Some(s.saved_at)))
+                .min();
+            if best.id != id || best.account_key != email_key || best.created_at != earliest_created
+            {
+                let mut moved = best.clone();
+                moved.id = id.clone();
                 moved.account_key = email_key;
-                moved.created_at = Some(slot.created_at.unwrap_or(slot.saved_at));
+                moved.created_at = earliest_created.or(Some(best.saved_at));
                 self.write_slot(&moved)?;
             }
-            remove_if_exists(&dir.join(format!("{}.json", slot.id)))?;
+            for slot in &group {
+                if slot.id == id {
+                    continue;
+                }
+                let same_refresh = best_refresh.is_some()
+                    && antigravity_refresh_token(&slot.credentials) == best_refresh;
+                let strictly_inferior = antigravity_slot_quality(slot) < best_quality;
+                let is_moved_winner = slot.id == best.id;
+                if is_moved_winner || same_refresh || strictly_inferior {
+                    remove_if_exists(&dir.join(format!("{}.json", slot.id)))?;
+                }
+            }
         }
         Ok(())
     }
@@ -4422,6 +4505,24 @@ fn is_unified_antigravity_token(blob: &serde_json::Value) -> bool {
     blob.get("token")
         .and_then(|t| str_field(t, "refresh_token"))
         .is_some()
+}
+
+fn antigravity_credential_usable(blob: &serde_json::Value) -> bool {
+    if is_unified_antigravity_token(blob) {
+        antigravity_refresh_token(blob).is_some()
+    } else {
+        str_field(blob, "refresh_token").is_some() && str_field(blob, "client_id").is_some()
+    }
+}
+
+fn antigravity_slot_quality(slot: &Slot) -> (bool, Option<DateTime<Utc>>, i64, bool, bool) {
+    (
+        antigravity_credential_usable(&slot.credentials),
+        antigravity_token_expiry(&slot.credentials),
+        slot.saved_at,
+        antigravity_access_token(&slot.credentials).is_some(),
+        slot.source_fingerprint.is_some(),
+    )
 }
 
 fn read_antigravity_token_file(home: &Path) -> Option<serde_json::Value> {
@@ -6302,6 +6403,338 @@ mod tests {
             .find(|s| s.account_key == "google:bob@example.com")
             .expect("bob migrated");
         assert_eq!(bob.created_at, Some(1500));
+    }
+
+    #[tokio::test]
+    async fn antigravity_local_paste_cancel_while_waiting_for_ops_lock_prevents_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let agy_home = dir.path().join("agy-home");
+        let mut config = AgentAccountsConfig::isolated(&dir.path().join("root"));
+        config.antigravity_home = Some(agy_home);
+        let accounts = AgentAccounts::new(config);
+
+        let paste_home = dir.path().join("paste-local-ops-wait");
+        let oauth_file = zeron_harness::acp::antigravity_oauth_token_file(&paste_home);
+        std::fs::create_dir_all(oauth_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &oauth_file,
+            serde_json::json!({
+                "token": {
+                    "access_token": "ya29.local-cancel",
+                    "token_type": "Bearer",
+                    "refresh_token": "1//local-cancel-rt",
+                    "expiry": "2099-01-01T00:00:00Z"
+                },
+                "auth_method": "consumer"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Pre-seed identity cache so antigravity_email resolves offline immediately.
+        let fp = format!(
+            "antigravity:{}",
+            crate::repos::hex(&Sha256::digest(b"1//local-cancel-rt"))
+        );
+        lock(&accounts.inner.identities).insert(
+            fp.clone(),
+            IdentityLookup::Known(
+                fp,
+                SlotProfile {
+                    email: "cancel-me@example.com".into(),
+                    display_name: None,
+                    organization: None,
+                    plan: None,
+                    auth_kind: AgentAuthKind::Oauth,
+                },
+            ),
+        );
+
+        let login_id = "paste-local-ops-cancel";
+        lock(&accounts.inner.flows).insert(
+            login_id.into(),
+            LoginFlow::AntigravityPaste {
+                state: AntigravityPasteState::Ready {
+                    login: Arc::new(tokio::sync::Mutex::new(None)),
+                    home: paste_home.clone(),
+                    capture: None,
+                    catalog: None,
+                },
+                started_at: Instant::now(),
+            },
+        );
+
+        // Hold ops lock so complete_login blocks right before committing the local save.
+        let ops_guard = accounts.inner.ops.lock().await;
+        let accounts_1 = accounts.clone();
+        let task = tokio::spawn(async move { accounts_1.complete_login(login_id, "code-1").await });
+
+        // Wait until complete_login has captured the token and dropped paste_home,
+        // meaning it has reached `self.inner.ops.lock().await`.
+        for _ in 0..200 {
+            if !paste_home.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !paste_home.exists(),
+            "complete_login should have progressed past capture to ops lock wait"
+        );
+        // Yield once so the task polls ops.lock().await.
+        tokio::task::yield_now().await;
+
+        // Flow must STILL be registered as Committing so cancel_login can cancel it.
+        assert!(
+            matches!(
+                lock(&accounts.inner.flows).get(login_id),
+                Some(LoginFlow::AntigravityPaste {
+                    state: AntigravityPasteState::Committing { .. },
+                    ..
+                })
+            ),
+            "committing local paste flow must remain registered while waiting for ops lock"
+        );
+
+        // Cancel while blocked on ops lock, then release ops lock.
+        accounts.cancel_login(login_id);
+        drop(ops_guard);
+
+        let err = task
+            .await
+            .unwrap()
+            .expect_err("cancelled local paste login must fail");
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(
+            accounts.read_slots(HarnessId::Antigravity).is_empty(),
+            "cancelled local paste login must not save credentials"
+        );
+    }
+
+    #[test]
+    fn antigravity_slot_migration_preserves_working_slot_on_email_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentAccountsConfig::isolated(&dir.path().join("root"));
+        let accounts = AgentAccounts::new(config);
+
+        let profile = |email: &str| SlotProfile {
+            email: email.into(),
+            display_name: None,
+            organization: None,
+            plan: None,
+            auth_kind: AgentAuthKind::Oauth,
+        };
+
+        // 1. Unusable / older slot with alphabetically earlier ID encountered before working slot.
+        let unusable = serde_json::json!({
+            "token": "ya29.dead",
+            "refresh_token": "",
+            "client_id": "cid",
+            "expiry": "2020-01-01T00:00:00"
+        });
+        let working = serde_json::json!({
+            "token": {
+                "access_token": "ya29.working",
+                "token_type": "Bearer",
+                "refresh_token": "1//working-rt",
+                "expiry": "2099-01-01T00:00:00Z"
+            },
+            "auth_method": "consumer"
+        });
+        accounts
+            .write_slot(&Slot {
+                id: "0000-unusable".into(),
+                harness: HarnessId::Antigravity,
+                account_key: "google:deadbeef00000001".into(),
+                profile: profile("alice@example.com"),
+                credentials: unusable,
+                claude_config: None,
+                saved_at: 1000,
+                created_at: Some(400),
+                store_key: None,
+                source_fingerprint: None,
+            })
+            .unwrap();
+        accounts
+            .write_slot(&Slot {
+                id: "zzzz-working".into(),
+                harness: HarnessId::Antigravity,
+                account_key: "google:deadbeef00000002".into(),
+                profile: profile("Alice@Example.com"),
+                credentials: working,
+                claude_config: None,
+                saved_at: 2000,
+                created_at: Some(900),
+                store_key: None,
+                source_fingerprint: Some("fp-working".into()),
+            })
+            .unwrap();
+
+        accounts.migrate_antigravity_slot_keys().unwrap();
+        let alice_slots: Vec<Slot> = accounts
+            .read_slots(HarnessId::Antigravity)
+            .into_iter()
+            .filter(|s| s.profile.email.eq_ignore_ascii_case("alice@example.com"))
+            .collect();
+        assert_eq!(alice_slots.len(), 1);
+        assert_eq!(alice_slots[0].account_key, "google:alice@example.com");
+        assert_eq!(
+            antigravity_refresh_token(&alice_slots[0].credentials).as_deref(),
+            Some("1//working-rt"),
+            "working credential must win over older/unusable colliding legacy slot"
+        );
+        assert_eq!(alice_slots[0].created_at, Some(400));
+
+        // 2. When two colliding legacy slots have different refresh tokens and identical
+        // usability/freshness metadata, retain the tied alternate rather than deleting it.
+        let tie_a = serde_json::json!({
+            "token": {
+                "access_token": "ya29.tie-a",
+                "token_type": "Bearer",
+                "refresh_token": "1//tie-rt-a",
+                "expiry": "2099-01-01T00:00:00Z"
+            },
+            "auth_method": "consumer"
+        });
+        let tie_b = serde_json::json!({
+            "token": {
+                "access_token": "ya29.tie-b",
+                "token_type": "Bearer",
+                "refresh_token": "1//tie-rt-b",
+                "expiry": "2099-01-01T00:00:00Z"
+            },
+            "auth_method": "consumer"
+        });
+        accounts
+            .write_slot(&Slot {
+                id: "tie-legacy-1".into(),
+                harness: HarnessId::Antigravity,
+                account_key: "google:1111111111111111".into(),
+                profile: profile("bob@example.com"),
+                credentials: tie_a,
+                claude_config: None,
+                saved_at: 3000,
+                created_at: Some(3000),
+                store_key: None,
+                source_fingerprint: None,
+            })
+            .unwrap();
+        accounts
+            .write_slot(&Slot {
+                id: "tie-legacy-2".into(),
+                harness: HarnessId::Antigravity,
+                account_key: "google:2222222222222222".into(),
+                profile: profile("bob@example.com"),
+                credentials: tie_b,
+                claude_config: None,
+                saved_at: 3000,
+                created_at: Some(3000),
+                store_key: None,
+                source_fingerprint: None,
+            })
+            .unwrap();
+
+        accounts.migrate_antigravity_slot_keys().unwrap();
+        accounts.migrate_antigravity_slot_keys().unwrap();
+        let bob_slots: Vec<Slot> = accounts
+            .read_slots(HarnessId::Antigravity)
+            .into_iter()
+            .filter(|s| s.profile.email.eq_ignore_ascii_case("bob@example.com"))
+            .collect();
+        assert_eq!(
+            bob_slots.len(),
+            2,
+            "tied colliding legacy slots with distinct refresh tokens must retain the alternate"
+        );
+        let mut rts: Vec<String> = bob_slots
+            .iter()
+            .filter_map(|s| antigravity_refresh_token(&s.credentials))
+            .collect();
+        rts.sort();
+        assert_eq!(rts, vec!["1//tie-rt-a", "1//tie-rt-b"]);
+    }
+
+    #[tokio::test]
+    async fn antigravity_rediscovery_matches_saved_slot_by_fingerprint_when_email_lookup_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let agy_home = dir.path().join("agy-home");
+        let legacy_file = agy_home.join("antigravity-acp").join("acp_token.json");
+        std::fs::create_dir_all(legacy_file.parent().unwrap()).unwrap();
+        let original_live = serde_json::json!({
+            "token": "ya29.expired",
+            "refresh_token": "1//stale-rt",
+            "client_id": "cid",
+            "client_secret": "csec",
+            "expiry": "2020-01-01T00:00:00"
+        });
+        std::fs::write(&legacy_file, original_live.to_string()).unwrap();
+
+        let mut config = AgentAccountsConfig::isolated(&dir.path().join("root"));
+        config.antigravity_home = Some(agy_home);
+        let accounts = AgentAccounts::new(config);
+
+        // Pre-seed identity lookup as Failed so google_userinfo is unavailable offline.
+        let id_fp = format!(
+            "antigravity:{}",
+            crate::repos::hex(&Sha256::digest(b"1//stale-rt"))
+        );
+        lock(&accounts.inner.identities).insert(id_fp, IdentityLookup::Failed(Instant::now()));
+
+        // Existing saved slot has a rotated refresh token and records the live file's source_fingerprint.
+        let email_key = "google:alice@example.com".to_string();
+        let slot_id = slot_id_for(HarnessId::Antigravity, &email_key);
+        accounts
+            .write_slot(&Slot {
+                id: slot_id.clone(),
+                harness: HarnessId::Antigravity,
+                account_key: email_key.clone(),
+                profile: SlotProfile {
+                    email: "alice@example.com".into(),
+                    display_name: None,
+                    organization: None,
+                    plan: None,
+                    auth_kind: AgentAuthKind::Oauth,
+                },
+                credentials: serde_json::json!({
+                    "token": "ya29.rotated",
+                    "refresh_token": "1//rotated-rt",
+                    "client_id": "cid",
+                    "client_secret": "csec",
+                    "expiry": "2099-01-01T00:00:00"
+                }),
+                claude_config: None,
+                saved_at: 2000,
+                created_at: Some(1000),
+                store_key: None,
+                source_fingerprint: Some(antigravity_credential_fingerprint(&original_live)),
+            })
+            .unwrap();
+
+        let snapshot = accounts.list(false).await.unwrap();
+        let saved = accounts.read_slots(HarnessId::Antigravity);
+        assert_eq!(
+            saved.len(),
+            1,
+            "rediscovery must not create a duplicate slot when email lookup fails"
+        );
+        assert_eq!(saved[0].account_key, email_key);
+        assert_eq!(
+            antigravity_refresh_token(&saved[0].credentials).as_deref(),
+            Some("1//rotated-rt"),
+            "saved rotated refresh token must be preserved"
+        );
+
+        let agy_accounts: Vec<_> = snapshot
+            .accounts
+            .iter()
+            .filter(|a| a.harness == HarnessId::Antigravity)
+            .collect();
+        assert_eq!(agy_accounts.len(), 1);
+        assert_eq!(agy_accounts[0].email.as_deref(), Some("alice@example.com"));
+        assert!(
+            agy_accounts[0].active,
+            "saved rotated slot must remain active when matched by source_fingerprint"
+        );
     }
 
     #[cfg(target_os = "macos")]

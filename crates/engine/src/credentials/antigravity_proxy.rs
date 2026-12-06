@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -21,6 +22,19 @@ pub(super) const PROXIED_TOKEN_EXPIRY_RFC3339: &str = "2099-01-01T00:00:00Z";
 
 const PROD_CCPA_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com";
 const DAILY_CCPA_ENDPOINT: &str = "https://daily-cloudcode-pa.googleapis.com";
+
+/// Canonicalize a request-supplied CCPA upstream override if and only if it matches one of
+/// the trusted Google CCPA endpoints. Rejects arbitrary hosts, paths, userinfo, and ports.
+pub(super) fn canonical_trusted_ccpa_upstream(url: &str) -> Option<&'static str> {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.eq_ignore_ascii_case(PROD_CCPA_ENDPOINT) {
+        Some(PROD_CCPA_ENDPOINT)
+    } else if trimmed.eq_ignore_ascii_case(DAILY_CCPA_ENDPOINT) {
+        Some(DAILY_CCPA_ENDPOINT)
+    } else {
+        None
+    }
+}
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -30,7 +44,7 @@ const LOAD_CODE_ASSIST_TIMEOUT: Duration = Duration::from_secs(10);
 type GrantFuture<'a> = Pin<Box<dyn Future<Output = GrantOutcome> + Send + 'a>>;
 
 trait TokenProvider: Send + Sync + 'static {
-    fn get_grant(&self, force_refresh: bool) -> GrantFuture<'_>;
+    fn get_grant(&self, force_refresh: bool, expected_slot: Option<&str>) -> GrantFuture<'_>;
 }
 
 struct BrokerTokenProvider {
@@ -38,14 +52,17 @@ struct BrokerTokenProvider {
 }
 
 impl TokenProvider for BrokerTokenProvider {
-    fn get_grant(&self, force_refresh: bool) -> GrantFuture<'_> {
+    fn get_grant(&self, force_refresh: bool, expected_slot: Option<&str>) -> GrantFuture<'_> {
         let weak = self.broker.clone();
+        let expected_slot = expected_slot.map(str::to_owned);
         Box::pin(async move {
             let Some(inner) = weak.upgrade() else {
                 return GrantOutcome::Unavailable("credential broker shut down".into());
             };
             let broker = CredentialBroker { inner };
-            broker.antigravity_proxy_grant(force_refresh).await
+            broker
+                .antigravity_proxy_grant(force_refresh, expected_slot.as_deref())
+                .await
         })
     }
 }
@@ -98,6 +115,7 @@ impl AntigravityProxy {
             expected_slot,
             fixed_upstream: normalized_fixed.clone(),
             load_code_assist_base: load_code_assist_base.trim_end_matches('/').to_owned(),
+            probe_epoch: AtomicU64::new(0),
             resolved_upstream: Mutex::new(None),
         });
         let cancel = shutdown.clone();
@@ -157,6 +175,14 @@ impl AccountKey {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedEndpoint {
+    key: AccountKey,
+    grant_generation: i64,
+    probe_epoch: u64,
+    url: String,
+}
+
 struct ProxyState {
     client: reqwest::Client,
     tokens: Arc<dyn TokenProvider>,
@@ -164,7 +190,8 @@ struct ProxyState {
     expected_slot: Option<String>,
     fixed_upstream: Option<String>,
     load_code_assist_base: String,
-    resolved_upstream: Mutex<Option<(AccountKey, String)>>,
+    probe_epoch: AtomicU64,
+    resolved_upstream: Mutex<Option<ResolvedEndpoint>>,
 }
 
 fn generate_secret() -> std::io::Result<String> {
@@ -477,6 +504,30 @@ async fn probe_load_code_assist(
 
 const SLOT_CHANGED_ERROR: &str = "Antigravity Vault account changed during request";
 
+async fn cache_resolved_upstream(
+    state: &ProxyState,
+    key: AccountKey,
+    grant_generation: i64,
+    probe_epoch: u64,
+    url: String,
+) {
+    let mut cached = state.resolved_upstream.lock().await;
+    let should_update = match cached.as_ref() {
+        Some(existing) => {
+            (grant_generation, probe_epoch) >= (existing.grant_generation, existing.probe_epoch)
+        }
+        None => true,
+    };
+    if should_update {
+        *cached = Some(ResolvedEndpoint {
+            key,
+            grant_generation,
+            probe_epoch,
+            url,
+        });
+    }
+}
+
 async fn resolve_upstream_and_grant(
     state: &ProxyState,
     grant: Grant,
@@ -487,19 +538,24 @@ async fn resolve_upstream_and_grant(
         return Ok((fixed.clone(), grant));
     }
     let key = AccountKey::from_grant(&grant);
-    if let Some((cached_key, url)) = state.resolved_upstream.lock().await.as_ref()
-        && *cached_key == key
+    if let Some(cached) = state.resolved_upstream.lock().await.as_ref()
+        && cached.key == key
+        && cached.grant_generation >= grant.generation
     {
-        return Ok((url.clone(), grant));
+        return Ok((cached.url.clone(), grant));
     }
+    let probe_epoch = state.probe_epoch.fetch_add(1, Ordering::SeqCst) + 1;
     match probe_load_code_assist(state, &grant.access_token, headers).await {
         Ok(Ok(resolved)) => {
             tracing::debug!(
                 target: "zeron_engine::credentials::antigravity_proxy",
                 endpoint = %resolved,
+                generation = grant.generation,
+                probe_epoch,
                 "resolved Antigravity CCPA upstream endpoint"
             );
-            *state.resolved_upstream.lock().await = Some((key, resolved.clone()));
+            cache_resolved_upstream(state, key, grant.generation, probe_epoch, resolved.clone())
+                .await;
             return Ok((resolved, grant));
         }
         Ok(Err(status)) if status == reqwest::StatusCode::UNAUTHORIZED && allow_refresh => {
@@ -507,24 +563,40 @@ async fn resolve_upstream_and_grant(
                 target: "zeron_engine::credentials::antigravity_proxy",
                 "loadCodeAssist returned 401; forcing vault refresh for Antigravity token"
             );
-            if let GrantOutcome::Granted(fresh) = state.tokens.get_grant(true).await {
-                if fresh.slot != state.expected_slot {
-                    tracing::warn!(
-                        target: "zeron_engine::credentials::antigravity_proxy",
-                        expected_slot = ?state.expected_slot,
-                        new_slot = ?fresh.slot,
-                        "forced vault refresh switched Antigravity slot during loadCodeAssist; aborting in-flight request"
-                    );
-                    return Err(SLOT_CHANGED_ERROR);
+            match state
+                .tokens
+                .get_grant(true, state.expected_slot.as_deref())
+                .await
+            {
+                GrantOutcome::Granted(fresh) => {
+                    if fresh.slot != state.expected_slot {
+                        tracing::warn!(
+                            target: "zeron_engine::credentials::antigravity_proxy",
+                            expected_slot = ?state.expected_slot,
+                            new_slot = ?fresh.slot,
+                            "forced vault refresh switched Antigravity slot during loadCodeAssist; aborting in-flight request"
+                        );
+                        return Err(SLOT_CHANGED_ERROR);
+                    }
+                    let fresh_key = AccountKey::from_grant(&fresh);
+                    let fresh_epoch = state.probe_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Ok(Ok(resolved)) =
+                        probe_load_code_assist(state, &fresh.access_token, headers).await
+                    {
+                        cache_resolved_upstream(
+                            state,
+                            fresh_key,
+                            fresh.generation,
+                            fresh_epoch,
+                            resolved.clone(),
+                        )
+                        .await;
+                        return Ok((resolved, fresh));
+                    }
+                    return Ok((DAILY_CCPA_ENDPOINT.to_owned(), fresh));
                 }
-                let fresh_key = AccountKey::from_grant(&fresh);
-                if let Ok(Ok(resolved)) =
-                    probe_load_code_assist(state, &fresh.access_token, headers).await
-                {
-                    *state.resolved_upstream.lock().await = Some((fresh_key, resolved.clone()));
-                    return Ok((resolved, fresh));
-                }
-                return Ok((DAILY_CCPA_ENDPOINT.to_owned(), fresh));
+                GrantOutcome::NotConnected(_) => return Err(SLOT_CHANGED_ERROR),
+                GrantOutcome::Unavailable(_) => {}
             }
         }
         Ok(Err(status)) => {
@@ -689,7 +761,11 @@ async fn handle_connection(stream: TcpStream, state: Arc<ProxyState>) -> std::io
     };
     let mut stream = reader.into_inner();
 
-    let grant = match state.tokens.get_grant(false).await {
+    let grant = match state
+        .tokens
+        .get_grant(false, state.expected_slot.as_deref())
+        .await
+    {
         GrantOutcome::Granted(grant) => grant,
         GrantOutcome::NotConnected(reason) => {
             return write_error_response(&mut stream, 401, "Unauthorized", &reason).await;
@@ -739,7 +815,11 @@ async fn handle_connection(stream: TcpStream, state: Arc<ProxyState>) -> std::io
             target: "zeron_engine::credentials::antigravity_proxy",
             "CCPA returned 401; forcing vault refresh for Antigravity token"
         );
-        if let GrantOutcome::Granted(fresh) = state.tokens.get_grant(true).await {
+        if let GrantOutcome::Granted(fresh) = state
+            .tokens
+            .get_grant(true, state.expected_slot.as_deref())
+            .await
+        {
             if fresh.slot != state.expected_slot {
                 tracing::warn!(
                     target: "zeron_engine::credentials::antigravity_proxy",
@@ -790,6 +870,7 @@ mod tests {
     struct MockTokenProvider {
         grants: std::sync::Mutex<Vec<(String, Option<String>)>>,
         force_refreshes: AtomicUsize,
+        seen_expected_slots: std::sync::Mutex<Vec<(bool, Option<String>)>>,
     }
 
     impl MockTokenProvider {
@@ -797,6 +878,7 @@ mod tests {
             Self {
                 grants: std::sync::Mutex::new(vec![(initial.to_owned(), Some("acct-1".into()))]),
                 force_refreshes: AtomicUsize::new(0),
+                seen_expected_slots: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -813,7 +895,11 @@ mod tests {
     }
 
     impl TokenProvider for MockTokenProvider {
-        fn get_grant(&self, force_refresh: bool) -> GrantFuture<'_> {
+        fn get_grant(&self, force_refresh: bool, expected_slot: Option<&str>) -> GrantFuture<'_> {
+            self.seen_expected_slots
+                .lock()
+                .unwrap()
+                .push((force_refresh, expected_slot.map(str::to_owned)));
             let (token, slot) = {
                 let mut list = self.grants.lock().unwrap();
                 if force_refresh {
@@ -1123,9 +1209,10 @@ mod tests {
             expected_slot: Some("acct-1".into()),
             fixed_upstream: None,
             load_code_assist_base: load_base,
+            probe_epoch: AtomicU64::new(0),
             resolved_upstream: Mutex::new(None),
         };
-        let initial = match provider.get_grant(false).await {
+        let initial = match provider.get_grant(false, Some("acct-1")).await {
             GrantOutcome::Granted(g) => g,
             _ => unreachable!(),
         };
@@ -1135,6 +1222,14 @@ mod tests {
         assert_eq!(endpoint, PROD_CCPA_ENDPOINT);
         assert_eq!(grant.access_token, "ya29.fresh");
         assert_eq!(provider.force_refreshes.load(Ordering::SeqCst), 1);
+        assert!(
+            provider
+                .seen_expected_slots
+                .lock()
+                .unwrap()
+                .contains(&(true, Some("acct-1".into()))),
+            "forced refresh must pass the proxy's expected slot"
+        );
         assert_eq!(
             *seen_load_auth.lock().unwrap(),
             vec!["Bearer ya29.expired", "Bearer ya29.fresh"]
@@ -1192,9 +1287,10 @@ mod tests {
             expected_slot: Some("acct-1".into()),
             fixed_upstream: None,
             load_code_assist_base: upstream_url,
+            probe_epoch: AtomicU64::new(0),
             resolved_upstream: Mutex::new(None),
         };
-        let initial = match provider2.get_grant(false).await {
+        let initial = match provider2.get_grant(false, Some("acct-1")).await {
             GrantOutcome::Granted(g) => g,
             _ => unreachable!(),
         };
@@ -1223,6 +1319,7 @@ mod tests {
                 Some("acct-2".into()),
             )]),
             force_refreshes: AtomicUsize::new(0),
+            seen_expected_slots: std::sync::Mutex::new(Vec::new()),
         });
         let proxy = AntigravityProxy::start_with_provider(
             provider,
@@ -1288,5 +1385,140 @@ mod tests {
             .expect("oversized chunk framing must not hang")
             .unwrap();
         assert!(resp.starts_with("HTTP/1.1 413"), "unexpected response: {resp}");
+    }
+
+    #[test]
+    fn allowlists_only_exact_google_ccpa_endpoints() {
+        assert_eq!(
+            canonical_trusted_ccpa_upstream("https://cloudcode-pa.googleapis.com"),
+            Some(PROD_CCPA_ENDPOINT)
+        );
+        assert_eq!(
+            canonical_trusted_ccpa_upstream("https://daily-cloudcode-pa.googleapis.com/"),
+            Some(DAILY_CCPA_ENDPOINT)
+        );
+        assert_eq!(
+            canonical_trusted_ccpa_upstream("https://CLOUDCODE-PA.GOOGLEAPIS.COM/"),
+            Some(PROD_CCPA_ENDPOINT)
+        );
+        for bad in [
+            "http://cloudcode-pa.googleapis.com",
+            "https://evil.example",
+            "http://127.0.0.1:9999",
+            "https://cloudcode-pa.googleapis.com@evil.example",
+            "https://cloudcode-pa.googleapis.com.evil.example",
+            "https://cloudcode-pa.googleapis.com/v1internal",
+            "https://cloudcode-pa.googleapis.com:8443",
+        ] {
+            assert_eq!(
+                canonical_trusted_ccpa_upstream(bad),
+                None,
+                "must reject untrusted upstream: {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn slower_earlier_load_code_assist_probe_cannot_overwrite_newer_route() {
+        let slow_entered = Arc::new(tokio::sync::Notify::new());
+        let release_slow = Arc::new(tokio::sync::Notify::new());
+        let slow_entered_c = slow_entered.clone();
+        let release_slow_c = release_slow.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let stop_c = stop.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_c.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { break };
+                        let slow_entered = slow_entered_c.clone();
+                        let release_slow = release_slow_c.clone();
+                        tokio::spawn(async move {
+                            let Ok(Some(req)) = read_http_request(&mut stream).await else { return };
+                            let auth = req
+                                .headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_default();
+                            let body = if auth == "Bearer ya29.gen1" {
+                                slow_entered.notify_one();
+                                release_slow.notified().await;
+                                r#"{"paidTier":{"usesGcpTos":false}}"#
+                            } else {
+                                r#"{"paidTier":{"usesGcpTos":true}}"#
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let state = Arc::new(ProxyState {
+            client: reqwest::Client::new(),
+            tokens: Arc::new(MockTokenProvider::new("ya29.gen1")),
+            secret: "sec".into(),
+            expected_slot: Some("acct-1".into()),
+            fixed_upstream: None,
+            load_code_assist_base: format!("http://{addr}"),
+            probe_epoch: AtomicU64::new(0),
+            resolved_upstream: Mutex::new(None),
+        });
+
+        let make_grant = |token: &str, generation: i64| Grant {
+            provider: "antigravity".into(),
+            access_token: token.into(),
+            expires_at: chrono::Utc::now().timestamp_millis() + 3_600_000,
+            account_id: None,
+            id_token: None,
+            account: None,
+            scopes: None,
+            subscription_type: None,
+            settings: BTreeMap::new(),
+            generation,
+            slot: Some("acct-1".into()),
+        };
+
+        // Start a slow generation-1 probe (will eventually resolve to DAILY).
+        let state_slow = state.clone();
+        let slow_task = tokio::spawn(async move {
+            resolve_upstream_and_grant(&state_slow, make_grant("ya29.gen1", 1), &[], false).await
+        });
+        slow_entered.notified().await;
+
+        // While the gen-1 probe is in flight, a newer gen-2 probe completes first and resolves to PROD.
+        let (fast_url, _) =
+            resolve_upstream_and_grant(&state, make_grant("ya29.gen2", 2), &[], false)
+                .await
+                .expect("gen-2 probe succeeds");
+        assert_eq!(fast_url, PROD_CCPA_ENDPOINT);
+
+        // Now release the slower gen-1 probe; it must NOT overwrite the cached PROD route.
+        release_slow.notify_one();
+        let (slow_url, _) = slow_task.await.unwrap().expect("gen-1 probe completes");
+        assert_eq!(slow_url, DAILY_CCPA_ENDPOINT);
+
+        // Subsequent gen-2 request must still hit the cached PROD route, not the stale DAILY route.
+        let cached = state.resolved_upstream.lock().await.clone().unwrap();
+        assert_eq!(cached.url, PROD_CCPA_ENDPOINT);
+        assert_eq!(cached.grant_generation, 2);
+
+        let (subsequent_url, _) =
+            resolve_upstream_and_grant(&state, make_grant("ya29.gen2", 2), &[], false)
+                .await
+                .expect("cached route returned");
+        assert_eq!(subsequent_url, PROD_CCPA_ENDPOINT);
+
+        stop.cancel();
     }
 }

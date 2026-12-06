@@ -422,4 +422,103 @@ describe("Hermes, Antigravity and Muse sign-ins", () => {
     expect(result.forcedOutcome).toMatchObject({ ok: false, error: "needs_reconnect" });
     expect(result.normalOutcome).toMatchObject({ ok: false, error: "needs_reconnect" });
   });
+
+  it("rejects slot-bound forced refresh before refreshOnce when the active account changed and binds slot into signature", async () => {
+    const ctx = await setup();
+    const putGrok = async (email: string, userId: string, access: string, refresh: string) =>
+      value(
+        await vault().putCredential(ctx.caller, "grok", {
+          material: {
+            grokAuth: {
+              key: access,
+              refresh_token: refresh,
+              expires_at: new Date(Date.now() + 2 * HOUR).toISOString(),
+              oidc_issuer: "https://auth.x.ai",
+              oidc_client_id: "client-1",
+              user_id: userId,
+              email
+            },
+            scope: "https://auth.x.ai::client-1"
+          } as never,
+          authorizedDevices: [ctx.device.deviceId],
+          profile: { email }
+        })
+      );
+
+    await putGrok("slot-a@x.ai", "user-a", "xai-a-initial", "xai-rt-a");
+    const firstGrant = value(await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "grok")));
+    const slotA = firstGrant.slot!;
+    expect(slotA).toBeTruthy();
+
+    // Add and activate slot B whose refresh token would fail with invalid_grant if refreshed.
+    await putGrok("slot-b@x.ai", "user-b", "xai-b-valid", "xai-rt-b-bad");
+    const accounts = value(await vault().accounts(ctx.caller, "grok"));
+    const slotB = accounts.find((a) => a.slot !== slotA)!.slot;
+    value(await vault().activateAccount(ctx.caller, "grok", slotB));
+    const grantBBefore = value(await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "grok")));
+    expect(grantBBefore.slot).toBe(slotB);
+
+    let refreshCalls = 0;
+    mockUpstream({
+      [TOKEN_URL]: () => {
+        refreshCalls += 1;
+        return json({ error: "invalid_grant" }, 400);
+      }
+    });
+
+    // 1. A refresh proof without slot cannot be replayed with a slot field attached.
+    const tsUnsignedSlot = nextTs();
+    const forgedSlot = await vault().grant(ctx.caller, {
+      provider: "grok",
+      deviceId: ctx.device.deviceId,
+      ts: tsUnsignedSlot,
+      sig: await ctx.device.grantSig(ctx.userId, "grok:refresh", tsUnsignedSlot),
+      forceRefresh: true,
+      slot: slotA
+    });
+    expect(forgedSlot).toMatchObject({ ok: false, error: "bad_signature" });
+    expect(refreshCalls).toBe(0);
+
+    // 2. A properly signed slot-bound forced refresh for slot A must be rejected with slot_mismatch
+    // BEFORE calling refreshOnce, leaving active slot B untouched and still connected.
+    const tsMismatch = nextTs();
+    const mismatch = await vault().grant(ctx.caller, {
+      provider: "grok",
+      deviceId: ctx.device.deviceId,
+      ts: tsMismatch,
+      sig: await ctx.device.grantSig(ctx.userId, `grok:refresh:${slotA}`, tsMismatch),
+      forceRefresh: true,
+      slot: slotA
+    });
+    expect(mismatch).toMatchObject({ ok: false, error: "slot_mismatch", status: 409 });
+    expect(refreshCalls).toBe(0);
+
+    // Slot B must still be connected and grantable without having been refreshed or marked needs_reconnect.
+    const grantB = value(await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "grok")));
+    expect(grantB.slot).toBe(slotB);
+    expect(grantB.accessToken).toBe("xai-b-valid");
+    expect(grantB.generation).toBe(grantBBefore.generation);
+
+    // 3. A properly signed slot-bound forced refresh for the active slot B succeeds when upstream succeeds.
+    mockUpstream({
+      [TOKEN_URL]: () => {
+        refreshCalls += 1;
+        return json({ access_token: "xai-b-refreshed", refresh_token: "xai-rt-b-2", expires_in: 7200 });
+      }
+    });
+    const tsMatch = nextTs();
+    const refreshedB = value(
+      await vault().grant(ctx.caller, {
+        provider: "grok",
+        deviceId: ctx.device.deviceId,
+        ts: tsMatch,
+        sig: await ctx.device.grantSig(ctx.userId, `grok:refresh:${slotB}`, tsMatch),
+        forceRefresh: true,
+        slot: slotB
+      })
+    );
+    expect(refreshedB.slot).toBe(slotB);
+    expect(refreshedB.accessToken).toBe("xai-b-refreshed");
+    expect(refreshCalls).toBe(1);
+  });
 });

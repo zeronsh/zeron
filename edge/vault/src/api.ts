@@ -81,6 +81,7 @@ export type VaultErrorCode =
   | "not_found"
   | "bad_signature"
   | "stale"
+  | "slot_mismatch"
   | "device_unknown"
   | "device_revoked"
   | "not_authorized"
@@ -216,6 +217,7 @@ export interface GrantRequest {
   readonly repo?: string;
   readonly inheritFrom?: string;
   readonly forceRefresh?: boolean;
+  readonly slot?: string;
 }
 
 export interface Grant {

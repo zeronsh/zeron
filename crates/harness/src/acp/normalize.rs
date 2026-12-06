@@ -122,6 +122,89 @@ fn trim_unchanged_diff_edges<'a>(old: &'a str, new: &'a str) -> (&'a str, &'a st
     )
 }
 
+fn slice_utf8_cap(text: &str, cap: usize) -> &str {
+    if text.len() <= cap {
+        return text;
+    }
+    let mut end = cap;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn cap_diff_window(
+    old_win: &str,
+    new_win: &str,
+) -> (String, String, bool, Option<u64>, Option<u64>) {
+    if old_win.len() <= DIFF_TEXT_CAP && new_win.len() <= DIFF_TEXT_CAP {
+        return (old_win.to_owned(), new_win.to_owned(), false, None, None);
+    }
+    let text_diff = similar::TextDiff::configure()
+        .timeout(std::time::Duration::from_millis(100))
+        .diff_lines(old_win, new_win);
+    let mut total_additions = 0u64;
+    let mut total_deletions = 0u64;
+    for change in text_diff.iter_all_changes() {
+        match change.tag() {
+            similar::ChangeTag::Insert => total_additions += 1,
+            similar::ChangeTag::Delete => total_deletions += 1,
+            similar::ChangeTag::Equal => {}
+        }
+    }
+    let old_lines: Vec<&str> = old_win.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new_win.split_inclusive('\n').collect();
+    let mut fit_old_bytes = 0usize;
+    let mut fit_new_bytes = 0usize;
+    for op in text_diff.ops() {
+        let old_range = op.old_range();
+        let new_range = op.new_range();
+        let op_old_bytes: usize = old_lines[old_range.clone()].iter().map(|l| l.len()).sum();
+        let op_new_bytes: usize = new_lines[new_range.clone()].iter().map(|l| l.len()).sum();
+        if fit_old_bytes + op_old_bytes <= DIFF_TEXT_CAP
+            && fit_new_bytes + op_new_bytes <= DIFF_TEXT_CAP
+        {
+            fit_old_bytes += op_old_bytes;
+            fit_new_bytes += op_new_bytes;
+        } else {
+            if op.tag() == similar::DiffTag::Equal {
+                for (ol, nl) in old_lines[old_range]
+                    .iter()
+                    .zip(new_lines[new_range].iter())
+                    .take(DIFF_CONTEXT_LINES)
+                {
+                    if fit_old_bytes + ol.len() > DIFF_TEXT_CAP
+                        || fit_new_bytes + nl.len() > DIFF_TEXT_CAP
+                    {
+                        break;
+                    }
+                    fit_old_bytes += ol.len();
+                    fit_new_bytes += nl.len();
+                }
+            }
+            break;
+        }
+    }
+    let (old_excerpt, new_excerpt) = if fit_old_bytes > 0 || fit_new_bytes > 0 {
+        (
+            old_win[..fit_old_bytes].to_owned(),
+            new_win[..fit_new_bytes].to_owned(),
+        )
+    } else {
+        (
+            slice_utf8_cap(old_win, DIFF_TEXT_CAP).to_owned(),
+            slice_utf8_cap(new_win, DIFF_TEXT_CAP).to_owned(),
+        )
+    };
+    (
+        old_excerpt,
+        new_excerpt,
+        true,
+        Some(total_additions),
+        Some(total_deletions),
+    )
+}
+
 fn tool_diff(update: &Value) -> Option<ToolDiff> {
     let diff = update
         .get("content")?
@@ -134,22 +217,50 @@ fn tool_diff(update: &Value) -> Option<ToolDiff> {
     }
     let raw_old = diff.get("oldText").and_then(Value::as_str);
     let raw_new = diff.get("newText").and_then(Value::as_str).unwrap_or("");
-    let (old_text, new_text, start_line) = match raw_old {
-        Some(old) => {
-            let (old_win, new_win, start_line) = trim_unchanged_diff_edges(old, raw_new);
-            (
-                Some(cap_text(old_win, DIFF_TEXT_CAP)),
-                cap_text(new_win, DIFF_TEXT_CAP),
-                start_line,
-            )
-        }
-        None => (None, cap_text(raw_new, DIFF_TEXT_CAP), None),
-    };
+    let (old_text, new_text, start_line, truncated, total_additions, total_deletions) =
+        match raw_old {
+            Some(old) => {
+                let (old_win, new_win, start_line) = trim_unchanged_diff_edges(old, raw_new);
+                let (old_out, new_out, truncated, total_additions, total_deletions) =
+                    cap_diff_window(old_win, new_win);
+                (
+                    Some(old_out),
+                    new_out,
+                    start_line,
+                    truncated,
+                    total_additions,
+                    total_deletions,
+                )
+            }
+            None => {
+                if raw_new.len() > DIFF_TEXT_CAP {
+                    let total_additions = raw_new.lines().count() as u64;
+                    let capped = slice_utf8_cap(raw_new, DIFF_TEXT_CAP);
+                    let capped = match capped.rfind('\n') {
+                        Some(pos) if pos > 0 => &capped[..=pos],
+                        _ => capped,
+                    };
+                    (
+                        None,
+                        capped.to_owned(),
+                        None,
+                        true,
+                        Some(total_additions),
+                        Some(0),
+                    )
+                } else {
+                    (None, raw_new.to_owned(), None, false, None, None)
+                }
+            }
+        };
     Some(ToolDiff {
         path,
         old_text,
         new_text,
         start_line,
+        truncated,
+        total_additions,
+        total_deletions,
     })
 }
 
@@ -666,6 +777,9 @@ mod tests {
                     old_text: Some("fn old() {}".into()),
                     new_text: "fn new() {}".into(),
                     start_line: None,
+                    truncated: false,
+                    total_additions: None,
+                    total_deletions: None,
                 }),
                 preview_paths: Vec::new(),
                 image_payloads: Vec::new(),
@@ -1159,6 +1273,56 @@ mod tests {
         assert_eq!(start2, Some(4));
         assert_eq!(w_old, "old_val();\n");
         assert_eq!(w_new, "new_val();\n");
+    }
+
+    #[test]
+    fn capped_multi_edit_diff_signals_truncation_and_preserves_full_totals() {
+        let mut middle = String::new();
+        for i in 0..2000 {
+            middle.push_str(&format!("// unchanged middle line {i:04} padding padding\n"));
+        }
+        assert!(middle.len() > DIFF_TEXT_CAP);
+        let old = format!(
+            "// hdr 1\n// hdr 2\nlet first_old = 1;\n{middle}let second_old = 2;\n// tail\n"
+        );
+        let new = format!(
+            "// hdr 1\n// hdr 2\nlet first_new = 10;\n{middle}let second_new = 20;\nlet second_extra = 21;\n// tail\n"
+        );
+        let update = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "edit-multi-capped",
+            "kind": "edit",
+            "status": "completed",
+            "content": [{
+                "type": "diff",
+                "path": "/repo/src/big.rs",
+                "oldText": old,
+                "newText": new,
+            }],
+        });
+        let events = map_update(&update);
+        let Some(AgentEvent::ToolResult {
+            diff: Some(diff),
+            ..
+        }) = events.last()
+        else {
+            panic!("expected resolved diff, got {events:?}");
+        };
+        assert!(diff.truncated, "multi-edit diff exceeding 64 KiB must be flagged truncated");
+        assert_eq!(diff.total_additions, Some(3), "totals must count both edits");
+        assert_eq!(diff.total_deletions, Some(2), "totals must count both edits");
+        let old_excerpt = diff.old_text.as_deref().unwrap();
+        assert!(old_excerpt.len() <= DIFF_TEXT_CAP);
+        assert!(diff.new_text.len() <= DIFF_TEXT_CAP);
+        assert!(old_excerpt.contains("let first_old = 1;"));
+        assert!(diff.new_text.contains("let first_new = 10;"));
+        assert!(!old_excerpt.contains("… [truncated]"));
+        assert!(!diff.new_text.contains("… [truncated]"));
+
+        // Shared change summary (zeron_doc::diff_stat) must report full-file totals, not just excerpt.
+        let stat = zeron_doc::diff_stat(diff);
+        assert_eq!(stat.additions, 3);
+        assert_eq!(stat.deletions, 2);
     }
 }
 

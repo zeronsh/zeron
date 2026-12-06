@@ -185,6 +185,7 @@ struct Edge {
     stale_once: bool,
     github_repos: Vec<String>,
     grant_requests: HashMap<String, usize>,
+    grant_slots: Vec<Option<String>>,
     no_batch: bool,
     batches: Vec<Vec<String>>,
 }
@@ -261,10 +262,13 @@ fn edge_handler(state: Arc<Mutex<Edge>>) -> impl FnMut(&Req) -> (u16, Value) + S
                 let device = b["deviceId"].as_str().unwrap();
                 let provider = b["provider"].as_str().unwrap();
                 let ts = b["ts"].as_i64().unwrap();
-                let subject = if b["forceRefresh"].as_bool() == Some(true) {
-                    format!("{provider}:refresh")
-                } else {
-                    provider.to_owned()
+                let force_refresh = b["forceRefresh"].as_bool() == Some(true);
+                let requested_slot = b["slot"].as_str();
+                let subject = match (force_refresh, requested_slot) {
+                    (true, Some(slot)) => format!("{provider}:refresh:{slot}"),
+                    (true, None) => format!("{provider}:refresh"),
+                    (false, Some(slot)) => format!("{provider}:slot:{slot}"),
+                    (false, None) => provider.to_owned(),
                 };
                 let message = format!("zeron-vault-grant\n{USER}\n{device}\n{subject}\n{ts}");
                 let key = edge.public_keys.get(device).cloned().unwrap_or_default();
@@ -280,6 +284,7 @@ fn edge_handler(state: Arc<Mutex<Edge>>) -> impl FnMut(&Req) -> (u16, Value) + S
                 }
                 edge.last_grant_ts = ts;
                 *edge.grant_requests.entry(provider.into()).or_default() += 1;
+                edge.grant_slots.push(requested_slot.map(str::to_owned));
                 if provider == "github" {
                     let Some(repo) = b["repo"].as_str() else {
                         return (
@@ -289,10 +294,20 @@ fn edge_handler(state: Arc<Mutex<Edge>>) -> impl FnMut(&Req) -> (u16, Value) + S
                     };
                     edge.github_repos.push(repo.into());
                 }
-                edge.grants.get(provider).cloned().unwrap_or((
+                let reply = edge.grants.get(provider).cloned().unwrap_or((
                     403,
                     json!({"error": "not_authorized", "message": "not connected"}),
-                ))
+                ));
+                if let (Some(expected), (200, body)) = (requested_slot, &reply)
+                    && let Some(actual) = body.get("slot").and_then(Value::as_str)
+                    && actual != expected
+                {
+                    return (
+                        409,
+                        json!({"error": "slot_mismatch", "message": format!("active {provider} account changed")}),
+                    );
+                }
+                reply
             }
             ("POST", p) if p == format!("/vault/{ORG}/grants") && !edge.no_batch => {
                 if req.bearer.is_none() {
@@ -383,7 +398,22 @@ impl Rig {
             agents: AgentPaths::under(&self.home),
             env_logins: Default::default(),
             install_missing: false,
+            antigravity_ccpa_upstream: None,
         }
+    }
+
+    fn broker_with_ccpa_upstream(
+        &self,
+        identity: Arc<RunnerIdentity>,
+        github_api: &str,
+        ccpa_upstream: String,
+    ) -> CredentialBroker {
+        let auth = self.auth(identity.clone());
+        let config = BrokerConfig {
+            antigravity_ccpa_upstream: Some(ccpa_upstream),
+            ..self.broker_config(github_api)
+        };
+        CredentialBroker::new(config, identity, Arc::new(auth))
     }
 
     async fn bootstrap(&self, enroll: Option<&str>) -> Result<Option<RunnerIdentity>, String> {
@@ -2359,12 +2389,12 @@ async fn antigravity_ccpa_proxy_rotates_vault_tokens_mid_turn() {
 
     let rig = Rig::new().await;
     let identity = rig.enrolled().await;
-    let google = |token: &str, secs: i64, generation: i64| {
-        json!({"provider": "antigravity", "accessToken": token, "expiresAt": in_ms(secs), "generation": generation,
+    let google = |token: &str, secs: i64, generation: i64, slot: &str| {
+        json!({"provider": "antigravity", "accessToken": token, "expiresAt": in_ms(secs), "generation": generation, "slot": slot,
                "settings": {"client_id": "1071.apps.googleusercontent.com", "project_id": "proj",
                             "scopes": "https://www.googleapis.com/auth/cloud-platform"}})
     };
-    rig.grant("antigravity", 200, google("ya29.initial", 3600, 1));
+    rig.grant("antigravity", 200, google("ya29.initial", 3600, 1, "slot-a"));
 
     let seen_auth = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let seen_auth_clone = seen_auth.clone();
@@ -2404,12 +2434,12 @@ async fn antigravity_ccpa_proxy_rotates_vault_tokens_mid_turn() {
         }
     });
 
-    let broker = rig.broker(identity, "http://127.0.0.1:9");
-    let mut request = run_request();
-    request.env.insert(
-        "AGY_ACP_CCPA_BASE_URL".into(),
+    let broker = rig.broker_with_ccpa_upstream(
+        identity,
+        "http://127.0.0.1:9",
         format!("http://{upstream_addr}"),
     );
+    let mut request = run_request();
     broker
         .prepare(HarnessId::Antigravity, &mut request)
         .await
@@ -2429,7 +2459,7 @@ async fn antigravity_ccpa_proxy_rotates_vault_tokens_mid_turn() {
         "expected loopback proxy URL, got {proxy_url}"
     );
 
-    rig.grant("antigravity", 200, google("ya29.rotated", 40 * 60, 2));
+    rig.grant("antigravity", 200, google("ya29.rotated", 40 * 60, 2, "slot-a"));
 
     let client = reqwest::Client::new();
     let resp = client
@@ -2448,18 +2478,26 @@ async fn antigravity_ccpa_proxy_rotates_vault_tokens_mid_turn() {
         *seen_auth.lock().unwrap(),
         vec!["Bearer ya29.initial", "Bearer ya29.rotated"]
     );
+    assert!(
+        rig.state
+            .lock()
+            .unwrap()
+            .grant_slots
+            .contains(&Some("slot-a".into())),
+        "forced refresh must include signed expected slot"
+    );
     assert_eq!(
         broker.credential(HarnessId::Antigravity).await.as_deref(),
-        Some("antigravity:2"),
+        Some("antigravity@slot-a:2"),
         "proxied Antigravity sessions must not append :expiring and trigger 10-minute respawns"
     );
 
-    // Preparing another run with a different upstream creates a separate proxy without
-    // shutting down the live proxy URL still used by the first session.
+    // Preparing another run with a trusted Google CCPA upstream creates a separate proxy
+    // without shutting down the live proxy URL still used by the first session.
     let mut second_request = run_request();
     second_request.env.insert(
         "AGY_ACP_CCPA_BASE_URL".into(),
-        "http://127.0.0.1:9".into(),
+        "https://cloudcode-pa.googleapis.com".into(),
     );
     broker
         .prepare(HarnessId::Antigravity, &mut second_request)
@@ -2482,6 +2520,134 @@ async fn antigravity_ccpa_proxy_rotates_vault_tokens_mid_turn() {
         .await
         .unwrap();
     assert_eq!(still_alive.status(), reqwest::StatusCode::OK);
+
+    // Disallowed request-scoped upstream overrides must be rejected before creating a
+    // credential-bearing proxy or disclosing Vault bearer tokens.
+    for disallowed in [
+        "https://evil.example",
+        "http://127.0.0.1:9",
+        "https://cloudcode-pa.googleapis.com@evil.example",
+    ] {
+        let mut bad_req = run_request();
+        bad_req
+            .env
+            .insert("AGY_ACP_CCPA_BASE_URL".into(), disallowed.into());
+        let err = broker
+            .prepare(HarnessId::Antigravity, &mut bad_req)
+            .await
+            .expect_err("disallowed request-scoped CCPA upstream must be rejected");
+        assert!(
+            err.contains("Disallowed Antigravity CCPA upstream"),
+            "unexpected error for {disallowed}: {err}"
+        );
+    }
+
+    broker.shutdown();
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn antigravity_forced_refresh_slot_mismatch_preserves_active_slot_and_rejects_stale_proxy() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    let google = |token: &str, secs: i64, generation: i64, slot: &str| {
+        json!({"provider": "antigravity", "accessToken": token, "expiresAt": in_ms(secs), "generation": generation, "slot": slot,
+               "settings": {"client_id": "1071.apps.googleusercontent.com", "project_id": "proj",
+                            "scopes": "https://www.googleapis.com/auth/cloud-platform"}})
+    };
+    rig.grant("antigravity", 200, google("ya29.slot-a-expired", 3600, 1, "slot-a"));
+
+    let seen_auth = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_clone = seen_auth.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = seen_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]);
+                let auth = text
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                seen.lock().unwrap().push(auth.clone());
+                let (status_line, body) = if auth == "Bearer ya29.slot-b-ok" {
+                    ("200 OK", "data: {\"slot\":\"b\"}\n\n")
+                } else {
+                    ("401 Unauthorized", "{\"error\":\"expired\"}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    let broker = rig.broker_with_ccpa_upstream(
+        identity,
+        "http://127.0.0.1:9",
+        format!("http://{upstream_addr}"),
+    );
+    let mut req_a = run_request();
+    broker
+        .prepare(HarnessId::Antigravity, &mut req_a)
+        .await
+        .unwrap();
+    let proxy_a = req_a.env.get("AGY_ACP_CCPA_BASE_URL").unwrap().clone();
+
+    // Active account switches to slot-b on Vault while proxy_a still has slot-a cached.
+    rig.grant("antigravity", 200, google("ya29.slot-b-ok", 3600, 2, "slot-b"));
+
+    // Proxy A hits upstream with ya29.slot-a-expired -> upstream returns 401 -> Proxy A sends
+    // forced refresh bound to slot-a -> Vault rejects with 409 slot_mismatch -> Proxy A returns 401
+    // and never forwards with slot-b's token.
+    let client = reqwest::Client::new();
+    let resp_a = client
+        .post(format!("{proxy_a}/v1internal:generateContent"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(*seen_auth.lock().unwrap(), vec!["Bearer ya29.slot-a-expired"]);
+    assert!(
+        rig.state
+            .lock()
+            .unwrap()
+            .grant_slots
+            .contains(&Some("slot-a".into())),
+        "forced refresh must bind expected slot-a"
+    );
+
+    // Preparing a new run must now cleanly fetch slot-b (slot_mismatch did NOT cache Missing).
+    let mut req_b = run_request();
+    broker
+        .prepare(HarnessId::Antigravity, &mut req_b)
+        .await
+        .unwrap();
+    let proxy_b = req_b.env.get("AGY_ACP_CCPA_BASE_URL").unwrap().clone();
+    let resp_b = client
+        .post(format!("{proxy_b}/v1internal:generateContent"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), reqwest::StatusCode::OK);
+    assert_eq!(resp_b.text().await.unwrap(), "data: {\"slot\":\"b\"}\n\n");
 
     broker.shutdown();
     upstream_task.abort();

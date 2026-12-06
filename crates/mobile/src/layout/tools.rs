@@ -267,13 +267,23 @@ fn diff_block(ctx: &mut Ctx, st: &Styles, diff: &zeron_proto::ToolDiff) -> Optio
             }
         }
     }
-    if raw.is_empty() {
+    if raw.is_empty() && !diff.truncated {
         return None;
     }
     let total = raw.iter().filter(|r| r.0 != DiffKind::Hunk).count();
-    let mut notice = if diff.old_text.is_none() { Some("New file".to_owned()) } else { None };
+    let mut notice = if diff.truncated {
+        Some("Diff truncated — later edits omitted".to_owned())
+    } else if diff.old_text.is_none() {
+        Some("New file".to_owned())
+    } else {
+        None
+    };
     if total > DIFF_MAX_LINES {
-        notice = Some(format!("Diff truncated — showing first {DIFF_MAX_LINES} of {total} lines"));
+        notice = Some(if diff.truncated {
+            format!("Diff truncated — showing first {DIFF_MAX_LINES} lines of excerpt")
+        } else {
+            format!("Diff truncated — showing first {DIFF_MAX_LINES} of {total} lines")
+        });
         let mut kept = 0;
         raw.retain(|r| {
             if r.0 != DiffKind::Hunk {

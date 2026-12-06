@@ -130,7 +130,22 @@ pub fn diff_value(diff: &Json) -> Option<Value> {
         .and_then(|n| usize::try_from(n).ok())
         .filter(|&n| n >= 1)
         .unwrap_or(1);
-    let (mut lines, added, removed) = diff_lines(old, new, base);
+    let truncated = diff["truncated"].as_bool() == Some(true);
+    let (mut lines, mut added, mut removed) = diff_lines(old, new, base);
+    if let Some(a) = diff["totalAdditions"].as_u64().and_then(|n| usize::try_from(n).ok()) {
+        added = a;
+    }
+    if let Some(d) = diff["totalDeletions"].as_u64().and_then(|n| usize::try_from(n).ok()) {
+        removed = d;
+    }
+    if truncated {
+        lines.push(Line {
+            kind: "hunk",
+            old: None,
+            new: None,
+            text: "… diff truncated — later edits omitted".to_owned(),
+        });
+    }
     if lines.is_empty() {
         return None;
     }
@@ -425,6 +440,31 @@ mod tests {
         assert_eq!(names, vec!["output", "output_ref", "output_bytes", "diff_ref", "stats"]);
         let old = json!({ "diff": { "path": "a.txt", "oldText": "a\n", "newText": "b\n" } });
         assert_eq!(tool_fields(&old).into_iter().map(|(k, _)| k).collect::<Vec<_>>(), vec!["diff"]);
+    }
+
+    #[test]
+    fn truncated_diff_preserves_full_totals_and_surfaces_truncation_notice() {
+        let diff = diff_value(&json!({
+            "path": "src/big.rs",
+            "oldText": "let a = 1;\n",
+            "newText": "let a = 2;\n",
+            "startLine": 10,
+            "truncated": true,
+            "totalAdditions": 5,
+            "totalDeletions": 3,
+        }))
+        .expect("truncated diff renders");
+        assert_eq!(diff.field("added"), Some(&Value::Num(5.0)));
+        assert_eq!(diff.field("removed"), Some(&Value::Num(3.0)));
+        let Some(Value::List(lines)) = diff.field("lines") else {
+            panic!("expected lines list");
+        };
+        let last = lines.last().expect("truncation notice line");
+        assert_eq!(last.field("kind"), Some(&Value::from("hunk")));
+        assert!(
+            matches!(last.field("text"), Some(Value::Str(s)) if s.contains("truncated")),
+            "expected truncation notice in last line, got {last:?}"
+        );
     }
 
     #[test]

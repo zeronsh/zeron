@@ -483,7 +483,8 @@ export class VaultAccount extends DurableObject<Env> {
     parentId?: string,
     repo?: string,
     inheritFrom?: string,
-    forceRefresh?: boolean
+    forceRefresh?: boolean,
+    expectedSlot?: string
   ): Promise<VaultResult<Grant>> {
     const owner = this.claim(userId, provider);
     if (owner) return Promise.resolve(owner);
@@ -502,7 +503,10 @@ export class VaultAccount extends DurableObject<Env> {
       if (!active) {
         return fail("not_found", this.rows().length > 0 ? `no ${provider} account is active` : `no ${provider} credential`);
       }
-      const usable = await this.usableMaterial(active.slot, allowed, Boolean(forceRefresh));
+      if (expectedSlot !== undefined && active.slot !== expectedSlot) {
+        return fail("slot_mismatch", `active ${provider} account changed`);
+      }
+      const usable = await this.usableMaterial(active.slot, allowed, Boolean(forceRefresh), expectedSlot !== undefined);
       if (!usable.ok) return usable;
       return ok(this.toGrant(usable.value.generation, usable.value.material, active.slot));
     });
@@ -1182,12 +1186,16 @@ export class VaultAccount extends DurableObject<Env> {
   private async usableMaterial(
     slot: string,
     authorize: (row: AccountRow) => VaultFailure | undefined,
-    forceRefresh = false
+    forceRefresh = false,
+    requireActive = false
   ): Promise<VaultResult<{ readonly generation: number; readonly material: GrantMaterial }>> {
     const adapter = this.adapter();
     const { provider } = this;
     let refreshed = false;
     for (let pass = 0; pass < 4; pass++) {
+      if (requireActive && this.getMeta("active") !== slot) {
+        return fail("slot_mismatch", `active ${provider} account changed`);
+      }
       const row = this.row(slot);
       if (!row) return fail("not_found", `no such ${provider} account`);
       if (row.status !== "connected") return fail("needs_reconnect", `${provider} must be reconnected`);
@@ -1198,6 +1206,9 @@ export class VaultAccount extends DurableObject<Env> {
         return fail("needs_reconnect", `${provider} credential expired; reconnect it`);
       }
       const secret = await this.open(row);
+      if (requireActive && this.getMeta("active") !== slot) {
+        return fail("slot_mismatch", `active ${provider} account changed`);
+      }
       const latest = this.row(slot);
       if (!latest) return fail("not_found", `no such ${provider} account`);
       if (latest.status !== "connected") return fail("needs_reconnect", `${provider} must be reconnected`);
@@ -1222,6 +1233,9 @@ export class VaultAccount extends DurableObject<Env> {
         continue;
       }
       if (done.kind === "reconnect") return fail("needs_reconnect", `${provider} refresh was rejected: ${done.reason}`);
+      if (requireActive && this.getMeta("active") !== slot) {
+        return fail("slot_mismatch", `active ${provider} account changed`);
+      }
       const afterRefresh = this.row(slot);
       if (!afterRefresh) return fail("not_found", `no such ${provider} account`);
       if (afterRefresh.status !== "connected") return fail("needs_reconnect", `${provider} must be reconnected`);
