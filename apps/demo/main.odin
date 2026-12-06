@@ -9,7 +9,7 @@ import "core:net"
 import "core:os"
 import "core:strconv"
 import "core:strings"
-import "core:sync"
+import "libs:odinlibs/async"
 import "libs:odinlibs/http"
 import "libs:rivet"
 
@@ -114,7 +114,7 @@ counter_fragment :: proc(name: string) -> string {
 
 Relay :: struct {
 	stream: ^http.Stream,
-	mutex:  sync.Mutex,
+	mutex:  async.Mutex, // held across a send, which may suspend: the task's lock, not the thread's
 	events: int,
 }
 
@@ -133,26 +133,26 @@ stream_counter :: proc(name: string, response: ^http.Response) {
 	defer rivet.dispose(conn)
 	rivet.on(conn, counter.count_changed, relay_count, &relay)
 
-	sync.mutex_lock(&relay.mutex)
+	async.mutex_lock(&relay.mutex)
 	seen := relay.events
-	sync.mutex_unlock(&relay.mutex)
+	async.mutex_unlock(&relay.mutex)
 	count, call_err := rivet.conn_call(conn, counter.get_count, {})
 	if call_err != nil {
 		log.errorf("counter %s: %s", name, rivet.error_string(call_err))
 		return
 	}
-	sync.mutex_lock(&relay.mutex)
+	async.mutex_lock(&relay.mutex)
 	if relay.events == seen {
 		http.send_event(stream, "count", fmt.tprint(count))
 	}
-	sync.mutex_unlock(&relay.mutex)
+	async.mutex_unlock(&relay.mutex)
 
 	http.stream_until_closed(stream)
 }
 
 relay_count :: proc(payload: counter.Count_Changed, relay: ^Relay) {
-	sync.mutex_lock(&relay.mutex)
-	defer sync.mutex_unlock(&relay.mutex)
+	async.mutex_lock(&relay.mutex)
+	defer async.mutex_unlock(&relay.mutex)
 	relay.events += 1
 	http.send_event(relay.stream, "count", fmt.tprint(payload.count))
 }
