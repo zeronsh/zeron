@@ -306,6 +306,7 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 	local here: string? = path
 	local listed: { [string]: boolean } = {}
 	local dirs: { Dir } = {}
+	local hidden_dirs: { Dir } = {}
 	local others: { Dir } = {}
 	local function list(ok: (any) -> (), fail: (any) -> ())
 		if not path then
@@ -319,6 +320,25 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 				fail(why)
 			end
 		end)
+	end
+	local function folder_item(d: Dir): Item
+		local child = join(here :: string, d.name)
+		return {
+			id = `dir:{child}`,
+			label = d.name,
+			section = locale.s("shell.add_project.folders"),
+			icon = if d.repo then "git-branch" else "folder",
+			verb = locale.s("shell.add_project.open"),
+			page = function(): Page
+				return folder_page(device, child, d.name, d.repo, home)
+			end,
+			alt = {
+				label = locale.s("shell.add_project.add_project"),
+				run = function()
+					M.add(device, child, d.repo)
+				end,
+			},
+		}
 	end
 	page.load = function(done: ({ Item }) -> ())
 		list(function(listing: any)
@@ -351,25 +371,15 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 				end
 				if e.is_dir and type(e.name) == "string" and string.sub(e.name, 1, 1) ~= "." and here then
 					local child = join(here :: string, e.name)
-					local repo = e.is_repo == true
+					local dir = { name = e.name, repo = e.is_repo == true }
 					listed[key_of(child)] = true
-					table.insert(dirs, { name = e.name, repo = repo })
-					table.insert(out, {
-						id = `dir:{child}`,
-						label = e.name,
-						section = locale.s("shell.add_project.folders"),
-						icon = if repo then "git-branch" else "folder",
-						verb = locale.s("shell.add_project.open"),
-						page = function(): Page
-							return folder_page(device, child, e.name, repo, home)
-						end,
-						alt = {
-							label = locale.s("shell.add_project.add_project"),
-							run = function()
-								M.add(device, child, repo)
-							end,
-						},
-					})
+					table.insert(dirs, dir)
+					table.insert(out, folder_item(dir))
+				elseif e.is_dir and type(e.name) == "string" and string.sub(e.name, 1, 1) == "." and e.name ~= "." and e.name ~= ".." then
+					table.insert(hidden_dirs, { name = e.name, repo = e.is_repo == true })
+					if here then
+						listed[key_of(join(here :: string, e.name))] = true
+					end
 				end
 			end
 			done(out)
@@ -401,10 +411,10 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 			return jump(device, q)
 		end
 		local typed = string.sub(q, 1, -2)
-		if typed == "" or string.find(typed, "[/\\]") then
+		if typed == "" or typed == "." or typed == ".." or string.find(typed, "[/\\]") then
 			return nil
 		end
-		local d = named(dirs, typed) or named(others, typed)
+		local d = named(dirs, typed) or named(hidden_dirs, typed) or named(others, typed)
 		if not d then
 			return nil
 		end
@@ -422,7 +432,7 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 				return nil
 			end
 		end
-		local d = completing(dirs, name)
+		local d = if string.sub(name, 1, 1) == "." then completing(hidden_dirs, name) else completing(dirs, name)
 		if not d then
 			return nil
 		end
@@ -528,6 +538,19 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 		end
 		return out
 	end
+	local function find_hidden(query: string): { Item }
+		local needle = string.lower(string.match(query, "^%s*(.-)%s*$") or query)
+		if string.sub(needle, 1, 1) ~= "." then
+			return {}
+		end
+		local out: { Item } = {}
+		for _, d in hidden_dirs do
+			if d.name ~= "." and d.name ~= ".." and string.find(string.lower(d.name), needle, 1, true) then
+				table.insert(out, folder_item(d))
+			end
+		end
+		return out
+	end
 	page.search = function(query: string): any
 		local repo = git_url(query)
 		if not repo then
@@ -535,10 +558,15 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 				asked += 1
 				return offer(go_to(device, query))
 			end
+			local hidden = find_hidden(query)
 			local github = from_github(query)
 			local found = if home then in_home(query) else nil
 			if not found then
-				return if #github > 0 then offer_all(github) else nil
+				local out = table.clone(hidden)
+				for _, g in github do
+					table.insert(out, g)
+				end
+				return if #out > 0 then offer_all(out) else nil
 			end
 			return {
 				after = function(_, ok: (any) -> ())
@@ -546,7 +574,10 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 						ok(github)
 					end
 					found:after(function(list: any)
-						local all = table.clone(list or {})
+						local all = table.clone(hidden)
+						for _, item in list or {} do
+							table.insert(all, item)
+						end
 						for _, g in github do
 							table.insert(all, g)
 						end

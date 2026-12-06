@@ -562,7 +562,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		end
 		local ask = on.search
 		local wanted = string.match(q, "^%s*(.-)%s*$") or ""
-		if not ask or (wanted ~= "" and #wanted < SEARCH_MIN) then
+		if not ask or (wanted ~= "" and #wanted < SEARCH_MIN and wanted ~= ".") then
 			searching:set(false)
 			if #found_far.items > 0 then
 				found("", {})

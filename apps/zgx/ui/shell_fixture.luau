@@ -555,6 +555,8 @@ projects_stub.folders = function(device: string, path: string?): any
 				{ name = "code", is_dir = true, is_repo = false },
 				{ name = "notes", is_dir = true, is_repo = true },
 				{ name = ".cache", is_dir = true, is_repo = false },
+				{ name = ".config", is_dir = true, is_repo = false },
+				{ name = ".dotfiles", is_dir = true, is_repo = true },
 				{ name = "todo.txt", is_dir = false, is_repo = false },
 			},
 		})
@@ -567,7 +569,7 @@ projects_stub.folders = function(device: string, path: string?): any
 		})
 	end
 	if at == "/work" then
-		return answer({ path = at, truncated = false, entries = { { name = "atlas", is_dir = true, is_repo = true } } })
+		return answer({ path = at, truncated = false, entries = { { name = "atlas", is_dir = true, is_repo = true }, { name = ".dotfiles", is_dir = true, is_repo = false } } })
 	end
 	return answer({ path = at, truncated = false, entries = { { name = "zephyr", is_dir = true, is_repo = true } } })
 end
@@ -583,11 +585,15 @@ projects_stub.search_home = function(device: string, query: string): any
 		return answer({ matches = {}, indexing = query ~= "" })
 	end
 	local home = HOMES[device]
+	local matches = {
+		{ path = `{home}/code/zephyr`, relative = "code/zephyr", is_repo = true },
+		{ path = `{home}/code`, relative = "code", is_repo = false },
+	}
+	if string.sub(query, 1, 1) == "." then
+		table.insert(matches, { path = `{home}/.dotfiles`, relative = ".dotfiles", is_repo = true })
+	end
 	return answer({
-		matches = {
-			{ path = `{home}/code/zephyr`, relative = "code/zephyr", is_repo = true },
-			{ path = `{home}/code`, relative = "code", is_repo = false },
-		},
+		matches = matches,
 		indexing = false,
 	})
 end
