@@ -1,5 +1,6 @@
 import { createBlobStore, type BlobStore } from "./blobs";
 import { readCapped } from "./read-capped";
+import { isPurged, PURGE_PATH, purgedResponse, wipeRoom } from "./room-purge";
 import {
   appendRow,
   CHECKPOINT_BLOB,
@@ -104,7 +105,19 @@ export class ChatRoom implements DurableObject {
     if (!userId) return json({ error: "unauthenticated" }, 401);
 
     const sql = this.ctx.storage.sql;
+    if (isPurged(sql)) return url.pathname === PURGE_PATH ? json({ ok: true }) : purgedResponse();
     const owner = getMeta(sql, "owner");
+
+    if (url.pathname === PURGE_PATH && request.method === "POST") {
+      if (owner && owner !== userId) return json({ error: "forbidden" }, 403);
+      const prefix = `backup/chat2/${this.ctx.id.toString()}`;
+      await this.env.BLOBS.delete([`${prefix}/latest.json`, `${prefix}/checkpoint.bin`]);
+      await wipeRoom(this.ctx);
+      this.relayQueueReady = false;
+      this.unflushedOutcomes.clear();
+      this.flushAt = undefined;
+      return json({ ok: true });
+    }
 
     if (url.pathname === "/ws") {
       if (!owner) setMeta(sql, "owner", userId);
@@ -370,6 +383,10 @@ export class ChatRoom implements DurableObject {
   }
 
   async webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): Promise<void> {
+    if (isPurged(this.ctx.storage.sql)) {
+      ws.close(4410, "account deleted");
+      return;
+    }
     if (typeof message === "string") {
       ws.close(1003, "binary frames only");
       return;
@@ -1024,6 +1041,7 @@ export class ChatRoom implements DurableObject {
   }
 
   async alarm(): Promise<void> {
+    if (isPurged(this.ctx.storage.sql)) return;
     try {
       this.flushBookkeeping();
       const wake = pendingChatWake(this.ctx.storage.sql);

@@ -1,4 +1,5 @@
 import type { VaultRpc } from "../vault/src/api";
+import type { AccountPurgeParams } from "./account-purge";
 import type { CloudAccount, LifecycleParams, ProvisionParams } from "./cloud/cloud-account";
 import type { CloudIndex } from "./cloud/cloud-index";
 
@@ -34,6 +35,7 @@ export interface Env {
   CLOUD_WAKE?: Workflow<LifecycleParams>;
   CLOUD_SLEEP?: Workflow<LifecycleParams>;
   CLOUD_DELETE?: Workflow<LifecycleParams>;
+  ACCOUNT_PURGE?: Workflow<AccountPurgeParams>;
   VAULT?: VaultRpc;
   SANDBOX_PROVIDER?: string;
   CLOUD_TTL_SECONDS?: string;

@@ -1,5 +1,6 @@
 import { handleAdminAuthRoute } from "./admin-auth";
 import { handleAdminErrorsApi } from "./admin-errors";
+import { handleAdminUsersApi } from "./admin-users";
 import type { Env } from "./env";
 
 const ADMIN_HOSTS = new Set(["admin.zeron.sh", "admin-staging.zeron.sh", "admin.localhost"]);
@@ -70,13 +71,16 @@ export const handleAdminDashboard = async (
   const api = await handleAdminErrorsApi(request, env, url, nowMs);
   if (api) return api;
 
+  const users = await handleAdminUsersApi(request, env, url, nowMs);
+  if (users) return users;
+
   if ((request.method === "GET" || request.method === "HEAD") && url.pathname.startsWith("/admin/") && env.ASSETS) {
     const assetRes = await env.ASSETS.fetch(request);
     if (assetRes.status !== 404) return assetRes;
   }
 
   if (
-    (url.pathname === "/" || url.pathname === "/errors" || url.pathname === "/admin") &&
+    (url.pathname === "/" || url.pathname === "/errors" || url.pathname === "/users" || url.pathname === "/admin") &&
     (request.method === "GET" || request.method === "HEAD")
   ) {
     return serveDashboardHtml(env, url);

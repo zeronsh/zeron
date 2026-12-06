@@ -1,5 +1,8 @@
 import type {
+  AccountDeletion,
   AuthMeResponse,
+  DeleteUserResponse,
+  UserLookupResponse,
   ErrorIssue,
   IssueDetailResponse,
   IssueFilters,
@@ -148,3 +151,24 @@ export async function deleteIssue(issueId: string): Promise<void> {
     throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`);
   }
 }
+
+async function adminCall<T>(path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<T> {
+  const res = await requestJson<T & { error?: string; message?: string }>(path, { ...init, signal });
+  if (res.status >= 400) {
+    const data = res.data as { error?: string; message?: string } | null;
+    throw new ApiError(res.status, data?.error ?? `http_${res.status}`, data?.message);
+  }
+  return res.data as T;
+}
+
+export const lookupUser = (query: string, signal?: AbortSignal): Promise<UserLookupResponse> =>
+  adminCall(`/api/users/lookup?q=${encodeURIComponent(query.trim())}`, {}, signal);
+
+export const deleteUserAccount = (userId: string, confirm: string): Promise<DeleteUserResponse> =>
+  adminCall(`/api/users/${encodeURIComponent(userId)}/delete`, {
+    method: "POST",
+    body: JSON.stringify({ confirm }),
+  });
+
+export const fetchDeletions = (signal?: AbortSignal): Promise<{ deletions: AccountDeletion[] }> =>
+  adminCall("/api/users/deletions?limit=50", {}, signal);

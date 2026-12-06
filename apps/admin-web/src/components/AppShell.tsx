@@ -18,6 +18,7 @@ import {
   LogOutIcon,
   PanelLeftIcon,
   SearchIcon,
+  UserXIcon,
   ZeronMark,
 } from "../icons";
 import { ADMIN_NAV_GROUPS, type AdminPageId } from "../nav";
@@ -61,6 +62,8 @@ function PageIcon(props: { id: AdminPageId }) {
   switch (props.id) {
     case "errors":
       return <AlertCircleIcon size={15} />;
+    case "users":
+      return <UserXIcon size={15} />;
   }
 }
 

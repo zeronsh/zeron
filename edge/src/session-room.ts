@@ -23,6 +23,7 @@ import {
 import { createBlobStore, getJsonBlob, putJsonBlob, type BlobStore } from "./blobs";
 import { appendUpdateRow, ensureUpdateLog, readUpdateRows } from "./update-log";
 import { AUTH_USER_HEADER, ROOM_KIND_HEADER, type Env } from "./env";
+import { isPurged, PURGE_PATH, purgedResponse, wipeRoom } from "./room-purge";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const RETAIN_MS = RETAIN_DAYS * DAY_MS;
@@ -109,6 +110,18 @@ export class SessionRoom implements DurableObject {
     const userId = request.headers.get(AUTH_USER_HEADER);
     if (!userId) return new Response("unauthenticated", { status: 401 });
     const workspace = request.headers.get(ROOM_KIND_HEADER) === "workspace";
+    if (isPurged(this.ctx.storage.sql)) return url.pathname === PURGE_PATH ? json({ ok: true }) : purgedResponse();
+
+    if (url.pathname === PURGE_PATH && request.method === "POST") {
+      const owner = this.getMeta("owner");
+      if (!workspace && owner && owner !== userId) return json({ error: "forbidden" }, 403);
+      const chatId = this.getMeta("chatId");
+      if (chatId) await this.env.BLOBS.delete(`backup/${chatId}/latest.loro`);
+      await wipeRoom(this.ctx);
+      this.doc?.free();
+      this.doc = undefined;
+      return json({ ok: true });
+    }
 
     if (url.pathname === "/ws") {
       const chatId = url.searchParams.get("chatId") ?? "";
@@ -258,6 +271,10 @@ export class SessionRoom implements DurableObject {
   }
 
   async webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): Promise<void> {
+    if (isPurged(this.ctx.storage.sql)) {
+      ws.close(4410, "account deleted");
+      return;
+    }
     if (typeof message === "string") return;
     let decoded: ProtocolMessage;
     try {
@@ -313,8 +330,9 @@ export class SessionRoom implements DurableObject {
   }
 
   async webSocketClose(ws: WebSocket): Promise<void> {
-    this.logSocketEnd(ws, "closed");
     this.fragments.delete(ws);
+    if (isPurged(this.ctx.storage.sql)) return;
+    this.logSocketEnd(ws, "closed");
     try {
       await this.flush();
     } catch (e) {
@@ -324,8 +342,9 @@ export class SessionRoom implements DurableObject {
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
-    this.logSocketEnd(ws, "errored");
     this.fragments.delete(ws);
+    if (isPurged(this.ctx.storage.sql)) return;
+    this.logSocketEnd(ws, "errored");
     try {
       await this.flush();
     } catch (e) {
@@ -849,6 +868,7 @@ export class SessionRoom implements DurableObject {
   }
 
   async alarm(): Promise<void> {
+    if (isPurged(this.ctx.storage.sql)) return;
     await this.flush();
     if (this.getMeta("backupDirty") !== "1") return;
     const doc = await this.ensureDoc();

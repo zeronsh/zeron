@@ -204,6 +204,16 @@ export function TerminalIcon(props: IconProps) {
   );
 }
 
+export function UserXIcon(props: IconProps) {
+  return (
+    <Svg size={props.size} class={props.class}>
+      <circle cx="6.5" cy="5.25" r="2.5" />
+      <path d="M2 13.25c0-2.35 2-4 4.5-4 1.1 0 2.1.3 2.85.85" />
+      <path d="M11 10l3 3M14 10l-3 3" />
+    </Svg>
+  );
+}
+
 export function AlertCircleIcon(props: IconProps) {
   return (
     <Svg size={props.size} class={props.class}>

@@ -29,6 +29,7 @@ import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { copyText, formatCount } from "./format";
 import { ADMIN_NAV_GROUPS, resolveAdminPage, type AdminPageId } from "./nav";
 import { ErrorsPage } from "./pages/ErrorsPage";
+import { UsersPage } from "./pages/UsersPage";
 import type {
   AuthMeResponse,
   ErrorIssue,
@@ -584,6 +585,15 @@ export function App() {
                     </Show>
                   }
                 >
+                  <Show
+                    when={activePage() === "errors"}
+                    fallback={
+                      <UsersPage
+                        onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                        onNotify={notify}
+                      />
+                    }
+                  >
                   <ErrorsPage
                     stats={stats()}
                     issues={issues()}
@@ -623,6 +633,7 @@ export function App() {
                     onOpenShortcuts={() => setShortcutsOpen(true)}
                     onNotify={notify}
                   />
+                  </Show>
                 </AppShell>
 
                 <CommandPalette
