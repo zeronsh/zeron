@@ -754,9 +754,12 @@ impl CredentialBroker {
                 None if self.codex_native_login() => {}
                 None => return Err(CODEX_NOT_SIGNED_IN.into()),
             },
-            HarnessId::ClaudeCode => match self.prepare_claude().await {
-                Some(key) => {
-                    request.env.insert("ANTHROPIC_API_KEY".into(), key);
+            HarnessId::ClaudeCode => match self.prepare_claude_grant().await {
+                Some(grant) => {
+                    if let Some(url) = grant.settings.get("baseUrl") {
+                        request.env.insert("ANTHROPIC_BASE_URL".into(), url.clone());
+                    }
+                    request.env.insert("ANTHROPIC_API_KEY".into(), grant.access_token);
                 }
                 None if self.claude_has_login() => {}
                 None => return Err(CLAUDE_NOT_SIGNED_IN.into()),
@@ -872,6 +875,12 @@ impl CredentialBroker {
         for credential in credentials {
             match outcomes.get(&credential.vault) {
                 Some(GrantOutcome::Granted(grant)) => {
+                    if credential.vault == VaultProvider::AnthropicKey && grant.settings.contains_key("baseUrl") {
+                        if credential.delivery == CloudDelivery::File {
+                            plan.cleared_files.push(credential.vault);
+                        }
+                        continue;
+                    }
                     if filled.contains(credential.group) {
                         continue;
                     }
@@ -1061,6 +1070,10 @@ impl CredentialBroker {
     }
 
     pub async fn prepare_claude(&self) -> Option<String> {
+        self.prepare_claude_grant().await.map(|grant| grant.access_token)
+    }
+
+    async fn prepare_claude_grant(&self) -> Option<Grant> {
         match self.grant_for_run(VaultProvider::Claude).await {
             GrantOutcome::Granted(grant) => {
                 if self.write_claude_credentials(&grant).await {
@@ -1074,7 +1087,7 @@ impl CredentialBroker {
             return None;
         }
         match self.grant_for_run(VaultProvider::AnthropicKey).await {
-            GrantOutcome::Granted(grant) => Some(grant.access_token),
+            GrantOutcome::Granted(grant) => Some(grant),
             _ => None,
         }
     }

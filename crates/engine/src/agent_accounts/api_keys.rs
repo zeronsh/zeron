@@ -156,7 +156,7 @@ fn looks_like_a_key(text: &str) -> bool {
 
 pub(super) fn key_entry_secret(harness: HarnessId, entry: &serde_json::Value) -> Option<String> {
     let kind = match harness {
-        HarnessId::Pi => "api_key",
+        HarnessId::Pi | HarnessId::ClaudeCode => "api_key",
         HarnessId::Opencode => "api",
         _ => return None,
     };
@@ -173,7 +173,11 @@ pub(super) fn key_detected(
     let key = key_entry_secret(harness, entry)?;
     let provider = zeron_proto::providers::account_group_label(harness, store_key);
     let plain = valid_key(&key).then_some(key.as_str());
-    let digest = crate::repos::hex(&Sha256::digest(key.as_bytes()))[..16].to_string();
+    let identity = match str_field(entry, "baseUrl") {
+        Some(url) => format!("{url}\0{key}"),
+        None => key.clone(),
+    };
+    let digest = crate::repos::hex(&Sha256::digest(identity.as_bytes()))[..16].to_string();
     let mut profile = SlotProfile {
         email: String::new(),
         display_name: None,
@@ -222,8 +226,14 @@ impl AgentAccounts {
         key: &str,
         name: Option<&str>,
     ) -> Result<AgentAccountsSnapshot, EngineError> {
+        self.add_key_at(harness, provider, key, name, None).await
+    }
+
+    pub async fn add_key_at(
+        &self, harness: HarnessId, provider: &str, key: &str, name: Option<&str>, base_url: Option<&str>,
+    ) -> Result<AgentAccountsSnapshot, EngineError> {
         let added = self
-            .add_api_key_unpublished(harness, provider, key, name)
+            .add_api_key_unpublished(harness, provider, key, name, base_url)
             .await;
         self.published(added)
     }
@@ -234,7 +244,9 @@ impl AgentAccounts {
         provider: &str,
         key: &str,
         name: Option<&str>,
+        base_url: Option<&str>,
     ) -> Result<AgentAccountsSnapshot, EngineError> {
+        let base_url = crate::cloud_client::claude_base_url(harness == HarnessId::ClaudeCode, base_url)?;
         let key = key.trim();
         let Some(option) = api_key_option(harness, provider) else {
             return Err(EngineError::Other(format!(
@@ -242,7 +254,12 @@ impl AgentAccounts {
                 stores::cli_name(harness)
             )));
         };
-        if !valid_key(key) {
+        let valid = if base_url.is_some() {
+            (8..=512).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic())
+        } else {
+            valid_key(key)
+        };
+        if !valid {
             return Err(EngineError::Other(format!(
                 "That doesn't look like a {} API key — paste the whole key, nothing else.",
                 option.label
@@ -256,7 +273,23 @@ impl AgentAccounts {
                     .into(),
             ));
         }
-        self.check_api_key(provider, key).await?;
+        if base_url.is_none() {
+            self.check_api_key(provider, key).await?;
+        }
+        if harness == HarnessId::ClaudeCode {
+            let _ops = self.inner.ops.lock().await;
+            let mut entry = key_entry(harness, key);
+            if let Some(url) = base_url {
+                entry["baseUrl"] = serde_json::Value::String(url);
+            }
+            let mut detected = key_detected(harness, provider, &entry)
+                .ok_or_else(|| EngineError::Other("Could not save this Claude API key.".into()))?;
+            name_key_profile(&mut detected.profile, "Anthropic", Some(key), name.as_deref());
+            detected.identity_known = name.is_some();
+            self.snapshot_detected(harness, &detected)?;
+            self.set_claude_key(Some(&slot_id_for(harness, &detected.account_key)))?;
+            return self.list_locked(false).await;
+        }
         match harness {
             HarnessId::Hermes => {
                 self.add_hermes_key(provider, key, name.as_deref()).await?;

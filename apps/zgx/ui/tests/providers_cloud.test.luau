@@ -59,6 +59,7 @@ test("with Cloud on, Providers offers Cloud: its agents' accounts, no switch or 
 	app:frames(20)
 	expect(app:has('role:dialog "Add API key"')).to_be(true)
 	expect(app:has('role:textbox "Name (optional)"')).to_be(false)
+	app:type('role:dialog "Add API key" >> role:textbox "Base URL (optional)"', "https://gateway.example/claude")
 	app:type('role:dialog "Add API key" >> role:textbox "API key"', "sk-ant-test-123")
 	app:frames(5)
 	app:click('role:dialog "Add API key" >> role:button "Save"')

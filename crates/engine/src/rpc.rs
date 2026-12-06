@@ -499,8 +499,10 @@ struct AgentAccountParams {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AddAgentApiKeyParams {
+    base_url: Option<String>,
     harness: HarnessId,
     provider: String,
+    #[serde(alias = "endpointKey")]
     key: String,
     #[serde(default)]
     name: Option<String>,
@@ -5673,7 +5675,7 @@ impl RpcService for EngineRpc {
                 }
                 let snapshot = self
                     .agent_accounts
-                    .add_api_key(p.harness, &p.provider, &p.key, p.name.as_deref())
+                    .add_key_at(p.harness, &p.provider, &p.key, p.name.as_deref(), p.base_url.as_deref())
                     .await
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&snapshot)
