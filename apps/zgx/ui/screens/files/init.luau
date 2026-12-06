@@ -273,6 +273,7 @@ local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): 
 			offset = w.offset,
 			folds = w.folds,
 			filter = w.filter,
+			show_ignored = prefs.show_all_files,
 			revision = w.revision,
 			trash = false,
 			hooks = { tools = "files.tree.tools" },
