@@ -1,4 +1,4 @@
-export type AdminPageId = "errors";
+export type AdminPageId = "errors" | "users";
 
 export interface AdminNavItem {
   id: AdminPageId;
@@ -26,6 +26,18 @@ export const ADMIN_NAV_GROUPS: readonly AdminNavGroup[] = [
       },
     ],
   },
+  {
+    id: "accounts",
+    label: "Accounts",
+    items: [
+      {
+        id: "users",
+        label: "Users",
+        path: "/users",
+        keywords: ["delete user", "account deletion", "privacy", "gdpr", "erase"],
+      },
+    ],
+  },
 ];
 
 export function resolveAdminPage(pathname: string): AdminPageId {
@@ -33,5 +45,6 @@ export function resolveAdminPage(pathname: string): AdminPageId {
   if (clean === "/" || clean === "/errors" || clean === "/admin") {
     return "errors";
   }
+  if (clean === "/users") return "users";
   return "errors";
 }

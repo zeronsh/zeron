@@ -14,6 +14,7 @@ declare module "cloudflare:test" {
     CLOUD_WAKE: Workflow;
     CLOUD_SLEEP: Workflow;
     CLOUD_DELETE: Workflow;
+    ACCOUNT_PURGE: Workflow;
     VAULT: { calls(): Promise<{ method: string; args: unknown[] }[]> };
     BLOBS: R2Bucket;
     RELEASES: R2Bucket;
