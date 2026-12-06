@@ -596,18 +596,14 @@ struct Inner {
     snapshots: tokio::sync::watch::Sender<Option<AgentAccountsSnapshot>>,
     pins: Mutex<pins::PinState>,
     pin_hook: Mutex<Option<PinHook>>,
+    #[cfg(test)]
+    antigravity_forget_before_lock_hook: Mutex<Option<AntigravityForgetTestHook>>,
+    #[cfg(test)]
+    antigravity_forget_after_live_delete_hook: Mutex<Option<AntigravityForgetTestHook>>,
 }
 
 #[cfg(test)]
 type AntigravityForgetTestHook = Box<dyn FnOnce() + Send>;
-
-#[cfg(test)]
-static ANTIGRAVITY_FORGET_BEFORE_LOCK_HOOK: Mutex<Option<AntigravityForgetTestHook>> =
-    Mutex::new(None);
-
-#[cfg(test)]
-static ANTIGRAVITY_FORGET_AFTER_LIVE_DELETE_HOOK: Mutex<Option<AntigravityForgetTestHook>> =
-    Mutex::new(None);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -691,6 +687,10 @@ impl AgentAccounts {
                 snapshots: tokio::sync::watch::channel(None).0,
                 pins: Mutex::new(pins),
                 pin_hook: Mutex::new(None),
+                #[cfg(test)]
+                antigravity_forget_before_lock_hook: Mutex::new(None),
+                #[cfg(test)]
+                antigravity_forget_after_live_delete_hook: Mutex::new(None),
             }),
         }
     }
@@ -3324,6 +3324,11 @@ impl AgentAccounts {
             disarmed: false,
         };
         let cancelled_for_worker = Arc::clone(&cancelled);
+        #[cfg(test)]
+        let before_lock_hook = lock(&self.inner.antigravity_forget_before_lock_hook).take();
+        #[cfg(test)]
+        let after_live_delete_hook =
+            lock(&self.inner.antigravity_forget_after_live_delete_hook).take();
         let (ops, result) = tokio::task::spawn_blocking(move || {
             let result = (|| -> Result<(), EngineError> {
                 if cancelled_for_worker.load(Ordering::SeqCst) {
@@ -3332,7 +3337,7 @@ impl AgentAccounts {
                     ));
                 }
                 #[cfg(test)]
-                if let Some(hook) = lock(&ANTIGRAVITY_FORGET_BEFORE_LOCK_HOOK).take() {
+                if let Some(hook) = before_lock_hook {
                     hook();
                 }
                 zeron_harness::acp::with_antigravity_token_lock(
@@ -3368,8 +3373,7 @@ impl AgentAccounts {
                             remove_if_exists(&legacy_file)?;
                         }
                         #[cfg(test)]
-                        if let Some(hook) = lock(&ANTIGRAVITY_FORGET_AFTER_LIVE_DELETE_HOOK).take()
-                        {
+                        if let Some(hook) = after_live_delete_hook {
                             hook();
                         }
                         if let Some(slot_file) = slot_file.as_deref() {
@@ -4412,16 +4416,7 @@ fn antigravity_token_expiry(blob: &serde_json::Value) -> Option<DateTime<Utc>> {
         .get("token")
         .and_then(|t| str_field(t, "expiry"))
         .or_else(|| str_field(blob, "expiry"))?;
-    if let Ok(dt) = DateTime::parse_from_rfc3339(&raw) {
-        return Some(dt.with_timezone(&Utc));
-    }
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&raw, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Some(naive.and_utc());
-    }
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&raw, "%Y-%m-%dT%H:%M:%S") {
-        return Some(naive.and_utc());
-    }
-    None
+    zeron_harness::acp::parse_antigravity_expiry(&raw)
 }
 
 fn is_unified_antigravity_token(blob: &serde_json::Value) -> bool {
@@ -6720,18 +6715,6 @@ sys.exit(0)
 
     #[tokio::test]
     async fn antigravity_forget_cancellation_is_atomic_before_and_after_commit() {
-        static HOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let _hook_lock = HOOK_TEST_LOCK.lock().await;
-
-        struct HookCleanupGuard;
-        impl Drop for HookCleanupGuard {
-            fn drop(&mut self) {
-                *lock(&ANTIGRAVITY_FORGET_BEFORE_LOCK_HOOK) = None;
-                *lock(&ANTIGRAVITY_FORGET_AFTER_LIVE_DELETE_HOOK) = None;
-            }
-        }
-        let _cleanup = HookCleanupGuard;
-
         let dir = tempfile::tempdir().unwrap();
         let gemini_home = dir.path().join("gemini");
         let mut config = AgentAccountsConfig::isolated(&dir.path().join("root"));
@@ -6787,7 +6770,7 @@ sys.exit(0)
         locked_rx.recv().unwrap();
 
         let (before_lock_tx, before_lock_rx) = tokio::sync::oneshot::channel();
-        *lock(&ANTIGRAVITY_FORGET_BEFORE_LOCK_HOOK) = Some(Box::new(move || {
+        *lock(&accounts.inner.antigravity_forget_before_lock_hook) = Some(Box::new(move || {
             let _ = before_lock_tx.send(());
         }));
         {
@@ -6827,10 +6810,11 @@ sys.exit(0)
         // finish deleting the saved slot too so forget cannot leave a split state.
         let (after_live_tx, after_live_rx) = tokio::sync::oneshot::channel();
         let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
-        *lock(&ANTIGRAVITY_FORGET_AFTER_LIVE_DELETE_HOOK) = Some(Box::new(move || {
-            let _ = after_live_tx.send(());
-            proceed_rx.recv().unwrap();
-        }));
+        *lock(&accounts.inner.antigravity_forget_after_live_delete_hook) =
+            Some(Box::new(move || {
+                let _ = after_live_tx.send(());
+                proceed_rx.recv().unwrap();
+            }));
         {
             let forget_fut = accounts.forget(HarnessId::Antigravity, &id_a);
             tokio::pin!(forget_fut);

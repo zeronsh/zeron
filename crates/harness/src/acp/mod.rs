@@ -1305,7 +1305,7 @@ fn json_has_valid_access_token(value: &Value, pointer: &str) -> bool {
         .is_some_and(|s| !s.is_empty() && s != "expired")
 }
 
-fn parse_antigravity_expiry(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+pub fn parse_antigravity_expiry(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
         return Some(dt.with_timezone(&chrono::Utc));
     }
