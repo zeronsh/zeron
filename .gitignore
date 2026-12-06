@@ -1,22 +1,13 @@
-/target
-**/*.rs.bk
-# Local-only scratch space — holds signing/notary credentials, never commit.
-/ignore/
-*.pdb
-.DS_Store
+# Dependencies and build output
+node_modules
+.opm/
+target/
+.alchemy/
+
+# Local settings and secrets
 .env
 .env.local
-node_modules
-.wrangler
-build/
-edge/dist/
-# the card pages' static files, copied in by `npm -C edge run card-assets`
-edge/public/
-.agents
+/ignore/
+.DS_Store
 .claude
 CLAUDE.md
-/scripts/**/__pycache__/
-.dev.vars
-.dev.vars.*
-
-.alchemy/
