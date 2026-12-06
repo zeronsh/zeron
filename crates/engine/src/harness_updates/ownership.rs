@@ -14,6 +14,24 @@ pub(super) fn npm_package(harness: HarnessId, installed: Option<&str>) -> Option
     }
 }
 
+pub(super) fn installed_npm_package(
+    harness: HarnessId,
+    installed: Option<&str>,
+    launcher: &Path,
+) -> Option<&'static str> {
+    if harness != HarnessId::Droid {
+        return npm_package(harness, installed);
+    }
+    let resolved = real_target(launcher);
+    let path = slash(&resolved).to_ascii_lowercase();
+    let mut packages = ["droid", "@factory/cli"].into_iter().filter(|package| {
+        path.contains(&format!("/node_modules/{package}/"))
+            || volta_home(launcher, &resolved, package).is_some()
+    });
+    let package = packages.next()?;
+    packages.next().is_none().then_some(package)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PackageOwner {
     Npm {

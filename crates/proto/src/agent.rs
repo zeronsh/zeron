@@ -64,6 +64,7 @@ pub enum HarnessId {
     Opencode,
     Antigravity,
     Muse,
+    Droid,
     Mock,
     Registry(RegistryAgent),
 }
@@ -92,6 +93,7 @@ impl<'de> Deserialize<'de> for HarnessId {
                     "opencode",
                     "antigravity",
                     "muse",
+                    "droid",
                     "mock",
                     "acp.<registry id>",
                 ],
@@ -101,7 +103,7 @@ impl<'de> Deserialize<'de> for HarnessId {
 }
 
 impl HarnessId {
-    pub const ALL: [HarnessId; 12] = [
+    pub const ALL: [HarnessId; 13] = [
         HarnessId::ClaudeCode,
         HarnessId::Codex,
         HarnessId::Cursor,
@@ -113,6 +115,7 @@ impl HarnessId {
         HarnessId::Opencode,
         HarnessId::Antigravity,
         HarnessId::Muse,
+        HarnessId::Droid,
         HarnessId::Mock,
     ];
 
@@ -129,6 +132,7 @@ impl HarnessId {
             HarnessId::Opencode => "opencode",
             HarnessId::Antigravity => "antigravity",
             HarnessId::Muse => "muse",
+            HarnessId::Droid => "droid",
             HarnessId::Mock => "mock",
             HarnessId::Registry(agent) => agent.slug(),
         }
@@ -513,7 +517,13 @@ pub struct RunRequest {
 
 impl RunRequest {
     pub fn effective_access(&self) -> AccessMode {
-        if self.auto_approve {
+        self.effective_access_for(self.harness)
+    }
+
+    pub fn effective_access_for(&self, harness: Option<HarnessId>) -> AccessMode {
+        if harness == Some(HarnessId::Droid) && self.access == AccessMode::Auto {
+            AccessMode::Supervised
+        } else if self.auto_approve {
             AccessMode::FullAccess
         } else {
             self.access
@@ -1044,6 +1054,10 @@ pub enum AgentEvent {
     Steered {
         assistant_message_id: Option<String>,
         next_assistant_message_id: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    SteerRejected {
+        message_id: String,
     },
     #[serde(rename_all = "camelCase")]
     Done {

@@ -299,6 +299,7 @@ local function card(row: State<agents.Agent>): Node
 		end,
 		sign_in_only = from_registry,
 		fixed = cloud_card,
+		own_sign_in = not cloud_card and first.own_sign_in == true,
 		login_note = function(): string?
 			return (row:get() :: any).login_note
 		end,
