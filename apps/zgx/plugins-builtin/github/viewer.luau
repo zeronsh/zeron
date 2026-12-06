@@ -1,6 +1,27 @@
 --!strict
+-- A pull request in a chat's panel (the `github-pr` tab), and beside the
+-- board's list, drawn from Zeron's design system as it is lent to plugins
+-- (`@ds`, the running app's, so it follows the template in use), with what
+-- GitHub says of it (the styleguide's Review and Merge pages show it). Its
+-- behaviour is Zeron's viewer's (crates/ui/src/pull_request_detail.rs).
+--
+-- Its header: its state and number, its title, who opened it and when,
+-- from which branch into which, how much it changes; a way to it on GitHub
+-- and to ask again. Then the app's three tabs:
+--   - Summary, where to act: its checks folded to a line (first, when one
+--     failed), its description, the verdicts so far and a comment;
+--   - Code, the change: its files and their diffs, a + on any line to
+--     comment there (as you: "github.write"), each line's threads under
+--     it, to reply to and resolve;
+--   - Activity, what was said and decided, in order, and a comment.
+--
+-- Two widths, as the gallery's: a side pane's (under 640, its header
+-- stacked, its tabs' badges under them, a file opening its diff in place)
+-- and the window's; past 880 the Code tab's list stands beside the diff.
 
 local git = require("@ds/git")
+local InlineError = require("@ds/inline_error")
+local toolbar = require("@ds/toolbar")
 local Changes = require("@ds/git_changes")
 local Badge = require("@ds/badge")
 local Button = require("@ds/button")
@@ -13,17 +34,21 @@ local MenuAt = require("@ds/menu_at")
 local Inline = require("@ds/inline_block")
 local comment = require("@ds/comment")
 local Settings = require("@ds/settings")
+local control = require("@ds/control")
+-- A page's gutters in its card (ds/layout), and where they tighten.
+local layout = require("@ds/layout")
 local banner = require("@ds/banner")
 local TextArea = require("@ds/text_area")
 local RadioGroup = require("@ds/radio")
 local Switch = require("@ds/switch")
 local ProgressRing = require("@ds/progress").ProgressRing
 local Menu = require("@ds/menu")
-local Glass = require("@ds/glass")
 local people = require("@ds/people")
 local progress = require("@ds/progress")
 local EmptyState = require("@ds/empty_state")
 local Icon = require("@ds/icon")
+local Text = require("@ds/text") :: any
+local motion = require("@ds/motion") :: any
 
 export type Detail = {
 	title: string,
@@ -65,7 +90,11 @@ export type Thread = { id: string, path: string, line: number?, originalLine: nu
 export type Check = { name: string?, context: string?, status: string?, conclusion: string?, state: string?, detailsUrl: string?, targetUrl: string? }
 
 local MAX_LINES = 2000
-local NARROW, SPLIT = 640, 880
+-- Narrow (a pane's: ds/layout `narrow`), the header stacks, the gutters
+-- tighten and a file opens its diff in place (the gallery's side-pane
+-- layout); past this width, the Code tab's list stands beside the diff (its
+-- window layout).
+local SPLIT = 880
 
 local T: any = nil
 
@@ -301,7 +330,7 @@ local Details = ui.component(function(props: { seg: Html.Segment }): Node
 			expanded = open,
 			focusable = true,
 			rounded = "$radius.md",
-			hover = { bg = "$hover" },
+			hover = require("@ds/control").wash(),
 			on_click = function()
 				open:set(not open:peek())
 			end,
@@ -313,8 +342,8 @@ local Details = ui.component(function(props: { seg: Html.Segment }): Node
 				return nil
 			end,
 			ui.div {
-				w = 16,
-				h = 16,
+				w = control.ICON.md,
+				h = control.ICON.md,
 				shrink = 0,
 				items = "center",
 				justify = "center",
@@ -331,10 +360,11 @@ local Details = ui.component(function(props: { seg: Html.Segment }): Node
 				w_full = true,
 				min_w = 0,
 				gap = "$space.3",
-				pl = ui.raw(20, "the chevron's box and its gap"),
+				-- (In from the chevron, under the summary's words.)
+				pl = ui.raw(control.ICON.md + (ui.theme.get("space.1") :: number), "the chevron's box and its gap"),
 				table.unpack(segments(seg.body or {})),
 			}
-		end, { w_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 } }),
+		end, { w_full = true, enter = motion.timed({ opacity = { 0, 1 } }, "fast"), exit = motion.timed({ opacity = 0 }, "instant", "exit") }),
 	}
 end)
 
@@ -460,20 +490,20 @@ local CommentBox = ui.component(function(props: {
 				return busy() ~= nil
 			end,
 			on_click = verdict("APPROVE"),
-			Icon { name = "check", size = 16 },
+			Icon { name = "check", size = "md" },
 		}
 		buttons = if narrow then { approve, changes, comment } else { comment, changes, approve }
 	end
-	local said_line = ui.text {
-		function(): string
-			local why = said:get()
-			return if why then T.s("viewer.couldnt_send", { why = why }) else ""
-		end,
+	-- (Its room kept with nothing to say: the buttons stay at the end.)
+	local said_line = ui.div {
 		grow = 1,
 		min_w = 0,
-		wrap = true,
-		text_size = "$font.size.sm",
-		color = "$danger",
+		ui.show(function(): boolean
+			return said:get() ~= nil
+		end, InlineError { function(): string
+			local why = said:get()
+			return if why then T.s("viewer.couldnt_send", { why = why }) else ""
+		end }),
 	}
 	return ui.column {
 		id = props.anchor,
@@ -546,7 +576,7 @@ local CommentBody = ui.component(function(props: {
 					w_full = true,
 					gap = "$space.2",
 					items = "center",
-					ui.text { T.t("viewer.delete_ask"), grow = 1, text_size = "$font.size.sm", color = "$text.secondary" },
+					Text { T.t("viewer.delete_ask"), style = "caption", tone = "secondary", grow = 1 },
 					Button { T.t("viewer.cancel"), tone = "ghost", size = "sm", on_click = cancel },
 					Button {
 						T.t("viewer.delete"),
@@ -1081,15 +1111,15 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 			return ui.switch(function(): string
 				return diff_state(f)
 			end, {
-				loading = ui.row { gap = "$space.2", items = "center", progress.ProgressRing { size = 14, tone = "neutral", label = T.s("viewer.loading") }, ui.text { T.t("viewer.code.loading"), text_size = "$font.size.sm", color = "$text.tertiary" } },
+				loading = progress.Line { T.t("viewer.code.loading"), label = T.s("viewer.loading") },
 				failed = ui.row {
 					gap = "$space.2",
 					items = "center",
-					ui.text { T.t("viewer.code.failed"), text_size = "$font.size.sm", color = "$danger" },
+					InlineError { T.t("viewer.code.failed") },
 					Button { T.t("viewer.try_again"), tone = "ghost", size = "sm", on_click = load_diff },
 				},
-				empty = ui.row { gap = "$space.3", items = "center", ui.text { T.t("viewer.code.empty"), text_size = "$font.size.sm", color = "$text.tertiary" }, nil },
-				cut = ui.row { gap = "$space.3", items = "center", ui.text { T.s("viewer.code.cut", { n = Changes.count(MAX_LINES) }), text_size = "$font.size.sm", color = "$text.tertiary" } },
+				empty = ui.row { gap = "$space.3", items = "center", Text { T.t("viewer.code.empty"), style = "caption", tone = "tertiary" }, nil },
+				cut = ui.row { gap = "$space.3", items = "center", Text { T.s("viewer.code.cut", { n = Changes.count(MAX_LINES) }), style = "caption", tone = "tertiary" } },
 				ready = ui.div {},
 			} :: any)
 		end
@@ -1216,7 +1246,9 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 						}
 					end, { w_full = true, grow = 1, min_h = 0 }),
 				}
-			end, { w_full = true, h_full = true, enter = { opacity = { 0, 1 }, duration = 100 }, exit = { opacity = 0, duration = 50 }, mode = "wait" })
+			end, { w_full = true, h_full = true, enter = motion.timed({ opacity = { 0, 1 } }, "instant"), exit = motion.timed({ opacity = 0 }, "instant", "exit"), mode = "wait" })
+			-- The list's card and the diff's start on one line, their heads of
+			-- one height, so their first rows share a line.
 			return ui.column {
 				id = "github-pr-code",
 				w_full = true,
@@ -1231,7 +1263,7 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 					gap = "$space.4",
 					items = "stretch",
 					ui.column {
-						w = ui.raw(300, "the gallery's file list beside a diff"),
+						w = "$zeron.git.list_narrow",
 						shrink = 0,
 						min_h = 0,
 						Changes.panel {
@@ -1406,12 +1438,12 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 					banner.Callout { tone = "success", icon = "git-merge", title = T.s("viewer.merge.merged_title", { number = d.number, base = base }), body = body },
 					ui.show(function(): boolean
 						return after_note:get() ~= nil
-					end, ui.text {
+					end, Text {
 						function(): string
 							return after_note:get() or ""
 						end,
-						text_size = "$font.size.sm",
-						color = "$text.tertiary",
+						style = "caption",
+						tone = "tertiary",
 						wrap = true,
 					}),
 				}
@@ -1463,12 +1495,8 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 					method:set(options[1].value)
 				end
 				local how: { any } = {
-					ui.column {
-						w_full = true,
-						px = "$space.4",
-						py = "$space.4",
-						RadioGroup { value = method, label = T.s("viewer.merge.how"), options = options },
-					},
+					-- (Chosen ahead, while it can't go in yet: the button alone waits.)
+					Settings.Block { RadioGroup { value = method, label = T.s("viewer.merge.how"), options = options } },
 				}
 				if not d.isCrossRepository and d.headRefName then
 					table.insert(how, Settings.Row {
@@ -1483,14 +1511,14 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 			local merge = if writer
 				then Button {
 					function(): string
-						if acting:get() == "merge" then
-							return T.s("viewer.merge.merging")
-						end
 						local m = method:get()
 						return T.s(if m == "squash" then "viewer.merge.squash" elseif m == "rebase" then "viewer.merge.rebase" else "viewer.merge.merge_pr")
 					end,
 					disabled = function(): boolean
 						return not can or acting:get() ~= nil
+					end,
+					busy = function(): boolean
+						return acting:get() == "merge"
 					end,
 					w_full = narrow,
 					on_click = function()
@@ -1501,12 +1529,13 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 							end
 						end)
 					end,
-					Icon { name = "git-merge", size = 16 },
+					Icon { name = "git-merge", size = "md" },
 				}
 				else nil
 			if merge then
 				local busy = ui.show(function(): boolean
-					return acting:get() ~= nil
+					local a = acting:get()
+					return a ~= nil and a ~= "merge"
 				end, ProgressRing { size = 16, tone = "neutral", label = T.s("viewer.merge.working") })
 				if narrow then
 					table.insert(parts, ui.column { w_full = true, gap = "$space.2", items = "center", busy, merge })
@@ -1540,7 +1569,7 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 				git.frame {
 					id = "github-pr-description",
 					padded = true,
-					if string.match(body, "%S") then prose(body, nil, { key = `pr:{url}:body`, view = page_ref, offset = scroll }) else ui.text { T.t("viewer.no_description"), text_size = "$font.size.md", color = "$text.tertiary" },
+					if string.match(body, "%S") then prose(body, nil, { key = `pr:{url}:body`, view = page_ref, offset = scroll }) else Text { T.t("viewer.no_description"), style = "body", tone = "tertiary" },
 				},
 			}
 			return ui.column {
@@ -1710,15 +1739,13 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 					end,
 				}
 			end
-			return ui.popover(Glass.style({
+			-- (A menu's panel, ds/menu's own: its glass, width and edge to edge.)
+			return ui.menu(Menu.panel({
 				open = open,
 				anchor = trigger,
 				label = T.s("viewer.more"),
 				placement = { side = "bottom", align = "end", offset = 4 },
 				w = ui.theme.get("zeron.menu.width") :: number?,
-				p = 0,
-				gap = 0,
-				rounded = "$radius.lg",
 				build = function(): Node
 					local rows: { Node } = {}
 					if state == "CLOSED" then
@@ -1746,10 +1773,9 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 
 		local function actions(d: Detail): Node
 			local more = more_menu(d)
-			return ui.row {
-				gap = "$space.1",
-				items = "center",
-				shrink = 0,
+			return toolbar.Toolbar {
+				label = T.s("viewer.actions"),
+				box = { shrink = 0 },
 				IconButton {
 					icon = "refresh",
 					label = T.s("viewer.refresh"),
@@ -1800,8 +1826,11 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 				removed = d.deletions or 0,
 				actions = actions(d),
 			}, narrow)
-			local space1 = (ui.theme.get("space.1") :: number?) or 4
-			local badge_pad = (ui.theme.get("zeron.space.tight") :: number?) or 6
+			-- Its words on the cards' words (the sections' text edge), the
+			-- cards hanging past: the header, the first tab's label, the
+			-- badges' words.
+			local space1 = (ui.theme.get("space.1") :: number)
+			local badge_pad = (ui.theme.get("zeron.space.tight") :: number)
 			head = ui.div { id = "github-pr-head", w_full = true, px = Settings.inset(), head }
 			local tabs = ui.div {
 				id = "github-pr-tabs",
@@ -1819,13 +1848,14 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 					badges = badges,
 				},
 			}
-			local px = if narrow then "$space.4" else "$space.6"
+			-- A page's gutters: a side pane's tighter than the window's.
+			local px = layout.gutter(narrow)
 			if fixed then
 				return ui.column {
 					w_full = true,
 					h_full = true,
 					px = px,
-					pt = "$space.4",
+					pt = layout.TOP,
 					pb = "$space.4",
 					gap = "$space.5",
 					head,
@@ -1837,7 +1867,7 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 				return tab:get()
 			end, function(t: string): Node
 				return if t == "activity" then activity(d) else summary(d, narrow)
-			end, { w_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" })
+			end, { w_full = true, enter = motion.timed({ opacity = { 0, 1 } }, "fast"), exit = motion.timed({ opacity = 0 }, "instant", "exit"), mode = "wait" })
 			return ui.scroll {
 				ref = page_ref,
 				w_full = true,
@@ -1848,7 +1878,7 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 				ui.column {
 					w_full = true,
 					px = px,
-					pt = "$space.4",
+					pt = layout.TOP,
 					pb = "$space.6",
 					gap = "$space.5",
 					head,
@@ -1867,7 +1897,7 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 					justify = "center",
 					gap = "$space.3",
 					progress.ProgressRing { size = 20, tone = "neutral", label = T.s("viewer.loading") },
-					ui.text { T.t("viewer.loading_pr"), text_size = "$font.size.sm", color = "$text.tertiary" },
+					Text { T.t("viewer.loading_pr"), style = "caption", tone = "tertiary" },
 				}
 			end,
 			failed = function(): Node
@@ -1892,7 +1922,7 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 			ready = function(): Node
 				return ui.presence(function(): string
 					local w = width:get()
-					local narrow = w > 0 and w < NARROW
+					local narrow = layout.narrow(w)
 					local split = w >= SPLIT
 					local code = tab:get() == "code"
 					local l = locale:get()
@@ -1903,7 +1933,7 @@ return function(zeron: any, pulls: any): (props: { tab: any }) -> Node
 						return ui.div {}
 					end
 					local w = width:peek()
-					return page(d, w > 0 and w < NARROW, w >= SPLIT, tab:peek() == "code")
+					return page(d, layout.narrow(w), w >= SPLIT, tab:peek() == "code")
 				end, { w_full = true, h_full = true })
 			end,
 		}

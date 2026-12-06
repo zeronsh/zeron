@@ -9,6 +9,8 @@ local locale = require("@self/locale")
 local ReplyPicture = require("@self/reply_picture")
 local FoldButton = require("@self/fold_button")
 local Tooltip = require("@self/tooltip")
+local Text = require("@self/text")
+local motion = require("@self/motion")
 
 export type Kind = "exec" | "read" | "edit" | "write" | "search" | "glob" | "web" | "todo" | "agent" | "thought" | "cloud" | "git"
 export type Tool = {
@@ -73,7 +75,8 @@ local GLYPH_LEFT, GLYPH_SIZE = TREE.glyph_left, TREE.glyph
 local GUTTER = TREE.gutter
 local ROW, HEADER = TREE.row, TREE.header
 local FOLD = 200
-local ENTER: any = { opacity = { 0, 1 }, y = { -6, 0 }, duration = 360, ease = "outExpo" }
+-- How a row joining the tree arrives.
+local ENTER: any = { opacity = { 0, 1 }, y = { -6, 0 }, duration = motion.STEPS.page, ease = "outExpo" }
 
 local KEPT_MOST = 8192
 local MEASURED: { [string]: number } = {}
@@ -132,7 +135,7 @@ end
 
 local function call_block(now: () -> Tool): Node
 	return ui.div {
-		ml = ui.raw(GUTTER, "under the line's words, past the tree's gutter"),
+		ml = GUTTER,
 		mb = "$space.1",
 		px = "$space.3",
 		py = "$space.2",
@@ -178,7 +181,7 @@ local Opened = ui.component(function(props: { now: () -> Tool, pictures: ReplyPi
 					return list ~= nil and #list > 0
 				end,
 				ui.div {
-					ml = ui.raw(GUTTER, "under the line's words, past the tree's gutter"),
+					ml = GUTTER,
 					mt = "$space.1",
 					mb = "$space.1",
 					tool_pictures(now, pictures),
@@ -190,7 +193,7 @@ local Opened = ui.component(function(props: { now: () -> Tool, pictures: ReplyPi
 				return ToolDetail.has(now() :: any)
 			end,
 			ui.div {
-				ml = ui.raw(GUTTER, "under the line's words, past the tree's gutter"),
+				ml = GUTTER,
 				mb = "$space.1",
 				ToolDetail.ToolDetail { tool = now :: any },
 			}
@@ -210,16 +213,14 @@ local function target_line(now: () -> Tool): Node
 			local over = (text.width or 0) > (clip.width or 0) + 0.5
 			return { 0, if over then 24 else 0 }
 		end,
-		ui.text {
+		Text {
 			function(): string
 				return line_of(now())
 			end,
+			style = "mono",
 			ref = text,
 			shrink = 0,
 			literal = true,
-			font = "$font.mono",
-			text_size = "$font.size.sm",
-			color = "$text.primary",
 		},
 	}
 end
@@ -367,7 +368,7 @@ local function thought_row(
 		ui.div {
 			w_full = true,
 			min_w = 0,
-			pl = ui.raw(GUTTER, "where a tool's words start, past the tree's gutter"),
+			pl = GUTTER,
 			py = ui.raw((ROW - line) / 2, "the first line's middle on the branch, as a tool's line is"),
 			ui.column {
 				relative = true,
@@ -381,7 +382,7 @@ local function thought_row(
 					max_h = window,
 					layout = "height",
 					layout_clip = true,
-					layout_duration = 260,
+					layout_duration = motion.d("slow"),
 					layout_ease = "outQuart",
 					fade = fade,
 					ui.column {
@@ -547,9 +548,11 @@ local function row(
 			items = "center",
 			relative = true,
 			overflow = "hidden",
-			bg = "#00000000",
-			hover = { bg = "#00000000" },
-			active = { bg = "#00000000" },
+			bg = "transparent",
+			hover = { bg = "transparent" },
+			active = { bg = "transparent" },
+			-- Only a row that opens is a stop for the keys (a long run of
+			-- tools isn't a long run of stops), its ring showing there.
 			focusable = opens,
 			focus = if opens then control.ring else { border = 0 },
 			selectable = false,
@@ -589,17 +592,17 @@ local function row(
 				),
 			},
 			ui.row {
-				pl = ui.raw(GUTTER, "past the tree's gutter"),
+				pl = GUTTER,
 				grow = 1,
 				min_w = 0,
 				gap = "$space.1",
 				items = "center",
-				ui.text {
+				Text {
 					verb,
+					style = "caption",
+					tone = "secondary",
 					literal = true,
 					shrink = 0,
-					text_size = "$font.size.sm",
-					color = "$text.secondary",
 				},
 				if t.target
 					then target_line(now)
@@ -611,10 +614,9 @@ local function row(
 						function(): string
 							return line_of(now())
 						end,
+						style = "mono",
 						literal = true,
 						shrink = 1,
-						font = "$font.mono",
-						text_size = "$font.size.sm",
 						color = "$text.primary",
 					}
 				),
@@ -623,14 +625,13 @@ local function row(
 					function(): boolean
 						return now().added ~= nil
 					end,
-					ui.text {
+					Text {
 						function(): string
 							return `+{now().added or 0}`
 						end,
+						style = "mono_small",
 						shrink = 0,
 						tabular = true,
-						font = "$font.mono",
-						text_size = "$font.size.xs",
 						color = "$success",
 					}
 				)
@@ -641,15 +642,14 @@ local function row(
 						local r = now().removed
 						return r ~= nil and r > 0
 					end,
-					ui.text {
+					Text {
 						function(): string
 							return `−{now().removed or 0}`
 						end,
+						style = "mono_small",
+						tone = "danger",
 						shrink = 0,
 						tabular = true,
-						font = "$font.mono",
-						text_size = "$font.size.xs",
-						color = "$danger",
 					}
 				)
 					else nil,
@@ -801,7 +801,7 @@ return ui.component(function(props: Props): Node
 				arriving[id] = nil
 				return ui.presence(function(): string
 					return "row"
-				end, made, { enter = ENTER, initial = true, w_full = true })
+				end, made, { enter = motion.timed(ENTER, "page"), initial = true, w_full = true })
 			end
 			return made()
 		end
@@ -811,7 +811,7 @@ return ui.component(function(props: Props): Node
 			overflow = "hidden",
 			layout = "height",
 			layout_clip = true,
-			layout_duration = FOLD,
+			layout_duration = motion.ms(FOLD),
 			layout_ease = "outQuart",
 			max_h = function(): number
 				return if opened:get() and unfolded:get() then 1e6 else 0
@@ -856,22 +856,26 @@ return ui.component(function(props: Props): Node
 				selectable = false,
 				h = HEADER,
 				p = 0,
-				bg = "#00000000",
-				active = { bg = "#00000000" },
+				bg = "transparent",
+				active = { bg = "transparent" },
 				w_full = true,
 				items = "center",
 				gap = "$space.2",
 				cursor = "pointer",
 				color = "$text.secondary",
-				hover = { color = "$text.primary", bg = "#00000000" },
-				focus = { border = 0 },
+				hover = { color = "$text.primary", bg = "transparent" },
+				rounded = "$radius.sm",
+				focus = control.ring_clear,
 				on_click = function()
 					choose(not open())
 				end,
 				on_press = function() end,
 				on_release = function() end,
 				if working then ui.show(live, status.StatusIcon { kind = "working", size = LOADER }) else nil,
-				FadeText { title, roll = working, glide = false, grow = 1, text_size = "$font.size.sm" },
+				-- (Its box fills the header: its width easing would show nothing,
+				-- and lay the header out every frame of a roll. A group made once
+				-- it's done keeps its line: nothing to roll.)
+				FadeText { title, style = "caption", roll = working, glide = false, grow = 1 },
 			}
 		),
 		ui.show(tree_made, Tree {}),

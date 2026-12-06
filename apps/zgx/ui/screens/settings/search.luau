@@ -2,6 +2,8 @@
 
 local ds = require("@ds")
 local route = require("@app/screens/shell/route")
+local Text = require("@ds/text")
+local control = require("@ds/control")
 
 local M = {}
 
@@ -199,6 +201,13 @@ function M.anchor(key: string, row: Node, fit: boolean?): Node
 	}
 end
 
+-- A settings row the search can find and light, by its key.
+function M.row(key: string, props: any): Node
+	return M.anchor(key, ds.Settings.Row(props))
+end
+
+-- Where a typed word falls in `word`: its first place, from 1, and its
+-- length (none: no typed word is in it).
 local function found_in(word: string): (number?, number)
 	local lower = string.lower(word)
 	for _, q in words(M.query:get()) do
@@ -319,30 +328,29 @@ function M.Field(): Node
 			items = "center",
 			rounded = "$radius.md",
 			bg = function()
-				return if on() then "$zeron.selected.flat.bg" else "#00000000"
+				return if on() then "$zeron.selected.flat.bg" else "transparent"
 			end,
 			color = function()
 				return if on() then "$text.primary" else "$text.secondary"
 			end,
-			hover = { color = "$text.primary" },
+			hover = require("@ds/control").INK_UP,
 			on_click = function()
 				M.at:set(place() or 1)
 				M.open(hit:peek())
 			end,
-			ui.div { shrink = 0, y = -0.5, Icon { name = icon_of(hit:peek().page), size = 16 } },
+			ui.div { shrink = 0, y = control.NUDGE, Icon { name = icon_of(hit:peek().page), size = "md" } },
 			ui.column {
 				grow = 1,
 				min_w = 0,
 				titled(hit:peek().title),
 				ui.show(function()
 					return hit:get().where ~= ""
-				end, ui.text {
+				end, Text {
 					function()
 						return hit:get().where
 					end,
-					text_size = "$font.size.xs",
-					line_height = "$font.line.xs",
-					color = "$text.tertiary",
+					style = "footnote",
+					tone = "tertiary",
 				}),
 			},
 		}
@@ -362,12 +370,12 @@ function M.Field(): Node
 		}),
 		ui.show(function()
 			return count() == 0
-		end, ui.text {
+		end, Text {
 			ui.t("settings.search.empty"),
+			style = "caption",
+			tone = "tertiary",
 			px = "$space.2",
 			py = "$space.2",
-			text_size = "$font.size.sm",
-			color = "$text.tertiary",
 		}),
 	}
 	return ui.column {

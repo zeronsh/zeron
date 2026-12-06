@@ -107,7 +107,9 @@
       "clear_filter": "Clear filter",
       "no_match": "No files match “{q}”",
       "empty": "This folder is empty",
-      "actions": "Files actions"
+      "actions": "Files actions",
+      "tools": "File tree tools",
+      "matches": "{n, plural, one {# file} other {# files}}"
     },
     "session_lanes": {
       "open_side": "Open side chat {title}",
@@ -230,7 +232,6 @@
       "zoom_in": "Zoom In",
       "zoom_out": "Zoom Out",
       "fit_or_actual": "Fit or actual size",
-      "fit_or_actual_tip": "Fit {fit} · Actual size {actual}",
       "preview_or_source": "Preview or Source",
       "show": "Show",
       "preview": "Preview",
@@ -272,7 +273,8 @@
         "body": "There's nothing in it yet."
       },
       "lines": "{n, plural, one {# line} other {# lines}}",
-      "toggle_fit": "Double-click to toggle fit"
+      "toggle_fit": "Double-click to toggle fit",
+      "actions": "File actions"
     },
     "dropdown": {
       "placeholder": "Choose…",
@@ -383,7 +385,6 @@
     },
     "files_pane": {
       "toggle_tree": "Toggle File Tree",
-      "toggle_tree_tip": "Toggle File Tree  {keys}",
       "close_tree": "Close the file tree"
     },
     "code_editor": {
@@ -395,17 +396,12 @@
         "no_alternation": "No | (alternation) in patterns"
       },
       "code": "Code",
-      "no_results": "No results",
-      "count_of": "{cur} of {total}",
       "match_case": "Match Case",
       "whole_word": "Whole Word",
       "use_pattern": "Use Pattern",
       "show_options": "Show Options",
       "toggle_replace": "Toggle Replace",
       "find": "Find",
-      "previous_match": "Previous Match",
-      "next_match": "Next Match",
-      "close": "Close",
       "replace": "Replace",
       "replace_all": "All",
       "go_to_line_label": "Go to line",
@@ -437,15 +433,6 @@
     },
     "sidebar": {
       "unknown_device": "Unknown device",
-      "pr": {
-        "open": "Open",
-        "merged": "Merged",
-        "closed": "Closed",
-        "draft": "Draft",
-        "tooltip": "{state} · {title}",
-        "tooltip_untitled": "{state} pull request",
-        "label": "Pull request {n}, {state, select, open {open} merged {merged} closed {closed} other {draft}}"
-      },
       "subagents_running": "{n, plural, one {# subagent running} other {# subagents running}}",
       "session_name": "Session name",
       "archive": "Archive",
@@ -548,7 +535,8 @@
       "files": "{count} {n, plural, one {file} other {files}}",
       "files_in_folders": "{count} {n, plural, one {file} other {files}} in {folders} folders",
       "files_match": "{n} of {total} files match",
-      "filter": "Filter files"
+      "filter": "Filter files",
+      "view": "Diff view"
     },
     "github_block": {
       "connecting": "Connecting GitHub",
@@ -579,7 +567,6 @@
       "zoom_out": "Zoom out",
       "zoom_in": "Zoom in",
       "fit_or_own": "Fit, or its own size",
-      "fit_tip": "Fit  {fit}  ·  Actual size  {actual}",
       "copy_image": "Copy image",
       "copy_image_menu": "Copy Image",
       "copy_path": "Copy Path",
@@ -596,27 +583,25 @@
       "access": {
         "label": "Access",
         "supervised": "Supervised",
-        "supervised_hint": "Ask before commands and file changes.",
+        "supervised_hint": "Asks before commands and edits.",
         "edits": "Auto-accept edits",
-        "edits_hint": "Apply edits, ask before other actions.",
+        "edits_hint": "Applies edits, asks for the rest.",
         "auto": "Auto",
-        "auto_hint": "The agent's reviewer approves safe actions; risky ones ask.",
+        "auto_hint": "Asks only for risky actions.",
         "auto_unavailable": "Auto unavailable",
-        "auto_unavailable_hint": "This agent doesn't support Auto. Choose another access mode or agent.",
+        "auto_unavailable_hint": "This agent doesn't support Auto.",
         "full": "Full access",
-        "full_hint": "Run commands and edits without asking."
+        "full_hint": "Runs everything without asking."
       },
       "plan": {
         "mode": "Plan mode",
-        "hint": "Explore and propose a plan before changing anything.",
+        "hint": "Plans before changing anything.",
         "short": "Plan"
       },
       "checkout": {
         "label": "Checkout",
         "local": "Local checkout",
-        "local_hint": "Work in the project's own folder.",
-        "worktree": "Worktree",
-        "worktree_hint": "An isolated copy, on a branch of its own."
+        "worktree": "Worktree"
       },
       "work_in": "Work in",
       "reach": {
@@ -881,7 +866,6 @@
       "send_now_hint": "Send now, interrupting the turn",
       "steer_hint": "Steer: a word to the agent mid-turn",
       "send_next_hint": "Send at the next turn",
-      "hint_last": "{what} · {key}",
       "save_to_queue": "Save to queue",
       "cancel": "Cancel",
       "edit": "Edit",
@@ -928,12 +912,11 @@
       "unstar": "Unstar",
       "fast_mode": "Fast mode",
       "default": "Default",
-      "reasoning": "REASONING",
+      "reasoning": "Reasoning",
       "account": "Account",
       "account_of": "{name} account",
       "no_account": "None",
       "model": "Model",
-      "search_starred": "Search starred models…",
       "search_agent": "Search {agent} models…",
       "search_all": "Search models…",
       "no_starred": "No starred models",
@@ -942,7 +925,6 @@
       "none_to_offer": "{agent} has none to offer",
       "not_found": "No models found",
       "not_found_hint": "Nothing in {where} matches “{q}”",
-      "where_starred": "starred models",
       "where_models": "models",
       "loading": "Looking up models",
       "signed_out": "No models — sign in",
@@ -951,7 +933,8 @@
       "load_failed": "Couldn't load models",
       "load_failed_hint": "{agent} didn't list its models",
       "retry": "Retry",
-      "add_key": "Add {name} API key"
+      "add_key": "Add {name} API key",
+      "agents": "Agents"
     },
     "effort_slider": {
       "reasoning": "Reasoning"
@@ -974,7 +957,6 @@
       "account": "Account",
       "in_use": "In use",
       "banked": "{n, plural, =0 {No resets banked} one {# reset banked} other {# resets banked}}",
-      "banked_now": "One starts the session and week over now, instead of waiting until {at}.",
       "banked_kept": "Kept for the next time a limit is hit.",
       "use_reset": "Use a reset",
       "connect": "Connect a {name} account",
@@ -1068,7 +1050,6 @@
         "files": "Files",
         "settings": "Settings"
       },
-      "pr": "Pull request {n}, {state, select, open {open} merged {merged} closed {closed} other {draft}}",
       "pinned": "Pinned",
       "recent": "Recent",
       "loading": "Loading…",
@@ -1098,7 +1079,8 @@
       "back": "Back",
       "close": "Close",
       "navigate": "Navigate",
-      "label": "Command palette"
+      "label": "Command palette",
+      "scopes": "Scopes"
     },
     "visual": {
       "untitled": "Visual",
@@ -1144,7 +1126,8 @@
         "medium": "Medium",
         "medium_dark": "Medium-dark",
         "dark": "Dark"
-      }
+      },
+      "categories": "Categories"
     },
     "editor_menu": {
       "cut": "Cut",
@@ -1180,7 +1163,8 @@
         "chats": "No chats match “{q}”",
         "attachments": "No attachments match “{q}”"
       },
-      "placeholder": "Search files, chats, attachments"
+      "placeholder": "Search files, chats, attachments",
+      "scopes": "Scopes"
     },
     "orch": {
       "activity": {
@@ -1477,6 +1461,17 @@
       "and_then": "{first}, {rest}",
       "resets_in": "resets in {t}",
       "original": "its account"
+    },
+    "steps": {
+      "label": "Step {current} of {count}"
+    },
+    "find_bar": {
+      "find": "Find",
+      "no_results": "No results",
+      "count_of": "{at} of {total}",
+      "previous": "Previous Match",
+      "next": "Next Match",
+      "matches": "Matches"
     }
   },
   "settings": {
@@ -2299,7 +2294,7 @@
       "machines": "{n, plural, one {, and # Cloud machine,} other {, and # Cloud machines,}}",
       "delete_all_body": "{what} will be permanently deleted. This can’t be undone.",
       "couldnt_delete": "{n, plural, one {Couldn’t delete # archived session. Try again.} other {Couldn’t delete # archived sessions. Try again.}}",
-      "show_more": "Show more"
+      "show_more": "Show {n} more"
     },
     "shell": {
       "back": "Back to chats",
@@ -2999,7 +2994,8 @@
       "project_filter": {
         "search": "Search projects…",
         "new_project": "New project",
-        "all_projects": "All projects"
+        "all_projects": "All projects",
+        "label": "Project filter"
       },
       "connection": {
         "unsaved": "Changes could not be saved",
@@ -3134,7 +3130,7 @@
       "hide_details": "Hide session details",
       "show_details": "Show session details",
       "panel": "Panel",
-      "panel_tooltip": "Panel  {key}"
+      "panel_tooltip": "Panel"
     },
     "page": {
       "plugin": "Plugin",
@@ -3219,7 +3215,9 @@
       "reload_interface": "Reload interface",
       "commands": "Commands",
       "run": "Run",
-      "default_interface": "Use Zeron v3"
+      "default_interface": "Use Zeron v3",
+      "switch_to_dark": "Switch to dark mode",
+      "switch_to_light": "Switch to light mode"
     },
     "add_project": {
       "something_went_wrong": "Something went wrong",
@@ -3344,6 +3342,9 @@
       "waiting_on_chat": "Another chat",
       "stop_delegated": "Stop subagents",
       "stop_delegated_failed": "Couldn't stop the subagents"
+    },
+    "session_tabs": {
+      "label": "Open chats"
     }
   },
   "onboarding": {
@@ -3394,7 +3395,17 @@
     },
     "github": {
       "title": "Connect GitHub",
-      "body": "Cloud agents work in your repositories on machines of their own. Connect GitHub so they can clone and push."
+      "body": "Cloud agents work in your repositories on machines of their own. Connect GitHub so they can clone and push.",
+      "failure": {
+        "zeron_unreachable": "Zeron can't be reached right now. Skip for now.",
+        "cloud_unavailable": "Cloud isn't available for this account yet. Skip for now.",
+        "cloud_setup_failed": "Cloud couldn't be set up. Skip for now.",
+        "cloud_setting_up": "Cloud is still setting up. Skip for now.",
+        "cloud_not_set_up": "Cloud isn't set up for this account yet.",
+        "github_unreachable": "GitHub couldn't be reached. Try again.",
+        "expired": "The code expired before it was approved.",
+        "not_approved": "GitHub didn't approve the connection. Try again."
+      }
     },
     "org": {
       "creating": "Creating",
@@ -3423,10 +3434,6 @@
       "hint": "Enter or a comma adds another. They join as members."
     },
     "username": {
-      "checking_label": "Checking the username",
-      "checking": "Checking",
-      "available": "Available",
-      "taken": "Taken",
       "reserved": "Reserved",
       "invalid": "Letters, digits, _ and - only",
       "start": "Start with a letter or digit",
@@ -3518,12 +3525,7 @@
       "stop": "Zeron: stop the active run"
     },
     "find": {
-      "no_results": "No results",
-      "tally": "{at} of {n}",
-      "toolbar": "Find in chat",
-      "find": "Find",
-      "previous": "Previous Match",
-      "next": "Next Match"
+      "toolbar": "Find in chat"
     },
     "appshots": {
       "limit": "Remove an Appshot before adding another (96 MB staged Appshot limit).",
@@ -3533,7 +3535,8 @@
       "untitled": "Untitled chat"
     },
     "invocations": {
-      "couldnt_list": "Commands couldn't be listed"
+      "couldnt_list": "Commands couldn't be listed",
+      "couldnt_list_skills": "Skills couldn't be listed"
     },
     "reply_images": {
       "couldnt_read": "Couldn't be read"
@@ -3610,7 +3613,8 @@
       "drop_to_reference": "Drop to reference",
       "held_paused": "Held while its card is paused",
       "resume": "Resume",
-      "didnt_resume": "Couldn't resume its card"
+      "didnt_resume": "Couldn't resume its card",
+      "couldnt_search_files": "Files couldn't be searched"
     },
     "dictation": {
       "failed": "Dictation stopped",
@@ -3738,7 +3742,7 @@
       "terminal": "Terminal {n}",
       "actions": "Tab actions",
       "close": "Close Tab",
-      "close_tooltip": "Close Tab  {key}",
+      "close_tooltip": "Close Tab",
       "close_others": "Close Other Tabs",
       "close_left": "Close Tabs to the Left",
       "close_right": "Close Tabs to the Right",
@@ -3808,15 +3812,10 @@
       "page_controls": "Page",
       "stop": "Stop",
       "annotate": "Annotate",
-      "annotate_tooltip": "Annotate an element  {key}",
+      "annotate_tooltip": "Annotate an element",
       "open_in_browser": "Open in Browser",
       "find": {
-        "no_results": "No results",
-        "tally": "{current} of {count}",
-        "label": "Find in page",
-        "placeholder": "Find",
-        "previous": "Previous Match",
-        "next": "Next Match"
+        "label": "Find in page"
       },
       "start": {
         "open_preview": "Open {name} preview",
@@ -4266,11 +4265,8 @@
       "settings_of": "{name} settings",
       "review": "Review",
       "show_folder": "Show folder",
-      "builtin": "{name} is part of Zeron",
       "all_devices": "All devices",
-      "remove_named": "Remove {name}",
       "update": "Update",
-      "updating": "Updating…",
       "none_yours": "None of yours yet",
       "none": "No plugins yet",
       "none_body": "Ask an agent to make one.",
@@ -4302,7 +4298,9 @@
       "install_dialog_title_device": "Install a plugin on {device}",
       "install_dialog_body_device": "Paste a link to a .zeron-plugin file, a GitHub release or a repository, or choose a file on this computer. Zeron checks who signed it, and you allow what it asks before it runs there.",
       "setup_title": "Finish setting up your account",
-      "setup_body": "Your plugins load as soon as you've chosen where you work."
+      "setup_body": "Your plugins load as soon as you've chosen where you work.",
+      "more_for": "More for {name}",
+      "remove": "Remove…"
     },
     "consent": {
       "made_by_you": "Made by you",
@@ -4475,7 +4473,6 @@
       "choose_file": "Choose File",
       "couldnt_install": "Couldn't install the template",
       "update": "Update",
-      "updating": "Updating",
       "updated_toast": "Updated {name}",
       "updated_toast_version": "Updated {name} {version}",
       "couldnt_update": "Couldn't update {name}"

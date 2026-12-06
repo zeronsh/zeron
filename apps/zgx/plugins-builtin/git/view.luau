@@ -1,14 +1,16 @@
 --!strict
 
 local IconButton = require("@ds/icon_button").IconButton
+local control = require("@ds/control")
 local git = require("@ds/git")
+local toolbar = require("@ds/toolbar")
 local Menu = require("@ds/menu")
-local Glass = require("@ds/glass")
 local Dropdown = require("@ds/dropdown")
 local Dialog = require("@ds/dialog").Dialog
 local TextField = require("@ds/text_field")
 local EmptyState = require("@ds/empty_state")
 local progress = require("@ds/progress")
+local Text = require("@ds/text") :: any
 
 local SCOPES = { "working", "branch", "turn" }
 local SCOPE_ICON: { [string]: string } = { working = "pen", branch = "git-branch", turn = "chat-round-line" }
@@ -90,7 +92,9 @@ return function(zeron: any, Repo: any, words: any)
 				placeholder = zeron.t("branches.none"),
 				search = zeron.t("branches.search"),
 				label = zeron.s("branches.label"),
-				width = 300,
+				width = "$zeron.menu.panel_width",
+				-- (Under its trigger's end, as the band's other menus open:
+				-- inside the panel, never off its edge.)
 				placement = { side = "bottom", align = "end", offset = 4 },
 				on_open = function()
 					m.load_branches()
@@ -164,7 +168,7 @@ return function(zeron: any, Repo: any, words: any)
 					return SCOPE_ICON[m.scope:get()] or "pen"
 				end,
 				label = zeron.s("scope.label"),
-				width = 280,
+				width = "$zeron.menu.panel_width",
 				placement = { side = "bottom", align = "start", offset = 4 },
 				on_choose = function(chosen: string)
 					m.set_scope(chosen, nil)
@@ -205,23 +209,29 @@ return function(zeron: any, Repo: any, words: any)
 		end, ui.row {
 			id = "git-base",
 			shrink = 0,
-			h = 24,
+			h = control.SCALE.xs,
+			-- Wrapped under the scope: "against" starts where the scope
+			-- chip's words do (text on text, not box on box). On one line:
+			-- the same gap from the chip's edge to the word as from the word
+			-- to the next chip's edge.
 			pl = function(): any
 				if not wrapped:get() then
 					return 0
 				end
-				local tight = (ui.theme.get("zeron.space.tight") :: number?) or 6
+				-- (The chip's words start past its padding, its 12-point
+				-- glyph and the gap after it.)
+				local tight = (ui.theme.get("zeron.space.tight") :: number)
 				return ui.raw(tight * 2 + 12, "where a chip's words start: its padding, glyph and gap")
 			end,
 			items = "center",
 			gap = "$space.1",
-			ui.text {
+			Text {
 				zeron.t("scope.against"),
+				style = "caption",
+				tone = "secondary",
 				class = "git-against",
 				shrink = 0,
 				mb = "$zeron.space.hair",
-				text_size = "$font.size.sm",
-				color = "$text.secondary",
 			},
 			Dropdown {
 				value = value,
@@ -231,7 +241,7 @@ return function(zeron: any, Repo: any, words: any)
 				placeholder = zeron.t("scope.base_choose"),
 				search = zeron.t("branches.search"),
 				label = zeron.s("scope.base_label"),
-				width = 280,
+				width = "$zeron.menu.panel_width",
 				placement = { side = "bottom", align = "start", offset = 4 },
 				on_open = function()
 					m.load_branches()
@@ -256,15 +266,13 @@ return function(zeron: any, Repo: any, words: any)
 				open:set(true)
 			end,
 		}
-		return ui.popover(Glass.style({
+		-- (A menu's panel, ds/menu's own: its glass, width and edge to edge.)
+		return ui.menu(Menu.panel({
 			open = open,
 			anchor = trigger,
 			label = zeron.s("more.label"),
 			placement = { side = "bottom", align = "end", offset = 4 },
 			w = ui.theme.get("zeron.menu.width") :: number?,
-			p = 0,
-			gap = 0,
-			rounded = "$radius.lg",
 			build = function(): Node
 				local busy = m.acting:peek() ~= nil
 				local s = m.status:peek()
@@ -318,15 +326,26 @@ return function(zeron: any, Repo: any, words: any)
 		local width = ui.use_state("")
 		local scope_wrapped = ui.use_state(false)
 
-		local head = ui.row {
-			id = "git-head",
-			w_full = true,
-			min_h = 40,
-			py = "$space.2",
-			pr = ui.raw(git.end_inset(), "the card's edge and its head's trailing inset"),
-			shrink = 0,
-			gap = "$space.1",
+		-- (A band as the panel's others are: the browser's bar, the file's
+		-- head; 40 points, its controls the panel's 24, its first under the
+		-- strip's first tab, its last under the strip's end.)
+		local head = toolbar.Toolbar {
+			look = "bar",
+			roving = false,
+			-- (40 points, as the panel's other bands; taller only when what
+			-- Changes is of and its base must take two lines.)
+			min_h = "$zeron.files.head",
+			-- (Edge to edge, for its hairline: the tab's side room is its inset.)
+			inset_start = "$space.2",
+			-- (Its last control ends where the card's under it do: the
+			-- card's edge and its head's trailing inset.)
+			inset_end = ui.raw(git.end_inset() + (ui.theme.get("space.2") :: number), "the tab's side room, the card's edge and its head's trailing inset"),
+			-- (Its ends on the first line: the base, wrapped, under it.)
 			items = "start",
+			box = { id = "git-head", py = "$space.2" },
+			-- At the band's start, what Changes is of and, at the Branch
+			-- scope, what it's against, on one line; the base goes under it
+			-- only when the band has no room for both.
 			if view == "changes"
 				then ui.row {
 					id = "git-scope-group",
@@ -345,11 +364,11 @@ return function(zeron: any, Repo: any, words: any)
 					base_chip(m, scope_wrapped),
 				}
 				else ui.div { grow = 1 },
-			ui.row {
-				id = "git-head-controls",
-				shrink = 0,
+			-- At its end, as the browser's page controls are: the branch,
+			-- the rest.
+			toolbar.Group {
 				gap = "$space.1",
-				items = "center",
+				box = { id = "git-head-controls" },
 				branch_switcher(m),
 				more_menu(m),
 			},
@@ -374,7 +393,7 @@ return function(zeron: any, Repo: any, words: any)
 					justify = "center",
 					gap = "$space.3",
 					progress.ProgressRing { size = 20, tone = "neutral", label = zeron.s("loading") },
-					ui.text { zeron.t("tab.asking"), text_size = "$font.size.sm", color = "$text.tertiary" },
+					Text { zeron.t("tab.asking"), style = "caption", tone = "tertiary" },
 				}
 			end
 			local problem = string.match(key, "^problem:")
@@ -423,7 +442,7 @@ return function(zeron: any, Repo: any, words: any)
 					shows:set(now)
 				end
 			end,
-			px = "$space.2",
+			-- (A commit's tab, with no band: room over its title instead.)
 			pt = if view == "commit" then "$space.3" else nil,
 			pb = "$space.2",
 			gap = "$space.2",
@@ -439,7 +458,9 @@ return function(zeron: any, Repo: any, words: any)
 			ui.show(function(): boolean
 				return view ~= "commit" and m.status:get() ~= nil
 			end, head),
-			content,
+			-- (Its sides the tab strip's and the browser bar's: the first
+			-- control under the first tab, the last under the strip's end.)
+			ui.column { w_full = true, grow = 1, min_h = 0, px = "$space.2", content },
 		}
 	end)
 end

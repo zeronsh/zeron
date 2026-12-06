@@ -3,6 +3,11 @@
 local ds = require("@ds")
 local host = require("@app/screens/settings/host")
 local registry = require("@account/registry")
+local Text = require("@ds/text")
+local motion = require("@ds/motion")
+local skeleton = require("@ds/skeleton")
+local control = require("@ds/control")
+local sizes = require("@ds/sizes")
 
 local M = {}
 
@@ -11,23 +16,20 @@ export type Nav = { go: (view: string) -> (), device: () -> string }
 local function back(label: Message, to: string, nav: Nav): Node
 	return ui.row {
 		self = "start",
-		gap = "$space.1",
-		items = "center",
-		cursor = "pointer",
-		role = "button",
-		focusable = true,
-		label = ui.t("settings.providers.add.back", {
-			page = function(): string
-				return (label :: any):get()
+		ds.Link {
+			label,
+			tone = "quiet",
+			size = "sm",
+			icon = "alt-arrow-left",
+			name = ui.t("settings.providers.add.back", {
+				page = function(): string
+					return (label :: any):get()
+				end,
+			}),
+			on_click = function()
+				nav.go(to)
 			end,
-		}),
-		color = "$text.tertiary",
-		hover = { color = "$text.primary" },
-		on_click = function()
-			nav.go(to)
-		end,
-		ds.Icon { name = "alt-arrow-left", size = 14 },
-		ui.text { label, text_size = "$font.size.sm", line_height = "$font.line.sm" },
+		},
 	}
 end
 
@@ -92,7 +94,7 @@ function M.registry_page(nav: Nav): Node
 	local own_row = ds.Settings.Row {
 		label = ui.t("settings.providers.add.own_row"),
 		description = ui.t("settings.providers.add.own_row_description"),
-		lead = ds.ProviderCard.disc(ds.Icon { name = "terminal", size = 16 }),
+		lead = ds.ProviderCard.disc(ds.Icon { name = "terminal", size = "md" }),
 		on_click = function()
 			nav.go("own")
 		end,
@@ -123,7 +125,7 @@ function M.registry_page(nav: Nav): Node
 			},
 			badge = if first.by ~= "" and not first.built_in then ds.Badge { first.by } else nil,
 			control = if first.built_in
-				then ui.text { ui.t("settings.providers.add.built_in"), text_size = "$font.size.sm", color = "$text.tertiary" }
+				then ds.Hint { ui.t("settings.providers.add.built_in") }
 				else nil,
 			value = if first.built_in
 				then nil
@@ -197,7 +199,11 @@ function M.registry_page(nav: Nav): Node
 
 	local function body(state: string): Node
 		if state == "looking" then
-			return ds.ProviderCard.Loading()
+			return ds.Settings.Group {
+				skeleton.Row { title = 120, line = 260 },
+				skeleton.Row { title = 96, line = 220 },
+				skeleton.Row { title = 140, line = 240 },
+			}
 		elseif state == "unavailable" then
 			return ds.Callout {
 				tone = "danger",
@@ -231,12 +237,12 @@ function M.registry_page(nav: Nav): Node
 				placeholder = ui.t("settings.providers.add.search"),
 				name = ui.t("settings.providers.add.search"),
 				size = "sm",
-				w = 220,
+				w = sizes.FIELD.search,
 				autofocus = true,
 			},
 			ui.presence(function(): string
 				return registry.now:get().state
-			end, body, { w_full = true, enter = { opacity = { 0, 1 }, duration = 100 }, exit = { opacity = 0, duration = 60 }, mode = "wait" }),
+			end, body, { w_full = true, enter = motion.timed({ opacity = { 0, 1 } }, "instant"), exit = motion.timed({ opacity = 0 }, "instant", "exit"), mode = "wait" }),
 		}
 	)
 end
@@ -396,7 +402,7 @@ function M.agent_page(id: string, nav: Nav): Node
 							then ui.t("settings.providers.add.outdated", { version = n.added or "", latest = n.version }):get()
 							else ui.t("settings.providers.add.installed", { version = n.added or "" }):get()
 					end,
-					lead = ds.ProviderCard.disc(ds.Icon { name = "check", size = 16 }, "success"),
+					lead = ds.ProviderCard.disc(ds.Icon { name = "check", size = "md" }, "success"),
 					control = ui.row {
 						gap = "$space.2",
 						items = "center",
@@ -430,14 +436,14 @@ function M.agent_page(id: string, nav: Nav): Node
 				items = "start",
 				px = ds.Settings.inset(),
 				color = "$text.tertiary",
-				ds.Icon { name = "shield-check", size = 14, mt = 2 },
-				ui.text {
+				ds.Icon { name = "shield-check", size = "sm", mt = "$zeron.space.hair" },
+				Text {
 					ui.t("settings.providers.add.consent", { name = a.name, device = device }),
+					style = "caption",
+					tone = "inherit",
 					grow = 1,
 					min_w = 0,
 					wrap = true,
-					text_size = "$font.size.sm",
-					line_height = "$font.line.sm",
 				},
 			},
 			ui.row {
@@ -445,7 +451,7 @@ function M.agent_page(id: string, nav: Nav): Node
 				justify = "end",
 				gap = "$space.3",
 				items = "center",
-				ui.show(busy, ui.text { ui.t("settings.providers.add.adding_hint"), text_size = "$font.size.sm", color = "$text.tertiary" }),
+				ui.show(busy, ds.Hint { ui.t("settings.providers.add.adding_hint") }),
 				ds.Button {
 					ui.t("settings.providers.add.add", { device = device }),
 					disabled = not ready,
@@ -464,7 +470,7 @@ function M.agent_page(id: string, nav: Nav): Node
 				description = a.about,
 				trail = ds.AgentMark { label = a.name, seed = a.id, icon = a.icon, size = 48 },
 				facts(a, device),
-				ui.presence(shown, outcome, { w_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" }),
+				ui.presence(shown, outcome, motion.swap({ w_full = true })),
 			}
 		),
 		ds.Dialog {
@@ -527,7 +533,7 @@ function M.own_page(nav: Nav): Node
 						value = name,
 						name = ui.t("settings.providers.add.own.name"),
 						placeholder = ui.t("settings.providers.add.own.name_placeholder"),
-						w = 240,
+						w = ui.theme.get("zeron.settings.control") :: number,
 						autofocus = true,
 					},
 				},

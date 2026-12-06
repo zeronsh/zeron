@@ -1,0 +1,31 @@
+-- One Tab stop, the arrows choosing: focus that lands on an option any other
+-- way chooses nothing.
+
+test("the arrows choose a segment and a radio; a click elsewhere and focus coming back don't", function()
+	local app = mount("choice_keys_fixture.luau")
+	app:resize(600, 400)
+	app:frames(2)
+	app:click('role:radio "30d"')
+	app:frames(4)
+	expect(app:state("choice_range")).to_be("30d")
+	app:click('role:button "Elsewhere"')
+	app:frames(4)
+	expect(app:state("choice_range")).to_be("30d")
+	app:set_state("choice_shown", false)
+	app:frames(4)
+	app:set_state("choice_shown", true)
+	app:frames(4)
+	expect(app:state("choice_range")).to_be("30d")
+
+	app:click('role:radio "30d"')
+	app:frames(2)
+	app:key("ArrowLeft")
+	app:frames(4)
+	expect(app:state("choice_range")).to_be("7d")
+
+	app:click('role:radio "Free"')
+	app:frames(2)
+	app:key("ArrowDown")
+	app:frames(4)
+	expect(app:state("choice_plan")).to_be("pro")
+end)

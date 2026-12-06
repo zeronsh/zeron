@@ -10,12 +10,12 @@ return {
 			w = 360,
 			ui.column {
 				gap = "$space.3",
-				ds.SectionTitle { "SECTION TITLE" },
+				ds.SectionTitle { "Section title" },
 				ds.Text { "What the section holds." },
 			},
 			ui.column {
 				gap = "$space.3",
-				ds.SectionTitle { "WITH A TRAIL", trail = ds.IconButton { icon = "plus", label = "Add", size = "sm", tone = "quiet" } },
+				ds.SectionTitle { "With a trail", trail = ds.IconButton { icon = "plus", label = "Add", size = "sm", tone = "quiet" } },
 				ds.Text { "A trail sits at the far edge." },
 			},
 			ui.column {

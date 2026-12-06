@@ -73,9 +73,7 @@ local function under(parent: State<boolean>, key: string, props: any): Node
 	)
 end
 
-local function row(key: string, props: any): Node
-	return search.anchor(key, ds.Settings.Row(props))
-end
+local row = search.row
 
 function M.view(): Node
 	visits.once("notifications", load)

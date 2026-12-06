@@ -1,13 +1,62 @@
+-- The pictures a reply shows: those it names in Markdown (`![alt](path)`)
+-- and those an agent shows (`show_image`, a generated image). Zeron's
+-- reply image row (crates/ui/src/reply_images.rs) is the behaviour; the
+-- look is the design system's.
+--
+-- One alone (`Single`) takes its own shape: as wide as the reading column
+-- at most, 420 tall at most, never past its own size. A long page shows its
+-- top, cut to half as wide as it is tall and fading out at its foot; a long
+-- strip its middle, five times as wide as it is tall. A small one (an icon)
+-- sits at its own size in the middle of a 64-point tile, never blown up.
+--
+-- Several in a row (`Run`, pictures with nothing between them) sit on a
+-- tray: a quiet wash with a 16 corner, each picture 4 in from its edge and
+-- from the next, so each picture's corner is the tray's less that inset
+-- (12, concentric). They lay out in justified rows (up to three a row, as
+-- the column allows), each row as tall as fills the tray's width, so they
+-- read as one set.
+--
+-- While a picture comes, its frame holds its place, still and quiet: at the
+-- size it will be when that's known (each picture's size is kept once
+-- read, from the file's header alone: `ui.image_size`), otherwise the
+-- column's width at a screenshot's shape (16:10), which is where most land.
+-- When it comes it fades in, and a frame that has to change size eases to
+-- it (both at once with Reduce motion). A picture that was already here
+-- when its reply was drawn (a reload, a chat opened again, a reply being
+-- written) shows at once: nothing replays.
+--
+-- One that can't be read is a quiet line of its own: what it was and why,
+-- a link to its path where the reply's links open (Zeron keeps the link).
+-- It is read again on Zeron's backoff (screens/chat/reply_images).
+--
+-- Under the pointer (or with focus), Copy and, for a file on this Mac, Show
+-- in Finder sit at its top right, one glass pill 6 in from the corner, each
+-- a Tab stop. A secondary click has Open, Copy
+-- Image, Copy Path and Show in Finder. A click, or Enter, opens it in the
+-- lightbox, growing out of it, among the reply's other pictures (← →).
+--
+-- The reading is the caller's (`pictures`, screens/chat/reply_images): each
+-- asks for its file once, and what it is is kept there.
+--
+--   ReplyPicture.Single { pictures = p, src = "shots/run.png", alt = "Run",
+--     group = "reply:42", set = function() return …the reply's… end }
+--   ReplyPicture.Run { pictures = p, items = function() return { { src, alt }, … } end,
+--     group = "reply:42", set = … }
+
 local Icon = require("@self/icon")
 local IconButton = require("@self/icon_button").IconButton
 local Lightbox = require("@self/lightbox")
 local ContextMenu = require("@self/context_menu")
 local control = require("@self/control")
-local glass = require("@self/glass")
+local toolbar = require("@self/toolbar")
 local Motion = require("@self/motion")
 local locale = require("@self/locale")
-local toast = require("@self/toast")
+-- (By the alias the shell sets its opener on: one instance per path.)
 local Links = require("@ds/links")
+local image_actions = require("@self/image_actions")
+
+-- The glyph held in the frame while a picture is coming.
+local COMING_INK = 0.6
 
 local M = {}
 
@@ -43,25 +92,24 @@ export type RunProps = {
 	link_menu: ((target: string) -> { Links.Entry }?)?,
 }
 
-local function n(token: string, fallback: number): number
-	local v = ui.theme.get(token)
-	return if type(v) == "number" then v else fallback
+local function n(token: string): number
+	return ui.theme.get(token) :: number
 end
 
 local function measures(): { [string]: number }
 	return {
-		W = n("zeron.prose.picture.w", 660),
-		H = n("zeron.prose.picture.h", 420),
-		PLACE = n("zeron.prose.picture.place", 1.6),
-		R = n("zeron.prose.picture.radius", 12),
-		MIN = n("zeron.prose.picture.min", 64),
-		TALL = n("zeron.prose.picture.tall", 0.5),
-		WIDE = n("zeron.prose.picture.wide", 5),
-		INSET = n("zeron.prose.picture.tray.inset", 4),
-		ROW = n("zeron.prose.picture.tray.row", 300),
-		CONTROL = n("zeron.prose.picture.control.inset", 6),
-		THUMB_W = n("zeron.prose.picture.thumb.w", 240),
-		THUMB_H = n("zeron.prose.picture.thumb.h", 160),
+		W = n("zeron.prose.picture.w"),
+		H = n("zeron.prose.picture.h"),
+		PLACE = n("zeron.prose.picture.place"),
+		R = n("zeron.prose.picture.radius"),
+		MIN = n("zeron.prose.picture.min"),
+		TALL = n("zeron.prose.picture.tall"),
+		WIDE = n("zeron.prose.picture.wide"),
+		INSET = n("zeron.prose.picture.tray.inset"),
+		ROW = n("zeron.prose.picture.tray.row"),
+		CONTROL = n("zeron.prose.picture.control.inset"),
+		THUMB_W = n("zeron.prose.picture.thumb.w"),
+		THUMB_H = n("zeron.prose.picture.thumb.h"),
 	}
 end
 
@@ -185,30 +233,7 @@ function M.layout(list: { { src: string, w: number?, h: number? } }, inner: numb
 	return places, widest, math.max(0, y - gap)
 end
 
-local function copy_image(file: string)
-	local ok, promise = pcall(ui.call, "image.copy", { path = file })
-	if ok and promise then
-		promise:after(function()
-			toast.show { title = locale.s("ds.lightbox.image_copied"), tone = "success" }
-		end, function(err: any)
-			toast.show { title = locale.s("ds.lightbox.copy_failed"), body = tostring(err), tone = "danger" }
-		end)
-	end
-end
-
-local function copy_path(path: string)
-	ui.clipboard.write(path)
-	toast.show { title = locale.s("ds.lightbox.path_copied"), tone = "success" }
-end
-
-local function reveal(path: string)
-	local ok, promise = pcall(ui.call, "image.reveal", { path = path })
-	if ok and promise then
-		promise:after(nil, function(err: any)
-			toast.show { title = locale.s("ds.lightbox.reveal_failed", { platform = locale.platform() }), body = tostring(err), tone = "danger" }
-		end)
-	end
-end
+local copy_image, copy_path, reveal = image_actions.copy_image, image_actions.copy_path, image_actions.reveal
 
 local function now_of(pictures: Pictures, src: string): Picture
 	local p = pictures.resolve(src) or { state = "failed", error = locale.s("ds.reply_picture.not_a_picture") }
@@ -258,23 +283,20 @@ local function open_among(pictures: Pictures, set: () -> { Entry }, src: string,
 	end
 end
 
-local function control_button(icon: Icon.Name, label: any, radius: number, on_click: () -> (), focus: (boolean) -> ()): Node
-	return ui.div(glass.style({
-		rounded = ui.raw(radius, "concentric: the frame's corner less the controls' inset"),
-		IconButton {
-			icon = icon,
-			label = label,
-			size = "lg",
-			rounded = ui.raw(radius, "fills its glass square"),
-			on_click = on_click,
-			on_focus = function()
-				focus(true)
-			end,
-			on_blur = function()
-				focus(false)
-			end,
-		},
-	}, "island"))
+-- One of the controls in the pill at the top right.
+local function control_button(icon: Icon.Name, label: any, on_click: () -> (), focus: (boolean) -> ()): Node
+	return IconButton {
+		icon = icon,
+		label = label,
+		size = "md",
+		on_click = on_click,
+		on_focus = function()
+			focus(true)
+		end,
+		on_blur = function()
+			focus(false)
+		end,
+	}
 end
 
 type FrameProps = {
@@ -318,7 +340,6 @@ local Frame = ui.component(function(props: FrameProps): Node
 	local function controls_up(): boolean
 		return not props.thumb and ready() and roomy() and (hovered:get() or focused:get() > 0)
 	end
-	local inner = m.R - m.CONTROL
 	local function open()
 		if ready() then
 			open_among(pictures, props.set, src, props.group)
@@ -336,7 +357,7 @@ local Frame = ui.component(function(props: FrameProps): Node
 	end
 	local alpha = Motion.tween(ui.computed(function(): number
 		return if ready() then 1 else 0
-	end), { duration = 200, ease = Motion.EASE })
+	end), Motion.step("base", "standard"))
 	local picture = ui.presence(function(): string
 		return props.crop().crop
 	end, function(crop: string): Node
@@ -387,9 +408,9 @@ local Frame = ui.component(function(props: FrameProps): Node
 		relative = true,
 		rounded = "$zeron.prose.picture.radius",
 		overflow = "hidden",
-		border = 1,
+		border = control.HAIRLINE,
 		border_over = true,
-		border_color = "$border",
+		border_color = "$zeron.image_edge",
 		bg = "$hover",
 		focusable = true,
 		role = "button",
@@ -429,32 +450,37 @@ local Frame = ui.component(function(props: FrameProps): Node
 				items = "center",
 				justify = "center",
 				color = "$text.tertiary",
-				opacity = 0.6,
+				opacity = COMING_INK,
 				pointer_events = "none",
-				Icon { name = "gallery", size = 20 },
+				Icon { name = "gallery", size = "xl" },
 			}
 		),
-		ui.row {
-			absolute = true,
-			top = m.CONTROL,
-			right = m.CONTROL,
-			gap = "$space.1",
-			opacity = Motion.tween(ui.computed(function(): number
-				return if controls_up() then 1 else 0
-			end), { duration = 140, ease = Motion.EASE }),
-			pointer_events = function(): string
-				return if controls_up() then "auto" else "none"
-			end,
+		-- Its controls, top right: one pill, each action a Tab stop.
+		toolbar.Toolbar {
+			look = "island",
+			roving = false,
+			label = locale.t("ds.reply_picture.actions"),
+			box = {
+				absolute = true,
+				top = m.CONTROL,
+				right = m.CONTROL,
+				opacity = Motion.tween(ui.computed(function(): number
+					return if controls_up() then 1 else 0
+				end), Motion.step("fast", "standard")),
+				pointer_events = function(): string
+					return if controls_up() then "auto" else "none"
+				end,
+			},
 			ui.show(function(): boolean
 				local p = now()
 				return p.here == true and p.path ~= nil
-			end, control_button("folder", locale.t("ds.reply_picture.show_in_finder", { platform = locale.platform() }), inner, function()
+			end, control_button("folder", locale.t("ds.reply_picture.show_in_finder", { platform = locale.platform() }), function()
 				local p = now()
 				if p.path then
 					reveal(p.path)
 				end
 			end, focus)),
-			control_button("copy", locale.t("ds.reply_picture.copy_image"), inner, function()
+			control_button("copy", locale.t("ds.reply_picture.copy_image"), function()
 				local f = file()
 				if f ~= "" then
 					copy_image(f)
@@ -486,11 +512,11 @@ local Frame = ui.component(function(props: FrameProps): Node
 		w = if props.fixed then nil else Motion.tween(ui.computed(function(): number
 			local w = props.size()
 			return w
-		end), { duration = 200, ease = Motion.EASE }),
+		end), Motion.step("base", "standard")),
 		aspect = if props.fixed then nil else Motion.tween(ui.computed(function(): number
 			local w, h = props.size()
 			return w / h
-		end), { duration = 200, ease = Motion.EASE }),
+		end), Motion.step("base", "standard")),
 		items = function(): any
 			local p = now()
 			if p.state ~= "ready" then
@@ -570,7 +596,7 @@ function M.Line(props: LineProps): Node
 		hover = if click then { color = "$text.secondary" } else nil,
 		on_click = click,
 		context_menu = props.context_menu,
-		Icon { name = props.icon or "gallery", size = 16 },
+		Icon { name = props.icon or "gallery", size = "md" },
 		ui.text {
 			words,
 			literal = true,

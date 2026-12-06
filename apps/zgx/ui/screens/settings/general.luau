@@ -103,34 +103,14 @@ local function change(name: string, into: State<any>, next: any, method: string,
 end
 
 local function engine_switch(label: Message, read: () -> boolean?, write: (on: boolean) -> (), disabled: (() -> boolean)?): Node
-	return ui.component(function(): Node
-		local on = ui.use_state(read() or false)
-		ui.effect(function()
-			local v = read()
-			if v ~= nil and v ~= on:peek() then
-				on:set(v)
-			end
-		end)
-		return ui.div {
-			opacity = function()
-				return if disabled and disabled() then "$zeron.disabled" else 1
-			end,
-			disabled = function()
-				return disabled ~= nil and disabled()
-			end,
-			ds.Switch {
-				value = on,
-				label = label,
-				on_change = function(v: boolean)
-					if disabled and disabled() then
-						on:set(not v)
-						return
-					end
-					write(v)
-				end,
-			},
-		}
-	end)({})
+	return ds.Switch {
+		value = function(): boolean
+			return read() == true
+		end,
+		label = label,
+		disabled = disabled,
+		on_change = write,
+	}
 end
 
 local AUTO = "auto"
@@ -182,7 +162,6 @@ local function naming(): Node
 		return ds.Select {
 			value = chosen,
 			name = ui.t("settings.general.thread_naming.label"),
-			w = 200,
 			options = options,
 			on_change = function(v: string)
 				if v == AUTO then
@@ -219,9 +198,7 @@ ui.effect(function()
 	end
 end)
 
-local function row(key: string, props: any): Node
-	return search.anchor(key, ds.Settings.Row(props))
-end
+local row = search.row
 
 function M.view(): Node
 	visits.once("general", function()
@@ -245,9 +222,11 @@ function M.view(): Node
 							then ui.t("settings.general.language.system"):get()
 							else ui.t("settings.general.language.chosen"):get()
 					end,
+					-- (Its own id: its name is in whichever language it shows.)
+					control_width = "sm",
 					control = ui.div {
 						id = "settings-language",
-						ds.Select { value = language.chosen, name = ui.t("settings.general.language.label"), w = 180, options = language.options },
+						ds.Select { value = language.chosen, name = ui.t("settings.general.language.label"), options = language.options },
 					},
 				}),
 				row("send_with", {
@@ -257,7 +236,8 @@ function M.view(): Node
 							then ui.t("settings.general.send_with.enter"):get()
 							else ui.t("settings.general.send_with.mod_enter"):get()
 					end,
-					control = ds.Select { value = prefs.send_with, name = ui.t("settings.general.send_with.label"), w = 128, options = prefs.SEND_WITH },
+					control_width = "sm",
+					control = ds.Select { value = prefs.send_with, name = ui.t("settings.general.send_with.label"), options = prefs.SEND_WITH },
 				}),
 				row("compact_mode", {
 					label = ui.t("settings.general.compact_mode.label"),

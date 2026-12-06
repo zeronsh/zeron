@@ -1,20 +1,22 @@
 -- A Settings row renamed where it stands (Devices', Projects'): its name turns into a field over the row, the field's words exactly where the name's were, Save an
 
 local ds = require("@ds")
+local control = require("@ds/control")
+local sizes = require("@ds/sizes")
 
 local M = {}
 
 function M.lead(icon: any): Node
 	return ui.row {
-		w = 28,
-		h = 28,
+		w = sizes.ROW_LEAD,
+		h = sizes.ROW_LEAD,
 		shrink = 0,
 		items = "center",
 		justify = "center",
 		rounded = "$radius.lg",
 		bg = "$zeron.secondary.bg",
 		color = "$text.secondary",
-		ds.Icon { name = icon, size = 16 },
+		ds.Icon { name = icon, size = "md" },
 	}
 end
 
@@ -58,7 +60,9 @@ function M.Row(props: Props): Node
 				top = 0,
 				bottom = 0,
 				px = "$space.4",
-				gap = ui.raw(3, "the field's text on the row's name"),
+				-- (The field's words on the name's: the row's 12 between its
+				-- lead and its name, less the field's 8 of padding and 1 edge.)
+				gap = ui.raw((ui.theme.get("space.3") :: number) - (ui.theme.get("space.2") :: number) - control.HAIRLINE, "the field's text on the row's name"),
 				items = "center",
 				props.lead(),
 				ds.TextField {

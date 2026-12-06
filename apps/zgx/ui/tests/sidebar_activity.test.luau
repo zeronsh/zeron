@@ -188,7 +188,8 @@ test("Activity: the view menu opens its settings, and holds what it stands aside
 	expect(line("Last updated"):find("disabled", 1, true) ~= nil).to_be(true)
 	expect(line("Empty projects"):find("disabled", 1, true) ~= nil).to_be(true)
 	expect(line("Create section"):find("disabled", 1, true) ~= nil).to_be(true)
-	app:click('role:button "Activity settings…"')
+	-- Its settings: their page.
+	app:click('role:menuitem "Activity settings…"')
 	settle(app)
 	expect(app:has('"Activity sidebar"')).to_be(true)
 	expect(app:has('"Archive idle chats"')).to_be(true)
@@ -198,7 +199,7 @@ test("Activity: turned off from the view menu, the sidebar is grouped again", fu
 	local app = open()
 	app:click(`{SIDE} >> role:button "Sidebar view options"`)
 	settle(app)
-	app:click('role:checkbox "Activity"')
+	app:click('role:menuitemcheckbox "Activity"')
 	settle(app)
 	expect(app:state(ON)).to_be(false)
 	expect(shows(app, "Atlas")).to_be(true)

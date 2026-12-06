@@ -1,7 +1,10 @@
 -- Settings → Projects: the folders your sessions work in, under the device each is on (this one first, then your other computers, then Cloud's), each with its til
 
+local motion = require("@ds/motion")
 local ds = require("@ds")
 local Menu = require("@ds/menu")
+local control = require("@ds/control")
+local sizes = require("@ds/sizes")
 local locale = require("@ds/locale")
 local toast = require("@ds/toast")
 local sessions = require("@account/sessions")
@@ -352,15 +355,7 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 	local merged = p:peek().members ~= nil
 	local menu_open = ui.use_state(false)
 	local trigger = ui.ref()
-	local function refocus()
-		ui.after(0, function()
-			local el = trigger:peek()
-			if el then
-				el:focus()
-			end
-		end)
-	end
-	local more = ds.IconButton {
+	local more = ds.IconButton(Menu.trigger {
 		icon = "more-horizontal",
 		label = ui.t("settings.projects.more_for", { name = p:peek().name }),
 		size = "md",
@@ -368,7 +363,10 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 		on_click = function()
 			menu_open:set(not menu_open:peek())
 		end,
-	}
+	})
+	-- Its name and icon in the window's one editor (Edit project: the
+	-- sidebar's, screens/shell/project_editor), on every device. (A Cloud
+	-- row's: what's saved goes to each of its projects.)
 	local function edit()
 		local now = p:peek()
 		local others: { string }? = nil
@@ -384,7 +382,7 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 	end
 	local function face(): Node
 		return ds.Tile {
-			size = 28,
+			size = sizes.ROW_LEAD,
 			project = if merged
 				then function(): string?
 					return p:get().id
@@ -413,20 +411,19 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 			focusable = true,
 			cursor = "pointer",
 			rounded = "$radius.md",
-			hover = { opacity = 0.85 },
-			active = { opacity = 0.7 },
-			focus = { outline = "$zeron.focus.width", outline_color = "$zeron.focus.ring", outline_offset = 2 },
+			hover = { opacity = control.FADE.hover },
+			active = { opacity = control.FADE.pressed },
+			focus = control.ring,
 			on_click = edit,
 			face(),
 		}
 	end
-	local menu = ui.menu(Menu.panel {
+	local menu = ui.menu(Menu.more {
 		open = menu_open,
 		anchor = more,
-		placement = { side = "bottom", align = "end", offset = 4 },
-		w = 220,
 		Menu.Group {
 			Menu.Row {
+				role = "menuitem",
 				icon = "pen",
 				label = locale.s("settings.projects.rename"),
 				on_click = function()
@@ -436,6 +433,7 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 				end,
 			},
 			Menu.Row {
+				role = "menuitem",
 				icon = "palette",
 				label = locale.s("settings.projects.change_icon"),
 				on_click = function()
@@ -448,6 +446,7 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 					return p:get().device == sessions.here:get()
 				end,
 				Menu.Row {
+					role = "menuitem",
 					icon = "folder",
 					label = locale.s("settings.projects.show", { platform = locale.platform() }),
 					on_click = function()
@@ -463,6 +462,7 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 		Menu.Rule {},
 		Menu.Group {
 			Menu.Row {
+				role = "menuitem",
 				icon = "trash-bin-minimalistic",
 				label = locale.s("settings.projects.remove"),
 				danger = true,
@@ -506,11 +506,11 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 		end,
 		on_save = function()
 			save_rename(id)
-			refocus()
+			Menu.refocus(trigger)
 		end,
 		on_cancel = function()
 			renaming:set("")
-			refocus()
+			Menu.refocus(trigger)
 		end,
 	}
 end
@@ -609,14 +609,15 @@ function M.view(): Node
 		ds.Settings.Page {
 			title = ui.t("settings.projects.title"),
 			description = ui.t("settings.projects.description"),
-			trail = ui.row {
+			-- The search beside the one action, over the list it filters.
+			actions = ui.row {
 				gap = "$space.2",
 				items = "center",
 				ds.SearchField {
 					value = query,
 					placeholder = ui.t("settings.projects.find") :: any,
 					size = "sm",
-					w = 180,
+					w = sizes.FIELD.search,
 					name = ui.t("settings.projects.find") :: any,
 				},
 				ds.Button { ui.t("settings.projects.add"), size = "sm", on_click = add_project },
@@ -625,8 +626,8 @@ function M.view(): Node
 				"projects",
 				ui.presence(list_kind, list_body, {
 					w_full = true,
-					enter = { opacity = { 0, 1 }, duration = 120 },
-					exit = { opacity = 0, duration = 60 },
+					enter = motion.timed({ opacity = { 0, 1 } }, "fast"),
+					exit = motion.timed({ opacity = 0 }, "instant"),
 					mode = "wait",
 				})
 			),

@@ -1,7 +1,10 @@
 --!strict
 
+local motion = require("@ds/motion")
+local InlineError = require("@ds/inline_error")
 local ds = require("@ds")
 local words = require("@screens/plugins/words")
+local Text = require("@ds/text")
 
 local M = {}
 
@@ -44,15 +47,15 @@ local function fact(icon: string, title: string | Message, detail: (string | Mes
 		ui.div {
 			pt = "$zeron.space.hair",
 			color = if tone then tone else "$text.secondary",
-			ds.Icon { name = icon :: any, size = 16 },
+			ds.Icon { name = icon :: any, size = "md" },
 		},
 		ui.column {
 			grow = 1,
 			min_w = 0,
 			gap = "$zeron.space.hair",
-			ui.text { title, text_size = "$font.size.md", line_height = "$font.line.md", color = "$text.primary", wrap = true },
+			Text { title, style = "body", wrap = true },
 			if detail
-				then ui.text { detail, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary", wrap = true }
+				then Text { detail, style = "caption", tone = "secondary", wrap = true }
 				else nil,
 		},
 	}
@@ -95,15 +98,12 @@ local function body(key: string): Node
 				grow = 1,
 				min_w = 0,
 				gap = "$space.1",
-				ui.text {
+				Text {
 					if keep
 						then ui.t("templates.consent.keep_title", { name = it.name })
 						else ui.t("templates.consent.install_title", { name = it.name }),
+					style = "heading",
 					heading = 1,
-					text_size = "$font.size.lg",
-					line_height = "$font.line.lg",
-					weight = "$font.weight.semibold",
-					color = "$text.primary",
 					wrap = true,
 				},
 				ui.row {
@@ -174,13 +174,10 @@ local function body(key: string): Node
 			gap = "$space.2",
 			ui.show(function(): boolean
 				return consent:get().error ~= nil
-			end, ui.text {
+			end, InlineError {
 				function(): string
 					return consent:get().error or ""
 				end,
-				text_size = "$font.size.sm",
-				color = "$zeron.tone.danger.ink",
-				wrap = true,
 			}),
 			ui.row {
 				w_full = true,
@@ -231,7 +228,7 @@ function M.View(): Node
 			end
 			local a = it.author or {}
 			return `{it.keep or it.pending}@{it.hash}:{a.kind or ""}:{a.username or ""}:{a.reason or ""}`
-		end, body, { w_full = true, h_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" }),
+		end, body, motion.swap({ w_full = true, h_full = true })),
 	}
 end
 

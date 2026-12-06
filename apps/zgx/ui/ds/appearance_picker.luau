@@ -4,6 +4,8 @@ local control = require("@self/control")
 local look = require("@self/look")
 local locale = require("@self/locale")
 local palettes = require("@self/palettes")
+local Text = require("@self/text")
+local motion = require("@self/motion")
 
 export type Props = {
 	scheme: State<string>,
@@ -68,7 +70,7 @@ local function miniature(on_dark: boolean, chosen_ink: () -> string): Node
 				p = "$zeron.space.hair",
 				justify = "end",
 				rounded = "$radius.full",
-				border = 1,
+				border = control.HAIRLINE,
 				border_color = "$border",
 				ui.div {
 					w = COMPOSER - 2 * 3,
@@ -112,10 +114,10 @@ local function scheme_card(scheme: State<string>, chosen_ink: () -> string, valu
 		p = ui.raw(INSET, "the card's even inset round its window"),
 		gap = "$space.1",
 		rounded = "$radius.xl",
-		border = 1,
+		border = control.HAIRLINE,
 		bg = "$zeron.option.bg",
 		border_color = "$zeron.option.edge",
-		hover = { bg = "$hover" },
+		hover = control.wash(),
 		focus = control.ring,
 		on_click = pick,
 		on_key = function(e)
@@ -128,18 +130,16 @@ local function scheme_card(scheme: State<string>, chosen_ink: () -> string, valu
 		ui.div {
 			w_full = true,
 			shrink = 0,
-			rounded = ui.raw(control.nest("$radius.xl", 1, INSET), "the card's corner, its edge and inset in"),
+			rounded = control.nested("$radius.xl", 1, INSET),
 			overflow = "hidden",
 			preview,
 		},
-		ui.text {
+		Text {
 			label,
+			style = "caption_strong",
 			w_full = true,
 			py = "$space.1",
 			align = "center",
-			text_size = "$font.size.sm",
-			line_height = "$font.line.sm",
-			weight = "$font.weight.medium",
 			color = function()
 				return if on() then "$text.primary" else "$text.secondary"
 			end,
@@ -151,12 +151,12 @@ local function scheme_card(scheme: State<string>, chosen_ink: () -> string, valu
 			right = -1,
 			bottom = -1,
 			rounded = "$radius.xl",
-			border = 2,
+			border = control.RING,
 			border_color = chosen_ink,
 			pointer_events = "none",
 			opacity = ui.tween(ui.computed(function(): number
 				return if on() then 1 else 0
-			end), { duration = 140 }),
+			end), motion.step("fast")),
 		},
 	}
 end
@@ -207,12 +207,12 @@ local function swatch(accent: State<string>, a: look.Accent): Node
 			right = 0,
 			bottom = 0,
 			rounded = "$radius.full",
-			border = 2,
+			border = control.RING,
 			border_color = "$text.secondary",
 			pointer_events = "none",
 			opacity = ui.tween(ui.computed(function(): number
 				return if on() then 1 else 0
-			end), { duration = 140 }),
+			end), motion.step("fast")),
 		},
 	}
 end

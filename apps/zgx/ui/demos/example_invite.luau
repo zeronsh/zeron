@@ -1,128 +1,73 @@
-local ds = require("@ds")
-local kit = require("@demos/example_kit")
+-- Invite your teammates: the real step (screens/onboarding/invite), in
+-- setup's window, fed by the styleguide's made-up Zeron
+-- (styleguide/fixtures/setup). Each state is the addresses typed and what
+-- Zeron answers; a sending's own states (Sending…, one refused, nothing
+-- sent) come from pressing Send, as in the app.
 
-local emails = ui.state("ex_inv_emails", { "theo@halcyon.dev", "priya@halcyon.dev" })
-local shown = ui.state("ex_inv_state", "typing")
-local sent = ui.state("ex_inv_sent", false)
+local fixture = require("@styleguide/fixtures/setup")
+local invite = require("@screens/onboarding/invite")
 
-local function valid(s: string): boolean
-	return string.match(s, "^[^@%s]+@[^@%s]+%.[^@%s]+$") ~= nil
-end
-local function bad(list: { string }): number
-	local n = 0
-	for _, e in list do
-		n += if valid(e) then 0 else 1
-	end
-	return n
-end
+local shown = ui.state("ex_inv_shown", "typing")
 
-local INVITED = {
-	{ id = "theo", name = "Theo Lindqvist", email = "theo@halcyon.dev" },
-	{ id = "priya", name = "Priya Raman", email = "priya@halcyon.dev" },
+type Scene = fixture.Scene
+
+local TWO = { "theo@halcyon.dev", "priya@halcyon.dev" }
+
+local SCENES: { [string]: { seed: { string }?, invited: { string }?, zeron: fixture.Zeron? } } = {
+	empty = {},
+	typing = { seed = TWO },
+	invalid = { seed = { "theo@halcyon.dev", "priya@halcyon.dev", "ines@halcyon" } },
+	sent = { invited = TWO },
+	refused = {
+		seed = { "theo@halcyon.dev", "priya@halcyon.dev", "mara@halcyon.dev" },
+		zeron = {
+			invite = function(_org: string, emails: { string }): fixture.Reply
+				local sent = table.clone(emails)
+				local last = table.remove(sent)
+				return { value = { sent = sent, failed = { { email = last, error = "exists" } } }, ms = 500 }
+			end,
+		},
+	},
+	nothing = { seed = TWO, zeron = { invite = { word = "offline", ms = 500 } } },
 }
 
 return {
 	id = "ex_invite",
 	title = "Invite your teammates",
-	about = "Setup's step after naming the organization. Emails turning into chips as they are typed, one that can't be sent to saying so, and the step once the invites have gone.",
+	source = "screens/onboarding/invite.luau",
+	about = "The real step, after naming the organization: addresses become chips as they're typed, one that can't be sent to says so under the field, and the way on sends them, Skip for now beside it until some have gone. Sent lists who got one. One refused and Nothing sent show on Send: the address Zeron wouldn't send to stays in the field, and the line under the title says why.",
 	demo = function()
-		ui.effect(function()
-			local s = shown:get()
-			sent:set(s == "sent")
-			if s == "typing" then
-				emails:set({ "theo@halcyon.dev", "priya@halcyon.dev" })
-			elseif s == "invalid" then
-				emails:set({ "theo@halcyon.dev", "priya@halcyon.dev", "ines@halcyon" })
-			elseif s == "empty" then
-				emails:set({})
-			end
-		end)
-		local function problem(): string?
-			local n = bad(emails:get())
-			if n == 0 then
-				return nil
-			end
-			return if n == 1 then "One address doesn't look right." else `{n} addresses don't look right.`
-		end
-		local form = ui.column {
-			w_full = true,
-			gap = "$space.4",
-			ds.TokenField {
-				value = emails,
-				name = "Email addresses",
-				placeholder = "name@company.com",
-				valid = valid,
-				error = problem,
-				hint = "Enter or a comma adds another. They join as members.",
-				size = "lg",
-				w_full = true,
-				autofocus = true,
-			},
-		}
-		local rows: { Node } = {}
-		for _, p in INVITED do
-			table.insert(rows, ds.Settings.Row {
-				label = p.name,
-				description = p.email,
-				lead = ds.Avatar { seed = p.id, size = 32, label = p.name },
-				control = ds.Badge { "Invited", tone = "info" },
-			})
-		end
-		local done = ui.column {
-			w_full = true,
-			gap = "$space.4",
-			ds.Settings.Group(rows :: any),
-		}
-		return kit.stage {
+		return fixture.stage {
 			states = {
+				{ value = "empty", label = "Empty" },
 				{ value = "typing", label = "Typing" },
 				{ value = "invalid", label = "Invalid" },
-				{ value = "empty", label = "Empty" },
 				{ value = "sent", label = "Sent" },
+				{ value = "refused", label = "One refused" },
+				{ value = "nothing", label = "Nothing sent" },
 			},
 			state = shown,
-			w = 680,
-			h = 500,
-			kit.step {
-				step = 2,
-				count = 3,
-				back = kit.back {},
-				aside = ui.show(function()
-					return not sent:get()
-				end, kit.quiet { label = "Skip for now" }),
-				continue = {
-					label = function()
-						if sent:get() then
-							return "Continue"
-						end
-						local n = #emails:get()
-						return if n == 0 then "Send invites" elseif n == 1 then "Send 1 invite" else `Send {n} invites`
-					end,
-					disabled = function()
-						if sent:get() then
-							return false
-						end
-						local list = emails:get()
-						return #list == 0 or bad(list) > 0
-					end,
-					on_click = function()
-						if not sent:peek() then
-							shown:set("sent")
-						end
-					end,
-				},
-				kit.form {
-					title = "Invite your teammates",
-					body = function()
-						return if sent:get()
-							then "2 invites sent. They'll get an email from Zeron."
-							else "Chats and agents you share stay in step for everyone."
-					end,
-					ui.show(function()
-						return sent:get()
-					end, done, form),
-				},
-			},
+			key = function(): string
+				return shown:get()
+			end,
+			scene = function(): Scene
+				local s = SCENES[shown:peek()] or SCENES.typing
+				return {
+					step = "invite",
+					seed = s.seed,
+					invited = s.invited,
+					zeron = s.zeron,
+					org = { name = "Halcyon Labs", admin = true },
+				}
+			end,
+			screen = function(scene: Scene): Node
+				return invite {
+					opens_with = scene.seed,
+					plain_addresses = true,
+					on_back = fixture.note("on_back: actions.back(), to Your card (naming the organization is done for good)."),
+					on_continue = fixture.note("on_continue: actions.next(), on to Connect GitHub."),
+				}
+			end,
 		}
 	end,
 }

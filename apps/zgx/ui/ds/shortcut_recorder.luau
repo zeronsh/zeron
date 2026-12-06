@@ -3,6 +3,7 @@
 local Button = require("@self/button")
 local control = require("@self/control")
 local locale = require("@self/locale")
+local Kbd = require("@self/kbd")
 
 export type Props = {
 	value: () -> string,
@@ -108,7 +109,8 @@ M.Recorder = ui.component(function(props: Props): Node
 		relative = true,
 		Button {
 			ref = button,
-			tone = "secondary",
+			-- (Ghost: its caps are the control's face.)
+			tone = "ghost",
 			size = "sm",
 			label = function(): string
 				if listening:get() then
@@ -123,11 +125,18 @@ M.Recorder = ui.component(function(props: Props): Node
 					props.on_listening(true)
 				end
 			end,
-			ui.text {
+			ui.show(listening, ui.text {
 				function(): string
-					return if listening:get() then locale.s("ds.shortcut_recorder.press_waiting") else M.shown(props.value())
+					return locale.s("ds.shortcut_recorder.press_waiting")
 				end,
-			},
+			}, ui.presence(props.value, function(combo: string): Node
+				if combo == "" then
+					return ui.text { function(): string
+						return M.shown("")
+					end }
+				end
+				return Kbd { keys = combo }
+			end)),
 		},
 		ui.show(listening, ui.div {
 			capture_keys = true,

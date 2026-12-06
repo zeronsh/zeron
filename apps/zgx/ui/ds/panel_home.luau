@@ -11,20 +11,23 @@ local SessionRow = require("@self/session_row")
 local Tile = require("@self/tile")
 local ContextMenu = require("@self/context_menu")
 local IconButton = require("@self/icon_button").IconButton
+local Text = require("@self/text")
+local SectionTitle = require("@self/section_title")
 
 local M = {}
 
 M.ROW_H = SessionRow.SLOT
 M.ROW_RADIUS = "$radius.lg"
-M.ICON = 18
+M.ICON = control.ICON.lg
 local PAD = "$space.2"
 local PAD_PT = 8
 M.LANE_H = 32
 M.LANE_FIRST = 5
-local SLIDE = { duration = 260, ease = "out(3)" }
+-- How a list opens and closes: the sidebar's own move.
+local SLIDE = { duration = motion.STEPS.slow, ease = motion.CURVES.enter }
 
 function M.inner(inset: number, outer: any?): any
-	return ui.raw(control.nest(outer or M.ROW_RADIUS, inset), "nested in the panel home's row")
+	return control.nested(outer or M.ROW_RADIUS, inset)
 end
 
 export type RowProps = {
@@ -73,7 +76,7 @@ function M.Row(props: RowProps): Node
 		color = if muted then "$text.secondary" else "$text.primary",
 		theme = { radius = { sm = control.nest(M.ROW_RADIUS, (h - 20) / 2) } },
 		glyph(props.icon, props.lead, muted),
-		ui.text { props.label, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.md" },
+		Text { props.label, style = "body", tone = "inherit", grow = 1, min_w = 0, truncate = true },
 		props.trail,
 	}
 	if props.on_click then
@@ -111,18 +114,18 @@ function M.Choice(props: ChoiceProps): Node
 		icon = props.icon,
 		label = props.label,
 		on_click = props.on_click,
-		trail = Kbd { text = props.key, size = "md", tone = "quiet" },
+		trail = Kbd { text = props.key, tone = "quiet" },
 	}
 end
 
 function M.Heading(props: { label: string | Message | () -> string, trail: Node? }): Node
 	return ui.row {
 		w_full = true,
-		h = 28,
+		h = control.SCALE.sm,
 		px = PAD,
 		items = "center",
 		gap = "$space.2",
-		ui.text { props.label, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.tertiary" },
+		SectionTitle { props.label, grow = 1, min_w = 0 },
 		props.trail,
 	}
 end
@@ -517,10 +520,8 @@ function M.Lanes(props: LanesProps): Node
 		end
 		slide += 1
 		local this = slide
-		going = anime.animate(shown, motion.params({
+		going = anime.animate(shown, motion.params(motion.timed({
 			value = to,
-			duration = SLIDE.duration,
-			ease = SLIDE.ease,
 			onComplete = function()
 				if slide == this then
 					going = nil
@@ -530,7 +531,7 @@ function M.Lanes(props: LanesProps): Node
 					settles:set(settles:peek() + 1)
 				end
 			end,
-		}))
+		}, "slow", "enter") :: TableParams))
 	end)
 	local function list_h(): number
 		return math.floor(math.min(shown:get(), drawn_h:get()) + 0.5)
@@ -642,13 +643,13 @@ function M.Lanes(props: LanesProps): Node
 					end,
 					lead = function(badge: () -> any): Node
 						if g.kind == "project" then
-							return SessionRow.tile(ui.text {
+							return SessionRow.tile(Text {
 								string.upper(string.sub(g.name, 1, 1)),
-								text_size = "$font.size.xs",
-								weight = "$font.weight.semibold",
+								style = "label",
+								tone = "inherit",
 							}, badge, g.hue or "gray", g.src, g.emoji, g.project)
 						end
-						return SessionRow.tile(Icon { name = if g.here then "laptop" elseif g.cloud then "cloud" else "remote-server", size = 12 }, badge)
+						return SessionRow.tile(Icon { name = if g.here then "laptop" elseif g.cloud then "cloud" else "remote-server", size = "xs" }, badge)
 					end,
 					count = function(): number
 						return (now:get() :: Item).n or 0
@@ -716,7 +717,7 @@ function M.Lanes(props: LanesProps): Node
 							name = function(): Icon.Name
 								return (props.icon :: (Lane) -> Icon.Name?)(lane()) or "global"
 							end :: any,
-							size = 14,
+							size = "sm",
 						},
 					}
 					else nil,
@@ -766,7 +767,7 @@ function M.Lanes(props: LanesProps): Node
 				if not (el and at) then
 					return
 				end
-				local menu_w = (ui.theme.get("zeron.menu.width") :: number?) or 232
+				local menu_w = (ui.theme.get("zeron.menu.width") :: number)
 				local x, y, w, h = el.x or 0, el.y or 0, el.width or 0, el.height or 0
 				at(x + w - menu_w, y + h + 4)
 			end,

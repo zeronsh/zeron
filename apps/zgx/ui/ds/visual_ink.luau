@@ -1,3 +1,23 @@
+-- An agent visual's ink: the colour words its script may use (crates/visual
+-- style.rs: `text`, `muted`, `faint`, `accent`, `on-accent`, `success`,
+-- `warning`, `danger`, `border`, `chart1` to `chart6`) as this design
+-- system's theme tokens, so a visual follows the theme, light or dark, and
+-- any template's. And its numbers as the script formats them.
+--
+--   ink.paint(color)       a token ("$accent"), or for a colour the script
+--                          mixed or faded, its value in the theme now
+--   ink.canvas(color)      the same for a canvas's paint (a plain string)
+--   ink.hex(color)         `#rrggbbaa` in the theme now (a scene's, a
+--                          shader's: drawn off the window)
+--   ink.series(i)          the i-th chart colour (1-based, cycling)
+--   ink.format(n, fmt)     `fmt` = { prefix, unit, decimals? }, as
+--                          crates/visual `NumberFormat`: 1,234.5 ms
+--
+-- The chart colours: the accent first, then five fixed hues of the six
+-- (`zeron.visual.series.*`), the one nearest the accent's hue left out, so
+-- no two series read alike whatever the accent (the shipping app's rule).
+
+local look = require("@self/look")
 local M = {}
 
 local TOKENS: { [string]: string } = {
@@ -51,7 +71,7 @@ end
 
 local function series_tokens(): { string }
 	ui.theme.current:get()
-	local accent = ui.theme.get("accent")
+	local accent = look.worn("accent")
 	local skip = #HUES
 	if type(accent) == "string" then
 		local h, s = hue_of(accent)
@@ -97,7 +117,7 @@ local function resolve(name: string): string
 		return if #name == 7 then name .. "ff" else name
 	end
 	local token = token_of(name) or "$text.primary"
-	local v = ui.theme.get(string.sub(token, 2))
+	local v = look.worn(string.sub(token, 2))
 	return if type(v) == "string" then v else "#808080ff"
 end
 

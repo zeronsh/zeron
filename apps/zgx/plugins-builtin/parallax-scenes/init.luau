@@ -2,7 +2,7 @@
 
 local zeron = require("./zeron")("parallax-scenes")
 local scenes = require("./scenes")
-local motion = require("@ds/motion")
+local motion = require("@ds/motion") :: any
 
 local chosen = zeron.setting("scene")
 local parallax = zeron.setting("parallax")

@@ -150,9 +150,7 @@ local function remove(id: string)
 	end, refused)
 end
 
-local function row(key: string, props: any): Node
-	return search.anchor(key, ds.Settings.Row(props))
-end
+local row = search.row
 local function microphones(): { any }
 	local saved = prefs.dictation_input:get()
 	local options = { { value = "system", label = ui.t("settings.voice.system_default"):get() } }
@@ -348,7 +346,7 @@ function M.view(): Node
 						end,
 						ds.Settings.Row {
 							label = ui.t("settings.voice.microphone"),
-							control = ds.Select { value = prefs.dictation_input, options = microphones, name = ui.t("settings.voice.microphone"), w = 200 },
+							control = ds.Select { value = prefs.dictation_input, options = microphones, name = ui.t("settings.voice.microphone") },
 						},
 					}
 				),

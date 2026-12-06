@@ -5,7 +5,16 @@ local api = require("@account/api")
 local state = require("./state")
 local actions = require("./actions")
 
-export type Props = { step: number?, count: number?, on_back: () -> (), on_continue: () -> () }
+export type Props = {
+	step: number?,
+	count: number?,
+	on_back: () -> (),
+	on_continue: () -> (),
+	-- The addresses its field opens with (none by default).
+	opens_with: { string }?,
+	-- Those sent drawn plainly, whatever Settings hides (made-up addresses).
+	plain_addresses: boolean?,
+}
 
 local function valid(s: string): boolean
 	return string.match(s, "^[^@%s]+@[^@%s]+%.[^@%s]+$") ~= nil
@@ -26,7 +35,9 @@ local WHY: { [string]: boolean } = { invalid = true, exists = true }
 type Problem = { why: string?, email: string?, more: number?, word: string? }
 
 return function(props: Props): Node
-	local emails = ui.use_state({} :: { string })
+	local emails = ui.use_state(props.opens_with or {} :: { string })
+	-- Who's been sent one, in this run (kept by setup, so a return here
+	-- lists them again).
 	local sent = state.invited
 	local sending = ui.use_state(false)
 	local problem = ui.use_state(nil :: Problem?)
@@ -88,7 +99,7 @@ return function(props: Props): Node
 	local function invited(email: string): Node
 		return ds.Settings.Row {
 			label = email,
-			private_label = true,
+			private_label = not props.plain_addresses,
 			truncate = true,
 			lead = ds.Avatar { seed = email, size = 32, label = ui.t("onboarding.invite.invited_teammate") :: any },
 			control = ds.Badge { ui.t("onboarding.invite.invited"), tone = "info" },

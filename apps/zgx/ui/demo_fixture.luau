@@ -4,7 +4,6 @@ ds.setup()
 
 local EXAMPLES: { [string]: string } = {
 	appearance = "@demos/example_appearance",
-	orgs = "@demos/example_orgs",
 	members = "@demos/example_members",
 	plugins = "@demos/example_plugins",
 }

@@ -1,6 +1,9 @@
 --!strict
 
 local ds = require("@ds")
+local InlineError = require("@ds/inline_error")
+local control = require("@ds/control")
+local sizes = require("@ds/sizes")
 local locale = require("@ds/locale")
 local PanelHome = require("@ds/panel_home")
 local Icon = require("@ds/icon")
@@ -14,6 +17,7 @@ local Dock = require("@app/screens/chat/dock")
 local api = require("@app/screens/panel/home_api")
 local Previews = require("@app/screens/panel/previews")
 local lanes_seen = require("@app/screens/panel/lanes_seen")
+local Text = require("@ds/text")
 
 local M = {}
 
@@ -165,10 +169,11 @@ local function info(sid: string): Node
 		gap = "$zeron.list.gap",
 		PanelHome.Row {
 			id = "panel-home-device",
+			tone = "muted",
 			lead = ui.presence(function(): string
 				return device_icon(device())
 			end, function(name: string): Node
-				return Icon { name = name :: Icon.Name, size = 16 }
+				return Icon { name = name :: Icon.Name, size = "md" }
 			end),
 			label = function(): string
 				local d = device()
@@ -179,7 +184,7 @@ local function info(sid: string): Node
 				label = locale.t("panel.home.away"),
 				tooltip = Tooltip { locale.t("panel.home.away") },
 				color = "$warning",
-				Icon { name = "wifi-off", size = 14 },
+				Icon { name = "wifi-off", size = "sm" },
 			}),
 		},
 		ui.presence(function(): string
@@ -193,6 +198,7 @@ local function info(sid: string): Node
 			local id = p.id
 			return PanelHome.Row {
 				id = "panel-home-project",
+				tone = "muted",
 				lead = Tile {
 					label = function(): string?
 						local now = project_of(id)
@@ -229,6 +235,7 @@ local function info(sid: string): Node
 			w_full = true,
 			PanelHome.Row {
 				id = "panel-home-branch",
+				tone = "muted",
 				icon = "git-branch",
 				label = branch,
 				tooltip = branch,
@@ -413,8 +420,8 @@ local function actions(props: Props, sid: string): Node
 			items = "center",
 			rounded = PanelHome.ROW_RADIUS,
 			color = "$text.primary",
-			hover = { bg = "$hover" },
-			focus = require("@ds/control").ring,
+			hover = control.wash(),
+			focus = control.ring,
 			on_click = function()
 				run(a:peek())
 			end,
@@ -435,19 +442,20 @@ local function actions(props: Props, sid: string): Node
 				ui.presence(function(): string
 					return action_icon(a:get().icon)
 				end, function(n: string): Node
-					return Icon { name = n :: Icon.Name, size = 16 }
+					return Icon { name = n :: Icon.Name, size = "md" }
 				end),
 			},
-			ui.text {
+			Text {
 				function(): string
 					local now_a = a:get()
 					return if now_a.setup then locale.s("panel.home.setup_suffix", { name = now_a.name }) else now_a.name
 				end,
+				style = "body",
+				tone = "inherit",
 				literal = true,
 				grow = 1,
 				min_w = 0,
 				truncate = true,
-				text_size = "$font.size.md",
 			},
 			ds.IconButton {
 				class = "panel-home-edit-action",
@@ -491,8 +499,8 @@ local function actions(props: Props, sid: string): Node
 			items = "center",
 			rounded = PanelHome.ROW_RADIUS,
 			color = "$text.primary",
-			hover = { bg = "$hover" },
-			focus = require("@ds/control").ring,
+			hover = control.wash(),
+			focus = control.ring,
 			on_click = function()
 				edit({ name = d:peek().name, command = d:peek().command, icon = d:peek().icon, setup = d:peek().setup })
 			end,
@@ -513,33 +521,33 @@ local function actions(props: Props, sid: string): Node
 				ui.presence(function(): string
 					return action_icon(d:get().icon)
 				end, function(n: string): Node
-					return Icon { name = n :: Icon.Name, size = 16 }
+					return Icon { name = n :: Icon.Name, size = "md" }
 				end),
 			},
-			ui.text {
+			Text {
 				function(): string
 					return d:get().name
 				end,
+				style = "body",
+				tone = "secondary",
 				literal = true,
 				grow = 1,
 				min_w = 0,
 				truncate = true,
-				text_size = "$font.size.md",
-				color = "$text.secondary",
 			},
 			ds.Badge { locale.t("panel.home.import") },
 		}
 	end
 	local function note(text: () -> string): Node
-		return ui.text {
+		return Text {
 			text,
+			style = "caption",
+			tone = "tertiary",
 			literal = true,
 			w_full = true,
 			px = "$space.2",
 			py = "$space.1",
 			wrap = true,
-			text_size = "$font.size.sm",
-			color = "$text.tertiary",
 		}
 	end
 
@@ -553,24 +561,24 @@ local function actions(props: Props, sid: string): Node
 			label = locale.t(`panel.home.editor.icon_{n}`),
 			tooltip = locale.s(`panel.home.editor.icon_{n}`),
 			checked = on,
-			w = 34,
-			h = 34,
+			w = sizes.GLYPH_CHOICE,
+			h = sizes.GLYPH_CHOICE,
 			items = "center",
 			justify = "center",
 			rounded = "$radius.lg",
 			cursor = "pointer",
 			bg = function(): string
-				return if on() then "$zeron.selected.flat.bg" else "#00000000"
+				return if on() then "$zeron.selected.flat.bg" else "transparent"
 			end,
 			color = function(): string
 				return if on() then "$text.primary" else "$text.secondary"
 			end,
-			hover = { bg = "$hover", color = "$text.primary" },
-			focus = require("@ds/control").ring,
+			hover = control.wash("$text.primary"),
+			focus = control.ring,
 			on_click = function()
 				icon:set(n)
 			end,
-			Icon { name = `action-{n}` :: any, size = 16 },
+			Icon { name = `action-{n}` :: any, size = "md" },
 		}
 	end
 	local icons: { Node } = {}
@@ -596,21 +604,18 @@ local function actions(props: Props, sid: string): Node
 		ui.column {
 			w_full = true,
 			gap = "$space.2",
-			ui.text { locale.t("panel.home.editor.icon"), text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.secondary" },
+			Text { locale.t("panel.home.editor.icon"), style = "caption_strong", tone = "secondary" },
 			ui.row { id = "panel-home-icons", role = "radiogroup", label = locale.t("panel.home.editor.icon"), gap = "$space.1", table.unpack(icons) },
 		},
 		ds.Checkbox { value = setup, label = locale.t("panel.home.editor.setup") },
 		ui.show(function(): boolean
 			return problem:get() ~= nil
-		end, ui.text {
+		end, InlineError {
 			function(): string
 				return problem:get() or ""
 			end,
 			id = "panel-home-editor-problem",
 			literal = true,
-			wrap = true,
-			text_size = "$font.size.sm",
-			color = "$danger",
 		}),
 		ui.show(function(): boolean
 			return edit_id:get() ~= nil
@@ -1012,7 +1017,7 @@ local function lanes(props: Props, sid: string): Node
 				id = "panel-home-ports-trouble",
 				role = "status",
 				w_full = true,
-				h = 24,
+				h = control.SCALE.xs,
 				px = "$space.2",
 				items = "center",
 				tooltip = Tooltip {
@@ -1020,12 +1025,12 @@ local function lanes(props: Props, sid: string): Node
 						return trouble:get() or ""
 					end,
 				},
-				ui.text {
+				Text {
 					locale.t("panel.home.previews_unavailable"),
+					style = "caption",
 					grow = 1,
 					min_w = 0,
 					truncate = true,
-					text_size = "$font.size.sm",
 					color = "$zeron.tone.warning.ink",
 				},
 			}),
@@ -1153,6 +1158,15 @@ M.Page = ui.component(function(props: Props): Node
 		table.insert(parts, lanes(props, sid))
 	end
 
+	-- Where it stands: in the panel's middle, its rows a form's measure
+	-- (`zeron.form.measure`: a row's key stays near its words), each row's
+	-- whole width still its target; and level with a
+	-- new chat's composer, by the composer's own rule (screens/chat/dock:
+	-- a little over the middle of the room under the title bar, read over
+	-- the panel's whole height). What it's in is at least as tall as the
+	-- scroll's window (measured) and centres it, the lift as room under it,
+	-- never more than the room left: taller than the panel, it starts at the
+	-- top and scrolls, nothing pushed out of reach.
 	local view = ui.ref()
 	local block = ui.ref()
 	local room = ui.use_state(0)
@@ -1190,7 +1204,7 @@ M.Page = ui.component(function(props: Props): Node
 				id = "panel-home-block",
 				ref = block,
 				w_full = true,
-				max_w = ui.theme.get("zeron.form.list") :: number?,
+				max_w = ui.theme.get("zeron.form.measure") :: number?,
 				px = "$space.4",
 				py = "$space.6",
 				gap = "$space.5",

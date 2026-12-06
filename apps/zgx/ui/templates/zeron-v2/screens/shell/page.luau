@@ -16,7 +16,11 @@ export type Props = {
 	width: () -> number,
 }
 
-local TITLE_H = 38
+-- The title bar's height (Zeron's): the pages start under it, the
+-- wallpaper runs under it to the window's top.
+local TITLE_H = require("@app/screens/chat/dock").TITLE_H
+-- The title line's own room: under the bar's 4 of top padding, its
+-- controls centred 21 down; and what its right end keeps for them.
 local TITLE_TOP, TITLE_RIGHT = 4, 64
 local FILES_MIN, FILES_W = fit.RIGHT_PANE_MIN, 660
 
@@ -117,7 +121,7 @@ return function(props: Props): Node
 	local chat_screen = boundary.load("@app/screens/chat")
 	if chat_screen and chat_screen.Composer then
 		table.insert(pane, boundary.screen(boundary.named("shell.boundary.screen.composer"), "@app/screens/chat", function(c): Node
-			return c.Composer()
+			return c.Composer { panel_on_home = false }
 		end, { pass = true }))
 	end
 	table.insert(pane, ui.div {})
@@ -412,6 +416,8 @@ return function(props: Props): Node
 	local revealing = ui.use_state(false)
 	local base = open_w:peek()
 	local off = ui.use_state(0)
+	-- (The page lands as the step ends: ds/motion `landing`.)
+	motion.glide("panel", off)
 	local easing: any = nil
 	local steps = 0
 	local function owner(peek: boolean): string

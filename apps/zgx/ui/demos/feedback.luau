@@ -13,7 +13,7 @@ return {
 	demo = function()
 		return kit.page(
 			kit.block(
-				"EMPTY STATES",
+				"Empty states",
 				ui.row {
 					gap = "$space.4",
 					items = "stretch",
@@ -55,7 +55,7 @@ return {
 				}
 			),
 			kit.block(
-				"BAR",
+				"Bar",
 				ui.column {
 					gap = "$space.4",
 					w = 360,
@@ -84,7 +84,7 @@ return {
 				)
 			),
 			kit.block(
-				"RING",
+				"Ring",
 				kit.row(
 					progress.ProgressRing { value = amount },
 					progress.ProgressRing { value = amount, size = 24 },

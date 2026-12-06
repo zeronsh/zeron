@@ -7,6 +7,8 @@ local control = require("@self/control")
 local material = require("@self/material")
 local field = require("@self/field")
 local locale = require("@self/locale")
+local Text = require("@self/text")
+local sizes = require("@self/sizes")
 
 export type Option = { value: any, label: string | Message, icon: Icon.Name?, mark: string?, description: (string | Message)?, disabled: boolean?, group: (string | Message)? }
 export type Props = {
@@ -20,6 +22,10 @@ export type Props = {
 	disabled: Props_disabled,
 	name: Label?,
 	on_change: ((value: any) -> ())?,
+	-- One of the three widths (`sizes.SELECT`). In a settings row, the row's
+	-- `control_width` says it; `lg` where nothing does.
+	width: sizes.SelectWidth?,
+	-- A width that isn't one of those: what its layout gives it.
 	w: number?,
 	w_full: boolean?,
 }
@@ -30,7 +36,10 @@ local OVERHANG = 5
 local GAP = 2
 
 return ui.component(function(props: Props): Node
-	local size: control.Size = props.size or "md"
+	-- In a settings row, the column's own: compact and filled, as a Segmented
+	-- or a Dropdown beside it.
+	local in_row = ui.use_context("in_settings_row", false) == true
+	local size: control.Size = props.size or (if in_row then "sm" else "md")
 	local value = props.value
 	local open = ui.use_state(false)
 	local hovered = ui.use_state(false)
@@ -65,7 +74,7 @@ return ui.component(function(props: Props): Node
 		return if e and e ~= "" then true else false
 	end
 
-	local trigger = ui.button {
+	local trigger = ui.button(Menu.trigger {
 		ref = box,
 		label = props.label or props.name,
 		disabled = props.disabled,
@@ -76,7 +85,7 @@ return ui.component(function(props: Props): Node
 		gap = "$space.2",
 		w_full = true,
 		rounded = control.RADIUS[size],
-		border = 1,
+		border = control.HAIRLINE,
 		cursor = function(): any
 			return if control.value(props.disabled) then "default" else "pointer"
 		end,
@@ -84,11 +93,16 @@ return ui.component(function(props: Props): Node
 			return open:get()
 		end,
 		bg = function()
+			if in_row then
+				return if hovered:get() or open:get() then "$zeron.secondary.hover" else "$zeron.secondary.bg"
+			end
 			return if material.see_through() then (if hovered:get() or open:get() then "$zeron.field.glass_hover" else "$zeron.field.glass") elseif hovered:get() or open:get() then "$zeron.field.hover" else "$zeron.field.bg"
 		end,
 		border_color = function()
 			if invalid() then
 				return "$zeron.field.edge_error"
+			elseif in_row then
+				return "transparent"
 			elseif open:get() then
 				return "$zeron.field.edge_focus"
 			elseif hovered:get() then
@@ -116,21 +130,26 @@ return ui.component(function(props: Props): Node
 			end
 			return false
 		end,
-		ui.presence(function(): string
+		-- (Only while there's a mark: an empty slot would take the row's gap
+		-- and push the name in.)
+		ui.show(function(): boolean
+				local o = chosen()
+				return o ~= nil and o.mark ~= nil
+			end, ui.presence(function(): string
 				local o = chosen()
 				return if o and o.mark then o.mark else ""
 			end, function(mark: string): Node
 				if mark == "" then
 					return ui.div {}
 				end
-				return ui.div { shrink = 0, y = -0.5, color = "$text.secondary", Mark { name = mark, size = control.ICON[size], bare = true } }
-			end),
+				return ui.div { shrink = 0, y = control.NUDGE, color = "$text.secondary", Mark { name = mark, size = control.ICON[size], bare = true } }
+			end)),
 		ui.show(function(): boolean
 				local o = chosen()
 				return o ~= nil and o.icon ~= nil
 			end, ui.div {
 				shrink = 0,
-				y = -0.5,
+				y = control.NUDGE,
 				color = "$text.secondary",
 				Icon {
 					name = function(): Icon.Name
@@ -156,18 +175,20 @@ return ui.component(function(props: Props): Node
 			color = function()
 				return if open:get() then "$text.secondary" else "$text.tertiary"
 			end,
-			rotate = motion.spring(open, { from = 0, to = 180, stiffness = 380, damping = 30 }),
-			Icon { name = "alt-arrow-down", size = 14 },
+			rotate = motion.spring(open, motion.sprung({ from = 0, to = 180 }, "control")),
+			Icon { name = "alt-arrow-down", size = "sm" },
 		},
-	}
+	})
 
-	local function glyph(name: Icon.Name?, ink: string?, mark: string?): Node
+	-- A glyph's box at the button's icon size, so the name after it starts
+	-- where the button's does.
+	local function glyph(name: Icon.Name?, ink: (string | () -> any)?, mark: string?): Node
 		local side = control.ICON[size]
 		return ui.div {
 			w = side,
 			h = side,
 			shrink = 0,
-			y = -0.5,
+			y = control.NUDGE,
 			items = "center",
 			justify = "center",
 			color = ink or "$text.secondary",
@@ -177,7 +198,7 @@ return ui.component(function(props: Props): Node
 
 	local function row(i: number, o: Option, rows: { any }, has_icons: boolean, tall: boolean): Node
 		local enabled = not o.disabled
-		local ink = if enabled then "$text.primary" else "$text.disabled"
+		local ink: any = if enabled then "$text.primary" else "$text.primary"
 		local function on(): boolean
 			return value:get() == o.value
 		end
@@ -192,20 +213,26 @@ return ui.component(function(props: Props): Node
 					props.on_change(o.value)
 				end
 			end,
-			if has_icons then glyph(o.icon, if enabled then nil else "$text.disabled", o.mark) else nil,
+			if has_icons then glyph(o.icon, if enabled then nil else "$text.secondary", o.mark) else nil,
 			if o.description
 				then ui.column {
 					grow = 1,
 					min_w = 0,
 					gap = "$zeron.space.hair",
 					name,
-					ui.text { o.description, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary", wrap = true },
+					Text { o.description, style = "caption", tone = "tertiary", wrap = true },
 				}
 				else name,
 			ui.row { h = "$font.line.md", shrink = 0, items = "center", Menu.check(on) },
 		}, tall), i, lit, rows)
+		-- Its height and inset the button's, past the button's edge, so its
+		-- name lands on the button's and its check on the chevron; the menus'
+		-- row at every size (ds/control).
 		if not tall then
-			p.h = control.H[size] - 4
+			p.h = control.ROW
+		end
+		if not enabled then
+			p.opacity = "$zeron.disabled"
 		end
 		p.px = nil
 		p.pl = ui.raw(control.PAD_PT[size] + 1, "a field's inset, past its 1 edge")
@@ -243,7 +270,7 @@ return ui.component(function(props: Props): Node
 		placement = { side = "bottom", align = "start", offset = 4 },
 		open_over = over_id,
 		on_mount = function(el: Element)
-			anime.animate(el, { opacity = { 0, 1 }, duration = 120, ease = "out(3)" })
+			anime.animate(el, motion.timed({ opacity = { 0, 1 } }, "fast", "enter") :: ElementParams)
 		end,
 		build = function()
 			local now = shape:peek()
@@ -272,7 +299,8 @@ return ui.component(function(props: Props): Node
 						for i, o in list_now do
 							if rows[i] and (o.value == value:peek() or (value:peek() == nil and not o.disabled)) then
 								rows[i]:focus()
-								local step = control.H[size] - 4 + GAP
+								-- In the middle of the view, what is round it showing.
+								local step = (ui.theme.get("zeron.menu.row") :: number) + GAP
 								offset:set(math.max(0, (i - 1) * step - (VIEW - step) / 2))
 								return
 							end
@@ -284,7 +312,7 @@ return ui.component(function(props: Props): Node
 			if over or tall then
 				return list
 			end
-			return ui.scroll { w_full = true, max_h = VIEW, offset = offset, fade = { 12, 12 }, fade_overflow = true, list }
+			return ui.scroll { w_full = true, max_h = VIEW, offset = offset, fade = { control.SCROLL_FADE, control.SCROLL_FADE }, fade_overflow = true, list }
 		end,
 	})
 
@@ -295,7 +323,7 @@ return ui.component(function(props: Props): Node
 		size = size,
 		box = menu,
 		disabled = props.disabled,
-		w = if props.w_full then nil else (props.w or 240),
+		w = if props.w_full then nil else (props.w or sizes.SELECT[props.width or ui.use_context("select_width", "lg")]),
 		w_full = props.w_full,
 	}
 end)

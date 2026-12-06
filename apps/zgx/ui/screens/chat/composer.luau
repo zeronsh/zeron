@@ -33,6 +33,8 @@ local Completions = require("@app/screens/chat/completions")
 local DOCK: SpringOptions = { stiffness = 730, damping = 54 }
 local Dock = require("@app/screens/chat/dock")
 local FOOT = Dock.GAP
+-- What a command tray keeps from the page's top.
+local TRAY_MARGIN = 8
 
 local defaults = ui.persist("chat_new_defaults", {
 	model = nil :: string?,
@@ -98,7 +100,10 @@ local function same_pick(a: { [string]: any }?, b: { [string]: any }?): boolean
 end
 local TRAY = ui.state("chat_tray", nil :: ("todos" | "tasks" | "queue")?)
 
-local function Composer(): Node
+-- `panel_on_home = false`: a layout whose panel doesn't open on a new chat, so
+-- what the composer picks there isn't the route's project.
+local function Composer(props: { panel_on_home: boolean? }?): Node
+	-- The session shown, or nil on a new chat.
 	local session_id = ui.computed(function(): string?
 		local now = route.current:get()
 		return if now.name == "session" then now.session else nil
@@ -111,6 +116,14 @@ local function Composer(): Node
 	form_new:set(session_id:peek() == nil)
 	local snap = ui.state("chat_composer_snap", 0)
 	local place_snap = ui.state("chat_composer_place_snap", true)
+	-- The page's width, for where the composer lands as a column glides
+	-- beside it.
+	local page_w = ui.state("chat_page_w", 0)
+	-- Whether its model picker is open: the composer is held where it is
+	-- while it is (the picker hangs from its chip; a new chat's composer,
+	-- re-centring as its draft grows or shrinks, moved the chip and the
+	-- picker with it on every frame of its glide), and goes to its place
+	-- as the picker closes.
 	local model_open = ui.state("chat_model_open", false)
 	local function shown_new(): boolean
 		return form_new:get()
@@ -459,14 +472,17 @@ local function Composer(): Node
 			return req
 		end,
 	}
-	ui.effect(function()
-		if new_chat() then
-			local id = project:get()
-			if route.new_chat_project:peek() ~= id then
-				route.new_chat_project:set(id)
+	-- (A new chat's project, for what follows the route: its panel.)
+	if not props or props.panel_on_home ~= false then
+		ui.effect(function()
+			if new_chat() then
+				local id = project:get()
+				if route.new_chat_project:peek() ~= id then
+					route.new_chat_project:set(id)
+				end
 			end
-		end
-	end)
+		end)
+	end
 
 	local running = ui.computed(function(): boolean
 		local s = open()
@@ -1089,8 +1105,28 @@ local function Composer(): Node
 	end, "main")
 
 	local composer_sizes = ui.state("chat_composer_sizes", nil :: ds.ComposerSizes?)
+	-- The command tray over the composer: how tall it stands, and the room
+	-- the page has for it (known once the page is, below).
+	local tray_h = ui.state("chat_composer_command_tray", 0)
+	local room_for_tray: () -> number? = function(): number?
+		return nil
+	end
+	local room_for_menus: () -> { over: number, under: number }? = function()
+		return nil
+	end
 	local function composer(): Node
 		return ds.Composer {
+			menu_room = function()
+				return room_for_menus()
+			end,
+			tray_room = function(): number?
+				return room_for_tray()
+			end,
+			on_tray = function(h: number)
+				if math.abs(tray_h:peek() - h) >= 0.5 then
+					tray_h:set(h)
+				end
+			end,
 			dictation = dictation,
 			on_sizes = function(sizes: ds.ComposerSizes)
 				composer_sizes:set(sizes)
@@ -1118,6 +1154,18 @@ local function Composer(): Node
 			placeholder = ui.t("chat.composer.placeholder"),
 			expanded = shown_new,
 			snap = snap,
+			-- How much wider (narrower, below zero) it lands than it is, as the
+			-- sidebar or the panel glides beside the page: its width is the
+			-- page's less its room each side (dock.SIDES), up to its own.
+			landing = function(): number
+				local ahead = motion.landing()
+				if math.abs(ahead) < 0.5 then
+					return 0
+				end
+				local most = prefs.conversation_width:get()
+				local room = page_w:get() - 2 * 32
+				return math.min(most, room + ahead) - math.min(most, room)
+			end,
 			menus_below = shown_new,
 			running = running,
 			access = access,
@@ -1380,6 +1428,8 @@ local function Composer(): Node
 			draft_key = function(): any
 				return session_id:get() or ""
 			end,
+			mention_failed = completions.failed,
+			mention_searching = completions.searching,
 		}
 	end
 
@@ -1407,6 +1457,35 @@ local function Composer(): Node
 		local sizes = composer_sizes:get()
 		return if sizes then sizes.presented else shared.dock_h:get()
 	end
+	room_for_tray = function(): number?
+		local h = page.height or 0
+		if h <= 0 then
+			h = page_h:peek()
+		end
+		if h <= 0 then
+			return nil
+		end
+		return h - presented_height() - FOOT - TRAY_MARGIN
+	end
+	-- Where its foot stands in the page, for its footer's menus.
+	room_for_menus = function(): { over: number, under: number }?
+		local h = page.height or 0
+		if h <= 0 then
+			h = page_h:get()
+		end
+		if h <= 0 then
+			return nil
+		end
+		local foot = h - FOOT
+		if new_chat() then
+			local tall = presented_height()
+			local rest = rest_tall:get() or tall
+			foot = h / 2 + Placement.new_offset(h, rest, tall, FOOT, Dock.hero_offset()) + tall
+		end
+		return { over = foot, under = h - foot }
+	end
+	-- Where it stands: mid-page on a new chat (centred under the title bar),
+	-- else docked at the foot (0), as laid out now.
 	local function target_y(): number
 		if not new_chat() then
 			return 0
@@ -1422,7 +1501,15 @@ local function Composer(): Node
 		local rest = rest_tall:get() or tall
 		return Placement.dock_offset(h, rest, tall, FOOT, Dock.hero_offset())
 	end
-	local GLIDE = { duration = 260, ease = "out(3)" }
+	-- Moving between a new chat and a session: its own send from a new chat
+	-- slides it down with the prompt (`slide_to`); any other move (another
+	-- chat opened, a new chat) puts it there at once, in its new form and
+	-- size, no fade, no slide, nothing growing (and as that size is
+	-- measured, it follows at once too). In the page, as it grows or the window resizes, it
+	-- moves there as the dock's spring did. Motion reduced, it's there.
+	local GLIDE = motion.step("slow", "enter")
+	-- Snap until this context has valid metrics and its destination has
+	-- been laid out. A deferred acknowledgement replaces elapsed deadlines.
 	local place = ui.state("chat_composer_place", 0)
 	local was_new: boolean? = nil
 	local hold = ui.state("chat_composer_hold", 0)
@@ -1495,6 +1582,38 @@ local function Composer(): Node
 		hold:set(0)
 		glide_to(y)
 	end)
+	-- On a new chat the command tray opens up from the pill, which stays
+	-- where it is; only what doesn't fit over it moves the composer down.
+	local tray_shift = ui.state("chat_composer_tray_shift", 0)
+	local shifting: any = nil
+	ui.effect(function()
+		local want = 0
+		if new_chat() then
+			local h = page.height or 0
+			local tall = presented_height()
+			local rest = rest_tall:get() or tall
+			local at = Placement.new_offset(h, rest, tall, FOOT, Dock.hero_offset())
+			local above = h / 2 + at - TRAY_MARGIN
+			local below = h / 2 - FOOT - tall - at
+			want = math.clamp(tray_h:get() - above, 0, math.max(0, below))
+		end
+		if shifting then
+			shifting:cancel()
+			shifting = nil
+		end
+		if motion.reduced() or math.abs(tray_shift:peek() - want) < 0.5 then
+			tray_shift:set(want)
+		else
+			shifting = anime.animate(tray_shift, { value = want, duration = GLIDE.duration, ease = GLIDE.ease })
+		end
+	end)
+	ui.on_cleanup(function()
+		if shifting then
+			shifting:cancel()
+		end
+	end)
+	-- Split focus can change the draft without changing page mode. Every
+	-- such context owns its snap; only an intentional new-chat send glides.
 	local chat_was: string? = route.chat:peek().session
 	ui.effect(function()
 		local now = route.chat:get().session
@@ -1519,6 +1638,9 @@ local function Composer(): Node
 		on_resize = function(size: { w: number, h: number })
 			if size.h >= 1 and math.abs(page_h:peek() - size.h) >= 1 then
 				page_h:set(size.h)
+			end
+			if math.abs(page_w:peek() - size.w) >= 0.5 then
+				page_w:set(size.w)
 			end
 		end,
 		absolute = true,
@@ -1551,7 +1673,7 @@ local function Composer(): Node
 				end
 				local rest = rest_tall:get() or tall
 				local at = Placement.new_offset(page.height or 0, rest, tall, FOOT, Dock.hero_offset())
-				return at + hold:get()
+				return at + hold:get() + tray_shift:get()
 			end,
 			ui.div {
 				id = "chat-composer",
@@ -1559,7 +1681,7 @@ local function Composer(): Node
 				provide = { session = session_id },
 				w_full = true,
 				pointer_events = "auto",
-				max_w = ui.spring(
+				max_w = motion.spring(
 					ui.computed(function(): number
 						return prefs.conversation_width:get()
 					end),

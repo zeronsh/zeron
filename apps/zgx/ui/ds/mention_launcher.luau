@@ -4,18 +4,20 @@ local Menu = require("@self/menu")
 local Kbd = require("@self/kbd")
 local Tile = require("@self/tile")
 local locale = require("@self/locale")
+local Text = require("@self/text")
+local Tabs = require("@self/tabs")
 
 local M = {}
 
 local ROWS, PLACE = 8, 34
 local function row_h(): number
-	return (ui.theme.get("zeron.menu.row") :: number?) or 28
+	return (ui.theme.get("zeron.menu.row") :: number)
 end
 
 function M.width(): number
-	local own = (ui.theme.get("zeron.menu.launcher.width") :: number?) or 440
-	local least = (ui.theme.get("zeron.menu.launcher.min_width") :: number?) or 320
-	local margin = (ui.theme.get("space.4") :: number?) or 16
+	local own = (ui.theme.get("zeron.menu.launcher.width") :: number)
+	local least = (ui.theme.get("zeron.menu.launcher.min_width") :: number)
+	local margin = (ui.theme.get("space.4") :: number)
 	local window = (ui :: any).window
 	local state = if type(window) == "table" or type(window) == "userdata" then window.size else nil
 	local ok, v = pcall(function(): any
@@ -51,11 +53,13 @@ local function shape(entries: { any }): { string }
 	return lines
 end
 
-function M.reveal(offset: State<number>, items: { any }, all: boolean, i: number)
+-- Brings row `i` of `items` into the list's view (its `offset`), as the
+-- keys light it (ds/menu `reveal`).
+function M.reveal(offset: State<number>, items: { any }, all: boolean, i: number, standing: number?)
 	local entries = arrange(items, all)
 	for n, entry in entries do
 		if entry.i == i then
-			Menu.reveal(offset, shape(entries), n, ROWS, row_h())
+			Menu.reveal(offset, shape(entries), n, ROWS, row_h(), standing)
 			return
 		end
 	end
@@ -70,7 +74,16 @@ export type Props = {
 	sections: { Section },
 	counts: () -> { [string]: number },
 	loading: () -> boolean,
+	-- Whether its search has yet to answer: no count is said until it has.
+	searching: (() -> boolean)?,
+	-- What an empty scope says.
 	empty: (scope: string, query: string) -> string,
+	-- Why its list couldn't be had, if it couldn't: said in place of `empty`.
+	failed: (() -> string?)?,
+	-- The most the panel may stand (nil: any): its list scrolls in the rest.
+	room: (() -> number?)?,
+	-- A ref on its list, for `M.reveal` to read how tall it stands.
+	list_ref: any?,
 	choose: (item: any) -> (),
 }
 
@@ -155,19 +168,9 @@ local function tile(item: any): Node
 	if item.file or item.dir or item.file_icon then
 		lead = FileIcon { name = item.file_icon or item.label, dir = item.dir, size = 14 }
 	else
-		lead = Icon { name = item.icon or "paperclip", size = 14 }
+		lead = Icon { name = item.icon or "paperclip", size = "sm" }
 	end
-	return ui.div {
-		w = "$zeron.menu.glyph.box",
-		h = "$zeron.menu.glyph.box",
-		shrink = 0,
-		items = "center",
-		justify = "center",
-		rounded = "$radius.md",
-		bg = "$zeron.chip.well",
-		color = "$text.secondary",
-		lead,
-	}
+	return Menu.well(lead)
 end
 
 function M.Panel(props: Props): Node
@@ -182,6 +185,13 @@ function M.Panel(props: Props): Node
 	local function count_text(n: number): string
 		return locale.s(if n == 1 then "ds.mention_launcher.result" else "ds.mention_launcher.results", { n = n })
 	end
+	local function uncounted(): boolean
+		return props.searching ~= nil and props.searching()
+	end
+	-- Each band (the top, the scopes, the list, the keys) is inset from the
+	-- panel's edge as a menu's group is, its lines a row's: every band's text
+	-- starts where the rows' tiles do and ends where their ↵ does, and each
+	-- rule has the inset over it and under it.
 	local function band(child: Node): Node
 		return ui.column { w_full = true, shrink = 0, p = "$space.1", child }
 	end
@@ -195,7 +205,7 @@ function M.Panel(props: Props): Node
 			w = "$zeron.menu.glyph.box",
 			shrink = 0,
 			justify = "center",
-			ui.text { trigger, text_size = "$font.size.md", line_height = "$font.line.md", color = "$text.tertiary" },
+			Text { trigger, style = "body", tone = "tertiary" },
 		},
 		ui.row {
 			grow = 1,
@@ -208,31 +218,27 @@ function M.Panel(props: Props): Node
 				items = "center",
 				ui.show(function(): boolean
 					return query() ~= ""
-				end, ui.text {
+				end, Text {
 					query,
+					style = "body",
 					min_w = 0,
 					truncate = true,
-					text_size = "$font.size.md",
-					line_height = "$font.line.md",
-					color = "$text.primary",
-				}, ui.text {
+				}, Text {
 					locale.t("ds.mention_launcher.placeholder"),
+					style = "body",
+					tone = "tertiary",
 					min_w = 0,
 					truncate = true,
-					text_size = "$font.size.md",
-					line_height = "$font.line.md",
-					color = "$text.tertiary",
 				}),
 			},
-			ui.text {
+			Text {
 				function(): string
-					return count_text(props.counts()[props.scope:get()] or 0)
+					return if uncounted() then "" else count_text(props.counts()[props.scope:get()] or 0)
 				end,
+				style = "footnote",
+				tone = "tertiary",
 				shrink = 0,
 				tabular = true,
-				text_size = "$font.size.xs",
-				line_height = "$font.line.xs",
-				color = "$text.tertiary",
 			},
 		},
 	})
@@ -240,62 +246,52 @@ function M.Panel(props: Props): Node
 	for _, s in props.sections do
 		table.insert(scope_list, s)
 	end
-	local scopes: { [any]: any } = {
-		w_full = true,
-		gap = "$zeron.space.hair",
-		items = "center",
-		role = "tablist",
-	}
+	local scope_options: { Tabs.Option } = {}
 	for _, s in scope_list do
-		local function chosen(): boolean
-			return props.scope:get() == s.id
-		end
-		table.insert(
-			scopes,
-			ui.button {
-				role = "tab",
-				selected = chosen,
-				label = s.label,
-				h = "$zeron.menu.launcher.tab",
-				px = "$space.2",
-				gap = "$zeron.space.tight",
+		table.insert(scope_options, {
+			value = s.id,
+			label = s.label,
+			-- (Two digits' room whatever it says, so the tabs stand still as
+			-- the counts arrive; the second line is that room, unseen.)
+			count = ui.column {
+				shrink = 0,
 				items = "center",
-				rounded = Menu.row_radius(),
-				bg = function(): string
-					return if chosen() then "$zeron.menu.selected" else "#00000000"
-				end,
-				hover = { bg = "$hover" },
-				focus = { outline = 0, border = 0 },
-				focusable = false,
-				on_click = function()
-					props.scope:set(s.id)
-					props.active:set(1)
-				end,
-				ui.row {
-					gap = "$zeron.space.tight",
-					items = "center",
-					ui.text {
-						s.label,
-						text_size = "$font.size.sm",
-						line_height = "$font.line.sm",
-						weight = "$font.weight.medium",
-						color = function(): string
-							return if chosen() then "$text.primary" else "$text.secondary"
-						end,
-					},
-					ui.text {
-						function(): string
-							return tostring(props.counts()[s.id] or 0)
-						end,
-						tabular = true,
-						text_size = "$font.size.xs",
-						line_height = "$font.line.xs",
-						color = "$text.tertiary",
-					},
+				Text {
+					function(): string
+						return if uncounted() then "" else tostring(props.counts()[s.id] or 0)
+					end,
+					style = "footnote",
+					tone = "tertiary",
+					tabular = true,
 				},
-			}
-		)
+				ui.div {
+					h = 0,
+					overflow = "hidden",
+					aria_hidden = true,
+					Text { "00", style = "footnote", tabular = true, literal = true },
+				},
+			},
+		})
 	end
+	-- (Not focusable: the keys stay in the composer, Tab going through them.)
+	local scopes = Tabs {
+		look = "pill",
+		size = "xs",
+		rounded = Menu.row_radius(),
+		px = "$space.2",
+		glide = false,
+		focusable = false,
+		reselect = true,
+		quiet_count = true,
+		label = locale.t("ds.mention_launcher.scopes"),
+		value = props.scope,
+		options = scope_options,
+		on_change = function()
+			props.active:set(1)
+		end,
+		box = { w_full = true },
+	}
+	-- The rows, and in All a heading over each section's.
 	local labels: { [string]: any } = {}
 	for _, s in props.sections do
 		labels[s.id] = s.label
@@ -309,8 +305,8 @@ function M.Panel(props: Props): Node
 		end
 		local line = ui.ref()
 		local function key_room(): number
-			local key = (ui.theme.get("zeron.menu.launcher.key") :: number?) or 18
-			local gap = (ui.theme.get("zeron.space.tight") :: number?) or 6
+			local key = (ui.theme.get("zeron.menu.launcher.key") :: number)
+			local gap = (ui.theme.get("zeron.space.tight") :: number)
 			return key + gap
 		end
 		local function full(): number?
@@ -319,14 +315,14 @@ function M.Panel(props: Props): Node
 		end
 		local meta: { [any]: any } = { shrink = 100, min_w = 0, gap = "$space.2", items = "baseline", justify = "end" }
 		if item.detail then
-			table.insert(meta, ui.text {
+			table.insert(meta, Text {
 				place(item.detail),
+				style = "caption",
+				tone = "tertiary",
 				literal = true,
 				shrink = 1,
 				min_w = 0,
 				truncate = true,
-				text_size = "$font.size.sm",
-				color = "$text.tertiary",
 			})
 		end
 		if item.side then
@@ -334,7 +330,7 @@ function M.Panel(props: Props): Node
 				w = "$zeron.menu.launcher.time",
 				shrink = 0,
 				justify = "end",
-				ui.text { item.side, literal = true, tabular = true, text_size = "$font.size.sm", color = "$text.tertiary" },
+				Text { item.side, style = "caption", tone = "tertiary", literal = true, tabular = true },
 			})
 		end
 		return ui.button {
@@ -349,7 +345,7 @@ function M.Panel(props: Props): Node
 			items = "center",
 			rounded = Menu.row_radius(),
 			bg = function(): string
-				return if lit() then "$hover" else "#00000000"
+				return if lit() then "$hover" else "transparent"
 			end,
 			hover = {},
 			active = { bg = "$pressed" },
@@ -380,7 +376,7 @@ function M.Panel(props: Props): Node
 							return if lit() and full() then key_room() else 0
 						end,
 						fade_x = function(): { number }
-							return { 0, if lit() and full() then ((ui.theme.get("space.4") :: number?) or 16) else 0 }
+							return { 0, if lit() and full() then ((ui.theme.get("space.4") :: number)) else 0 }
 						end,
 						ui.row {
 							w = full,
@@ -426,7 +422,7 @@ function M.Panel(props: Props): Node
 			items = "center",
 			shrink = 0,
 			keys,
-			ui.text { what, text_size = "$font.size.xs", line_height = "$font.line.xs", color = "$text.tertiary" },
+			Text { what, style = "footnote", tone = "tertiary" },
 		}
 	end
 	local foot = band(ui.row {
@@ -439,36 +435,55 @@ function M.Panel(props: Props): Node
 		legend(Kbd { keys = "enter" }, locale.s("ds.mention_launcher.insert")),
 		legend(Kbd { keys = "tab" }, locale.s("ds.mention_launcher.switch_tab")),
 	})
-	local function note(words: any, id: string?): Node
-		return ui.row {
-			id = id,
-			h = "$zeron.menu.row",
-			w_full = true,
-			px = "$space.2",
-			items = "center",
-			ui.text { words, text_size = "$font.size.sm", color = "$text.tertiary" },
-		}
+	-- What a scope with nothing in it (or nothing yet) says, a row's line.
+	local function failed(): string?
+		return if props.failed then props.failed() else nil
 	end
+	local content_ref, list_ref = ui.ref(), props.list_ref or ui.ref()
 	return ui.column {
+		ref = content_ref,
 		id = "mention-launcher",
 		focus_on_press = false,
 		w_full = true,
 		gap = 0,
 		head,
-		band(ui.row(scopes)),
+		band(scopes),
 		Menu.Rule(),
 		Menu.List {
 			id = "mention-list",
 			before = {
-				ui.show(props.loading, note(locale.t("ds.mention_launcher.loading"))),
+				-- (In All, under the first section's heading, where its rows land.)
+				ui.show(props.loading, ui.column {
+					w_full = true,
+					gap = "$zeron.list.gap",
+					ui.show(function(): boolean
+						return props.scope:get() == "all"
+					end, Menu.Heading { props.sections[1] and props.sections[1].label or "", first = true }),
+					Menu.Loading { label = locale.t("ds.mention_launcher.loading") },
+				}),
 				ui.show(function(): boolean
-					return not props.loading() and #props.shown:get() == 0
-				end, note(function(): string
-					return props.empty(props.scope:get(), query())
-				end, "mention-empty")),
+					return not props.loading() and failed() ~= nil
+				end, Menu.Note {
+					function(): string
+						return failed() or ""
+					end,
+					id = "mention-failed",
+					failed = true,
+				}),
+				ui.show(function(): boolean
+					return not props.loading() and #props.shown:get() == 0 and failed() == nil
+				end, Menu.Note {
+					function(): string
+						return props.empty(props.scope:get(), query())
+					end,
+					id = "mention-empty",
+				}),
 			},
 			lines = rows,
-			h = list_cap,
+			ref = list_ref,
+			h = Menu.fitted(list_cap, content_ref, list_ref, props.room or function(): number?
+				return nil
+			end, row_h() * Menu.LEAST_ROWS),
 			offset = props.offset,
 			role = "listbox",
 			label = locale.t("ds.mention_launcher.results_label"),

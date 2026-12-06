@@ -65,8 +65,8 @@ return [==[
         style = document.createElement('style');
         // Every match a light wash of the accent; the current one the accent
         // itself with its ink, underlined too, so it stands out on any page.
-        style.textContent = `::highlight(zeron-find){background:${t.wash || 'rgba(146,119,176,.28)'};color:inherit}` +
-          `::highlight(zeron-find-current){background:${t.accent || '#9277b0'};color:${t.ink || '#fff'};text-decoration:underline}`;
+        style.textContent = `::highlight(zeron-find){background:${t.wash || 'Highlight'};color:inherit}` +
+          `::highlight(zeron-find-current){background:${t.accent || 'Highlight'};color:${t.ink || 'HighlightText'};text-decoration:underline}`;
         document.documentElement.appendChild(style);
       }
       clear();

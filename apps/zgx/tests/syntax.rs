@@ -22,14 +22,10 @@ fn syntax_lexing_checks_pass() {
     gallery.frames(20);
     assert_eq!(gallery.error(), None, "Syntax highlighting page errored");
 
-    let tree = gallery.tree();
-    for line in tree.lines() {
-        if line.contains("lexing checks") {
-            eprintln!("syntax verdict: {}", line.trim());
-        }
-    }
+    let verdict = gallery.text("syntax-verdict");
+    eprintln!("syntax verdict: {verdict}");
     assert!(
-        tree.contains("lexing checks pass") && !tree.contains("lexing checks fail"),
-        "syntax_tests.luau reported failures:\n{tree}"
+        verdict.contains("lexing checks pass") && !verdict.contains("lexing checks fail"),
+        "syntax_tests.luau reported failures: {verdict}"
     );
 }

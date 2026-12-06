@@ -4,9 +4,11 @@ local RollText = require("@self/roll_text")
 local Kbd = require("@self/kbd")
 local Menu = require("@self/menu")
 local menu_point = require("@self/menu_point")
+local SafeTriangle = require("@self/safe_triangle")
 local glass_of = require("@self/glass")
 local control = require("@self/control")
 local locale = require("@self/locale")
+local Text = require("@self/text")
 
 export type Entry = {
 	label: (string | Message)?,
@@ -37,7 +39,8 @@ export type Props = {
 }
 
 local WIDTH = "$zeron.menu.width"
-local GRACE, NUDGE = 300, 2
+-- Typing: how long between letters they still make one name (as zgx's own
+-- menus and AppKit's).
 local TYPEAHEAD = 750
 local ARM_GUARD = 300
 local BLINK = 50
@@ -49,17 +52,35 @@ local function heading(name: string): Node
 	return Menu.Heading { name, first = true }
 end
 
-type Chain = { close: () -> () }
+-- One open menu's panel (the root, or a submenu): its rows, the keys among
+-- them, and the submenus they open. `chain` is shared by every level of one
+-- menu: how to close it all, and whether the key being handled is why a
+-- submenu opens or closes now.
+type Chain = { close: () -> (), by_key: boolean }
+-- A level's props: its entries; `back`, a submenu's, out to its trigger;
+-- `keyed`, opened from the keys (its first item lit); `live`, whether this
+-- level still shows; and, a submenu's, telling its trigger's level where it
+-- is, that the pointer reached it, and how the keys go into it, and asking
+-- for the row that opened it.
 type PanelProps = {
 	entries: { Entry },
 	chain: Chain,
 	back: (() -> ())?,
 	keyed: () -> boolean,
+	live: () -> boolean,
 	placed: ((el: Element) -> ())?,
 	entered: (() -> ())?,
+	ready: ((go_in: () -> ()) -> ())?,
+	opener: (() -> Element?)?,
+	-- Drawn in place, not opened (the gallery's specimen): its submenus'
+	-- rows only, nothing focused as it shows.
 	still: boolean?,
 }
-type Stop = { entry: Entry, el: Element?, enabled: boolean, open: State<boolean>?, panel: Element? }
+-- The items the keys stop at, in order: each its element (once mounted),
+-- whether it can be chosen, and a submenu's open state.
+-- A submenu's trigger also keeps its panel's box, once built, and how the
+-- keys go into it while it is already open.
+type Stop = { entry: Entry, el: Element?, enabled: boolean, open: State<boolean>?, panel: Element?, enter: (() -> ())? }
 
 local panel_component: ((props: PanelProps) -> Node)? = nil
 local function Panel(props: PanelProps): Node
@@ -106,12 +127,33 @@ local function build_panel(props: PanelProps): Node
 	local blinking = ui.use_state(0)
 	local blink_on = ui.use_state(true)
 
+	-- The open submenu's trigger (its place; it stays named while the keys
+	-- have closed it under a resting pointer).
 	local sub_at = 0
-	local origin: { x: number, y: number }? = nil
-	local pending = 0
-	local pending_at: { x: number, y: number }? = nil
-	local stop_wait: (() -> ())? = nil
+	-- The row under the pointer (its place; 0: none).
 	local under = 0
+	local hand_over: (i: number) -> () = function() end
+	local intent = SafeTriangle.new {
+		panel = function(): Element?
+			local s = stops[sub_at]
+			return if s then s.panel else nil
+		end,
+		trigger = function(): Element?
+			local s = stops[sub_at]
+			return if s then s.el else nil
+		end,
+		is_open = function(): boolean
+			local s = stops[sub_at]
+			return s ~= nil and s.open ~= nil and s.open:peek()
+		end,
+		commit = function(row: number)
+			hand_over(row)
+		end,
+	}
+	local function sub_open(): boolean
+		local s = stops[sub_at]
+		return s ~= nil and s.open ~= nil and s.open:peek()
+	end
 
 	local function focus(i: number)
 		local s = stops[i]
@@ -126,105 +168,100 @@ local function build_panel(props: PanelProps): Node
 			focused:set(0)
 		end
 	end
-	local function cancel_wait()
-		if stop_wait then
-			stop_wait()
-			stop_wait = nil
-		end
-		pending = 0
-		pending_at = nil
-	end
 	local function close_sub()
-		cancel_wait()
+		intent.reset()
 		local s = stops[sub_at]
 		if s and s.open then
 			s.open:set(false)
 		end
 		sub_at = 0
-		origin = nil
 	end
-	local function reached(i: number, p: { x: number, y: number }?)
-		under = i
+	-- Row `i` takes over from whatever submenu was open: its own opens (the
+	-- trigger keeping the focus, so the keys stay with this panel until →
+	-- goes in), or it lights.
+	hand_over = function(i: number)
+		local had = sub_open()
+		close_sub()
 		local s = stops[i]
 		if s.open then
-			if sub_at ~= i then
-				cancel_wait()
-				sub_at = i
-			end
-			if p then
-				origin = p
-			end
+			sub_at = i
+			s.open:set(true)
 			if focused:peek() ~= i then
 				focus(i)
+			end
+			-- (Again once zgx has moved the focus into the submenu it opened.)
+			ui.after(0, function()
+				if under == i and sub_at == i then
+					focus(i)
+				end
+			end)
+		elseif s.enabled then
+			if focused:peek() ~= i then
+				focus(i)
+			end
+			-- (Again once the submenu has given the focus back to its trigger.)
+			if had then
 				ui.after(0, function()
 					if under == i then
 						focus(i)
 					end
 				end)
 			end
-			return
-		end
-		if sub_at ~= 0 and not (stops[sub_at].open :: State<boolean>):peek() then
-			cancel_wait()
-			sub_at = 0
-			origin = nil
-		end
-		if sub_at ~= 0 and not p and origin then
-			return
-		end
-		local sub_el = if sub_at ~= 0 then stops[sub_at].panel else nil
-		if sub_at ~= 0 and p and origin and sub_el then
-			local trig = stops[sub_at].el
-			local left = trig ~= nil and sub_el.x ~= nil and trig.x ~= nil and (sub_el.x :: number) < (trig.x :: number)
-			if Menu.toward(origin, p, sub_el, left) then
-				local dir = if left then -1 else 1
-				local was = pending_at
-				local forward = if was then (p.x - was.x) * dir else NUDGE
-				if pending == i and forward <= -NUDGE then
-					cancel_wait()
-				elseif pending ~= i or forward >= NUDGE then
-					cancel_wait()
-					pending = i
-					pending_at = p
-					stop_wait = ui.after(GRACE, function()
-						stop_wait = nil
-						local waiting = pending
-						pending = 0
-						if waiting ~= 0 and under == waiting then
-							close_sub()
-							if stops[waiting].enabled then
-								focus(waiting)
-							else
-								rest()
-							end
-						end
-					end)
-					return
-				else
-					return
-				end
-			end
-		end
-		if sub_at ~= 0 then
-			close_sub()
-		end
-		if s.enabled then
-			if focused:peek() ~= i then
-				focus(i)
-			end
 		else
 			rest()
+		end
+	end
+	-- The pointer reached row `i` (or moved on it, to `p`).
+	local function reached(i: number, p: { x: number, y: number }?)
+		under = i
+		local s = stops[i]
+		if s.open and sub_at == i then
+			if s.open:peek() then
+				intent.on_trigger(p)
+				if focused:peek() ~= i then
+					focus(i)
+				end
+				return
+			end
+			-- Closed from the keys under a resting pointer: it stays closed
+			-- until the pointer comes back to it.
+			if p then
+				return
+			end
+		end
+		if not intent.over(i, p) then
+			hand_over(i)
 		end
 	end
 	local function left_row(i: number)
 		if under == i then
 			under = 0
 		end
+		intent.left(i)
+		-- Off every row (out of the panel, or into a rule): nothing lit,
+		-- unless a submenu is open (its trigger stays lit).
 		ui.after(0, function()
-			if under == 0 and sub_at == 0 and pending == 0 and focused:peek() == i then
+			if under == 0 and not sub_open() and not intent.holding() and focused:peek() == i then
 				rest()
 			end
 		end)
+	end
+	-- Whether zgx's own closing of a submenu (the pointer reaching another
+	-- of its menu's rows) waits: while the pointer is heading for that
+	-- submenu. Never as the menu itself goes or from the keys, and only so
+	-- many times a turn, so a close can't be refused for ever.
+	local refused = 0
+	local function refuse(): boolean
+		if chain.by_key or not props.live() or not intent.holding() or refused >= 8 then
+			return false
+		end
+		refused += 1
+		if refused == 1 then
+			ui.after(0, function()
+				refused = 0
+			end)
+		end
+		return true
 	end
 
 	local function choose(i: number, from_keys: boolean)
@@ -235,7 +272,12 @@ local function build_panel(props: PanelProps): Node
 		local e = s.entry
 		if s.open then
 			sub_at = i
-			s.open:set(true)
+			-- (Open already, from the pointer: the keys go in.)
+			if s.open:peek() and s.enter then
+				s.enter()
+			else
+				s.open:set(true)
+			end
 			return
 		end
 		if e.confirm and armed:peek() ~= i then
@@ -266,6 +308,19 @@ local function build_panel(props: PanelProps): Node
 		end)
 	end
 
+	-- The keys move to row `i`: a submenu open from another row closes.
+	local function key_to(i: number)
+		if sub_at ~= i and sub_open() then
+			close_sub()
+			-- (Again once the submenu has given the focus back to its trigger.)
+			ui.after(0, function()
+				focus(i)
+			end)
+		end
+		focus(i)
+	end
+
+	-- Typing: what has been typed toward a name, and when last.
 	local typed = ""
 	local typed_at = 0
 	local function seek(ch: string)
@@ -285,7 +340,7 @@ local function build_panel(props: PanelProps): Node
 			local s = stops[i]
 			local name = string.lower(s.entry.label or "")
 			if s.enabled and string.sub(name, 1, #want) == want then
-				focus(i)
+				key_to(i)
 				return
 			end
 		end
@@ -302,7 +357,7 @@ local function build_panel(props: PanelProps): Node
 		for _ = 1, n do
 			i = (i + by - 1) % n + 1
 			if stops[i].enabled then
-				focus(i)
+				key_to(i)
 				return
 			end
 		end
@@ -312,15 +367,26 @@ local function build_panel(props: PanelProps): Node
 		for k = 1, n do
 			local i = if first then k else n - k + 1
 			if stops[i].enabled then
-				focus(i)
+				key_to(i)
 				return
 			end
 		end
+	end
+	if props.ready then
+		props.ready(function()
+			edge(true)
+		end)
 	end
 
 	local function keys(e: KeyEvent): boolean
 		local k = e.key
 		local i = focused:peek()
+		-- A key settles where the pointer was heading.
+		intent.reset()
+		chain.by_key = true
+		ui.after(0, function()
+			chain.by_key = false
+		end)
 		if k == "ArrowDown" then
 			step(1)
 		elseif k == "ArrowUp" then
@@ -329,21 +395,37 @@ local function build_panel(props: PanelProps): Node
 			edge(true)
 		elseif k == "End" or k == "PageDown" then
 			edge(false)
-		elseif k == "ArrowRight" then
+		elseif k == "ArrowRight" or k == "ArrowLeft" then
 			local s = stops[i]
-			if s and s.open then
+			-- Open already, the arrow pointing at it goes in. (Closed, zgx's
+			-- own key opens it, mirrored right to left.)
+			if s and s.open and s.open:peek() and s.el and s.panel and SafeTriangle.into(s.el, s.panel) == k then
 				choose(i, true)
+				return true
 			end
-		elseif k == "ArrowLeft" then
-			if back then
+			-- A submenu's way back out, the way it really opened.
+			local from = if props.opener then props.opener() else nil
+			if back and from and box and SafeTriangle.back(from, box) == k then
 				back()
+				return true
 			end
+			return not (s and s.open)
+		elseif k == " " and typed ~= "" and ui.now() - typed_at <= TYPEAHEAD then
+			-- Mid-name, a space is part of it ("Stop waiting").
+			seek(k)
 		elseif k == "Enter" or k == " " or k == "Space" then
-			if i ~= 0 then
+			-- (Held, it does nothing more: an armed item asks a second press.)
+			if i ~= 0 and not e["repeat"] then
 				choose(i, true)
 			end
 		elseif k == "Escape" then
-			if back then
+			local s = stops[sub_at]
+			if s and s.open and s.open:peek() then
+				-- One level: the submenu open beside this row.
+				local at = sub_at
+				s.open:set(false)
+				focus(at)
+			elseif back then
 				back()
 			else
 				chain.close()
@@ -398,8 +480,9 @@ local function build_panel(props: PanelProps): Node
 		local stop: Stop = { entry = e, el = nil, enabled = enabled, open = nil }
 		table.insert(stops, stop)
 		local i = #stops
-		local ink = if not enabled then "$text.disabled" elseif e.danger then "$danger" else "$text.primary"
-		local glyph_ink = if not enabled then "$text.disabled" elseif e.danger then "$danger" else nil
+		-- (Out of reach, the row dims, ds/control, its inks kept.)
+		local ink: any = if e.danger then "$danger" else "$text.primary"
+		local glyph_ink: any = if e.danger then "$danger" elseif not enabled then "$text.secondary" else nil
 		local lit = function(): boolean
 			if blinking:get() == i then
 				return blink_on:get()
@@ -415,7 +498,7 @@ local function build_panel(props: PanelProps): Node
 			else nil
 		local name: Node = if e.confirm then RollText { said, text_size = "$font.size.md", color = ink, grow = 1, min_w = 0 } else FadeText {
 			e.label or "",
-			text_size = "$font.size.md",
+			style = "body",
 			color = ink,
 			grow = 1,
 		}
@@ -424,8 +507,8 @@ local function build_panel(props: PanelProps): Node
 				grow = 1,
 				min_w = 0,
 				gap = "$zeron.space.hair",
-				ui.text { e.label or "", text_size = "$font.size.md", line_height = "$font.line.md", color = ink },
-				ui.text { reason, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary", wrap = true },
+				Text { e.label or "", style = "body", color = ink },
+				Text { reason, style = "caption", tone = "tertiary", wrap = true },
 			}
 		end
 		local detail = e.detail
@@ -454,8 +537,6 @@ local function build_panel(props: PanelProps): Node
 		if e.shortcut then
 			table.insert(trail, Kbd {
 				keys = e.shortcut,
-				look = "plain",
-				size = "md",
 				tone = if enabled then "quiet" else "disabled",
 			})
 		end
@@ -477,7 +558,8 @@ local function build_panel(props: PanelProps): Node
 				if lit() then
 					return if e.danger then "$zeron.menu.danger" else "$hover"
 				end
-				return "#00000000"
+				-- Its submenu open: lit while the pointer is over it.
+				return "transparent"
 			end,
 			focus = { outline = 0, border = 0 },
 			hover = {},
@@ -511,6 +593,9 @@ local function build_panel(props: PanelProps): Node
 			end,
 		}
 		Menu.look(look, reason ~= nil or (detail ~= nil))
+		if not enabled then
+			look.opacity = "$zeron.disabled"
+		end
 
 		local row: Node
 		if e.submenu and props.still then
@@ -522,15 +607,24 @@ local function build_panel(props: PanelProps): Node
 				table.insert(look, t)
 			end
 			row = ui.row(look)
-		elseif e.submenu then
+		elseif e.submenu and enabled then
+			-- (Out of reach, it is a row like the others below: no submenu
+			-- for the pointer or → to open, its chevron still saying one.)
+			-- A submenu: zgx's own, so this panel stays live beside it (its
+			-- rows still take the pointer) and it opens beside its row,
+			-- flipping to the other side short of room. What it shows is
+			-- this panel's to say (`reached`): zgx opens one as the pointer
+			-- reaches its row and closes the others, across the very rows
+			-- the pointer crosses on its way to the one that is open.
 			local open = ui.use_state(false)
 			stop.open = open
 			local sub_entries = e.submenu
+			local live = props.live
 			look.bg = function()
 				if lit() or open:get() then
 					return "$hover"
 				end
-				return "#00000000"
+				return "transparent"
 			end
 			look.active = { bg = "$hover" }
 			local trigger_props = table.clone(look)
@@ -541,7 +635,19 @@ local function build_panel(props: PanelProps): Node
 			end
 			local trigger = ui.menu_item(trigger_props :: any)
 			row = ui.submenu(glass({
-				open = open,
+				open = function(): boolean
+					return open:get()
+				end,
+				on_close = function(now: boolean)
+					if now then
+						if chain.by_key then
+							sub_at = i
+							open:set(true)
+						end
+					elseif not refuse() then
+						open:set(false)
+					end
+				end,
 				label = e.label,
 				trigger = trigger,
 				placement = { side = "right", align = "start", offset = 7 },
@@ -552,6 +658,9 @@ local function build_panel(props: PanelProps): Node
 					keyed = function(): boolean
 						return false
 					end,
+					live = function(): boolean
+						return open:peek() and live()
+					end,
 					back = function()
 						open:set(false)
 						focus(i)
@@ -559,7 +668,13 @@ local function build_panel(props: PanelProps): Node
 					placed = function(el: Element)
 						stop.panel = el
 					end,
-					entered = cancel_wait,
+					entered = intent.entered,
+					ready = function(go_in: () -> ())
+						stop.enter = go_in
+					end,
+					opener = function(): Element?
+						return stop.el
+					end,
 				},
 			}) :: any)
 		else
@@ -567,6 +682,8 @@ local function build_panel(props: PanelProps): Node
 			row_props.role = "menuitem"
 			row_props.focusable = enabled
 			row_props.disabled = not enabled
+			-- (Out of reach it takes no pointer: the box round it does.)
+			row_props.pointer_events = if enabled then nil else "none"
 			if e.checked then
 				row_props.checked = e.checked
 			end
@@ -643,8 +760,11 @@ return ui.component(function(props: Props): Node
 			shrink = 0,
 			Panel {
 				entries = props.still,
-				chain = { close = function() end },
+				chain = { close = function() end, by_key = false },
 				keyed = function(): boolean
+					return false
+				end,
+				live = function(): boolean
 					return false
 				end,
 				still = true,
@@ -708,6 +828,7 @@ return ui.component(function(props: Props): Node
 		close = function()
 			open:set(false)
 		end,
+		by_key = false,
 	}
 
 	local point = ui.div { w = 1, h = 1 }
@@ -741,6 +862,9 @@ return ui.component(function(props: Props): Node
 				keyed = function(): boolean
 					return keyed
 				end,
+				live = function(): boolean
+					return open:peek()
+				end,
 			}
 		end,
 	}) :: any)
@@ -769,8 +893,11 @@ return ui.component(function(props: Props): Node
 			top = 0,
 			bottom = 0,
 			rounded = props.ring,
-			border = 1,
+			border = 0,
 			border_color = "$focus.ring",
+			outline = "$zeron.focus.width",
+			outline_color = "$zeron.focus.ring",
+			outline_offset = "$zeron.focus.offset",
 			pointer_events = "none",
 		}))
 	end

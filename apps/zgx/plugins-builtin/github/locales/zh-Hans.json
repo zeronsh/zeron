@@ -34,6 +34,7 @@
     "choose_project": "选择项目",
     "search_projects": "搜索项目…",
     "hint": "查看项目的 GitHub 仓库中打开的拉取请求。",
+    "on_github": "GitHub 上的 {repo}",
     "filter": "筛选",
     "filters": {
       "authored": "我创建的",
@@ -81,6 +82,7 @@
     "unavailable_body": "检查详情不可用。请在 GitHub 上打开此拉取请求。"
   },
   "viewer": {
+    "actions": "拉取请求操作",
     "tabs": {
       "summary": "摘要",
       "code": "代码",

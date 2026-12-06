@@ -3,6 +3,7 @@ local Links = require("@ds/links")
 local Icon = require("@self/icon")
 local Tile = require("@self/tile")
 local control = require("@self/control")
+local sizes = require("@self/sizes")
 local material = require("@self/material")
 local SectionTitle = require("@self/section_title")
 local Hint = require("@self/hint")
@@ -14,104 +15,31 @@ local SearchField = require("@self/search_field")
 local EmptyState = require("@self/empty_state")
 local Button = require("@self/button")
 local skeleton = require("@self/skeleton")
+local Text = require("@self/text")
+local motion = require("@self/motion")
+local layout = require("@self/layout")
+local Page = require("@self/page")
+local sizes = require("@self/sizes")
 
 local M = {}
 
 local MIN_TEXT = 180
-local CHEVRON = 14
+-- The chevron at the end of a row that leads somewhere.
+local CHEVRON = control.ICON.sm
+-- Where the search glyph's ink starts inside its box at a small field's
+-- size (its drawing's side bearing, measured): what a Catalog's search
+-- moves it by to stand its ink on the rows' edge.
 local SEARCH_INK = 1.5
 
-M.TEXT_INSET = 17
+-- Where a row's words start: ds/layout's, which every page's words share.
+M.TEXT_INSET = layout.TEXT_INSET
+M.inset = layout.inset
 
-function M.inset(pad: number?): any
-	return ui.raw(M.TEXT_INSET - (pad or 0), "a row's 16 inset, past the card's 1 edge")
-end
-
-export type PageProps = {
-	title: control.Live<string> | Message,
-	description: (control.Live<string> | Message)?,
-	trail: Node?,
-	trail_top: boolean?,
-	aside: Node?,
-	aside_w: number?,
-	aside_top: control.Live<boolean>?,
-	[number]: Child,
-}
-
-local ASIDE = 180
-
-function M.Page(props: PageProps): Node
-	local children: { any } = {}
-	for _, c in ipairs(props :: any) do
-		table.insert(children, c)
-	end
-	local function top(): boolean
-		return control.value(props.aside_top) == true
-	end
-	local groups = ui.column {
-		grow = 1,
-		min_w = 0,
-		w_full = if props.aside then top else true,
-		gap = "$space.6",
-		table.unpack(children),
-	}
-	local body: Node
-	if props.aside then
-		body = ui.div {
-			w_full = true,
-			gap = "$space.6",
-			direction = function(): Direction
-				return if top() then "column_reverse" else "row"
-			end,
-			items = function(): Align
-				return if top() then "stretch" else "start"
-			end,
-			groups,
-			ui.column {
-				shrink = 0,
-				w = function(): number | string
-					return if top() then "100%" else (props.aside_w or ASIDE)
-				end,
-				items = function(): Align
-					return if top() then "center" else "stretch"
-				end,
-				props.aside,
-			},
-		}
-	else
-		body = groups
-	end
-	return ui.column {
-		w_full = true,
-		max_w = ui.theme.get("zeron.settings.measure") :: number?,
-		gap = "$space.6",
-		ui.row {
-			px = M.inset(),
-			gap = "$space.3",
-			items = "end",
-			flex_wrap = true,
-			ui.column {
-				grow = 1,
-				basis = 0,
-				min_w = MIN_TEXT,
-				gap = "$space.1",
-				ui.text { props.title, heading = 1, text_size = "$font.size.xl", line_height = "$font.line.xl", weight = "$font.weight.semibold", color = "$text.primary" },
-				if props.description
-					then ui.text { props.description, text_size = "$font.size.md", line_height = 20, color = "$text.secondary", wrap = true }
-					else nil,
-			},
-			if props.trail and props.trail_top
-				then ui.row {
-					self = "start",
-					min_h = ui.theme.get("font.line.xl") :: number?,
-					items = "center",
-					props.trail,
-				}
-				else props.trail,
-		},
-		body,
-	}
-end
+-- (Each word a component here takes may be a message, `ui.t`: drawn as it
+-- is, or read where only a string will do, so it follows the locale.)
+-- A page: ds/page, for Settings' pages as for a plugin's.
+export type PageProps = Page.Props
+M.Page = Page.Page
 
 export type SectionProps = {
 	title: (string | Message)?,
@@ -144,51 +72,76 @@ function M.Section(props: SectionProps): Node
 	}
 end
 
-function M.Rule(): Node
-	return ui.div {
-		class = "settings-rule",
-		h = 1,
-		w_full = true,
-		shrink = 0,
-		bg = "$zeron.settings.rule",
-		aria_hidden = true,
-	}
+-- The hairline between a group's rows, from the card's edge to its edge
+-- (a row that comes and goes brings its own: `Later`).
+function M.Rule(opacity: any): Node
+	-- (The class: what a test counts a card's hairlines by.)
+	return layout.Divider { ink = "$zeron.settings.rule", class = "settings-rule", opacity = opacity }
 end
 
 function M.Later(on: () -> boolean, row: Node): Node
 	return ui.show(on, ui.column { w_full = true, M.Rule(), row })
 end
 
-export type GroupProps = { [number]: Child }
+-- A card of rows, a hairline between each, running from the card's edge to
+-- its edge: the rule splits the card, it doesn't underline the text.
+-- `faded(i)`: the hairline over child `i` isn't drawn, its room kept (a
+-- ringed row keeps the lines beside it from crowding its ring).
+export type GroupProps = { faded: ((i: number) -> boolean)?, shrink: number?, [number]: Child }
 
 function M.Group(props: GroupProps): Node
 	local items: { any } = {}
 	local n = 0
+	local faded = props.faded
 	for _, c in ipairs(props :: any) do
 		if n > 0 then
-			table.insert(items, M.Rule())
+			local at = n + 1
+			table.insert(items, M.Rule(if faded
+				then function(): number
+					return if faded(at) then 0 else 1
+				end
+				else nil))
 		end
 		table.insert(items, c)
 		n += 1
 	end
 	return ui.column {
 		w_full = true,
+		-- Never squeezed by a column short of room: it clips, so a squeezed
+		-- card cuts its last row (setup's Make it yours, 121 in 117.2).
+		shrink = props.shrink or 0,
 		rounded = "$radius.xl",
-		bg = material.pick("$zeron.settings.tint", "$zeron.settings.card"),
-		border = 1,
+		bg = material.card(),
+		border = control.HAIRLINE,
 		border_color = "$zeron.settings.edge",
 		overflow = "hidden",
 		table.unpack(items),
 	}
 end
 
+-- What a card holds that isn't a row (a radio group): its one inset all round.
+function M.Block(props: { [number]: Child }): Node
+	local p: { [any]: any } = { w_full = true, p = "$space.4" }
+	for _, c in ipairs(props :: any) do
+		table.insert(p, c)
+	end
+	return ui.column(p)
+end
+
+-- A row in a card, washed edge to edge under the pointer: no inset and no
+-- corner of its own (the card's corner clips the first and last, so the
+-- only curve is the card's), as the board's rows and every settings list's
+-- are. The row's own controls take their clicks; the wash only says which
+-- row they're on. `over`, the caller's, says while the pointer's on it (a
+-- row showing its actions then). Never a padded card with a rounded wash
+-- inside it.
 M.CatalogRow = ui.component(function(props: { row: Node, over: State<boolean>? }): Node
 	local over = props.over or ui.use_state(false)
 	return ui.column {
 		class = "catalog-row",
 		w_full = true,
 		bg = function(): string
-			return if over:get() then "$hover" else "#00000000"
+			return if over:get() then "$hover" else "transparent"
 		end,
 		on_hover = function(inside: boolean)
 			over:set(inside)
@@ -213,8 +166,8 @@ function M.Each(list: State<{ any }>, row: (item: any, i: number, now: State<any
 		ui.column {
 			w_full = true,
 			rounded = "$radius.xl",
-			bg = material.pick("$zeron.settings.tint", "$zeron.settings.card"),
-			border = 1,
+			bg = material.card(),
+			border = control.HAIRLINE,
 			border_color = "$zeron.settings.edge",
 			overflow = "hidden",
 			ui.each(list, function(item: any, i: number, now: State<any>): Node
@@ -251,8 +204,8 @@ function M.EachList(list: State<{ any }>, row: (item: any, i: State<number>, now
 		ui.column {
 			w_full = true,
 			rounded = "$radius.xl",
-			bg = "$zeron.settings.card",
-			border = 1,
+			bg = material.card(),
+			border = control.HAIRLINE,
 			border_color = "$zeron.settings.edge",
 			overflow = "hidden",
 			ui.list {
@@ -292,11 +245,11 @@ end
 
 function M.truncated_row_h(lead: number?): number
 	local scaled = look.text_theme() or {}
-	local function token(name: string, default: number): number
-		return scaled[name] or (ui.theme.get(name) :: number?) or default
+	local function token(name: string): number
+		return scaled[name] or (ui.theme.get(name) :: number)
 	end
-	local words = token("font.line.md", 18) + token("zeron.space.hair", 2) + token("font.line.sm", 16)
-	return math.max(token("zeron.settings.row", 52), 2 * token("space.3", 12) + math.max(words, lead or 0))
+	local words = token("font.line.md") + token("zeron.space.hair") + token("font.line.sm")
+	return math.max(token("zeron.settings.row"), 2 * token("space.3") + math.max(words, lead or 0))
 end
 
 export type RowProps = {
@@ -306,6 +259,10 @@ export type RowProps = {
 	lead: Node?,
 	badge: Node?,
 	control: Node?,
+	-- How wide a Select in `control` stands, by what it holds (`sizes.SELECT`):
+	-- the row's to say, so a page sizes nothing.
+	control_width: sizes.SelectWidth?,
+	-- The control under the text, full width.
 	stacked: boolean?,
 	on_click: (() -> ())?,
 	href: (string | () -> string)?,
@@ -315,12 +272,37 @@ export type RowProps = {
 	truncate: boolean?,
 	private_label: boolean?,
 	private_description: boolean?,
+	-- Who made it, leading the line under the name, before the description
+	-- and in its ink (a plugin's, a template's). Empty, the description has
+	-- the line alone: what's wrong with it is never cut for a name.
 	byline: (string | Message | () -> string)?,
 	detail: (string | Message | () -> string?)?,
 	detail_action: Node?,
 }
 
+-- A long list's way to its next rows, under it: while `when` says there are
+-- more, one quiet button in the list's middle. `[1]`, what it says.
+function M.ShowMore(props: { [number]: any, id: string?, when: () -> boolean, on_click: () -> () }): Node
+	return ui.show(
+		props.when,
+		ui.row {
+			w_full = true,
+			justify = "center",
+			Button { id = props.id, tone = "ghost", size = "sm", on_click = props.on_click, props[1] },
+		}
+	)
+end
+
 function M.Row(props: RowProps): Node
+	-- One line under the name, whichever of the two it has.
+	local line: any = props.description or props.byline
+	if props.byline and props.description then
+		local byline, description = props.byline, props.description
+		line = function(): string
+			local who, what = control.text(byline) or "", control.text(description) or ""
+			return if who == "" then what else `{who} · {what}`
+		end
+	end
 	local text = ui.column {
 		grow = 1,
 		min_w = 0,
@@ -334,49 +316,39 @@ function M.Row(props: RowProps): Node
 					props.label,
 					truncate = props.truncate,
 					grow = if props.truncate then 1 else nil,
-					text_size = "$font.size.md",
-					line_height = "$font.line.md",
-					weight = "$font.weight.medium",
+					style = "body_strong",
 					color = if props.danger then "$zeron.tone.danger.ink" else "$text.primary",
 				}
 				elseif props.truncate
 				then FadeText {
 					props.label,
+					style = "body_strong",
+					-- (With a badge, only as wide as the name, so the badge sits
+					-- right after it; it still shrinks to fade.)
 					grow = if props.badge then nil else 1,
 					shrink = 1,
 					min_w = 0,
-					text_size = "$font.size.md",
-					line_height = "$font.line.md",
-					weight = "$font.weight.medium",
 					color = if props.danger then "$zeron.tone.danger.ink" else "$text.primary",
 				}
-				else ui.text {
+				else Text {
 					props.label,
-					text_size = "$font.size.md",
-					line_height = "$font.line.md",
-					weight = "$font.weight.medium",
+					style = "body_strong",
 					color = if props.danger then "$zeron.tone.danger.ink" else "$text.primary",
 					wrap = true,
 				},
 			props.badge,
 		},
-		if props.byline and props.truncate
-			then FadeText { props.byline, min_w = 0, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary" }
-			elseif props.byline
-			then ui.text { props.byline, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary", wrap = true }
-			else nil,
-		if props.description and props.private_description
+		if line and props.private_description
 			then PrivateText {
-				props.description,
+				line,
 				truncate = props.truncate,
-				text_size = "$font.size.sm",
-				line_height = "$font.line.sm",
-				color = "$text.tertiary",
+				style = "caption",
+				tone = "tertiary",
 			}
-			elseif props.description and props.truncate
-			then FadeText { props.description, min_w = 0, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary" }
-			elseif props.description
-			then ui.text { props.description, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary", wrap = true }
+			elseif line and props.truncate
+			then FadeText { line, style = "caption", min_w = 0, color = "$text.tertiary" }
+			elseif line
+			then Text { line, style = "caption", tone = "tertiary", wrap = true }
 			else nil,
 		if props.detail
 			then ui.show(function(): boolean
@@ -386,15 +358,14 @@ function M.Row(props: RowProps): Node
 				w_full = true,
 				gap = "$space.3",
 				items = "start",
-				ui.text {
+				Text {
 					function(): string
 						return control.value(props.detail) or ""
 					end,
+					style = "caption",
+					tone = "tertiary",
 					grow = 1,
 					min_w = 0,
-					text_size = "$font.size.sm",
-					line_height = "$font.line.sm",
-					color = "$text.tertiary",
 					wrap = true,
 				},
 				props.detail_action,
@@ -404,15 +375,15 @@ function M.Row(props: RowProps): Node
 	local lead: Node? = props.lead
 	if not lead and props.icon then
 		lead = ui.row {
-			w = 28,
-			h = 28,
+			w = sizes.ROW_LEAD,
+			h = sizes.ROW_LEAD,
 			shrink = 0,
 			items = "center",
 			justify = "center",
 			rounded = "$radius.lg",
 			bg = "$zeron.secondary.bg",
 			color = "$text.secondary",
-			Icon { name = props.icon, size = 16 },
+			Icon { name = props.icon, size = "md" },
 		}
 	end
 	local trail: Node? = props.control
@@ -422,8 +393,11 @@ function M.Row(props: RowProps): Node
 			items = "center",
 			shrink = 0,
 			color = "$text.tertiary",
-			if props.value then ui.text { props.value, text_size = "$font.size.md", color = "$text.secondary" } else nil,
-			ui.div { y = -0.5, x = CHEVRON * (1 - 15 / 24), Icon { name = "alt-arrow-right", size = CHEVRON } },
+			if props.value then Text { props.value, style = "body", tone = "secondary" } else nil,
+			-- The chevron's stroke ends at 15/24 of its box (the icon's own
+			-- drawing), so the box is moved out by the rest: its ink, not its
+			-- box, sits on the edge the row's other controls end on.
+			ui.div { y = control.NUDGE, x = CHEVRON * (1 - 15 / 24), Icon { name = "alt-arrow-right", size = CHEVRON } },
 		}
 	end
 	local function disabled(): boolean
@@ -431,6 +405,8 @@ function M.Row(props: RowProps): Node
 	end
 	local row: { [any]: any } = {
 		w_full = true,
+		-- (At least a line's row; two lines grow past it.)
+		min_h = "$zeron.settings.row",
 		px = "$space.4",
 		py = "$space.3",
 		gap = if props.stacked then "$space.3" else "$space.4",
@@ -457,7 +433,8 @@ function M.Row(props: RowProps): Node
 		end
 		row.hover = { bg = "$hover" }
 		row.active = { bg = "$pressed" }
-		row.focus = { outline = "$zeron.focus.width", outline_color = "$zeron.focus.ring", outline_offset = -2 }
+		-- Inside the card's clip, the ring sits over the row's edge.
+		row.focus = control.ring_inset
 	end
 	if props.stacked then
 		row.direction = "column"
@@ -481,7 +458,17 @@ function M.Row(props: RowProps): Node
 			text,
 		})
 		if trail then
-			table.insert(row, ui.row { shrink = 0, max_w = ui.theme.get("zeron.settings.control") :: number?, items = "center", justify = "end", trail })
+			-- (A theme number, read as it is built: max_w takes points.)
+			table.insert(row, ui.row {
+				shrink = 0,
+				max_w = ui.theme.get("zeron.settings.control") :: number?,
+				items = "center",
+				justify = "end",
+				-- (What stands here is one column of one height and one fill:
+				-- ds/select reads this.)
+				provide = { select_width = props.control_width, in_settings_row = true },
+				trail,
+			})
 		end
 	end
 	return ui.row(row)
@@ -506,95 +493,101 @@ export type NavProps = {
 }
 
 function M.Nav(props: NavProps): Node
-	local function row(item: NavItem, lead_row: boolean): Node
-		if item.heading then
-			return ui.row {
-				h = "$zeron.menu.heading",
-				px = "$space.2",
-				pt = "$space.2",
-				items = "center",
-				ui.text { item.heading, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.tertiary" },
-			}
-		else
-			local function on(): boolean
-				return props.value:get() == item.value
-			end
-			return ui.row {
-				class = item.class,
-				role = if lead_row then "button" else "tab",
-				label = item.label,
-				selected = if lead_row then nil else on,
-				focusable = true,
-				cursor = "pointer",
-				w_full = true,
-				h = "$zeron.menu.row",
-				px = "$space.2",
-				gap = "$space.2",
-				items = "center",
-				rounded = "$radius.md",
-				bg = function()
-					return if on() then "$zeron.selected.flat.bg" else "#00000000"
-				end,
-				color = function()
-					return if on() then "$text.primary" else "$text.secondary"
-				end,
-				hover = { color = "$text.primary" },
-				focus = { outline = "$zeron.focus.width", outline_color = "$zeron.focus.ring", outline_offset = -2 },
-				on_click = function()
-					if props.on_choose then
-						props.on_choose(item.value)
-					else
-						props.value:set(item.value)
-					end
-				end,
-				if item.tile
-					then Tile {
-						label = item.tile.label,
-						hue = if item.tile.svg then nil else item.tile.hue,
-						size = 16,
-						inside = if item.tile.svg
-							then ui.svg { code = item.tile.svg, w = 10, h = 10, shrink = 0, tint = "$text.primary", aria_hidden = true }
-							else nil,
-					}
-					elseif item.icon then ui.div { shrink = 0, y = -0.5, Icon { name = item.icon, size = 16 } }
-					else nil,
-				ui.text { item.label or "", text_size = "$font.size.md" },
-			}
+	-- (`lead` rows are buttons, over the list of pages.)
+	local function lead_row(item: NavItem): Node
+		local function on(): boolean
+			return props.value:get() == item.value
 		end
+		return ui.row {
+			class = item.class,
+			role = "button",
+			label = item.label,
+			focusable = true,
+			cursor = "pointer",
+			w_full = true,
+			h = "$zeron.menu.row",
+			px = "$space.2",
+			gap = "$space.2",
+			items = "center",
+			rounded = "$radius.md",
+			bg = function()
+				return if on() then "$zeron.selected.flat.bg" else "transparent"
+			end,
+			color = function()
+				return if on() then "$text.primary" else "$text.secondary"
+			end,
+			hover = control.wash(),
+			focus = control.ring_inset,
+			on_click = function()
+				if props.on_choose then
+					props.on_choose(item.value)
+				else
+					props.value:set(item.value)
+				end
+			end,
+			if item.icon then ui.div { shrink = 0, y = control.NUDGE, Icon { name = item.icon, size = "md" } } else nil,
+			Text { item.label or "", style = "body", tone = "inherit" },
+		}
 	end
 	local leads: { Node } = {}
 	for _, item in props.lead or {} do
-		table.insert(leads, row(item, true))
+		table.insert(leads, lead_row(item))
 	end
-	local rows: { Node } = {}
+	-- A page as a tab of the list's; a heading between runs.
+	local function option(item: NavItem): Tabs.Option
+		local tile = item.tile
+		return {
+			value = item.value,
+			label = item.label or "",
+			heading = item.heading,
+			class = item.class,
+			icon = item.icon,
+			lead = if tile
+				then function(): Node
+					return Tile {
+						label = tile.label,
+						-- (Its own icon, a glyph on the quiet wash; else its initial on its hue.)
+						hue = if tile.svg then nil else tile.hue,
+						size = 16,
+						inside = if tile.svg
+							then ui.svg { code = tile.svg, w = control.ICON.micro, h = control.ICON.micro, shrink = 0, tint = "$text.primary", aria_hidden = true }
+							else nil,
+					}
+				end
+				else nil,
+		}
+	end
 	local items = props.items
-	if type(items) == "table" and getmetatable(items :: any) == nil then
-		for _, item in items :: { NavItem } do
-			table.insert(rows, row(item, false))
+	local function options(): any
+		if type(items) == "table" and getmetatable(items :: any) == nil then
+			local out: { Tabs.Option } = {}
+			for _, item in items :: { NavItem } do
+				table.insert(out, option(item))
+			end
+			return out
 		end
-	else
-		local list = if type(items) == "function" then ui.computed(items :: () -> { NavItem }) else items
-		table.insert(
-			rows,
-			ui.each(list :: any, function(item: NavItem): Node
-				return row(item, false)
-			end, {
-				key = function(item: NavItem): any
-					return item.value or `heading:{item.heading}`
-				end,
-				w_full = true,
-				gap = "$zeron.list.gap",
-			})
-		)
+		-- (Each row stays its page's, keyed by its value, or its heading.)
+		return function(): { Tabs.Option }
+			local now = if type(items) == "function" then (items :: () -> { NavItem })() else (items :: any):get()
+			local out: { Tabs.Option } = {}
+			for _, item in now :: { NavItem } do
+				table.insert(out, option(item))
+			end
+			return out
+		end
 	end
+	-- The pages: one Tab stop (the open page), ↑ and ↓ between them, Enter
+	-- opening the one the keys are on.
 	local function pages(): Node
-		return ui.column {
-			w_full = true,
-			gap = "$zeron.list.gap",
-			role = "tablist",
+		return Tabs {
+			look = "list",
+			hover_ink = "$text.secondary",
 			label = locale.t("ds.settings.nav.pages"),
-			focus_group = "vertical",
-			table.unpack(rows),
+			value = props.value,
+			on_choose = props.on_choose,
+			reselect = true,
+			follow_focus = false,
+			options = options(),
 		}
 	end
 	local function scrolled(): Node
@@ -602,7 +595,7 @@ function M.Nav(props: NavProps): Node
 			w_full = true,
 			grow = 1,
 			min_h = 0,
-			fade = { 12, 12 },
+			fade = { control.SCROLL_FADE, control.SCROLL_FADE },
 			fade_overflow = true,
 			pages(),
 		}
@@ -631,13 +624,13 @@ function M.Nav(props: NavProps): Node
 			right = 0,
 			top = 0,
 			bottom = 0,
-			w = 1,
+			w = control.HAIRLINE,
 			pointer_events = "none",
 			bg = function(): string
 				if edge_over:get() or dragging:get() then
 					return "$border.strong"
 				end
-				return if props.card then "#00000000" else "$border.subtle"
+				return if props.card then "transparent" else "$border.subtle"
 			end,
 		},
 		if #leads > 0 then ui.column { w_full = true, gap = "$zeron.list.gap", table.unpack(leads) } else nil,
@@ -684,8 +677,8 @@ end
 export type CatalogProps = {
 	title: string | Message,
 	description: (string | Message)?,
-	trail: Node?,
-	trail_top: boolean?,
+	-- On the title's line, as a Page's (which device's).
+	actions: Node?,
 	search: { value: State<string>, placeholder: string | Message },
 	tabs: { value: State<string>, label: string | Message, options: { any } },
 	new: { label: string | Message, on_click: () -> () }?,
@@ -789,7 +782,7 @@ function M.Catalog(props: CatalogProps): Node
 			size = "sm",
 			quiet = true,
 			w_full = true,
-			pl = M.TEXT_INSET - 1 - ((ui.theme.get("space.1") :: number?) or 4) - SEARCH_INK,
+			pl = M.TEXT_INSET - 1 - ((ui.theme.get("space.1") :: number)) - SEARCH_INK,
 		},
 	}
 	local function card(): Node
@@ -797,8 +790,8 @@ function M.Catalog(props: CatalogProps): Node
 			id = "catalog-card",
 			w_full = true,
 			rounded = "$radius.xl",
-			bg = material.pick("$zeron.settings.tint", "$zeron.settings.card"),
-			border = 1,
+			bg = material.card(),
+			border = control.HAIRLINE,
 			border_color = "$zeron.settings.edge",
 			overflow = "hidden",
 			search,
@@ -811,7 +804,7 @@ function M.Catalog(props: CatalogProps): Node
 					return "loading"
 				end
 				return if query:get() ~= "" then `list:{tab:get()}:nomatch` else `list:{tab:get()}:none`
-			end, inside, { w_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" }),
+			end, inside, motion.swap({ w_full = true })),
 		}
 	end
 	local function body(key: string): Node
@@ -844,25 +837,23 @@ function M.Catalog(props: CatalogProps): Node
 		ui.presence(function(): string
 			local s = props.status()
 			return if props.states and props.states[s] then s else "card"
-		end, body, { w_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" }),
+		end, body, motion.swap({ w_full = true })),
 	}
 	if props.hint then
-		table.insert(column, ui.text {
+		table.insert(column, Text {
+			style = "caption",
+			tone = "tertiary",
 			id = props.hint.id,
 			props.hint.text,
 			px = M.inset(),
 			w_full = true,
 			wrap = true,
-			text_size = "$font.size.sm",
-			line_height = "$font.line.sm",
-			color = "$text.tertiary",
 		})
 	end
 	local page: { any } = {
 		title = props.title,
 		description = props.description,
-		trail = props.trail,
-		trail_top = props.trail_top,
+		actions = props.actions,
 		ui.column(column),
 	}
 	for _, overlay in props.overlays or {} do

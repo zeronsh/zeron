@@ -26,10 +26,10 @@ local function rows(app: any): { string }
 			break
 		elseif inside then
 			local option = line:match('option "([^"]+)"')
-			local heading = line:match('^%s*@%d+ text "(%u%a+)" %d+,%d+ %d+x16$')
+			local heading = line:match('^%s*@%d+ text "(%u%a+)" %d+,%d+ %d+x14$')
 			if option then
 				table.insert(out, option)
-			elseif heading then
+			elseif heading == "Files" or heading == "Chats" or heading == "Attachments" then
 				table.insert(out, `# {heading}`)
 			end
 		end
@@ -232,7 +232,7 @@ end)
 
 local function open_now(app: any): boolean
 	for line in app:tree():gmatch("[^\n]+") do
-		if line:find("#mention-popover", 1, true) then
+		if line:find("#mention-tray", 1, true) then
 			return not line:find(" hidden", 1, true)
 		end
 	end
