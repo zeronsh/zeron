@@ -71,6 +71,9 @@ local function card(row: State<agents.Agent>): Node
 		accounts = function()
 			return row:get().accounts :: any
 		end,
+		account_warning = function(): string?
+			return row:get().account_warning
+		end,
 		foot = function()
 			return row:get().login
 		end,

@@ -139,7 +139,6 @@ fn mocked(base: &str) -> ProbeEndpoints {
         nous_portal: base.to_string(),
         google_token: format!("{base}/google/token"),
         google_userinfo: format!("{base}/google/userinfo"),
-        antigravity_api: base.to_string(),
         allow_slot_refresh: true,
         allow_loopback_http: true,
     }
@@ -477,46 +476,14 @@ async fn a_rejected_saved_grok_token_refreshes_once_against_its_issuer() {
 }
 
 #[tokio::test]
-async fn antigravity_usage_is_its_projects_limits_and_its_paid_plan() {
-    let server = MockServer::start(|method, path, body| match (method, path) {
-        ("POST", "/google/token") if body.contains("refresh_token=dead") => (400, r#"{"error":"invalid_grant"}"#.into()),
-        ("POST", "/google/token") => {
-            assert!(body.contains("client_secret=sec") || body.contains("refresh_token=grt-b"), "{body}");
-            (200, r#"{"access_token":"at-fresh","expires_in":3599}"#.into())
-        }
-        ("POST", "/v1internal:loadCodeAssist") => (
-            200,
-            serde_json::json!({
-                "cloudaicompanionProject": "proj-from-assist",
-                "currentTier": { "id": "free-tier", "name": "Antigravity" },
-                "paidTier": { "id": "g1-ultra-tier", "name": "Google AI Ultra" }
-            })
-            .to_string(),
-        ),
-        ("POST", "/v1internal:retrieveUserQuotaSummary") => {
-            let project = serde_json::from_str::<serde_json::Value>(body).unwrap()["project"].clone();
-            let left = if project == "proj-file" { 0.6 } else { 0.1 };
-            (
-                200,
-                serde_json::json!({ "groups": [{
-                    "displayName": "Claude and GPT models",
-                    "buckets": [
-                        { "window": "weekly", "remainingFraction": 1, "resetTime": "2026-11-26T21:17:50Z" },
-                        { "window": "5h", "remainingFraction": left, "resetTime": "2026-11-20T02:17:50Z" }
-                    ]
-                }] })
-                .to_string(),
-            )
-        }
-        _ => (404, String::new()),
-    })
-    .await;
+async fn antigravity_usage_reports_unsupported_without_private_api_calls() {
+    let server = MockServer::start(|_method, _path, _body| (404, String::new())).await;
     let tmp = tempfile::tempdir().unwrap();
     let (accounts, _) = accounts_with(tmp.path(), mocked(&server.base));
-    let slot = |key: &str, credentials: serde_json::Value| Slot {
-        id: slot_id_for(HarnessId::Antigravity, key),
+    let slot = Slot {
+        id: slot_id_for(HarnessId::Antigravity, "google:a"),
         harness: HarnessId::Antigravity,
-        account_key: key.into(),
+        account_key: "google:a".into(),
         profile: SlotProfile {
             email: "ada@gmail.com".into(),
             display_name: None,
@@ -524,37 +491,43 @@ async fn antigravity_usage_is_its_projects_limits_and_its_paid_plan() {
             plan: None,
             auth_kind: AgentAuthKind::Oauth,
         },
-        credentials,
+        credentials: serde_json::json!({ "refresh_token": "grt-a", "client_id": "cid", "client_secret": "sec", "project_id": "proj-file" }),
         claude_config: None,
         saved_at: 1,
         created_at: None,
         store_key: None,
     };
-    let filed = slot(
-        "google:a",
-        serde_json::json!({ "refresh_token": "grt-a", "client_id": "cid", "client_secret": "sec", "project_id": "proj-file" }),
+    assert_eq!(
+        accounts.antigravity_usage(&slot, false).await,
+        Err(ProbeError::NoCredentials {
+            why: NoCredentials::Unsupported
+        })
     );
-    let usage = accounts.antigravity_usage(&filed).await.unwrap();
-    let labels: Vec<&str> = usage.windows.iter().map(|w| w.label.as_str()).collect();
-    assert_eq!(labels, ["Claude & GPT Session", "Claude & GPT Week"]);
-    assert!((usage.windows[0].used_fraction - 0.4).abs() < 1e-6, "{usage:?}");
-    assert_eq!(usage.plan_label.as_deref(), Some("Google AI Ultra"));
-    assert_eq!(server.hits("POST /v1internal:retrieveUserQuotaSummary"), 1);
+    assert_eq!(server.hits("POST /v1internal:loadCodeAssist"), 0);
+    assert_eq!(server.hits("POST /v1internal:retrieveUserQuotaSummary"), 0);
 
-    let unfiled = slot("google:b", serde_json::json!({ "refresh_token": "grt-b", "client_id": "cid" }));
-    let usage = accounts.antigravity_usage(&unfiled).await.unwrap();
-    assert!((usage.windows[0].used_fraction - 0.9).abs() < 1e-6, "loadCodeAssist's project: {usage:?}");
-
-    let dead = slot("google:c", serde_json::json!({ "refresh_token": "dead", "client_id": "cid" }));
-    assert_eq!(accounts.antigravity_usage(&dead).await, Err(ProbeError::Unauthorized { status: 400 }));
-    let keychain = slot("google:d", serde_json::Value::Null);
-    assert!(matches!(accounts.antigravity_usage(&keychain).await, Err(ProbeError::NoCredentials { .. })));
-
-    accounts.write_slot(&filed).unwrap();
-    let listed = rows(&accounts.list(true).await.unwrap(), HarnessId::Antigravity);
-    let row = listed.iter().find(|a| a.email.as_deref() == Some("ada@gmail.com")).expect("listed");
-    assert_eq!(row.usage_windows.len(), 2, "{row:?}");
-    assert_eq!(row.plan_label.as_deref(), Some("Google AI Ultra"));
+    #[cfg(unix)]
+    {
+        let agy = script(
+            tmp.path(),
+            "agy",
+            r#"#!/bin/sh
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  printf '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.4,"reset_time":"2026-12-06T10:36:42Z"},{"window":"weekly","remaining_fraction":0.8,"reset_time":"2026-12-13T05:36:42Z"}]}]}}}'
+  exit 0
+fi
+exit 2
+"#,
+        );
+        accounts.override_cli(HarnessId::Antigravity, agy);
+        let usage = accounts.antigravity_usage(&slot, true).await.unwrap();
+        let labels: Vec<&str> = usage.windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, ["Gemini Session", "Gemini Week"]);
+        assert!((usage.windows[0].used_fraction - 0.6).abs() < 1e-6);
+        assert!((usage.windows[1].used_fraction - 0.2).abs() < 1e-6);
+        assert_eq!(server.hits("POST /v1internal:loadCodeAssist"), 0);
+        assert_eq!(server.hits("POST /v1internal:retrieveUserQuotaSummary"), 0);
+    }
 }
 
 #[cfg(unix)]
@@ -931,7 +904,6 @@ while read -r line; do
     *'"method":"authenticate"'*)
       case "$line" in *'"methodId":"oauth-personal"'*) ;; *) exit 5 ;; esac
       case "$GEMINI_HOME" in *".login-"*) ;; *) exit 6 ;; esac
-      [ "$AGY_ACP_FORCE_FILE_STORAGE" = 1 ] || exit 7
       printf 'Please visit https://accounts.google.com/o/oauth2/auth?client_id=cid\n' >&2
       sleep 1
       mkdir -p "$GEMINI_HOME/antigravity-acp"
@@ -944,6 +916,60 @@ done
 "#
         ),
     )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_unified_login_and_usage_do_not_require_token_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), mocked("http://127.0.0.1:9"));
+    let cli = script(tmp.path(), "agy", r#"#!/bin/sh
+[ -f "$GEMINI_HOME/status" ] || exit 6
+if [ "$1" = usage ]; then
+  case "$(cat "$GEMINI_HOME/status")" in
+    signed-out) printf 'Error: Please sign in to view account usage.\n' >&2; exit 1 ;;
+    offline) exit 2 ;;
+  esac
+  printf '{"groups":[{"displayName":"Gemini","buckets":[{"remainingFraction":0.8}]}]}\n'
+  exit
+fi
+case "$1" in acp) ;; *) exit 5 ;; esac
+while read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[{"id":"oauth-personal"}]}}\n' "$id" ;;
+    *'"method":"authenticate"'*)
+      printf signed-in > "$GEMINI_HOME/status"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+  esac
+done
+"#);
+    accounts.override_cli(HarnessId::Antigravity, cli);
+    let home = config.antigravity_home.unwrap();
+    write(&home.join("status"), "signed-out");
+    let start = accounts.start_login(HarnessId::Antigravity).await.unwrap();
+    let polls = settle(&accounts, &start.login_id).await;
+    assert_eq!(polls.last().unwrap().status, AgentLoginStatus::Done, "{polls:?}");
+    assert!(!home.join("antigravity-acp").exists());
+    let snapshot = accounts.list(true).await.unwrap();
+    let active = rows(&snapshot, HarnessId::Antigravity);
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].usage_windows.len(), 1);
+
+    lock(&accounts.inner.usage).values_mut().for_each(|entry| entry.checked_at = 0);
+    write(&home.join("status"), "signed-out");
+    let snapshot = accounts.list(true).await.unwrap();
+    assert!(rows(&snapshot, HarnessId::Antigravity).is_empty());
+    assert!(snapshot.warnings.is_empty());
+
+    lock(&accounts.inner.usage).values_mut().for_each(|entry| entry.checked_at = 0);
+    write(&home.join("status"), "offline");
+    let snapshot = accounts.list(true).await.unwrap();
+    assert!(rows(&snapshot, HarnessId::Antigravity).is_empty());
+    assert!(snapshot.warnings.iter().any(|warning| {
+        warning.harness == HarnessId::Antigravity && warning.message.contains("command failed")
+    }));
 }
 
 #[cfg(unix)]
@@ -1076,243 +1102,6 @@ done
         r#"{"auth": {"type": "oauth-business"}}"#
     );
     assert!(!zeron_harness::acp::antigravity_token_file(&gemini).exists());
-}
-
-#[cfg(unix)]
-fn fake_unified_antigravity_cli(
-    dir: &Path,
-    subdir: &str,
-    refresh: &str,
-    initial_access: &str,
-    initial_expiry: &str,
-    refreshed_access: &str,
-) -> PathBuf {
-    let bin_dir = dir.join(subdir);
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    script(
-        &bin_dir,
-        "antigravity",
-        &format!(
-            r#"#!/bin/sh
-gemini_dir=""
-is_login=0
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "--gemini-dir" ]; then
-    gemini_dir="$arg"
-    prev=""
-    continue
-  fi
-  case "$arg" in
-    --gemini-dir) prev="--gemini-dir" ;;
-    --login) is_login=1 ;;
-  esac
-done
-[ -n "$gemini_dir" ] || gemini_dir="$GEMINI_HOME"
-[ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "1" ] || exit 11
-[ -n "$SSH_CONNECTION" ] || exit 12
-if [ "$is_login" = "1" ]; then
-  printf 'Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=cid&redirect_uri=https%%3A%%2F%%2Fantigravity.google%%2Foauth-callback\n\nThen paste the authorization code:\n'
-  read -r pasted
-  [ -n "$pasted" ] || exit 13
-  mkdir -p "$gemini_dir/antigravity-acp"
-  printf '{{"token":{{"access_token":"{initial_access}","token_type":"Bearer","refresh_token":"{refresh}","expiry":"{initial_expiry}"}},"auth_method":"consumer"}}\n' > "$gemini_dir/antigravity-acp/antigravity-oauth-token"
-  exit 0
-fi
-while read -r line; do
-  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentInfo":{{"name":"antigravity"}}}}}}\n' "$id" ;;
-    *'"method":"session/new"'*)
-      mkdir -p "$gemini_dir/antigravity-acp"
-      printf '{{"token":{{"access_token":"{refreshed_access}","token_type":"Bearer","refresh_token":"{refresh}","expiry":"2099-01-01T00:00:00Z"}},"auth_method":"consumer"}}\n' > "$gemini_dir/antigravity-acp/antigravity-oauth-token"
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"sess-refresh"}}}}\n' "$id" ;;
-    *'"id":'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
-  esac
-done
-"#
-        ),
-    )
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn antigravity_unified_cli_paste_login_switches_accounts_and_refreshes_usage() {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let server_task = tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut raw = Vec::new();
-                let mut chunk = [0u8; 8192];
-                let head_end = loop {
-                    let n = socket.read(&mut chunk).await.unwrap_or(0);
-                    if n == 0 {
-                        return;
-                    }
-                    raw.extend_from_slice(&chunk[..n]);
-                    if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break end + 4;
-                    }
-                };
-                let head = String::from_utf8_lossy(&raw[..head_end]);
-                let path = head
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("");
-                let auth = head
-                    .lines()
-                    .find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        k.eq_ignore_ascii_case("authorization")
-                            .then(|| v.trim().to_string())
-                    })
-                    .unwrap_or_default();
-                let (status, reply) = match path {
-                    "/google/userinfo" => match auth.as_str() {
-                        "Bearer ya29.fresh-a" | "Bearer ya29.refreshed-a" => {
-                            (200, serde_json::json!({ "email": "uni-a@gmail.com" }).to_string())
-                        }
-                        "Bearer ya29.fresh-b" => {
-                            (200, serde_json::json!({ "email": "uni-b@gmail.com" }).to_string())
-                        }
-                        _ => (401, String::new()),
-                    },
-                    "/v1internal:loadCodeAssist" => {
-                        if auth != "Bearer ya29.refreshed-a" {
-                            (401, String::new())
-                        } else {
-                            (
-                                200,
-                                serde_json::json!({
-                                    "cloudaicompanionProject": "proj-uni",
-                                    "paidTier": { "id": "g1-pro-tier", "name": "Google AI Pro" }
-                                })
-                                .to_string(),
-                            )
-                        }
-                    }
-                    "/v1internal:retrieveUserQuotaSummary" => (
-                        200,
-                        serde_json::json!({
-                            "groups": [
-                                {
-                                    "displayName": "Gemini models",
-                                    "buckets": [
-                                        {
-                                            "window": "5h",
-                                            "remainingFraction": 0.75,
-                                            "resetTime": "2026-11-24T00:00:00Z"
-                                        }
-                                    ]
-                                }
-                            ]
-                        })
-                        .to_string(),
-                    ),
-                    _ => (404, String::new()),
-                };
-                let response = http_response(
-                    &format!("{status} X"),
-                    &[("Content-Type", "application/json")],
-                    &reply,
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-                let _ = socket.shutdown().await;
-            });
-        }
-    });
-
-    let tmp = tempfile::tempdir().unwrap();
-    let (accounts, config) = accounts_with(tmp.path(), mocked(&base));
-    let gemini = config.antigravity_home.clone().unwrap();
-
-    let cli_a = fake_unified_antigravity_cli(
-        tmp.path(),
-        "cli-a",
-        "1//uni-rt-a",
-        "ya29.fresh-a",
-        "2020-01-01T00:00:00Z",
-        "ya29.refreshed-a",
-    );
-    accounts.override_cli(HarnessId::Antigravity, cli_a.clone());
-
-    let start_a = accounts.start_login(HarnessId::Antigravity).await.unwrap();
-    assert_eq!(start_a.mode, AgentLoginMode::PasteCode);
-    assert!(
-        start_a.url.starts_with("https://accounts.google.com/o/oauth2/auth?"),
-        "unexpected paste-login url: {}",
-        start_a.url
-    );
-    assert!(accounts.complete_login(&start_a.login_id, "   ").await.is_err());
-
-    let snap_a = accounts
-        .complete_login(&start_a.login_id, "4/0A-code-a")
-        .await
-        .unwrap();
-    let rows_a = rows(&snap_a, HarnessId::Antigravity);
-    assert_eq!(rows_a.len(), 1);
-    assert!(rows_a[0].active);
-    assert_eq!(rows_a[0].email.as_deref(), Some("uni-a@gmail.com"));
-
-    let live_oauth = zeron_harness::acp::antigravity_oauth_token_file(&gemini);
-    assert!(live_oauth.is_file());
-    assert_eq!(mode(&live_oauth), 0o600);
-    assert!(zeron_harness::acp::antigravity_reads_token_file(&gemini));
-
-    let with_usage = rows(&accounts.list(true).await.unwrap(), HarnessId::Antigravity);
-    assert_eq!(with_usage.len(), 1);
-    assert_eq!(with_usage[0].plan_label.as_deref(), Some("Google AI Pro"));
-    assert!(
-        with_usage[0].usage_error.is_none(),
-        "unexpected usage error: {:?}",
-        with_usage[0].usage_error
-    );
-
-    let cli_b = fake_unified_antigravity_cli(
-        tmp.path(),
-        "cli-b",
-        "1//uni-rt-b",
-        "ya29.fresh-b",
-        "2099-01-01T00:00:00Z",
-        "ya29.fresh-b",
-    );
-    accounts.override_cli(HarnessId::Antigravity, cli_b);
-    let start_b = accounts.start_login(HarnessId::Antigravity).await.unwrap();
-    assert_eq!(start_b.mode, AgentLoginMode::PasteCode);
-    let snap_b = accounts
-        .complete_login(&start_b.login_id, "https://antigravity.google/oauth-callback?code=b")
-        .await
-        .unwrap();
-    let listed = rows(&snap_b, HarnessId::Antigravity);
-    assert_eq!(listed.len(), 2);
-    let b = listed.iter().find(|r| r.email.as_deref() == Some("uni-b@gmail.com")).unwrap();
-    assert!(!b.active);
-
-    let switched = accounts.activate(HarnessId::Antigravity, &b.id).await.unwrap();
-    assert!(
-        rows(&switched, HarnessId::Antigravity)
-            .iter()
-            .find(|r| r.id == b.id)
-            .unwrap()
-            .active
-    );
-    let live_doc: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&live_oauth).unwrap()).unwrap();
-    assert_eq!(live_doc["token"]["refresh_token"], "1//uni-rt-b");
-
-    let after_forget = accounts.forget(HarnessId::Antigravity, &b.id).await.unwrap();
-    assert!(!live_oauth.exists());
-    assert_eq!(rows(&after_forget, HarnessId::Antigravity).len(), 1);
-
-    accounts.override_cli(HarnessId::Antigravity, cli_a);
-    let abandoned = accounts.start_login(HarnessId::Antigravity).await.unwrap();
-    accounts.cancel_login(&abandoned.login_id);
-    assert!(accounts.complete_login(&abandoned.login_id, "late-code").await.is_err());
-    server_task.abort();
 }
 
 fn openai_entry(email: &str, account: &str) -> serde_json::Value {

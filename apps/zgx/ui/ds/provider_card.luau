@@ -183,6 +183,7 @@ export type CardProps = {
 	key_request: (() -> string?)?,
 	key_request_seen: (() -> ())?,
 	note: (() -> string?)?,
+	account_warning: (() -> string?)?,
 	can_add: (() -> boolean)?,
 }
 
@@ -1322,16 +1323,32 @@ function M.Card(c: CardProps): Node
 			},
 		})
 		else nil
+	local account_warning = c.account_warning
+	local warning = if account_warning
+		then ui.show(function(): boolean
+			return account_warning() ~= nil
+		end, ui.column {
+			w_full = true,
+			rule(),
+			Settings.Row {
+				label = function(): string
+					return account_warning() or ""
+				end,
+				danger = true,
+				lead = M.disc(Icon { name = "danger-triangle", size = 16 }, "danger"),
+			},
+		})
+		else nil
 	if c.groups then
 		return Settings.Group {
-			ui.column { w_full = true, head, note, grouped(c, kind) },
+			ui.column { w_full = true, head, note, warning, grouped(c, kind) },
 		}
 	end
 	local function adds(): boolean
 		return c.can_add == nil or c.can_add()
 	end
 	return Settings.Group {
-		ui.column { w_full = true, head, note, list },
+		ui.column { w_full = true, head, note, warning, list },
 		ui.show(adds, ui.presence(kind, foot, { w_full = true })),
 	}
 end

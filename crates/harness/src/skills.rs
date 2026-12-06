@@ -109,7 +109,12 @@ fn project_dirs(harness: HarnessId) -> &'static [&'static str] {
         HarnessId::Fx => &[".agents/skills", ".claude/skills", ".fx/skills"],
         HarnessId::Pi => &[".agents/skills", ".pi/skills"],
         HarnessId::Devin => &[".agents/skills"],
-        HarnessId::Antigravity => &[".agents/skills", ".gemini/skills"],
+        HarnessId::Antigravity => &[
+            ".agents/skills",
+            ".agent/skills",
+            "_agents/skills",
+            "_agent/skills",
+        ],
         HarnessId::Codex => &[".agents/skills", ".codex/skills"],
         HarnessId::Muse => &[".agents/skills", ".codex/skills", ".claude/skills"],
         HarnessId::Mock => &[],
@@ -118,18 +123,14 @@ fn project_dirs(harness: HarnessId) -> &'static [&'static str] {
 }
 
 fn discover_at(harness: HarnessId, cwd: &Path, home: &Path) -> Result<Vec<Skill>, HarnessError> {
+    if harness == HarnessId::Antigravity {
+        return discover_antigravity(cwd, crate::acp::antigravity_home().ok().as_deref());
+    }
     let mut roots: Vec<(PathBuf, String)> = project_dirs(harness)
         .iter()
         .map(|dir| (home.join(dir), String::new()))
         .collect();
     match harness {
-        HarnessId::Antigravity => {
-            roots.extend(
-                crate::acp::antigravity_skill_dirs()
-                    .into_iter()
-                    .map(|path| (path, String::new())),
-            );
-        }
         HarnessId::Pi => roots.push((
             std::env::var_os("PI_CODING_AGENT_DIR")
                 .map(PathBuf::from)
@@ -209,6 +210,45 @@ fn discover_at(harness: HarnessId, cwd: &Path, home: &Path) -> Result<Vec<Skill>
             roots.push((dir.join(suffix), String::new()));
         }
     }
+    scan_roots(harness, roots)
+}
+
+fn discover_antigravity(
+    cwd: &Path,
+    gemini_home: Option<&Path>,
+) -> Result<Vec<Skill>, HarnessError> {
+    let mut roots = Vec::new();
+    let user_roots = gemini_home.map(crate::acp::antigravity_skill_dirs_at);
+    if let Some([cli, gemini, _]) = &user_roots {
+        roots.extend([cli.clone(), gemini.clone()]);
+    }
+    let repo = cwd
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(cwd);
+    for dir in cwd.ancestors() {
+        roots.extend(
+            project_dirs(HarnessId::Antigravity)
+                .iter()
+                .map(|suffix| dir.join(suffix)),
+        );
+        if dir == repo {
+            break;
+        }
+    }
+    if let Some([_, _, personal]) = user_roots {
+        roots.push(personal);
+    }
+    scan_roots(
+        HarnessId::Antigravity,
+        roots.into_iter().map(|root| (root, String::new())),
+    )
+}
+
+fn scan_roots(
+    harness: HarnessId,
+    roots: impl IntoIterator<Item = (PathBuf, String)>,
+) -> Result<Vec<Skill>, HarnessError> {
     let mut found = BTreeMap::new();
     let mut remaining = MAX_DISCOVERY_ENTRIES;
     for (root, namespace) in roots {
@@ -233,7 +273,12 @@ fn scan_root(
         if *remaining == 0 {
             break;
         }
-        if depth > 12 {
+        let max_depth = if harness == HarnessId::Antigravity {
+            1
+        } else {
+            12
+        };
+        if depth > max_depth {
             continue;
         }
         let canonical = match std::fs::canonicalize(&dir) {
@@ -272,6 +317,9 @@ fn scan_root(
                 pending.push((path, depth + 1));
                 continue;
             }
+            if harness == HarnessId::Antigravity && depth != 1 {
+                continue;
+            }
             let legacy_commands = root.file_name().is_some_and(|name| name == "commands");
             let flat = legacy_commands
                 || (matches!(harness, HarnessId::Opencode | HarnessId::Pi) && depth == 0);
@@ -294,7 +342,12 @@ fn scan_root(
                 }
                 skill.name = format!("{namespace}{}", skill.name);
                 if zeron_proto::invocation::valid_invocation_name(&skill.name) {
-                    found.insert(skill.name.clone(), skill);
+                    if harness == HarnessId::Antigravity {
+                        // Antigravity's roots are scanned from highest to lowest priority.
+                        found.entry(skill.name.clone()).or_insert(skill);
+                    } else {
+                        found.insert(skill.name.clone(), skill);
+                    }
                 }
             }
         }
@@ -719,6 +772,61 @@ mod tests {
                 "{harness:?}"
             );
         }
+    }
+
+    #[test]
+    fn antigravity_skills_use_cli_workspace_and_personal_roots_in_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let gemini_home = home.join("custom-gemini");
+        let repo = home.join("repo");
+        let cwd = repo.join("service");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let skill = |root: &Path, path: &str| write(root, path, "Body");
+        let global = skill(&gemini_home, "antigravity-cli/skills/review/SKILL.md");
+        let shared = skill(&gemini_home, "skills/format/SKILL.md");
+        let workspace = skill(&cwd, "_agent/skills/build/SKILL.md");
+        let repo_skill = skill(&repo, ".agents/skills/lint/SKILL.md");
+        let personal = skill(&gemini_home, "config/skills/publish/SKILL.md");
+        skill(&gemini_home, "skills/review/SKILL.md");
+        skill(&cwd, ".agents/skills/review/SKILL.md");
+        skill(&repo, ".agents/skills/format/SKILL.md");
+        skill(&gemini_home, "config/skills/build/SKILL.md");
+        skill(home, ".agents/skills/home-only/SKILL.md");
+        skill(home, ".agent/skills/home-alias/SKILL.md");
+        skill(home, ".gemini/skills/default-home/SKILL.md");
+        skill(&repo, ".gemini/skills/repo-gemini/SKILL.md");
+
+        let skills = discover_antigravity(&cwd, Some(&gemini_home)).unwrap();
+        let paths: Vec<_> = skills.iter().map(|skill| Path::new(&skill.path)).collect();
+        assert_eq!(
+            paths,
+            [
+                workspace.as_path(),
+                shared.as_path(),
+                repo_skill.as_path(),
+                personal.as_path(),
+                global.as_path(),
+            ]
+        );
+    }
+
+    #[test]
+    fn antigravity_skills_scan_only_direct_folders_in_a_non_repository_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("workspace");
+        let skill = write(&cwd, ".agent/skills/direct/SKILL.md", "Valid");
+        write(&cwd, ".agent/skills/SKILL.md", "Missing skill folder");
+        write(&cwd, ".agent/skills/group/nested/SKILL.md", "Nested skill");
+        write(
+            temp.path(),
+            ".agents/skills/parent/SKILL.md",
+            "Parent directory",
+        );
+
+        let skills = discover_antigravity(&cwd, None).unwrap();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(Path::new(&skills[0].path), skill.as_path());
     }
 
     #[test]

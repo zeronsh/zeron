@@ -38,7 +38,6 @@ const NONINTERACTIVE_ENV: &[(&str, &str)] = &[
     ("GCM_INTERACTIVE", "never"),
     ("NONINTERACTIVE", "1"),
     ("npm_config_yes", "true"),
-    ("AGY_CLI_DISABLE_AUTO_UPDATE", "1"),
 ];
 const BINARY_WATCH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
@@ -65,6 +64,17 @@ enum LatestSource {
     Registry,
     Cursor,
     Manual,
+}
+
+impl LatestSource {
+    fn for_executable(self, executable: &Path) -> Self {
+        match self {
+            Self::AntigravityAcp if zeron_harness::acp::is_unified_antigravity_cli(executable) => {
+                Self::Manual
+            }
+            source => source,
+        }
+    }
 }
 
 const MUSE_CHANNELS: &[&str] = &["muse-stable", "muse-canary"];
@@ -610,6 +620,24 @@ fn manual_update_command(harness: HarnessId, executable: &Path, can_apply: bool)
     }
     if system_package_path(executable) {
         return Some(SYSTEM_PACKAGE.into());
+    }
+    if harness == HarnessId::Antigravity
+        && zeron_harness::acp::is_unified_antigravity_cli(executable)
+    {
+        let path = std::path::absolute(executable).ok()?;
+        let path = path.to_str()?;
+        return Some(if cfg!(windows) {
+            let mut quoted = String::with_capacity(path.len());
+            for ch in path.chars() {
+                if matches!(ch, '\'' | '‘' | '’' | '‚' | '‛') {
+                    quoted.push(ch);
+                }
+                quoted.push(ch);
+            }
+            format!("& '{quoted}' update")
+        } else {
+            format!("'{}' update", path.replace('\'', "'\\''"))
+        });
     }
     Some(
         claude_package_manager_command_for(harness, executable)
@@ -1209,7 +1237,7 @@ impl HarnessUpdateCoordinator {
                 .finish_owner_check(harness, &executable, installed, source, latest, can_apply, &prior)
                 .await;
         }
-        let latest = match spec.latest {
+        let latest = match spec.latest.for_executable(&executable) {
             LatestSource::AntigravityAcp => self
                 .antigravity_acp_latest()
                 .await
@@ -1307,6 +1335,9 @@ impl HarnessUpdateCoordinator {
                     status.installed_version = Some(installed);
                     status.latest_version = None;
                     status.channel = None;
+                    if matches!(spec.latest, LatestSource::AntigravityAcp) {
+                        status.held_back = None;
+                    }
                     status.source = source;
                     status.can_apply = can_apply;
                     status.manual_command = manual_command;
@@ -3892,7 +3923,7 @@ mod tests {
         extract_version, installed_version, opencode_release_package, provider,
         validate_codex_package, version_is_newer,
     };
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -4067,11 +4098,40 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_checks_the_acp_registry() {
+    fn antigravity_checks_the_acp_registry_only_for_the_standalone_server() {
+        let source = provider(HarnessId::Antigravity).latest;
         assert!(matches!(
-            provider(HarnessId::Antigravity).latest,
+            source.for_executable(Path::new("/usr/local/bin/agy_acp_server.par")),
             LatestSource::AntigravityAcp
         ));
+        for cli in [
+            "/usr/local/bin/agy",
+            r"C:\Users\dev\AppData\Local\agy\bin\agy.exe",
+            "/opt/agy/cli_linux_x64",
+        ] {
+            let executable = Path::new(cli);
+            assert!(matches!(
+                source.for_executable(executable),
+                LatestSource::Manual
+            ));
+        }
+    }
+
+    #[test]
+    fn antigravity_manual_update_targets_the_selected_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("Agy's ’$tools");
+        let name = format!("cli_test{}", std::env::consts::EXE_SUFFIX);
+        let executable = bin.join(&name);
+        let expected = if cfg!(windows) {
+            format!("& '{}\\Agy''s ’’$tools\\{name}' update", dir.path().display())
+        } else {
+            format!("'{}/Agy'\\''s ’$tools/{name}' update", dir.path().display())
+        };
+        assert_eq!(
+            super::manual_update_command(HarnessId::Antigravity, &executable, false),
+            Some(expected)
+        );
     }
 
     #[test]

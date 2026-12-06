@@ -55,6 +55,7 @@ struct Agents {
     look: Cell<Look>,
     harnesses: RefCell<Vec<Json>>,
     accounts: RefCell<BTreeMap<String, Vec<Json>>>,
+    antigravity_account_warning: RefCell<Option<String>>,
     versions: RefCell<HashMap<String, String>>,
     update_status: RefCell<HashMap<String, Update>>,
     target: RefCell<Option<String>>,
@@ -522,6 +523,7 @@ impl Agents {
             look: Cell::new(Look::Looking),
             harnesses: RefCell::default(),
             accounts: RefCell::default(),
+            antigravity_account_warning: RefCell::default(),
             versions: RefCell::default(),
             update_status: RefCell::default(),
             target: RefCell::default(),
@@ -549,6 +551,7 @@ impl Agents {
         let updates = self.update_status.borrow();
         let installing = self.installing.borrow();
         let accounts = self.accounts.borrow();
+        let antigravity_account_warning = self.antigravity_account_warning.borrow();
         let logins = self.logins.borrow();
         let sign_ins = self.sign_ins.borrow();
         let resets = self.resets.borrow();
@@ -688,6 +691,14 @@ impl Agents {
                         ),
                     ),
                     ("accounts", Value::List(rows.into())),
+                    (
+                        "account_warning",
+                        if harness == Some(zeron_proto::HarnessId::Antigravity) {
+                            antigravity_account_warning.as_deref().map_or(Value::Nil, Value::from)
+                        } else {
+                            Value::Nil
+                        },
+                    ),
                 ])
             })
             .collect();
@@ -746,6 +757,7 @@ impl Agents {
         }
         self.harnesses.borrow_mut().clear();
         self.accounts.borrow_mut().clear();
+        self.antigravity_account_warning.borrow_mut().take();
         self.versions.borrow_mut().clear();
         self.update_status.borrow_mut().clear();
         self.installing.borrow_mut().clear();
@@ -897,6 +909,12 @@ impl Agents {
             }
         }
         *self.accounts.borrow_mut() = by;
+        *self.antigravity_account_warning.borrow_mut() = snapshot["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|warning| warning["harness"] == "antigravity")
+            .find_map(|warning| warning["message"].as_str().map(String::from));
         self.publish();
         let key = self.target.borrow().clone().unwrap_or_default();
         self.keep_device(key, snapshot);
@@ -1680,6 +1698,27 @@ fn epoch_secs(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_account_warning_survives_an_empty_account_snapshot() {
+        let agents = Agents::new();
+        *agents.harnesses.borrow_mut() = vec![json!({ "id": "antigravity" }), json!({ "id": "codex" })];
+        let warning = "Antigravity didn't respond";
+        agents.take_accounts(&json!({
+            "accounts": [],
+            "warnings": [{ "harness": "antigravity", "message": warning }],
+        }));
+        let value = agents.value();
+        let list = value.field("list").unwrap();
+        assert_eq!(list.list()[0].field("account_warning").map(text).as_deref(), Some(warning));
+        assert!(list.list()[0].field("accounts").unwrap().list().is_empty());
+        assert!(!list.list()[1].field("account_warning").is_some_and(Value::truthy));
+
+        agents.take_accounts(&json!({ "accounts": [] }));
+        let value = agents.value();
+        let list = value.field("list").unwrap();
+        assert!(!list.list()[0].field("account_warning").is_some_and(Value::truthy));
+    }
 
     #[test]
     fn cloud_groups_follow_what_cloud_runs() {

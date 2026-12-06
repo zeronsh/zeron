@@ -123,9 +123,7 @@ impl AgentAccountsConfig {
             codex_home: env_dir("CODEX_HOME").unwrap_or_else(|| home_dir().join(".codex")),
             cursor_sdk_auth_file: home_dir().join(".cursor").join("sdk").join("auth.json"),
             antigravity_home: zeron_harness::acp::antigravity_home().ok(),
-            antigravity_keychain: keychain
-                && std::env::var_os("AGY_ACP_FORCE_FILE_STORAGE")
-                    .is_none_or(|v| !matches!(v.to_str(), Some("1" | "true"))),
+            antigravity_keychain: keychain,
             grok_home: stores::default_grok_home(),
             devin_credentials_file: stores::default_devin_credentials_file(),
             opencode_auth_file: stores::default_opencode_auth_file(),
@@ -304,13 +302,6 @@ enum LoginFlow {
         home: Option<PathBuf>,
         port: Option<u16>,
     },
-    AntigravityPaste {
-        login: Arc<tokio::sync::Mutex<Option<zeron_harness::acp::AntigravityPasteLogin>>>,
-        home: PathBuf,
-        started_at: Instant,
-        capture: Option<CaptureSink>,
-        catalog: Option<CatalogPublisher>,
-    },
     Installing {
         harness: HarnessId,
         started_at: Instant,
@@ -365,7 +356,6 @@ impl LoginFlow {
             LoginFlow::Claude { started_at, .. }
             | LoginFlow::Spawned { started_at, .. }
             | LoginFlow::Task { started_at, .. }
-            | LoginFlow::AntigravityPaste { started_at, .. }
             | LoginFlow::Installing { started_at, .. } => *started_at,
         }
     }
@@ -395,6 +385,7 @@ enum ProbeError {
     },
     Network { timeout: bool },
     Schema,
+    CommandFailed,
     #[serde(rename_all = "camelCase")]
     NoCredentials { why: NoCredentials },
     UntrustedEndpoint,
@@ -419,6 +410,7 @@ impl ProbeError {
             ProbeError::Network { timeout: true } => "timeout",
             ProbeError::Network { .. } => "network",
             ProbeError::Schema => "schema",
+            ProbeError::CommandFailed => "command-failed",
             ProbeError::NoCredentials { .. } => "no-credentials",
             ProbeError::UntrustedEndpoint => "untrusted-endpoint",
         }
@@ -445,7 +437,7 @@ impl ProbeError {
                 Duration::from_secs(retry_after_secs.unwrap_or(60).clamp(MIN, 30 * 60))
             }
             ProbeError::Http { .. } | ProbeError::Schema => Duration::from_secs(15 * 60),
-            ProbeError::Network { .. } => Duration::from_secs(MIN),
+            ProbeError::Network { .. } | ProbeError::CommandFailed => Duration::from_secs(MIN),
             ProbeError::Unauthorized { .. }
             | ProbeError::NoCredentials { .. }
             | ProbeError::UntrustedEndpoint => Duration::from_secs(10 * 60),
@@ -541,7 +533,6 @@ struct ProbeEndpoints {
     nous_portal: String,
     google_token: String,
     google_userinfo: String,
-    antigravity_api: String,
     allow_slot_refresh: bool,
     allow_loopback_http: bool,
 }
@@ -566,7 +557,6 @@ impl Default for ProbeEndpoints {
             nous_portal: usage::NOUS_PORTAL.into(),
             google_token: "https://oauth2.googleapis.com/token".into(),
             google_userinfo: "https://openidconnect.googleapis.com/v1/userinfo".into(),
-            antigravity_api: usage::ANTIGRAVITY_API.into(),
             allow_slot_refresh: true,
             allow_loopback_http: false,
         }
@@ -756,6 +746,11 @@ impl AgentAccounts {
         })
     }
 
+    fn uses_unified_antigravity_cli(&self) -> bool {
+        self.acp_harness(HarnessId::Antigravity)
+            .is_some_and(|acp| acp.uses_unified_antigravity_cli())
+    }
+
     pub async fn list(&self, force_usage: bool) -> Result<AgentAccountsSnapshot, EngineError> {
         let _ops = self.inner.ops.lock().await;
         let listed = self.list_locked(force_usage).await;
@@ -807,6 +802,7 @@ impl AgentAccounts {
         let mut detected_more: Vec<(HarnessId, Detected)> = Vec::new();
         detected_more.extend(self.detect_grok().map(|d| (HarnessId::Grok, d)));
         detected_more.extend(self.detect_devin().map(|d| (HarnessId::Devin, d)));
+        let antigravity_cli = self.uses_unified_antigravity_cli();
         let antigravity_file = self.detect_antigravity_file().await;
         let antigravity_in_file = antigravity_file.is_some();
         detected_more.extend(antigravity_file.map(|d| (HarnessId::Antigravity, d)));
@@ -839,7 +835,7 @@ impl AgentAccounts {
         }
         let antigravity = match antigravity_in_file {
             true => None,
-            false => self.detect_antigravity().await,
+            false => self.detect_antigravity(antigravity_cli).await,
         };
 
         let mut providers: Vec<(HarnessId, Vec<Slot>)> = [
@@ -865,8 +861,25 @@ impl AgentAccounts {
         let (hermes, hermes_active) = self.hermes_slots();
         active_keys.insert(HarnessId::Hermes, hermes_active);
         providers.push((HarnessId::Hermes, hermes));
+        let antigravity_probe_slot = antigravity.as_ref().map(|login| Slot {
+            id: slot_id_for(HarnessId::Antigravity, &login.method),
+            harness: HarnessId::Antigravity,
+            account_key: login.method.clone(),
+            profile: SlotProfile {
+                email: String::new(),
+                display_name: None,
+                organization: None,
+                plan: None,
+                auth_kind: AgentAuthKind::Oauth,
+            },
+            credentials: serde_json::json!({ "method": login.method }),
+            claude_config: None,
+            saved_at: 0,
+            created_at: None,
+            store_key: None,
+        });
         if force_usage {
-            let targets: Vec<(HarnessId, &Slot, bool)> = providers
+            let mut targets: Vec<(HarnessId, &Slot, bool)> = providers
                 .iter()
                 .flat_map(|(harness, slots)| {
                     let active = active_keys.get(harness);
@@ -879,6 +892,9 @@ impl AgentAccounts {
                     })
                 })
                 .collect();
+            if let Some(slot) = antigravity_probe_slot.as_ref() {
+                targets.push((HarnessId::Antigravity, slot, true));
+            }
             self.refresh_usage(&targets).await;
             for (harness, slots) in providers.iter_mut() {
                 if *harness == HarnessId::Devin {
@@ -923,7 +939,8 @@ impl AgentAccounts {
                     display_name: slot.profile.display_name.clone(),
                     organization: slot.profile.organization.clone(),
                     auth_kind: Some(slot.profile.auth_kind),
-                    switchable: harness != HarnessId::Hermes,
+                    switchable: harness != HarnessId::Hermes
+                        && !(harness == HarnessId::Antigravity && antigravity_cli),
                     saved_at: (harness != HarnessId::Hermes).then_some(slot.saved_at),
                     provider: provider_group(harness, slot.store_key.as_deref()),
                 });
@@ -952,7 +969,27 @@ impl AgentAccounts {
             }
         }
         if let Some(login) = antigravity {
-            accounts.push(login.account());
+            let entry = usage.get(&usage_key(HarnessId::Antigravity, &login.method));
+            if !antigravity_cli
+                || entry.is_some_and(|entry| {
+                    entry.fetched_at.is_some()
+                        && !matches!(
+                            entry.error,
+                            Some(ProbeError::NoCredentials { why: NoCredentials::Missing })
+                        )
+                })
+            {
+                accounts.push(login.account_with_usage(entry, now));
+            } else if let Some(entry) = entry
+                && let Some(error) = entry.error.as_ref()
+                && let Some(message) =
+                    usage_error_message(HarnessId::Antigravity, None, false, error, entry, now)
+            {
+                warnings.push(AgentAccountWarning {
+                    harness: HarnessId::Antigravity,
+                    message,
+                });
+            }
         }
         Ok(AgentAccountsSnapshot { accounts, warnings })
     }
@@ -1707,8 +1744,7 @@ impl AgentAccounts {
                     f,
                     LoginFlow::Spawned { harness: h, .. } | LoginFlow::Task { harness: h, .. }
                         if *h == harness
-                ) || (harness == HarnessId::Antigravity
-                    && matches!(f, LoginFlow::AntigravityPaste { .. }))
+                )
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -2093,34 +2129,17 @@ impl AgentAccounts {
         let acp = self
             .acp_harness(HarnessId::Antigravity)
             .ok_or_else(|| EngineError::Other("Antigravity has no sign-in".into()))?;
+        if acp.uses_unified_antigravity_cli() {
+            return Err(EngineError::Other(
+                concat!(
+                    "Antigravity CLI keeps Google credentials in the system keyring. ",
+                    "Connect a Gemini API key in Settings → Providers → Cloud."
+                )
+                .into(),
+            ));
+        }
         let login_id = new_id();
         let home = self.login_home(&login_id)?;
-        if acp.uses_unified_antigravity_cli() {
-            let paste = match acp.start_antigravity_paste_login(&home).await {
-                Ok(paste) => paste,
-                Err(error) => {
-                    let _ = std::fs::remove_dir_all(&home);
-                    return Err(EngineError::Other(error.to_string()));
-                }
-            };
-            let url = paste.url().to_owned();
-            lock(&self.inner.flows).insert(
-                login_id.clone(),
-                LoginFlow::AntigravityPaste {
-                    login: Arc::new(tokio::sync::Mutex::new(Some(paste))),
-                    home,
-                    started_at: Instant::now(),
-                    capture: Some(capture),
-                    catalog,
-                },
-            );
-            return Ok(AgentLoginStart {
-                login_id,
-                url,
-                mode: AgentLoginMode::PasteCode,
-                callback_port: None,
-            });
-        }
         let shred = ShredOnDrop(home.clone());
         #[cfg(unix)]
         let browser = self
@@ -2134,10 +2153,7 @@ impl AgentAccounts {
         let options = zeron_harness::acp::SignInOptions {
             browser,
             method: Some("oauth-personal".into()),
-            env: vec![
-                ("GEMINI_HOME".into(), home.clone().into()),
-                ("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into()),
-            ],
+            env: vec![("GEMINI_HOME".into(), home.clone().into())],
             url_filter: None,
         };
         let state = Arc::new(Mutex::new(TaskLoginState::default()));
@@ -2255,14 +2271,6 @@ impl AgentAccounts {
         {
             return Some(email);
         }
-        if is_unified_antigravity_token(blob)
-            && let Some(acp) = self.acp_harness(HarnessId::Antigravity)
-            && acp.uses_unified_antigravity_cli()
-            && let Ok(refreshed) = acp.refresh_antigravity_oauth_token(blob).await
-            && let Some(access_token) = antigravity_access_token(&refreshed)
-        {
-            return self.google_userinfo_email(&access_token).await;
-        }
         None
     }
 
@@ -2359,44 +2367,21 @@ impl AgentAccounts {
         &self,
         requester: Option<&str>,
     ) -> Result<AgentLoginStart, EngineError> {
-        if let Some(home) = &self.inner.config.antigravity_home
-            && zeron_harness::acp::antigravity_saved_auth_method(home)
-                .is_some_and(|method| method != "oauth-personal")
-        {
-            return Ok(self.start_antigravity_method_login(requester));
-        }
-        self.reap_spawned_flows(HarnessId::Antigravity);
         let acp = self
             .acp_harness(HarnessId::Antigravity)
             .ok_or_else(|| EngineError::Other("Antigravity has no sign-in".into()))?;
+        let unified = acp.uses_unified_antigravity_cli();
+        if unified
+            || self.inner.config.antigravity_home.as_deref().is_some_and(|home| {
+                zeron_harness::acp::antigravity_saved_auth_method(home)
+                    .is_some_and(|method| method != "oauth-personal")
+            })
+        {
+            return Ok(self.start_antigravity_method_login(requester, acp, unified));
+        }
+        self.reap_spawned_flows(HarnessId::Antigravity);
         let login_id = new_id();
         let home = self.login_home(&login_id)?;
-        if acp.uses_unified_antigravity_cli() {
-            let paste = match acp.start_antigravity_paste_login(&home).await {
-                Ok(paste) => paste,
-                Err(error) => {
-                    let _ = std::fs::remove_dir_all(&home);
-                    return Err(EngineError::Other(error.to_string()));
-                }
-            };
-            let url = paste.url().to_owned();
-            lock(&self.inner.flows).insert(
-                login_id.clone(),
-                LoginFlow::AntigravityPaste {
-                    login: Arc::new(tokio::sync::Mutex::new(Some(paste))),
-                    home,
-                    started_at: Instant::now(),
-                    capture: None,
-                    catalog: None,
-                },
-            );
-            return Ok(AgentLoginStart {
-                login_id,
-                url,
-                mode: AgentLoginMode::PasteCode,
-                callback_port: None,
-            });
-        }
         #[cfg(unix)]
         let browser = self
             .inner
@@ -2409,10 +2394,7 @@ impl AgentAccounts {
         let options = zeron_harness::acp::SignInOptions {
             browser,
             method: Some("oauth-personal".into()),
-            env: vec![
-                ("GEMINI_HOME".into(), home.clone().into()),
-                ("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into()),
-            ],
+            env: vec![("GEMINI_HOME".into(), home.clone().into())],
             url_filter: None,
         };
         let state = Arc::new(Mutex::new(TaskLoginState {
@@ -2475,7 +2457,12 @@ impl AgentAccounts {
         })
     }
 
-    fn start_antigravity_method_login(&self, requester: Option<&str>) -> AgentLoginStart {
+    fn start_antigravity_method_login(
+        &self,
+        requester: Option<&str>,
+        acp: zeron_harness::AcpHarness,
+        unified: bool,
+    ) -> AgentLoginStart {
         self.reap_spawned_flows(HarnessId::Antigravity);
         let login_id = new_id();
         let state = Arc::new(Mutex::new(TaskLoginState {
@@ -2494,21 +2481,31 @@ impl AgentAccounts {
         let browser = None;
         let home = self.inner.config.antigravity_home.clone();
         let keychain = self.inner.config.antigravity_keychain;
-        let acp = self
-            .acp_harness(HarnessId::Antigravity)
-            .unwrap_or_else(zeron_harness::AcpHarness::antigravity);
+        let options = zeron_harness::acp::SignInOptions {
+            browser,
+            env: home
+                .iter()
+                .map(|home| ("GEMINI_HOME".into(), home.into()))
+                .collect(),
+            ..Default::default()
+        };
+        let this = self.clone();
         let task_state = state.clone();
         let handle = tokio::spawn(async move {
             let progress_state = task_state.clone();
             let mut outcome = acp
-                .sign_in(browser, move |progress| {
+                .sign_in_with(options, move |progress| {
                     if let zeron_harness::acp::SignInProgress::OpenBrowser(url) = progress {
                         lock(&progress_state).url = Some(url);
                     }
                 })
                 .await
                 .map_err(|e| e.to_string());
-            if outcome.is_ok()
+            if unified && outcome.is_ok() {
+                let mut usage = lock(&this.inner.usage);
+                usage.remove(&usage_key(HarnessId::Antigravity, "oauth-personal"));
+                this.persist_usage(&usage);
+            } else if outcome.is_ok()
                 && let Some(home) = &home
                 && detect_antigravity_login(home, keychain).await.is_none()
             {
@@ -2566,80 +2563,19 @@ impl AgentAccounts {
         code: &str,
     ) -> Result<AgentAccountsSnapshot, EngineError> {
         let trimmed = code.trim();
-        let kind = match lock(&self.inner.flows).get(login_id) {
+        let (verifier, expected_state, capture) = match lock(&self.inner.flows).get(login_id) {
             Some(LoginFlow::Claude {
                 verifier,
                 state,
                 capture,
                 ..
-            }) => Ok((verifier.clone(), state.clone(), capture.clone())),
-            Some(LoginFlow::AntigravityPaste { .. }) => Err(()),
+            }) => (verifier.clone(), state.clone(), capture.clone()),
             _ => {
                 return Err(EngineError::Other(
                     "This sign-in attempt expired — start again.".into(),
                 ));
             }
         };
-        if kind.is_err() {
-            if trimmed.is_empty() {
-                return Err(EngineError::Other(
-                    "That code looks empty — paste the authorization code or callback URL.".into(),
-                ));
-            }
-            let Some(LoginFlow::AntigravityPaste {
-                login,
-                home,
-                capture,
-                catalog,
-                ..
-            }) = self.remove_flow(login_id)
-            else {
-                return Err(EngineError::Other(
-                    "This sign-in attempt expired — start again.".into(),
-                ));
-            };
-            let shred = ShredOnDrop(home);
-            let Some(paste) = login.lock().await.take() else {
-                return Err(EngineError::Other(
-                    "This sign-in attempt already completed — start again.".into(),
-                ));
-            };
-            paste
-                .complete(trimmed)
-                .await
-                .map_err(|e| EngineError::Other(e.to_string()))?;
-            let mut upload = antigravity_capture(&shred.0)
-                .map_err(EngineError::Other)?
-                .ok_or_else(|| {
-                    EngineError::Other(
-                        "Antigravity reported a successful sign-in, but saved no Google login."
-                            .into(),
-                    )
-                })?;
-            if let Some(capture) = capture {
-                let kept = SignInHome::keep(HarnessId::Antigravity, shred, catalog);
-                if let Some(email) = self
-                    .google_email(&upload["material"]["antigravityToken"])
-                    .await
-                {
-                    upload["profile"] = serde_json::json!({ "email": email });
-                }
-                let outcome = capture(upload).await;
-                kept.after_upload(&outcome);
-                outcome.map_err(EngineError::Other)?;
-            } else {
-                let token = upload["material"]["antigravityToken"].clone();
-                drop(shred);
-                let email = self.antigravity_email(&token).await;
-                let detected = antigravity_file_login(&token, email).ok_or_else(|| {
-                    EngineError::Other("Antigravity saved a Google login zeron can't read.".into())
-                })?;
-                self.save_new_login(HarnessId::Antigravity, &detected)
-                    .await?;
-            }
-            return self.list(false).await;
-        }
-        let (verifier, expected_state, capture) = kind.unwrap();
         let (auth_code, state) = match trimmed.split_once('#') {
             Some((c, s)) => (c.to_string(), s.to_string()),
             None => (trimmed.to_string(), expected_state.clone()),
@@ -2838,7 +2774,7 @@ impl AgentAccounts {
                         "This sign-in attempt expired — start again.".into(),
                     ));
                 }
-                Some(LoginFlow::Claude { .. } | LoginFlow::AntigravityPaste { .. }) => {
+                Some(LoginFlow::Claude { .. }) => {
                     return Ok(AgentLoginPoll {
                         code: None,
                         status: AgentLoginStatus::Pending,
@@ -3103,20 +3039,6 @@ impl AgentAccounts {
                     self.cancel_login(&started);
                 }
             }
-            Some(LoginFlow::AntigravityPaste { login, home, .. }) => {
-                tracing::info!(%login_id, "Antigravity paste sign-in cancelled");
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        if let Some(paste) = login.lock().await.take() {
-                            paste.cancel().await;
-                        }
-                        let _ = std::fs::remove_dir_all(&home);
-                    });
-                } else {
-                    drop(login);
-                    let _ = std::fs::remove_dir_all(&home);
-                }
-            }
             _ => {}
         }
     }
@@ -3180,6 +3102,9 @@ impl AgentAccounts {
     }
 
     async fn detect_antigravity_file(&self) -> Option<Detected> {
+        if self.uses_unified_antigravity_cli() {
+            return None;
+        }
         let home = self.inner.config.antigravity_home.as_ref()?;
         if zeron_harness::acp::antigravity_saved_auth_method(home)
             .is_some_and(|method| method != "oauth-personal")
@@ -3225,6 +3150,12 @@ impl AgentAccounts {
     }
 
     fn write_antigravity_token(&self, token: &serde_json::Value) -> Result<(), EngineError> {
+        if self.uses_unified_antigravity_cli() {
+            return Err(EngineError::Other(
+                "Switch Google accounts in Antigravity CLI with `/logout` and sign in again."
+                    .into(),
+            ));
+        }
         let home = self.antigravity_home()?;
         let oauth_file = zeron_harness::acp::antigravity_oauth_token_file(home);
         let legacy_file = zeron_harness::acp::antigravity_token_file(home);
@@ -3253,8 +3184,14 @@ impl AgentAccounts {
         Ok(())
     }
 
-    async fn detect_antigravity(&self) -> Option<AntigravityLogin> {
+    async fn detect_antigravity(&self, unified_cli: bool) -> Option<AntigravityLogin> {
         let home = self.inner.config.antigravity_home.as_deref()?;
+        if unified_cli {
+            // A candidate for the quota probe. Only the CLI's reply confirms login.
+            return Some(AntigravityLogin {
+                method: "oauth-personal".into(),
+            });
+        }
         detect_antigravity_login(home, self.inner.config.antigravity_keychain).await
     }
 
@@ -3511,10 +3448,20 @@ impl AgentAccounts {
         let now = now_ms();
         let mut usage = lock(&self.inner.usage);
         for (key, credentials, result) in results {
-            usage
-                .entry(key)
-                .or_default()
-                .record(result, credentials, now);
+            let signed_out = matches!(
+                result,
+                Err(ProbeError::NoCredentials {
+                    why: NoCredentials::Missing
+                })
+            ) && key == usage_key(HarnessId::Antigravity, "oauth-personal");
+            let entry = usage.entry(key).or_default();
+            entry.record(result, credentials, now);
+            if signed_out {
+                entry.usage = None;
+                entry.fetched_at = None;
+                // agy can be signed in outside Zeron without changing the probe credentials.
+                entry.retry_at = None;
+            }
         }
         let live: std::collections::HashSet<String> = targets
             .iter()
@@ -3551,7 +3498,7 @@ impl AgentAccounts {
             HarnessId::Cursor => self.cursor_usage(slot).await,
             HarnessId::Grok => self.grok_usage(slot, is_active).await,
             HarnessId::Devin => self.devin_usage(slot).await,
-            HarnessId::Antigravity => self.antigravity_usage(slot).await,
+            HarnessId::Antigravity => self.antigravity_usage(slot, is_active).await,
             HarnessId::Opencode | HarnessId::Pi | HarnessId::Hermes => {
                 self.keyed_usage(harness, slot).await
             }
@@ -4084,7 +4031,12 @@ struct AntigravityLogin {
 }
 
 impl AntigravityLogin {
+    #[cfg(test)]
     fn account(&self) -> AgentAccount {
+        self.account_with_usage(None, 0)
+    }
+
+    fn account_with_usage(&self, entry: Option<&UsageEntry>, now: i64) -> AgentAccount {
         let (label, plan, kind) = match self.method.as_str() {
             "oauth-personal" => ("Google account", None, AgentAuthKind::Oauth),
             "oauth-business" => (
@@ -4100,16 +4052,30 @@ impl AntigravityLogin {
             ),
             other => (other, None, AgentAuthKind::Oauth),
         };
+        let snapshot = entry.and_then(|entry| entry.usage.as_ref());
         AgentAccount {
             id: slot_id_for(HarnessId::Antigravity, &self.method),
             harness: HarnessId::Antigravity,
             email: None,
-            plan_label: plan.map(str::to_string),
+            plan_label: snapshot
+                .and_then(|usage| usage.plan_label.clone())
+                .or_else(|| plan.map(str::to_string)),
             active: true,
-            usage_windows: Vec::new(),
+            usage_windows: snapshot
+                .map(|usage| usage.windows.clone())
+                .unwrap_or_default(),
             codex_reset_credits: None,
-            usage_fetched_at: None,
-            usage_error: None,
+            usage_fetched_at: entry.and_then(|entry| entry.fetched_at),
+            usage_error: entry.and_then(|entry| {
+                usage_error_message(
+                    HarnessId::Antigravity,
+                    None,
+                    true,
+                    entry.error.as_ref()?,
+                    entry,
+                    now,
+                )
+            }),
             display_name: Some(label.to_string()),
             organization: None,
             auth_kind: Some(kind),
@@ -4687,6 +4653,7 @@ fn usage_error_message(
         (HarnessId::Cursor, _) => "Cursor",
         (HarnessId::Grok, _) => "xAI",
         (HarnessId::Devin, _) => "Devin",
+        (HarnessId::Antigravity, _) => "Antigravity",
         (_, Some(key)) => stores::upstream_vendor(key),
         _ => "the provider",
     };
@@ -4725,6 +4692,7 @@ fn usage_error_message(
         ProbeError::Network { timeout: true } => format!("{provider} didn't respond{retry}"),
         ProbeError::Network { .. } => format!("Couldn't reach {provider}{retry}"),
         ProbeError::Schema => "Usage format changed — update zeron".to_string(),
+        ProbeError::CommandFailed => format!("Antigravity's usage command failed{retry}"),
         ProbeError::NoCredentials {
             why: NoCredentials::ApiKey,
         } => "API keys have no plan usage".to_string(),
@@ -6395,6 +6363,9 @@ mod login_tests {
         let tmp = tempfile::tempdir().unwrap();
         let config = config(tmp.path());
         let accounts = AgentAccounts::new(config.clone());
+        let server = tmp.path().join("agy_acp_server.exe");
+        write(&server, "");
+        accounts.override_cli(HarnessId::Antigravity, server);
         let listed = |snapshot: &AgentAccountsSnapshot| {
             snapshot
                 .accounts
@@ -6421,6 +6392,65 @@ mod login_tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn antigravity_cli_state_and_legacy_tokens_do_not_count_as_login() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = config(tmp.path());
+        let home = config.antigravity_home.as_ref().unwrap();
+        write(&home.join("antigravity-cli/installation_id"), "old-install");
+        write(&home.join("antigravity-cli/settings.json"), "{}");
+        write(&home.join("antigravity-acp/acp_token.json"), "{}");
+        let accounts = AgentAccounts::new(config);
+        let cli = tmp.path().join("agy.exe");
+        write(&cli, "");
+        accounts.override_cli(HarnessId::Antigravity, cli);
+        assert!(accounts.uses_unified_antigravity_cli());
+        let listed = |snapshot: AgentAccountsSnapshot| {
+            snapshot.accounts.iter().any(|a| a.harness == HarnessId::Antigravity)
+        };
+        assert!(!listed(accounts.list(false).await.unwrap()));
+
+        let capture: CaptureSink = Arc::new(|_| panic!("no portable credential"));
+        let error = accounts
+            .start_capture_login(HarnessId::Antigravity, None, capture)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("system keyring"));
+        assert!(lock(&accounts.inner.flows).is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "live smoke test verifying AgentAccounts::list(true) shows official agy quota on this machine"]
+    async fn antigravity_live_agent_accounts_list_shows_quota() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config(tmp.path());
+        cfg.antigravity_home = zeron_harness::acp::antigravity_home().ok();
+        let accounts = AgentAccounts::new(cfg);
+        let snap = accounts.list(true).await.unwrap();
+        let rows: Vec<_> = snap
+            .accounts
+            .into_iter()
+            .filter(|a| a.harness == HarnessId::Antigravity)
+            .collect();
+        assert_eq!(rows.len(), 1, "expected 1 active Antigravity row: {rows:?}");
+        assert!(rows[0].active);
+        assert!(
+            !rows[0].usage_windows.is_empty(),
+            "expected live quota windows from `agy usage --json`: {:?}",
+            rows[0]
+        );
+        assert!(rows[0].usage_fetched_at.is_some());
+        assert!(rows[0].usage_error.is_none(), "{:?}", rows[0].usage_error);
+
+        let cached = accounts.list(false).await.unwrap();
+        let cached_row = cached
+            .accounts
+            .into_iter()
+            .find(|a| a.harness == HarnessId::Antigravity)
+            .expect("cached Antigravity row");
+        assert_eq!(cached_row.usage_windows, rows[0].usage_windows);
     }
 
     async fn token_server() -> (String, tokio::task::JoinHandle<()>) {
