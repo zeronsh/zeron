@@ -1199,7 +1199,15 @@ export class VaultAccount extends DurableObject<Env> {
       }
       const secret = await this.open(row);
       const latest = this.row(slot);
-      if (!latest || latest.generation !== row.generation) continue;
+      if (!latest) return fail("not_found", `no such ${provider} account`);
+      if (latest.status !== "connected") return fail("needs_reconnect", `${provider} must be reconnected`);
+      const refusedNow = authorize(latest);
+      if (refusedNow) return refusedNow;
+      if (hardExpired(latest, Date.now())) {
+        this.markReconnect(slot, latest.generation, "expired");
+        return fail("needs_reconnect", `${provider} credential expired; reconnect it`);
+      }
+      if (latest.generation !== row.generation) continue;
 
       const now = Date.now();
       const current = { generation: latest.generation, material: adapter.grant(secret, now) };
@@ -1214,7 +1222,16 @@ export class VaultAccount extends DurableObject<Env> {
         continue;
       }
       if (done.kind === "reconnect") return fail("needs_reconnect", `${provider} refresh was rejected: ${done.reason}`);
-      if (this.row(slot)?.generation !== row.generation) continue;
+      const afterRefresh = this.row(slot);
+      if (!afterRefresh) return fail("not_found", `no such ${provider} account`);
+      if (afterRefresh.status !== "connected") return fail("needs_reconnect", `${provider} must be reconnected`);
+      const refusedAfter = authorize(afterRefresh);
+      if (refusedAfter) return refusedAfter;
+      if (hardExpired(afterRefresh, Date.now())) {
+        this.markReconnect(slot, afterRefresh.generation, "expired");
+        return fail("needs_reconnect", `${provider} credential expired; reconnect it`);
+      }
+      if (afterRefresh.generation !== row.generation) continue;
       if (current.material.expiresAt > Date.now()) return ok(current);
       return fail("upstream", `${provider} refresh failed: ${done.reason}`);
     }

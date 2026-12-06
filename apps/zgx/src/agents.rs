@@ -2007,6 +2007,17 @@ mod tests {
         assert!(!openable("file:///etc/passwd"));
         assert!(!openable("javascript:alert(1)"));
     }
+
+    #[test]
+    fn busy_paste_error_is_not_terminal() {
+        assert!(!is_terminal_paste_error(
+            "This sign-in is already finishing — wait a moment."
+        ));
+        assert!(is_terminal_paste_error(
+            "This sign-in attempt expired — start again."
+        ));
+        assert!(is_terminal_paste_error("Sign-in cancelled."));
+    }
 }
 
 pub(crate) fn shown_target() -> Option<String> {

@@ -71,9 +71,43 @@ fn trim_unchanged_diff_edges<'a>(old: &'a str, new: &'a str) -> (&'a str, &'a st
         suffix += 1;
     }
 
-    let start_line = prefix.saturating_sub(DIFF_CONTEXT_LINES);
-    let old_end_line = (old_lines.len() - suffix + DIFF_CONTEXT_LINES).min(old_lines.len());
-    let new_end_line = (new_lines.len() - suffix + DIFF_CONTEXT_LINES).min(new_lines.len());
+    let old_changed_end = old_lines.len() - suffix;
+    let new_changed_end = new_lines.len() - suffix;
+    let old_changed_bytes: usize = old_lines[prefix..old_changed_end]
+        .iter()
+        .map(|l| l.len())
+        .sum();
+    let new_changed_bytes: usize = new_lines[prefix..new_changed_end]
+        .iter()
+        .map(|l| l.len())
+        .sum();
+    let mut remaining = DIFF_TEXT_CAP.saturating_sub(old_changed_bytes.max(new_changed_bytes));
+
+    let mut start_line = prefix;
+    let min_start = prefix.saturating_sub(DIFF_CONTEXT_LINES);
+    while start_line > min_start {
+        let candidate = start_line - 1;
+        let line_bytes = old_lines[candidate].len();
+        if line_bytes > remaining {
+            break;
+        }
+        remaining -= line_bytes;
+        start_line = candidate;
+    }
+
+    let mut trailing = 0;
+    let max_trailing = DIFF_CONTEXT_LINES.min(suffix);
+    while trailing < max_trailing {
+        let line_bytes = old_lines[old_changed_end + trailing].len();
+        if line_bytes > remaining {
+            break;
+        }
+        remaining -= line_bytes;
+        trailing += 1;
+    }
+
+    let old_end_line = old_changed_end + trailing;
+    let new_end_line = new_changed_end + trailing;
 
     let slice_lines = |src: &'a str, lines: &[&str], start: usize, end: usize| -> &'a str {
         let start_byte: usize = lines[..start].iter().map(|l| l.len()).sum();
@@ -1077,6 +1111,54 @@ mod tests {
             trim_unchanged_diff_edges(small_old, small_new),
             (small_old, small_new, None)
         );
+    }
+
+    #[test]
+    fn oversized_unchanged_context_lines_never_crowd_out_short_edit() {
+        // Three unchanged 24 KiB leading lines (72 KiB > 64 KiB cap) followed by one short edit.
+        let big_line = format!("{}\n", "x".repeat(24 * 1024));
+        let old = format!("{big_line}{big_line}{big_line}let before = 1;\n// tail\n");
+        let new = format!("{big_line}{big_line}{big_line}let after = 2;\n// tail\n");
+
+        let update = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "edit-huge-ctx",
+            "kind": "edit",
+            "status": "completed",
+            "content": [{
+                "type": "diff",
+                "path": "/repo/generated.ts",
+                "oldText": old,
+                "newText": new,
+            }],
+        });
+        let events = map_update(&update);
+        let Some(AgentEvent::ToolResult {
+            diff: Some(diff),
+            ..
+        }) = events.last()
+        else {
+            panic!("expected resolved diff, got {events:?}");
+        };
+        let old_win = diff.old_text.as_deref().expect("old_text present");
+        assert!(old_win.len() <= DIFF_TEXT_CAP);
+        assert!(diff.new_text.len() <= DIFF_TEXT_CAP);
+        assert_ne!(old_win, diff.new_text, "edit must not be truncated away by huge context");
+        assert!(old_win.contains("let before = 1;"));
+        assert!(diff.new_text.contains("let after = 2;"));
+        // 2 leading 24 KiB lines (48 KiB) + edit + tail fit inside 64 KiB, so start_line = 2.
+        assert_eq!(diff.start_line, Some(2));
+
+        // Even when a SINGLE leading unchanged line exceeds DIFF_TEXT_CAP (70 KiB),
+        // zero leading context is included, start_line points directly to the edited line,
+        // and the edit is preserved verbatim.
+        let giant_line = format!("{}\n", "y".repeat(70 * 1024));
+        let old2 = format!("{giant_line}{giant_line}{giant_line}old_val();\n");
+        let new2 = format!("{giant_line}{giant_line}{giant_line}new_val();\n");
+        let (w_old, w_new, start2) = trim_unchanged_diff_edges(&old2, &new2);
+        assert_eq!(start2, Some(4));
+        assert_eq!(w_old, "old_val();\n");
+        assert_eq!(w_new, "new_val();\n");
     }
 }
 

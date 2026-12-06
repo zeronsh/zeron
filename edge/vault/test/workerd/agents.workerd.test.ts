@@ -1,6 +1,8 @@
-import { exports } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GrantManyRequest, VaultProviderId } from "../../src/api";
+import { accountStub } from "../../src/names";
 import {
   ANTIGRAVITY_PROD_USAGE_URL,
   ANTIGRAVITY_TIER_URL,
@@ -348,5 +350,76 @@ describe("Hermes, Antigravity and Muse sign-ins", () => {
     const second = value(await vault().grant(ctx.caller, await signedForceGrant()));
     expect(second.accessToken).toBe("xai-still-valid");
     expect(refreshes).toBe(1);
+  });
+
+  it("rejects a normal grant paused during open() if a concurrent forced refresh marks needs_reconnect", async () => {
+    const ctx = await setup();
+    await put(ctx, "grok", grokMaterial("xai-revoked", "xai-rt-bad", Date.now() + 2 * HOUR));
+    mockUpstream({
+      [TOKEN_URL]: () => json({ error: "invalid_grant" }, 400)
+    });
+
+    const result = await runInDurableObject(
+      accountStub(env, ctx.userId, "grok"),
+      async (instance) => {
+        const acc = instance as unknown as {
+          open(row: unknown): Promise<unknown>;
+          grant(
+            userId: string,
+            provider: VaultProviderId,
+            deviceId: string,
+            parentId?: string,
+            repo?: string,
+            inheritFrom?: string,
+            forceRefresh?: boolean
+          ): Promise<unknown>;
+        };
+        const origOpen = acc.open.bind(acc);
+        let pausedFirst = false;
+        let releaseNormal!: () => void;
+        let markOpened!: () => void;
+        const opened = new Promise<void>((resolve) => {
+          markOpened = resolve;
+        });
+        const gate = new Promise<void>((resolve) => {
+          releaseNormal = resolve;
+        });
+        acc.open = async (row: unknown) => {
+          const secret = await origOpen(row);
+          if (!pausedFirst) {
+            pausedFirst = true;
+            markOpened();
+            await gate;
+          }
+          return secret;
+        };
+
+        const normalPromise = acc.grant(
+          ctx.userId,
+          "grok",
+          ctx.device.deviceId,
+          undefined,
+          undefined,
+          undefined,
+          false
+        );
+        await opened;
+        const forcedOutcome = await acc.grant(
+          ctx.userId,
+          "grok",
+          ctx.device.deviceId,
+          undefined,
+          undefined,
+          undefined,
+          true
+        );
+        releaseNormal();
+        const normalOutcome = await normalPromise;
+        return { forcedOutcome, normalOutcome };
+      }
+    );
+
+    expect(result.forcedOutcome).toMatchObject({ ok: false, error: "needs_reconnect" });
+    expect(result.normalOutcome).toMatchObject({ ok: false, error: "needs_reconnect" });
   });
 });

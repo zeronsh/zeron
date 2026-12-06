@@ -273,6 +273,12 @@ struct FileState {
     last_github_probe: Option<Instant>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AntigravityProxyKey {
+    slot: Option<String>,
+    fixed_upstream: Option<String>,
+}
+
 struct Inner {
     config: BrokerConfig,
     identity: Arc<RunnerIdentity>,
@@ -285,7 +291,7 @@ struct Inner {
     codex_check: tokio::sync::Mutex<CodexCheck>,
     installs: Mutex<HashMap<HarnessId, Arc<tokio::sync::Mutex<InstallCheck>>>>,
     usage_reported: Mutex<HashMap<String, (Instant, String)>>,
-    antigravity_proxies: Mutex<HashMap<Option<String>, antigravity_proxy::AntigravityProxy>>,
+    antigravity_proxies: Mutex<HashMap<AntigravityProxyKey, antigravity_proxy::AntigravityProxy>>,
     antigravity_proxy_init: tokio::sync::Mutex<()>,
 }
 
@@ -412,14 +418,23 @@ impl CredentialBroker {
         lock(&self.inner.antigravity_proxies).clear();
     }
 
-    fn has_antigravity_proxy(&self) -> bool {
-        !lock(&self.inner.antigravity_proxies).is_empty()
+    fn has_antigravity_proxy_for_slot(&self, slot: Option<&str>) -> bool {
+        lock(&self.inner.antigravity_proxies)
+            .keys()
+            .any(|k| k.slot.as_deref() == slot)
     }
 
-    async fn ensure_antigravity_proxy(&self, fixed_upstream: Option<String>) -> Option<String> {
-        let key = fixed_upstream
-            .as_deref()
-            .map(|u| u.trim_end_matches('/').to_owned());
+    async fn ensure_antigravity_proxy(
+        &self,
+        expected_slot: Option<String>,
+        fixed_upstream: Option<String>,
+    ) -> Option<String> {
+        let key = AntigravityProxyKey {
+            slot: expected_slot,
+            fixed_upstream: fixed_upstream
+                .as_deref()
+                .map(|u| u.trim_end_matches('/').to_owned()),
+        };
         if let Some(proxy) = lock(&self.inner.antigravity_proxies).get(&key) {
             return Some(proxy.base_url().to_owned());
         }
@@ -429,13 +444,17 @@ impl CredentialBroker {
         }
         match antigravity_proxy::AntigravityProxy::start(
             Arc::downgrade(&self.inner),
-            key.clone(),
+            key.slot.clone(),
+            key.fixed_upstream.clone(),
         )
         .await
         {
             Ok(proxy) => {
                 let url = proxy.base_url().to_owned();
-                lock(&self.inner.antigravity_proxies).insert(key, proxy);
+                let mut proxies = lock(&self.inner.antigravity_proxies);
+                // Retire listeners bound to any superseded Vault slot.
+                proxies.retain(|existing, _| existing.slot == key.slot);
+                proxies.insert(key, proxy);
                 Some(url)
             }
             Err(error) => {
@@ -609,6 +628,10 @@ impl CredentialBroker {
                     expires_in_s = grant.remaining_ms() / 1000,
                     "credentials: vault grant"
                 );
+                if provider == VaultProvider::Antigravity {
+                    lock(&self.inner.antigravity_proxies)
+                        .retain(|key, _| key.slot == grant.slot);
+                }
                 lock(&self.inner.cache).insert(
                     provider,
                     Cached::Granted {
@@ -620,6 +643,9 @@ impl CredentialBroker {
             }
             GrantOutcome::NotConnected(reason) => {
                 tracing::info!(provider = provider.as_str(), %reason, "credentials: provider not connected");
+                if provider == VaultProvider::Antigravity {
+                    lock(&self.inner.antigravity_proxies).clear();
+                }
                 lock(&self.inner.cache).insert(
                     provider,
                     Cached::Missing {
@@ -812,8 +838,9 @@ impl CredentialBroker {
                             .or_else(|| request.env.get(antigravity_proxy::CCPA_BASE_URL_ENV))
                             .cloned()
                             .filter(|u| !u.trim().is_empty());
-                        if let Some(proxy_url) =
-                            self.ensure_antigravity_proxy(caller_upstream).await
+                        if let Some(proxy_url) = self
+                            .ensure_antigravity_proxy(grant.slot.clone(), caller_upstream)
+                            .await
                         {
                             request
                                 .env
@@ -927,7 +954,7 @@ impl CredentialBroker {
                     .map(|(c, g)| {
                         let mut id = credential_part(c.vault.as_str(), g);
                         if c.vault == VaultProvider::Antigravity
-                            && !self.has_antigravity_proxy()
+                            && !self.has_antigravity_proxy_for_slot(g.slot.as_deref())
                             && g.remaining_ms() < ANTIGRAVITY_MIN_LIFE.as_millis() as i64
                         {
                             id.push_str(":expiring");
@@ -1509,7 +1536,7 @@ impl CredentialBroker {
         let record = devin_record(&self.inner.config.data_dir);
         let grant = grant.clone();
         let muse_record = muse_record(&self.inner.config.data_dir);
-        let antigravity_proxied = self.has_antigravity_proxy();
+        let antigravity_proxied = self.has_antigravity_proxy_for_slot(grant.slot.as_deref());
         let written = tokio::task::spawn_blocking(move || match (harness, vault) {
             (HarnessId::Grok, VaultProvider::Grok) => write_grok_entry(&agents.grok_home, &grant),
             (HarnessId::Pi, VaultProvider::Codex) => write_pi_codex(&agents.pi_agent_dir, &grant),

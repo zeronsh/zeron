@@ -294,6 +294,10 @@ impl AgentAccounts {
                 }
             }
             let mut updated = slot.clone();
+            updated.source_fingerprint = slot
+                .source_fingerprint
+                .clone()
+                .or_else(|| Some(antigravity_credential_fingerprint(&slot.credentials)));
             updated.credentials = updated_creds.clone();
             updated.saved_at = now_ms();
             if let Err(err) = self.write_slot(&updated) {
@@ -362,6 +366,10 @@ impl AgentAccounts {
         let access_token = antigravity_access_token(&refreshed_doc)
             .ok_or_else(|| schema_error("antigravity", &refreshed_doc))?;
         let mut updated = slot.clone();
+        updated.source_fingerprint = slot
+            .source_fingerprint
+            .clone()
+            .or_else(|| Some(antigravity_credential_fingerprint(&slot.credentials)));
         updated.credentials = refreshed_doc.clone();
         updated.saved_at = now_ms();
         if let Err(err) = self.write_slot(&updated) {

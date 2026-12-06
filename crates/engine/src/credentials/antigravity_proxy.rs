@@ -62,10 +62,12 @@ impl AntigravityProxy {
 
     pub(super) async fn start(
         broker: Weak<Inner>,
+        expected_slot: Option<String>,
         fixed_upstream: Option<String>,
     ) -> std::io::Result<Self> {
         Self::start_with_provider(
             Arc::new(BrokerTokenProvider { broker }),
+            expected_slot,
             fixed_upstream,
             PROD_CCPA_ENDPOINT.to_owned(),
         )
@@ -74,6 +76,7 @@ impl AntigravityProxy {
 
     async fn start_with_provider(
         tokens: Arc<dyn TokenProvider>,
+        expected_slot: Option<String>,
         fixed_upstream: Option<String>,
         load_code_assist_base: String,
     ) -> std::io::Result<Self> {
@@ -92,6 +95,7 @@ impl AntigravityProxy {
             client,
             tokens,
             secret,
+            expected_slot,
             fixed_upstream: normalized_fixed.clone(),
             load_code_assist_base: load_code_assist_base.trim_end_matches('/').to_owned(),
             resolved_upstream: Mutex::new(None),
@@ -157,6 +161,7 @@ struct ProxyState {
     client: reqwest::Client,
     tokens: Arc<dyn TokenProvider>,
     secret: String,
+    expected_slot: Option<String>,
     fixed_upstream: Option<String>,
     load_code_assist_base: String,
     resolved_upstream: Mutex<Option<(AccountKey, String)>>,
@@ -178,13 +183,39 @@ struct ParsedHead {
     is_chunked: bool,
 }
 
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    too_large_msg: &'static str,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1) as u64;
+    let n = reader.take(limit).read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            too_large_msg,
+        ));
+    }
+    let line = String::from_utf8(buf).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid UTF-8 in HTTP framing")
+    })?;
+    Ok(Some(line))
+}
+
 async fn read_http_head<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> std::io::Result<Option<ParsedHead>> {
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).await? == 0 {
+    let mut remaining = MAX_HEADER_BYTES;
+    let Some(request_line) =
+        read_bounded_line(reader, remaining, "HTTP headers too large").await?
+    else {
         return Ok(None);
-    }
+    };
+    remaining = remaining.saturating_sub(request_line.len());
     let trimmed = request_line.trim_end_matches(['\r', '\n']);
     let mut parts = trimmed.split_whitespace();
     let Some(method) = parts.next() else {
@@ -197,22 +228,14 @@ async fn read_http_head<R: tokio::io::AsyncBufRead + Unpin>(
     let target = target.to_owned();
 
     let mut headers = Vec::new();
-    let mut total_header_bytes = request_line.len();
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
-        if read == 0 {
+        let Some(line) = read_bounded_line(reader, remaining, "HTTP headers too large").await?
+        else {
             break;
-        }
-        total_header_bytes += read;
-        if total_header_bytes > MAX_HEADER_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "HTTP headers too large",
-            ));
-        }
+        };
+        remaining = remaining.saturating_sub(line.len());
         let line_trimmed = line.trim_end_matches(['\r', '\n']);
         if line_trimmed.is_empty() {
             break;
@@ -266,11 +289,15 @@ async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
+    let mut remaining_budget = MAX_BODY_BYTES;
     loop {
-        let mut size_line = String::new();
-        if reader.read_line(&mut size_line).await? == 0 {
+        let line_cap = remaining_budget.min(MAX_HEADER_BYTES);
+        let Some(size_line) =
+            read_bounded_line(reader, line_cap, "HTTP body too large").await?
+        else {
             break;
-        }
+        };
+        remaining_budget = remaining_budget.saturating_sub(size_line.len());
         let size_hex = size_line
             .trim()
             .split(';')
@@ -281,26 +308,33 @@ async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
             std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size")
         })?;
         if size == 0 {
+            let mut trailer_budget = remaining_budget.min(MAX_HEADER_BYTES);
             loop {
-                let mut trailer = String::new();
-                if reader.read_line(&mut trailer).await? == 0 {
+                let Some(trailer) =
+                    read_bounded_line(reader, trailer_budget, "HTTP body too large").await?
+                else {
                     break;
-                }
+                };
+                trailer_budget = trailer_budget.saturating_sub(trailer.len());
                 if trailer.trim_end_matches(['\r', '\n']).is_empty() {
                     break;
                 }
             }
             break;
         }
-        let next_len = out.len().checked_add(size).ok_or_else(|| {
+        let frame_bytes = size.checked_add(2).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "HTTP body too large")
         })?;
-        if next_len > MAX_BODY_BYTES {
+        if frame_bytes > remaining_budget {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "HTTP body too large",
             ));
         }
+        remaining_budget -= frame_bytes;
+        let next_len = out.len().checked_add(size).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "HTTP body too large")
+        })?;
         let start = out.len();
         out.resize(next_len, 0);
         reader.read_exact(&mut out[start..]).await?;
@@ -473,12 +507,11 @@ async fn resolve_upstream_and_grant(
                 target: "zeron_engine::credentials::antigravity_proxy",
                 "loadCodeAssist returned 401; forcing vault refresh for Antigravity token"
             );
-            let original_slot = grant.slot.clone();
             if let GrantOutcome::Granted(fresh) = state.tokens.get_grant(true).await {
-                if fresh.slot != original_slot {
+                if fresh.slot != state.expected_slot {
                     tracing::warn!(
                         target: "zeron_engine::credentials::antigravity_proxy",
-                        ?original_slot,
+                        expected_slot = ?state.expected_slot,
                         new_slot = ?fresh.slot,
                         "forced vault refresh switched Antigravity slot during loadCodeAssist; aborting in-flight request"
                     );
@@ -591,6 +624,16 @@ async fn handle_connection(stream: TcpStream, state: Arc<ProxyState>) -> std::io
     let head = match tokio::time::timeout(CLIENT_READ_TIMEOUT, read_http_head(&mut reader)).await {
         Ok(Ok(Some(head))) => head,
         Ok(Ok(None)) => return Ok(()),
+        Ok(Err(err)) if err.to_string().contains("headers too large") => {
+            let mut stream = reader.into_inner();
+            return write_error_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                "HTTP headers too large",
+            )
+            .await;
+        }
         Ok(Err(err)) => return Err(err),
         Err(_) => {
             let mut stream = reader.into_inner();
@@ -656,7 +699,16 @@ async fn handle_connection(stream: TcpStream, state: Arc<ProxyState>) -> std::io
         }
     };
 
-    let original_slot = grant.slot.clone();
+    if grant.slot != state.expected_slot {
+        tracing::warn!(
+            target: "zeron_engine::credentials::antigravity_proxy",
+            expected_slot = ?state.expected_slot,
+            actual_slot = ?grant.slot,
+            "Antigravity Vault slot changed since this CCPA proxy URL was issued; refusing request"
+        );
+        return write_error_response(&mut stream, 401, "Unauthorized", SLOT_CHANGED_ERROR).await;
+    }
+
     let (upstream_base, grant) =
         match resolve_upstream_and_grant(&state, grant, &head.headers, true).await {
             Ok(pair) => pair,
@@ -688,10 +740,10 @@ async fn handle_connection(stream: TcpStream, state: Arc<ProxyState>) -> std::io
             "CCPA returned 401; forcing vault refresh for Antigravity token"
         );
         if let GrantOutcome::Granted(fresh) = state.tokens.get_grant(true).await {
-            if fresh.slot != original_slot {
+            if fresh.slot != state.expected_slot {
                 tracing::warn!(
                     target: "zeron_engine::credentials::antigravity_proxy",
-                    ?original_slot,
+                    expected_slot = ?state.expected_slot,
                     new_slot = ?fresh.slot,
                     "forced vault refresh switched Antigravity slot during CCPA 401 retry; aborting"
                 );
@@ -935,6 +987,7 @@ mod tests {
         provider.push("ya29.fresh");
         let proxy = AntigravityProxy::start_with_provider(
             provider.clone(),
+            Some("acct-1".into()),
             Some(upstream.clone()),
             upstream,
         )
@@ -996,6 +1049,7 @@ mod tests {
         let provider = Arc::new(MockTokenProvider::new("ya29.ok"));
         let proxy = AntigravityProxy::start_with_provider(
             provider,
+            Some("acct-1".into()),
             Some("http://127.0.0.1:1".into()),
             "http://127.0.0.1:1".into(),
         )
@@ -1066,6 +1120,7 @@ mod tests {
             client: reqwest::Client::new(),
             tokens: provider.clone(),
             secret: "sec".into(),
+            expected_slot: Some("acct-1".into()),
             fixed_upstream: None,
             load_code_assist_base: load_base,
             resolved_upstream: Mutex::new(None),
@@ -1108,6 +1163,7 @@ mod tests {
         provider.push_with_slot("ya29.slot2-other", Some("slot-2"));
         let proxy = AntigravityProxy::start_with_provider(
             provider.clone(),
+            Some("acct-1".into()),
             Some(upstream_url.clone()),
             upstream_url.clone(),
         )
@@ -1133,6 +1189,7 @@ mod tests {
             client: reqwest::Client::new(),
             tokens: provider2.clone(),
             secret: "test".into(),
+            expected_slot: Some("acct-1".into()),
             fixed_upstream: None,
             load_code_assist_base: upstream_url,
             resolved_upstream: Mutex::new(None),
@@ -1147,5 +1204,89 @@ mod tests {
         assert_eq!(err, SLOT_CHANGED_ERROR);
         assert_eq!(*seen_auth.lock().unwrap(), vec!["Bearer ya29.slot1-load"]);
         stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn rejects_retained_proxy_url_when_vault_slot_changes() {
+        let seen = Arc::new(std::sync::Mutex::new(0usize));
+        let seen_clone = seen.clone();
+        let (upstream_url, stop) = start_mock_upstream(move |_| {
+            *seen_clone.lock().unwrap() += 1;
+            (200, vec![], vec![b"ok".to_vec()])
+        })
+        .await;
+
+        // Proxy was issued for slot "acct-1", but broker now returns a grant for "acct-2".
+        let provider = Arc::new(MockTokenProvider {
+            grants: std::sync::Mutex::new(vec![(
+                "ya29.acct2-token".into(),
+                Some("acct-2".into()),
+            )]),
+            force_refreshes: AtomicUsize::new(0),
+        });
+        let proxy = AntigravityProxy::start_with_provider(
+            provider,
+            Some("acct-1".into()),
+            Some(upstream_url.clone()),
+            upstream_url,
+        )
+        .await
+        .unwrap();
+
+        let resp = reqwest::Client::new()
+            .post(format!("{}/v1internal:generateContent", proxy.base_url()))
+            .header("content-type", "application/json")
+            .body(r#"{"prompt":"reused-url"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            0,
+            "retained proxy URL must never forward under a different Vault account"
+        );
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_request_line_and_chunk_framing_before_buffering() {
+        let provider = Arc::new(MockTokenProvider::new("ya29.ok"));
+        let proxy = AntigravityProxy::start_with_provider(
+            provider,
+            Some("acct-1".into()),
+            Some("http://127.0.0.1:1".into()),
+            "http://127.0.0.1:1".into(),
+        )
+        .await
+        .unwrap();
+        let without_scheme = proxy.base_url().strip_prefix("http://").unwrap();
+        let (addr, secret) = without_scheme.split_once('/').unwrap();
+
+        // 1. Oversized request line without newline must be rejected with 431.
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let huge_req_line = format!("POST /{} HTTP/1.1\r\n", "a".repeat(MAX_HEADER_BYTES + 128));
+        let _ = sock.write_all(huge_req_line.as_bytes()).await;
+        let mut resp = String::new();
+        tokio::time::timeout(Duration::from_secs(3), sock.read_to_string(&mut resp))
+            .await
+            .expect("oversized request line must not hang")
+            .unwrap();
+        assert!(resp.starts_with("HTTP/1.1 431"), "unexpected response: {resp}");
+
+        // 2. Oversized chunk-size line must be rejected with 413.
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /{secret}/v1internal:generateContent HTTP/1.1\r\nHost: {addr}\r\nTransfer-Encoding: chunked\r\n\r\n"
+        );
+        let huge_chunk_hdr = format!("1;{}\r\n", "z".repeat(MAX_HEADER_BYTES + 128));
+        let _ = sock.write_all(head.as_bytes()).await;
+        let _ = sock.write_all(huge_chunk_hdr.as_bytes()).await;
+        let mut resp = String::new();
+        tokio::time::timeout(Duration::from_secs(3), sock.read_to_string(&mut resp))
+            .await
+            .expect("oversized chunk framing must not hang")
+            .unwrap();
+        assert!(resp.starts_with("HTTP/1.1 413"), "unexpected response: {resp}");
     }
 }
