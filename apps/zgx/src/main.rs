@@ -24,6 +24,7 @@ mod fonts;
 mod github;
 mod haptics;
 mod heap;
+mod heavier_text;
 mod images;
 mod intro_handoff;
 mod links;
@@ -250,6 +251,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         engine::start_ahead();
     }
 
+    heavier_text::start(zgx_script::app_data_dir(APP_ID).map(|dir| dir.join("script-state").join("app.luau")).as_deref());
     let mut application = Application::new();
     for font in fonts() {
         application = application.font(font?);
@@ -610,6 +612,7 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
     math::install(&host);
     mermaid::install(&host);
     haptics::install(&host);
+    heavier_text::install(cx, &host);
     if entry != "intro.luau" {
         auth::install(cx, &host);
         agents::install(&host);

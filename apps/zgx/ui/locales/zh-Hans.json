@@ -1323,6 +1323,11 @@
         "terms": "界面 字体 文字 大小 菜单 对话 放大 缩小 interface font typeface text size menus conversations bigger smaller",
         "description": "适用于菜单和对话。代码大小可在下方单独设置。"
       },
+      "heavier_text": {
+        "label": "加粗文字",
+        "terms": "字体平滑 加粗 粗细 可读性 辅助功能 font smoothing bold thick thin weight readability accessibility",
+        "description": "使用 macOS 较粗的字体平滑绘制文字，更易阅读。关闭时文字较细。"
+      },
       "code_font_size": {
         "label": "代码与差异字体大小",
         "terms": "等宽 字体 编辑器 文件 大小 磅 monospace typeface editor files size points",
