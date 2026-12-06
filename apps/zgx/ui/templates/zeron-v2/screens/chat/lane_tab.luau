@@ -29,8 +29,11 @@ local Find = require("@app/screens/chat/find")
 local Invocations = require("@app/screens/chat/invocations")
 local ZeronCommands = require("@app/screens/chat/zeron_commands")
 local Asks = require("@app/screens/chat/asks")
+local CardHold = require("@app/screens/chat/card_hold")
 local Appshots = require("@app/screens/chat/appshots")
 local DropOverlay = require("@ds/drop_overlay")
+-- Which of Zeron's built-in plugins run (Orchestrators' hooks here).
+local plugins = require("@account/plugins")
 
 local function same(a: any, b: any): boolean
 	if a == b then
@@ -54,6 +57,27 @@ end
 
 local M = {}
 
+-- Whether two picks are the same (a model's options compared by value).
+local function same(a: any, b: any): boolean
+	if a == b then
+		return true
+	end
+	if type(a) ~= "table" or type(b) ~= "table" then
+		return false
+	end
+	for k, v in a do
+		if not same(v, b[k]) then
+			return false
+		end
+	end
+	for k in b do
+		if a[k] == nil then
+			return false
+		end
+	end
+	return true
+end
+
 function M.title(tab: any): string
 	if tab.kind == "side_chat" then
 		for _, list in sessions.now:get().children or {} do
@@ -74,6 +98,15 @@ function M.icon(_tab: any): string
 	return "side-chat"
 end
 
+local model_wanted = ui.state("chat_lane_model_wanted", nil :: string?)
+local HAND_ON = 1000
+local wanted_at = -math.huge
+local WANT_FOR = 3000
+function M.open_model_when(slot: string)
+	wanted_at = ui.now()
+	model_wanted:set(slot)
+end
+
 local finders: { [string]: any } = {}
 local pickers: { [string]: State<number> } = {}
 
@@ -91,7 +124,11 @@ function M.open_model(tab: any): boolean
 	return true
 end
 
-local function composer(chat: string, view: any, name: string, focus: State<number>, open_model: State<number>, own_draft: State<string>?, own_atoms: State<{ ComposerAtoms.AtomEntry }>?, dock_target: State<number>?): Node
+export type Take = (text: string, attachments: { any }, picks: { [string]: any }) -> any
+export type Footer = { access: boolean?, place: boolean? }
+export type Form = { mirror: boolean?, keeps: boolean?, on_escape: (() -> boolean)?, on_focus: ((focused: boolean) -> ())?, over_art: (() -> boolean)? }
+local function composer(chat: string, view: any, name: string, focus: State<number>, take: Take?, placeholder: string?, footer: Footer?, form: Form?, picker: State<number>?, own: boolean?, own_draft: State<string>?, own_atoms: State<{ ComposerAtoms.AtomEntry }>?, dock_target: State<number>?): Node
+	local mirror = form ~= nil and form.mirror == true
 	local draft = own_draft or ui.state(`chat_lane_draft_{chat}`, "")
 	local atoms = own_atoms or ui.state(`chat_lane_atoms_{chat}`, {} :: { ComposerAtoms.AtomEntry })
 	local carried = ui.use_state({} :: { any })
@@ -123,6 +160,11 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 	}
 	local tray = ui.state(`chat_split_tray_{chat}`, nil :: any)
 	local session = view.session
+	local card_held, resume_card = CardHold.bind(function(): string?
+		return chat
+	end, function()
+		notice:set({ tone = "danger", text = locale.s("chat.composer.didnt_resume"), dismissable = true })
+	end)
 	local machine = CloudTray.bind {
 		chat = function(): string?
 			return chat
@@ -157,24 +199,26 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 			Shared.set_cargo_of(chat, list)
 		end,
 	}
-	ui.effect(function()
-		local e = editing:get()
-		local s = session:get()
-		if not e or not s or s.state == "loading" then
-			return
-		end
-		for _, row in s.queue or {} do
-			if row.id == e.item and not row.editing then
-				ui.batch(function()
-					editing:set(nil)
-					ComposerAtoms.apply(draft, atoms, e.aside, e.aside_atoms or {})
-					if e.aside_cargo then
-						Shared.set_cargo_of(chat, e.aside_cargo)
-					end
-				end)
+	if not mirror then
+		ui.effect(function()
+			local e = editing:get()
+			local s = session:get()
+			if not e or not s or s.state == "loading" then
+				return
 			end
-		end
-	end)
+			for _, row in s.queue or {} do
+				if row.id == e.item and not row.editing then
+					ui.batch(function()
+						editing:set(nil)
+						ComposerAtoms.apply(draft, atoms, e.aside, e.aside_atoms or {})
+						if e.aside_cargo then
+							Shared.set_cargo_of(chat, e.aside_cargo)
+						end
+					end)
+				end
+			end
+		end)
+	end
 	local running = ui.computed(function(): boolean
 		local s = session:get()
 		return s ~= nil and s.running == true
@@ -209,6 +253,35 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 	end
 	local function as_made(): (string?, string?, string?, string?)
 		local s = session:get()
+		if s and s.harness and s.model then
+			return s.harness, s.model, s.effort, s.access
+		end
+		-- (Its session not saying its model yet, as before its chat's row
+		-- comes: the row's, the chat's own config, never a new chat's
+		-- default.)
+		local own: any = nil
+		local now = sessions.now:get()
+		for _, list in { now.chats or {}, now.archived or {} } do
+			for _, c in list do
+				if c.id == chat then
+					own = c
+				end
+			end
+		end
+		for _, kids in now.children or {} do
+			for _, c in kids do
+				if c.id == chat then
+					own = c
+				end
+			end
+		end
+		if own and own.model and own.harness then
+			local m = own.model
+			if not string.find(m, "/", 1, true) then
+				m = `{own.harness}/{m}`
+			end
+			return own.harness, m, if s then s.effort else nil, if s then s.access else nil
+		end
 		if s and s.harness then
 			return s.harness, s.model, s.effort, s.access
 		end
@@ -367,6 +440,41 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 		end
 		return out
 	end
+	if take and (not mirror or (form ~= nil and form.keeps == true)) then
+		ui.effect(function()
+			local m, e, f, o = model:get(), effort:get(), fast:get(), options:get()
+			local s = session:get()
+			if not s or s.state ~= "ready" then
+				return
+			end
+			local was = seeded:peek()
+			local patch: { [string]: any } = {}
+			local changed = false
+			if m and m ~= was.model and m ~= s.model then
+				patch.model, changed = m, true
+				for _, c in store.catalog:peek().models do
+					if c.value == m then
+						patch.harness = c.harness
+					end
+				end
+			end
+			if e and e ~= was.effort and e ~= s.effort then
+				patch.effort, changed = e, true
+			end
+			if (f == true) ~= (was.fast == true) and (f == true) ~= (s.fast == true) then
+				patch.fast, changed = f == true, true
+			end
+			local function some(v: any): any
+				return if type(v) == "table" and next(v) == nil then nil else v
+			end
+			if not same(some(o), some(was.options)) and not same(some(o), some(s.options)) then
+				patch.options, changed = o, true
+			end
+			if changed then
+				store.configure(chat, patch)
+			end
+		end)
+	end
 	local function place(): { [string]: any }?
 		local was = seed:peek()
 		if
@@ -395,6 +503,7 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 			focus:add(1)
 		end)
 	end
+	local open_model = picker or ui.use_state(0)
 	local function run_command(command: string)
 		if command == "model" then
 			open_model:add(1)
@@ -443,7 +552,7 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 		return asks.question:get() ~= nil or asks.approval:get() ~= nil
 			or (current ~= nil and (current.state == "missing" or current.state == "offline"))
 	end, name)
-	return ds.Composer {
+	local p: { [string]: any } = {
 		dictation = dictation,
 		on_sizes = if dock_target
 			then function(sizes: ds.ComposerSizes)
@@ -480,7 +589,7 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 			return true
 		end,
 		focus = focus,
-		placeholder = locale.s("chat.lane_tab.placeholder"),
+		placeholder = placeholder or locale.s(if own then "chat.composer.placeholder" else "chat.lane_tab.placeholder"),
 		running = running,
 		access = access,
 		access_auto = function(): boolean
@@ -496,6 +605,9 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 			return prefs.send_with:get()
 		end,
 		on_escape = function(): boolean
+			if form and form.on_escape and form.on_escape() then
+				return true
+			end
 			return store.escape_chat(chat, running:peek())
 		end,
 		disabled = function(): boolean
@@ -535,6 +647,13 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 		account_group = accounts.account_group,
 		on_account = accounts.on_account,
 		on_accounts_open = accounts.on_accounts_open,
+		on_models_open = function()
+			store.refresh_catalog()
+		end,
+		on_models_retry = function(harness: string)
+			store.retry_catalog(harness)
+		end,
+		on_models_sign_in = accounts.on_sign_in,
 		usage = function(): any
 			local s = session:get()
 			if not s or (s.context_tokens == nil and s.context_window == nil) then
@@ -593,6 +712,22 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 			local pack = Carried.pack(chips, words, words)
 			local typed = Carried.settle(Invocations.encode(pack.typed), chips)
 			local prompt = Carried.text(typed, pack)
+			if take then
+				local carry = table.clone(pack.attachments)
+				for _, r in pack.refs do
+					table.insert(carry, { kind = "ref", ref = r })
+				end
+				take(prompt, carry, picks()):after(function() end, function(err: any)
+					ui.batch(function()
+						ComposerAtoms.apply(draft, atoms, text, said_atoms)
+						quotes:set(said_quotes)
+					end)
+					Shared.restore_cargo_of(chat, chips)
+					local why = if type(err) == "table" and err.message then tostring(err.message) else nil
+					notice:set({ tone = "danger", text = why or locale.s("chat.lane_tab.didnt_send"), dismissable = true })
+				end)
+				return
+			end
 			local queued = not is_unsent and running:peek()
 			local req: { [string]: any } = picks()
 			req.attachments = pack.attachments
@@ -656,6 +791,8 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 		on_approve = asks.on_approve,
 		on_deny = asks.on_deny,
 		queue = asks.queue,
+		held = card_held,
+		on_held_action = resume_card,
 		can_steer = function(): boolean
 			local s = session:get()
 			return running:get() and s ~= nil and s.steers == true
@@ -678,6 +815,23 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 		end,
 		tray = tray,
 	}
+	-- (A footer without some of its pickers: a page's own composer, as the
+	-- Control room's Capture keeps only the model.)
+	if footer and footer.access == false then
+		p.access = nil
+	end
+	if footer and footer.place == false then
+		for _, k in { "project", "projects", "device", "devices", "checkout", "branch", "branches", "branches_empty", "branch_fixed", "on_new_project" } do
+			p[k] = nil
+		end
+	end
+	if form and form.on_focus then
+		p.on_field_focus = form.on_focus
+	end
+	if form and form.over_art then
+		p.over_art = form.over_art
+	end
+	return ds.Composer(p :: any)
 end
 
 local function forking(chat: string): Node
@@ -707,12 +861,321 @@ local function forking(chat: string): Node
 	end, { grow = 1, w_full = true })
 end
 
+-- Each page composer's focus, by its slot (`LaneTab.Composer`, its
+-- `DropZone`): bumped, it takes the keys.
+local focuses: { [string]: State<number> } = {}
+local function focus_of(slot: string): State<number>
+	local f = focuses[slot]
+	if not f then
+		f = ui.state(`lane_focus_{slot}`, 0)
+		focuses[slot] = f
+	end
+	return f
+end
+-- A page composer's draft for `chat`, the words (a side chat's too), as
+-- every placement of it shows them.
+function M.draft(chat: string): State<string>
+	return ui.state(`chat_lane_draft_{chat}`, "")
+end
+
+-- Gives `slot`'s page composer the keys (its first placement's).
+function M.focus(slot: string)
+	M.wake(slot)
+	focus_of(slot):add(1)
+end
+
+-- A `lazy` page composer's slot whose chat is watched: only once it's
+-- used (the pointer over it, the keys in it, its model asked for). Till
+-- then its chat's transcript isn't taken in at all (the Control room's
+-- Capture never shows it: the Brain dump's, hundreds of messages).
+local woken = ui.state("chat_lane_woken", {} :: { [string]: boolean })
+function M.wake(slot: string)
+	if not woken:peek()[slot] then
+		woken:set_key({ slot }, true)
+	end
+end
+function M.woken(slot: string): boolean
+	return woken:peek()[slot] == true
+end
+
+-- A chat's composer on a page of its own, outside the panel's tabs (the
+-- default layout's `LaneTab.Composer`, as v2 draws a side chat's): bound
+-- to chat `chat` in `slot` (its session watched while it shows, so its
+-- model, agent and access are the chat's and change it), its sends taken by `take` where given (the Control room's Capture:
+-- each a dump). Laid in the page's flow, as wide as what holds it.
+--
+--   LaneTab.Composer { chat = function() return id end, slot = "capture",
+--     take = function(text, attachments) return promise end,
+--     placeholder = "Dump anything" }
+--
+-- A second placement of the same composer (`mirror = true`, the same
+-- `slot`): one composer shown in two places, its draft, chips and picks
+-- the first one's. Its focus is its own (`focus`); `on_escape` has Escape
+-- first. While a mirror shows, the model picker asked for from
+-- elsewhere opens in it rather than in the first (likely out of view).
+-- The slot's session is watched while either is there.
+local holders: { [string]: number } = {}
+local mirrors: { [string]: number } = {}
+-- Each slot's mirrors' `shown` (one kept built while out of sight).
+local mirror_shown: { [string]: { () -> boolean } } = {}
+local function any_mirror_shown(slot: string): boolean
+	for _, shown in mirror_shown[slot] or {} do
+		if shown() then
+			return true
+		end
+	end
+	return false
+end
+M.Composer = ui.component(function(props: {
+	chat: () -> string?,
+	slot: string,
+	take: Take?,
+	placeholder: string?,
+	footer: Footer?,
+	drop: boolean?,
+	id: string?,
+	mirror: boolean?,
+	keeps: boolean?,
+	focus: State<number>?,
+	on_escape: (() -> boolean)?,
+	on_focus: ((focused: boolean) -> ())?,
+	over_art: (() -> boolean)?,
+	lazy: boolean?,
+	-- Its chat's row and send path alone, no transcript watched (Capture's:
+	-- it never shows one). Every placement of a slot passes the same.
+	session_only: boolean?,
+	-- A mirror kept built while out of sight (the Control room's floating
+	-- composer, hidden on Overview with Capture in view): whether it shows.
+	-- Only one that shows takes the model picker from the first.
+	shown: (() -> boolean)?,
+}): Node
+	local slot = props.slot
+	local mirror = props.mirror == true
+	local lazy = props.lazy == true
+	local mirror_showing = props.shown or function(): boolean
+		return true
+	end
+	local view = lanes.view(slot)
+	-- Lazy, till it's used: its session as the chats list has it (its
+	-- agent and model, at rest), so its picker shows the chat's model and
+	-- a pick is the chat's at once; the host's whole session (its effort,
+	-- its queue) once it's woken.
+	if lazy then
+		local host_view = view
+		local at_rest = ui.computed(function(): any
+			local id = props.chat()
+			if not id then
+				return nil
+			end
+			local row: any = nil
+			local now = sessions.now:get()
+			for _, list in { now.chats or {}, now.archived or {} } do
+				for _, c in list do
+					if c.id == id then
+						row = c
+					end
+				end
+			end
+			if not row then
+				return nil
+			end
+			local model: string? = row.model
+			local harness: string? = row.harness
+			if model and not string.find(model, "/", 1, true) then
+				if harness then
+					model = `{harness}/{model}`
+				else
+					-- (A row naming its model alone: the catalog's entry for it.)
+					for _, m in store.catalog:get().models or {} do
+						if string.sub(m.value, -(#model + 1)) == `/{model}` then
+							model, harness = m.value, m.harness
+							break
+						end
+					end
+				end
+			end
+			return { id = id, state = "ready", device = row.device, harness = harness, model = model, running = false }
+		end)
+		view = {
+			session = ui.computed(function(): any
+				if woken:get()[slot] then
+					return host_view.session:get()
+				end
+				return at_rest:get()
+			end),
+			messages = host_view.messages,
+			draft = host_view.draft,
+		}
+	end
+	-- (Lazy: its chat watched once it's used, `M.wake`.)
+	local on_focus = props.on_focus
+	if lazy then
+		local told = props.on_focus
+		on_focus = function(focused: boolean)
+			if focused then
+				M.wake(slot)
+			end
+			if told then
+				told(focused)
+			end
+		end
+	end
+	-- (Its focus, by its slot: a drop zone of its, around it or anywhere on
+	-- its page, gives it the keys as something lands. A mirror's, its own.)
+	local focus = props.focus or focus_of(slot)
+	local open_model = ui.use_state(0)
+	holders[slot] = (holders[slot] or 0) + 1
+	if mirror then
+		mirrors[slot] = (mirrors[slot] or 0) + 1
+		local list = mirror_shown[slot] or {}
+		table.insert(list, mirror_showing)
+		mirror_shown[slot] = list
+	end
+	ui.effect(function()
+		local id = props.chat()
+		if lazy and not woken:get()[slot] then
+			return
+		end
+		lanes.watch(slot, id, nil, nil, props.session_only)
+	end)
+	-- (Taken a frame on, once its composer and its picker are made, and
+	-- only by one still there. A page coming may make it again as it lays
+	-- itself out: one let go just after it opened its picker hands the
+	-- request on to the next.)
+	local alive = true
+	local opened_at = -math.huge
+	ui.effect(function()
+		if model_wanted:get() == slot and props.chat() then
+			M.wake(slot)
+			ui.after(0, function()
+				ui.after(0, function()
+					-- (A mirror showing takes it: it's the one in view.)
+					local mine = if mirror then mirror_showing() else not any_mirror_shown(slot)
+					if alive and mine and model_wanted:peek() == slot then
+						model_wanted:set(nil)
+						if ui.now() - wanted_at < WANT_FOR then
+							opened_at = ui.now()
+							open_model:add(1)
+						end
+					end
+				end)
+			end)
+		end
+	end)
+	ui.on_cleanup(function()
+		alive = false
+		if ui.now() - opened_at < HAND_ON then
+			model_wanted:set(slot)
+		end
+		-- (The slot's session let go with the last placement of it, never
+		-- under another still showing.)
+		local left = (holders[slot] or 1) - 1
+		holders[slot] = if left > 0 then left else nil
+		if mirror then
+			local m = (mirrors[slot] or 1) - 1
+			mirrors[slot] = if m > 0 then m else nil
+			local list = mirror_shown[slot] or {}
+			local at = table.find(list, mirror_showing)
+			if at then
+				table.remove(list, at)
+			end
+			mirror_shown[slot] = if #list > 0 then list else nil
+		end
+		if left <= 0 then
+			-- (A lazy one never used watched nothing.)
+			if not lazy or woken:peek()[slot] then
+				lanes.watch(slot, nil)
+			end
+			if woken:peek()[slot] then
+				woken:set_key({ slot }, nil)
+			end
+		end
+	end)
+	local function build(id: string, form: Form?): Node
+		local c = composer(id, view, `lane.{slot}`, focus, props.take, props.placeholder, props.footer, form, open_model)
+		return if props.drop then M.DropZone { slot = slot, chat = props.chat, focus = props.focus, place = if mirror then "mirror" else nil, c } else c
+	end
+	-- (A real swap: the chat it's bound to, once known.)
+	return ui.presence(function(): string
+		return props.chat() or ""
+	end, function(key: string): Node
+		if key == "" then
+			return ui.div {}
+		end
+		local id = key
+		local form: Form? = nil
+		if mirror or on_focus then
+			local f: Form = { mirror = mirror, keeps = props.keeps, on_escape = props.on_escape, on_focus = on_focus, over_art = props.over_art }
+			form = f
+		end
+		-- (Its `id` is the component's node's: zgx gives it there.)
+		-- (Lazy: the pointer coming over it wakes its chat, so its picks are
+		-- the chat's by the time one is pressed.)
+		return ui.column {
+			w_full = true,
+			on_hover = if lazy then function(inside: boolean)
+				if inside then
+					M.wake(slot)
+				end
+			end else nil,
+			build(id :: string, form),
+		}
+	end, { w_full = true })
+end)
+
+-- A drop zone for `LaneTab.Composer`'s draft (bound to `chat`, in
+-- `slot`), round whatever it's given: a chat dragged from the sidebar
+-- lands as an @-mention of it, files (and the files pane's) as chips to
+-- send with it, the chat page's own overlays saying so while they're over
+-- it; its composer takes the keys as one lands. A page puts it round as
+-- much as it likes (the Control room: all of Capture); `LaneTab.Composer`'s
+-- `drop = true`, round the composer alone. Round a second placement of
+-- the composer (a mirror's): `focus`, that one's, and `place`, a name of
+-- its own for the zone (its overlays its own, the draft the same). `refs`:
+-- it takes the Control room's references too (ds/orch_ref, dragged from
+-- its widgets: a chip each, sent with the dump), "Drop to reference" while
+-- one is over it.
+--
+--   LaneTab.DropZone { slot = "control-capture", chat = function() return id end, refs = true, node }
+M.DropZone = ui.component(function(props: { slot: string, chat: () -> string?, focus: State<number>?, place: string?, refs: boolean?, [number]: Node }): Node
+	local slot = props.slot
+	local focus = props.focus or focus_of(slot)
+	local suffix = if props.place then `-{props.place}` else ""
+	local body = ui.presence(function(): string
+		return props.chat() or ""
+	end, function(id: string): Node
+		local zone_name = if props.place then `lane.{slot}.{props.place}` else `lane.{slot}`
+		local node: { [any]: any } = { w_full = true, relative = true }
+		for _, child in ipairs(props :: any) do
+			table.insert(node, child)
+		end
+		if id == "" then
+			return ui.column(node :: any)
+		end
+		local zone, carrying, carrying_session, carrying_ref = Shared.own_drop_zone(zone_name, id, function()
+			focus:add(1)
+		end, nil, props.refs)
+		for k, v in zone do
+			node[k] = v
+		end
+		table.insert(node, DropOverlay { shown = carrying, id = `lane-drop-{slot}{suffix}` })
+		table.insert(node, DropOverlay { shown = carrying_session, id = `lane-drop-mention-{slot}{suffix}`, label = ui.t("chat.composer.drop_to_mention") :: any })
+		if props.refs then
+			table.insert(node, DropOverlay { shown = carrying_ref, id = `lane-drop-ref-{slot}{suffix}`, label = ui.t("chat.composer.drop_to_reference") :: any, tone = "accent" })
+		end
+		return ui.column(node :: any)
+	end, { w_full = true })
+	return body
+end)
+
 M.Tab = ui.component(function(props: { tab: any }): Node
 	local tab = props.tab
 	local slot, chat = tab.id, tab.chat
 	local data = tab.data or {}
+	-- (Its transcript alone, no composer of its own.)
+	local reading = tab.kind == "subagent" or tab.kind == "read"
 	local view = lanes.view(slot)
-	local focus = ui.use_state(0)
+	local focus = data.focus or ui.use_state(0)
 	local open_model = ui.use_state(0)
 	local find = Find.bind(`chat.lane.{slot}.find`, view.messages, function(): boolean
 		return true
@@ -743,6 +1206,16 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 	local offset = ui.state(`chat_lane_offset_{slot}`, T.PAST_END)
 	local anchor = ui.state(`chat_lane_anchor_{slot}`, nil :: any)
 	local dock_h = ui.state(`chat_lane_dock_h_{slot}`, Dock.REST)
+	-- (A `read` tab kept built while hidden, `data.live`: the reply being
+	-- written held meanwhile, ds/hold; its rows not written to.)
+	local reply: any = view.draft
+	-- (A `read` tab is the Control room's: Orchestrators', its `hold`.)
+	local orch = if tab.kind == "read" and data.live then plugins.module("orchestrators") else nil
+	if orch then
+		reply = orch.hold.computed(data.live, function(): any
+			return view.draft:get()
+		end, "chat")
+	end
 	local dock_target = ui.state(`chat_lane_dock_target_{slot}`, Dock.REST)
 	local room = Dock.room(function(): number
 		return dock_h:get()
@@ -802,12 +1275,12 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 			return prefs.conversation_width:get()
 		end,
 		messages = view.messages,
-		draft = view.draft,
+		draft = reply,
 		offset = offset,
 		keep = anchor,
-		foot = if tab.kind == "subagent" then nil else room.foot,
-		foot_target = if tab.kind == "subagent" then nil else room.foot_target,
-		beside = if tab.kind == "subagent"
+		foot = if tab.kind == "read" then data.foot elseif tab.kind == "subagent" then nil else room.foot,
+		foot_target = if reading then nil else room.foot_target,
+		beside = if reading
 			then nil
 			else function(): number?
 				return Shared.pill_width_of("waiting", `lane.{slot}`):get()
@@ -838,6 +1311,38 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		end,
 		open_link = open_link,
 		chat_of = Shared.chat_of,
+		orchestrators = function(): any
+			return plugins.module("orchestrators")
+		end,
+		ask_of = function(id: string): any?
+			local orch = plugins.module("orchestrators")
+			for _, a in if orch then orch.orchestration.asks:get() else {} do
+				if a.id == id then
+					return a
+				end
+			end
+			return nil
+		end,
+		ask_by_question = function(question: string): any?
+			local want = (string.gsub((string.gsub(question, "\u{2026}$", "")), "%s+", " "))
+			local orch = plugins.module("orchestrators")
+			for _, a in if orch then orch.orchestration.asks:get() else {} do
+				local q = (string.gsub(a.question or "", "%s+", " "))
+				if want ~= "" and string.sub(q, 1, #want) == want then
+					return a
+				end
+			end
+			return nil
+		end,
+		open_ask = function(id: string)
+			local orch = plugins.module("orchestrators")
+			if orch then
+				orch.decide.show(id)
+			end
+		end,
+		open_at = function(chat: string, message: string?)
+			route.open_session(chat, { message = message })
+		end,
 		open_sender = function(chat: string, title: string)
 			local home = home_session()
 			if chat == home then
@@ -853,8 +1358,8 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 			return view.session:peek()
 		end),
 	}
-	if tab.kind == "subagent" then
-		return ui.column { id = `lane-{slot}`, class = "lane-tab subagent-tab", provide = { session = chat }, grow = 1, w_full = true, min_h = 0, relative = true, transcript, find.Bar() }
+	if reading then
+		return ui.column { id = `lane-{slot}`, class = if tab.kind == "read" then "lane-tab read-tab" else "lane-tab subagent-tab", provide = { session = chat }, grow = 1, w_full = true, min_h = 0, relative = true, transcript, find.Bar() }
 	end
 	return ui.column {
 		id = `lane-{slot}`,
@@ -881,7 +1386,7 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 					pb = Dock.page_pad(),
 					ui.column { w_full = true, grow = 1, min_h = 0, relative = true, transcript, find.Bar() },
 				},
-				Dock.Dock { height = dock_h, composer = composer(chat, view, `lane.{slot}`, focus, open_model, lane_draft, lane_atoms, dock_target), id = `lane-composer-{slot}` },
+				Dock.Dock { height = dock_h, composer = composer(chat, view, `lane.{slot}`, focus, nil, nil, nil, nil, open_model, data.own == true, lane_draft, lane_atoms, dock_target), id = `lane-composer-{slot}` },
 			}
 			for k, v in zone do
 				body[k] = v

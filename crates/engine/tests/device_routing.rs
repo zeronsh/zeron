@@ -145,8 +145,17 @@ impl Harness for InstantHarness {
     fn reasoning_levels(&self) -> &[ReasoningLevel] {
         &[]
     }
+    /// The one model it runs: an agent with no models isn't one MCP offers.
     async fn models(&self) -> Result<Vec<Model>, HarnessError> {
-        Ok(vec![])
+        Ok(vec![Model {
+            default: false,
+            id: "instant-1".into(),
+            label: "Instant 1".into(),
+            provider: None,
+            description: None,
+            reasoning_levels: vec![],
+            options: vec![],
+        }])
     }
     fn prewarms(&self) -> bool {
         true
@@ -946,7 +955,7 @@ async fn target_device_id_routes_over_the_relay() {
     .await
     .expect("quiet remote transcript released its view");
 
-    let command = serde_json::to_value(SessionCommandPayload::Run {
+    let command = serde_json::to_value(SessionCommandPayload::Run { injected: None,
         request: RunRequest {
             mcp: None,
             prompt: "run remotely".into(),
@@ -2018,7 +2027,7 @@ async fn a_run_from_another_device_names_the_hosts_copy_of_its_upload() {
     );
     let entry = SessionCommandEntry {
         id: "cmd-foreign-1".into(),
-        payload: SessionCommandPayload::Run {
+        payload: SessionCommandPayload::Run { injected: None,
             request: RunRequest {
                 mcp: None,
                 prompt,
@@ -2412,13 +2421,14 @@ async fn mcp_standalone_session_executes_on_the_selected_device() {
         .await
         .unwrap();
     let project = projects["projects"][0]["id"].as_str().unwrap();
-    tools
+    let models = tools
         .call(
             "list_models",
             json!({"device":"device-b", "harness":"codex"}),
         )
         .await
         .unwrap();
+    assert_eq!(models["models"][0]["id"], "instant-1", "{models}");
     let created = tools
         .call(
             "create_chat",
@@ -2914,4 +2924,144 @@ async fn per_provider_accounts_are_managed_on_the_device_that_runs_the_agent() {
         })
     }
     assert!(!holds(dirs.path(), KEY), "the key is in a file");
+}
+
+fn run_entry(id: &str, message_id: &str, prompt: &str) -> SessionCommandEntry {
+    SessionCommandEntry {
+        id: id.into(),
+        payload: SessionCommandPayload::Run {
+            injected: None,
+            request: RunRequest {
+                mcp: None,
+                prompt: prompt.into(),
+                harness: None,
+                model: None,
+                reasoning: None,
+                model_options: serde_json::Map::new(),
+                cwd: "~".into(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                auto_approve: true,
+                access: Default::default(),
+                plan: false,
+                code_mode: false,
+                zeron_mcp_only: false,
+                attachments: Vec::new(),
+                worktree: None,
+                resume: None,
+                env: Default::default(),
+                extra_mcp: Vec::new(),
+                system_instructions: None,
+                disable_native_subagents: false,
+            },
+            message_id: message_id.into(),
+        },
+        issued_by: "device-a".into(),
+        issued_at: chrono::Utc::now().timestamp_millis(),
+        based_on: None,
+        expires_at: None,
+        status: SessionCommandStatus::Pending,
+        resolution: None,
+    }
+}
+
+fn hosting(dir: &std::path::Path, chat: &str) -> EngineCore {
+    let core = assemble(dir, "device-h");
+    core.workspace
+        .create_chat(chat, None, Some("device-h"), None, None)
+        .expect("create chat");
+    core.workspace
+        .rename_chat(chat, "Pre-titled")
+        .expect("avoid auto-title run");
+    core
+}
+
+fn status_of(core: &EngineCore, chat: &str, id: &str) -> SessionCommandStatus {
+    core.doc_host
+        .open(chat)
+        .expect("open")
+        .doc()
+        .read_commands()
+        .expect("commands")
+        .into_iter()
+        .find(|c| c.id == id)
+        .expect("the command's row")
+        .status
+}
+
+fn user_messages(core: &EngineCore, chat: &str) -> usize {
+    core.doc_host
+        .open(chat)
+        .expect("open")
+        .doc()
+        .read_entries()
+        .expect("transcript")
+        .iter()
+        .filter(|e| e.role == zeron_doc::MessageRole::User)
+        .count()
+}
+
+/// A send its sender relayed (its rows hadn't flushed) runs here before its
+/// doc row syncs. When the row lands, a chat2 room rejoin's catch-up drains
+/// the chat, twice at once: the row reads as applied, decided once, never as
+/// a send a crash cut off, and nothing runs again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relayed_send_reads_as_applied_once_its_row_syncs() {
+    const CHAT: &str = "chat-relayed-then-synced";
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let core = hosting(&dirs.path().join("h"), CHAT);
+    let entry = run_entry("cmd-relayed-1", "m-relayed-1", "what's up?");
+    let outcome = core
+        .doc_host
+        .ingest_relayed_command(CHAT, entry.clone())
+        .await
+        .expect("the relayed run");
+    assert_eq!(outcome, "executed");
+    let handle = core.doc_host.open(CHAT).expect("open");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while user_messages(&core, CHAT) == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "the run never started");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    handle.doc().queue_command(&entry).expect("the row syncs");
+    tokio::join!(
+        core.doc_host.drain_commands(&handle),
+        core.doc_host.drain_commands(&handle),
+    );
+    assert_eq!(status_of(&core, CHAT, "cmd-relayed-1"), SessionCommandStatus::Applied);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(user_messages(&core, CHAT), 1, "sent once, never again");
+    core.shutdown().await;
+}
+
+/// A send consumed with no outcome on its row (an engine from before this
+/// fix, or a stop between its turn starting and the write): delivered when
+/// its message is in the transcript, so applied; only one that never
+/// reached the transcript is rejected as cut off. Two drains at once decide
+/// each once, and neither runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_consumed_unresolved_send_is_judged_by_the_transcript() {
+    const CHAT: &str = "chat-consumed-unresolved";
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let core = hosting(&dirs.path().join("h"), CHAT);
+    let handle = core.doc_host.open(CHAT).expect("open");
+    let delivered = run_entry("cmd-delivered", "m-delivered", "what's up?");
+    let cut_off = run_entry("cmd-cut-off", "m-cut-off", "run the deploy");
+    core.doc_host.store().mark_processed(&delivered.id).expect("consumed");
+    core.doc_host.store().mark_processed(&cut_off.id).expect("consumed");
+    handle
+        .write_user_message("m-delivered", "what's up?", chrono::Utc::now().timestamp_millis())
+        .expect("its turn started");
+    handle.doc().queue_command(&delivered).expect("row");
+    handle.doc().queue_command(&cut_off).expect("row");
+
+    tokio::join!(
+        core.doc_host.drain_commands(&handle),
+        core.doc_host.drain_commands(&handle),
+    );
+    assert_eq!(status_of(&core, CHAT, "cmd-delivered"), SessionCommandStatus::Applied);
+    assert_eq!(status_of(&core, CHAT, "cmd-cut-off"), SessionCommandStatus::Rejected);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(user_messages(&core, CHAT), 1, "neither is sent again");
+    core.shutdown().await;
 }

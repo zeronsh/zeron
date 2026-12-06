@@ -190,7 +190,7 @@ function M.setup()
 				deleted = "{danger}",
 				conflict = "{danger}",
 			},
-			drop = { scrim = "#00000066" },
+			drop = { scrim = "#00000066", ref = { wash = "alpha({accent}, 0.12)", edge = "alpha({accent}, 0.8)" } },
 			files = {
 				guide = "alpha({text.primary}, 0.24)",
 				drop = "alpha({accent}, 0.14)",

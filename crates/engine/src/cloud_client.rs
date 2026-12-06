@@ -206,6 +206,7 @@ impl CloudClient {
         space_id: &str,
         repo: &GithubRepo,
         branch: Option<&str>,
+        machine: Option<&str>,
         reach: Option<CloudReach>,
     ) -> Result<CloudSession, EngineError> {
         let mut body = serde_json::json!({
@@ -219,6 +220,10 @@ impl CloudClient {
         });
         if let Some(branch) = branch {
             body["branch"] = serde_json::Value::String(branch.to_owned());
+        }
+        if let Some(machine) = machine {
+            require_id(machine, "machine")?;
+            body["machine"] = serde_json::Value::String(machine.to_owned());
         }
         if let Some(reach) = reach {
             body["reach"] = reach.as_str().into();
@@ -356,6 +361,7 @@ impl CloudClient {
         parent_chat_id: &str,
         branch: Option<&str>,
         config: Option<&zeron_proto::ChatConfig>,
+        machine: Option<&str>,
         child_kind: Option<zeron_proto::ChildKind>,
     ) -> Result<CloudSession, EngineError> {
         require_id(chat_id, "chatId")?;
@@ -363,6 +369,10 @@ impl CloudClient {
         let mut body = serde_json::json!({ "chatId": chat_id, "parentChatId": parent_chat_id });
         if let Some(branch) = branch {
             body["branch"] = serde_json::Value::String(branch.to_owned());
+        }
+        if let Some(machine) = machine {
+            require_id(machine, "machine")?;
+            body["machine"] = serde_json::Value::String(machine.to_owned());
         }
         if let Some(config) = config {
             body["config"] = serde_json::to_value(config)
@@ -1799,12 +1809,23 @@ mod tests {
                     ..Default::default()
                 },
                 Some("feature/x"),
+                Some("large"),
                 Some(CloudReach::Isolated),
             )
             .await
             .unwrap();
         assert_eq!(created.device_id, "cloud-s2");
         assert_eq!(created.state, CloudState::Provisioning);
+        // The size picked for it rides the create.
+        let create = edge.requests().into_iter().last().unwrap();
+        assert!(
+            create.target.ends_with("/cloud/org_1/sessions"),
+            "{}",
+            create.target
+        );
+        assert_eq!(create.body["machine"], "large");
+        assert_eq!(create.body["reach"], "isolated");
+        assert_eq!(create.body["branch"], "feature/x");
 
         let busy = client
             .session_action("chat-1", SessionAction::Wake)

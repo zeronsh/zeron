@@ -20,6 +20,8 @@ pub struct QueuedMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_gate: Option<QueueDeliveryGate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injected: Option<crate::Injected>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<ChatConfig>,
 }
 
@@ -65,6 +67,7 @@ impl QueuedMessage {
             issued_at: 0,
             edited_at: None,
             delivery_gate: None,
+            injected: None,
             config: None,
         }
     }
@@ -141,6 +144,8 @@ impl SessionDoc {
         }
         map.insert("text", text)?;
         map.insert("editedAt", now_ms)?;
+        // (Edited, the words are no longer the engine's.)
+        map.delete("injected")?;
         self.commit();
         Ok(true)
     }
@@ -207,6 +212,7 @@ impl SessionDoc {
             if !unchanged {
                 map.insert("text", text)?;
                 map.insert("editedAt", now_ms)?;
+                map.delete("injected")?;
             }
         }
         if let Some(attachments) = attachments {
@@ -308,6 +314,12 @@ fn write_queued_map(map: &loro::LoroMap, item: &QueuedMessage) -> Result<(), Doc
             crate::schema::loro_value_from_json(&serde_json::to_value(gate)?),
         )?;
     }
+    if let Some(injected) = &item.injected {
+        map.insert(
+            "injected",
+            crate::schema::loro_value_from_json(&serde_json::to_value(injected)?),
+        )?;
+    }
     if let Some(config) = &item.config {
         map.insert(
             "config",
@@ -344,6 +356,9 @@ fn queued_from_json(v: serde_json::Value) -> Option<QueuedMessage> {
             .to_string(),
         issued_at: v.get("issuedAt").and_then(|t| t.as_i64()).unwrap_or(0),
         edited_at: v.get("editedAt").and_then(|t| t.as_i64()),
+        injected: v
+            .get("injected")
+            .and_then(|i| serde_json::from_value(i.clone()).ok()),
         delivery_gate: match v.get("deliveryGate") {
             None | Some(serde_json::Value::Null) => None,
             Some(gate) => serde_json::from_value(gate.clone()).ok().or_else(|| {
@@ -400,7 +415,7 @@ mod tests {
     }
 
     fn item(id: &str, text: &str) -> QueuedMessage {
-        QueuedMessage {
+        QueuedMessage { injected: None,
             id: id.into(),
             text: text.into(),
             attachments: Vec::new(),
@@ -419,6 +434,19 @@ mod tests {
             .into_iter()
             .map(|i| i.text)
             .collect()
+    }
+
+    #[test]
+    fn a_row_keeps_its_injected_kind() {
+        let doc = doc();
+        let mut row = item("q1", "[Crew ask] …");
+        row.injected = Some(crate::Injected::crew_ask("ak-1", "th-a", Some("m-9")));
+        doc.push_queued(&row).unwrap();
+        doc.push_queued(&item("q2", "plain")).unwrap();
+        let read = doc.read_queue().unwrap();
+        assert_eq!(read[0].injected, row.injected);
+        assert_eq!(read[1].injected, None);
+        assert_eq!(doc.take_queued("q1").unwrap().unwrap().injected, row.injected);
     }
 
     #[test]

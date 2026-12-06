@@ -109,6 +109,15 @@ function M.code_family(): string
 	return if type(own) == "string" and own ~= "" then own else "mono"
 end
 
+function M.interface_family(): string
+	local chosen = M.interface_font:get()
+	if chosen ~= "" then
+		return chosen
+	end
+	local own = ui.theme.get("font.sans")
+	return if type(own) == "string" and own ~= "" then own else "sans"
+end
+
 M.accented = ui.persist("accent_throughout", true)
 
 function M.accented_theme(on: boolean?): { [string]: any }?

@@ -67,9 +67,15 @@ local function stage_words(stage: string?): string?
 	return if string.find(stage, " ", 1, true) then stage else nil
 end
 
-function M.line(s: any, opts: { intent: boolean? }?): Notice?
+function M.line(s: any, opts: { intent: boolean?, restarting: string? }?): Notice?
 	local intent = opts ~= nil and opts.intent == true
 	local state = s.state
+	-- A size the person picked, its machine restarting on it: said as what it
+	-- is (progress, in the info tone: the chip's glyph says it too).
+	local restarting = if opts then opts.restarting else nil
+	if restarting and state ~= "error" and state ~= "data_expired" then
+		return { text = say("restarting", `Restarting on {restarting}…`, { size = restarting }), spinner = true }
+	end
 	if state == "data_expired" or state == "error" or (s.wake_blocked and s.wake_blocked.reason == "disk_too_small") then
 		return nil
 	end
@@ -490,6 +496,94 @@ function M.default_rows(machines: { any }, chosen: string?): { DefaultRow }
 		})
 	end
 	return out
+end
+
+export type SizeCells = { vcpu: string, memory: string, disk: string, rate: string }
+export type SizeChoice = {
+	value: string,
+	label: string,
+	tag: string?,
+	bare: boolean,
+	icon: string,
+	cells: SizeCells,
+}
+function M.size_choices(machines: { any }, default: string?): { SizeChoice }
+	local out: { SizeChoice } = {}
+	for _, m in machines do
+		table.insert(out, {
+			value = m.id,
+			label = M.machine_name(m),
+			tag = if m.id == default then say("size_default", "Your default") else nil,
+			bare = true,
+			icon = "cpu",
+			cells = {
+				vcpu = whole(m.vcpu),
+				memory = say("size_gb", `{whole(m.memory_gb)} GB`, { n = whole(m.memory_gb) }),
+				disk = say("size_gb", `{M.holds_gb(m.disk_gb)} GB`, { n = tostring(M.holds_gb(m.disk_gb)) }),
+				rate = M.rate(m.rate),
+			},
+		})
+	end
+	return out
+end
+
+function M.chat_size_choices(machines: { any }, default: string?, running: boolean): { SizeChoice }
+	local out = M.size_choices(machines, default)
+	if running then
+		for _, c in out do
+			(c :: any).disabled = true
+		end
+	end
+	return out
+end
+function M.size_note(s: any?, running: boolean): string?
+	if not s then
+		return nil
+	end
+	if running then
+		return say("size_note_running", "Size can change once this turn ends.")
+	elseif s.state == "ready" or s.state == "starting" or s.state == "provisioning" then
+		return say("size_note_awake", "Restarts the machine. Files stay; processes stop.")
+	elseif s.state == "sleeping" then
+		return say("size_note_asleep", "Wakes the machine on it. Files stay.")
+	end
+	return nil
+end
+
+function M.size_for(machines: { any }, picked: string?, default: string?): string?
+	local offered = function(id: string?): boolean
+		for _, m in machines do
+			if id ~= nil and m.id == id then
+				return true
+			end
+		end
+		return false
+	end
+	if offered(picked) then
+		return picked
+	elseif offered(default) then
+		return default
+	end
+	return nil
+end
+
+function M.size_name(machines: { any }, id: string?): string?
+	for _, m in machines do
+		if id ~= nil and m.id == id then
+			return M.machine_name(m)
+		end
+	end
+	return nil
+end
+
+function M.size_words(size: string?, restarting: boolean?): { string }
+	if size == nil then
+		return {}
+	end
+	if restarting then
+		return { size, say("size_restarting", "restarting") }
+	end
+	return { size }
 end
 
 M.GRID = {
