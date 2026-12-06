@@ -19,6 +19,18 @@ const withKey = async () => {
 };
 
 describe("grants", () => {
+  it("requires endpoint support before delivering a custom Claude key", async () => {
+    const { userId, caller, device } = await setup();
+    value(await vault().putCredential(caller, "anthropic-key", {
+      material: { endpointKey: KEY, baseUrl: "https://gateway.example/claude" },
+      authorizedDevices: [device.deviceId]
+    }));
+    expect(await vault().grant(caller, await signedGrant(device, userId, "anthropic-key"))).toMatchObject({ ok: false });
+    const request = await signedGrant(device, userId, "anthropic-key");
+    expect(value(await vault().grant(caller, { ...request, supportsClaudeBaseUrl: true }))).toMatchObject({
+      accessToken: KEY, settings: { baseUrl: "https://gateway.example/claude" }
+    });
+  });
   it("enrolled device with a valid signature gets a grant", async () => {
     const { userId, caller, device } = await withKey();
     const before = Date.now();

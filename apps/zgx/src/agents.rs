@@ -1264,7 +1264,8 @@ impl Agents {
         if self.target.borrow().is_some() {
             return Err("remote".into());
         }
-        let params = json!({ "harness": id, "provider": provider, "key": key, "name": name, "baseUrl": base_url });
+        let mut params = json!({ "harness": id, "provider": provider, "name": name, "baseUrl": base_url });
+        params[if base_url.is_some() { "endpointKey" } else { "key" }] = json!(key);
         match engine::get().call("AddAgentApiKey", params).await {
             Ok(snapshot) => {
                 self.take_accounts(&snapshot);
@@ -1280,7 +1281,8 @@ impl Agents {
         if key.is_empty() || key.len() > 4096 || key.chars().any(char::is_control) {
             return Err("That isn't an API key".into());
         }
-        let params = json!({ "provider": provider.as_str(), "key": key, "baseUrl": base_url });
+        let mut params = json!({ "provider": provider.as_str(), "baseUrl": base_url });
+        params[if base_url.is_some() { "endpointKey" } else { "key" }] = json!(key);
         engine::get().call("VaultPutApiKey", params).await.map_err(|error| engine::outcome(&error).to_string())?;
         self.load_accounts(true).await;
         Ok(Value::Nil)

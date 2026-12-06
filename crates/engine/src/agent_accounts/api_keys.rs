@@ -254,7 +254,12 @@ impl AgentAccounts {
                 stores::cli_name(harness)
             )));
         };
-        if !valid_key(key) {
+        let valid = if base_url.is_some() {
+            (8..=512).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic())
+        } else {
+            valid_key(key)
+        };
+        if !valid {
             return Err(EngineError::Other(format!(
                 "That doesn't look like a {} API key — paste the whole key, nothing else.",
                 option.label

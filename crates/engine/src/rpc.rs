@@ -502,6 +502,7 @@ struct AddAgentApiKeyParams {
     base_url: Option<String>,
     harness: HarnessId,
     provider: String,
+    #[serde(alias = "endpointKey")]
     key: String,
     #[serde(default)]
     name: Option<String>,

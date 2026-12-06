@@ -960,6 +960,7 @@ struct DevicesParams {
 struct PutKeyParams {
     base_url: Option<String>,
     provider: VaultProvider,
+    #[serde(alias = "endpointKey")]
     key: String,
     #[serde(default)]
     authorized_devices: Vec<String>,
