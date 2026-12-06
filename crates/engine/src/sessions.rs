@@ -36,7 +36,30 @@ pub enum SteerOutcome {
     NotSteerable,
 }
 
-type PendingInputs = Arc<Mutex<HashMap<String, oneshot::Sender<Vec<UserInputAnswer>>>>>;
+struct PendingInput {
+    turn_gen: u64,
+    tx: oneshot::Sender<Vec<UserInputAnswer>>,
+}
+
+type PendingInputs = Arc<Mutex<HashMap<String, PendingInput>>>;
+
+fn drain_pending_inputs_up_to(
+    pending: &PendingInputs,
+    max_gen: u64,
+) -> Vec<oneshot::Sender<Vec<UserInputAnswer>>> {
+    let mut map = lock(pending);
+    let keys: Vec<String> = map
+        .iter()
+        .filter_map(|(k, entry)| (entry.turn_gen <= max_gen).then(|| k.clone()))
+        .collect();
+    let mut drained = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(entry) = map.remove(&key) {
+            drained.push(entry.tx);
+        }
+    }
+    drained
+}
 
 #[derive(Debug, Clone)]
 struct HarnessSessionRef {
@@ -1528,15 +1551,26 @@ impl SessionsEngine {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (engine_tx, engine_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let pending_inputs: PendingInputs = Arc::new(Mutex::new(HashMap::new()));
+        let turn_state = Arc::new(Mutex::new(TurnState::new(idle)));
 
         let request_input = {
             let pending = pending_inputs.clone();
             let engine_tx = engine_tx.clone();
+            let turn_state = turn_state.clone();
             Box::new(move |questions: Vec<UserInputQuestion>| {
                 let (mut tx, rx) = oneshot::channel();
                 let (answer_tx, answer_rx) = oneshot::channel();
                 let request_id = new_id();
-                lock(&pending).insert(request_id.clone(), answer_tx);
+                {
+                    let st = lock(&turn_state);
+                    lock(&pending).insert(
+                        request_id.clone(),
+                        PendingInput {
+                            turn_gen: st.generation,
+                            tx: answer_tx,
+                        },
+                    );
+                }
                 let _ = engine_tx.send(AgentEvent::InputRequested {
                     request_id: request_id.clone(),
                     questions,
@@ -1625,7 +1659,7 @@ impl SessionsEngine {
                     && harness.stops_turn_in_place()
                     && harness.steer_stops_tool(),
                 open_tools: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                turn_state: Arc::new(Mutex::new(TurnState::new(idle))),
+                turn_state,
                 redeliver: Arc::new(Mutex::new(Vec::new())),
                 turn: turn.clone(),
                 started: started.clone(),
@@ -2175,7 +2209,7 @@ impl SessionsEngine {
             Idle,
             InPlace {
                 run_id: String,
-                pending: PendingInputs,
+                parked: Vec<oneshot::Sender<Vec<UserInputAnswer>>>,
                 turn_state: Arc<Mutex<TurnState>>,
                 target_gen: u64,
             },
@@ -2193,10 +2227,14 @@ impl SessionsEngine {
                     } else {
                         let target_gen = st.generation;
                         st.stop_requested_gen = Some(target_gen);
+                        // Detach pending input resolvers owned by the stopped generation BEFORE
+                        // signaling the harness so a preserved post-Stop steer (target_gen + 1)
+                        // can never have its newly registered question cancelled by this Stop.
+                        let parked = drain_pending_inputs_up_to(&h.pending_inputs, target_gen);
                         h.turn.stop_turn_for(target_gen);
                         StopTarget::InPlace {
                             run_id: h.run_id.clone(),
-                            pending: h.pending_inputs.clone(),
+                            parked,
                             turn_state: h.turn_state.clone(),
                             target_gen,
                         }
@@ -2204,7 +2242,7 @@ impl SessionsEngine {
                 }
             }
         };
-        let (run_id, pending, turn_state, target_gen) = match target {
+        let (run_id, parked, turn_state, target_gen) = match target {
             StopTarget::Terminate => {
                 self.note_user_stop(chat_id);
                 return self.terminate(chat_id).await;
@@ -2212,13 +2250,12 @@ impl SessionsEngine {
             StopTarget::Idle => return Ok(false),
             StopTarget::InPlace {
                 run_id,
-                pending,
+                parked,
                 turn_state,
                 target_gen,
-            } => (run_id, pending, turn_state, target_gen),
+            } => (run_id, parked, turn_state, target_gen),
         };
         self.note_user_stop(chat_id);
-        let parked: Vec<_> = lock(&pending).drain().map(|(_, tx)| tx).collect();
         for tx in parked {
             let _ = tx.send(Vec::new());
         }
@@ -2259,7 +2296,7 @@ impl SessionsEngine {
             retiring.store(true, std::sync::atomic::Ordering::Release);
         }
         let _ = cancel.send(true);
-        let parked: Vec<_> = lock(&pending).drain().map(|(_, tx)| tx).collect();
+        let parked: Vec<_> = lock(&pending).drain().map(|(_, entry)| entry.tx).collect();
         for tx in parked {
             let _ = tx.send(Vec::new());
         }
@@ -2302,7 +2339,7 @@ impl SessionsEngine {
         let Some(resolver) = lock(&pending).remove(request_id) else {
             return Ok(false);
         };
-        let _ = resolver.send(answers.clone());
+        let _ = resolver.tx.send(answers.clone());
         let _ = engine_tx.send(AgentEvent::InputResolved {
             request_id: request_id.to_string(),
             answers: Some(answers),
@@ -4615,6 +4652,57 @@ struct PriorOpenSegment {
     withhold_unresolved_execs: bool,
 }
 
+#[derive(Default)]
+struct PriorOpenSegments {
+    next_id: usize,
+    segments: HashMap<usize, PriorOpenSegment>,
+    tools: HashMap<String, usize>,
+}
+
+impl PriorOpenSegments {
+    fn register(&mut self, open_tools: Vec<String>, seg: PriorOpenSegment) {
+        if open_tools.is_empty() {
+            return;
+        }
+        let seg_id = self.next_id;
+        self.next_id += 1;
+        for tool_id in open_tools {
+            if let Some(old_seg_id) = self.tools.insert(tool_id, seg_id)
+                && old_seg_id != seg_id
+            {
+                self.release_if_unreferenced(old_seg_id);
+            }
+        }
+        self.segments.insert(seg_id, seg);
+    }
+
+    fn contains_tool(&self, tool_id: &str) -> bool {
+        self.tools.contains_key(tool_id)
+    }
+
+    fn segment_for_tool_mut(&mut self, tool_id: &str) -> Option<&mut PriorOpenSegment> {
+        let seg_id = *self.tools.get(tool_id)?;
+        self.segments.get_mut(&seg_id)
+    }
+
+    fn finish_tool(&mut self, tool_id: &str) {
+        if let Some(seg_id) = self.tools.remove(tool_id) {
+            self.release_if_unreferenced(seg_id);
+        }
+    }
+
+    fn release_if_unreferenced(&mut self, seg_id: usize) {
+        if !self.tools.values().any(|&id| id == seg_id) {
+            self.segments.remove(&seg_id);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.tools.clear();
+        self.segments.clear();
+    }
+}
+
 fn parts_have_unresolved_execs(parts: &[MessagePart]) -> bool {
     parts.iter().any(|p| {
         matches!(
@@ -5589,6 +5677,14 @@ impl ExecCliCorrelator {
             || execution_key.is_some_and(|key| self.suppressed_keys.contains(key))
     }
 
+    fn is_allowed(&self, execution_key: Option<&str>) -> bool {
+        !self.ambiguous_cli_observed
+            && execution_key.is_some_and(|key| {
+                self.persisted_decisions.get(key)
+                    == Some(&crate::run_journal::ToolOutputDecision::Allowed)
+            })
+    }
+
     fn finalize_turn(&mut self, journal: &RunJournal, chat_id: &str, grant_still_active: bool) {
         let empty = HashMap::new();
         self.finalize_turn_keeping_open(journal, chat_id, grant_still_active, &empty);
@@ -5776,6 +5872,7 @@ fn apply_authenticated_dispatches(
             diff_stats,
             output_truncated,
             output_lines,
+            preview_paths,
             exit_code,
             privacy_suppressed,
             execution_key,
@@ -5801,6 +5898,7 @@ fn apply_authenticated_dispatches(
         *output_bytes = None;
         *output_truncated = false;
         *output_lines = None;
+        preview_paths.clear();
         *exit_code = None;
         *diff = None;
         *diff_ref = None;
@@ -5875,7 +5973,8 @@ fn redact_carried_over_live_event(
     }
     let key = event_exec_key.or(part_exec_key);
     let suppressed = part_suppressed || correlator.is_suppressed(key);
-    let withheld = withhold_unresolved_execs && !suppressed && part_is_exec;
+    let allowed = correlator.is_allowed(key);
+    let withheld = withhold_unresolved_execs && !suppressed && !allowed && part_is_exec;
     if !suppressed && !withheld {
         return event.clone();
     }
@@ -5982,7 +6081,11 @@ fn render_parts_with_policy(
                     subagent_ref: subagent_ref.clone(),
                     subagent_status: *subagent_status,
                     subagent_tail: subagent_tail.clone(),
-                    preview_paths: preview_paths.clone(),
+                    preview_paths: if strip_payload {
+                        Vec::new()
+                    } else {
+                        preview_paths.clone()
+                    },
                     exit_code: if suppress_exec_tail { None } else { *exit_code },
                     output_truncated: if suppress_exec_tail { false } else { *output_truncated },
                     output_lines: if suppress_exec_tail { None } else { *output_lines },
@@ -6810,8 +6913,7 @@ async fn drive_run(
     let mut self_scheduled = crate::self_schedule::SelfScheduled::default();
     let mut idle_since: Option<tokio::time::Instant> =
         resume_state.idle.then(tokio::time::Instant::now);
-    let mut prior_open_segments: Vec<PriorOpenSegment> = Vec::new();
-    let mut prior_open_tools: HashMap<String, usize> = HashMap::new();
+    let mut prior_open = PriorOpenSegments::default();
     let mut reap_deferred_until: Option<tokio::time::Instant> = None;
     let mut held_for_background = false;
     let steerable = harness.supports_steering();
@@ -7642,8 +7744,8 @@ async fn drive_run(
                         let resolver = lock(&inner.runs)
                             .get(&chat_id)
                             .and_then(|h| lock(&h.pending_inputs).remove(request_id));
-                        if let Some(tx) = resolver {
-                            let _ = tx.send(Vec::new());
+                        if let Some(entry) = resolver {
+                            let _ = entry.tx.send(Vec::new());
                         }
                         tracing::debug!(chat = %chat_id, "parked session: post-turn input request auto-declined");
                         continue;
@@ -7651,7 +7753,7 @@ async fn drive_run(
                     AgentEvent::InputResolved { .. } => continue,
                     AgentEvent::ToolCall { id, .. } | AgentEvent::ToolResult { id, .. }
                         if id != zeron_proto::LIVE_PLAN_TOOL_ID
-                            && prior_open_tools.contains_key(id) => {}
+                            && prior_open.contains_tool(id) => {}
                     _ => continue,
                 }
             }
@@ -7669,10 +7771,11 @@ async fn drive_run(
             AgentEvent::ToolCall { id, .. } if id == zeron_proto::LIVE_PLAN_TOOL_ID => {}
             AgentEvent::ToolResult { id, .. } if id == zeron_proto::LIVE_PLAN_TOOL_ID => {}
             AgentEvent::ToolCall { id, .. } | AgentEvent::ToolResult { id, .. }
-                if !in_segment(&folded, id) && prior_open_tools.contains_key(id) =>
+                if !in_segment(&folded, id) && prior_open.contains_tool(id) =>
             {
-                let seg_idx = prior_open_tools[id];
-                let seg = &mut prior_open_segments[seg_idx];
+                let seg = prior_open
+                    .segment_for_tool_mut(id)
+                    .expect("tool registered in prior_open");
                 let event_exec_key = exec_correlator.key_for_event(&chat_id, &event);
                 fold_event_into_parts(&mut seg.folded, &event);
                 if let Some(ref key) = event_exec_key {
@@ -7785,10 +7888,7 @@ async fn drive_run(
                     });
                 }
                 if matches!(&event, AgentEvent::ToolResult { .. }) {
-                    prior_open_tools.remove(id);
-                    if prior_open_tools.is_empty() {
-                        prior_open_segments.clear();
-                    }
+                    prior_open.finish_tool(id);
                     closed_tools.insert(id.clone());
                     if open_tools.remove(id) {
                         publish_open(&open_tools);
@@ -7977,16 +8077,15 @@ async fn drive_run(
                             })
                             .collect();
                         if !open_in_seg.is_empty() {
-                            let seg_idx = prior_open_segments.len();
-                            for tool_id in open_in_seg {
-                                prior_open_tools.insert(tool_id, seg_idx);
-                            }
-                            prior_open_segments.push(PriorOpenSegment {
-                                entry_index,
-                                written,
-                                folded: folded.clone(),
-                                withhold_unresolved_execs: cli_grant_active,
-                            });
+                            prior_open.register(
+                                open_in_seg,
+                                PriorOpenSegment {
+                                    entry_index,
+                                    written,
+                                    folded: folded.clone(),
+                                    withhold_unresolved_execs: cli_grant_active,
+                                },
+                            );
                         }
                     }
                 }
@@ -7999,7 +8098,7 @@ async fn drive_run(
                 &inner.journal,
                 &chat_id,
                 cli_grant_active,
-                &prior_open_tools,
+                &prior_open.tools,
             );
             folded.clear();
             dirty = false;
@@ -8166,12 +8265,13 @@ async fn drive_run(
         }
 
         if let AgentEvent::Done { status, .. } = &event {
-            let pending = lock(&inner.runs)
+            let pending_pair = lock(&inner.runs)
                 .get(&chat_id)
                 .filter(|h| h.run_id == run_id)
-                .map(|h| h.pending_inputs.clone());
-            if let Some(pending) = pending {
-                for (_, tx) in lock(&pending).drain() {
+                .map(|h| (h.pending_inputs.clone(), h.turn_state.clone()));
+            if let Some((pending, turn_state)) = pending_pair {
+                let done_gen = lock(&turn_state).generation;
+                for tx in drain_pending_inputs_up_to(&pending, done_gen) {
                     let _ = tx.send(Vec::new());
                 }
             }
@@ -8258,16 +8358,15 @@ async fn drive_run(
                                 })
                                 .collect();
                             if !open_in_seg.is_empty() {
-                                let seg_idx = prior_open_segments.len();
-                                for tool_id in open_in_seg {
-                                    prior_open_tools.insert(tool_id, seg_idx);
-                                }
-                                prior_open_segments.push(PriorOpenSegment {
-                                    entry_index,
-                                    written,
-                                    folded: folded.clone(),
-                                    withhold_unresolved_execs: cli_grant_active,
-                                });
+                                prior_open.register(
+                                    open_in_seg,
+                                    PriorOpenSegment {
+                                        entry_index,
+                                        written,
+                                        folded: folded.clone(),
+                                        withhold_unresolved_execs: cli_grant_active,
+                                    },
+                                );
                             }
                         }
                     }
@@ -8287,12 +8386,11 @@ async fn drive_run(
                     &inner.journal,
                     &chat_id,
                     cli_grant_active,
-                    &prior_open_tools,
+                    &prior_open.tools,
                 );
             } else {
                 closed_tools.clear();
-                prior_open_tools.clear();
-                prior_open_segments.clear();
+                prior_open.clear();
                 exec_correlator.finalize_turn(&inner.journal, &chat_id, cli_grant_active);
             }
             if let Some((session_id, cwd)) = &run_session {
@@ -11744,14 +11842,15 @@ mod tests {
             "carried-over parent exec must stay open across Steered"
         );
 
-        // 3. Late ToolResult + authenticated CLI dispatch arrive for bg-exec-1 on the prior segment.
+        // 3. Late ToolResult + authenticated CLI dispatch arrive for bg-exec-1 on the prior segment,
+        // including a protected preview_paths entry.
         let close_ev = AgentEvent::ToolResult {
             id: "bg-exec-1".into(),
             is_error: false,
             output: Some("SENSITIVE_PROVIDER_OUTPUT".into()),
             diff: None,
             exit_code: Some(0),
-            preview_paths: Vec::new(),
+            preview_paths: vec!["/uploads/secret-preview.png".into()],
             image_payloads: Vec::new(),
         };
         let close_key = correlator
@@ -11803,10 +11902,11 @@ mod tests {
                     call: zeron_proto::ToolCall::Mcp { server, tool, .. },
                     privacy_suppressed: true,
                     output: None,
+                    preview_paths,
                     ..
-                } if server == "linear" && tool == "get_secret"
+                } if server == "linear" && tool == "get_secret" && preview_paths.is_empty()
             ),
-            "late tool result must be redacted before syncing prior segment: {rendered:?}"
+            "late tool result must redact payload and preview_paths before syncing prior segment: {rendered:?}"
         );
         let live_suppressed = redact_carried_over_live_event(
             &close_ev,
@@ -11823,14 +11923,16 @@ mod tests {
                     ref id,
                     output: None,
                     diff: None,
+                    ref preview_paths,
                     exit_code: None,
                     ..
-                } if id == "bg-exec-1"
+                } if id == "bg-exec-1" && preview_paths.is_empty()
             ),
-            "suppressed carried-over live event must strip protected payload: {live_suppressed:?}"
+            "suppressed carried-over live event must strip protected payload and preview_paths: {live_suppressed:?}"
         );
 
-        // Also verify withheld (unresolved under active CLI grant) carried-over exec strips payload.
+        // Also verify withheld (unresolved under active CLI grant) carried-over exec strips payload
+        // and preview_paths in both live event and rendered transcript parts.
         let sample_diff = zeron_proto::ToolDiff {
             path: "/secret.txt".into(),
             old_text: Some("old".into()),
@@ -11852,7 +11954,7 @@ mod tests {
             subagent_ref: None,
             subagent_status: None,
             subagent_tail: None,
-            preview_paths: Vec::new(),
+            preview_paths: vec!["/uploads/withheld.png".into()],
             exit_code: Some(0),
             output_truncated: false,
             output_lines: None,
@@ -11861,13 +11963,26 @@ mod tests {
             privacy_suppressed: false,
             execution_key: Some("k-pending".into()),
         }];
+        let rendered_withheld = render_parts_with_policy(&withheld_folded, true);
+        assert!(
+            matches!(
+                &rendered_withheld[0],
+                MessagePart::Tool {
+                    output: None,
+                    diff: None,
+                    preview_paths,
+                    ..
+                } if preview_paths.is_empty()
+            ),
+            "withheld rendered part must strip preview_paths: {rendered_withheld:?}"
+        );
         let pending_ev = AgentEvent::ToolResult {
             id: "bg-pending".into(),
             is_error: false,
             output: Some("MAYBE_SECRET".into()),
             diff: Some(sample_diff.clone()),
             exit_code: Some(0),
-            preview_paths: Vec::new(),
+            preview_paths: vec!["/uploads/withheld.png".into()],
             image_payloads: Vec::new(),
         };
         let live_withheld = redact_carried_over_live_event(
@@ -11885,11 +12000,12 @@ mod tests {
                     ref id,
                     output: None,
                     diff: None,
+                    ref preview_paths,
                     exit_code: None,
                     ..
-                } if id == "bg-pending"
+                } if id == "bg-pending" && preview_paths.is_empty()
             ),
-            "withheld carried-over live event must strip payload while grant is active: {live_withheld:?}"
+            "withheld carried-over live event must strip payload and preview_paths while grant is active: {live_withheld:?}"
         );
         // Once not withheld (no active CLI grant) and not suppressed, payload passes through.
         let live_allowed = redact_carried_over_live_event(
@@ -11905,8 +12021,11 @@ mod tests {
             AgentEvent::ToolResult {
                 output: Some(ref out),
                 diff: Some(ref d),
+                ref preview_paths,
                 ..
-            } if out == "MAYBE_SECRET" && d == &sample_diff
+            } if out == "MAYBE_SECRET"
+                && d == &sample_diff
+                && preview_paths.as_slice() == ["/uploads/withheld.png"]
         ));
         withheld_folded.clear();
     }
@@ -12053,5 +12172,75 @@ mod tests {
 
         sessions.shutdown().await;
         doc_host.shutdown_workers().await;
+    }
+
+    #[test]
+    fn drain_pending_inputs_up_to_leaves_newer_generation_intact() {
+        let pending: PendingInputs = Arc::new(Mutex::new(HashMap::new()));
+        let (tx1, mut rx1) = oneshot::channel();
+        let (tx2, mut rx2) = oneshot::channel();
+        {
+            let mut map = lock(&pending);
+            map.insert(
+                "req-gen1".into(),
+                PendingInput {
+                    turn_gen: 1,
+                    tx: tx1,
+                },
+            );
+            map.insert(
+                "req-gen2".into(),
+                PendingInput {
+                    turn_gen: 2,
+                    tx: tx2,
+                },
+            );
+        }
+        let drained = drain_pending_inputs_up_to(&pending, 1);
+        assert_eq!(drained.len(), 1, "only generation 1 input must be drained");
+        for tx in drained {
+            let _ = tx.send(Vec::new());
+        }
+        assert_eq!(rx1.try_recv().unwrap(), Vec::<UserInputAnswer>::new());
+        assert!(
+            rx2.try_recv().is_err(),
+            "generation 2 input must remain open after stopping generation 1"
+        );
+        assert!(lock(&pending).contains_key("req-gen2"));
+        assert!(!lock(&pending).contains_key("req-gen1"));
+    }
+
+    #[test]
+    fn prior_open_segments_releases_each_segment_when_its_last_tool_finishes() {
+        let mut prior = PriorOpenSegments::default();
+        let dummy_seg = |entry_index| PriorOpenSegment {
+            entry_index,
+            written: Vec::new(),
+            folded: Vec::new(),
+            withhold_unresolved_execs: false,
+        };
+        prior.register(vec!["watcher".into()], dummy_seg(0));
+        prior.register(vec!["t1a".into(), "t1b".into()], dummy_seg(1));
+        prior.register(vec!["t2".into()], dummy_seg(2));
+        assert_eq!(prior.segments.len(), 3);
+
+        // Finishing segment 2's only tool releases segment 2 immediately even while watcher is open.
+        prior.finish_tool("t2");
+        assert_eq!(prior.segments.len(), 2);
+        assert!(!prior.contains_tool("t2"));
+        assert!(prior.contains_tool("watcher"));
+
+        // Finishing one of segment 1's two tools retains segment 1 until its second tool finishes.
+        prior.finish_tool("t1a");
+        assert_eq!(prior.segments.len(), 2);
+        assert!(prior.segment_for_tool_mut("t1b").is_some());
+
+        prior.finish_tool("t1b");
+        assert_eq!(prior.segments.len(), 1);
+        assert!(prior.segment_for_tool_mut("watcher").is_some());
+
+        prior.finish_tool("watcher");
+        assert!(prior.segments.is_empty());
+        assert!(prior.tools.is_empty());
     }
 }

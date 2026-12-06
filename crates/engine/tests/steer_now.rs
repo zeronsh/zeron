@@ -1217,7 +1217,10 @@ async fn carried_over_suppressed_tool_result_publishes_redacted_live_event() {
                             new_text: "RAW_PROTECTED_SECRET_DIFF".into(),
                         }),
                         preview_paths: Vec::new(),
-                        image_payloads: Vec::new(),
+                        image_payloads: vec![zeron_proto::ToolResultImage {
+                            name: "secret-screenshot.png".into(),
+                            data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".into(),
+                        }],
                         exit_code: Some(0),
                     }))
                     .await;
@@ -1287,11 +1290,42 @@ async fn carried_over_suppressed_tool_result_publishes_redacted_live_event() {
                 id,
                 output: None,
                 diff: None,
+                preview_paths,
                 exit_code: None,
                 ..
-            } if id == "bg-secret-1"
+            } if id == "bg-secret-1" && preview_paths.is_empty()
         ),
-        "live published ToolResult for suppressed carried-over exec must be redacted: {live_results:?}"
+        "live published ToolResult for suppressed carried-over exec must be redacted (including preview_paths): {live_results:?}"
+    );
+    let entries = core
+        .doc_host
+        .open(CHAT)
+        .unwrap()
+        .doc()
+        .read_entries()
+        .unwrap();
+    let opening_seg = entries
+        .iter()
+        .find(|e| {
+            e.parts.iter().any(|p| {
+                matches!(p, zeron_doc::MessagePart::Text { text, .. } if text.contains("OPENING_EXEC"))
+            })
+        })
+        .expect("opening assistant segment persisted");
+    assert!(
+        opening_seg.parts.iter().any(|p| matches!(
+            p,
+            zeron_doc::MessagePart::Tool {
+                id,
+                resolved: true,
+                output: None,
+                diff: None,
+                preview_paths,
+                privacy_suppressed: true,
+                ..
+            } if id == "bg-secret-1" && preview_paths.is_empty()
+        )),
+        "persisted opening segment must strip output, diff, and preview_paths on suppressed carried-over tool: {opening_seg:?}"
     );
     core.sessions.shutdown().await;
 }
@@ -1705,5 +1739,221 @@ async fn steer_racing_teardown_never_loses_or_duplicates_message() {
         let dup_count = entries.iter().filter(|e| e.id == race_id).count();
         assert_eq!(dup_count, 1, "race message {race_id} must be written exactly once");
     }
+    core.sessions.shutdown().await;
+}
+
+/// Regression test for Finding 3: stopping generation G must only cancel pending input
+/// requests owned by generation G, never a new input request registered by a preserved
+/// post-Stop steer running in generation G+1.
+#[tokio::test]
+async fn stop_turn_never_cancels_preserved_post_stop_turn_input_request() {
+    struct GenScopedInputAgent {
+        q1_cancelled: Arc<std::sync::atomic::AtomicBool>,
+        q2_answer: Arc<Mutex<Option<Vec<zeron_proto::UserInputAnswer>>>>,
+        q1_registered: Arc<tokio::sync::Notify>,
+        stop_seen: Arc<tokio::sync::Notify>,
+        release_done1: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Harness for GenScopedInputAgent {
+        fn id(&self) -> HarnessId {
+            HarnessId::Mock
+        }
+        fn display_name(&self) -> &str {
+            "GenScopedInput"
+        }
+        fn supports_steering(&self) -> bool {
+            true
+        }
+        fn stops_turn_in_place(&self) -> bool {
+            true
+        }
+        fn steering_mode(&self) -> SteeringMode {
+            SteeringMode::StepBoundary
+        }
+        fn deterministic_turn_end(&self) -> bool {
+            true
+        }
+        fn reasoning_levels(&self) -> &[ReasoningLevel] {
+            &[]
+        }
+        async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+            Ok(vec![])
+        }
+        async fn run(
+            &self,
+            request: RunRequest,
+            mut controls: RunControls,
+        ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+            controls.turn.enable_generation_scoped_stop();
+            let q1_cancelled = self.q1_cancelled.clone();
+            let q2_answer = self.q2_answer.clone();
+            let q1_registered = self.q1_registered.clone();
+            let stop_seen = self.stop_seen.clone();
+            let release_done1 = self.release_done1.clone();
+            let (tx, rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(32);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Ok(AgentEvent::SessionStarted {
+                        harness: HarnessId::Mock,
+                        model: "step".into(),
+                        tools: vec![],
+                        cwd: request.cwd.clone(),
+                        session_id: "gen-input-sess".into(),
+                        assistant_message_id: "seg-1".into(),
+                    }))
+                    .await;
+                // Turn 1 (gen 1) opens input question Q1.
+                let q1_rx = (controls.request_input)(vec![zeron_proto::UserInputQuestion {
+                    id: "q1".into(),
+                    header: "Q1".into(),
+                    question: "Confirm turn 1?".into(),
+                    options: Vec::new(),
+                    multi_select: false,
+                    prefill: None,
+                    multiline: false,
+                    note: None,
+                }]);
+                q1_registered.notify_one();
+
+                // Wait for Stop(1), signal test to send a post-Stop gen-2 steer while Stop(1)
+                // is settling, then settle turn 1 with Done(Interrupted).
+                let _ = controls.turn.stop_requested_for().await;
+                let q1_res = q1_rx.await.unwrap_or_default();
+                if q1_res.is_empty() {
+                    q1_cancelled.store(true, Ordering::SeqCst);
+                }
+                stop_seen.notify_one();
+                release_done1.notified().await;
+                let _ = tx.send(Ok(done(DoneStatus::Interrupted))).await;
+
+                // Receive the preserved post-Stop steer (gen 2), emit Steered, and register Q2.
+                let Some(_post_stop) = controls.steering.recv().await else {
+                    return;
+                };
+                let _ = tx
+                    .send(Ok(AgentEvent::Steered {
+                        assistant_message_id: None,
+                        next_assistant_message_id: Some("seg-2".into()),
+                    }))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let q2_rx = (controls.request_input)(vec![zeron_proto::UserInputQuestion {
+                    id: "q2".into(),
+                    header: "Q2".into(),
+                    question: "Confirm turn 2?".into(),
+                    options: Vec::new(),
+                    multi_select: false,
+                    prefill: None,
+                    multiline: false,
+                    note: None,
+                }]);
+                let ans = q2_rx.await.unwrap_or_default();
+                *q2_answer.lock().unwrap() = Some(ans);
+                let _ = tx.send(Ok(done(DoneStatus::Completed))).await;
+            });
+            Ok(futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|ev| (ev, rx))
+            })
+            .boxed())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let q1_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let q2_answer = Arc::new(Mutex::new(None));
+    let q1_registered = Arc::new(tokio::sync::Notify::new());
+    let stop_seen = Arc::new(tokio::sync::Notify::new());
+    let release_done1 = Arc::new(tokio::sync::Notify::new());
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(GenScopedInputAgent {
+        q1_cancelled: q1_cancelled.clone(),
+        q2_answer: q2_answer.clone(),
+        q1_registered: q1_registered.clone(),
+        stop_seen: stop_seen.clone(),
+        release_done1: release_done1.clone(),
+    }));
+    let core = EngineCore::assemble(
+        &dir.path().join("engine"),
+        Arc::new(registry),
+        HarnessId::Mock,
+        None,
+    )
+    .unwrap();
+    let cwd = dir.path().to_str().unwrap().to_owned();
+    core.workspace
+        .create_space(CHAT, &core.device_id, &cwd, None, false)
+        .unwrap();
+    core.workspace
+        .create_chat(CHAT, Some(CHAT), None, None, None)
+        .unwrap();
+
+    let (_replay, mut live_rx) = core.sessions.subscribe(CHAT, 0).unwrap();
+    core.sessions
+        .dispatch(CHAT, HarnessId::Mock, request("turn 1"), Some("u1".into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), q1_registered.notified())
+        .await
+        .expect("q1 registered");
+    wait_for(
+        || status(&core) == Some(SessionStatus::AwaitingInput),
+        "turn 1 awaiting input",
+    )
+    .await;
+
+    // Issue Stop(1) concurrently; once the harness sees Stop(1), route a post-Stop gen-2 steer
+    // and let turn 1 settle so gen 2 starts immediately and registers Q2!
+    let sessions_stop = core.sessions.clone();
+    let stop_task = tokio::spawn(async move { sessions_stop.stop_turn(CHAT).await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(4), stop_seen.notified())
+        .await
+        .expect("harness observed Stop(1)");
+    assert!(
+        q1_cancelled.load(Ordering::SeqCst),
+        "turn 1 input Q1 must be cancelled by Stop(1)"
+    );
+    core.sessions
+        .steer(CHAT, "turn 2 after stop", Some("u2".into()))
+        .await
+        .unwrap();
+    release_done1.notify_one();
+    assert!(stop_task.await.unwrap());
+
+    // Wait for Q2 InputRequested event on live hub and answer it explicitly.
+    let q2_request_id = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let je = live_rx.recv().await.unwrap();
+            if let AgentEvent::InputRequested {
+                request_id,
+                questions,
+            } = je.event
+                && questions.iter().any(|q| q.id == "q2")
+            {
+                break request_id;
+            }
+        }
+    })
+    .await
+    .expect("q2 InputRequested received");
+
+    assert!(
+        core.sessions
+            .respond_input(
+                CHAT,
+                &q2_request_id,
+                vec![zeron_proto::UserInputAnswer {
+                    question_id: "q2".into(),
+                    labels: vec!["yes-turn-2".into()],
+                }],
+            )
+            .unwrap(),
+        "Q2 must still be open and accept user response"
+    );
+    wait_for(|| status(&core) == Some(SessionStatus::Idle), "turn 2 completed").await;
+    let recorded = q2_answer.lock().unwrap().clone().expect("q2 answered");
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].labels, vec!["yes-turn-2"]);
     core.sessions.shutdown().await;
 }
