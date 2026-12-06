@@ -371,6 +371,7 @@ describe("Hermes, Antigravity and Muse sign-ins", () => {
             parentId?: string,
             repo?: string,
             inheritFrom?: string,
+            supportsClaudeBaseUrl?: boolean,
             forceRefresh?: boolean
           ): Promise<unknown>;
         };
@@ -401,6 +402,7 @@ describe("Hermes, Antigravity and Muse sign-ins", () => {
           undefined,
           undefined,
           undefined,
+          false,
           false
         );
         await opened;
@@ -411,6 +413,7 @@ describe("Hermes, Antigravity and Muse sign-ins", () => {
           undefined,
           undefined,
           undefined,
+          false,
           true
         );
         releaseNormal();

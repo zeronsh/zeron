@@ -179,6 +179,7 @@ export class Vault implements VaultRpc {
         verified.value.parentId,
         request.repo,
         caller.kind === "runner" ? request.inheritFrom : undefined,
+        request.supportsClaudeBaseUrl === true,
         request.forceRefresh,
         request.slot
       );
@@ -220,7 +221,8 @@ export class Vault implements VaultRpc {
                 userId,
                 provider,
                 request.deviceId,
-                verified.value.parentId
+                verified.value.parentId,
+                undefined, undefined, request.supportsClaudeBaseUrl === true
               )
             };
           } catch (error) {
