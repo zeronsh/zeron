@@ -6,6 +6,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(result) = zeron_mcp::cli::try_fast_path() {
         return result;
     }
+    // Started from a command an Antigravity agent ran, the engine would lend
+    // that session's (soon dead) Code Assist proxy to every agent it starts.
+    zeron_engine::scrub_inherited_antigravity_env();
     match std::env::args().nth(1).as_deref() {
         Some("--noop-browser") => Ok(()),
         Some("mcp-proxy") => zeron_mcp::proxy::run(),
