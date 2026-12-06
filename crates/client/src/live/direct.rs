@@ -25,7 +25,10 @@ pub(crate) fn start(inner: &Arc<ClientInner>) -> Option<ViewerPeers> {
         inner.config.data_dir.join("direct-peers.json"),
         config,
     ) {
-        Ok(peers) => Some(peers),
+        Ok(peers) => {
+            crate::preview_proxy::start(inner, &peers);
+            Some(peers)
+        }
         Err(error) => {
             tracing::warn!(%error, "direct connections unavailable");
             None

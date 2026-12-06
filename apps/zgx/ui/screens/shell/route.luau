@@ -536,7 +536,7 @@ ui.effect(function()
 	if l.chat then
 		M.open_session(l.chat)
 	elseif l.settings then
-		M.settings(l.settings)
+		M.settings(if l.settings ~= "" then l.settings else nil)
 	end
 end)
 

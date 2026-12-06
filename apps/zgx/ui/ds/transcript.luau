@@ -70,10 +70,17 @@ export type Props = {
 	pictures: ReplyPicture.Pictures?,
 	sent_pictures: ReplyPicture.Pictures?,
 	open_link: ((target: string) -> ())?,
+	open_path: ((target: string) -> ())?,
+	path_menu: ((target: string) -> Markdown.LinkMenu?)?,
+	path_tip: ((target: string) -> any?)?,
+	link_owner: (string | () -> string?)?,
 	chat_of: ((id: string) -> { title: string, mark: Mark.Name?, status: string?, detail: string? }?)?,
 	open_sender: ((chat: string, title: string) -> ())?,
-	link_menu: ((target: string) -> { Markdown.LinkEntry }?)?,
-	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
+	link_menu: ((target: string) -> Markdown.LinkMenu?)?,
+	link_chip: ((target: string, label: string?) -> Markdown.LinkChip?)?,
+	link_code: Markdown.Code?,
+	link_busy: (() -> string)?,
+	link_reply: ((reply: string) -> any?)?,
 	find: TranscriptFind?,
 	on_open_subagent: ((sub: { ref: string, title: string?, status: string? }) -> ())?,
 }
@@ -555,12 +562,37 @@ type View = {
 	pictures: ReplyPicture.Pictures?,
 	shown_pictures: ReplyPicture.Pictures?,
 	open: ((target: string) -> ())?,
-	link_menu: ((target: string) -> { Markdown.LinkEntry }?)?,
+	owner: (string | () -> string?)?,
+	link_menu: ((target: string) -> Markdown.LinkMenu?)?,
+	link_chip: ((target: string, label: string?) -> Markdown.LinkChip?)?,
+	code: Markdown.Code?,
+	busy: (() -> string)?,
+	open_path: ((target: string) -> ())?,
+	path_menu: ((target: string) -> Markdown.LinkMenu?)?,
+	path_tip: ((target: string) -> any?)?,
 	open_subagent: ((sub: any) -> ())?,
 	chat_of: ((id: string) -> { title: string, mark: Mark.Name?, status: string?, detail: string? }?)?,
 	open_chat: ((chat: string, title: string) -> ())?,
 	find: ((key: string) -> any)?,
 }
+
+local function reply_links(props: Props, id: string): any
+	local own = if props.link_reply then props.link_reply(id) else nil
+	if own then
+		return own
+	end
+	return {
+		open = props.open_link,
+		web_owner = props.link_owner,
+		link_menu = props.link_menu,
+		link_chip = props.link_chip,
+		code = props.link_code,
+		busy = props.link_busy,
+		open_path = props.open_path,
+		path_menu = props.path_menu,
+		path_tip = props.path_tip,
+	}
+end
 
 local function thought_of(m: Message, now: () -> Message, draft: State<Draft>?): Activity.Writing
 	return {
@@ -669,6 +701,9 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 			return Activity {
 				key = `{m.id}:{b.id}`,
 				open_subagent = if view then view.open_subagent else nil,
+				open_path = if view then (view.open_path or view.open) else nil,
+				path_menu = if view then view.path_menu else nil,
+				path_tip = if view then view.path_tip else nil,
 				pictures = if view then view.shown_pictures else nil,
 				window = if view
 					then { key = `{m.id}:{b.id}`, view = view.view, offset = view.offset, at_end = view.at_end, row = view.row }
@@ -766,8 +801,14 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 				else nil,
 			pictures = if view then view.pictures else nil,
 			open = if view then view.open else nil,
+			owner = if view then view.owner else nil,
 			link_menu = if view then view.link_menu else nil,
 			link_chip = if view then view.link_chip else nil,
+			code = if view then view.code else nil,
+			settled = function(): boolean
+				return now().streaming ~= true
+			end,
+			busy = if view then view.busy else nil,
 			find = if view and view.find then view.find(`{m.id}:{b.id}`) else nil,
 			group = `reply:{m.id}`,
 		}
@@ -1050,6 +1091,9 @@ local function reply(
 			Activity {
 				key = m.id,
 				open_subagent = if view then view.open_subagent else nil,
+				open_path = if view then (view.open_path or view.open) else nil,
+				path_menu = if view then view.path_menu else nil,
+				path_tip = if view then view.path_tip else nil,
 				pictures = if view then view.shown_pictures else nil,
 				thought = thought_of(m, now, draft),
 				tools = function()
@@ -1070,8 +1114,14 @@ local function reply(
 			veil_seed = ui.now() - opened_at < 300,
 			pictures = if view then view.pictures else nil,
 			open = if view then view.open else nil,
+			owner = if view then view.owner else nil,
 			link_menu = if view then view.link_menu else nil,
 			link_chip = if view then view.link_chip else nil,
+			code = if view then view.code else nil,
+			settled = function(): boolean
+				return row:get().streaming ~= true
+			end,
+			busy = if view then view.busy else nil,
 			find = if view and view.find then view.find(`{m.id}:r`) else nil,
 			group = `reply:{m.id}`,
 			track = track(m.id),
@@ -2079,6 +2129,7 @@ local function Transcript(props: Props): Node
 		ui.on_cleanup(function()
 			runways[m.id] = nil
 		end)
+		local own = if m.role == "user" or m.role == "switch" or m.role == "wake" then nil else reply_links(props, m.id)
 		return ui.row {
 			ref = outer,
 			on_wheel = wheeled,
@@ -2147,14 +2198,16 @@ local function Transcript(props: Props): Node
 								return state:get()
 							end,
 							open = props.open_link,
+							owner = props.link_owner,
 							link_menu = props.link_menu,
+							link_chip = props.link_chip,
 							pictures = props.sent_pictures,
 							find = if find_for then find_for(`{m.id}:u`) else nil,
 						},
 						strip(m, state, hovered),
 						waiting_line(state, props.on_retry, props.turn_state),
 					}
-					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, find = find_for }),
+					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = own.open, owner = own.web_owner, link_menu = own.link_menu, link_chip = own.link_chip, code = own.code, busy = own.busy, open_path = own.open_path, path_menu = own.path_menu, path_tip = own.path_tip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, find = find_for }),
 			},
 		}
 	end

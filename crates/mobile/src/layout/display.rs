@@ -136,6 +136,131 @@ pub struct BoxPrim {
     pub start: Option<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum LinkKind {
+    Web { url: String },
+    Chat { id: String, workspace: Option<String> },
+    File { path: String, line: Option<u32>, end_line: Option<u32>, outside: bool },
+    Localhost { port: u16, url: String },
+    ImagePreview { reference: String },
+    Unknown,
+}
+
+pub(crate) fn link_kind(target: &str) -> LinkKind {
+    if let Some(rest) = target.strip_prefix("zeron-preview://image?ref=")
+        && let Some(reference) = percent_decode(rest)
+    {
+        return LinkKind::ImagePreview { reference };
+    }
+    if let Some(v) = target.strip_prefix("zeron-chat://open?").and_then(query_id)
+        && let Some((id, workspace)) = zeron_proto::links::chat::chat_id_of(&format!("zeron-chat:{v}"))
+    {
+        return LinkKind::Chat { id, workspace };
+    }
+    let target = target.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+    let mut stripped = target;
+    while let Some(rest) = stripped.strip_prefix("./") {
+        stripped = rest;
+    }
+    let ctx = zeron_proto::links::ParseContext {
+        root: None,
+        base_dir: None,
+        doc: zeron_proto::links::Doc::Chat,
+        source: zeron_proto::links::Source::Href,
+    };
+    let Some(link) = zeron_proto::links::parse(stripped, &ctx) else {
+        return outside_file(stripped);
+    };
+    if stripped.len() != target.len() && link.kind != zeron_proto::links::LinkKind::Path {
+        return LinkKind::Unknown;
+    }
+    use zeron_proto::links::LinkKind as K;
+    match link.kind {
+        K::Web => match zeron_proto::links::web::loopback_port(&link.raw) {
+            Some(port) => LinkKind::Localhost { port, url: link.raw },
+            None => LinkKind::Web { url: link.raw },
+        },
+        K::Chat { id, workspace } => LinkKind::Chat { id, workspace },
+        K::Path | K::EditorFile => {
+            let outside = link.absolute.is_some() && link.relative.is_none();
+            LinkKind::File {
+                path: link.absolute.or(link.relative).unwrap_or(link.written),
+                line: link.line,
+                end_line: link.end_line,
+                outside,
+            }
+        }
+        K::ZeronRoute | K::Unknown => LinkKind::Unknown,
+    }
+}
+
+#[uniffi::export]
+pub fn classify_link(target: String) -> LinkKind {
+    link_kind(&target)
+}
+
+fn outside_file(target: &str) -> LinkKind {
+    if !target.starts_with("~/") && !target.starts_with("../") {
+        return LinkKind::Unknown;
+    }
+    use zeron_proto::links::position::Split;
+    let (path, pos) = match zeron_proto::links::position::split(target) {
+        Split::Invalid => return LinkKind::Unknown,
+        Split::Plain(path) => (path, None),
+        Split::At(path, pos) => (path, Some(pos)),
+    };
+    let owned = if path.contains('%') {
+        let Some(decoded) = percent_decode(&path) else { return LinkKind::Unknown };
+        decoded
+    } else {
+        path.to_string()
+    };
+    let path = owned.trim_end_matches('/');
+    if path.is_empty()
+        || path.contains('\\')
+        || path.contains('?')
+        || path.chars().any(char::is_control)
+        || path.contains('…')
+        || path.split('/').any(|seg| seg == "...")
+    {
+        return LinkKind::Unknown;
+    }
+    match pos {
+        None => LinkKind::File { path: path.to_string(), line: None, end_line: None, outside: true },
+        Some(pos) => LinkKind::File { path: path.to_string(), line: Some(pos.line), end_line: pos.end_line, outside: true },
+    }
+}
+
+fn query_id(query: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some(v) = pair.strip_prefix("id=")
+            && !v.is_empty()
+        {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+fn percent_decode(raw: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if i + 3 > b.len() || !b[i + 1].is_ascii_hexdigit() || !b[i + 2].is_ascii_hexdigit() {
+                return None;
+            }
+            out.push(u8::from_str_radix(&raw[i + 1..i + 3], 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct LinkHit {
     pub x: f32,
@@ -143,6 +268,7 @@ pub struct LinkHit {
     pub w: f32,
     pub h: f32,
     pub url: String,
+    pub kind: LinkKind,
     pub scroller: Option<u32>,
 }
 
@@ -342,5 +468,140 @@ impl DisplayBuilder {
 
     pub fn end_scroller(&mut self) {
         self.scroller = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_kind_web() {
+        assert_eq!(
+            link_kind("https://example.com/a?x=1"),
+            LinkKind::Web { url: "https://example.com/a?x=1".into() }
+        );
+        assert_eq!(link_kind("mailto:a@b.c"), LinkKind::Web { url: "mailto:a@b.c".into() });
+    }
+
+    #[test]
+    fn classify_link_is_link_kind() {
+        assert_eq!(
+            classify_link("http://localhost:3000".into()),
+            LinkKind::Localhost { port: 3000, url: "http://localhost:3000".into() }
+        );
+        assert_eq!(
+            classify_link("http://mac.proj.localhost:49152/a?b=1".into()),
+            LinkKind::Localhost { port: 49152, url: "http://mac.proj.localhost:49152/a?b=1".into() }
+        );
+        assert_eq!(
+            classify_link("https://example.com/".into()),
+            LinkKind::Web { url: "https://example.com/".into() }
+        );
+        assert_eq!(classify_link("slack://x".into()), LinkKind::Unknown);
+    }
+
+    #[test]
+    fn link_kind_localhost() {
+        assert_eq!(
+            link_kind("http://localhost:3000"),
+            LinkKind::Localhost { port: 3000, url: "http://localhost:3000".into() }
+        );
+        assert_eq!(
+            link_kind("http://127.0.0.1:8080/x"),
+            LinkKind::Localhost { port: 8080, url: "http://127.0.0.1:8080/x".into() }
+        );
+        assert_eq!(
+            link_kind("http://[::1]:3000"),
+            LinkKind::Localhost { port: 3000, url: "http://[::1]:3000".into() }
+        );
+    }
+
+    #[test]
+    fn link_kind_chat() {
+        assert_eq!(
+            link_kind("zeron-chat:abc-123"),
+            LinkKind::Chat { id: "abc-123".into(), workspace: None }
+        );
+        assert_eq!(
+            link_kind("zeron://open/chat/abc?workspace=ws%201"),
+            LinkKind::Chat { id: "abc".into(), workspace: Some("ws 1".into()) }
+        );
+        assert_eq!(
+            link_kind("zeron-chat://open?id=abc-123"),
+            LinkKind::Chat { id: "abc-123".into(), workspace: None }
+        );
+    }
+
+    #[test]
+    fn link_kind_file() {
+        assert_eq!(
+            link_kind("zeron-file:src/a.rs"),
+            LinkKind::File { path: "src/a.rs".into(), line: None, end_line: None, outside: false }
+        );
+        assert_eq!(
+            link_kind("src/a.rs:12"),
+            LinkKind::File { path: "src/a.rs".into(), line: Some(12), end_line: None, outside: false }
+        );
+        assert_eq!(
+            link_kind("/tmp/x.log"),
+            LinkKind::File { path: "/tmp/x.log".into(), line: None, end_line: None, outside: true }
+        );
+        assert_eq!(
+            link_kind("sandbox:/Users/me/x/a.rs#L3"),
+            LinkKind::File { path: "/Users/me/x/a.rs".into(), line: Some(3), end_line: None, outside: true }
+        );
+        assert_eq!(
+            link_kind("file:///tmp/x.rs:12-20"),
+            LinkKind::File { path: "/tmp/x.rs".into(), line: Some(12), end_line: Some(20), outside: true }
+        );
+        assert_eq!(
+            link_kind("./src/a.rs:12"),
+            LinkKind::File { path: "src/a.rs".into(), line: Some(12), end_line: None, outside: false }
+        );
+        assert_eq!(
+            link_kind("././b.rs"),
+            LinkKind::File { path: "b.rs".into(), line: None, end_line: None, outside: false }
+        );
+        assert_eq!(
+            link_kind("~/notes.md#L4"),
+            LinkKind::File { path: "~/notes.md".into(), line: Some(4), end_line: None, outside: true }
+        );
+        assert_eq!(
+            link_kind("../b/c.rs:12-20"),
+            LinkKind::File { path: "../b/c.rs".into(), line: Some(12), end_line: Some(20), outside: true }
+        );
+        assert_eq!(
+            link_kind("../a%20b.rs"),
+            LinkKind::File { path: "../a b.rs".into(), line: None, end_line: None, outside: true }
+        );
+        assert_eq!(link_kind("../a%zz.rs"), LinkKind::Unknown);
+        assert_eq!(link_kind("../a\\b.rs"), LinkKind::Unknown);
+        assert_eq!(link_kind("../a?x.rs"), LinkKind::Unknown);
+        assert_eq!(link_kind("~/x/…/b.rs"), LinkKind::Unknown);
+    }
+
+    #[test]
+    fn link_kind_image_preview() {
+        assert_eq!(
+            link_kind("zeron-preview://image?ref=%2Ftmp%2Fuploads%2Fab12-Image_1.png"),
+            LinkKind::ImagePreview { reference: "/tmp/uploads/ab12-Image_1.png".into() }
+        );
+    }
+
+    #[test]
+    fn link_kind_unknown() {
+        for t in [
+            "zeron://settings/general",
+            "slack://x",
+            "vscode://file",
+            "https://user:pass@example.com",
+            "zeron-preview://image?ref=%zz",
+        ] {
+            assert_eq!(link_kind(t), LinkKind::Unknown, "{t}");
+        }
+        assert!(matches!(link_kind("vscode://file/tmp/a.rs:3"), LinkKind::File { .. }));
+        assert_eq!(link_kind("./zeron-chat:abc"), LinkKind::Unknown);
+        assert_eq!(link_kind("./https://x.com"), LinkKind::Unknown);
     }
 }

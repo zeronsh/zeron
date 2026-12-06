@@ -525,6 +525,14 @@ struct HostService {
     chunks: Mutex<std::collections::BTreeMap<(String, u64), String>>,
     committed: Mutex<Vec<(String, String, Vec<u8>)>>,
     spaces: Mutex<Vec<String>>,
+    file_calls: Mutex<Vec<(String, serde_json::Value)>>,
+    changing_calls: std::sync::atomic::AtomicUsize,
+}
+
+fn host_picture() -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend((0..zeron_proto::HOST_FILE_CHUNK_BYTES as u32 + 1_000).map(|i| (i * 13 % 251) as u8));
+    bytes
 }
 
 const HOST_IMAGE: &str = "/Users/dev/.zeron/uploads/host.png";
@@ -611,6 +619,69 @@ impl zeron_rpc::RpcService for HostService {
                     futures::stream::pending(),
                 );
                 return Ok(RpcReply::Stream(Box::pin(stream)));
+            }
+            m::READ_WORKSPACE_FILE | m::READ_HOST_FILE => {
+                use zeron_rpc::{RpcError, capability_errors as codes};
+                self.file_calls.lock().unwrap().push((method.to_owned(), params.clone()));
+                let path = params["path"].as_str().unwrap_or_default();
+                let text = |text: &str| {
+                    json!({ "checkoutId": "", "path": path, "text": text, "size": text.len(),
+                        "encoding": "utf8", "lineEnding": "lf", "truncated": false,
+                        "readOnlyReason": (method == m::READ_HOST_FILE).then_some("outsideWorkspace") })
+                };
+                match (method, path) {
+                    (m::READ_WORKSPACE_FILE, "src/main.rs") => text("fn main() {}\n"),
+                    (m::READ_WORKSPACE_FILE, "big.bin") => json!({
+                        "checkoutId": "", "path": path, "size": 20_000_000, "encoding": "unsupported",
+                        "readOnlyReason": "tooLarge", "truncated": true }),
+                    (m::READ_WORKSPACE_FILE, "src") => json!({
+                        "checkoutId": "", "path": path, "size": 0, "encoding": "unsupported",
+                        "readOnlyReason": "notRegularFile", "truncated": false }),
+                    (m::READ_WORKSPACE_FILE, "link.md") => json!({
+                        "checkoutId": "", "path": path, "size": 0, "encoding": "unsupported",
+                        "readOnlyReason": "symlink", "truncated": false }),
+                    (m::READ_WORKSPACE_FILE, "linked/x.md") => {
+                        return Err(RpcError::Failed("path traverses a symlink".into()));
+                    }
+                    (m::READ_WORKSPACE_FILE, _) => return Err(RpcError::Failed("file not found".into())),
+                    (_, "/Users/dev/live/link.md" | "/Users/dev/live/linked/x.md") => text("target\n"),
+                    (_, "/etc/hosts") => text("127.0.0.1 localhost\n"),
+                    (_, "/huge") => return Err(RpcError::Capability(codes::HOST_FILE_TOO_LARGE.into())),
+                    (_, "/secret") => return Err(RpcError::Capability(codes::HOST_FILE_BLOCKED.into())),
+                    (_, "//share/x") => return Err(RpcError::Capability(codes::HOST_FILE_NETWORK_PATH.into())),
+                    (_, _) => return Err(RpcError::Capability(codes::HOST_FILE_NOT_FOUND.into())),
+                }
+            }
+            m::READ_HOST_FILE_CHUNK => {
+                use zeron_rpc::{RpcError, capability_errors as codes};
+                self.file_calls.lock().unwrap().push((method.to_owned(), params.clone()));
+                let path = params["path"].as_str().unwrap_or_default();
+                let offset = params["offset"].as_u64().unwrap_or(0) as usize;
+                let changing = path == "/Users/dev/live/changing.bin";
+                let bytes = match path {
+                    "/Users/dev/live/src/pic.png" | "/Users/dev/live/changing.bin" => host_picture(),
+                    "/etc/hosts" => b"127.0.0.1 localhost\n".to_vec(),
+                    "/huge" => return Err(RpcError::Capability(codes::HOST_FILE_TOO_LARGE.into())),
+                    "/secret" => return Err(RpcError::Capability(codes::HOST_FILE_BLOCKED.into())),
+                    "//share/x" => return Err(RpcError::Capability(codes::HOST_FILE_NETWORK_PATH.into())),
+                    "/Users/dev/live/src" => {
+                        return Err(RpcError::Capability(codes::HOST_FILE_NOT_A_FILE.into()));
+                    }
+                    "/old" => return Err(RpcError::UnknownMethod(method.to_owned())),
+                    _ => return Err(RpcError::Capability(codes::HOST_FILE_NOT_FOUND.into())),
+                };
+                let revision = if changing {
+                    let call = self.changing_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if call < 2 { format!("r{call}") } else { "stable".into() }
+                } else {
+                    "r".into()
+                };
+                let start = offset.min(bytes.len());
+                let end = (start + zeron_proto::HOST_FILE_CHUNK_BYTES).min(bytes.len());
+                let name = path.rsplit('/').next().unwrap_or_default();
+                json!({ "name": name, "mimeType": if name.ends_with(".png") { "image/png" } else { "text/plain" },
+                        "data": b64(&bytes[start..end]), "size": bytes.len(), "revision": revision,
+                        "nextOffset": end, "done": end == bytes.len() })
             }
             other => return Err(zeron_rpc::RpcError::UnknownMethod(other.to_owned())),
         };
@@ -1206,4 +1277,137 @@ async fn stalled_wakes_yield_delivery_capacity_to_later_chats() {
         "yielding must preserve the stalled obligation"
     );
     client.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_rpcs_ride_the_device_relay() {
+    use zeron_client::FileError;
+    let edge = MockEdge::start().await;
+    let _host = HostRegistry::start(&edge).await;
+    let service = Arc::new(HostService::default());
+    let _relay = zeron_rpc::HostRelay::spawn(
+        zeron_rpc::HostRelayConfig::new(
+            edge.edge_url(),
+            HOST,
+            Arc::new(zeron_rpc::StaticToken("t".into())),
+        ),
+        service.clone(),
+        Arc::new(|_| true),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let client = phone(&edge, dir.path());
+    let start = Instant::now();
+    while !(edge.relay_host_connected(HOST)
+        && client.workspace().device(HOST).is_some_and(|d| d.online))
+    {
+        assert!(start.elapsed() < Duration::from_secs(10), "host never reachable");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let read = |path: &'static str, outside: bool| {
+        let client = client.clone();
+        zeron_client::runtime::run(async move {
+            Ok(client.read_file(CHAT, path, outside).await)
+        })
+    };
+
+    let main = read("src/main.rs", false).await.unwrap().unwrap();
+    assert_eq!(main.text.as_deref(), Some("fn main() {}\n"));
+    let same = read("/Users/dev/live/src/main.rs", true).await.unwrap().unwrap();
+    assert_eq!(same, main);
+    let hosts = read("/etc/hosts", true).await.unwrap().unwrap();
+    assert_eq!(hosts.text.as_deref(), Some("127.0.0.1 localhost\n"));
+
+    let calls = service.file_calls.lock().unwrap().clone();
+    let routed: Vec<(&str, &str)> = calls
+        .iter()
+        .map(|(method, params)| (method.as_str(), params["path"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        routed,
+        [
+            ("ReadWorkspaceFile", "src/main.rs"),
+            ("ReadWorkspaceFile", "src/main.rs"),
+            ("ReadHostFile", "/etc/hosts"),
+        ]
+    );
+    assert_eq!(calls[0].1["chatId"], CHAT, "a workspace read names the chat, not a root");
+    assert!(calls[0].1.get("spaceId").is_none_or(|v| v.is_null()));
+
+    assert_eq!(read("/huge", true).await.unwrap(), Err(FileError::TooLarge));
+    assert_eq!(read("/secret", true).await.unwrap(), Err(FileError::Blocked));
+    assert_eq!(read("//share/x", true).await.unwrap(), Err(FileError::NetworkPath));
+    assert_eq!(read("/nope", true).await.unwrap(), Err(FileError::NotFound));
+    assert_eq!(read("missing.rs", false).await.unwrap(), Err(FileError::NotFound));
+    assert_eq!(read("big.bin", false).await.unwrap(), Err(FileError::TooLarge));
+    assert_eq!(read("src", false).await.unwrap(), Err(FileError::NotAFile));
+
+    service.file_calls.lock().unwrap().clear();
+    for path in ["link.md", "linked/x.md"] {
+        let linked = read(path, false).await.unwrap().unwrap();
+        assert_eq!(linked.text.as_deref(), Some("target\n"), "{path}");
+    }
+    let calls = service.file_calls.lock().unwrap().clone();
+    let routed: Vec<(&str, &str)> = calls
+        .iter()
+        .map(|(method, params)| (method.as_str(), params["path"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        routed,
+        [
+            ("ReadWorkspaceFile", "link.md"),
+            ("ReadHostFile", "/Users/dev/live/link.md"),
+            ("ReadWorkspaceFile", "linked/x.md"),
+            ("ReadHostFile", "/Users/dev/live/linked/x.md"),
+        ]
+    );
+
+    service.file_calls.lock().unwrap().clear();
+    let bytes = |path: &'static str, outside: bool| {
+        let client = client.clone();
+        zeron_client::runtime::run(async move {
+            Ok(client.read_file_bytes(CHAT, path, outside).await)
+        })
+    };
+    let picture = bytes("src/pic.png", false).await.unwrap().unwrap();
+    assert_eq!(picture.bytes, host_picture());
+    assert_eq!(picture.size, host_picture().len() as u64);
+    assert_eq!((picture.name.as_str(), picture.mime.as_str()), ("pic.png", "image/png"));
+    assert!(picture.is_image());
+    let routed: Vec<(String, u64)> = service
+        .file_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(method, params)| {
+            assert_eq!(method, "ReadHostFileChunk");
+            (params["path"].as_str().unwrap().to_owned(), params["offset"].as_u64().unwrap())
+        })
+        .collect();
+    assert_eq!(
+        routed,
+        [
+            ("/Users/dev/live/src/pic.png".to_owned(), 0),
+            ("/Users/dev/live/src/pic.png".to_owned(), zeron_proto::HOST_FILE_CHUNK_BYTES as u64),
+        ]
+    );
+    let hosts = bytes("/etc/hosts", true).await.unwrap().unwrap();
+    assert_eq!(hosts.bytes, b"127.0.0.1 localhost\n");
+    assert!(!hosts.is_image());
+    let changing = bytes("/Users/dev/live/changing.bin", true).await.unwrap().unwrap();
+    assert_eq!(changing.bytes, host_picture());
+    assert_eq!(service.changing_calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert_eq!(bytes("/huge", true).await.unwrap(), Err(FileError::TooLarge));
+    assert_eq!(bytes("/secret", true).await.unwrap(), Err(FileError::Blocked));
+    assert_eq!(bytes("//share/x", true).await.unwrap(), Err(FileError::NetworkPath));
+    assert_eq!(bytes("/nope", true).await.unwrap(), Err(FileError::NotFound));
+    assert_eq!(bytes("src", false).await.unwrap(), Err(FileError::NotAFile));
+    assert_eq!(bytes("/old", true).await.unwrap(), Err(FileError::Unsupported));
+    assert!(matches!(bytes("../x", false).await.unwrap(), Err(FileError::NotFound)));
+
+    let c = client.clone();
+    let paths = vec!["src/main.rs".to_owned()];
+    let listed = zeron_client::runtime::run(async move { Ok(c.paths_metadata(CHAT, &paths).await) })
+        .await
+        .unwrap();
+    assert_eq!(listed, Err(FileError::Unsupported));
 }

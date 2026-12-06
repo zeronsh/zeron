@@ -1,5 +1,9 @@
 mod cloud;
 pub(crate) mod companions;
+mod files;
+pub use files::*;
+mod links;
+pub use links::*;
 mod providers;
 pub use providers::UsageWindowInfo;
 mod session;
@@ -481,6 +485,21 @@ impl CoreClient {
 
     pub fn warm_direct(&self, chat_id: String) {
         self.client.warm_direct(&chat_id);
+    }
+
+    pub fn preview_target(
+        &self,
+        chat_id: String,
+        url: String,
+    ) -> Result<PreviewTarget, PreviewError> {
+        self.client
+            .preview_target(&chat_id, &url)
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    pub fn preview_network_failures(&self) -> u64 {
+        self.client.preview_network_failures()
     }
 
     pub fn on_foreground(&self) {

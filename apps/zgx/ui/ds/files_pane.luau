@@ -31,6 +31,10 @@ end
 local M = {}
 M.keys = KEYS
 
+function M.narrow(room: number, width: number?): boolean
+	return room > 0 and room < (width or num("zeron.files.tree", 288)) + FILE_LEAST
+end
+
 local made = ui.component(function(props: Props): Node
 	local shown = props.shown
 	local tree_w = props.width or num("zeron.files.tree", 288)
@@ -46,8 +50,7 @@ local made = ui.component(function(props: Props): Node
 		return if type(doc) == "function" then doc() else doc:get()
 	end
 	local function narrow(): boolean
-		local w = room:get()
-		return w > 0 and w < tree_w + FILE_LEAST
+		return M.narrow(room:get(), tree_w)
 	end
 	local over = props.over or ui.use_state(false)
 	local function overlaying(): boolean

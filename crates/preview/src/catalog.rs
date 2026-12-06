@@ -232,6 +232,9 @@ impl Catalog {
         self.publish(&state);
         Ok(())
     }
+    pub fn remote_known(&self, device: &str) -> bool {
+        self.0.state.lock().unwrap().remote.contains_key(device)
+    }
     pub fn remove_remote(&self, device: &str) {
         let mut state = self.0.state.lock().unwrap();
         state.remote.remove(device);

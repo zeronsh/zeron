@@ -1797,16 +1797,50 @@ ui.command {
 	end,
 }
 local panel_stub: any = (require :: any)("@app/screens/panel")
-panel_stub.open_file = function(session: any, path: string)
-	note(`open_file:{if type(session) == "table" then session.id else session}:{path}`)
+local function at_word(at: any): string
+	return if type(at) == "table" and at.line then `@{at.line}` else ""
 end
+panel_stub.open_file = function(session: any, path: string, _project: any, at: any)
+	note(`open_file:{if type(session) == "table" then session.id else session}:{path}{at_word(at)}`)
+end
+panel_stub.open_host_file = function(owner: string, absolute: string, device: string?, at: any)
+	note(`open_host_file:{owner}:{absolute}:{device or ""}{at_word(at)}`)
+end
+panel_stub.reveal_dir = nil
+ui.command {
+	id = "panel_reveals_dirs",
+	title = "A panel that shows a folder in its Files pane",
+	run = function()
+		panel_stub.reveal_dir = function(owner: any, path: string, _project: any)
+			note(`reveal_dir:{if type(owner) == "table" then owner.id else owner}:{path}`)
+		end
+	end,
+}
+panel_stub.find_in_files = nil
+ui.command {
+	id = "panel_finds_files",
+	title = "A panel that finds a name in its Files pane",
+	run = function()
+		panel_stub.find_in_files = function(owner: any, query: string, _project: any)
+			note(`find_in_files:{if type(owner) == "table" then owner.id else owner}:{query}`)
+		end
+	end,
+}
+ui.command {
+	id = "no_host_panel",
+	title = "A panel without the read-only file tab",
+	run = function()
+		panel_stub.open_host_file = nil
+	end,
+}
 ui.command {
 	id = "set_opener",
 	title = "Take web links",
 	run = function()
 		local Links = require("@ds/links")
-		Links.opener = function(url: string): boolean
+		Links.opener = function(url: string, owner: string?): boolean
 			note(`opener:{url}`)
+			note(`opener_for:{owner or "-"}:{url}`)
 			return true
 		end
 	end,
@@ -1817,15 +1851,16 @@ ui.command {
 	title = "Links as the shell sets them",
 	run = function()
 		local Links = require("@ds/links")
-		Links.panel = function(url: string): boolean
+		Links.panel = function(url: string, owner: string?): boolean
 			note(`panel:{url}`)
+			note(`panel_for:{owner or "-"}:{url}`)
 			return true
 		end
 		Links.in_app = function(): boolean
 			return open_links:peek() == "zeron"
 		end
-		Links.opener = function(url: string): boolean
-			return open_links:peek() == "zeron" and (Links.panel :: any)(url)
+		Links.opener = function(url: string, owner: string?): boolean
+			return open_links:peek() == "zeron" and (Links.panel :: any)(url, owner)
 		end
 	end,
 }
@@ -1837,6 +1872,658 @@ files_stub.reveal = function(target: any, path: string): any
 	note(`reveal:{target.chat}:{target.root}:{path}`)
 	return settled(nil)
 end
+local links_api = (require :: any)("@app/screens/chat/links/api")
+local RESOLVED: { [string]: any } = {
+	["./a.rs"] = { kind = "workspace_file", path = "src/a.rs", how = "literal" },
+	["../b/c.rs:7"] = { kind = "outside_file", path = "/work/b/c.rs", line = 7 },
+	["~/notes.md"] = { kind = "outside_file", path = "/Users/me/notes.md" },
+	["sandbox:/Users/me/x/a.rs#L3"] = { kind = "outside_file", path = "/Users/me/x/a.rs", line = 3 },
+	["/work/atlas/src/main.rs:40:5-9"] = { kind = "workspace_file", path = "src/main.rs", line = 40, column = 5, end_line = 9 },
+	["src/nope.rs"] = { kind = "missing" },
+	["src/"] = { kind = "workspace_dir", path = "src" },
+	["b.rs"] = { kind = "workspace_file", path = "crates/b/src/b.rs", how = "search" },
+	["src/chat.rs:3"] = { kind = "workspace_file", path = "apps/zgx/src/chat.rs", line = 3, how = "agent_dir" },
+	["apps/zgx/src/x.rs"] = { kind = "workspace_file", path = "src/x.rs", how = "stripped" },
+	["lane_tab.luau"] = {
+		kind = "ambiguous",
+		candidates = { { path = "ui/screens/chat/lane_tab.luau", outside = false }, { path = "ui/templates/lane_tab.luau", outside = false } },
+	},
+	["util"] = {
+		kind = "ambiguous",
+		candidates = {
+			{ path = "ui/util", outside = false, dir = true },
+			{ path = "/work/other/util", outside = true, dir = true },
+			{ path = "tools/util.rs", outside = false },
+		},
+	},
+	["zeron-chat:%73%31"] = { kind = "chat", chat = { id = "s1" } },
+	["zeron://settings/providers"] = { kind = "web", url = "zeron://settings/providers" },
+	["vscode://file/work/atlas/src/parse.rs:12"] = { kind = "workspace_file", path = "src/parse.rs", line = 12, how = "literal" },
+	["cursor://file/Users/me/x/a.rs:3"] = { kind = "outside_file", path = "/Users/me/x/a.rs", line = 3 },
+	["src/parse.rs:12"] = { kind = "workspace_file", path = "src/parse.rs", line = 12, how = "literal" },
+	["file:///work/atlas/src/lexer.rs"] = { kind = "workspace_file", path = "src/lexer.rs", how = "literal" },
+	["docs/notes.md"] = { kind = "workspace_file", path = "docs/notes.md", how = "literal" },
+}
+local CODE_RESOLVED: { [string]: any } = {
+	["src/parse.rs:12"] = { kind = "workspace_file", path = "src/parse.rs", line = 12, how = "literal" },
+	["Cargo.toml"] = { kind = "missing" },
+	["zeron://open/chat/s1?workspace=abc"] = { kind = "chat", chat = { id = "s1", workspace = "abc" } },
+}
+local function by_the_old_rules(text: string, root: string?): any
+	if string.match(text, "^https?://") then
+		return { kind = "web", url = text }
+	end
+	local r = (require :: any)("@app/screens/chat/file_links").resolve(text, root)
+	if not r then
+		return { kind = "not_link" }
+	end
+	return {
+		kind = if r.outside then "outside_file" else "workspace_file",
+		path = r.path,
+		line = r.line,
+		column = r.column,
+		end_line = r.end_line,
+		how = "literal",
+	}
+end
+local resolve_ctx = ui.state("resolve_ctx", "")
+local resolve_cmds = ui.state("resolve_cmds", "")
+local index_building = ui.state("index_building", false)
+local function by_the_state(text: string, ctx: any): any
+	if text == "src/chat.rs:9" then
+		for _, cmd in ctx.agent_cmds or {} do
+			if string.find(cmd, "cd apps/zgx", 1, true) then
+				return { kind = "workspace_file", path = "apps/zgx/src/chat.rs", line = 9, how = "agent_dir" }
+			end
+		end
+		return { kind = "missing" }
+	elseif text == "src/idx.rs" then
+		if index_building:peek() then
+			return { kind = "missing", pending = true }
+		end
+		return { kind = "workspace_file", path = "src/idx.rs", how = "search" }
+	end
+	return nil
+end
+local links_hold = ui.state("links_hold", false)
+local links_offline = ui.state("links_offline", false)
+local held: { () -> () } = {}
+links_api.resolve = function(ctx: any, candidates: { any }): any
+	resolve_ctx:set(`{ctx.owner}|{ctx.device or "-"}|{ctx.root or "-"}|{ctx.base_dir or "-"}|{ctx.doc}`)
+	resolve_cmds:set(table.concat(ctx.agent_cmds or {}, "|"))
+	local answers: { [string]: any } = {}
+	note(`resolve_call:{#candidates}`)
+	for _, c in candidates do
+		note(`resolve:{c.text}`)
+		note(`source:{c.source}:{c.text}`)
+		local found = by_the_state(c.text, ctx)
+			or (if c.source == "code"
+				then CODE_RESOLVED[c.text] or RESOLVED[c.text] or { kind = "not_link" }
+				else RESOLVED[c.text] or by_the_old_rules(c.text, ctx.root))
+		if ctx.device ~= nil and found.kind == "outside_file" then
+			found = table.clone(found)
+			found.kind = "remote_outside"
+		end
+		answers[c.id] = found
+	end
+	if links_offline:peek() then
+		return {
+			after = function(_: any, _ok: any, err: (any) -> ())
+				err({ message = "offline" })
+			end,
+		}
+	end
+	if links_hold:peek() then
+		return {
+			after = function(_: any, ok: (any) -> ())
+				table.insert(held, function()
+					ok(answers)
+				end)
+			end,
+		}
+	end
+	return settled(answers)
+end
+ui.command {
+	id = "tip_for_tools",
+	title = "Tool rows' tooltips are the owner's",
+	run = function()
+		local open = (require :: any)("@app/screens/chat/links/open")
+		open.tip = function(target: string, ctx: any): string?
+			note(`tip:{ctx.owner}:{target}`)
+			return `Here: {target}`
+		end
+	end,
+}
+ui.command {
+	id = "tip_promised",
+	title = "Tool rows' tooltips come after a lookup",
+	run = function()
+		local open = (require :: any)("@app/screens/chat/links/open")
+		open.tip = function(target: string, ctx: any): any
+			note(`tip:{ctx.owner}:{target}`)
+			return settled(`Later: {target}`)
+		end
+	end,
+}
+local tips_held: { () -> () } = {}
+ui.command {
+	id = "tip_held",
+	title = "Tool rows' tooltips wait for the host",
+	run = function()
+		local open = (require :: any)("@app/screens/chat/links/open")
+		open.tip = function(target: string, ctx: any): any
+			note(`tip:{ctx.owner}:{target}`)
+			return {
+				after = function(_: any, ok: (any) -> ())
+					table.insert(tips_held, function()
+						ok(`Held: {target}`)
+					end)
+				end,
+			}
+		end
+	end,
+}
+ui.command {
+	id = "tip_release",
+	title = "Let the held tooltips through",
+	run = function()
+		local now = tips_held
+		tips_held = {}
+		for i = #now, 1, -1 do
+			now[i]()
+		end
+	end,
+}
+ui.command {
+	id = "links_release",
+	title = "Let the held link answers through",
+	run = function()
+		links_hold:set(false)
+		local now = held
+		held = {}
+		for _, answer in now do
+			answer()
+		end
+	end,
+}
+local READ: { [string]: any } = {
+	["src/parse.rs"] = { text = "fn parse() {}\n", encoding = "utf8", line_ending = "lf" },
+	["docs/crlf.txt"] = { text = "one\ntwo\n", encoding = "utf8", line_ending = "crlf" },
+	["docs/bom.txt"] = { text = "héllo\n", encoding = "utf8Bom", line_ending = "lf" },
+	["assets/logo.png"] = { encoding = "binary", size = 4096 },
+	["docs/latin.txt"] = { encoding = "unsupported", readonly = "unsupportedEncoding", size = 12 },
+	["docs/big.txt"] = { truncated = true, readonly = "tooLarge", encoding = "unsupported", size = 9000000 },
+	["/var/log/build.log"] = { text = "build ok\n", encoding = "utf8", line_ending = "lf" },
+	["/var/log/blob.bin"] = { encoding = "binary", size = 64 },
+	["docs/huge.dat"] = { truncated = true, readonly = "tooLarge", encoding = "unsupported", size = 20000000 },
+}
+local BYTES: { [string]: string } = {
+	["assets/logo.png"] = "AFBLAwQNChoKw6kAAQ==",
+	["/var/log/blob.bin"] = "AAECA38ADQrigqwA",
+	["docs/big.txt"] = "eHh4eA==",
+}
+local bytes_old = ui.state("bytes_old", false)
+local read_offline = ui.state("read_offline", false)
+local function read_answer(called: string, device: string?, path: string, whole: boolean): any
+	note(`{called}:{device or "here"}:{path}`)
+	if read_offline:peek() then
+		return { after = function(_: any, _ok: any, err: (any) -> ()) err({ message = "offline" }) end }
+	end
+	local f = READ[path]
+	if not f or (whole and string.sub(path, 1, 1) ~= "/") then
+		return { after = function(_: any, _ok: any, err: (any) -> ()) err({ message = if whole then "not_found" else "file not found" }) end }
+	end
+	local file = table.clone(f)
+	file.path = path
+	file.here = device == nil
+	file.absolute = if whole then path else nil
+	return settled(file)
+end
+files_stub.read = function(target: any, path: string): any
+	return read_answer("read", target.device, path, false)
+end
+files_stub.read_host = function(target: any, path: string): any
+	return read_answer("read_host", target.device, path, true)
+end
+files_stub.read_bytes = function(target: any, path: string, data: boolean?): any
+	note(`read_bytes:{target.device or "here"}:{target.root or "-"}:{path}:{if data then "data" else "image"}`)
+	local function fails(message: string): any
+		return { after = function(_: any, _ok: any, err: (any) -> ()) err({ message = message }) end }
+	end
+	if read_offline:peek() then
+		return fails("offline")
+	elseif bytes_old:peek() then
+		return fails("unsupported")
+	end
+	local base64 = BYTES[path]
+	if not base64 then
+		return fails(if path == "docs/huge.dat" then "too_large" else "not_found")
+	end
+	return settled({ name = string.match(path, "[^/]+$"), mime = "application/octet-stream", size = 1, image = false, base64 = base64 })
+end
+ui.command {
+	id = "bytes_old",
+	title = "The device is from before the bytes call",
+	run = function()
+		bytes_old:set(true)
+	end,
+}
+ui.command {
+	id = "read_offline",
+	title = "The device can't be reached for a read",
+	run = function()
+		read_offline:set(true)
+	end,
+}
+ui.command {
+	id = "download_turn",
+	title = "A turn linking files to download",
+	run = function()
+		local s = table.clone(store.session:peek() or {})
+		s.cwd = "/work/atlas"
+		store.session:set(s)
+		local reply = "Take [text](src/parse.rs), [crlf](docs/crlf.txt), [bom](docs/bom.txt), [picture](assets/logo.png), "
+			.. "[big](docs/big.txt), [huge](docs/huge.dat), [latin](docs/latin.txt) and [the folder](src/); outside it [log](/var/log/build.log) and [blob](/var/log/blob.bin)."
+		store.messages:push {
+			id = "dl1",
+			role = "assistant",
+			text = reply,
+			model = "Opus",
+			at = "Sep 8, 1:54 PM",
+			copy = reply,
+			blocks = { { id = "t", kind = "text", text = reply } },
+		}
+	end,
+}
+links_api.open_chat = function(url: string): any
+	note(`open_chat:{url}`)
+	local id = string.match(url, "^zeron%-chat:([%w_%-]+)$") or string.match(url, "^zeron://open/chat/([%w_%-]+)") or "s1"
+	if string.find(url, "workspace=other", 1, true) then
+		return settled("other_workspace")
+	elseif id == "ghost" then
+		return settled("unknown")
+	end
+	route.open_session(id)
+	return settled("opened")
+end
+ui.command {
+	id = "rename_s1",
+	title = "Rename the long chat",
+	run = function()
+		local now = table.clone(sessions.now:peek() :: any)
+		now.chats = table.clone(now.chats)
+		for i, c in now.chats do
+			if c.id == "s1" then
+				local renamed = table.clone(c)
+				renamed.title = "Renamed chat"
+				now.chats[i] = renamed
+			end
+		end
+		sessions.now:set(now)
+	end,
+}
+ui.command {
+	id = "drop_s1",
+	title = "The long chat goes from the list",
+	run = function()
+		local now = table.clone(sessions.now:peek() :: any)
+		now.chats = {}
+		for _, c in (sessions.now:peek() :: any).chats do
+			if c.id ~= "s1" then
+				table.insert(now.chats, c)
+			end
+		end
+		sessions.now:set(now)
+	end,
+}
+local tip_target = ui.state("test_tip_target", "")
+local tip_label = ui.state("test_tip_label", "")
+local tip_source = ui.state("test_tip_source", "link")
+local tip_text = ui.state("tip_text", "")
+ui.command {
+	id = "ask_tip",
+	title = "Ask a link's tooltip",
+	run = function()
+		local Links = (require :: any)("@app/screens/chat/links")
+		local view = Links.for_view(function(): any
+			return Links.context.build(store.session:peek())
+		end)
+		local ask = if tip_source:peek() == "tool" then view.path_tip else view.link_tip
+		local label = tip_label:peek()
+		local p = ask(tip_target:peek(), if label ~= "" then label else nil)
+		if not p then
+			tip_text:set("-")
+			return
+		end
+		p:after(function(text: any)
+			tip_text:set(if text == nil then "-" else tostring(text))
+		end, function(message: any)
+			tip_text:set(`error:{message}`)
+		end)
+	end,
+}
+local path_menu_text = ui.state("path_menu_text", "")
+ui.command {
+	id = "ask_path_menu",
+	title = "Ask a tool row's path menu",
+	run = function()
+		local Links = (require :: any)("@app/screens/chat/links")
+		local view = Links.for_view(function(): any
+			return Links.context.build(store.session:peek())
+		end)
+		local function names(list: any)
+			local out = {}
+			for _, entry in list do
+				table.insert(out, if entry.label then tostring(entry.label:get()) else "-")
+			end
+			path_menu_text:set(table.concat(out, "|"))
+		end
+		local menu = view.path_menu(tip_target:peek())
+		if menu and menu.wait then
+			menu.wait(names)
+		elseif menu then
+			names(menu)
+		end
+	end,
+}
+files_stub.open_external = function(target: any, path: string, absolute: boolean?): any
+	note(`open_external:{target.chat}:{path}{if absolute then ":whole" else ""}`)
+	return settled(nil)
+end
+local link_target = ui.state("test_link_target", "")
+local link_mod = ui.state("test_link_mod", "")
+ui.command {
+	id = "open_link_held",
+	title = "Open a link with a key held",
+	run = function()
+		local Links = (require :: any)("@app/screens/chat/links")
+		local view = Links.for_view(function(): any
+			return Links.context.build(store.session:peek())
+		end)
+		view.open(link_target:peek(), { [link_mod:peek()] = true })
+	end,
+}
+local link_owner = ui.state("test_link_owner", "lane9")
+ui.command {
+	id = "open_link_in_lane",
+	title = "Open a link as another chat's view",
+	run = function()
+		local Links = (require :: any)("@app/screens/chat/links")
+		local view = Links.for_view(function(): any
+			return Links.context.build({ id = link_owner:peek(), cwd = "/work/lane" })
+		end)
+		local mod = link_mod:peek()
+		view.open(link_target:peek(), if mod ~= "" then { [mod] = true } else nil)
+	end,
+}
+local mods_said = ui.state("mods_said", "")
+ui.command {
+	id = "probe_links",
+	title = "Ask ds/links what a click's keys and a target are",
+	run = function()
+		local Links = require("@ds/links")
+		local function word(m: any): string
+			return if m then `{if m.cmd then "cmd" else ""}{if m.alt then "alt" else ""}` else "-"
+		end
+		local says = {
+			word(Links.mods({ shift = false, ctrl = false, alt = false, meta = false, cmd = false })),
+			word(Links.mods({ meta = true, cmd = true })),
+			word(Links.mods({ meta = true })),
+			word(Links.mods({ ctrl = true, cmd = true })),
+			word(Links.mods({ alt = true })),
+			word(Links.mods({ cmd = true, alt = true })),
+			word(Links.mods({ shift = true })),
+			word(Links.mods(nil)),
+		}
+		local inert = {}
+		for _, target in {
+			"https://example.com/a?b=c%20d", "http://localhost:3000", "mailto:a@b.co", "https://user:pw@evil.example/",
+			"https://exa mple.com", "https://a.com/%zz", "https://a.com/x\\y", "https:///x", "https://", "mailto:",
+			"https://a.com/x\u{A0}y", "https://a.com/\u{202E}x", "https://a.com/x\u{2028}y", "https://a.com/\u{200F}x",
+			"https://a.com/x\u{2066}y", "https://a.com\u{3000}/x", "https://a.com:99999/", "https://a.com:0/",
+			"https://a.com:abc/", "https://a.com:/x", "https://:80/", "https://a%41.com/", "HTTPS://u:p@x",
+			"HTTPS://example.com/a", "https://a.com:65535/x", "https://[::1]:8080/x", "https://[::1/x",
+			"https://[zz::1]/", "https://[1:2:3:4:5:6:7:8]/", "https://[1:2:3:4:5:6:7]/", "https://[::ffff:1.2.3.4]/",
+			"https://[::1]x/", "main:12", "lib:3", "README:3", "Makefile:3", "a.b:12",
+			"slack://x", "tel:123", "javascript:alert(1)", "data:text/plain,hi", "ftp://x/y", "vscode://other/x",
+			"zeron://other/x", "src/a.rs:12", "Cargo.toml:12", "C:\\x\\y", "./a.rs", "#sec", "a.rs",
+			"vscode://file/Users/me/a.rs:12", "cursor://file/x", "windsurf://FILE/x", "zeron://settings/providers",
+			"zeron://open/chat/s1", "zeron-chat:s1", "zeron-file:src/a.rs", "sandbox:/x/a.rs", "file:///x/a.rs",
+			"zeron-invoke:x", "Foo::bar",
+		} do
+			table.insert(inert, `{target}={if Links.inert(target) then "inert" else "link"}`)
+		end
+		mods_said:set(table.concat(says, ",") .. ";" .. table.concat(inert, " "))
+	end,
+}
+ui.command {
+	id = "panel_moves",
+	title = "The owner's panel gets a tab",
+	run = function()
+		(require :: any)("@app/screens/panel/state").open("chat:s2", "files", { path = "other.rs" })
+	end,
+}
+ui.command {
+	id = "links_turn",
+	title = "A turn with links to resolve",
+	run = function()
+		local s = table.clone(store.session:peek() or {})
+		s.cwd = "/work/atlas"
+		store.session:set(s)
+		local reply = "Go [dot](./a.rs), [up](../b/c.rs:7), [home](~/notes.md), [box](sandbox:/Users/me/x/a.rs#L3), "
+			.. "[main](/work/atlas/src/main.rs:40:5-9), [gone](src/nope.rs), [dir](src/), "
+			.. "[enc](zeron-chat:%73%31), [other](zeron://open/chat/s3?workspace=other), [ghost](zeron-chat:ghost), "
+			.. "[amb](lane_tab.luau), [settings](zeron://settings/providers)."
+		store.messages:push {
+			id = "ka1",
+			role = "assistant",
+			text = reply,
+			model = "Opus",
+			at = "Sep 8, 1:53 PM",
+			copy = reply,
+			blocks = { { id = "t", kind = "text", text = reply } },
+		}
+	end,
+}
+ui.command {
+	id = "agent_turn",
+	title = "A turn after the agent moved to another folder",
+	run = function()
+		local s = table.clone(store.session:peek() or {})
+		s.cwd = "/work/atlas"
+		store.session:set(s)
+		local early = "Early on, [early](src/chat.rs:9) and `src/chat.rs:9`."
+		store.messages:push {
+			id = "ag0",
+			role = "assistant",
+			text = early,
+			model = "Opus",
+			at = "Sep 8, 1:55 PM",
+			copy = early,
+			blocks = {
+				{ id = "g:a0", kind = "tools", summary = "Ran 1 command", tools = {
+					{ id = "a0", kind = "exec", verb = "Ran", target = "ls src" },
+				} },
+				{ id = "t", kind = "text", text = early },
+			},
+		}
+		local later = "Then, [now](src/chat.rs:9), [idx](src/idx.rs), [gone](src/nope.rs), [amb](lane_tab.luau), "
+			.. "[dirs](util), `src/chat.rs:9`, `lane_tab.luau` and `src/idx.rs`."
+		store.messages:push {
+			id = "ag1",
+			role = "assistant",
+			text = later,
+			model = "Opus",
+			at = "Sep 8, 1:56 PM",
+			copy = later,
+			blocks = {
+				{ id = "g:a1", kind = "tools", summary = "Ran 2 commands", tools = {
+					{ id = "a1", kind = "exec", verb = "Ran", target = "cd apps/zgx && cargo test" },
+					{ id = "a2", kind = "exec", verb = "Used", target = "github.search" },
+				} },
+				{ id = "t", kind = "text", text = later },
+			},
+		}
+	end,
+}
+local ASIDE_BLOCKS: { any } = {
+	{ id = "g:cd", kind = "tools", summary = "Ran 1 command", tools = {
+		{ id = "cd1", kind = "exec", verb = "Ran", target = "cd apps/zgx && cargo build" },
+	} },
+}
+for n = 1, 60 do
+	table.insert(ASIDE_BLOCKS, { id = `t{n}`, kind = "text", text = `Step {n}.` })
+end
+local agent_cmds_aside = ui.state("agent_cmds_aside", "")
+ui.command {
+	id = "long_agent_thread",
+	title = "A long reply that moved the agent, then a short one",
+	run = function()
+		(require :: any)("@app/screens/chat/links/agent").reply_blocks = function(id: string): any
+			note(`reply_blocks:{id}`)
+			return if id == "lg1" then ASIDE_BLOCKS else nil
+		end
+		TRANSCRIPTS.s7 = {
+			{ id = "lg0", role = "user", text = "Build it" },
+			{
+				id = "lg1",
+				role = "assistant",
+				text = "Step 1. Step 2.",
+				model = "Opus",
+				at = "Sep 8, 1:57 PM",
+				copy = "Step 1.",
+				streaming = false,
+				runs = { { key = "t1", n = #ASIDE_BLOCKS, guess = 1000, sum = "a1" } },
+			},
+			{ id = "lg2", role = "user", text = "And?" },
+			{
+				id = "lg3",
+				role = "assistant",
+				text = "Also [after](src/chat.rs:9).",
+				model = "Opus",
+				at = "Sep 8, 1:58 PM",
+				copy = "Also [after](src/chat.rs:9).",
+				blocks = { { id = "t", kind = "text", text = "Also [after](src/chat.rs:9)." } },
+			},
+		}
+		if store.session:peek() and (store.session:peek() :: any).id == "s7" then
+			store.messages:set(TRANSCRIPTS.s7)
+		end
+	end,
+}
+ui.command {
+	id = "ask_agent_cmds_aside",
+	title = "Ask for the commands above the long reply and the short one",
+	run = function()
+		local Agent = (require :: any)("@app/screens/chat/links/agent")
+		local own = Agent.cmds("s7", TRANSCRIPTS.s7, "lg1")
+		local below = Agent.cmds("s7", TRANSCRIPTS.s7, "lg3")
+		agent_cmds_aside:set(`{table.concat(own, "|")};{table.concat(below, "|")}`)
+	end,
+}
+ui.command {
+	id = "web_turn",
+	title = "A turn with web links, and what isn't one",
+	run = function()
+		local s = table.clone(store.session:peek() or {})
+		s.cwd = "/work/atlas"
+		store.session:set(s)
+		local reply = "See [docs](https://example.com/a.rs), [slack](slack://x), [phone](tel:123), "
+			.. "[creds](https://user:pw@evil.example/), [code](vscode://file/work/atlas/src/parse.rs:12), "
+			.. "[cur](cursor://file/Users/me/x/a.rs:3), [prefs](zeron://settings/providers)."
+		store.messages:push {
+			id = "wa1",
+			role = "assistant",
+			text = reply,
+			model = "Opus",
+			at = "Sep 8, 1:54 PM",
+			copy = reply,
+			blocks = { { id = "t", kind = "text", text = reply } },
+		}
+	end,
+}
+ui.command {
+	id = "localhost_turn",
+	title = "A turn with links to localhost",
+	run = function()
+		local s = table.clone(store.session:peek() or {})
+		s.cwd = "/work/atlas"
+		store.session:set(s)
+		local reply = "Run [the dev server](http://localhost:3000/app?x=1#top), or http://127.0.0.1:3000/b . "
+			.. "Its preview is [here](http://web.proj.localhost:7400/x) and the docs are [docs](https://evil.example/a)."
+		store.messages:push {
+			id = "lh1",
+			role = "assistant",
+			text = reply,
+			model = "Opus",
+			at = "Sep 8, 1:54 PM",
+			copy = reply,
+			blocks = { { id = "t", kind = "text", text = reply } },
+		}
+	end,
+}
+ui.command {
+	id = "chat_on_box",
+	title = "The chat is listed on the box",
+	run = function()
+		local now = table.clone(sessions.now:peek() :: any)
+		now.chats = table.clone(now.chats)
+		for i, c in now.chats do
+			if c.id == "s2" then
+				local moved = table.clone(c)
+				moved.device = "box"
+				now.chats[i] = moved
+			end
+		end
+		sessions.now:set(now)
+		local s = store.session:peek()
+		if s and s.id then
+			publish(s.id, { device = "box" })
+		end
+	end,
+}
+local loopback_ports = ui.state("loopback_ports", "")
+ui.command {
+	id = "probe_loopback",
+	title = "Ask ds/links which addresses are localhost",
+	run = function()
+		local Links = require("@ds/links")
+		local out = {}
+		for _, url in {
+			"http://localhost:3000",
+			"https://localhost",
+			"http://localhost/a",
+			"http://LOCALHOST.:3000/x",
+			"http://127.0.0.1:8080/x",
+			"http://127.1:3000",
+			"http://127.0.0.2:3000",
+			"http://[::1]:3000",
+			"http://[0::1]:3000",
+			"http://[0:0:0:0:0:0:0:1]:3000",
+			"http://[::]:3000",
+			"http://[::ffff:127.0.0.1]:3000",
+			"http://[::ffff:8.8.8.8]:3000",
+			"http://[::2]:3000",
+			"http://0.0.0.0:9000",
+			"http://0:3000",
+			"https://app.localhost:5173/x?y#z",
+			"http://web.proj.localhost:7400",
+			"http://127.evil.com:3000",
+			"http://localhost.evil.com:3000",
+			"http://evil.localhost.com/",
+			"https://example.com:3000",
+			"http://localhost:99999",
+			"http://localhost:/x",
+			"ftp://localhost:21",
+			"mailto:a@localhost",
+			"src/a.rs",
+		} do
+			table.insert(out, `{url}={Links.loopback(url) or "-"}`)
+		end
+		loopback_ports:set(table.concat(out, " "))
+	end,
+}
 ui.command {
 	id = "link_turn",
 	title = "A turn with file links",
@@ -1865,6 +2552,136 @@ ui.command {
 		}
 	end,
 }
+ui.command {
+	id = "nav_turn",
+	title = "A turn with paths in code and chat links",
+	run = function()
+		local s = table.clone(store.session:peek() or {})
+		s.cwd = "/work/atlas"
+		store.session:set(s)
+		local reply = "See `src/parse.rs:12` and `Cargo.toml`, not `self.state` or `1.2/3.4`. "
+			.. "Earlier: zeron://open/chat/s1?workspace=abc and [the long one](zeron://open/chat/s1?workspace=abc)."
+		store.messages:push {
+			id = "na1",
+			role = "assistant",
+			text = reply,
+			model = "Opus",
+			at = "Sep 8, 1:52 PM",
+			copy = reply,
+			streaming = true,
+			blocks = {
+				{ id = "g:n1", kind = "tools", summary = "Read 1 file · edited 1", live = true, tools = {
+					{ id = "n1", kind = "read", verb = "Read", target = "lexer.rs", path = "/work/atlas/src/lexer.rs" },
+					{ id = "n2", kind = "edit", verb = "Edited", target = "notes.md", path = "docs/notes.md", added = 1, removed = 0 },
+				} },
+				{ id = "t", kind = "text", text = reply },
+			},
+		}
+	end,
+}
+ui.command {
+	id = "nav_end",
+	title = "The reply's turn is over",
+	run = function()
+		local n = store.messages:len()
+		if n > 0 then
+			store.messages:set_key({ n, "streaming" }, false)
+		end
+	end,
+}
+ui.command {
+	id = "cargo_appears",
+	title = "Cargo.toml is made in the folder",
+	run = function()
+		CODE_RESOLVED["Cargo.toml"] = { kind = "workspace_file", path = "Cargo.toml", how = "literal" }
+		local events = (require :: any)("@app/screens/files/api").events
+		local now = table.clone(events:peek())
+		now["here:/work/atlas"] = (now["here:/work/atlas"] or 0) + 1
+		events:set(now)
+	end,
+}
+local cache_held = ui.state("cache_held", "")
+ui.command {
+	id = "cache_fill",
+	title = "The links cache gets 3000 words",
+	run = function()
+		local Cache = (require :: any)("@app/screens/chat/links/cache")
+		local ctx = { owner = "s2", root = "/work/atlas", base_dir = "/work/atlas", doc = "chat" }
+		Cache.clear()
+		for i = 1, 3000 do
+			Cache.put(ctx, `a{i}.rs`, "code", { kind = "not_link" })
+		end
+		local first, last = Cache.get(ctx, "a1.rs", "code") ~= nil, Cache.get(ctx, "a3000.rs", "code") ~= nil
+		local size = Cache.size()
+		Cache.clear("/work/atlas")
+		cache_held:set(`{size}|{first}|{last}|{Cache.size()}`)
+	end,
+}
+ui.command {
+	id = "cargo_goes",
+	title = "Cargo.toml is removed from the folder",
+	run = function()
+		CODE_RESOLVED["Cargo.toml"] = { kind = "missing" }
+		local events = (require :: any)("@app/screens/files/api").events
+		local now = table.clone(events:peek())
+		now["here:/work/atlas"] = (now["here:/work/atlas"] or 0) + 1
+		events:set(now)
+	end,
+}
+ui.command {
+	id = "code_blocks_turn",
+	title = "A finished turn of two texts and a tool, each with inline code",
+	run = function()
+		local s = table.clone(store.session:peek() or {})
+		s.cwd = "/work/atlas"
+		store.session:set(s)
+		local first = "First `src/parse.rs:12` and `self.state`."
+		local second = "Then `Cargo.toml` and `Node.js`, and `src/parse.rs:12` again."
+		store.messages:push {
+			id = "cb1",
+			role = "assistant",
+			text = first .. "\n\n" .. second,
+			model = "Opus",
+			at = "Sep 8, 1:55 PM",
+			copy = first .. "\n\n" .. second,
+			blocks = {
+				{ id = "t1", kind = "text", text = first },
+				{ id = "g:c1", kind = "tools", summary = "Read 1 file", tools = {
+					{ id = "c1", kind = "read", verb = "Read", target = "lexer.rs", path = "/work/atlas/src/lexer.rs" },
+				} },
+				{ id = "t2", kind = "text", text = second },
+			},
+		}
+	end,
+}
+ui.command {
+	id = "code_turn",
+	title = "A finished turn with inline code and labelled file links",
+	run = function()
+		local s = table.clone(store.session:peek() or {})
+		s.cwd = "/work/atlas"
+		store.session:set(s)
+		local reply = "Code: `src/parse.rs:12`, `Cargo.toml`, `self.state`, `Node.js`.\n\n"
+			.. "[src/parse.rs:12](src/parse.rs#L12) says its path.\n\n"
+			.. "[the parser's way](src/parse.rs) says words.\n\n"
+			.. "[parse.rs](src/parse.rs:3) says its file's name.\n\n"
+			.. "[other.rs](src/parse.rs) says another's."
+		store.messages:push {
+			id = "cd1",
+			role = "assistant",
+			text = reply,
+			model = "Opus",
+			at = "Sep 8, 1:54 PM",
+			copy = reply,
+			blocks = { { id = "t", kind = "text", text = reply } },
+		}
+	end,
+}
+local route_session = ui.state("route_session", "")
+ui.effect(function()
+	local s = route.session:get()
+	route_session:set(if s and s.id then s.id else "")
+end)
 local function invoke(kind: string, name: string): string
 	local json = `\{"kind":"{kind}","name":"{name}"\}`
 	return "zeron-invoke:" .. (string.gsub(json, ".", function(c: string): string
