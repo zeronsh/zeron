@@ -953,3 +953,173 @@ async fn background_tool_result_after_steer_persists_to_opening_segment_and_idle
     assert_eq!(*redelivered.lock().unwrap(), vec!["after-idle-stop"]);
     core.sessions.shutdown().await;
 }
+
+/// Regression test for turn-generation-scoped `stop_turn` + steer ledger cleanup:
+/// when turn 1 completes right as `stop_turn` races with turn 2 starting, a stale
+/// Stop targeting turn 1 must never cancel turn 2 or discard turn 2's steers.
+#[tokio::test]
+async fn stop_turn_generation_scoping_preserves_next_turn_and_steers() {
+    struct GenScopedHarness {
+        turn_control: Arc<Mutex<Option<zeron_harness::TurnControl>>>,
+        turn2_started: Arc<tokio::sync::Notify>,
+        turn2_release: Arc<tokio::sync::Notify>,
+        turn2_saw_cancel: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Harness for GenScopedHarness {
+        fn id(&self) -> HarnessId {
+            HarnessId::Mock
+        }
+        fn display_name(&self) -> &str {
+            "GenScoped"
+        }
+        fn supports_steering(&self) -> bool {
+            true
+        }
+        fn stops_turn_in_place(&self) -> bool {
+            true
+        }
+        fn steering_mode(&self) -> SteeringMode {
+            SteeringMode::StepBoundary
+        }
+        fn deterministic_turn_end(&self) -> bool {
+            true
+        }
+        fn reasoning_levels(&self) -> &[ReasoningLevel] {
+            &[]
+        }
+        async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+            Ok(vec![])
+        }
+        async fn run(
+            &self,
+            request: RunRequest,
+            mut controls: RunControls,
+        ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+            *self.turn_control.lock().unwrap() = Some(controls.turn.clone());
+            let turn2_started = self.turn2_started.clone();
+            let turn2_release = self.turn2_release.clone();
+            let turn2_saw_cancel = self.turn2_saw_cancel.clone();
+            let (tx, rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(32);
+            tokio::spawn(async move {
+                let send = |ev: AgentEvent| {
+                    let tx = tx.clone();
+                    async move { tx.send(Ok(ev)).await.is_ok() }
+                };
+                let _ = send(AgentEvent::SessionStarted {
+                    harness: HarnessId::Mock,
+                    model: "m".into(),
+                    tools: vec![],
+                    cwd: request.cwd.clone(),
+                    session_id: "gen-sess".into(),
+                    assistant_message_id: "a1".into(),
+                })
+                .await;
+                let _ = send(AgentEvent::TextDelta {
+                    text: "T1_DONE".into(),
+                })
+                .await;
+                let _ = send(AgentEvent::Done {
+                    status: DoneStatus::Completed,
+                    result: None,
+                    error: None,
+                    session_id: Some("gen-sess".into()),
+                })
+                .await;
+
+                // Wait for turn 2 steer (generation 2).
+                let Some(_steer2) = controls.steering.recv().await else {
+                    return;
+                };
+                let _ = send(AgentEvent::Steered {
+                    assistant_message_id: Some("a1".into()),
+                    next_assistant_message_id: Some("a2".into()),
+                })
+                .await;
+                let _ = send(AgentEvent::TextDelta {
+                    text: "T2_RUNNING".into(),
+                })
+                .await;
+                turn2_started.notify_one();
+
+                // While turn 2 (gen 2) is running, check that stale stop_turn_for(1) is ignored!
+                loop {
+                    tokio::select! {
+                        target = controls.turn.stop_requested_for() => {
+                            if target.is_none_or(|g| g == 2) {
+                                turn2_saw_cancel.store(true, Ordering::SeqCst);
+                                let _ = send(AgentEvent::Done {
+                                    status: DoneStatus::Interrupted,
+                                    result: None,
+                                    error: None,
+                                    session_id: Some("gen-sess".into()),
+                                }).await;
+                                return;
+                            }
+                        }
+                        _ = turn2_release.notified() => {
+                            let _ = send(AgentEvent::TextDelta {
+                                text: "|T2_FINISHED".into(),
+                            }).await;
+                            let _ = send(AgentEvent::Done {
+                                status: DoneStatus::Completed,
+                                result: None,
+                                error: None,
+                                session_id: Some("gen-sess".into()),
+                            }).await;
+                            return;
+                        }
+                    }
+                }
+            });
+            Ok(futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|e| (e, rx))
+            })
+            .boxed())
+        }
+    }
+
+    let turn_control = Arc::new(Mutex::new(None));
+    let turn2_started = Arc::new(tokio::sync::Notify::new());
+    let turn2_release = Arc::new(tokio::sync::Notify::new());
+    let turn2_saw_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(GenScopedHarness {
+        turn_control: turn_control.clone(),
+        turn2_started: turn2_started.clone(),
+        turn2_release: turn2_release.clone(),
+        turn2_saw_cancel: turn2_saw_cancel.clone(),
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let core = EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None).unwrap();
+
+    core.sessions
+        .dispatch(CHAT, HarnessId::Mock, request("turn 1"), Some("u1".into()))
+        .await
+        .unwrap();
+    wait_for(|| status(&core) == Some(SessionStatus::Idle), "turn 1 idle").await;
+
+    // Start turn 2.
+    core.sessions
+        .steer(CHAT, "turn 2", Some("u2".into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), turn2_started.notified())
+        .await
+        .expect("turn 2 started");
+
+    // Deliver a stale Stop targeting generation 1 while turn 2 (generation 2) is running.
+    let tc = turn_control.lock().unwrap().clone().unwrap();
+    tc.stop_turn_for(1);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !turn2_saw_cancel.load(Ordering::SeqCst),
+        "stale stop_turn_for(1) must not cancel turn 2"
+    );
+
+    turn2_release.notify_one();
+    wait_for(|| status(&core) == Some(SessionStatus::Idle), "turn 2 completed").await;
+    assert!(!turn2_saw_cancel.load(Ordering::SeqCst));
+    core.sessions.shutdown().await;
+}

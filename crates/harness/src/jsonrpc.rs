@@ -21,8 +21,12 @@ pub(crate) enum Incoming {
         params: Value,
     },
     /// Delivered in FIFO order on the incoming notification channel at the exact
-    /// stdout position where a tracked RPC response arrived.
-    ResponseBarrier(i64),
+    /// stdout position where a tracked RPC response arrived, carrying its outcome
+    /// so superseded prompts can be finalized in wire order.
+    ResponseBarrier {
+        id: i64,
+        outcome: Result<Value, String>,
+    },
     Eof,
 }
 
@@ -356,7 +360,12 @@ async fn read_loop(
                         .unwrap_or(Value::Null)),
                 };
                 if emit_barrier {
-                    let _ = tx.send(Incoming::ResponseBarrier(id)).await;
+                    let _ = tx
+                        .send(Incoming::ResponseBarrier {
+                            id,
+                            outcome: outcome.clone(),
+                        })
+                        .await;
                 }
                 let _ = sender.send(outcome);
             }

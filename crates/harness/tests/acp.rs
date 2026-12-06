@@ -4324,3 +4324,888 @@ for raw in sys.stdin:
         "expected config steer to release despite post-settlement metadata + usage stream, and late permission during preemption to cancel: {text:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_rejected_concurrent_steer_before_cutover_does_not_emit_steered() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_executable_script(
+        &dir,
+        "antigravity",
+        r#"#!/usr/bin/env python3
+import json, sys, threading
+
+lock = threading.Lock()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+prompt_num = 0
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy-rej"}})
+    elif method == "session/prompt":
+        prompt_num += 1
+        if prompt_num == 1:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-rej",
+                "update": {"sessionUpdate": "tool_call", "toolCallId": "bg-1", "title": "work", "kind": "execute", "status": "in_progress"}
+            }})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-rej",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "P1_RUNNING"}}
+            }})
+        else:
+            # Reject prompt #2 with an RPC error BEFORE prompt #1 responds!
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "busy"}})
+"#,
+    );
+    let harness = AcpHarness::antigravity().with_executable(&script);
+    let (controls, steer_tx, _token) = controls();
+    let mut stream = harness.run(request("first"), controls).await.unwrap();
+    let mut events = Vec::new();
+    let mut steered_sent = false;
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(6), stream.next())
+        .await
+        .expect("rejected concurrent steer must settle")
+    {
+        let ev = item.expect("stream event");
+        if matches!(&ev, AgentEvent::TextDelta { text } if text.contains("P1_RUNNING"))
+            && !steered_sent
+        {
+            steered_sent = true;
+            steer_tx.send(SteerMessage::text("rejected")).await.unwrap();
+        }
+        events.push(ev);
+    }
+    assert!(
+        !events.iter().any(|e| matches!(e, AgentEvent::Steered { .. })),
+        "rejected concurrent steer without predecessor cutover must NOT emit Steered: {events:?}"
+    );
+    assert!(
+        matches!(dones(&events).as_slice(), [(DoneStatus::Errored, Some(_))]),
+        "rejected concurrent steer must end Errored so engine teardown replays it: {events:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_concurrent_steer_forwards_superseded_usage_before_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_executable_script(
+        &dir,
+        "antigravity",
+        r#"#!/usr/bin/env python3
+import json, sys
+
+active_mid = None
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy-usage"}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        if active_mid is None:
+            active_mid = mid
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-usage",
+                "update": {"sessionUpdate": "tool_call", "toolCallId": "bg-u", "title": "work", "kind": "execute", "status": "in_progress"}
+            }}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-usage",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "READY"}}
+            }}) + "\n")
+            sys.stdout.flush()
+        else:
+            prev_mid = active_mid
+            active_mid = mid
+            # Write BOTH usage-bearing responses in ONE atomic flush so both futures become ready simultaneously!
+            batch = (
+                json.dumps({"jsonrpc": "2.0", "id": prev_mid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 100, "outputTokens": 20}}}) + "\n"
+                + json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 200, "outputTokens": 50}}}) + "\n"
+            )
+            sys.stdout.write(batch)
+            sys.stdout.flush()
+"#,
+    );
+    for attempt in 0..8 {
+        let harness = AcpHarness::antigravity().with_executable(&script);
+        let (controls, steer_tx, _token) = controls();
+        let mut stream = harness.run(request("first"), controls).await.unwrap();
+        let mut events = Vec::new();
+        let mut sent = false;
+        while let Some(item) = tokio::time::timeout(Duration::from_secs(6), stream.next())
+            .await
+            .expect("turn settled")
+        {
+            let ev = item.expect("event");
+            if matches!(&ev, AgentEvent::TextDelta { text } if text.contains("READY")) && !sent {
+                sent = true;
+                steer_tx.send(SteerMessage::text("second")).await.unwrap();
+            }
+            let is_done = matches!(ev, AgentEvent::Done { .. });
+            events.push(ev);
+            if is_done {
+                drop(steer_tx);
+                break;
+            }
+        }
+        let usages: Vec<(u64, u64)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                } => Some((*input_tokens, *output_tokens)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            usages,
+            vec![(100, 20), (200, 50)],
+            "attempt {attempt}: both superseded and steered usage must arrive in order before Done: {events:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delayed_in_progress_tool_call_update_after_tombstone_wrap_never_reopens_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_executable_script(
+        &dir,
+        "fake-agy-tombstone-wrap.py",
+        r#"#!/usr/bin/env python3
+import json, sys
+
+prompt_num = 0
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {
+            "sessionId": "agy-wrap",
+            "configOptions": [
+                {"id": "model", "currentValue": "m1", "options": [{"value": "m1", "name": "M1"}, {"value": "m2", "name": "M2"}]}
+            ]
+        }}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/set_config_option":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": []}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        prompt_num += 1
+        if prompt_num == 1:
+            # Close tc-0 and 260 more distinct tools to evict tc-0 from ClosedTools (CAP=256).
+            out = []
+            for i in range(261):
+                tid = f"tc-{i}"
+                out.append(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "agy-wrap",
+                    "update": {"sessionUpdate": "tool_call", "toolCallId": tid, "title": "t", "kind": "read", "status": "in_progress"}
+                }}))
+                out.append(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "agy-wrap",
+                    "update": {"sessionUpdate": "tool_call_update", "toolCallId": tid, "status": "completed"}
+                }}))
+            out.append(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}))
+            # Delayed stale tool_call_update for evicted tc-0 with title + status=in_progress!
+            out.append(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-wrap",
+                "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-0", "title": "stale", "status": "in_progress"}
+            }}))
+            sys.stdout.write("\n".join(out) + "\n")
+            sys.stdout.flush()
+        else:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-wrap",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "P2_OK"}}
+            }}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}) + "\n")
+            sys.stdout.flush()
+"#,
+    );
+    let harness = AcpHarness::antigravity().with_executable(&script);
+    let (controls, steer_tx, _token) = controls();
+    let req = request("first");
+    let mut stream = harness.run(req.clone(), controls).await.unwrap();
+    let mut events = Vec::new();
+    let mut done_count = 0;
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(6), stream.next())
+        .await
+        .expect("delayed tool_call_update after tombstone wrap must not block config steer")
+    {
+        let ev = item.expect("event");
+        if matches!(ev, AgentEvent::Done { .. }) {
+            done_count += 1;
+            if done_count == 1 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let mut cfg = req.clone();
+                cfg.model = Some("m2".into());
+                steer_tx
+                    .send(SteerMessage {
+                        prompt: "second".into(),
+                        message_id: None,
+                        attachments: vec![],
+                        config: Some(Box::new(cfg)),
+                    })
+                    .await
+                    .unwrap();
+            } else {
+                events.push(ev);
+                drop(steer_tx);
+                break;
+            }
+        }
+        events.push(ev);
+    }
+    assert!(
+        events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text.contains("P2_OK"))),
+        "config steer must complete despite delayed in_progress tool_call_update: {events:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_stale_turn_generation_stop_does_not_cancel_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_executable_script(
+        &dir,
+        "fake-agy-stop-gen.py",
+        r#"#!/usr/bin/env python3
+import json, sys, threading, time
+
+lock = threading.Lock()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+prompt_num = 0
+cancel_event = threading.Event()
+p3_mid = None
+
+def finish_p2(mid):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": "agy-gen",
+        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "P2_START"}}
+    }})
+    time.sleep(0.25)
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": "agy-gen",
+        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "|P2_END"}}
+    }})
+    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+
+def wait_p3(mid):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": "agy-gen",
+        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "P3_START"}}
+    }})
+    cancel_event.wait(timeout=5.0)
+    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}})
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy-gen"}})
+    elif method == "session/cancel":
+        cancel_event.set()
+    elif method == "session/prompt":
+        prompt_num += 1
+        if prompt_num == 1:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        elif prompt_num == 2:
+            threading.Thread(target=finish_p2, args=(mid,), daemon=True).start()
+        else:
+            p3_mid = mid
+            threading.Thread(target=wait_p3, args=(mid,), daemon=True).start()
+"#,
+    );
+    let harness = AcpHarness::antigravity().with_executable(&script);
+    let (controls, steer_tx, _token) = controls();
+    let turn = controls.turn.clone();
+    let mut stream = harness.run(request("first"), controls).await.unwrap();
+    let mut events = Vec::new();
+    let mut done_count = 0;
+    let mut sent_stale_stop = false;
+    let mut sent_valid_stop = false;
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(6), stream.next())
+        .await
+        .expect("turn settled")
+    {
+        let ev = item.expect("event");
+        if matches!(&ev, AgentEvent::TextDelta { text } if text.contains("P2_START"))
+            && !sent_stale_stop
+        {
+            sent_stale_stop = true;
+            // Stale stop targeting turn 1 while turn 2 is active must be ignored!
+            turn.stop_turn_for(1);
+        }
+        if matches!(&ev, AgentEvent::TextDelta { text } if text.contains("P3_START"))
+            && !sent_valid_stop
+        {
+            sent_valid_stop = true;
+            // Matching stop targeting turn 3 must cancel turn 3!
+            turn.stop_turn_for(3);
+        }
+        if matches!(ev, AgentEvent::Done { .. }) {
+            done_count += 1;
+            if done_count == 1 {
+                steer_tx.send(SteerMessage::text("second")).await.unwrap();
+            } else if done_count == 2 {
+                steer_tx.send(SteerMessage::text("third")).await.unwrap();
+            } else {
+                events.push(ev);
+                drop(steer_tx);
+                break;
+            }
+        }
+        events.push(ev);
+    }
+    assert_eq!(
+        dones(&events),
+        vec![
+            (DoneStatus::Completed, None),
+            (DoneStatus::Completed, None),
+            (DoneStatus::Interrupted, None),
+        ],
+        "turn 2 must complete despite stale stop_turn_for(1), and turn 3 must stop on stop_turn_for(3)"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pre_cutover_output_does_not_acknowledge_replacement_prompt_instructions() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_executable_script(
+        &dir,
+        "antigravity",
+        r#"#!/usr/bin/env python3
+import json, sys, threading, time
+
+lock = threading.Lock()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+active_mid = None
+prompt_num = 0
+received = []
+
+def handle_p2(prev_mid, mid):
+    time.sleep(0.05)
+    # Pre-cutover output belonging to prompt #1!
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": "agy-inst",
+        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "P1_PRE_CUTOVER"}}
+    }})
+    # Prompt #1 finishes, and prompt #2 is cancelled BEFORE producing any output of its own.
+    send({"jsonrpc": "2.0", "id": prev_mid, "result": {"stopReason": "end_turn"}})
+    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}})
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy-inst"}})
+    elif method == "session/prompt":
+        prompt_num += 1
+        text = msg["params"]["prompt"][0]["text"]
+        received.append(text)
+        if prompt_num == 1:
+            active_mid = mid
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-inst",
+                "update": {"sessionUpdate": "tool_call", "toolCallId": "bg-i", "title": "slash", "kind": "execute", "status": "in_progress"}
+            }})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-inst",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "P1_OPEN"}}
+            }})
+        elif prompt_num == 2:
+            prev_mid = active_mid
+            active_mid = mid
+            threading.Thread(target=handle_p2, args=(prev_mid, mid), daemon=True).start()
+        else:
+            has_sys = "SYS_MARKER" in text
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-inst",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"P3_HAS_SYS={has_sys}"}}
+            }})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#,
+    );
+    let harness = AcpHarness::antigravity().with_executable(&script);
+    let (controls, steer_tx, _token) = controls();
+    // Initial prompt is a slash command so instructions are NOT attached to prompt #1;
+    // they are attached to concurrent steer prompt #2 instead.
+    let mut req = request("/slash");
+    req.system_instructions = Some("SYS_MARKER".into());
+    let mut stream = harness.run(req, controls).await.unwrap();
+    let mut events = Vec::new();
+    let mut sent_p2 = false;
+    let mut done_count = 0;
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(6), stream.next())
+        .await
+        .expect("turn settled")
+    {
+        let ev = item.expect("event");
+        if matches!(&ev, AgentEvent::TextDelta { text } if text.contains("P1_OPEN")) && !sent_p2 {
+            sent_p2 = true;
+            steer_tx.send(SteerMessage::text("second")).await.unwrap();
+        }
+        if matches!(ev, AgentEvent::Done { .. }) {
+            done_count += 1;
+            if done_count == 1 {
+                steer_tx.send(SteerMessage::text("third")).await.unwrap();
+            } else {
+                events.push(ev);
+                drop(steer_tx);
+                break;
+            }
+        }
+        events.push(ev);
+    }
+    let text: String = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        text.contains("P3_HAS_SYS=True"),
+        "pre-cutover output from prompt #1 must not falsely acknowledge prompt #2's system instructions: {text:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pending_stop_prevents_dispatching_concurrent_prompt_steer() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_executable_script(
+        &dir,
+        "antigravity",
+        r#"#!/usr/bin/env python3
+import json, sys, threading
+
+lock = threading.Lock()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+prompt_count = 0
+active_mid = None
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy-stop-race"}})
+    elif method == "session/cancel":
+        if active_mid is not None:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-stop-race",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"PROMPTS={prompt_count}"}}
+            }})
+            send({"jsonrpc": "2.0", "id": active_mid, "result": {"stopReason": "cancelled"}})
+    elif method == "session/prompt":
+        prompt_count += 1
+        active_mid = mid
+        if prompt_count == 1:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-stop-race",
+                "update": {"sessionUpdate": "tool_call", "toolCallId": "bg-s", "title": "work", "kind": "execute", "status": "in_progress"}
+            }})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-stop-race",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OPEN"}}
+            }})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#,
+    );
+    let harness = AcpHarness::antigravity().with_executable(&script);
+    let (controls, steer_tx, _token) = controls();
+    let turn = controls.turn.clone();
+    let mut stream = harness.run(request("first"), controls).await.unwrap();
+    let mut events = Vec::new();
+    let mut fired = false;
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(6), stream.next())
+        .await
+        .expect("stop settled")
+    {
+        let ev = item.expect("event");
+        if matches!(&ev, AgentEvent::TextDelta { text } if text.contains("OPEN")) && !fired {
+            fired = true;
+            // Request Stop BEFORE queueing the concurrent steer.
+            turn.stop_turn_for(1);
+            steer_tx.send(SteerMessage::text("should-not-dispatch")).await.unwrap();
+        }
+        let is_done = matches!(ev, AgentEvent::Done { .. });
+        events.push(ev);
+        if is_done {
+            drop(steer_tx);
+            break;
+        }
+    }
+    let text: String = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        text.contains("PROMPTS=1"),
+        "pending Stop must prevent dispatching a concurrent replacement prompt: {text:?}"
+    );
+    assert_eq!(dones(&events), vec![(DoneStatus::Interrupted, None)]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_concurrent_steer_preempted_with_cancelled_error_confirms_cutover() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_executable_script(
+        &dir,
+        "antigravity",
+        r#"#!/usr/bin/env python3
+import json, sys, threading
+
+lock = threading.Lock()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+prompt_num = 0
+p1_mid = None
+p2_mid = None
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy-preempt-err"}})
+    elif method == "session/cancel":
+        # Settle p2 with a -32800 cancelled RPC error while p1's cutover was still pending!
+        if p2_mid is not None:
+            send({"jsonrpc": "2.0", "id": p2_mid, "error": {"code": -32800, "message": "Request cancelled"}})
+            p2_mid = None
+    elif method == "session/prompt":
+        prompt_num += 1
+        text = msg["params"]["prompt"][0]["text"]
+        if prompt_num == 1:
+            p1_mid = mid
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-preempt-err",
+                "update": {"sessionUpdate": "tool_call", "toolCallId": "bg-p", "title": "work", "kind": "execute", "status": "in_progress"}
+            }})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-preempt-err",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "P1_OPEN"}}
+            }})
+        elif prompt_num == 2:
+            p2_mid = mid
+            # Close the tool without responding to p1 yet so open_tools becomes empty and steer C preempts!
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-preempt-err",
+                "update": {"sessionUpdate": "tool_call_update", "toolCallId": "bg-p", "status": "completed"}
+            }})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-preempt-err",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "TOOL_CLOSED"}}
+            }})
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-preempt-err",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"P3:{text}"}}
+            }})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#,
+    );
+    let harness = AcpHarness::antigravity().with_executable(&script);
+    let (controls, steer_tx, _token) = controls();
+    let mut stream = harness.run(request("first"), controls).await.unwrap();
+    let mut events = Vec::new();
+    let mut sent_b = false;
+    let mut sent_c = false;
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(6), stream.next())
+        .await
+        .expect("preempted concurrent steer must settle")
+    {
+        let ev = item.expect("event");
+        if matches!(&ev, AgentEvent::TextDelta { text } if text.contains("P1_OPEN")) && !sent_b {
+            sent_b = true;
+            steer_tx.send(SteerMessage::text("steer-b")).await.unwrap();
+        }
+        if matches!(&ev, AgentEvent::TextDelta { text } if text.contains("TOOL_CLOSED")) && !sent_c {
+            sent_c = true;
+            steer_tx.send(SteerMessage::text("steer-c")).await.unwrap();
+        }
+        let is_done = matches!(ev, AgentEvent::Done { .. });
+        events.push(ev);
+        if is_done {
+            drop(steer_tx);
+            break;
+        }
+    }
+    let steered_count = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::Steered { .. }))
+        .count();
+    assert_eq!(
+        steered_count, 2,
+        "both steer B's cutover and preempting steer C must emit Steered: {events:?}"
+    );
+    let text: String = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(text.contains("P3:steer-c"), "expected steer C reply: {text:?}");
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_post_stop_next_gen_steer_survives_stop_and_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_executable_script(
+        &dir,
+        "antigravity",
+        r#"#!/usr/bin/env python3
+import json, sys, threading
+
+lock = threading.Lock()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+active_mid = None
+prompt_num = 0
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy-post-stop"}})
+    elif method == "session/cancel":
+        if active_mid is not None:
+            send({"jsonrpc": "2.0", "id": active_mid, "result": {"stopReason": "cancelled"}})
+            active_mid = None
+    elif method == "session/prompt":
+        prompt_num += 1
+        text = msg["params"]["prompt"][0]["text"]
+        if prompt_num == 1:
+            active_mid = mid
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-post-stop",
+                "update": {"sessionUpdate": "tool_call", "toolCallId": "bg-ps", "title": "work", "kind": "execute", "status": "in_progress"}
+            }})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-post-stop",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "P1_READY"}}
+            }})
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-post-stop",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"RAN:{text}"}}
+            }})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#,
+    );
+    let harness = AcpHarness::antigravity().with_executable(&script);
+    let (controls, steer_tx, _token) = controls();
+    let turn = controls.turn.clone();
+    let mut stream = harness.run(request("first"), controls).await.unwrap();
+    let mut events = Vec::new();
+    let mut fired = false;
+    let mut done_count = 0;
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(6), stream.next())
+        .await
+        .expect("post-stop steer must settle")
+    {
+        let ev = item.expect("event");
+        if matches!(&ev, AgentEvent::TextDelta { text } if text.contains("P1_READY")) && !fired {
+            fired = true;
+            // Stop turn 1, then immediately send a steer tagged for generation 2.
+            turn.stop_turn_for(1);
+            turn.record_steer_gen("msg-post-stop", 2);
+            steer_tx
+                .send(SteerMessage {
+                    prompt: "after-stop".into(),
+                    message_id: Some("msg-post-stop".into()),
+                    attachments: vec![],
+                    config: None,
+                })
+                .await
+                .unwrap();
+        }
+        if matches!(ev, AgentEvent::Done { .. }) {
+            done_count += 1;
+            events.push(ev);
+            if done_count == 2 {
+                drop(steer_tx);
+                break;
+            }
+            continue;
+        }
+        events.push(ev);
+    }
+    let text: String = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        text.contains("RAN:after-stop"),
+        "post-stop gen-2 steer must survive Stop(1) and run on turn 2: {text:?}"
+    );
+    assert_eq!(
+        dones(&events),
+        vec![
+            (DoneStatus::Interrupted, None),
+            (DoneStatus::Completed, None),
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unresponsive_superseded_prompt_does_not_block_later_config_steer() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_executable_script(
+        &dir,
+        "antigravity",
+        r#"#!/usr/bin/env python3
+import json, sys
+
+prompt_num = 0
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {
+            "sessionId": "agy-unresp",
+            "configOptions": [
+                {"id": "model", "currentValue": "m1", "options": [{"value": "m1", "name": "M1"}, {"value": "m2", "name": "M2"}]}
+            ]
+        }}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/set_config_option":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": []}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        prompt_num += 1
+        if prompt_num == 1:
+            # Never respond to prompt #1!
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-unresp",
+                "update": {"sessionUpdate": "tool_call", "toolCallId": "bg-un", "title": "w", "kind": "execute", "status": "in_progress"}
+            }}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-unresp",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "P1_OPEN"}}
+            }}) + "\n")
+            sys.stdout.flush()
+        elif prompt_num == 2:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-unresp",
+                "update": {"sessionUpdate": "tool_call_update", "toolCallId": "bg-un", "status": "completed"}
+            }}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}) + "\n")
+            sys.stdout.flush()
+        else:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "agy-unresp",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "CFG_OK"}}
+            }}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}) + "\n")
+            sys.stdout.flush()
+"#,
+    );
+    let harness = AcpHarness::antigravity().with_executable(&script);
+    let (controls, steer_tx, _token) = controls();
+    let req = request("first");
+    let mut stream = harness.run(req.clone(), controls).await.unwrap();
+    let mut events = Vec::new();
+    let mut sent_p2 = false;
+    let mut done_count = 0;
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(6), stream.next())
+        .await
+        .expect("config steer must not wedge on unresponsive superseded prompt")
+    {
+        let ev = item.expect("event");
+        if matches!(&ev, AgentEvent::TextDelta { text } if text.contains("P1_OPEN")) && !sent_p2 {
+            sent_p2 = true;
+            steer_tx.send(SteerMessage::text("second")).await.unwrap();
+        }
+        if matches!(ev, AgentEvent::Done { .. }) {
+            done_count += 1;
+            if done_count == 1 {
+                let mut cfg = req.clone();
+                cfg.model = Some("m2".into());
+                steer_tx
+                    .send(SteerMessage {
+                        prompt: "third".into(),
+                        message_id: None,
+                        attachments: vec![],
+                        config: Some(Box::new(cfg)),
+                    })
+                    .await
+                    .unwrap();
+            } else {
+                events.push(ev);
+                drop(steer_tx);
+                break;
+            }
+        }
+        events.push(ev);
+    }
+    assert!(
+        events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text.contains("CFG_OK"))),
+        "later config steer must run even when superseded RPC never responded: {events:?}"
+    );
+}
