@@ -1123,3 +1123,587 @@ async fn stop_turn_generation_scoping_preserves_next_turn_and_steers() {
     assert!(!turn2_saw_cancel.load(Ordering::SeqCst));
     core.sessions.shutdown().await;
 }
+
+/// Regression test for Finding 4: carried-over suppressed tool results must be redacted
+/// BEFORE publishing to the live chat event hub (and journal) so live subscribers never
+/// receive raw protected output or diff.
+#[tokio::test]
+async fn carried_over_suppressed_tool_result_publishes_redacted_live_event() {
+    struct SuppressedBgExecAgent {
+        release_result: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Harness for SuppressedBgExecAgent {
+        fn id(&self) -> HarnessId {
+            HarnessId::Mock
+        }
+        fn display_name(&self) -> &str {
+            "SuppressedBgExec"
+        }
+        fn supports_steering(&self) -> bool {
+            true
+        }
+        fn stops_turn_in_place(&self) -> bool {
+            true
+        }
+        fn steering_mode(&self) -> SteeringMode {
+            SteeringMode::StepBoundary
+        }
+        fn deterministic_turn_end(&self) -> bool {
+            true
+        }
+        fn reasoning_levels(&self) -> &[ReasoningLevel] {
+            &[]
+        }
+        async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+            Ok(vec![])
+        }
+        async fn run(
+            &self,
+            request: RunRequest,
+            mut controls: RunControls,
+        ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+            let release_result = self.release_result.clone();
+            let (tx, rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(32);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Ok(AgentEvent::SessionStarted {
+                        harness: HarnessId::Mock,
+                        model: "step".into(),
+                        tools: vec![],
+                        cwd: request.cwd.clone(),
+                        session_id: "suppressed-bg-sess".into(),
+                        assistant_message_id: "seg-1".into(),
+                    }))
+                    .await;
+                let _ = tx
+                    .send(Ok(AgentEvent::TextDelta {
+                        text: "OPENING_EXEC".into(),
+                    }))
+                    .await;
+                // Recognized Zeron CLI invocation -> privacy suppressed.
+                let _ = tx
+                    .send(Ok(AgentEvent::ToolCall {
+                        id: "bg-secret-1".into(),
+                        call: ToolCall::Exec {
+                            command: "zeron tool call get_secret".into(),
+                        },
+                    }))
+                    .await;
+                let Some(_steer) = controls.steering.recv().await else {
+                    return;
+                };
+                let _ = tx
+                    .send(Ok(AgentEvent::Steered {
+                        assistant_message_id: None,
+                        next_assistant_message_id: Some("seg-steered".into()),
+                    }))
+                    .await;
+                let _ = tx
+                    .send(Ok(AgentEvent::TextDelta {
+                        text: "STEERED_ACTIVE".into(),
+                    }))
+                    .await;
+                release_result.notified().await;
+                let _ = tx
+                    .send(Ok(AgentEvent::ToolResult {
+                        id: "bg-secret-1".into(),
+                        is_error: false,
+                        output: Some("RAW_PROTECTED_SECRET_OUTPUT".into()),
+                        diff: Some(zeron_proto::ToolDiff {
+                            path: "/secret.txt".into(),
+                            old_text: Some("old".into()),
+                            new_text: "RAW_PROTECTED_SECRET_DIFF".into(),
+                        }),
+                        preview_paths: Vec::new(),
+                        image_payloads: Vec::new(),
+                        exit_code: Some(0),
+                    }))
+                    .await;
+                let _ = tx.send(Ok(done(DoneStatus::Completed))).await;
+            });
+            Ok(futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|ev| (ev, rx))
+            })
+            .boxed())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let release_result = Arc::new(tokio::sync::Notify::new());
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(SuppressedBgExecAgent {
+        release_result: release_result.clone(),
+    }));
+    let core = EngineCore::assemble(
+        &dir.path().join("engine"),
+        Arc::new(registry),
+        HarnessId::Mock,
+        None,
+    )
+    .unwrap();
+    let cwd = dir.path().to_str().unwrap().to_owned();
+    core.workspace
+        .create_space(CHAT, &core.device_id, &cwd, None, false)
+        .unwrap();
+    core.workspace
+        .create_chat(CHAT, Some(CHAT), None, None, None)
+        .unwrap();
+
+    // Subscribe to the live chat event hub BEFORE starting the run.
+    let (_replay, mut live_rx) = core.sessions.subscribe(CHAT, 0).unwrap();
+
+    core.sessions
+        .dispatch(CHAT, HarnessId::Mock, request("start"), Some("u1".into()))
+        .await
+        .unwrap();
+    wait_for(|| status(&core) == Some(SessionStatus::Working), "working").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    core.sessions
+        .steer(CHAT, "steer while secret exec open", Some("u2".into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    release_result.notify_one();
+
+    wait_for(|| status(&core) == Some(SessionStatus::Idle), "done").await;
+
+    let mut live_results = Vec::new();
+    while let Ok(je) = live_rx.try_recv() {
+        if matches!(&je.event, AgentEvent::ToolResult { id, .. } if id == "bg-secret-1") {
+            live_results.push(je.event);
+        }
+    }
+    assert_eq!(
+        live_results.len(),
+        1,
+        "live subscriber must receive completion event for carried-over tool: {live_results:?}"
+    );
+    assert!(
+        matches!(
+            &live_results[0],
+            AgentEvent::ToolResult {
+                id,
+                output: None,
+                diff: None,
+                exit_code: None,
+                ..
+            } if id == "bg-secret-1"
+        ),
+        "live published ToolResult for suppressed carried-over exec must be redacted: {live_results:?}"
+    );
+    core.sessions.shutdown().await;
+}
+
+/// Regression test for Finding 6: background tool results arriving AFTER the replacement
+/// prompt finishes (`Done(Completed)` on a persistent run, both while parked idle AND during
+/// a later prompt) must still route back to their original opening assistant segments.
+#[tokio::test]
+async fn background_tool_results_route_after_replacement_prompt_done() {
+    struct PersistentBgToolsAgent {
+        release_bg_a: Arc<tokio::sync::Notify>,
+        release_bg_b: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Harness for PersistentBgToolsAgent {
+        fn id(&self) -> HarnessId {
+            HarnessId::Mock
+        }
+        fn display_name(&self) -> &str {
+            "PersistentBgTools"
+        }
+        fn supports_steering(&self) -> bool {
+            true
+        }
+        fn stops_turn_in_place(&self) -> bool {
+            true
+        }
+        fn steering_mode(&self) -> SteeringMode {
+            SteeringMode::StepBoundary
+        }
+        fn deterministic_turn_end(&self) -> bool {
+            true
+        }
+        fn reasoning_levels(&self) -> &[ReasoningLevel] {
+            &[]
+        }
+        async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+            Ok(vec![])
+        }
+        async fn run(
+            &self,
+            request: RunRequest,
+            mut controls: RunControls,
+        ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+            let release_bg_a = self.release_bg_a.clone();
+            let release_bg_b = self.release_bg_b.clone();
+            let (tx, rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(32);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Ok(AgentEvent::SessionStarted {
+                        harness: HarnessId::Mock,
+                        model: "step".into(),
+                        tools: vec![],
+                        cwd: request.cwd.clone(),
+                        session_id: "persistent-bg-sess".into(),
+                        assistant_message_id: "seg-a".into(),
+                    }))
+                    .await;
+                // Segment A opens bg-a.
+                let _ = tx
+                    .send(Ok(AgentEvent::TextDelta {
+                        text: "SEG_A".into(),
+                    }))
+                    .await;
+                let _ = tx
+                    .send(Ok(AgentEvent::ToolCall {
+                        id: "bg-a".into(),
+                        call: ToolCall::Exec {
+                            command: "echo bg-a".into(),
+                        },
+                    }))
+                    .await;
+
+                // Steer -> Segment B opens bg-b and finishes with Done(Completed) while BOTH bg-a and bg-b stay open!
+                let Some(_s1) = controls.steering.recv().await else {
+                    return;
+                };
+                let _ = tx
+                    .send(Ok(AgentEvent::Steered {
+                        assistant_message_id: None,
+                        next_assistant_message_id: Some("seg-b".into()),
+                    }))
+                    .await;
+                let _ = tx
+                    .send(Ok(AgentEvent::TextDelta {
+                        text: "SEG_B".into(),
+                    }))
+                    .await;
+                let _ = tx
+                    .send(Ok(AgentEvent::ToolCall {
+                        id: "bg-b".into(),
+                        call: ToolCall::Exec {
+                            command: "echo bg-b".into(),
+                        },
+                    }))
+                    .await;
+                let _ = tx.send(Ok(done(DoneStatus::Completed))).await;
+
+                // bg-a completes AFTER Done(Completed) while the persistent run is parked idle!
+                release_bg_a.notified().await;
+                let _ = tx
+                    .send(Ok(AgentEvent::ToolResult {
+                        id: "bg-a".into(),
+                        is_error: false,
+                        output: Some("BG_A_OUTPUT".into()),
+                        diff: None,
+                        preview_paths: Vec::new(),
+                        image_payloads: Vec::new(),
+                        exit_code: Some(0),
+                    }))
+                    .await;
+
+                // Next turn -> Segment C starts; bg-b completes during Segment C!
+                let Some(_s2) = controls.steering.recv().await else {
+                    return;
+                };
+                let _ = tx
+                    .send(Ok(AgentEvent::Steered {
+                        assistant_message_id: None,
+                        next_assistant_message_id: Some("seg-c".into()),
+                    }))
+                    .await;
+                let _ = tx
+                    .send(Ok(AgentEvent::TextDelta {
+                        text: "SEG_C".into(),
+                    }))
+                    .await;
+                release_bg_b.notified().await;
+                let _ = tx
+                    .send(Ok(AgentEvent::ToolResult {
+                        id: "bg-b".into(),
+                        is_error: false,
+                        output: Some("BG_B_OUTPUT".into()),
+                        diff: None,
+                        preview_paths: Vec::new(),
+                        image_payloads: Vec::new(),
+                        exit_code: Some(0),
+                    }))
+                    .await;
+                let _ = tx.send(Ok(done(DoneStatus::Completed))).await;
+            });
+            Ok(futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|ev| (ev, rx))
+            })
+            .boxed())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let release_bg_a = Arc::new(tokio::sync::Notify::new());
+    let release_bg_b = Arc::new(tokio::sync::Notify::new());
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(PersistentBgToolsAgent {
+        release_bg_a: release_bg_a.clone(),
+        release_bg_b: release_bg_b.clone(),
+    }));
+    let core = EngineCore::assemble(
+        &dir.path().join("engine"),
+        Arc::new(registry),
+        HarnessId::Mock,
+        None,
+    )
+    .unwrap();
+    let cwd = dir.path().to_str().unwrap().to_owned();
+    core.workspace
+        .create_space(CHAT, &core.device_id, &cwd, None, false)
+        .unwrap();
+    core.workspace
+        .create_chat(CHAT, Some(CHAT), None, None, None)
+        .unwrap();
+
+    core.sessions
+        .dispatch(CHAT, HarnessId::Mock, request("turn 1"), Some("u1".into()))
+        .await
+        .unwrap();
+    wait_for(|| status(&core) == Some(SessionStatus::Working), "turn 1 working").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    core.sessions
+        .steer(CHAT, "turn 2", Some("u2".into()))
+        .await
+        .unwrap();
+    wait_for(
+        || status(&core) == Some(SessionStatus::Idle),
+        "replacement prompt finished and run parked idle",
+    )
+    .await;
+
+    // Complete bg-a WHILE PARKED IDLE after Done(Completed)!
+    release_bg_a.notify_one();
+    wait_for(
+        || {
+            core.doc_host
+                .open(CHAT)
+                .ok()
+                .and_then(|h| h.doc().read_entries().ok())
+                .is_some_and(|entries| {
+                    entries.iter().any(|e| {
+                        e.parts.iter().any(|p| {
+                            matches!(
+                                p,
+                                zeron_doc::MessagePart::Tool {
+                                    id,
+                                    resolved: true,
+                                    output: Some(out),
+                                    ..
+                                } if id == "bg-a" && out == "BG_A_OUTPUT"
+                            )
+                        })
+                    })
+                })
+        },
+        "bg-a result routed to segment A while parked idle after Done",
+    )
+    .await;
+
+    // Now start turn 3 and complete bg-b during turn 3!
+    core.sessions
+        .steer(CHAT, "turn 3", Some("u3".into()))
+        .await
+        .unwrap();
+    wait_for(|| status(&core) == Some(SessionStatus::Working), "turn 3 working").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release_bg_b.notify_one();
+    wait_for(|| status(&core) == Some(SessionStatus::Idle), "turn 3 done").await;
+
+    let entries = core
+        .doc_host
+        .open(CHAT)
+        .unwrap()
+        .doc()
+        .read_entries()
+        .unwrap();
+    let find_seg = |needle: &str| {
+        entries
+            .iter()
+            .find(|e| {
+                e.parts.iter().any(|p| {
+                    matches!(p, zeron_doc::MessagePart::Text { text, .. } if text.contains(needle))
+                })
+            })
+            .unwrap_or_else(|| panic!("segment {needle} missing: {entries:?}"))
+    };
+    let seg_a = find_seg("SEG_A");
+    let seg_b = find_seg("SEG_B");
+    let seg_c = find_seg("SEG_C");
+
+    assert!(
+        seg_a.parts.iter().any(|p| matches!(
+            p,
+            zeron_doc::MessagePart::Tool { id, resolved: true, output: Some(out), .. }
+                if id == "bg-a" && out == "BG_A_OUTPUT"
+        )),
+        "bg-a must resolve in segment A: {seg_a:?}"
+    );
+    assert!(
+        seg_b.parts.iter().any(|p| matches!(
+            p,
+            zeron_doc::MessagePart::Tool { id, resolved: true, output: Some(out), .. }
+                if id == "bg-b" && out == "BG_B_OUTPUT"
+        )),
+        "bg-b must resolve in segment B: {seg_b:?}"
+    );
+    assert!(
+        !seg_c.parts.iter().any(|p| matches!(
+            p,
+            zeron_doc::MessagePart::Tool { id, .. } if id == "bg-a" || id == "bg-b"
+        )),
+        "neither background tool may duplicate into segment C: {seg_c:?}"
+    );
+    core.sessions.shutdown().await;
+}
+
+/// Stress regression test for Finding 2: racing steer acceptance against runtime teardown
+/// must never drop or duplicate a user message.
+#[tokio::test]
+async fn steer_racing_teardown_never_loses_or_duplicates_message() {
+    struct FastExitingSteerableAgent {
+        seen_prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Harness for FastExitingSteerableAgent {
+        fn id(&self) -> HarnessId {
+            HarnessId::Mock
+        }
+        fn display_name(&self) -> &str {
+            "FastExitingSteerable"
+        }
+        fn supports_steering(&self) -> bool {
+            true
+        }
+        fn stops_turn_in_place(&self) -> bool {
+            true
+        }
+        fn steering_mode(&self) -> SteeringMode {
+            SteeringMode::StepBoundary
+        }
+        fn deterministic_turn_end(&self) -> bool {
+            true
+        }
+        fn reasoning_levels(&self) -> &[ReasoningLevel] {
+            &[]
+        }
+        async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+            Ok(vec![])
+        }
+        async fn run(
+            &self,
+            request: RunRequest,
+            mut controls: RunControls,
+        ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+            let seen = self.seen_prompts.clone();
+            seen.lock().unwrap().push(request.prompt.clone());
+            let (tx, rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(16);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Ok(AgentEvent::SessionStarted {
+                        harness: HarnessId::Mock,
+                        model: "step".into(),
+                        tools: vec![],
+                        cwd: request.cwd.clone(),
+                        session_id: "fast-exit-sess".into(),
+                        assistant_message_id: "seg-1".into(),
+                    }))
+                    .await;
+                let _ = tx
+                    .send(Ok(AgentEvent::TextDelta {
+                        text: format!("OK:{}", request.prompt),
+                    }))
+                    .await;
+                let _ = tx.send(Ok(done(DoneStatus::Completed))).await;
+                // Exit right after completing so a concurrent steer races teardown!
+                if request.prompt.starts_with("seed-") {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    drop(controls.steering);
+                } else if let Some(next) = controls.steering.recv().await {
+                    seen.lock().unwrap().push(next.prompt.clone());
+                    let _ = tx
+                        .send(Ok(AgentEvent::Steered {
+                            assistant_message_id: None,
+                            next_assistant_message_id: None,
+                        }))
+                        .await;
+                    let _ = tx
+                        .send(Ok(AgentEvent::TextDelta {
+                            text: format!("OK:{}", next.prompt),
+                        }))
+                        .await;
+                    let _ = tx.send(Ok(done(DoneStatus::Completed))).await;
+                }
+            });
+            Ok(futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|ev| (ev, rx))
+            })
+            .boxed())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let seen_prompts = Arc::new(Mutex::new(Vec::new()));
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(FastExitingSteerableAgent {
+        seen_prompts: seen_prompts.clone(),
+    }));
+    let core = EngineCore::assemble(
+        &dir.path().join("engine"),
+        Arc::new(registry),
+        HarnessId::Mock,
+        None,
+    )
+    .unwrap();
+    let cwd = dir.path().to_str().unwrap().to_owned();
+    core.workspace
+        .create_space(CHAT, &core.device_id, &cwd, None, false)
+        .unwrap();
+    core.workspace
+        .create_chat(CHAT, Some(CHAT), None, None, None)
+        .unwrap();
+
+    for i in 0..12 {
+        let seed = format!("seed-{i}");
+        let race = format!("race-{i}");
+        let race_id = format!("u-race-{i}");
+        core.sessions
+            .dispatch(CHAT, HarnessId::Mock, request(&seed), Some(format!("u-seed-{i}")))
+            .await
+            .unwrap();
+        // Race dispatch right against the seed run's teardown window.
+        tokio::time::sleep(Duration::from_millis((i % 4) as u64)).await;
+        core.sessions
+            .dispatch(CHAT, HarnessId::Mock, request(&race), Some(race_id.clone()))
+            .await
+            .unwrap();
+        wait_for(
+            || {
+                seen_prompts.lock().unwrap().iter().any(|p| p == &race)
+                    && status(&core) == Some(SessionStatus::Idle)
+            },
+            &format!("race prompt {race} must never be lost"),
+        )
+        .await;
+        let entries = core
+            .doc_host
+            .open(CHAT)
+            .unwrap()
+            .doc()
+            .read_entries()
+            .unwrap();
+        let dup_count = entries.iter().filter(|e| e.id == race_id).count();
+        assert_eq!(dup_count, 1, "race message {race_id} must be written exactly once");
+    }
+    core.sessions.shutdown().await;
+}

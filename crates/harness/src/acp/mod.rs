@@ -5550,8 +5550,22 @@ struct SupersededPrompt {
     had_progress: bool,
 }
 
+#[derive(Clone, Copy)]
+struct PendingSteerCutover {
+    predecessor_rpc_id: i64,
+    predecessor_settled: bool,
+}
+
 fn keep_after_stop(item_gen: Option<u64>, target_gen: Option<u64>) -> bool {
     matches!((item_gen, target_gen), (Some(g), Some(t)) if g > t)
+}
+
+fn note_stopped_gen(stopped_through_gen: &mut Option<u64>, generation: u64) {
+    *stopped_through_gen = Some(stopped_through_gen.map_or(generation, |prev| prev.max(generation)));
+}
+
+fn is_stopped_steer(item_gen: Option<u64>, stopped_through_gen: Option<u64>) -> bool {
+    matches!((item_gen, stopped_through_gen), (Some(g), Some(cutoff)) if g <= cutoff)
 }
 
 fn update_opens_tool(method: &str, params: &Value) -> bool {
@@ -5580,7 +5594,9 @@ fn track_open_tools(
         {
             open_tools.insert(id.clone());
         }
-        AgentEvent::ToolResult { id, .. } if !id.is_empty() => {
+        AgentEvent::ToolResult { id, .. }
+            if !id.is_empty() && id != zeron_proto::LIVE_PLAN_TOOL_ID =>
+        {
             closed_tools.insert(id.clone());
             open_tools.remove(id);
         }
@@ -5855,6 +5871,7 @@ async fn run_session(session: Session) {
         interrupt,
         turn: turn_control,
     } = controls;
+    turn_control.enable_generation_scoped_stop();
     let request_input = std::sync::Arc::new(request_input);
     let rules = ConfigRules {
         harness,
@@ -6115,14 +6132,14 @@ async fn run_session(session: Session) {
         &current_prompt,
         current_prompt_id.clone(),
     );
-    turn_control.enable_generation_scoped_stop();
     let mut current_rpc_id: Option<i64> = Some(initial_rpc_id);
     let mut turn: Option<BoxFuture<'static, Result<Value, HarnessError>>> = Some(initial_turn);
     let mut turn_gen: u64 = 1;
     let mut completed_turn_gen: u64 = 0;
+    let mut stopped_through_gen: Option<u64> = None;
     let mut superseded_prompts: std::collections::HashMap<i64, SupersededPrompt> =
         std::collections::HashMap::new();
-    let mut pending_steer_cutovers: VecDeque<i64> = VecDeque::new();
+    let mut pending_steer_cutover: Option<PendingSteerCutover> = None;
     let mut queued_steers: VecDeque<PromptInput> = VecDeque::new();
     let mut steering_call: Option<(PromptInput, BoxFuture<'static, Result<Value, HarnessError>>)> =
         None;
@@ -6146,6 +6163,7 @@ async fn run_session(session: Session) {
     let mut starve_deadline: Option<tokio::time::Instant> = None;
     let mut last_update_at = tokio::time::Instant::now();
     let mut open_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut carried_over_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut closed_tools = ClosedTools::default();
     const BUSY_RECENT: Duration = Duration::from_secs(3);
     const CANCEL_FLUSH: Duration = Duration::from_secs(2);
@@ -6159,7 +6177,7 @@ async fn run_session(session: Session) {
         () => {
             turn.is_none()
                 && superseded_prompts.is_empty()
-                && pending_steer_cutovers.is_empty()
+                && pending_steer_cutover.is_none()
                 && cancel_flush_deadline.is_none()
                 && queued_steers.is_empty()
                 && steering_call.is_none()
@@ -6217,7 +6235,7 @@ async fn run_session(session: Session) {
                     prompt_instructions.acknowledge_sent(true);
                 }
                 prompt_settled_at = Some(tokio::time::Instant::now());
-                open_tools.clear();
+                carried_over_tools.extend(open_tools.drain());
                 starve_deadline = None;
                 prompt_stall_deadline = None;
                 if let Some(id) = current_prompt_id.take() {
@@ -6255,18 +6273,20 @@ async fn run_session(session: Session) {
                         {
                             break 'main;
                         }
-                    } else {
+                    } else if !is_stopped_steer(text.turn_gen, stopped_through_gen) {
                         queued_steers.push_back(text);
                     }
                     while let Some(next_text) = steer_backlog.pop_front() {
-                        queued_steers.push_back(next_text);
+                        if !is_stopped_steer(next_text.turn_gen, stopped_through_gen) {
+                            queued_steers.push_back(next_text);
+                        }
                     }
                 }
                 let replacement_rejected = match &res {
                     Err(err) => !is_cancelled_prompt_error(err),
                     Ok(resp) => resp.get("stopReason").and_then(Value::as_str) == Some("error"),
                 };
-                let had_unconfirmed_cutover = !pending_steer_cutovers.is_empty();
+                let had_unconfirmed_cutover = pending_steer_cutover.is_some();
                 let mut consumer_gone = false;
                 while let Ok(inc) = incoming.try_recv() {
                     match inc {
@@ -6275,7 +6295,19 @@ async fn run_session(session: Session) {
                             let events =
                                 session_update_events(&method, &params, &session_id, &mut subagents);
                             for ev in events {
+                                let carried = match &ev {
+                                    AgentEvent::ToolCall { id, .. }
+                                    | AgentEvent::ToolResult { id, .. } => {
+                                        id != zeron_proto::LIVE_PLAN_TOOL_ID
+                                            && (carried_over_tools.contains(id)
+                                                || closed_tools.contains(id))
+                                    }
+                                    _ => false,
+                                };
                                 track_open_tools(&ev, opens_tool, &mut open_tools, &mut closed_tools);
+                                if let AgentEvent::ToolResult { id, .. } = &ev {
+                                    carried_over_tools.remove(id);
+                                }
                                 if (preempt_sent
                                     || stopping
                                     || interrupted
@@ -6283,6 +6315,30 @@ async fn run_session(session: Session) {
                                     && is_synthetic_cancel_chunk(harness, &ev)
                                 {
                                     continue;
+                                }
+                                if !carried
+                                    && !stopping
+                                    && !interrupted
+                                    && !replacement_rejected
+                                    && pending_steer_cutover
+                                        .as_ref()
+                                        .is_some_and(|c| c.predecessor_settled)
+                                    && is_turn_progress_event(&ev)
+                                {
+                                    pending_steer_cutover = None;
+                                    let (prev, next) = rotate(&mut assistant_message_id);
+                                    if !send(
+                                        &event_tx,
+                                        AgentEvent::Steered {
+                                            assistant_message_id: Some(prev),
+                                            next_assistant_message_id: Some(next),
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        consumer_gone = true;
+                                        break;
+                                    }
                                 }
                                 if !send(&event_tx, ev).await {
                                     consumer_gone = true;
@@ -6300,6 +6356,28 @@ async fn run_session(session: Session) {
                             {
                                 client.respond(&id, json!({ "outcome": { "outcome": "cancelled" } }));
                             } else {
+                                if !stopping
+                                    && !interrupted
+                                    && !replacement_rejected
+                                    && pending_steer_cutover
+                                        .as_ref()
+                                        .is_some_and(|c| c.predecessor_settled)
+                                {
+                                    pending_steer_cutover = None;
+                                    let (prev, next) = rotate(&mut assistant_message_id);
+                                    if !send(
+                                        &event_tx,
+                                        AgentEvent::Steered {
+                                            assistant_message_id: Some(prev),
+                                            next_assistant_message_id: Some(next),
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        consumer_gone = true;
+                                        break;
+                                    }
+                                }
                                 for ev in handle_server_request_live(
                                     &client,
                                     id,
@@ -6340,22 +6418,11 @@ async fn run_session(session: Session) {
                                     consumer_gone = true;
                                 }
                             }
-                            if !consumer_gone && pending_steer_cutovers.front() == Some(&rpc_id) {
-                                pending_steer_cutovers.pop_front();
-                                if !stopping && !interrupted && !replacement_rejected {
-                                    let (prev, next) = rotate(&mut assistant_message_id);
-                                    if !send(
-                                        &event_tx,
-                                        AgentEvent::Steered {
-                                            assistant_message_id: Some(prev),
-                                            next_assistant_message_id: Some(next),
-                                        },
-                                    )
-                                    .await
-                                    {
-                                        consumer_gone = true;
-                                    }
-                                }
+                            if !consumer_gone
+                                && let Some(cutover) = pending_steer_cutover.as_mut()
+                                && cutover.predecessor_rpc_id == rpc_id
+                            {
+                                cutover.predecessor_settled = true;
                             }
                         }
                         _ => {}
@@ -6368,7 +6435,7 @@ async fn run_session(session: Session) {
                     break 'main;
                 }
                 if !stopping && !interrupted && !replacement_rejected {
-                    while pending_steer_cutovers.pop_front().is_some() {
+                    if pending_steer_cutover.take().is_some() {
                         let (prev, next) = rotate(&mut assistant_message_id);
                         if !send(
                             &event_tx,
@@ -6379,15 +6446,11 @@ async fn run_session(session: Session) {
                         )
                         .await
                         {
-                            consumer_gone = true;
-                            break;
+                            break 'main;
                         }
                     }
-                    if consumer_gone {
-                        break 'main;
-                    }
                 } else {
-                    pending_steer_cutovers.clear();
+                    pending_steer_cutover = None;
                 }
                 let (prev, _next) = rotate(&mut assistant_message_id);
                 if !send(
@@ -6404,6 +6467,7 @@ async fn run_session(session: Session) {
                     break 'main;
                 }
                 let stopped = std::mem::take(&mut stopping);
+                queued_steers.retain(|p| !is_stopped_steer(p.turn_gen, stopped_through_gen));
                 let preempted = std::mem::take(&mut preempt_sent)
                     && !interrupted
                     && !stopped
@@ -6446,9 +6510,38 @@ async fn run_session(session: Session) {
                         break 'main;
                     }
                 }
+                queued_steers.retain(|p| !is_stopped_steer(p.turn_gen, stopped_through_gen));
                 if !queued_steers.is_empty() {
                     if !preempted {
                         turn_gen += 1;
+                        if turn_control.take_pending_stop_for(turn_gen) {
+                            note_stopped_gen(&mut stopped_through_gen, turn_gen);
+                            queued_steers.retain(|p| keep_after_stop(p.turn_gen, Some(turn_gen)));
+                            while let Some(next_text) = steer_backlog.pop_front() {
+                                if keep_after_stop(next_text.turn_gen, Some(turn_gen)) {
+                                    queued_steers.push_back(next_text);
+                                }
+                            }
+                            done_current = true;
+                            completed_turn_gen = turn_gen;
+                            if !send(
+                                &event_tx,
+                                AgentEvent::Done {
+                                    status: DoneStatus::Interrupted,
+                                    result: None,
+                                    error: None,
+                                    session_id: Some(session_id.clone()),
+                                },
+                            )
+                            .await
+                            {
+                                break 'main;
+                            }
+                            if !queued_steers.is_empty() {
+                                cancel_flush_deadline = Some(tokio::time::Instant::now());
+                            }
+                            continue 'main;
+                        }
                     }
                     let mut prompts = Vec::with_capacity(queued_steers.len() + 1);
                     if preempted && resend_unstarted && progress_seq != prompt_seq {
@@ -6470,7 +6563,7 @@ async fn run_session(session: Session) {
                         prompts.push(steer);
                     }
                     done_current = false;
-                    open_tools.clear();
+                    carried_over_tools.extend(open_tools.drain());
                     last_update_at = tokio::time::Instant::now();
                     prompt_seq += 1;
                     current_prompt_id =
@@ -6520,21 +6613,50 @@ async fn run_session(session: Session) {
                         prompt_stall_deadline = None;
                     }
                     if method == "session/update" {
-                        match params
-                            .get("update")
+                        let update = params.get("update");
+                        let update_kind = update
                             .and_then(|u| u.get("sessionUpdate"))
-                            .and_then(Value::as_str)
-                        {
+                            .and_then(Value::as_str);
+                        let tool_call_id = update
+                            .and_then(|u| u.get("toolCallId"))
+                            .and_then(Value::as_str);
+                        let is_carried_over_tool =
+                            matches!(update_kind, Some("tool_call") | Some("tool_call_update"))
+                                && tool_call_id.is_some_and(|id| {
+                                    id != zeron_proto::LIVE_PLAN_TOOL_ID
+                                        && (carried_over_tools.contains(id)
+                                            || closed_tools.contains(id))
+                                });
+                        match update_kind {
                             Some("agent_message_chunk")
                             | Some("agent_thought_chunk")
-                            | Some("tool_call")
-                            | Some("tool_call_update")
                             | Some("plan") => {
-                                if let Some(&owner_rpc_id) = pending_steer_cutovers.front() {
-                                    if let Some(sup) = superseded_prompts.get_mut(&owner_rpc_id) {
+                                if let Some(PendingSteerCutover {
+                                    predecessor_rpc_id,
+                                    predecessor_settled: false,
+                                }) = pending_steer_cutover
+                                {
+                                    if let Some(sup) =
+                                        superseded_prompts.get_mut(&predecessor_rpc_id)
+                                    {
                                         sup.had_progress = true;
                                     }
                                 } else {
+                                    progress_seq = prompt_seq;
+                                }
+                            }
+                            Some("tool_call") | Some("tool_call_update") => {
+                                if let Some(PendingSteerCutover {
+                                    predecessor_rpc_id,
+                                    predecessor_settled: false,
+                                }) = pending_steer_cutover
+                                {
+                                    if let Some(sup) =
+                                        superseded_prompts.get_mut(&predecessor_rpc_id)
+                                    {
+                                        sup.had_progress = true;
+                                    }
+                                } else if !is_carried_over_tool {
                                     progress_seq = prompt_seq;
                                 }
                             }
@@ -6575,8 +6697,21 @@ async fn run_session(session: Session) {
                     let events =
                         session_update_events(&method, &params, &session_id, &mut subagents);
                     let mut saw_turn_progress = false;
+                    let mut cutover_confirmed_now = false;
                     for ev in events {
+                        let carried = match &ev {
+                            AgentEvent::ToolCall { id, .. }
+                            | AgentEvent::ToolResult { id, .. } => {
+                                id != zeron_proto::LIVE_PLAN_TOOL_ID
+                                    && (carried_over_tools.contains(id)
+                                        || closed_tools.contains(id))
+                            }
+                            _ => false,
+                        };
                         track_open_tools(&ev, opens_tool, &mut open_tools, &mut closed_tools);
+                        if let AgentEvent::ToolResult { id, .. } = &ev {
+                            carried_over_tools.remove(id);
+                        }
                         if (preempt_sent
                             || stopping
                             || interrupted
@@ -6585,16 +6720,41 @@ async fn run_session(session: Session) {
                         {
                             continue;
                         }
-                        if is_turn_progress_event(&ev) {
+                        if !carried && is_turn_progress_event(&ev) {
                             saw_turn_progress = true;
+                            if !stopping
+                                && !interrupted
+                                && pending_steer_cutover
+                                    .as_ref()
+                                    .is_some_and(|c| c.predecessor_settled)
+                            {
+                                pending_steer_cutover = None;
+                                cutover_confirmed_now = true;
+                                let (prev, next) = rotate(&mut assistant_message_id);
+                                if !send(
+                                    &event_tx,
+                                    AgentEvent::Steered {
+                                        assistant_message_id: Some(prev),
+                                        next_assistant_message_id: Some(next),
+                                    },
+                                )
+                                .await
+                                {
+                                    break 'main;
+                                }
+                            }
                         }
                         if !send(&event_tx, ev).await {
                             break 'main;
                         }
                     }
                     if turn.is_some() && !boilerplate && saw_turn_progress {
-                        if let Some(&owner_rpc_id) = pending_steer_cutovers.front() {
-                            if let Some(sup) = superseded_prompts.get_mut(&owner_rpc_id) {
+                        if let Some(PendingSteerCutover {
+                            predecessor_rpc_id,
+                            predecessor_settled: false,
+                        }) = pending_steer_cutover
+                        {
+                            if let Some(sup) = superseded_prompts.get_mut(&predecessor_rpc_id) {
                                 sup.had_progress = true;
                                 if std::mem::take(&mut sup.instructions_attached) {
                                     prompt_instructions.acknowledge_sent(true);
@@ -6604,6 +6764,114 @@ async fn run_session(session: Session) {
                             && std::mem::take(&mut current_prompt.instructions_attached)
                         {
                             prompt_instructions.acknowledge_sent(true);
+                        }
+                    }
+                    if cutover_confirmed_now
+                        && turn.is_some()
+                        && concurrent_prompt_steer
+                        && !open_tools.is_empty()
+                        && !stopping
+                        && !interrupted
+                        && !preempt_sent
+                        && pending_steer_cutover.is_none()
+                    {
+                        queued_steers
+                            .retain(|p| !is_stopped_steer(p.turn_gen, stopped_through_gen));
+                        if let Some(mut next_prompt) = queued_steers.pop_front() {
+                            if interrupt.is_cancelled() {
+                                interrupt_sent = true;
+                                interrupted = true;
+                                client.notify(
+                                    "session/cancel",
+                                    Some(cancel_params(harness, &session_id)),
+                                );
+                                questions.cancel_all(&client);
+                                if let Some(pid) = crate::process::signal_target(&child) {
+                                    escalation_target = Some(pid);
+                                    escalation_deadline =
+                                        Some(tokio::time::Instant::now() + interrupt_grace);
+                                }
+                                continue 'main;
+                            }
+                            if turn_control.take_pending_stop_for(turn_gen) {
+                                note_stopped_gen(&mut stopped_through_gen, turn_gen);
+                                let target = Some(turn_gen);
+                                superseded_prompts.clear();
+                                pending_steer_cutover = None;
+                                queued_steers.retain(|p| keep_after_stop(p.turn_gen, target));
+                                steer_backlog.retain(|p| keep_after_stop(p.turn_gen, target));
+                                if keep_after_stop(next_prompt.turn_gen, target) {
+                                    queued_steers.push_front(next_prompt);
+                                }
+                                preempt_pending = false;
+                                preempt_deadline = None;
+                                stopping = true;
+                                stop_deadline = Some(tokio::time::Instant::now() + stop_timeout);
+                                client.notify(
+                                    "session/cancel",
+                                    Some(cancel_params(harness, &session_id)),
+                                );
+                                questions.cancel_all(&client);
+                                continue 'main;
+                            }
+                            if let Some(_prev_turn) = turn.take() {
+                                carried_over_tools.extend(open_tools.iter().cloned());
+                                let prev_attached =
+                                    std::mem::take(&mut current_prompt.instructions_attached);
+                                let prev_had_progress = progress_seq == prompt_seq;
+                                if let Some(prev_rpc_id) = current_rpc_id.take() {
+                                    superseded_prompts.insert(
+                                        prev_rpc_id,
+                                        SupersededPrompt {
+                                            instructions_attached: prev_attached,
+                                            had_progress: prev_had_progress,
+                                        },
+                                    );
+                                    pending_steer_cutover = Some(PendingSteerCutover {
+                                        predecessor_rpc_id: prev_rpc_id,
+                                        predecessor_settled: false,
+                                    });
+                                } else {
+                                    let (prev, next) = rotate(&mut assistant_message_id);
+                                    if !send(
+                                        &event_tx,
+                                        AgentEvent::Steered {
+                                            assistant_message_id: Some(prev),
+                                            next_assistant_message_id: Some(next),
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        break 'main;
+                                    }
+                                }
+                            }
+                            preempt_pending = preempt_steers && !queued_steers.is_empty();
+                            done_current = false;
+                            last_update_at = tokio::time::Instant::now();
+                            prompt_seq += 1;
+                            current_prompt_id =
+                                prompt_complete_extension.then(|| format!("zeron-p{prompt_seq}"));
+                            prompt_stall_deadline =
+                                if open_tools.is_empty() && questions.is_empty() {
+                                    prompt_stall.map(|d| tokio::time::Instant::now() + d)
+                                } else {
+                                    None
+                                };
+                            next_prompt.prepare(
+                                &mut prompt_instructions,
+                                prompt_transform,
+                                request.reasoning,
+                            );
+                            current_prompt = next_prompt;
+                            let (rpc_id, next_turn) = prompt_turn(
+                                client.clone(),
+                                session_id.clone(),
+                                &current_prompt,
+                                current_prompt_id.clone(),
+                            );
+                            current_rpc_id = Some(rpc_id);
+                            turn = Some(next_turn);
                         }
                     }
                     if harness == HarnessId::Antigravity && !boilerplate && turn.is_some() {
@@ -6617,6 +6885,7 @@ async fn run_session(session: Session) {
                         && !preempt_sent
                         && turn.is_some()
                         && open_tools.is_empty()
+                        && !queued_steers.is_empty()
                     {
                         client.notify("session/cancel", Some(cancel_params(harness, &session_id)));
                         questions.cancel_all(&client);
@@ -6635,6 +6904,26 @@ async fn run_session(session: Session) {
                     {
                         client.respond(&id, json!({ "outcome": { "outcome": "cancelled" } }));
                     } else {
+                        if !stopping
+                            && !interrupted
+                            && pending_steer_cutover
+                                .as_ref()
+                                .is_some_and(|c| c.predecessor_settled)
+                        {
+                            pending_steer_cutover = None;
+                            let (prev, next) = rotate(&mut assistant_message_id);
+                            if !send(
+                                &event_tx,
+                                AgentEvent::Steered {
+                                    assistant_message_id: Some(prev),
+                                    next_assistant_message_id: Some(next),
+                                },
+                            )
+                            .await
+                            {
+                                break 'main;
+                            }
+                        }
                         for ev in handle_server_request_live(
                             &client,
                             id,
@@ -6676,21 +6965,10 @@ async fn run_session(session: Session) {
                     }
                     if !stopping
                         && !interrupted
-                        && pending_steer_cutovers.front() == Some(&rpc_id)
+                        && let Some(cutover) = pending_steer_cutover.as_mut()
+                        && cutover.predecessor_rpc_id == rpc_id
                     {
-                        pending_steer_cutovers.pop_front();
-                        let (prev, next) = rotate(&mut assistant_message_id);
-                        if !send(
-                            &event_tx,
-                            AgentEvent::Steered {
-                                assistant_message_id: Some(prev),
-                                next_assistant_message_id: Some(next),
-                            },
-                        )
-                        .await
-                        {
-                            break 'main;
-                        }
+                        cutover.predecessor_settled = true;
                     }
                 }
                 Some(Incoming::Eof) | None => {
@@ -6769,6 +7047,9 @@ async fn run_session(session: Session) {
                                         session_update_events(&method, &params, &session_id, &mut subagents);
                                     for ev in events {
                                         track_open_tools(&ev, opens_tool, &mut open_tools, &mut closed_tools);
+                                        if let AgentEvent::ToolResult { id, .. } = &ev {
+                                            carried_over_tools.remove(id);
+                                        }
                                         if (preempt_sent
                                             || stopping
                                             || interrupted
@@ -6837,10 +7118,26 @@ async fn run_session(session: Session) {
                         starve_deadline =
                             Some(tokio::time::Instant::now() + STARVE_GRACE);
                     }
-                    queued_steers.push_back(text);
+                    if !is_stopped_steer(text.turn_gen, stopped_through_gen) {
+                        queued_steers.push_back(text);
+                    }
                 } else {
+                    if is_stopped_steer(text.turn_gen, stopped_through_gen) {
+                        queued_steers
+                            .retain(|p| !is_stopped_steer(p.turn_gen, stopped_through_gen));
+                        while let Some(next_text) = steer_backlog.pop_front() {
+                            if !is_stopped_steer(next_text.turn_gen, stopped_through_gen) {
+                                queued_steers.push_back(next_text);
+                            }
+                        }
+                        if !queued_steers.is_empty() {
+                            cancel_flush_deadline = Some(tokio::time::Instant::now());
+                        }
+                        continue 'main;
+                    }
                     turn_gen += 1;
                     if turn_control.take_pending_stop_for(turn_gen) {
+                        note_stopped_gen(&mut stopped_through_gen, turn_gen);
                         if keep_after_stop(text.turn_gen, Some(turn_gen)) {
                             queued_steers.push_front(text);
                         }
@@ -6878,7 +7175,7 @@ async fn run_session(session: Session) {
                         break 'main;
                     }
                     done_current = false;
-                    open_tools.clear();
+                    carried_over_tools.extend(open_tools.drain());
                     last_update_at = tokio::time::Instant::now();
                     prompt_seq += 1;
                     current_prompt_id =
@@ -6898,6 +7195,9 @@ async fn run_session(session: Session) {
                     turn = Some(next_turn);
                 }
                 while let Some(mut next_text) = steer_backlog.pop_front() {
+                    if is_stopped_steer(next_text.turn_gen, stopped_through_gen) {
+                        continue;
+                    }
                     if turn.is_some() && !interrupted {
                         next_text.prepare(
                             &mut prompt_instructions,
@@ -6916,11 +7216,13 @@ async fn run_session(session: Session) {
                 cancel_flush_deadline.unwrap_or_else(tokio::time::Instant::now)
             ), if cancel_flush_deadline.is_some() && !interrupted => {
                 cancel_flush_deadline = None;
+                queued_steers.retain(|p| !is_stopped_steer(p.turn_gen, stopped_through_gen));
                 if turn.is_none()
                     && let Some(mut text) = queued_steers.pop_front()
                 {
                     turn_gen += 1;
                     if turn_control.take_pending_stop_for(turn_gen) {
+                        note_stopped_gen(&mut stopped_through_gen, turn_gen);
                         if keep_after_stop(text.turn_gen, Some(turn_gen)) {
                             queued_steers.push_front(text);
                         }
@@ -6958,7 +7260,7 @@ async fn run_session(session: Session) {
                         break 'main;
                     }
                     done_current = false;
-                    open_tools.clear();
+                    carried_over_tools.extend(open_tools.drain());
                     last_update_at = tokio::time::Instant::now();
                     prompt_seq += 1;
                     current_prompt_id =
@@ -7001,7 +7303,8 @@ async fn run_session(session: Session) {
                     break 'main;
                 }
                 superseded_prompts.clear();
-                pending_steer_cutovers.clear();
+                pending_steer_cutover = None;
+                carried_over_tools.extend(open_tools.drain());
                 done_current = true;
                 completed_turn_gen = turn_gen;
                 if !send(
@@ -7021,9 +7324,11 @@ async fn run_session(session: Session) {
                 {
                     break 'main;
                 }
+                queued_steers.retain(|p| !is_stopped_steer(p.turn_gen, stopped_through_gen));
                 if let Some(mut text) = queued_steers.pop_front() {
                     turn_gen += 1;
                     if turn_control.take_pending_stop_for(turn_gen) {
+                        note_stopped_gen(&mut stopped_through_gen, turn_gen);
                         if keep_after_stop(text.turn_gen, Some(turn_gen)) {
                             queued_steers.push_front(text);
                         }
@@ -7061,7 +7366,7 @@ async fn run_session(session: Session) {
                         break 'main;
                     }
                     done_current = false;
-                    open_tools.clear();
+                    carried_over_tools.extend(open_tools.drain());
                     last_update_at = tokio::time::Instant::now();
                     prompt_seq += 1;
                     current_prompt_id =
@@ -7104,6 +7409,13 @@ async fn run_session(session: Session) {
                 }
             }, if (released.is_some() || (steering_open && deferred.is_empty())) && !interrupted => match steer {
                 Some(msg) => {
+                    if is_stopped_steer(
+                        turn_control.peek_steer_gen(msg.message_id.as_deref()),
+                        stopped_through_gen,
+                    ) {
+                        let _ = turn_control.take_steer_gen(msg.message_id.as_deref());
+                        continue 'main;
+                    }
                     if msg.config.is_some() && !quiet!() {
                         deferred.push_back(msg);
                         if deferred_check_deadline.is_none() {
@@ -7123,7 +7435,7 @@ async fn run_session(session: Session) {
                         enum ConfigWait {
                             Applied(Result<Value, HarnessError>),
                             Interrupted,
-                            Stopped(Option<u64>),
+                            Stopped,
                         }
                         let wait_outcome = tokio::select! {
                             res = select_session_config(
@@ -7140,59 +7452,38 @@ async fn run_session(session: Session) {
                                 interrupted = true;
                                 ConfigWait::Interrupted
                             }
-                            target = async {
+                            _ = async {
                                 loop {
                                     let target = turn_control.stop_requested_for().await;
                                     let matches_this = target.is_none_or(|g| {
                                         msg_turn_gen.map_or(g > completed_turn_gen, |mg| g >= mg)
                                     });
                                     if matches_this {
-                                        break target;
+                                        break;
                                     }
                                 }
-                            } => ConfigWait::Stopped(target),
+                            } => ConfigWait::Stopped,
                         };
                         let applied = match wait_outcome {
                             ConfigWait::Applied(res) => res,
                             ConfigWait::Interrupted => break 'main,
-                            ConfigWait::Stopped(target) => {
-                                let mut kept_deferred = VecDeque::new();
-                                while let Some(d) = deferred.pop_front() {
-                                    if keep_after_stop(
-                                        turn_control.peek_steer_gen(d.message_id.as_deref()),
-                                        target,
-                                    ) {
-                                        kept_deferred.push_back(d);
-                                    } else {
-                                        let _ = turn_control.take_steer_gen(d.message_id.as_deref());
-                                    }
-                                }
-                                deferred = kept_deferred;
-                                if deferred.is_empty() {
-                                    deferred_check_deadline = None;
-                                }
-                                if let Some(r) = released.take() {
-                                    if keep_after_stop(
-                                        turn_control.peek_steer_gen(r.message_id.as_deref()),
-                                        target,
-                                    ) {
-                                        released = Some(r);
-                                    } else {
-                                        let _ = turn_control.take_steer_gen(r.message_id.as_deref());
-                                    }
-                                }
+                            ConfigWait::Stopped => {
                                 done_current = true;
-                                turn_gen = target.unwrap_or(turn_gen + 1).max(turn_gen);
-                                completed_turn_gen = turn_gen;
-                                if !send(&event_tx, AgentEvent::Done {
-                                    status: DoneStatus::Interrupted,
-                                    result: None,
-                                    error: None,
-                                    session_id: Some(session_id.clone()),
-                                }).await {
-                                    break 'main;
-                                }
-                                continue 'main;
+                                // An in-flight session/set_config_option or session/set_model RPC
+                                // was abandoned mid-flight and may still be applied by the child.
+                                // Retire the child cleanly after reporting Done(Interrupted) so no
+                                // subsequent prompt can run under a drifted model or config.
+                                let _ = send(
+                                    &event_tx,
+                                    AgentEvent::Done {
+                                        status: DoneStatus::Interrupted,
+                                        result: None,
+                                        error: None,
+                                        session_id: Some(session_id.clone()),
+                                    },
+                                )
+                                .await;
+                                break 'main;
                             }
                         };
                         match applied {
@@ -7253,6 +7544,7 @@ async fn run_session(session: Session) {
                     } else if turn.is_none() {
                         turn_gen += 1;
                         if turn_control.take_pending_stop_for(turn_gen) {
+                            note_stopped_gen(&mut stopped_through_gen, turn_gen);
                             if keep_after_stop(prompt.turn_gen, Some(turn_gen)) {
                                 queued_steers.push_back(prompt);
                             }
@@ -7284,7 +7576,7 @@ async fn run_session(session: Session) {
                             break 'main;
                         }
                         done_current = false;
-                        open_tools.clear();
+                        carried_over_tools.extend(open_tools.drain());
                         last_update_at = tokio::time::Instant::now();
                         prompt_seq += 1;
                         current_prompt_id =
@@ -7321,6 +7613,7 @@ async fn run_session(session: Session) {
                         && !open_tools.is_empty()
                         && !stopping
                         && !preempt_sent
+                        && pending_steer_cutover.is_none()
                     {
                         if interrupt.is_cancelled() {
                             interrupt_sent = true;
@@ -7335,9 +7628,10 @@ async fn run_session(session: Session) {
                             continue 'main;
                         }
                         if turn_control.take_pending_stop_for(turn_gen) {
+                            note_stopped_gen(&mut stopped_through_gen, turn_gen);
                             let target = Some(turn_gen);
                             superseded_prompts.clear();
-                            pending_steer_cutovers.clear();
+                            pending_steer_cutover = None;
                             queued_steers.retain(|p| keep_after_stop(p.turn_gen, target));
                             steer_backlog.retain(|p| keep_after_stop(p.turn_gen, target));
                             if let Some((text, _)) = steering_call.take()
@@ -7384,6 +7678,7 @@ async fn run_session(session: Session) {
                             continue 'main;
                         }
                         if let Some(_prev_turn) = turn.take() {
+                            carried_over_tools.extend(open_tools.iter().cloned());
                             let prev_attached =
                                 std::mem::take(&mut current_prompt.instructions_attached);
                             let prev_had_progress = progress_seq == prompt_seq;
@@ -7395,7 +7690,10 @@ async fn run_session(session: Session) {
                                         had_progress: prev_had_progress,
                                     },
                                 );
-                                pending_steer_cutovers.push_back(prev_rpc_id);
+                                pending_steer_cutover = Some(PendingSteerCutover {
+                                    predecessor_rpc_id: prev_rpc_id,
+                                    predecessor_settled: false,
+                                });
                             } else {
                                 let (prev, next) = rotate(&mut assistant_message_id);
                                 if !send(
@@ -7459,14 +7757,23 @@ async fn run_session(session: Session) {
 
             target_gen = turn_control.stop_requested_for(), if !interrupted => {
                 if turn.is_some() {
-                    if target_gen.is_some_and(|g| g != turn_gen) {
+                    if let Some(g) = target_gen && g != turn_gen {
+                        if g < turn_gen {
+                            note_stopped_gen(&mut stopped_through_gen, g);
+                        }
                         continue 'main;
                     }
-                } else if target_gen.is_some_and(|g| g <= completed_turn_gen) {
+                } else if let Some(g) = target_gen && g <= completed_turn_gen {
+                    note_stopped_gen(&mut stopped_through_gen, g);
                     continue 'main;
                 }
+                if let Some(g) = target_gen {
+                    note_stopped_gen(&mut stopped_through_gen, g);
+                } else if turn.is_some() {
+                    note_stopped_gen(&mut stopped_through_gen, turn_gen);
+                }
                 superseded_prompts.clear();
-                pending_steer_cutovers.clear();
+                pending_steer_cutover = None;
                 let mut dropped_any = false;
                 let before_queued = queued_steers.len();
                 queued_steers.retain(|p| keep_after_stop(p.turn_gen, target_gen));
@@ -7537,7 +7844,9 @@ async fn run_session(session: Session) {
                         turn_gen = turn_gen.max(target);
                     }
                     while let Some(next_text) = steer_backlog.pop_front() {
-                        queued_steers.push_back(next_text);
+                        if !is_stopped_steer(next_text.turn_gen, stopped_through_gen) {
+                            queued_steers.push_back(next_text);
+                        }
                     }
                     if !open_tools.is_empty() {
                         client.notify("session/cancel", Some(cancel_params(harness, &session_id)));
@@ -7560,7 +7869,7 @@ async fn run_session(session: Session) {
 
             _ = interrupt.cancelled(), if !interrupt_sent => {
                 superseded_prompts.clear();
-                pending_steer_cutovers.clear();
+                pending_steer_cutover = None;
                 deferred.clear();
                 deferred_check_deadline = None;
                 interrupt_sent = true;
