@@ -87,6 +87,19 @@ impl From<EngineError> for Failure {
     }
 }
 
+pub(crate) fn claude_base_url(claude: bool, input: Option<&str>) -> Result<Option<String>, EngineError> {
+    let Some(value) = input.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(None) };
+    let invalid = || EngineError::Other("Use an HTTPS base URL, or HTTP on localhost, without credentials, a query, or a fragment.".into());
+    let url = reqwest::Url::parse(value).map_err(|_| invalid())?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !claude || !url.has_host() || !(url.scheme() == "https" || (local && url.scheme() == "http"))
+        || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(Some(url.as_str().trim_end_matches('/').to_owned()))
+}
+
 impl CloudClient {
     pub fn unavailable() -> Self {
         Self { target: None }
@@ -591,6 +604,13 @@ impl CloudClient {
         key: &str,
         authorized_devices: Vec<String>,
     ) -> Result<VaultStatus, EngineError> {
+        self.put_api_key_at(provider, key, authorized_devices, None).await
+    }
+
+    async fn put_api_key_at(
+        &self, provider: VaultProvider, key: &str, authorized_devices: Vec<String>, base_url: Option<&str>,
+    ) -> Result<VaultStatus, EngineError> {
+        let base_url = claude_base_url(provider == VaultProvider::AnthropicKey, base_url)?;
         if !provider.is_api_key() {
             return Err(EngineError::Other(format!(
                 "{} is not an API-key provider",
@@ -608,7 +628,10 @@ impl CloudClient {
         }
         self.put_credential(
             provider,
-            serde_json::json!({ "key": key }),
+            match base_url {
+                Some(url) => serde_json::json!({ "endpointKey": key, "baseUrl": url }),
+                None => serde_json::json!({ "key": key }),
+            },
             authorized_devices,
         )
         .await
@@ -935,7 +958,9 @@ struct DevicesParams {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PutKeyParams {
+    base_url: Option<String>,
     provider: VaultProvider,
+    #[serde(alias = "endpointKey")]
     key: String,
     #[serde(default)]
     authorized_devices: Vec<String>,
@@ -1115,7 +1140,7 @@ pub(crate) async fn dispatch(
                 p.authorized_devices
             };
             let status = cloud
-                .put_api_key(p.provider, &p.key, devices)
+                .put_api_key_at(p.provider, &p.key, devices, p.base_url.as_deref())
                 .await
                 .map_err(failed)?;
             RpcReply::value(&status)

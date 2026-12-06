@@ -138,6 +138,30 @@ already-issued tokens age out on their own. API keys, Copilot and Devin get 1 h 
 reason (a Cursor sign-in key never past its own expiry), and GitHub grants are one-hour
 installation tokens.
 
+## Custom Claude provider usage
+
+Devices and Cloud append `/usage` to a custom Claude base URL and send the configured API key in
+`x-api-key`. Devices accept HTTPS and local HTTP. Cloud uses public HTTPS. The endpoint can
+return HTTP 200 with a JSON object under 64 KiB.
+
+```json
+{
+  "schema": "zeron.claude-usage.v1",
+  "active_key": "Key 2",
+  "keys": [{
+    "label": "Key 2",
+    "starting_credit_usd": 200,
+    "estimated_remaining_usd": 150,
+    "month": { "requests": 3 }
+  }]
+}
+```
+
+The provider row uses the active key’s label and monthly request count. In this example it shows
+$150 estimated remaining and 25% of credit used. A null remaining amount hides the meter.
+An empty key list indicates an unconfigured provider. A null active key with a nonempty list
+indicates that all keys are exhausted.
+
 ## Development
 
 ```sh

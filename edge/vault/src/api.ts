@@ -186,6 +186,7 @@ export type VaultMaterial =
   | { readonly authJson: Record<string, unknown> }
   | { readonly claudeAiOauth: Record<string, unknown> }
   | { readonly oauthToken: string; readonly expiresAt?: number }
+  | { readonly endpointKey: string; readonly baseUrl: string }
   | { readonly key: string; readonly expiresAt?: number }
   | { readonly copilotToken: string; readonly login: string }
   | { readonly devinCredentials: Record<string, unknown> }
@@ -209,6 +210,7 @@ export interface EnrollDeviceRequest {
 }
 
 export interface GrantRequest {
+  readonly supportsClaudeBaseUrl?: boolean;
   readonly provider: VaultProviderId;
   readonly deviceId: string;
   readonly ts: number;
@@ -233,6 +235,7 @@ export interface Grant {
 }
 
 export interface GrantManyRequest {
+  readonly supportsClaudeBaseUrl?: boolean;
   readonly providers: readonly VaultProviderId[];
   readonly deviceId: string;
   readonly ts: number;

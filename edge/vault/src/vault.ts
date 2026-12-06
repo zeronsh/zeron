@@ -170,7 +170,8 @@ export class Vault implements VaultRpc {
         request.deviceId,
         verified.value.parentId,
         request.repo,
-        caller.kind === "runner" ? request.inheritFrom : undefined
+        caller.kind === "runner" ? request.inheritFrom : undefined,
+        request.supportsClaudeBaseUrl === true
       );
       await this.audit(userId, {
         event: grant.ok ? "grant" : "grant_denied",
@@ -210,7 +211,8 @@ export class Vault implements VaultRpc {
                 userId,
                 provider,
                 request.deviceId,
-                verified.value.parentId
+                verified.value.parentId,
+                undefined, undefined, request.supportsClaudeBaseUrl === true
               )
             };
           } catch (error) {

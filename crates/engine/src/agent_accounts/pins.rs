@@ -150,7 +150,7 @@ impl AgentAccounts {
         match harness {
             HarnessId::ClaudeCode => {
                 let Some(slot) = self.read_slot(harness, account) else { return Ok(None) };
-                if !self.claude_slot_is_not_live(&slot).await {
+                if self.claude_key().is_none() && !self.claude_slot_is_not_live(&slot).await {
                     return Ok(None);
                 }
                 let oauth = slot.credentials.get("claudeAiOauth").cloned().unwrap_or_default();
@@ -202,6 +202,13 @@ impl crate::registry::RunEnvironment for PinRunEnvironment {
             }
             return Ok(());
         }
+        if harness == HarnessId::ClaudeCode && !request.env.contains_key("ANTHROPIC_API_KEY") && !request.env.contains_key("CLAUDE_CODE_OAUTH_TOKEN")
+            && let Some(slot) = self.0.claude_key()
+            && let Some(key) = str_field(&slot.credentials, "key")
+        {
+            request.env.insert("ANTHROPIC_API_KEY".into(), key);
+            request.env.insert("ANTHROPIC_BASE_URL".into(), str_field(&slot.credentials, "baseUrl").unwrap_or_else(|| "https://api.anthropic.com".into()));
+        }
         MuseRunEnvironment(self.0.clone()).prepare(harness, chat_id, request).await
     }
 
@@ -218,8 +225,11 @@ impl crate::registry::RunEnvironment for PinRunEnvironment {
                 return Some(run.credential);
             }
             if harness != HarnessId::Muse {
-                return Some(LIVE.to_owned());
+                return Some(self.0.claude_key().map_or_else(|| LIVE.to_owned(), |slot| slot.id));
             }
+        }
+        if harness == HarnessId::ClaudeCode && let Some(slot) = self.0.claude_key() {
+            return Some(slot.id);
         }
         MuseRunEnvironment(self.0.clone()).credential(harness, chat_id).await
     }
