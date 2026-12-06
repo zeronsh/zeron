@@ -381,11 +381,14 @@ function M.view(): Node
 						end,
 					},
 				}),
-				row("heavier_text", {
+				ui.show(function(): boolean
+					local p = ds.Locale.platform()
+					return p ~= "linux" and p ~= "windows"
+				end, row("heavier_text", {
 					label = ui.t("settings.appearance.heavier_text.label"),
 					description = ui.t("settings.appearance.heavier_text.description"),
 					control = ds.Switch { value = prefs.heavier_text, label = ui.t("settings.appearance.heavier_text.label") },
-				}),
+				})),
 				row("code_font", {
 					label = ui.t("settings.appearance.code_font.label"),
 					description = ui.t("settings.appearance.code_font.description"),
