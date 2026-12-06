@@ -422,4 +422,95 @@ export interface VaultRpc {
     caller: VaultCaller,
     request: ConnectionGrantManyRequest
   ): Promise<VaultResult<ConnectionGrantManyReply>>;
+
+  // ── Admin-only GitHub App helpers (used by admin.zeron.sh over the internal service binding) ──
+
+  /** Zeron Bot GitHub App configuration & installations + repositories. */
+  adminGithubAppInfo(): Promise<VaultResult<AdminGithubAppInfo>>;
+  /** Mint a 1-hour Zeron Bot installation token for syncing PRs or checking out a repo in a VM. */
+  adminGithubBotToken(request: AdminGithubBotTokenRequest): Promise<VaultResult<AdminGithubBotToken>>;
+  /** Start a GitHub OAuth device flow using the Zeron GitHub App client ID (for admin personal GH login). */
+  adminGithubDeviceStart(): Promise<VaultResult<AdminGithubDeviceStart>>;
+  /** Poll a GitHub OAuth device flow once using the Zeron GitHub App client ID. */
+  adminGithubDevicePoll(
+    deviceCode: string,
+    intervalSecs: number
+  ): Promise<VaultResult<AdminGithubDevicePoll>>;
+  /** Refresh an expiring GitHub App user-to-server token using the App client credentials. */
+  adminGithubRefreshUserToken(refreshToken: string): Promise<VaultResult<AdminGithubUserTokens>>;
 }
+
+export interface AdminGithubAppRepo {
+  readonly fullName: string;
+  readonly defaultBranch: string;
+  readonly private: boolean;
+  readonly description?: string;
+  readonly pushedAt: number;
+}
+
+export interface AdminGithubAppInstallation {
+  readonly id: number;
+  readonly target: string;
+  readonly targetType: string;
+  readonly repos: readonly AdminGithubAppRepo[];
+}
+
+export interface AdminGithubAppInfo {
+  readonly configured: boolean;
+  readonly slug?: string;
+  readonly installUrl?: string;
+  readonly installations: readonly AdminGithubAppInstallation[];
+}
+
+export interface AdminGithubBotTokenRequest {
+  /** Optional `owner/name` to scope the token to a single repository. */
+  readonly repo?: string;
+  /** Organization or account login (defaults to repo's owner or `"zeronsh"`). */
+  readonly owner?: string;
+  /** `"read"` restricts to read-only contents/metadata/pull_requests. */
+  readonly permissions?: "read" | "write";
+  /**
+   * Required when requesting a token for a repo outside first-party `zeronsh`.
+   * Must be the verifying admin's GitHub user token proving ownership or write
+   * access to `repo`; Vault verifies directly with GitHub and restricts the
+   * minted token to that single repository.
+   */
+  readonly ownerProofToken?: string;
+  /**
+   * Immutable GitHub numeric repository ID required for external repos outside
+   * first-party `zeronsh`. Vault verifies GitHub returns this exact ID and
+   * scopes the minted installation token via `repository_ids`.
+   */
+  readonly expectedRepoId?: number;
+}
+
+export interface AdminGithubBotToken {
+  readonly token: string;
+  readonly expiresAt: number;
+  readonly installationId: number;
+  readonly owner: string;
+  readonly appSlug?: string;
+}
+
+export interface AdminGithubDeviceStart {
+  readonly deviceCode: string;
+  readonly userCode: string;
+  readonly verificationUri: string;
+  readonly expiresInSecs: number;
+  readonly intervalSecs: number;
+}
+
+export interface AdminGithubUserTokens {
+  readonly accessToken: string;
+  readonly expiresAt?: number;
+  readonly refreshToken?: string;
+  readonly refreshTokenExpiresAt?: number;
+  readonly login?: string;
+  readonly avatarUrl?: string;
+}
+
+export type AdminGithubDevicePoll =
+  | { readonly state: "pending"; readonly intervalSecs?: number }
+  | { readonly state: "failed"; readonly error: string }
+  | { readonly state: "connected"; readonly tokens: AdminGithubUserTokens };
+

@@ -217,3 +217,106 @@ export const checkApp = async (clientId: string, pem: string, fetchFn: FetchFn):
   const response = await upstream(fetchFn, `${GITHUB_API}/app`, { headers: headers(jwt) });
   return response?.ok === true;
 };
+
+export interface AppInstallationSummary {
+  readonly id: number;
+  readonly target: string;
+  readonly targetType: string;
+}
+
+/** List every non-suspended installation of the GitHub App (`GET /app/installations`). */
+export const listAppInstallations = async (
+  jwt: string,
+  fetchFn: FetchFn
+): Promise<{ readonly ok: true; readonly installations: readonly AppInstallationSummary[] } | { readonly ok: false; readonly reason: string }> => {
+  const out: AppInstallationSummary[] = [];
+  let url: string | undefined = `${GITHUB_API}/app/installations?per_page=100`;
+  for (let page = 0; url && page < MAX_INSTALLATION_PAGES; page++) {
+    const response = await upstream(fetchFn, url, { headers: headers(jwt) });
+    if (!response) return { ok: false, reason: "timeout or network error" };
+    if (!response.ok) return { ok: false, reason: `GitHub HTTP ${response.status}` };
+    const body: unknown = await response.json().catch(() => undefined);
+    if (!Array.isArray(body)) return { ok: false, reason: "unexpected GitHub response" };
+    for (const item of body) {
+      const found = toInstallation(item);
+      if (found && !found.suspended && found.target) {
+        out.push({ id: found.id, target: found.target, targetType: found.targetType ?? "Organization" });
+      }
+    }
+    url = nextPage(response.headers.get("link"));
+  }
+  return { ok: true, installations: out };
+};
+
+export interface InstallationRepoSummary {
+  readonly fullName: string;
+  readonly defaultBranch: string;
+  readonly private: boolean;
+  readonly description?: string;
+  readonly pushedAt: number;
+}
+
+/** List repositories reachable by an installation access token (`GET /installation/repositories`). */
+export const listInstallationRepos = async (
+  installationToken: string,
+  fetchFn: FetchFn
+): Promise<readonly InstallationRepoSummary[]> => {
+  const out: InstallationRepoSummary[] = [];
+  let url: string | undefined = `${GITHUB_API}/installation/repositories?per_page=100`;
+  for (let page = 0; url && page < 5; page++) {
+    const response = await upstream(fetchFn, url, { headers: headers(installationToken) });
+    if (!response?.ok) break;
+    const body: unknown = await response.json().catch(() => undefined);
+    if (!isObject(body) || !Array.isArray(body.repositories)) break;
+    for (const item of body.repositories) {
+      if (!isObject(item) || !nonEmptyString(item.full_name)) continue;
+      const pushed = typeof item.pushed_at === "string" ? Date.parse(item.pushed_at) : 0;
+      out.push({
+        fullName: item.full_name,
+        defaultBranch: nonEmptyString(item.default_branch) ? item.default_branch : "main",
+        private: item.private === true,
+        ...(nonEmptyString(item.description) ? { description: item.description } : {}),
+        pushedAt: Number.isFinite(pushed) ? pushed : 0
+      });
+    }
+    url = nextPage(response.headers.get("link"));
+  }
+  out.sort((a, b) => b.pushedAt - a.pushedAt);
+  return out;
+};
+
+/** Mint an installation access token for either a single repo (by immutable ID or name) or the whole installation. */
+export const mintBotInstallationToken = async (
+  jwt: string,
+  installationId: number,
+  options: { readonly repositoryId?: number; readonly repository?: string; readonly readOnly: boolean },
+  fetchFn: FetchFn
+): Promise<InstallationToken> => {
+  const payload: Record<string, unknown> = {};
+  if (typeof options.repositoryId === "number" && Number.isSafeInteger(options.repositoryId) && options.repositoryId > 0) {
+    payload.repository_ids = [options.repositoryId];
+  } else if (options.repository) {
+    payload.repositories = [options.repository];
+  }
+  if (options.readOnly) {
+    payload.permissions = { contents: "read", metadata: "read", pull_requests: "read" };
+  }
+  const response = await upstream(fetchFn, `${GITHUB_API}/app/installations/${installationId}/access_tokens`, {
+    method: "POST",
+    headers: { ...headers(jwt), "content-type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  if (!response) return { kind: "failed", reason: "timeout or network error" };
+  if (response.status === 404) return { kind: "gone" };
+  if (response.status === 401 || response.status === 403) {
+    return { kind: "rejected", reason: `GitHub HTTP ${response.status}` };
+  }
+  if (!response.ok) return { kind: "failed", reason: `GitHub HTTP ${response.status}` };
+  const body: unknown = await response.json().catch(() => undefined);
+  const expiresAt = isObject(body) && typeof body.expires_at === "string" ? Date.parse(body.expires_at) : Number.NaN;
+  if (!isObject(body) || !nonEmptyString(body.token) || !Number.isFinite(expiresAt)) {
+    return { kind: "failed", reason: "unexpected GitHub response" };
+  }
+  return { kind: "ok", token: body.token, expiresAt };
+};
+
