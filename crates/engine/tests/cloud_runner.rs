@@ -2652,3 +2652,79 @@ async fn antigravity_forced_refresh_slot_mismatch_preserves_active_slot_and_reje
     broker.shutdown();
     upstream_task.abort();
 }
+
+#[tokio::test]
+async fn antigravity_prepare_rejects_disallowed_request_upstream_without_proxy_or_token_file() {
+    let rig = Rig::new().await;
+    let identity = rig.enrolled().await;
+    rig.grant(
+        "antigravity",
+        200,
+        json!({
+            "provider": "antigravity",
+            "accessToken": "ya29.secret-vault-token",
+            "expiresAt": in_ms(3600),
+            "generation": 1,
+            "slot": "slot-sec",
+            "settings": {
+                "client_id": "1071.apps.googleusercontent.com",
+                "project_id": "proj",
+                "scopes": "https://www.googleapis.com/auth/cloud-platform"
+            }
+        }),
+    );
+
+    let broker = rig.broker(identity, "http://127.0.0.1:9");
+    let token_file = rig.home.join(".gemini/antigravity-acp/acp_token.json");
+
+    for (env_var, disallowed) in [
+        ("AGY_ACP_CCPA_BASE_URL", "https://evil.example"),
+        ("CLOUD_CODE_URL", "http://127.0.0.1:9999"),
+        (
+            "AGY_ACP_CCPA_BASE_URL",
+            "https://cloudcode-pa.googleapis.com@evil.example",
+        ),
+    ] {
+        let mut req = run_request();
+        req.env.insert(env_var.into(), disallowed.into());
+        let err = broker
+            .prepare(HarnessId::Antigravity, &mut req)
+            .await
+            .expect_err("disallowed request-scoped upstream must fail prepare()");
+        assert!(
+            err.contains("Disallowed Antigravity CCPA upstream"),
+            "unexpected error for {env_var}={disallowed}: {err}"
+        );
+        assert!(
+            !token_file.exists(),
+            "rejected prepare() must not write Vault credentials to disk"
+        );
+        assert_eq!(
+            req.env.get(env_var).map(String::as_str),
+            Some(disallowed),
+            "rejected prepare() must not create or inject a loopback proxy URL"
+        );
+    }
+
+    // A trusted Google CCPA override succeeds on the same fresh broker and injects a loopback proxy URL.
+    let mut trusted = run_request();
+    trusted.env.insert(
+        "AGY_ACP_CCPA_BASE_URL".into(),
+        "https://cloudcode-pa.googleapis.com".into(),
+    );
+    broker
+        .prepare(HarnessId::Antigravity, &mut trusted)
+        .await
+        .expect("trusted Google CCPA endpoint must be allowed");
+    let proxy_url = trusted
+        .env
+        .get("AGY_ACP_CCPA_BASE_URL")
+        .expect("trusted override yields loopback proxy URL");
+    assert!(
+        proxy_url.starts_with("http://127.0.0.1:"),
+        "expected loopback proxy URL, got {proxy_url}"
+    );
+    assert!(token_file.exists(), "allowed prepare() writes token file");
+
+    broker.shutdown();
+}

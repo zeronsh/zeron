@@ -133,6 +133,17 @@ fn slice_utf8_cap(text: &str, cap: usize) -> &str {
     &text[..end]
 }
 
+fn slice_line_cap(text: &str, cap: usize) -> &str {
+    let capped = slice_utf8_cap(text, cap);
+    if capped.len() == text.len() {
+        return capped;
+    }
+    match capped.rfind(['\n', '\r']) {
+        Some(pos) if pos > 0 => &capped[..=pos],
+        _ => capped,
+    }
+}
+
 fn cap_diff_window(
     old_win: &str,
     new_win: &str,
@@ -152,25 +163,30 @@ fn cap_diff_window(
             similar::ChangeTag::Equal => {}
         }
     }
-    let old_lines: Vec<&str> = old_win.split_inclusive('\n').collect();
-    let new_lines: Vec<&str> = new_win.split_inclusive('\n').collect();
+    // Use similar's own line slices so op ranges stay 1-to-1 even on bare `\r` line endings.
+    let old_slices = text_diff.old_slices();
+    let new_slices = text_diff.new_slices();
     let mut fit_old_bytes = 0usize;
     let mut fit_new_bytes = 0usize;
+    let mut kept_change = false;
     for op in text_diff.ops() {
         let old_range = op.old_range();
         let new_range = op.new_range();
-        let op_old_bytes: usize = old_lines[old_range.clone()].iter().map(|l| l.len()).sum();
-        let op_new_bytes: usize = new_lines[new_range.clone()].iter().map(|l| l.len()).sum();
+        let op_old_bytes: usize = old_slices[old_range.clone()].iter().map(|l| l.len()).sum();
+        let op_new_bytes: usize = new_slices[new_range.clone()].iter().map(|l| l.len()).sum();
         if fit_old_bytes + op_old_bytes <= DIFF_TEXT_CAP
             && fit_new_bytes + op_new_bytes <= DIFF_TEXT_CAP
         {
             fit_old_bytes += op_old_bytes;
             fit_new_bytes += op_new_bytes;
+            if op.tag() != similar::DiffTag::Equal {
+                kept_change = true;
+            }
         } else {
-            if op.tag() == similar::DiffTag::Equal {
-                for (ol, nl) in old_lines[old_range]
+            if kept_change && op.tag() == similar::DiffTag::Equal {
+                for (ol, nl) in old_slices[old_range]
                     .iter()
-                    .zip(new_lines[new_range].iter())
+                    .zip(new_slices[new_range].iter())
                     .take(DIFF_CONTEXT_LINES)
                 {
                     if fit_old_bytes + ol.len() > DIFF_TEXT_CAP
@@ -185,15 +201,15 @@ fn cap_diff_window(
             break;
         }
     }
-    let (old_excerpt, new_excerpt) = if fit_old_bytes > 0 || fit_new_bytes > 0 {
+    let (old_excerpt, new_excerpt) = if kept_change {
         (
             old_win[..fit_old_bytes].to_owned(),
             new_win[..fit_new_bytes].to_owned(),
         )
     } else {
         (
-            slice_utf8_cap(old_win, DIFF_TEXT_CAP).to_owned(),
-            slice_utf8_cap(new_win, DIFF_TEXT_CAP).to_owned(),
+            slice_line_cap(old_win, DIFF_TEXT_CAP).to_owned(),
+            slice_line_cap(new_win, DIFF_TEXT_CAP).to_owned(),
         )
     };
     (
@@ -1323,6 +1339,48 @@ mod tests {
         let stat = zeron_doc::diff_stat(diff);
         assert_eq!(stat.additions, 3);
         assert_eq!(stat.deletions, 2);
+    }
+
+    #[test]
+    fn capped_diff_handles_bare_cr_line_endings_and_single_oversized_change_without_panicking() {
+        // 1. Bare `\r` (CR-only) file > 64 KiB must not panic when similar splits on `\r`.
+        let mut cr_middle = String::new();
+        for i in 0..2500 {
+            cr_middle.push_str(&format!("// cr line {i:04} padding padding padding\r"));
+        }
+        assert!(cr_middle.len() > DIFF_TEXT_CAP);
+        let cr_old = format!("let first = 1;\r{cr_middle}let last = 2;\r");
+        let cr_new = format!("let first = 10;\r{cr_middle}let last = 20;\r");
+        let (cr_old_out, cr_new_out, cr_trunc, cr_adds, cr_dels) =
+            cap_diff_window(&cr_old, &cr_new);
+        assert!(cr_trunc);
+        assert_eq!(cr_adds, Some(2));
+        assert_eq!(cr_dels, Some(2));
+        assert!(cr_old_out.len() <= DIFF_TEXT_CAP);
+        assert!(cr_new_out.len() <= DIFF_TEXT_CAP);
+        assert!(cr_old_out.contains("let first = 1;"));
+        assert!(cr_new_out.contains("let first = 10;"));
+
+        // 2. A single > 64 KiB change preceded by leading equal lines still shows the first
+        // 64 KiB of the change rather than identical context-only excerpts.
+        let mut big_old_block = String::new();
+        let mut big_new_block = String::new();
+        for i in 0..2000 {
+            big_old_block.push_str(&format!("old_line_{i:04}_padding_padding_padding_padding\n"));
+            big_new_block.push_str(&format!("new_line_{i:04}_padding_padding_padding_padding\n"));
+        }
+        assert!(big_old_block.len() > DIFF_TEXT_CAP);
+        let single_old = format!("// ctx 1\n// ctx 2\n{big_old_block}");
+        let single_new = format!("// ctx 1\n// ctx 2\n{big_new_block}");
+        let (s_old, s_new, s_trunc, s_adds, s_dels) = cap_diff_window(&single_old, &single_new);
+        assert!(s_trunc);
+        assert_eq!(s_adds, Some(2000));
+        assert_eq!(s_dels, Some(2000));
+        assert!(s_old.len() <= DIFF_TEXT_CAP);
+        assert!(s_new.len() <= DIFF_TEXT_CAP);
+        assert_ne!(s_old, s_new, "oversized single change must not collapse to identical context");
+        assert!(s_old.contains("old_line_0000"));
+        assert!(s_new.contains("new_line_0000"));
     }
 }
 

@@ -523,6 +523,7 @@ fn is_retryable_paste_error(error: &str) -> bool {
         || lower.contains("already finishing")
         || lower.contains("try again")
         || lower.contains("token exchange")
+        || lower.contains("could not identify the signed-in account")
         || lower.contains("temporarily unavailable")
 }
 
@@ -2006,6 +2007,7 @@ mod tests {
         assert!(is_retryable_paste_error("Save credential failed: 503 — try again."));
         assert!(is_retryable_paste_error("Anthropic rejected the code (400) — try again."));
         assert!(is_retryable_paste_error("token exchange failed: connection reset"));
+        assert!(is_retryable_paste_error("Could not identify the signed-in account."));
 
         // Terminal failures where the CLI/engine consumed or removed the flow: close paste form.
         assert!(!is_retryable_paste_error("This sign-in attempt expired — start again."));
