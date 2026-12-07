@@ -220,7 +220,7 @@ return function(): Node
 		end
 	end
 	runs["shell.reload"] = function()
-		host.invoke("app.relaunch")
+		host.invoke("app.relaunch", "shell.reload")
 	end
 	runs["shell.reload_interface"] = function()
 		host.invoke("app.reload_interface")

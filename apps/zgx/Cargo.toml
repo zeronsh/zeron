@@ -39,6 +39,7 @@ miniz_oxide = "0.8"
 open = "5"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 libc = "0.2"
+tracing = "0.1"
 base64 = "0.22"
 zatex = { path = "../../crates/zatex", features = ["bundled"] }
 zeron-theme = { path = "../../crates/theme" }

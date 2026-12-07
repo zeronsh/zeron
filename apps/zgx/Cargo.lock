@@ -6779,6 +6779,7 @@ dependencies = [
  "similar",
  "tempfile",
  "tokio",
+ "tracing",
  "ttf-parser",
  "tungstenite",
  "ureq 2.12.1",

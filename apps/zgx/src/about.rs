@@ -23,6 +23,7 @@ struct About {
     watch: RefCell<Option<Watch>>,
     desktop: RefCell<Option<Rc<Desktop>>>,
     windows: RefCell<Option<WindowFactory>>,
+    quitting_for: RefCell<Option<String>>,
 }
 
 const ENGINE_STOP_PATIENCE: std::time::Duration = std::time::Duration::from_secs(8);
@@ -251,6 +252,11 @@ impl Desktop {
     }
 }
 
+/// Why the app quit itself to update, if it did.
+pub fn quitting_for() -> Option<String> {
+    ABOUT.with(|a| a.quitting_for.borrow().clone())
+}
+
 pub fn install_on_quit() {
     if let Some(desktop) = ABOUT.with(|a| a.desktop.borrow().clone()) {
         desktop.install_on_quit();
@@ -308,6 +314,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                 let moved_on = moved_on_to(&a.status.borrow(), APP_VERSION);
                 if let (Some(version), InstallKind::MacApp { bundle }) = (moved_on, &desktop.install) {
                     zeron_update::relaunch_after_exit(std::path::Path::new("/usr/bin/open"), bundle);
+                    *a.quitting_for.borrow_mut() = Some(format!("quitting for Zeron {version}, which opens after it"));
                     if let Some(windows) = a.windows.borrow().as_ref() {
                         windows.quit();
                     }
@@ -335,6 +342,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                             zgx::timer::sleep(std::time::Duration::from_millis(50)).await;
                         }
                     }
+                    *a.quitting_for.borrow_mut() = Some(format!("quitting to finish installing Zeron {version}"));
                     if let Some(windows) = a.windows.borrow().as_ref() {
                         windows.quit();
                     }

@@ -51,6 +51,11 @@ export type Item = {
 	run: (() -> ())?,
 	verb: string?,
 	alt: Alt?,
+	-- Ends or replaces the app (Reload Zeron): Enter runs it only once it is
+	-- picked (arrow keys, the pointer) or a word of its name is typed (four
+	-- letters or more), never as whatever a short query left on top, as files
+	-- that never come (an empty folder) leave it; it gets no recent bonus.
+	deliberate: boolean?,
 }
 export type Note = { title: string, hint: string? }
 export type Page = {
@@ -595,6 +600,9 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 	local last: { page: Page?, q: string, found: { Item }, list: { Item }? } = { page = nil, q = "", found = {}, list = nil }
 	local last_query, last_depth, last_scope = nil :: string?, 0, ""
 	local land: string? = nil
+	-- The row the person moved to themselves (arrow keys, the pointer), not
+	-- the one a query's results put first.
+	local picked: string? = nil
 
 	local function build()
 		local q = query:get()
@@ -640,7 +648,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 				s = got
 				new_hits[item.id] = hits :: any
 				table.insert(matched, item)
-				local u = used_at[item.id]
+				local u = if item.deliberate then nil else used_at[item.id]
 				if u then
 					s += (RECENT * 2 + 2 - u) * 4
 				end
@@ -847,6 +855,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		last_query, last_depth, last_scope = q, d, sc
 		local now = hi:peek()
 		if fresh or now == nil or new_by_key[now] == nil then
+			picked = nil
 			local want = land
 			if want and new_by_key[want] then
 				land = nil
@@ -936,6 +945,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			i = (at + by - 1) % n + 1
 		end
 		hi:set(nav[i])
+		picked = nav[i]
 		reveal(nav[i], by)
 	end
 	local function jump(to: number)
@@ -943,11 +953,16 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		if n > 0 then
 			local key = nav[if to > 0 then n else 1]
 			hi:set(key)
+			picked = key
 			reveal(key)
 		end
 	end
 
 	local function remember(id: string)
+		local r = by_key["item:" .. id]
+		if r and r.item and r.item.deliberate then
+			return
+		end
 		local list = table.clone(recent:peek())
 		local at = table.find(list, id)
 		if at then
@@ -1055,6 +1070,25 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			item.run()
 		end
 	end
+	-- A deliberate item's row runs on Enter once picked or named.
+	local function enter_runs(key: string?): boolean
+		local r = if key then by_key[key] else nil
+		local item = r and r.item
+		if not item or not item.deliberate or picked == key then
+			return true
+		end
+		local words = string.lower(item.label .. " " .. (item.keywords or ""))
+		for typed in string.gmatch(string.lower(query:peek()), "%S+") do
+			if #typed >= 4 then
+				for word in string.gmatch(words, "%S+") do
+					if string.sub(word, 1, #typed) == typed then
+						return true
+					end
+				end
+			end
+		end
+		return false
+	end
 	local function current(): Row?
 		rev:get()
 		local k = hi:get()
@@ -1142,8 +1176,9 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			move(-8)
 			return true
 		elseif k == "Enter" then
-			if not e["repeat"] then
-				activate(hi:peek(), cmd)
+			local key = hi:peek()
+			if not e["repeat"] and enter_runs(key) then
+				activate(key, cmd)
 			end
 			return true
 		elseif k == "Tab" then
@@ -1604,6 +1639,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 				if hi:peek() ~= key then
 					hi:set(key)
 				end
+				picked = key
 			end,
 			on_click = function(e)
 				activate(key, e ~= nil and e.meta == true)
