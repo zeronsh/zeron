@@ -926,7 +926,16 @@ impl AgentAccounts {
         harness: HarnessId,
         detected: &Detected,
     ) -> Result<(), EngineError> {
-        let _ops = self.inner.ops.lock().await;
+        let ops = self.inner.ops.lock().await;
+        self.save_new_login_locked(&ops, harness, detected).await
+    }
+
+    pub(super) async fn save_new_login_locked(
+        &self,
+        _ops: &tokio::sync::MutexGuard<'_, ()>,
+        harness: HarnessId,
+        detected: &Detected,
+    ) -> Result<(), EngineError> {
         self.snapshot_detected(harness, detected)?;
         let id = slot_id_for(harness, &detected.account_key);
         if let Some(slot) = self.read_slot(harness, &id) {
@@ -977,6 +986,7 @@ impl AgentAccounts {
                     saved_at: 0,
                     created_at: None,
                     store_key: Some(provider.clone()),
+                    source_fingerprint: None,
                 });
             }
         }

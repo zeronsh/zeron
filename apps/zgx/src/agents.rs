@@ -502,6 +502,32 @@ fn login_provider(id: &str) -> Option<&'static str> {
     }
 }
 
+fn is_retryable_paste_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("start again")
+        || lower.contains("expired")
+        || lower.contains("already completed")
+        || lower.contains("cancelled")
+        || lower.contains("canceled")
+        || lower.contains("saved no ")
+        || lower.contains("can't read")
+        || lower.contains("did not complete within")
+        || lower.contains("sign-in failed")
+        || lower.contains("sign-in process failed")
+        || lower.contains("failed sending authorization code")
+    {
+        return false;
+    }
+    lower.contains("that code looks empty")
+        || lower.contains("single-line")
+        || lower.contains("sign-in link, not")
+        || lower.contains("already finishing")
+        || lower.contains("try again")
+        || lower.contains("token exchange")
+        || lower.contains("could not identify the signed-in account")
+        || lower.contains("temporarily unavailable")
+}
+
 fn openable(url: &str) -> bool {
     !url.chars().any(char::is_control)
         && (url.starts_with("https://")
@@ -1053,7 +1079,10 @@ impl Agents {
             }
             Err(error) => {
                 eprintln!("zeron-zgx: agents: {id}'s code didn't finish the sign-in: {error}");
-                self.settle(&id, generation, true);
+                self.note(&id, generation, Some(&error));
+                if !is_retryable_paste_error(&error) {
+                    self.settle(&id, generation, true);
+                }
                 Err(fail(&error))
             }
         }
@@ -1103,13 +1132,19 @@ impl Agents {
             }
         }
         if start["mode"].as_str() == Some("paste-code") {
-            if let Some(url) = start["url"].as_str().filter(|u| !u.is_empty() && openable(u))
+            let page = start["url"]
+                .as_str()
+                .filter(|u| !u.is_empty() && openable(u));
+            if let Some(url) = page
                 && let Err(error) = crate::auth::open_sign_in(url)
             {
                 eprintln!("zeron-zgx: agents: the browser didn't open: {error}");
             }
-            if let Some(login) = self.logins.borrow_mut().get_mut(&id) {
+            if let Some(login) = self.logins.borrow_mut().get_mut(&id)
+                && login.generation == generation
+            {
                 login.code = true;
+                login.page = page.map(str::to_owned);
             }
             self.publish();
             return Ok(Value::Nil);
@@ -1966,6 +2001,33 @@ mod tests {
     }
 
     #[test]
+    fn paste_code_errors_distinguish_retryable_from_terminal() {
+        // Retryable errors where the engine kept the login flow open: keep paste form open.
+        assert!(is_retryable_paste_error("That code looks empty — paste the authorization code or callback URL."));
+        assert!(is_retryable_paste_error("That code looks empty — paste the whole code."));
+        assert!(is_retryable_paste_error("Paste a single-line authorization code or callback URL."));
+        assert!(is_retryable_paste_error("That's the sign-in link, not the callback URL or code from Google — finish signing in and paste the code shown."));
+        assert!(is_retryable_paste_error("This sign-in is already finishing — wait a moment."));
+        assert!(is_retryable_paste_error("vault temporarily unavailable"));
+        assert!(is_retryable_paste_error("Save credential failed: 503 — try again."));
+        assert!(is_retryable_paste_error("Anthropic rejected the code (400) — try again."));
+        assert!(is_retryable_paste_error("token exchange failed: connection reset"));
+        assert!(is_retryable_paste_error("Could not identify the signed-in account."));
+
+        // Terminal failures where the CLI/engine consumed or removed the flow: close paste form.
+        assert!(!is_retryable_paste_error("This sign-in attempt expired — start again."));
+        assert!(!is_retryable_paste_error("This sign-in attempt already completed — start again."));
+        assert!(!is_retryable_paste_error("Antigravity reported a successful sign-in, but saved no Google login."));
+        assert!(!is_retryable_paste_error("Antigravity saved a Google login zeron can't read."));
+        assert!(!is_retryable_paste_error("Sign-in cancelled."));
+        assert!(!is_retryable_paste_error("protocol error: Antigravity sign-in failed: invalid_grant"));
+        assert!(!is_retryable_paste_error("protocol error: Antigravity sign-in did not complete within 60s"));
+        assert!(!is_retryable_paste_error("protocol error: Antigravity sign-in process failed: broken pipe"));
+        assert!(!is_retryable_paste_error("protocol error: failed sending authorization code to Antigravity: epipe"));
+        assert!(!is_retryable_paste_error("unexpected fatal save failure"));
+    }
+
+    #[test]
     fn idempotency_keys_are_fresh_uuids() {
         let (a, b) = (idempotency_key(), idempotency_key());
         assert_ne!(a, b);
@@ -1980,6 +2042,17 @@ mod tests {
         assert!(openable("http://localhost:1455/auth"));
         assert!(!openable("file:///etc/passwd"));
         assert!(!openable("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn busy_paste_error_is_not_terminal() {
+        assert!(is_retryable_paste_error(
+            "This sign-in is already finishing — wait a moment."
+        ));
+        assert!(!is_retryable_paste_error(
+            "This sign-in attempt expired — start again."
+        ));
+        assert!(!is_retryable_paste_error("Sign-in cancelled."));
     }
 }
 

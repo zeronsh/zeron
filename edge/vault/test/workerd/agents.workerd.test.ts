@@ -1,7 +1,14 @@
-import { exports } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GrantManyRequest, VaultProviderId } from "../../src/api";
-import { ANTIGRAVITY_TIER_URL, ANTIGRAVITY_USAGE_URL, ANTIGRAVITY_USER_AGENT } from "../../src/providers/usage";
+import { accountStub } from "../../src/names";
+import {
+  ANTIGRAVITY_PROD_USAGE_URL,
+  ANTIGRAVITY_TIER_URL,
+  ANTIGRAVITY_USAGE_URL,
+  ANTIGRAVITY_USER_AGENT
+} from "../../src/providers/usage";
 import { json, mockUpstream, nextTs, runnerCaller, setup, signedGrant, value, vault } from "./helpers";
 import { fakeJwt, type TestDevice } from "../support";
 
@@ -234,7 +241,8 @@ describe("Hermes, Antigravity and Muse sign-ins", () => {
     const upstream = mockUpstream({
       "https://oauth2.googleapis.com/token": () => json({ access_token: "ya29.fresh", expires_in: 3599 }),
       [ANTIGRAVITY_TIER_URL]: () => tier(),
-      [ANTIGRAVITY_USAGE_URL]: () => json({ groups })
+      [ANTIGRAVITY_USAGE_URL]: () => json({ groups }),
+      [ANTIGRAVITY_PROD_USAGE_URL]: () => json({ groups: [{ displayName: "Prod GCP ToS", buckets: [] }] })
     });
     const usage = value(await vault().accountUsage(ctx.caller, "antigravity", slot));
     expect(usage.body).toEqual({ groups, paidTier: { id: "g1-ultra-tier", name: "Google AI Ultra" } });
@@ -243,9 +251,350 @@ describe("Hermes, Antigravity and Muse sign-ins", () => {
     expect(new Headers(asked.init?.headers).get("user-agent")).toBe(ANTIGRAVITY_USER_AGENT);
     expect(JSON.parse(String(asked.init?.body))).toEqual({ project: "proj-1" });
 
+    tier = () =>
+      json({
+        cloudaicompanionProject: "proj-assist",
+        paidTier: { id: "g1-gcp-tier", name: "Google AI Enterprise", usesGcpTos: true }
+      });
+    const prodUsage = value(await vault().accountUsage(ctx.caller, "antigravity", slot));
+    expect(prodUsage.body).toEqual({
+      groups: [{ displayName: "Prod GCP ToS", buckets: [] }],
+      paidTier: { id: "g1-gcp-tier", name: "Google AI Enterprise", usesGcpTos: true }
+    });
+    expect(upstream.calls.some((c) => c.url === ANTIGRAVITY_PROD_USAGE_URL)).toBe(true);
+
     tier = () => json({ error: { code: 403 } }, 403);
     const refused = await vault().accountUsage(ctx.caller, "antigravity", slot);
     expect(!refused.ok && refused.error).toBe("upstream");
     expect(value(await vault().accounts(ctx.caller, "antigravity"))[0]!.status).toBe("connected");
+  });
+
+  it("binds forceRefresh to the device signature and rate-limits rapid retries", async () => {
+    const ctx = await setup();
+    await put(ctx, "grok", grokMaterial("xai-initial", "xai-rt", Date.now() + 2 * HOUR));
+    let refreshes = 0;
+    mockUpstream({
+      [TOKEN_URL]: () => {
+        refreshes += 1;
+        return json({ access_token: `xai-forced-${refreshes}`, refresh_token: "xai-rt-2", expires_in: 7200 });
+      }
+    });
+    const normal = value(await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "grok")));
+    expect(normal.accessToken).toBe("xai-initial");
+    expect(refreshes).toBe(0);
+
+    // An ordinary grant proof must be rejected when forceRefresh is true.
+    const downgraded = await vault().grant(ctx.caller, {
+      ...(await signedGrant(ctx.device, ctx.userId, "grok")),
+      forceRefresh: true
+    });
+    expect(downgraded).toMatchObject({ ok: false, error: "bad_signature" });
+    expect(refreshes).toBe(0);
+
+    const signedForceGrant = async () => {
+      const ts = nextTs();
+      return {
+        provider: "grok" as const,
+        deviceId: ctx.device.deviceId,
+        ts,
+        sig: await ctx.device.grantSig(ctx.userId, "grok:refresh", ts),
+        forceRefresh: true as const
+      };
+    };
+
+    // A force-refresh proof must be rejected when forceRefresh is omitted.
+    const tsMismatch = nextTs();
+    const mismatched = await vault().grant(ctx.caller, {
+      provider: "grok",
+      deviceId: ctx.device.deviceId,
+      ts: tsMismatch,
+      sig: await ctx.device.grantSig(ctx.userId, "grok:refresh", tsMismatch)
+    });
+    expect(mismatched).toMatchObject({ ok: false, error: "bad_signature" });
+    expect(refreshes).toBe(0);
+
+    const forced = value(await vault().grant(ctx.caller, await signedForceGrant()));
+    expect(forced.accessToken).toBe("xai-forced-1");
+    expect(refreshes).toBe(1);
+
+    // Immediate second forceRefresh within REFRESH_BACKOFF_MS returns cached fresh token without re-hitting upstream.
+    const throttled = value(await vault().grant(ctx.caller, await signedForceGrant()));
+    expect(throttled.accessToken).toBe("xai-forced-1");
+    expect(refreshes).toBe(1);
+  });
+
+  it("enforces backoff on concurrent forced grants after a transient refresh failure", async () => {
+    const ctx = await setup();
+    await put(ctx, "grok", grokMaterial("xai-still-valid", "xai-rt", Date.now() + 2 * HOUR));
+    let refreshes = 0;
+    mockUpstream({
+      [TOKEN_URL]: () => {
+        refreshes += 1;
+        return json({ error: "temporarily_unavailable" }, 503);
+      }
+    });
+    const signedForceGrant = async () => {
+      const ts = nextTs();
+      return {
+        provider: "grok" as const,
+        deviceId: ctx.device.deviceId,
+        ts,
+        sig: await ctx.device.grantSig(ctx.userId, "grok:refresh", ts),
+        forceRefresh: true as const
+      };
+    };
+    const first = value(await vault().grant(ctx.caller, await signedForceGrant()));
+    expect(first.accessToken).toBe("xai-still-valid");
+    expect(refreshes).toBe(1);
+
+    const second = value(await vault().grant(ctx.caller, await signedForceGrant()));
+    expect(second.accessToken).toBe("xai-still-valid");
+    expect(refreshes).toBe(1);
+  });
+
+  it("rejects a normal grant paused during open() if a concurrent forced refresh marks needs_reconnect", async () => {
+    const ctx = await setup();
+    await put(ctx, "grok", grokMaterial("xai-revoked", "xai-rt-bad", Date.now() + 2 * HOUR));
+    mockUpstream({
+      [TOKEN_URL]: () => json({ error: "invalid_grant" }, 400)
+    });
+
+    const result = await runInDurableObject(
+      accountStub(env, ctx.userId, "grok"),
+      async (instance) => {
+        const acc = instance as unknown as {
+          open(row: unknown): Promise<unknown>;
+          grant(
+            userId: string,
+            provider: VaultProviderId,
+            deviceId: string,
+            parentId?: string,
+            repo?: string,
+            inheritFrom?: string,
+            supportsClaudeBaseUrl?: boolean,
+            forceRefresh?: boolean
+          ): Promise<unknown>;
+        };
+        const origOpen = acc.open.bind(acc);
+        let pausedFirst = false;
+        let releaseNormal!: () => void;
+        let markOpened!: () => void;
+        const opened = new Promise<void>((resolve) => {
+          markOpened = resolve;
+        });
+        const gate = new Promise<void>((resolve) => {
+          releaseNormal = resolve;
+        });
+        acc.open = async (row: unknown) => {
+          const secret = await origOpen(row);
+          if (!pausedFirst) {
+            pausedFirst = true;
+            markOpened();
+            await gate;
+          }
+          return secret;
+        };
+
+        const normalPromise = acc.grant(
+          ctx.userId,
+          "grok",
+          ctx.device.deviceId,
+          undefined,
+          undefined,
+          undefined,
+          false,
+          false
+        );
+        await opened;
+        const forcedOutcome = await acc.grant(
+          ctx.userId,
+          "grok",
+          ctx.device.deviceId,
+          undefined,
+          undefined,
+          undefined,
+          false,
+          true
+        );
+        releaseNormal();
+        const normalOutcome = await normalPromise;
+        return { forcedOutcome, normalOutcome };
+      }
+    );
+
+    expect(result.forcedOutcome).toMatchObject({ ok: false, error: "needs_reconnect" });
+    expect(result.normalOutcome).toMatchObject({ ok: false, error: "needs_reconnect" });
+  });
+
+  it("rejects slot-bound forced refresh before refreshOnce when the active account changed and binds slot into signature", async () => {
+    const ctx = await setup();
+    const putGrok = async (email: string, userId: string, access: string, refresh: string) =>
+      value(
+        await vault().putCredential(ctx.caller, "grok", {
+          material: {
+            grokAuth: {
+              key: access,
+              refresh_token: refresh,
+              expires_at: new Date(Date.now() + 2 * HOUR).toISOString(),
+              oidc_issuer: "https://auth.x.ai",
+              oidc_client_id: "client-1",
+              user_id: userId,
+              email
+            },
+            scope: "https://auth.x.ai::client-1"
+          } as never,
+          authorizedDevices: [ctx.device.deviceId],
+          profile: { email }
+        })
+      );
+
+    await putGrok("slot-a@x.ai", "user-a", "xai-a-initial", "xai-rt-a");
+    const firstGrant = value(await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "grok")));
+    const slotA = firstGrant.slot!;
+    expect(slotA).toBeTruthy();
+
+    // Add and activate slot B whose refresh token would fail with invalid_grant if refreshed.
+    await putGrok("slot-b@x.ai", "user-b", "xai-b-valid", "xai-rt-b-bad");
+    const accounts = value(await vault().accounts(ctx.caller, "grok"));
+    const slotB = accounts.find((a) => a.slot !== slotA)!.slot;
+    value(await vault().activateAccount(ctx.caller, "grok", slotB));
+    const grantBBefore = value(await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "grok")));
+    expect(grantBBefore.slot).toBe(slotB);
+
+    let refreshCalls = 0;
+    mockUpstream({
+      [TOKEN_URL]: () => {
+        refreshCalls += 1;
+        return json({ error: "invalid_grant" }, 400);
+      }
+    });
+
+    // 1. A refresh proof without slot cannot be replayed with a slot field attached.
+    const tsUnsignedSlot = nextTs();
+    const forgedSlot = await vault().grant(ctx.caller, {
+      provider: "grok",
+      deviceId: ctx.device.deviceId,
+      ts: tsUnsignedSlot,
+      sig: await ctx.device.grantSig(ctx.userId, "grok:refresh", tsUnsignedSlot),
+      forceRefresh: true,
+      slot: slotA
+    });
+    expect(forgedSlot).toMatchObject({ ok: false, error: "bad_signature" });
+    expect(refreshCalls).toBe(0);
+
+    // 2. A properly signed slot-bound forced refresh for slot A must be rejected with slot_mismatch
+    // BEFORE calling refreshOnce, leaving active slot B untouched and still connected.
+    const tsMismatch = nextTs();
+    const mismatch = await vault().grant(ctx.caller, {
+      provider: "grok",
+      deviceId: ctx.device.deviceId,
+      ts: tsMismatch,
+      sig: await ctx.device.grantSig(ctx.userId, `grok:refresh:${slotA}`, tsMismatch),
+      forceRefresh: true,
+      slot: slotA
+    });
+    expect(mismatch).toMatchObject({ ok: false, error: "slot_mismatch", status: 409 });
+    expect(refreshCalls).toBe(0);
+
+    // Slot B must still be connected and grantable without having been refreshed or marked needs_reconnect.
+    const grantB = value(await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "grok")));
+    expect(grantB.slot).toBe(slotB);
+    expect(grantB.accessToken).toBe("xai-b-valid");
+    expect(grantB.generation).toBe(grantBBefore.generation);
+
+    // 3. A properly signed slot-bound forced refresh for the active slot B succeeds when upstream succeeds.
+    mockUpstream({
+      [TOKEN_URL]: () => {
+        refreshCalls += 1;
+        return json({ access_token: "xai-b-refreshed", refresh_token: "xai-rt-b-2", expires_in: 7200 });
+      }
+    });
+    const tsMatch = nextTs();
+    const refreshedB = value(
+      await vault().grant(ctx.caller, {
+        provider: "grok",
+        deviceId: ctx.device.deviceId,
+        ts: tsMatch,
+        sig: await ctx.device.grantSig(ctx.userId, `grok:refresh:${slotB}`, tsMatch),
+        forceRefresh: true,
+        slot: slotB
+      })
+    );
+    expect(refreshedB.slot).toBe(slotB);
+    expect(refreshedB.accessToken).toBe("xai-b-refreshed");
+    expect(refreshCalls).toBe(1);
+  });
+
+  it("returns slot_mismatch instead of needs_reconnect when the active account switches during refreshOnce", async () => {
+    const ctx = await setup();
+    const putGrok = async (email: string, userId: string, access: string, refresh: string) =>
+      value(
+        await vault().putCredential(ctx.caller, "grok", {
+          material: {
+            grokAuth: {
+              key: access,
+              refresh_token: refresh,
+              expires_at: new Date(Date.now() + 2 * HOUR).toISOString(),
+              oidc_issuer: "https://auth.x.ai",
+              oidc_client_id: "client-1",
+              user_id: userId,
+              email
+            },
+            scope: "https://auth.x.ai::client-1"
+          } as never,
+          authorizedDevices: [ctx.device.deviceId],
+          profile: { email }
+        })
+      );
+
+    await putGrok("slot-a@x.ai", "user-a", "xai-a-old", "xai-rt-a-revoked");
+    const firstGrant = value(await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "grok")));
+    const slotA = firstGrant.slot!;
+
+    await putGrok("slot-b@x.ai", "user-b", "xai-b-healthy", "xai-rt-b-ok");
+    const allAccounts = value(await vault().accounts(ctx.caller, "grok"));
+    const slotB = allAccounts.find((a) => a.slot !== slotA)!.slot;
+    // Keep slot A active when the forced refresh starts.
+    value(await vault().activateAccount(ctx.caller, "grok", slotA));
+
+    let enteredRefresh!: () => void;
+    let releaseRefresh!: () => void;
+    const refreshStarted = new Promise<void>((resolve) => {
+      enteredRefresh = resolve;
+    });
+    const refreshGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    mockUpstream({
+      [TOKEN_URL]: async () => {
+        enteredRefresh();
+        await refreshGate;
+        return json({ error: "invalid_grant" }, 400);
+      }
+    });
+
+    const ts = nextTs();
+    const forcedPromise = vault().grant(ctx.caller, {
+      provider: "grok",
+      deviceId: ctx.device.deviceId,
+      ts,
+      sig: await ctx.device.grantSig(ctx.userId, `grok:refresh:${slotA}`, ts),
+      forceRefresh: true,
+      slot: slotA
+    });
+
+    await refreshStarted;
+    // Switch active account to slot B while slot A's refresh is still awaiting upstream.
+    value(await vault().activateAccount(ctx.caller, "grok", slotB));
+    releaseRefresh();
+
+    // Must return slot_mismatch (409) instead of needs_reconnect so the runner does not
+    // negative-cache Missing for the newly active slot B.
+    const outcome = await forcedPromise;
+    expect(outcome).toMatchObject({ ok: false, error: "slot_mismatch", status: 409 });
+
+    const grantB = value(await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "grok")));
+    expect(grantB.slot).toBe(slotB);
+    expect(grantB.accessToken).toBe("xai-b-healthy");
   });
 });

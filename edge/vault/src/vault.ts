@@ -157,8 +157,16 @@ export class Vault implements VaultRpc {
         return fail("forbidden", "runners may only request grants for their own device");
       }
       const devices = devicesStub(this.env, userId);
+      const subject = request.forceRefresh
+        ? request.slot !== undefined
+          ? `${request.provider}:refresh:${request.slot}`
+          : `${request.provider}:refresh`
+        : request.slot !== undefined
+          ? `${request.provider}:slot:${request.slot}`
+          : undefined;
       const verified = await devices.verifyGrant(userId, caller.orgId, {
         provider: request.provider,
+        ...(subject !== undefined ? { subject } : {}),
         deviceId: request.deviceId,
         ts: request.ts,
         sig: request.sig
@@ -171,7 +179,9 @@ export class Vault implements VaultRpc {
         verified.value.parentId,
         request.repo,
         caller.kind === "runner" ? request.inheritFrom : undefined,
-        request.supportsClaudeBaseUrl === true
+        request.supportsClaudeBaseUrl === true,
+        request.forceRefresh,
+        request.slot
       );
       await this.audit(userId, {
         event: grant.ok ? "grant" : "grant_denied",

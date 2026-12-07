@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use serde_json::Value;
 use zeron_proto::{AgentEvent, DoneStatus};
 
-use super::normalize::map_update;
+use super::normalize::map_update_with_kinds;
 
 #[derive(Debug)]
 struct PendingSpawn {
@@ -17,6 +17,7 @@ pub(crate) struct DevinTracker {
     bound: HashMap<String, String>,
     saw_text: HashSet<String>,
     settled: HashSet<String>,
+    tool_kinds: HashMap<String, String>,
 }
 
 impl DevinTracker {
@@ -86,7 +87,7 @@ impl DevinTracker {
         let child_id = meta(update, "cognition.ai/subagent_context")
             .and_then(|ctx| nonempty(ctx, "parentAgentId"));
         let Some(child_id) = child_id else {
-            return map_update(update);
+            return map_update_with_kinds(update, &mut self.tool_kinds);
         };
         if self.settled.contains(child_id) {
             return Vec::new();
@@ -96,7 +97,7 @@ impl DevinTracker {
             .get(child_id)
             .cloned()
             .unwrap_or_else(|| child_id.to_owned());
-        let events = map_update(update);
+        let events = map_update_with_kinds(update, &mut self.tool_kinds);
         if events
             .iter()
             .any(|event| matches!(event, AgentEvent::TextDelta { .. }))

@@ -46,23 +46,21 @@ pub(crate) fn message(ineligible: &Ineligible) -> String {
 
 fn token_in(home: &Path) -> Option<String> {
     let dir = home.join("antigravity-acp");
+    let valid_token = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty() && *t != "expired")
+            .map(str::to_owned)
+    };
     if let Ok(bytes) = std::fs::read(dir.join("antigravity-oauth-token"))
         && let Ok(doc) = serde_json::from_slice::<Value>(&bytes)
-        && let Some(token) = doc
-            .get("token")
-            .and_then(|t| t.get("access_token"))
-            .and_then(Value::as_str)
-            .filter(|t| !t.is_empty())
+        && let Some(token) = valid_token(doc.pointer("/token/access_token"))
     {
-        return Some(token.to_owned());
+        return Some(token);
     }
     let bytes = std::fs::read(dir.join("acp_token.json")).ok()?;
     let token = serde_json::from_slice::<Value>(&bytes).ok()?;
-    token
-        .get("token")?
-        .as_str()
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned)
+    valid_token(token.get("token")).or_else(|| valid_token(token.get("access_token")))
 }
 
 async fn ask(token: &str) -> Option<Ineligible> {
@@ -97,8 +95,22 @@ pub(crate) fn explain_refusals(
                             turn_text.push_str(text);
                         }
                     }
-                    Ok(AgentEvent::Done { .. }) => {
-                        if turn_text.contains(REFUSAL) && !said {
+                    Ok(AgentEvent::Error { message: msg }) => {
+                        if msg.contains(REFUSAL) && !said {
+                            let token = home.as_deref().and_then(token_in);
+                            if let Some(found) = match token {
+                                Some(token) => ask(&token).await,
+                                None => None,
+                            } {
+                                said = true;
+                                out.push(Ok(AgentEvent::Error { message: message(&found) }));
+                            }
+                        }
+                    }
+                    Ok(AgentEvent::Done { error, .. }) => {
+                        let refused = turn_text.contains(REFUSAL)
+                            || error.as_deref().is_some_and(|e| e.contains(REFUSAL));
+                        if refused && !said {
                             let token = home.as_deref().and_then(token_in);
                             if let Some(found) = match token {
                                 Some(token) => ask(&token).await,
@@ -167,6 +179,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(token_in(empty.path()).as_deref(), Some("ya29.legacy"));
+        std::fs::write(
+            empty.path().join("antigravity-acp/acp_token.json"),
+            r#"{"access_token":"ya29.legacy-access","refresh_token":""}"#,
+        )
+        .unwrap();
+        assert_eq!(token_in(empty.path()).as_deref(), Some("ya29.legacy-access"));
+        std::fs::write(
+            empty.path().join("antigravity-acp/antigravity-oauth-token"),
+            r#"{"token":{"access_token":"expired","token_type":"Bearer"},"auth_method":"consumer"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            token_in(empty.path()).as_deref(),
+            Some("ya29.legacy-access"),
+            "expired sentinel must fall back instead of being returned as a token"
+        );
         std::fs::write(
             empty.path().join("antigravity-acp/antigravity-oauth-token"),
             r#"{"token":{"access_token":"ya29.unified","token_type":"Bearer"},"auth_method":"consumer"}"#,

@@ -32,6 +32,9 @@ describe("/vault routes → VAULT service binding", () => {
     const grant = { provider: "github", deviceId: "laptop-2", ts: 1_800_000_000_000, sig: "c2ln", repo: "octocat/app" };
     expect(await (await call("POST", "/vault/org1/grant", bearer, grant)).json()).toMatchObject({ provider: "github", accessToken: "tok" });
     expect((await lastCall("grant")).args).toEqual([caller, grant]);
+    const forcedGrant = { provider: "antigravity", deviceId: "laptop-2", ts: 1_800_000_000_000, sig: "c2ln", forceRefresh: true };
+    expect((await call("POST", "/vault/org1/grant", bearer, forcedGrant)).status).toBe(200);
+    expect((await lastCall("grant")).args).toEqual([caller, forcedGrant]);
 
     expect(await (await call("POST", "/vault/org1/github/device", bearer, { authorizedDevices: ["cloud-1"] })).json()).toMatchObject({ flowId: "f1" });
     expect((await call("POST", "/vault/org1/github/device/f1", bearer)).status).toBe(200);
@@ -128,6 +131,8 @@ describe("/vault routes → VAULT service binding", () => {
     await bad("POST", "/vault/org1/grant", { provider: "nope", deviceId: "d", ts: 1, sig: "s" });
     await bad("POST", "/vault/org1/grant", { provider: "codex", deviceId: "d", ts: "1", sig: "s" });
     await bad("POST", "/vault/org1/grant", { provider: "github", deviceId: "d", ts: 1, sig: "c2ln", repo: 7 });
+    await bad("POST", "/vault/org1/grant", { provider: "antigravity", deviceId: "d", ts: 1, sig: "c2ln", forceRefresh: "yes" });
+    await bad("POST", "/vault/org1/grant", { provider: "antigravity", deviceId: "d", ts: 1, sig: "c2ln", slot: "bad slot!" });
     await bad("GET", "/vault/org1/github/branches");
     await bad("GET", "/vault/org1/accounts/bogus");
     await bad("POST", "/vault/org1/accounts/codex/active", { slot: "bad id!" });
