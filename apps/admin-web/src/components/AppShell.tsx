@@ -21,7 +21,7 @@ import {
   UserXIcon,
   ZeronMark,
 } from "../icons";
-import { ADMIN_NAV_GROUPS, type AdminPageId } from "../nav";
+import { navGroupsFor, type AdminPageId } from "../nav";
 import type { AdminUser } from "../types";
 
 export interface ShellSubNavItem {
@@ -185,7 +185,7 @@ export function AppShell(props: AppShellProps) {
         </div>
 
         <nav class="rail-nav" aria-label="Primary sections">
-          <For each={ADMIN_NAV_GROUPS}>
+          <For each={navGroupsFor(props.user.superadmin === true)}>
             {(group) => (
               <div class="rail-group">
                 <Show when={!collapsed()}>

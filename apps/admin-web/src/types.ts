@@ -8,6 +8,8 @@ export interface AdminUser {
   userId: string;
   email: string;
   name: string | null;
+  /** Listed in ZERON_SUPERADMIN: may manage user accounts. */
+  superadmin?: boolean;
 }
 
 export type AuthMeResponse =

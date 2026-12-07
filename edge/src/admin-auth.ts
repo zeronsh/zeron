@@ -31,6 +31,8 @@ export interface AdminActor {
   readonly userId: string;
   readonly email: string;
   readonly name: string | null;
+  /** Listed in ZERON_SUPERADMIN: may delete user accounts. Never true for the operator token. */
+  readonly superadmin: boolean;
 }
 
 export type AdminAuthResult =
@@ -137,15 +139,27 @@ export const parseAdminAccess = (raw: string | undefined): string[] =>
     .map((s) => s.trim())
     .filter(Boolean);
 
-export const adminAccessUsesOrgs = (raw: string | undefined): boolean =>
-  parseAdminAccess(raw).some((entry) => entry.startsWith("org_"));
+export const adminAccessUsesOrgs = (...raws: (string | undefined)[]): boolean =>
+  raws.some((raw) => parseAdminAccess(raw).some((entry) => entry.startsWith("org_")));
 
-export const isAdminAllowed = (
-  env: Pick<Env, "ADMIN_ACCESS" | "AUTH_MODE">,
-  identity: { readonly userId: string; readonly email: string; readonly orgIds?: readonly string[] }
-): boolean => {
-  const entries = parseAdminAccess(env.ADMIN_ACCESS);
-  if (entries.length === 0) return env.AUTH_MODE === "dev";
+type AdminIdentity = { readonly userId: string; readonly email: string; readonly orgIds?: readonly string[] };
+
+/**
+ * ADMIN_ACCESS: who may open admin.zeron.sh (all maintainers).
+ * ZERON_SUPERADMIN: the smaller group that may also delete user accounts.
+ * Both take the same entries (email, @domain, user_ id, org_ id, *), and a
+ * superadmin is always an admin. An unset list admits everyone only in dev.
+ */
+export const isAdminAllowed = (env: Pick<Env, "ADMIN_ACCESS" | "ZERON_SUPERADMIN" | "AUTH_MODE">, identity: AdminIdentity): boolean =>
+  matchesAccessList(env.ADMIN_ACCESS, env.AUTH_MODE, identity) ||
+  (parseAdminAccess(env.ZERON_SUPERADMIN).length > 0 && isSuperadmin(env, identity));
+
+export const isSuperadmin = (env: Pick<Env, "ADMIN_ACCESS" | "ZERON_SUPERADMIN" | "AUTH_MODE">, identity: AdminIdentity): boolean =>
+  matchesAccessList(env.ZERON_SUPERADMIN, env.AUTH_MODE, identity);
+
+const matchesAccessList = (raw: string | undefined, authMode: string, identity: AdminIdentity): boolean => {
+  const entries = parseAdminAccess(raw);
+  if (entries.length === 0) return authMode === "dev";
   const emailLower = identity.email.trim().toLowerCase();
   const orgs = new Set(identity.orgIds ?? []);
   for (const entry of entries) {
@@ -169,7 +183,7 @@ export const resolveAdminAuth = async (
   if (env.ADMIN_TOKEN && (await adminBearerMatches(request, env.ADMIN_TOKEN))) {
     return {
       ok: true,
-      actor: { via: "token", userId: "admin-token", email: "operator@token", name: "Operator Token" }
+      actor: { via: "token", userId: "admin-token", email: "operator@token", name: "Operator Token", superadmin: false }
     };
   }
   const secret = signingSecret(env);
@@ -195,7 +209,8 @@ export const resolveAdminAuth = async (
       via: "workos",
       userId: session.userId,
       email: session.email,
-      name: session.name
+      name: session.name,
+      superadmin: isSuperadmin(env, session)
     }
   };
 };
@@ -338,7 +353,7 @@ export const handleAdminAuthRoute = async (
     }
 
     let orgIds: string[] = [];
-    if (adminAccessUsesOrgs(env.ADMIN_ACCESS)) {
+    if (adminAccessUsesOrgs(env.ADMIN_ACCESS, env.ZERON_SUPERADMIN)) {
       try {
         const orgs = await listOrgs(env.WORKOS_API_KEY, exchanged.user.id);
         orgIds = orgs.map((o) => o.organizationId);

@@ -1,12 +1,28 @@
 import { env, introspectWorkflow, runInDurableObject, SELF } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
 import migrationSql from "../../migrations/0001_errors.sql?raw";
+import { signCookiePayload, type AdminSession } from "../../src/admin-auth";
 import { handleAdminDashboard } from "../../src/admin-ui";
 import type { Env } from "../../src/env";
 
 const ADMIN = "https://admin.localhost";
-const adminHeaders = { authorization: "Bearer test-admin-token", "content-type": "application/json" };
-const adminEnv = { ...(env as unknown as Env), WORKOS_API_KEY: "sk_test" };
+const SESSION_SECRET = "purge-test-session-secret";
+const adminEnv = {
+  ...(env as unknown as Env),
+  WORKOS_API_KEY: "sk_test",
+  ADMIN_SESSION_SECRET: SESSION_SECRET,
+  ADMIN_ACCESS: "@zeron.sh",
+  ZERON_SUPERADMIN: "founder@zeron.sh"
+};
+const sessionHeaders = async (email: string) => {
+  const session: AdminSession = { v: 1, userId: `user_${email.split("@")[0]}`, email, name: null, orgIds: [], exp: Date.now() + 3_600_000 };
+  return {
+    cookie: `__Host-zeron_admin=${await signCookiePayload(`explicit:${SESSION_SECRET}`, session)}`,
+    "x-zeron-admin": "1",
+    "content-type": "application/json"
+  };
+};
+let adminHeaders: Record<string, string> = {};
 const admin = (path: string, init: RequestInit = {}) => {
   const url = new URL(`${ADMIN}${path}`);
   return handleAdminDashboard(new Request(url, init), adminEnv, url);
@@ -98,6 +114,29 @@ const bucketKeys = async (prefix: string) => (await env.BLOBS.list({ prefix })).
 describe("admin account deletion", () => {
   beforeAll(async () => {
     await applyMigration(env.ERRORS_DB);
+    adminHeaders = await sessionHeaders("founder@zeron.sh");
+  });
+
+  it("is limited to ZERON_SUPERADMIN: maintainers and the operator token are refused", async () => {
+    const userId = newId("user");
+    const email = `${newId("doomed")}@example.net`;
+    await workosControl("__users", { id: userId, email });
+    for (const headers of [
+      await sessionHeaders("maintainer@zeron.sh"),
+      { authorization: "Bearer test-admin-token", "content-type": "application/json" }
+    ]) {
+      const lookup = await admin(`/api/users/lookup?q=${encodeURIComponent(email)}`, { headers });
+      expect(lookup.status).toBe(403);
+      expect(((await lookup.json()) as { error: string }).error).toBe("superadmin_required");
+      const del = await admin(`/api/users/${userId}/delete`, { method: "POST", headers, body: JSON.stringify({ confirm: email }) });
+      expect(del.status).toBe(403);
+    }
+    expect((await workosState()).users.some((u) => u.id === userId)).toBe(true);
+
+    const me = await admin("/api/me", { headers: await sessionHeaders("maintainer@zeron.sh") });
+    expect(((await me.json()) as { user: { superadmin: boolean } }).user.superadmin).toBe(false);
+    const founder = await admin("/api/me", { headers: adminHeaders });
+    expect(((await founder.json()) as { user: { superadmin: boolean } }).user.superadmin).toBe(true);
   });
 
   it("refuses without admin auth or a matching confirmation", async () => {
@@ -218,7 +257,7 @@ describe("admin account deletion", () => {
       deletions: { id: string; status: string; source: string; requestedBy: string; report: Record<string, number> }[];
     };
     expect(deletions).toHaveLength(1);
-    expect(deletions[0]).toMatchObject({ id: deletionId, status: "done", source: "admin", requestedBy: "operator@token" });
+    expect(deletions[0]).toMatchObject({ id: deletionId, status: "done", source: "admin", requestedBy: "founder@zeron.sh" });
     expect(deletions[0]!.report).toMatchObject({ chats: 3, chatsSkipped: 1, devices: 1, orgs: 2 });
     expect(JSON.stringify(deletions)).not.toContain(email);
 

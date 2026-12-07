@@ -22,6 +22,7 @@ declare module "cloudflare:test" {
     AUTH_MODE: string;
     ADMIN_TOKEN: string;
     ADMIN_ACCESS?: string;
+    ZERON_SUPERADMIN?: string;
     ADMIN_SESSION_SECRET?: string;
     WORKOS_API_KEY?: string;
     RUNNER_JWT_PUBLIC_KEY: string;

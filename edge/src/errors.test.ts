@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isAdminAllowed, signCookiePayload, verifyCookiePayload } from "./admin-auth";
+import { isAdminAllowed, isSuperadmin, signCookiePayload, verifyCookiePayload } from "./admin-auth";
 import {
   buildFtsQuery,
   computeFingerprint,
@@ -89,6 +89,20 @@ describe("admin WorkOS authorization (ADMIN_ACCESS)", () => {
     expect(isAdminAllowed(env, { userId: "user_4", email: "contractor@ext.io", orgIds: ["org_staff"] })).toBe(true);
     expect(isAdminAllowed(env, { userId: "user_5", email: "evil@notzeron.sh", orgIds: ["org_other"] })).toBe(false);
     expect(isAdminAllowed(env, { userId: "user_6", email: "@zeron.sh" })).toBe(false);
+  });
+
+  it("admits ZERON_SUPERADMIN members as admins, and only them as superadmins", () => {
+    const env = { AUTH_MODE: "workos", ADMIN_ACCESS: "@zeron.sh", ZERON_SUPERADMIN: "founder@zeron.sh, user_wing" };
+    const founder = { userId: "user_1", email: "Founder@zeron.sh" };
+    const wing = { userId: "user_wing", email: "wing@elsewhere.io" };
+    const maintainer = { userId: "user_2", email: "maintainer@zeron.sh" };
+    expect(isSuperadmin(env, founder)).toBe(true);
+    expect(isSuperadmin(env, wing)).toBe(true);
+    expect(isAdminAllowed(env, wing)).toBe(true);
+    expect(isSuperadmin(env, maintainer)).toBe(false);
+    expect(isAdminAllowed(env, maintainer)).toBe(true);
+    expect(isSuperadmin({ AUTH_MODE: "workos", ADMIN_ACCESS: "@zeron.sh" }, founder)).toBe(false);
+    expect(isSuperadmin({ AUTH_MODE: "dev" }, maintainer)).toBe(true);
   });
 
   it("signs and verifies session cookies with tamper detection", async () => {

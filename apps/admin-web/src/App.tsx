@@ -588,10 +588,23 @@ export function App() {
                   <Show
                     when={activePage() === "errors"}
                     fallback={
-                      <UsersPage
-                        onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
-                        onNotify={notify}
-                      />
+                      <Show
+                        when={user().superadmin === true}
+                        fallback={
+                          <div class="empty-state">
+                            <div class="empty-title">Superadmins only</div>
+                            <p class="empty-desc">
+                              Managing user accounts is limited to members of{" "}
+                              <code>ZERON_SUPERADMIN</code>.
+                            </p>
+                          </div>
+                        }
+                      >
+                        <UsersPage
+                          onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                          onNotify={notify}
+                        />
+                      </Show>
                     }
                   >
                   <ErrorsPage
@@ -637,6 +650,7 @@ export function App() {
                 </AppShell>
 
                 <CommandPalette
+                  superadmin={user().superadmin === true}
                   open={cmdOpen()}
                   onOpenChange={setCmdOpen}
                   selectedIssue={selectedIssue()}

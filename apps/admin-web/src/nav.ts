@@ -5,6 +5,8 @@ export interface AdminNavItem {
   label: string;
   path: string;
   keywords: string[];
+  /** Shown only to ZERON_SUPERADMIN members (the edge enforces it too). */
+  superadminOnly?: boolean;
 }
 
 export interface AdminNavGroup {
@@ -35,10 +37,18 @@ export const ADMIN_NAV_GROUPS: readonly AdminNavGroup[] = [
         label: "Users",
         path: "/users",
         keywords: ["delete user", "account deletion", "privacy", "gdpr", "erase"],
+        superadminOnly: true,
       },
     ],
   },
 ];
+
+export function navGroupsFor(superadmin: boolean): AdminNavGroup[] {
+  return ADMIN_NAV_GROUPS.map((group) => ({
+    ...group,
+    items: group.items.filter((item) => superadmin || !item.superadminOnly),
+  })).filter((group) => group.items.length > 0);
+}
 
 export function resolveAdminPage(pathname: string): AdminPageId {
   const clean = pathname.replace(/\/+$/, "") || "/";

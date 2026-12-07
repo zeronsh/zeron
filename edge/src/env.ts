@@ -65,6 +65,7 @@ export interface Env {
   RUNNER_JWT_PUBLIC_KEY?: string;
   ADMIN_TOKEN?: string;
   ADMIN_ACCESS?: string;
+  ZERON_SUPERADMIN?: string;
   ADMIN_SESSION_SECRET?: string;
   ERRORS_DB?: D1Database;
   ERROR_INGEST?: RateLimit;

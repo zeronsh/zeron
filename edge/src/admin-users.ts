@@ -1,5 +1,6 @@
-// Admin user deletion (admin.zeron.sh → Users). Founders listed in
-// ADMIN_ACCESS can look a user up by email or WorkOS user ID, see what
+// Admin user deletion (admin.zeron.sh → Users). Superadmins listed in
+// ZERON_SUPERADMIN (not every ADMIN_ACCESS maintainer, and never the operator
+// token) can look a user up by email or WorkOS user ID, see what
 // deleting them would remove, and delete the account in line with the
 // privacy policy. The actual purge is AccountPurgeWorkflow (account-purge.ts).
 
@@ -213,6 +214,9 @@ export const handleAdminUsersApi = async (
   const auth = await resolveAdminAuth(request, env, url, nowMs);
   if (!auth.ok) return json({ error: auth.reason }, auth.status);
   if (!checkAdminCsrf(request, url, auth.actor)) return json({ error: "csrf_rejected" }, 403);
+  if (!auth.actor.superadmin) {
+    return json({ error: "superadmin_required", message: "Only ZERON_SUPERADMIN members can manage user accounts." }, 403);
+  }
 
   const parts = url.pathname.split("/").filter(Boolean);
   try {
