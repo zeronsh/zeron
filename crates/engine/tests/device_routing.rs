@@ -2951,6 +2951,27 @@ async fn per_provider_accounts_are_managed_on_the_device_that_runs_the_agent() {
             .expect_err("Cloud's keys go to its vault");
         assert!(refused.to_string().contains("Providers → Cloud"), "{cloud}: {refused}");
     }
+    let before = seen.lock().unwrap().len();
+    let refused = client
+        .call(
+            methods::ADD_AGENT_API_KEY,
+            remote(serde_json::json!({
+                "harness": "claude-code", "provider": "anthropic", "endpointKey": KEY,
+                "baseUrl": "https://gateway.example.com/", "name": "Mine=ZEROTESTkey0123"
+            })),
+        )
+        .await
+        .expect_err("A refuses a name holding the key before sending anything");
+    assert!(refused.to_string().contains("looks like a key"), "{refused}");
+    assert_eq!(seen.lock().unwrap().len(), before, "nothing went to the relay");
+    let malformed = client
+        .call(
+            methods::ADD_AGENT_API_KEY,
+            serde_json::json!({ "targetDeviceId": 5, "harness": "pi", "provider": "openrouter", "key": KEY }),
+        )
+        .await
+        .expect_err("a target that isn't a device id is refused");
+    assert!(malformed.to_string().contains("targetDeviceId"), "{malformed}");
     fn holds(dir: &std::path::Path, needle: &str) -> bool {
         std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
             let path = entry.path();

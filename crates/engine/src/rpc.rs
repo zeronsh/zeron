@@ -1699,6 +1699,14 @@ impl EngineRpc {
                 "An API key is sent to another device only from this computer's own Zeron.".into(),
             ));
         }
+        let p: AddAgentApiKeyParams = serde_json::from_value(params.clone())
+            .map_err(|_| RpcError::BadParams("expected {harness, provider, key}".into()))?;
+        if let Some(name) = crate::agent_accounts::key_name(p.name.as_deref().unwrap_or_default())
+            .map_err(|e| RpcError::Failed(e.to_string()))?
+            && crate::agent_accounts::name_holds_key(&name, p.key.trim())
+        {
+            return Err(RpcError::Failed("That looks like a key — give it a name instead.".into()));
+        }
         if target.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX)
             || crate::cloud_accounts::is_cloud_accounts_target(target)
         {
@@ -3210,7 +3218,17 @@ impl EngineRpc {
 #[async_trait]
 impl RpcService for EngineRpc {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
-        let params = self.agent_gate(method, params)?;
+        let mut params = self.agent_gate(method, params)?;
+        if method == methods::ADD_AGENT_API_KEY {
+            match params.get("targetDeviceId") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::String(target)) if target.is_empty() => {
+                    params.as_object_mut().map(|p| p.remove("targetDeviceId"));
+                }
+                Some(serde_json::Value::String(_)) => {}
+                Some(_) => return Err(RpcError::BadParams("targetDeviceId must be a device id".into())),
+            }
+        }
         if method == methods::DEVICE_STATS {
             return self.device_stats(params).await;
         }

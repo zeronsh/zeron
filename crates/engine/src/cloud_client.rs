@@ -2114,6 +2114,7 @@ mod tests {
         assert!(put(&"x".repeat(49)).await.is_err());
         assert!(put("or-v1-0001").await.is_err(), "a name holding the key");
         assert!(put("Backup or-v1-0001").await.is_err(), "a piece of the key in a name");
+        assert!(put("Backup=or-v1-0001").await.is_err(), "a piece of the key beside punctuation");
         assert_eq!(edge.requests().len(), before, "a bad name never leaves the device");
         put("Backup 0001").await.expect("the key's last four are a fine name");
 

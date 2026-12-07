@@ -144,8 +144,8 @@ pub(crate) async fn dispatch(
             if !provider.is_api_key() {
                 return Err(RpcError::Failed("Only an API key takes a name here.".into()));
             }
-            cloud.vault_rename(provider, slot, &p.name).await.map_err(failed)?;
-            match snapshot(&cloud, false).await {
+            let renamed = cloud.vault_rename(provider, slot, &p.name).await.map_err(failed)?;
+            match snapshot_knowing(&cloud, false, Some((provider, renamed))).await {
                 Ok(snapshot) => RpcReply::value(&snapshot),
                 Err(error) => {
                     tracing::warn!(%error, "Cloud accounts: renamed, but the list didn't refresh");
@@ -241,14 +241,25 @@ async fn snapshot(
     cloud: &CloudClient,
     force_usage: bool,
 ) -> Result<AgentAccountsSnapshot, RpcError> {
-    let providers = cloud_vault_providers();
+    snapshot_knowing(cloud, force_usage, None).await
+}
+
+async fn snapshot_knowing(
+    cloud: &CloudClient,
+    force_usage: bool,
+    known: Option<(VaultProvider, Vec<VaultAccount>)>,
+) -> Result<AgentAccountsSnapshot, RpcError> {
+    let providers: Vec<VaultProvider> = cloud_vault_providers()
+        .into_iter()
+        .filter(|p| known.as_ref().is_none_or(|(k, _)| k != p))
+        .collect();
     let fetched = futures::future::join_all(
         providers
             .iter()
             .map(|provider| async move { (*provider, cloud.vault_accounts(*provider).await) }),
     )
     .await;
-    let mut by_provider: HashMap<VaultProvider, Vec<VaultAccount>> = HashMap::new();
+    let mut by_provider: HashMap<VaultProvider, Vec<VaultAccount>> = known.into_iter().collect();
     for (provider, listed) in fetched {
         match listed {
             Ok(listed) => {

@@ -133,14 +133,15 @@ pub(crate) fn key_name(name: &str) -> Result<Option<String>, EngineError> {
     Ok(Some(name.to_string()))
 }
 
+const KEY_FRAGMENT: usize = 8;
+
 pub(crate) fn name_holds_key(name: &str, key: &str) -> bool {
-    let squashed: String = name.split_whitespace().collect();
-    let separators = |c: char| c.is_whitespace() || ":;,()[]{}<>\"'`|".contains(c);
+    let squashed: Vec<char> = name.chars().filter(|c| !c.is_whitespace()).collect();
     !key.is_empty()
-        && (squashed.contains(key)
-            || std::iter::once(squashed.as_str())
-                .chain(name.split(separators))
-                .any(|piece| piece.len() >= 8 && key.contains(piece)))
+        && (squashed.iter().collect::<String>().contains(key)
+            || squashed
+                .windows(KEY_FRAGMENT)
+                .any(|run| key.contains(&run.iter().collect::<String>())))
 }
 
 fn looks_like_a_key(text: &str) -> bool {

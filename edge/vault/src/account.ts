@@ -166,6 +166,7 @@ export const cleanProfile = (profile: VaultAccountProfile | undefined): VaultAcc
 };
 
 const KEY_NAME_MAX = 48;
+const KEY_FRAGMENT = 8;
 const KEY_PREFIXES = ["sk-", "sk_", "xai-", "aiza", "ghp_", "gho_", "ghu_", "ghs_", "github_pat_"];
 
 const looksLikeAKey = (name: string): boolean =>
@@ -180,9 +181,12 @@ const looksLikeAKey = (name: string): boolean =>
 const holdsTheKey = (name: string, secret: unknown): boolean => {
   const key = isObject(secret) ? secret.key : undefined;
   if (typeof key !== "string" || key === "") return false;
-  const squashed = name.replace(/\s+/g, "");
-  const pieces = [squashed, ...name.split(/[\s:;,()[\]{}<>"'`|]+/)];
-  return squashed.includes(key) || pieces.some((piece) => piece.length >= 8 && key.includes(piece));
+  const squashed = [...name.replace(/\s+/g, "")];
+  if (squashed.join("").includes(key)) return true;
+  for (let i = 0; i + KEY_FRAGMENT <= squashed.length; i++) {
+    if (key.includes(squashed.slice(i, i + KEY_FRAGMENT).join(""))) return true;
+  }
+  return false;
 };
 
 export const keyNameRefusal = (name: string | undefined, secret: unknown): string | undefined => {

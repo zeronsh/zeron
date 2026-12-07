@@ -1011,6 +1011,7 @@ impl Agents {
 
     async fn switch_on(self: Rc<Self>, key: String, id: String, account: String) -> Result<Value, &'static str> {
         let before = self.device_accounts.borrow().get(&key).map(|d| d.accounts.clone());
+        let change = self.change_of(&key);
         if let Some(device) = self.device_accounts.borrow_mut().get_mut(&key) {
             mark_switched(&mut device.accounts, &id, &account);
         }
@@ -1031,10 +1032,14 @@ impl Agents {
             }
             Err(error) => {
                 eprintln!("zeron-zgx: agents: ActivateAgentAccount failed: {error}");
-                if let (Some(before), Some(device)) = (before, self.device_accounts.borrow_mut().get_mut(&key)) {
-                    device.accounts = before;
+                if self.change_of(&key) == change {
+                    if let (Some(before), Some(device)) = (before, self.device_accounts.borrow_mut().get_mut(&key)) {
+                        device.accounts = before;
+                    }
+                    self.publish_devices();
+                } else {
+                    self.reconcile(&key, false).await;
                 }
-                self.publish_devices();
                 Err(fail(&error))
             }
         }
@@ -1346,7 +1351,7 @@ impl Agents {
             .await
             .map_err(|error| if engine::outcome(&error) == "offline" { "offline".into() } else { error })?;
         self.changed(zeron_proto::CLOUD_ACCOUNTS_DEVICE);
-        self.load_accounts(true).await;
+        self.reconcile(zeron_proto::CLOUD_ACCOUNTS_DEVICE, true).await;
         Ok(Value::Nil)
     }
 
@@ -1380,8 +1385,21 @@ impl Agents {
         match (fresh, shown) {
             (true, true) => self.take_accounts(snapshot),
             (true, false) => self.keep_device(key.to_owned(), snapshot),
-            (false, true) => self.load_accounts(false).await,
-            (false, false) => {}
+            (false, _) => self.reconcile(key, false).await,
+        }
+    }
+
+    async fn reconcile(&self, key: &str, fresh_usage: bool) {
+        if self.target.borrow().as_deref().unwrap_or_default() == key {
+            return self.load_accounts(fresh_usage).await;
+        }
+        let change = self.change_of(key);
+        let target = (!key.is_empty()).then_some(key);
+        let params = addressed_to(target, json!({ "forceUsage": fresh_usage }));
+        if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params).await
+            && self.change_of(key) == change
+        {
+            self.keep_device(key.to_owned(), &snapshot);
         }
     }
 
