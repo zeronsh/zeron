@@ -221,6 +221,10 @@ impl TurnControl {
         self.processes.clear_output(id);
     }
 
+    pub fn note_background_end(&self, id: &str, end: zeron_proto::BackgroundTaskEnd) {
+        self.processes.note_end(id, end);
+    }
+
     pub async fn background_stop_requested(&self) -> String {
         self.processes.stop_requested().await
     }

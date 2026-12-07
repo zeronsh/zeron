@@ -1903,9 +1903,16 @@ async fn run_session(session: Session) {
                                     ),
                                     since: chrono::Utc::now(),
                                 };
-                                open_commands.insert(id.to_owned(), command).is_none()
+                                let new = open_commands.insert(id.to_owned(), command).is_none();
+                                if new {
+                                    turn.set_background_output(
+                                        id,
+                                        crate::OutputSource::Buffer { text: String::new(), truncated: false },
+                                    );
+                                }
+                                new
                             } else {
-                                turn.clear_background_output(id);
+                                turn.note_background_end(id, command_end(item));
                                 open_commands.remove(id).is_some()
                             };
                             if changed {
@@ -2394,7 +2401,11 @@ async fn run_session(session: Session) {
                                 None => open.process.as_deref().is_some_and(process_alive),
                             };
                         if !keep {
-                            turn.clear_background_output(item);
+                            turn.note_background_end(item, zeron_proto::BackgroundTaskEnd {
+                                at: chrono::Utc::now(),
+                                status: zeron_proto::BackgroundTaskStatus::Stopped,
+                                exit_code: None,
+                            });
                         }
                         keep
                     });
@@ -2451,6 +2462,26 @@ struct OpenCommand {
     turn: Option<String>,
     command: String,
     since: chrono::DateTime<chrono::Utc>,
+}
+
+/// How a finished `commandExecution` item ended: its status and exit code.
+fn command_end(item: &Value) -> zeron_proto::BackgroundTaskEnd {
+    let exit_code = item
+        .get("exitCode")
+        .or_else(|| item.get("exit_code"))
+        .and_then(Value::as_i64)
+        .and_then(|c| i32::try_from(c).ok());
+    let status = match item.get("status").and_then(Value::as_str) {
+        Some(word) => zeron_proto::BackgroundTaskStatus::from_word(word),
+        None => zeron_proto::BackgroundTaskStatus::Ended,
+    };
+    use zeron_proto::BackgroundTaskStatus::{Completed, Ended, Failed};
+    let status = match (status, exit_code) {
+        (Completed | Ended, Some(0)) => Completed,
+        (Completed | Ended, Some(_)) => Failed,
+        (status, _) => status,
+    };
+    zeron_proto::BackgroundTaskEnd { at: chrono::Utc::now(), status, exit_code }
 }
 
 fn publish_background(

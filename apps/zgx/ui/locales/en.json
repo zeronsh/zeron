@@ -888,7 +888,9 @@
       "show_finished": "Show {n} finished",
       "hide_finished": "Hide {n} finished",
       "queued_messages": "Queued messages",
-      "queued": "Queued"
+      "queued": "Queued",
+      "open_output": "Show output of {name}",
+      "ended": "Ended"
     },
     "composer_mentions": {
       "files": "Files",
@@ -3377,7 +3379,8 @@
       "close_others": "Close Other Tabs",
       "close_left": "Close Tabs to the Left",
       "close_right": "Close Tabs to the Right",
-      "unsaved": "Unsaved changes"
+      "unsaved": "Unsaved changes",
+      "output": "Output"
     },
     "strip": {
       "label": "Panel tabs",
@@ -3574,6 +3577,25 @@
       "port_copied": "URL copied",
       "port_closed": "Closed",
       "previews_unavailable": "Local previews aren't available right now"
+    },
+    "output": {
+      "ended": "Ended",
+      "stopped": "Stopped",
+      "exited": "Exited with code {code}",
+      "failed_code": "Failed with code {code}",
+      "completed": "Completed",
+      "failed": "Failed",
+      "unavailable": "Output not available",
+      "unavailable_body": "This agent doesn't share what its background commands print.",
+      "update": "Update Zeron on this chat's device to read command output here.",
+      "offline": "Zeron can't reach this chat's device right now.",
+      "read_failed": "Zeron couldn't read this command's output.",
+      "silent": "It printed nothing",
+      "waiting": "No output yet",
+      "truncated": "Showing the newest output",
+      "stop": "Stop {name}",
+      "stop_tooltip": "Stop",
+      "couldnt_stop": "Couldn't stop that process"
     }
   },
   "files": {

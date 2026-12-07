@@ -888,7 +888,9 @@
       "show_finished": "显示 {n} 个已完成",
       "hide_finished": "隐藏 {n} 个已完成",
       "queued_messages": "队列中的消息",
-      "queued": "已加入队列"
+      "queued": "已加入队列",
+      "open_output": "查看 {name} 的输出",
+      "ended": "已结束"
     },
     "composer_mentions": {
       "files": "文件",
@@ -3376,7 +3378,8 @@
       "close_others": "关闭其他标签页",
       "close_left": "关闭左侧标签页",
       "close_right": "关闭右侧标签页",
-      "unsaved": "未保存的更改"
+      "unsaved": "未保存的更改",
+      "output": "输出"
     },
     "strip": {
       "label": "面板标签页",
@@ -3573,6 +3576,25 @@
       "port_copied": "网址已复制",
       "port_closed": "已关闭",
       "previews_unavailable": "本地预览暂时不可用"
+    },
+    "output": {
+      "ended": "已结束",
+      "stopped": "已停止",
+      "exited": "已退出，代码 {code}",
+      "failed_code": "失败，代码 {code}",
+      "completed": "已完成",
+      "failed": "失败",
+      "unavailable": "无法查看输出",
+      "unavailable_body": "此代理不提供其后台命令的输出。",
+      "update": "请更新此对话所在设备上的 Zeron，以便在这里查看命令输出。",
+      "offline": "Zeron 目前无法连接此对话所在的设备。",
+      "read_failed": "Zeron 无法读取此命令的输出。",
+      "silent": "没有任何输出",
+      "waiting": "暂无输出",
+      "truncated": "显示最新的输出",
+      "stop": "停止 {name}",
+      "stop_tooltip": "停止",
+      "couldnt_stop": "无法停止该进程"
     }
   },
   "files": {
