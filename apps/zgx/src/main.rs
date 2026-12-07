@@ -506,10 +506,21 @@ fn finished_in_zeron_app() -> bool {
         .is_some_and(|settings| settings["onboardingCompleted"].as_bool() == Some(true))
 }
 
-const LOAD_BUDGET: Duration = Duration::from_secs(5);
+const LOAD_BUDGET: Duration = Duration::from_secs(30);
+const CALL_BUDGET: Duration = Duration::from_secs(5);
 
-fn script_limits() -> zgx_script::Limits {
-    zgx_script::Limits { load: LOAD_BUDGET, ..Default::default() }
+#[cfg(target_pointer_width = "64")]
+const PLUGIN_MEMORY_LIMIT: usize = 512 << 20;
+#[cfg(not(target_pointer_width = "64"))]
+const PLUGIN_MEMORY_LIMIT: usize = 256 << 20;
+
+pub(crate) fn script_limits() -> zgx_script::Limits {
+    zgx_script::Limits {
+        memory: 0,
+        plugin_memory: PLUGIN_MEMORY_LIMIT,
+        load: LOAD_BUDGET,
+        call: CALL_BUDGET,
+    }
 }
 
 fn script_host(cx: &mut WindowContext, entry: &str) -> ScriptHost {
@@ -1605,6 +1616,166 @@ mod welcome_tests {
         assert_eq!(opening(true, false, false, false), Opening::Setup);
         assert_eq!(opening(true, true, false, true), Opening::Welcome);
         assert_eq!(opening(true, true, true, true), Opening::Main);
+    }
+}
+
+#[cfg(test)]
+mod script_limits_tests {
+    use std::time::{Duration, Instant};
+
+    use zgx_script::{Plugin, ScriptHost, testing::TestApp};
+
+    #[test]
+    fn desktop_script_limits_are_generous_and_bounded() {
+        let limits = super::script_limits();
+        assert_eq!(limits.memory, 0);
+        assert!(limits.plugin_memory >= (256 << 20) && limits.plugin_memory <= (512 << 20));
+        assert!(limits.load >= Duration::from_secs(10) && limits.load <= Duration::from_secs(60));
+        assert!(limits.call >= Duration::from_secs(1) && limits.call <= Duration::from_secs(10));
+        let now = Instant::now();
+        assert!(now.checked_add(limits.load).is_some());
+        assert!(now.checked_add(limits.call).is_some());
+    }
+
+    #[test]
+    fn desktop_script_host_allows_slow_calls_and_large_plugin_memory() {
+        let dir = std::env::temp_dir().join(format!("zgx-script-limits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("plugin")).unwrap();
+        let entry = dir.join("app.luau");
+        let plugin_entry = dir.join("plugin/init.luau");
+        std::fs::write(
+            &entry,
+            r#"
+local done = ui.state("done", "idle")
+return ui.column {
+	id = "root",
+	ui.button {
+		id = "run",
+		"Run",
+		on_click = function()
+			local t0 = os.clock()
+			local sum = 0
+			while os.clock() - t0 < 0.08 do
+				sum += 1
+			end
+			done:set("ran:" .. tostring(sum > 0))
+		end,
+	},
+	ui.text { function() return done:get() end },
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &plugin_entry,
+            r##"
+local keep = {}
+local chunk = string.rep("p", 1024)
+for i = 1, 40000 do
+	keep[i] = chunk .. tostring(i)
+end
+ui.contribute {
+	target = "#run",
+	after = ui.text { "plugin:" .. tostring(#keep) },
+}
+"##,
+        )
+        .unwrap();
+        let mut app = TestApp::new(move |runtime| {
+            let host = ScriptHost::new(runtime, &entry).limits(super::script_limits());
+            host.set_plugins(vec![Plugin {
+                name: "big".into(),
+                entry: plugin_entry.clone(),
+                grants: vec![],
+            }]);
+            host
+        });
+        app.frames(10);
+        assert_eq!(app.error(), None);
+        assert!(app.tree().contains("plugin:40000"), "{}", app.tree());
+        app.click(r#"role:button "Run""#);
+        app.frames(10);
+        assert_eq!(app.error(), None);
+        assert!(app.tree().contains("ran:true"), "{}", app.tree());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_tree_sync_and_statuses_rollup_correctly() {
+        let dir = std::env::temp_dir().join(format!("zgx-file-tree-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("app.luau");
+        std::fs::write(
+            &entry,
+            r#"
+local FileTree = require("@ds/file_tree")
+local m = FileTree.lines(
+	"fixture",
+	"src/a.luau\t10\t\nsrc/b.luau\t10\t\nsrc/c.luau\t10\t\nsrc/sub/deep.luau\t10\t\nREADME.md\t10\t"
+)
+assert(FileTree.sync(m, "src", {
+	{ name = "b.luau", dir = false },
+	{ name = "d.luau", dir = false },
+	{ name = "sub", dir = true },
+}) == true)
+assert(m.by_path["src/a.luau"] == nil)
+assert(m.by_path["src/c.luau"] == nil)
+assert(m.by_path["src/b.luau"] ~= nil)
+assert(m.by_path["src/d.luau"] ~= nil)
+assert(m.by_path["src/sub/deep.luau"] ~= nil)
+assert(FileTree.statuses(m, {
+	["src/b.luau"] = "untracked",
+	["src/sub/deep.luau"] = "modified",
+	["src/sub/unloaded/x.luau"] = "conflict",
+}) == true)
+assert(m.nodes[m.by_path["src/b.luau"]].status == "untracked")
+assert(m.nodes[m.by_path["src/sub/deep.luau"]].status == "modified")
+assert(m.nodes[m.by_path["src/sub"]].roll == "conflict")
+assert(m.nodes[m.by_path["src"]].roll == "conflict")
+assert(FileTree.statuses(m, {}) == true)
+assert(m.nodes[m.by_path["src"]].roll == nil)
+assert(m.nodes[m.by_path["src/sub/deep.luau"]].status == nil)
+return ui.text { "file_tree_ok" }
+"#,
+        )
+        .unwrap();
+        let ui = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let ds_dir = ui.join("ds");
+        let mut app = TestApp::new(move |runtime| {
+            ScriptHost::new(runtime, &entry)
+                .package("ds", ds_dir.clone())
+                .limits(super::script_limits())
+        });
+        app.frames(4);
+        assert_eq!(app.error(), None);
+        assert!(app.tree().contains("file_tree_ok"), "{}", app.tree());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn luau_perf_regression_tests_pass() {
+        let ui = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui");
+        for filter in [
+            "project default: group_copies matches copies for shared repos, local repos, and folders",
+            "acronym, scattered, and long non-matching queries resolve accurately",
+            "a file is named by the shortest end of its path that is its own",
+            "a folder joining the stack leaves the one there the same node",
+            "a file made or deleted on disk reaches the tree in place",
+            "a picture on the line under some words is drawn, not its alt text",
+            "typing and narrowing over a fresh item list does not error",
+            "groups stand the most recently active first, by project and by device",
+        ] {
+            let report = zgx_script::test_runner::run(&ui, Some(filter), |outcome| {
+                if let Some(failure) = &outcome.failure {
+                    eprintln!("{}: {failure}", outcome.name);
+                }
+            })
+            .expect("luau tests load");
+            assert!(report.outcomes.len() >= 1, "no tests matched {filter}");
+            assert_eq!(report.failed(), 0, "{filter}: {report:?}");
+        }
     }
 }
 

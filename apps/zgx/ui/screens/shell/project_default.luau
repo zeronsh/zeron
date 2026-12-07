@@ -3,6 +3,10 @@
 local M = {}
 
 local DEFAULT_HUES = { "violet", "blue", "emerald", "sky", "amber", "rose", "lime", "teal", "orange", "indigo", "pink", "cyan" }
+local HUE_CACHE_CAP = 512
+local hue_cache: { [string]: string } = {}
+local hue_ring: { string } = {}
+local hue_head = 1
 
 export type Copy = { id: string, repository: string?, created: number? }
 
@@ -19,15 +23,35 @@ function M.key(p: Copy): string
 end
 
 function M.hue_of(key: string): string
+	local cached = hue_cache[key]
+	if cached then
+		return cached
+	end
 	local n = 0
 	for i = 1, #key do
 		n = (n * 31 + string.byte(key, i)) % 9973
 	end
-	return DEFAULT_HUES[n % #DEFAULT_HUES + 1]
+	local hue = DEFAULT_HUES[n % #DEFAULT_HUES + 1]
+	local evicted = hue_ring[hue_head]
+	if evicted ~= nil then
+		hue_cache[evicted] = nil
+	end
+	hue_ring[hue_head] = key
+	hue_head = if hue_head >= HUE_CACHE_CAP then 1 else hue_head + 1
+	hue_cache[key] = hue
+	return hue
 end
 
 function M.hue(p: Copy): string
 	return M.hue_of(M.shared(p.repository) or p.id)
+end
+
+local function compare_copies(a: Copy, b: Copy): boolean
+	local x, y = a.created or math.huge, b.created or math.huge
+	if x ~= y then
+		return x < y
+	end
+	return a.id < b.id
 end
 
 function M.copies<T>(p: T & Copy, all: { T & Copy }): { T & Copy }
@@ -44,13 +68,36 @@ function M.copies<T>(p: T & Copy, all: { T & Copy }): { T & Copy }
 	if #out == 0 then
 		return { p }
 	end
-	table.sort(out, function(a, b): boolean
-		local x, y = a.created or math.huge, b.created or math.huge
-		if x ~= y then
-			return x < y
+	if #out > 1 then
+		table.sort(out, compare_copies)
+	end
+	return out
+end
+
+function M.group_copies<T>(all: { T & Copy }): { [string]: { T & Copy } }
+	local by_repo: { [string]: { T & Copy } } = {}
+	local out: { [string]: { T & Copy } } = {}
+	for _, p in all do
+		local identity = M.shared(p.repository)
+		if identity then
+			local bucket = by_repo[identity]
+			if not bucket then
+				bucket = {}
+				by_repo[identity] = bucket
+			end
+			table.insert(bucket, p)
+		else
+			out[p.id] = { p }
 		end
-		return a.id < b.id
-	end)
+	end
+	for _, bucket in by_repo do
+		if #bucket > 1 then
+			table.sort(bucket, compare_copies)
+		end
+		for _, p in bucket do
+			out[p.id] = bucket
+		end
+	end
 	return out
 end
 
