@@ -3777,7 +3777,13 @@ impl Harness for AcpHarness {
                             .refresh(&exe, self.model_discovery_timeout)
                             .await
                     } else {
-                        self.discover_models().await
+                        self.discover_models().await.map_err(|error| {
+                            if is_auth_required(&error) {
+                                HarnessError::NotSignedIn(signed_out(self.display_name(), &error))
+                            } else {
+                                error
+                            }
+                        })
                     }
                 },
             )

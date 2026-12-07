@@ -66,7 +66,6 @@ impl CatalogFailure {
                 "unauthorized",
                 "auth_required",
                 "api key",
-                "(code -32000)",
             ]
             .iter()
             .any(|pattern| text.contains(pattern))
@@ -108,7 +107,7 @@ mod tests {
             ("not logged in", CatalogFailureCode::AuthRequired),
             ("Antigravity isn't signed in", CatalogFailureCode::AuthRequired),
             ("not signed in", CatalogFailureCode::AuthRequired),
-            ("session/new failed (code -32000): auth", CatalogFailureCode::AuthRequired),
+            ("session/new failed (code -32000): internal", CatalogFailureCode::Failed),
             ("Authentication failed", CatalogFailureCode::AuthRequired),
             ("unauthenticated", CatalogFailureCode::AuthRequired),
             ("invalid API key", CatalogFailureCode::AuthRequired),

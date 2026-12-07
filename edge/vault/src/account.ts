@@ -48,6 +48,7 @@ import type { FetchFn, GrantMaterial, ProviderAdapter } from "./providers/types"
 import { fetchUsage, hasUsage } from "./providers/usage";
 import { fail, ok, type VaultFailure } from "./result";
 
+const SINGLE_USE_REFRESH: ReadonlySet<string> = new Set(["claude", "codex"]);
 export const REFRESH_BACKOFF_MS = 60_000;
 const MAX_FLOWS = 5;
 const CANARY_KEEP = 60;
@@ -1226,7 +1227,8 @@ export class VaultAccount extends DurableObject<Env> {
 
       const now = Date.now();
       const current = { generation: latest.generation, material: adapter.grant(secret, now) };
-      const wantsForceRefresh = forceRefresh && adapter.refreshable(secret) && adapter.refresh !== undefined;
+      const wantsForceRefresh =
+        forceRefresh && !SINGLE_USE_REFRESH.has(provider) && adapter.refreshable(secret) && adapter.refresh !== undefined;
       if (refreshed || (!wantsForceRefresh && !adapter.refreshDue(secret, now))) return ok(current);
       const stillValid = current.material.expiresAt > now;
       if (stillValid && now - (latest.last_attempt_at ?? 0) < REFRESH_BACKOFF_MS) return ok(current);
