@@ -57,7 +57,7 @@ case "$mode" in
       rm -f "$tarball"
       exit 0
     fi
-    if curl --proto '=https' --tlsv1.2 -fsS -X PUT \
+    if curl --proto '=https' --tlsv1.2 -fsS --connect-timeout 15 --max-time 120 -X PUT \
       -H "Authorization: Bearer ${CI_CACHE_WRITE_TOKEN}" \
       -H "If-None-Match: *" \
       --data-binary "@${tarball}" "$url"; then

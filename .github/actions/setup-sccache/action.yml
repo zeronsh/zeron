@@ -167,4 +167,5 @@ runs:
           ) >> $env:GITHUB_ENV
         } else {
           Write-Warning "sccache server failed to start (exit $LASTEXITCODE); continuing without remote compiler cache"
+          exit 0
         }

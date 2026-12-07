@@ -46,7 +46,7 @@ CARGO_TARGET_DIR="$target_dir" cargo install --locked \
 if [ -n "${CI_CACHE_WRITE_TOKEN:-}" ]; then
   tarball="${RUNNER_TEMP:-/tmp}/${artifact}"
   tar -czf "$tarball" -C "$dest" bin/zgx
-  if curl --proto '=https' --tlsv1.2 -fsS -X PUT \
+  if curl --proto '=https' --tlsv1.2 -fsS --connect-timeout 15 --max-time 120 -X PUT \
     -H "Authorization: Bearer ${CI_CACHE_WRITE_TOKEN}" \
     --data-binary "@${tarball}" "$url"; then
     echo "Uploaded prebuilt zgx CLI to ${url}"

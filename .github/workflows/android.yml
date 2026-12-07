@@ -18,8 +18,6 @@ on:
         required: false
       CLOUDFLARE_API_TOKEN:
         required: false
-      CI_CACHE_WRITE_TOKEN:
-        required: false
   workflow_dispatch:
     inputs:
       upload_play:
@@ -70,9 +68,6 @@ jobs:
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup target add aarch64-linux-android
-      - uses: ./.github/actions/setup-sccache
-        with:
-          write-token: ${{ secrets.CI_CACHE_WRITE_TOKEN }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: android
@@ -140,10 +135,6 @@ jobs:
             (cd out/android && sha256sum "$(basename "$aab")" > "$(basename "$aab").sha256")
           fi
           ls -la out/android
-
-      - name: Compiler cache stats
-        if: always()
-        run: sccache --show-stats || true
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
