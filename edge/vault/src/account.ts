@@ -22,6 +22,7 @@ import { randomId, utf8 } from "./encoding";
 import type { Env } from "./env";
 import { devicesStub } from "./names";
 import { adapterFor } from "./providers";
+import { isPurged, purgedFailure, wipe } from "./purge";
 import { codexEmail } from "./providers/codex";
 import { fetchGithubLogin, parseGithubToken, pollDeviceFlow, startDeviceFlow } from "./providers/github";
 import {
@@ -541,9 +542,49 @@ export class VaultAccount extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
+    if (isPurged(this.sql)) return;
     this.userId = this.getMeta("owner") ?? "";
     this.provider = (this.getMeta("provider") as VaultProviderId | undefined) ?? this.provider;
     await this.revokeDue();
+    if (this.getMeta("purging") === "1") await this.finishPurgeIfDrained();
+  }
+
+  // Account deletion. Every credential is dropped at once; GitHub tokens are
+  // first queued for upstream revocation, and the object wipes itself once
+  // those revocations drain (or give up), so nothing outlives the retry window.
+  async purge(userId: string, provider: VaultProviderId): Promise<VaultResult<{ readonly pendingRevocations: number }>> {
+    if (isPurged(this.sql)) return ok({ pendingRevocations: 0 });
+    const owner = this.getMeta("owner");
+    const slot = this.getMeta("provider");
+    if (owner === undefined) {
+      await wipe(this.ctx);
+      return ok({ pendingRevocations: 0 });
+    }
+    if (owner !== userId || (slot !== undefined && slot !== provider)) {
+      return fail("forbidden", "vault object belongs to another slot");
+    }
+    this.userId = userId;
+    this.provider = provider;
+    if (this.getMeta("purging") !== "1") {
+      if (provider === "github") for (const row of this.rows()) this.queueLoginRevocations(row);
+      for (const table of ["accounts", "github_flows", "github_tokens", "github_login_installations", "github_installations", "canary"]) {
+        this.sql.exec(`DELETE FROM ${table}`);
+      }
+      this.sql.exec("DELETE FROM meta WHERE key NOT IN ('owner', 'provider')");
+      this.setMeta("purging", "1");
+    }
+    await this.revokeDue();
+    return ok({ pendingRevocations: await this.finishPurgeIfDrained() });
+  }
+
+  private async finishPurgeIfDrained(): Promise<number> {
+    const pending = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM github_revocations").toArray()[0]?.n ?? 0;
+    if (pending === 0) {
+      await wipe(this.ctx);
+      this.refreshing.clear();
+      this.polls.clear();
+    }
+    return pending;
   }
 
   grant(
@@ -1614,6 +1655,7 @@ export class VaultAccount extends DurableObject<Env> {
   }
 
   private claim(userId: string, provider: VaultProviderId): VaultFailure | undefined {
+    if (isPurged(this.sql) || this.getMeta("purging") === "1") return purgedFailure();
     const owner = this.getMeta("owner");
     const slot = this.getMeta("provider");
     if (owner === undefined || slot === undefined) {

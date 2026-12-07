@@ -940,7 +940,7 @@ export const syncPullRequestsService = async (
 
       const carried = await tryCarryReviewAcrossRebaseService(
         env,
-        { via: "token", userId: "system:rebase-carry", email: "rebase-carry@zeron.sh", name: "Rebase Carry" },
+        { via: "token", userId: "system:rebase-carry", email: "rebase-carry@zeron.sh", name: "Rebase Carry", superadmin: false },
         options.adminOrigin ?? "https://admin.zeron.sh",
         {
           repo,

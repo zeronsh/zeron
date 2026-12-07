@@ -1,4 +1,5 @@
 import type { VaultRpc } from "../vault/src/api";
+import type { AccountPurgeParams } from "./account-purge";
 import type { CloudAccount, LifecycleParams, ProvisionParams } from "./cloud/cloud-account";
 import type { CloudIndex } from "./cloud/cloud-index";
 
@@ -72,6 +73,7 @@ export interface Env {
   CLOUD_WAKE?: Workflow<LifecycleParams>;
   CLOUD_SLEEP?: Workflow<LifecycleParams>;
   CLOUD_DELETE?: Workflow<LifecycleParams>;
+  ACCOUNT_PURGE?: Workflow<AccountPurgeParams>;
   /** zeron-vault's `VaultApi` entrypoint (service binding; no HTTP). */
   VAULT?: VaultRpc;
   /** Provider for NEW Cloud sandboxes (cloud/providers): "boat" (default)
@@ -146,6 +148,7 @@ export interface Env {
    * Unset ⇒ nobody (everyone under AUTH_MODE=dev). Set as a Worker secret/var
    * in Cloudflare so access changes take effect immediately without a deploy. */
   ADMIN_ACCESS?: string;
+  ZERON_SUPERADMIN?: string;
   /** HMAC signing secret for `admin.zeron.sh` session cookies (wrangler secret).
    * When unset, derives a domain-separated key from WORKOS_API_KEY / ADMIN_TOKEN. */
   ADMIN_SESSION_SECRET?: string;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isAdminAllowed, signCookiePayload, verifyCookiePayload } from "./admin-auth";
+import { isAdminAllowed, isSuperadmin, signCookiePayload, verifyCookiePayload } from "./admin-auth";
 import {
   buildFtsQuery,
   computeFingerprint,
@@ -456,6 +456,22 @@ describe("admin WorkOS authorization (ADMIN_ACCESS)", () => {
     expect(isAdminAllowed(env, { userId: "user_3", email: "bob@ZERON.SH" })).toBe(false);
     expect(isAdminAllowed(env, { userId: "user_5", email: "evil@notzeron.sh", emailVerified: true, orgIds: ["org_other"] })).toBe(false);
     expect(isAdminAllowed(env, { userId: "user_6", email: "@zeron.sh", emailVerified: true })).toBe(false);
+  });
+
+  it("admits ZERON_SUPERADMIN members as admins, and only them as superadmins", () => {
+    const env = { AUTH_MODE: "workos", ADMIN_ACCESS: "@zeron.sh", ZERON_SUPERADMIN: "founder@zeron.sh, user_wing" };
+    const founder = { userId: "user_1", email: "Founder@zeron.sh", emailVerified: true };
+    const wing = { userId: "user_wing", email: "wing@elsewhere.io" };
+    const maintainer = { userId: "user_2", email: "maintainer@zeron.sh", emailVerified: true };
+    expect(isSuperadmin(env, founder)).toBe(true);
+    expect(isSuperadmin(env, wing)).toBe(true);
+    expect(isAdminAllowed(env, wing)).toBe(true);
+    expect(isSuperadmin(env, maintainer)).toBe(false);
+    expect(isAdminAllowed(env, maintainer)).toBe(true);
+    expect(isSuperadmin({ AUTH_MODE: "workos", ADMIN_ACCESS: "@zeron.sh" }, founder)).toBe(false);
+    expect(isSuperadmin({ AUTH_MODE: "dev" }, maintainer)).toBe(true);
+    // An unverified email never matches an email rule, as for ADMIN_ACCESS.
+    expect(isSuperadmin(env, { ...founder, emailVerified: false })).toBe(false);
   });
 
   it("signs and verifies session cookies with tamper detection and domain separation", async () => {

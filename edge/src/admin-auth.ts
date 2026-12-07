@@ -105,6 +105,8 @@ export interface AdminActor {
   readonly userId: string;
   readonly email: string;
   readonly name: string | null;
+  /** Listed in ZERON_SUPERADMIN: may delete user accounts. Never true for the operator token. */
+  readonly superadmin: boolean;
 }
 
 export type AdminAuthResult =
@@ -241,25 +243,35 @@ export const parseAdminAccess = (raw: string | undefined): string[] =>
     .map((s) => s.trim())
     .filter(Boolean);
 
-/** Whether `ADMIN_ACCESS` references any WorkOS organization ids (`org_…`). */
-export const adminAccessUsesOrgs = (raw: string | undefined): boolean =>
-  parseAdminAccess(raw).some((entry) => entry.startsWith("org_"));
+/** Whether `ADMIN_ACCESS` (or `ZERON_SUPERADMIN`) references any WorkOS organization ids (`org_…`). */
+export const adminAccessUsesOrgs = (...raws: (string | undefined)[]): boolean =>
+  raws.some((raw) => parseAdminAccess(raw).some((entry) => entry.startsWith("org_")));
 
-/** Evaluate whether a signed-in WorkOS identity is permitted by `ADMIN_ACCESS`.
- * Fail-closed when `ADMIN_ACCESS` is unset outside `AUTH_MODE=dev`.
- * Exact-address and `@domain` rules require `emailVerified === true`; `user_` and `org_` rules
- * remain independent of email verification. */
-export const isAdminAllowed = (
-  env: Pick<Env, "ADMIN_ACCESS" | "AUTH_MODE">,
-  identity: {
-    readonly userId: string;
-    readonly email: string;
-    readonly emailVerified?: boolean;
-    readonly orgIds?: readonly string[];
-  }
-): boolean => {
-  const entries = parseAdminAccess(env.ADMIN_ACCESS);
-  if (entries.length === 0) return env.AUTH_MODE === "dev";
+type AdminIdentity = {
+  readonly userId: string;
+  readonly email: string;
+  readonly emailVerified?: boolean;
+  readonly orgIds?: readonly string[];
+};
+
+/**
+ * ADMIN_ACCESS: who may open admin.zeron.sh (all maintainers).
+ * ZERON_SUPERADMIN: the smaller group that may also delete user accounts.
+ * Both take the same entries (email, @domain, user_ id, org_ id, *), and a
+ * superadmin is always an admin. Fail-closed when a list is unset outside
+ * `AUTH_MODE=dev`. Exact-address and `@domain` rules require
+ * `emailVerified === true`; `user_` and `org_` rules don't depend on it.
+ */
+export const isAdminAllowed = (env: Pick<Env, "ADMIN_ACCESS" | "ZERON_SUPERADMIN" | "AUTH_MODE">, identity: AdminIdentity): boolean =>
+  matchesAccessList(env.ADMIN_ACCESS, env.AUTH_MODE, identity) ||
+  (parseAdminAccess(env.ZERON_SUPERADMIN).length > 0 && isSuperadmin(env, identity));
+
+export const isSuperadmin = (env: Pick<Env, "ADMIN_ACCESS" | "ZERON_SUPERADMIN" | "AUTH_MODE">, identity: AdminIdentity): boolean =>
+  matchesAccessList(env.ZERON_SUPERADMIN, env.AUTH_MODE, identity);
+
+const matchesAccessList = (raw: string | undefined, authMode: string, identity: AdminIdentity): boolean => {
+  const entries = parseAdminAccess(raw);
+  if (entries.length === 0) return authMode === "dev";
   const emailLower = identity.email.trim().toLowerCase();
   const emailVerified = identity.emailVerified === true;
   const orgs = new Set(identity.orgIds ?? []);
@@ -303,6 +315,8 @@ export const verifyAdminAllowedLive = async (
       readonly email: string;
       readonly name: string | null;
       readonly orgIds: readonly string[];
+      /** Listed in ZERON_SUPERADMIN, judged against the same live identity. */
+      readonly superadmin: boolean;
     }
   | { readonly allowed: false; readonly status: 403 | 503; readonly reason: "forbidden" | "upstream_unavailable" }
 > => {
@@ -322,31 +336,34 @@ export const verifyAdminAllowedLive = async (
       return { allowed: false, status: 503, reason: "upstream_unavailable" };
     }
 
-    if (
-      isAdminAllowed(env, {
-        userId: identity.userId,
+    const usesOrgs = adminAccessUsesOrgs(env.ADMIN_ACCESS, env.ZERON_SUPERADMIN);
+    const live = { userId: identity.userId, email: liveEmail, emailVerified: liveEmailVerified, orgIds: [] };
+    // Without org rules, a non-superadmin answer here is final. With them, an
+    // admin may still be a superadmin through an org, so look orgs up first.
+    if (isAdminAllowed(env, live) && (!usesOrgs || isSuperadmin(env, live))) {
+      return {
+        allowed: true,
         email: liveEmail,
-        emailVerified: liveEmailVerified,
-        orgIds: []
-      })
-    ) {
-      return { allowed: true, email: liveEmail, name: liveName, orgIds: identity.orgIds ?? [] };
+        name: liveName,
+        orgIds: identity.orgIds ?? [],
+        superadmin: isSuperadmin(env, live)
+      };
     }
-    if (!adminAccessUsesOrgs(env.ADMIN_ACCESS)) {
+    if (!usesOrgs) {
       return { allowed: false, status: 403, reason: "forbidden" };
     }
     try {
       const orgs = await listOrgs(env.WORKOS_API_KEY, identity.userId);
       const liveOrgIds = orgs.map((o) => o.organizationId);
-      if (
-        isAdminAllowed(env, {
-          userId: identity.userId,
+      const withOrgs = { ...live, orgIds: liveOrgIds };
+      if (isAdminAllowed(env, withOrgs)) {
+        return {
+          allowed: true,
           email: liveEmail,
-          emailVerified: liveEmailVerified,
-          orgIds: liveOrgIds
-        })
-      ) {
-        return { allowed: true, email: liveEmail, name: liveName, orgIds: liveOrgIds };
+          name: liveName,
+          orgIds: liveOrgIds,
+          superadmin: isSuperadmin(env, withOrgs)
+        };
       }
       return { allowed: false, status: 403, reason: "forbidden" };
     } catch {
@@ -359,8 +376,15 @@ export const verifyAdminAllowedLive = async (
     return { allowed: false, status: 503, reason: "upstream_unavailable" };
   }
 
-  return isAdminAllowed(env, { ...identity, emailVerified: true })
-    ? { allowed: true, email: identity.email, name: identity.name ?? null, orgIds: identity.orgIds ?? [] }
+  const devIdentity = { ...identity, emailVerified: true };
+  return isAdminAllowed(env, devIdentity)
+    ? {
+        allowed: true,
+        email: identity.email,
+        name: identity.name ?? null,
+        orgIds: identity.orgIds ?? [],
+        superadmin: isSuperadmin(env, devIdentity)
+      }
     : { allowed: false, status: 403, reason: "forbidden" };
 };
 
@@ -525,7 +549,7 @@ export const resolveAdminAuth = async (
   if (env.ADMIN_TOKEN && (await adminBearerMatches(request, env.ADMIN_TOKEN))) {
     return {
       ok: true,
-      actor: { via: "token", userId: "admin-token", email: "operator@token", name: "Operator Token" }
+      actor: { via: "token", userId: "admin-token", email: "operator@token", name: "Operator Token", superadmin: false }
     };
   }
   const secret = signingSecret(env);
@@ -558,7 +582,8 @@ export const resolveAdminAuth = async (
       via: "workos",
       userId: session.userId,
       email: access.email,
-      name: access.name
+      name: access.name,
+      superadmin: access.superadmin
     }
   };
 };
@@ -928,7 +953,7 @@ export const handleAdminAuthRoute = async (
     }
 
     let orgIds: string[] = [];
-    if (adminAccessUsesOrgs(env.ADMIN_ACCESS)) {
+    if (adminAccessUsesOrgs(env.ADMIN_ACCESS, env.ZERON_SUPERADMIN)) {
       try {
         const orgs = await listOrgs(env.WORKOS_API_KEY, exchanged.user.id);
         orgIds = orgs.map((o) => o.organizationId);

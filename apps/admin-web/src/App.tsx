@@ -57,6 +57,7 @@ import { PagesDirectoryPage } from "./pages/PagesDirectoryPage";
 import { PullRequestDetailView } from "./pages/PullRequestDetailView";
 import { PullRequestsPage } from "./pages/PullRequestsPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { UsersPage } from "./pages/UsersPage";
 import type {
   AdminPageSummary,
   AuthMeResponse,
@@ -1477,11 +1478,31 @@ export function App() {
                           onNotify={notify}
                         />
                       </Match>
+                      <Match when={activePage() === "users"}>
+                        <Show
+                          when={user().superadmin === true}
+                          fallback={
+                            <div class="empty-state">
+                              <div class="empty-title">Superadmins only</div>
+                              <p class="empty-desc">
+                                Managing user accounts is limited to members of{" "}
+                                <code>ZERON_SUPERADMIN</code>.
+                              </p>
+                            </div>
+                          }
+                        >
+                          <UsersPage
+                            onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                            onNotify={notify}
+                          />
+                        </Show>
+                      </Match>
                     </Switch>
                   </RouteErrorBoundary>
                 </AppShell>
 
                 <CommandPalette
+                  superadmin={user().superadmin === true}
                   open={cmdOpen()}
                   onOpenChange={setCmdOpen}
                   selectedIssue={activePage() === "errors" ? selectedIssue() : null}

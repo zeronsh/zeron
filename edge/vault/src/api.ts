@@ -401,6 +401,14 @@ export interface VaultRpc {
     provider: VaultProviderId,
     slot: string | null
   ): Promise<VaultResult<readonly VaultAccountView[]>>;
+  /**
+   * Account deletion (edge only, over the service binding): drops every
+   * credential, connection, device and audit row the vault holds for
+   * `userId`. GitHub tokens are revoked upstream first; `pendingRevocations`
+   * counts those still retrying, after which their objects wipe themselves.
+   */
+  purgeUser(userId: string): Promise<VaultResult<{ readonly pendingRevocations: number }>>;
+
   renameAccount(
     caller: VaultCaller,
     provider: VaultProviderId,

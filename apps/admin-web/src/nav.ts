@@ -6,7 +6,7 @@
  * the page component inside `<AppShell>` in `App.tsx`.
  */
 
-export type AdminPageId = "errors" | "prs" | "contributors" | "pages" | "settings";
+export type AdminPageId = "errors" | "prs" | "contributors" | "pages" | "settings" | "users";
 export type SettingsTabId = "general" | "reviewer" | "connections" | "access";
 
 export interface PrRouteTarget {
@@ -20,6 +20,8 @@ export interface AdminNavItem {
   label: string;
   path: string;
   keywords: string[];
+  /** Shown only to ZERON_SUPERADMIN members (the edge enforces it too). */
+  superadminOnly?: boolean;
 }
 
 export interface AdminNavGroup {
@@ -63,6 +65,19 @@ export const ADMIN_NAV_GROUPS: readonly AdminNavGroup[] = [
     ],
   },
   {
+    id: "accounts",
+    label: "Accounts",
+    items: [
+      {
+        id: "users",
+        label: "Users",
+        path: "/users",
+        keywords: ["delete user", "account deletion", "privacy", "gdpr", "erase"],
+        superadminOnly: true,
+      },
+    ],
+  },
+  {
     id: "workspace",
     label: "Workspace",
     items: [
@@ -95,8 +110,16 @@ export const ADMIN_NAV_GROUPS: readonly AdminNavGroup[] = [
   },
 ];
 
+export function navGroupsFor(superadmin: boolean): AdminNavGroup[] {
+  return ADMIN_NAV_GROUPS.map((group) => ({
+    ...group,
+    items: group.items.filter((item) => superadmin || !item.superadminOnly),
+  })).filter((group) => group.items.length > 0);
+}
+
 export function resolveAdminPage(pathname: string): AdminPageId {
   const clean = pathname.replace(/\/+$/, "") || "/";
+  if (clean === "/users") return "users";
   if (clean === "/prs" || clean.startsWith("/prs/")) {
     return "prs";
   }

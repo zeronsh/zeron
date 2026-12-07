@@ -9,6 +9,7 @@ import { json, jsonError } from "./http";
 import { adminAuthorized } from "./cloud/billing";
 import { foldUsername } from "./username";
 import { deleteUserBlobs } from "./user-images";
+import { ensureAccountPurge } from "./account-purge";
 
 export const USER_DIRECTORY_NAME = "users1";
 
@@ -186,6 +187,20 @@ export type ImageReservation = "ok" | "too_many" | "too_large" | "rate_limited" 
 const fullName = (first: string | null, last: string | null): string | null =>
   [first, last].filter(Boolean).join(" ") || null;
 
+export type AccountDeletionSource = "self" | "admin" | "workos";
+
+export interface AccountDeletion {
+  readonly id: string;
+  readonly userId: string;
+  readonly source: AccountDeletionSource;
+  readonly requestedBy: string;
+  readonly requestedAt: number;
+  readonly status: "running" | "done" | "failed";
+  readonly finishedAt: number | null;
+  readonly report: Readonly<Record<string, number>> | null;
+  readonly error: string | null;
+}
+
 export class UserDirectory extends DurableObject<Env> {
   private readonly usernameAttempts = new Map<string, { windowStart: number; count: number }>();
 
@@ -248,7 +263,69 @@ export class UserDirectory extends DurableObject<Env> {
       org_id TEXT PRIMARY KEY, holder TEXT NOT NULL, expires_at INTEGER NOT NULL)`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS invite_quota_day (
       user_id TEXT PRIMARY KEY, window_start INTEGER NOT NULL, sent INTEGER NOT NULL)`);
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS account_deletions (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL, source TEXT NOT NULL, requested_by TEXT NOT NULL,
+      requested_at INTEGER NOT NULL, status TEXT NOT NULL, finished_at INTEGER, report TEXT, error TEXT)`);
+    this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS account_deletions_user ON account_deletions(user_id)");
     this.backfillEarnedBadges();
+  }
+
+  /** Every username this user has held, live or retired (public card images are filed under them). */
+  usernamesOf(userId: string): string[] {
+    return [...this.ctx.storage.sql.exec("SELECT username FROM usernames WHERE user_id = ?", userId)].map(
+      (row) => row.username as string
+    );
+  }
+
+  /** Every organization the directory has seen this user in, live or since removed. */
+  knownOrgIds(userId: string): string[] {
+    return [
+      ...this.ctx.storage.sql.exec("SELECT DISTINCT org_id FROM organization_memberships WHERE user_id = ?", userId)
+    ].map((row) => row.org_id as string);
+  }
+
+  // The account deletion log keeps only the pseudonymous user ID, who asked
+  // (the user themselves, or the admin's email), and what was removed — never
+  // the deleted user's email or name.
+  recordDeletion(entry: { id: string; userId: string; source: AccountDeletionSource; requestedBy: string }): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO account_deletions (id, user_id, source, requested_by, requested_at, status)
+       VALUES (?, ?, ?, ?, ?, 'running') ON CONFLICT (id) DO NOTHING`,
+      entry.id,
+      entry.userId,
+      entry.source,
+      entry.requestedBy,
+      Date.now()
+    );
+  }
+
+  finishDeletion(id: string, status: "done" | "failed", report: Readonly<Record<string, number>> | null, error?: string): void {
+    this.ctx.storage.sql.exec(
+      "UPDATE account_deletions SET status = ?, finished_at = ?, report = ?, error = ? WHERE id = ?",
+      status,
+      Date.now(),
+      JSON.stringify(report ?? null),
+      error ?? null,
+      id
+    );
+  }
+
+  deletions(limit = 50, userId?: string): AccountDeletion[] {
+    const capped = Math.max(1, Math.min(limit, 500));
+    const rows = userId
+      ? this.ctx.storage.sql.exec("SELECT * FROM account_deletions WHERE user_id = ? ORDER BY requested_at DESC LIMIT ?", userId, capped)
+      : this.ctx.storage.sql.exec("SELECT * FROM account_deletions ORDER BY requested_at DESC LIMIT ?", capped);
+    return [...rows].map((row) => ({
+      id: row.id as string,
+      userId: row.user_id as string,
+      source: row.source as AccountDeletionSource,
+      requestedBy: row.requested_by as string,
+      requestedAt: row.requested_at as number,
+      status: row.status as AccountDeletion["status"],
+      finishedAt: (row.finished_at as number | null) ?? null,
+      report: typeof row.report === "string" ? (JSON.parse(row.report) as Record<string, number> | null) : null,
+      error: (row.error as string | null) ?? null
+    }));
   }
 
   private backfillEarnedBadges(): void {
@@ -1470,6 +1547,16 @@ export const handleUserDirectoryRoute = async (
         const username = await directory.remove(user, deletedAt);
         if (username) await forgetCard(username);
         await deleteUserBlobs(env, user.id, photoKey, images);
+        // A user deleted straight from the WorkOS dashboard still gets their
+        // chats, devices and credentials purged; for deletions we started this
+        // finds the run already recorded and does nothing.
+        await ensureAccountPurge(env, {
+          userId: user.id,
+          orgIds: [],
+          source: "workos",
+          requestedBy: "workos:user.deleted",
+          email: user.email
+        });
       });
     }
     case "organization.created":

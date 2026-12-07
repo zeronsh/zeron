@@ -1,4 +1,5 @@
 import {
+  LEGACY_VAULT_PROVIDERS,
   VAULT_PROVIDERS,
   type AdminGithubAppInfo,
   type AdminGithubAppInstallation,
@@ -349,6 +350,30 @@ export class Vault implements VaultRpc {
       }
       return result;
     });
+  }
+
+  async purgeUser(userId: string): Promise<VaultResult<{ readonly pendingRevocations: number }>> {
+    if (this.env.VAULT_DISABLED === "1") return fail("disabled", "the vault is disabled", 503);
+    if (!isId(userId)) return fail("bad_request", "malformed user id");
+    try {
+      let pendingRevocations = 0;
+      for (const provider of new Set([...VAULT_PROVIDERS, ...LEGACY_VAULT_PROVIDERS])) {
+        const result = await accountStub(this.env, userId, provider).purge(userId, provider);
+        if (!result.ok) return result;
+        pendingRevocations += result.value.pendingRevocations;
+      }
+      const connections = await connectionsStub(this.env, userId).purge(userId);
+      if (!connections.ok) return connections;
+      const devices = await devicesStub(this.env, userId).purge(userId);
+      if (!devices.ok) return devices;
+      console.log(JSON.stringify({ event: "vault.purge", pendingRevocations }));
+      return ok({ pendingRevocations });
+    } catch (error) {
+      console.error(
+        JSON.stringify({ event: "vault.purge.error", message: error instanceof Error ? error.message : String(error) })
+      );
+      return fail("unavailable", "internal vault error", 500);
+    }
   }
 
   renameAccount(

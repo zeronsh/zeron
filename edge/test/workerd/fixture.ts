@@ -36,6 +36,7 @@ export { CloudIndex } from "../../src/cloud/cloud-index";
 export { UserDirectory } from "../../src/user-directory";
 export { PrReviewer } from "../../src/pr-reviewer-do";
 export { DeleteWorkflow, ProvisionWorkflow, SleepWorkflow, WakeWorkflow } from "../../src/cloud/workflows";
+export { AccountPurgeWorkflow } from "../../src/account-purge";
 
 export class TestLogRoom extends DurableObject {}
 
@@ -76,6 +77,10 @@ export class VaultStub extends WorkerEntrypoint {
     return this.answer("authorize", [caller, provider, devices], this.connections(caller));
   }
   disconnect(caller: Caller, provider: string) { return this.answer("disconnect", [caller, provider], STATUS); }
+  purgeUser(userId: string) {
+    vaultCalls.push({ method: "purgeUser", args: [userId] });
+    return { ok: true, value: { pendingRevocations: 0 } };
+  }
   enrollDevice(caller: Caller, req: unknown) { return this.answer("enrollDevice", [caller, req], STATUS); }
   revokeDevice(caller: Caller, deviceId: string) { return this.answer("revokeDevice", [caller, deviceId], STATUS); }
   setDisabled(caller: Caller, disabled: boolean) { return this.answer("setDisabled", [caller, disabled], STATUS); }

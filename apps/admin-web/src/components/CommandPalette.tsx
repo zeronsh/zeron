@@ -36,7 +36,7 @@ import {
   SparklesIcon,
   UsersIcon,
 } from "../icons";
-import { ADMIN_NAV_GROUPS, type AdminPageId } from "../nav";
+import { navGroupsFor, type AdminPageId } from "../nav";
 import type { AdminPageSummary, ErrorIssue, IssueStatusFilter, TimeRange } from "../types";
 
 interface CommandPaletteProps {
@@ -59,6 +59,7 @@ interface CommandPaletteProps {
   onRefresh: () => void;
   onFocusSearch: () => void;
   onOpenShortcuts: () => void;
+  superadmin: boolean;
 }
 
 const TIME_RANGES: { value: TimeRange; label: string }[] = [
@@ -70,7 +71,7 @@ const TIME_RANGES: { value: TimeRange; label: string }[] = [
 ];
 
 export function CommandPalette(props: CommandPaletteProps) {
-  const navItems = ADMIN_NAV_GROUPS.flatMap((g) => g.items);
+  const navItems = () => navGroupsFor(props.superadmin).flatMap((g) => g.items);
 
   const handleAction = (value: string) => {
     props.onOpenChange(false);
@@ -208,7 +209,7 @@ export function CommandPalette(props: CommandPaletteProps) {
 
             <CommandGroup>
               <CommandGroupLabel>Sections</CommandGroupLabel>
-              <For each={navItems}>
+              <For each={navItems()}>
                 {(item) => (
                   <CommandItem value={`page:${item.id}`} keywords={item.keywords}>
                     <CommandItemIcon>

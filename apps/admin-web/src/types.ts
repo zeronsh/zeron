@@ -8,6 +8,8 @@ export interface AdminUser {
   userId: string;
   email: string;
   name: string | null;
+  /** Listed in ZERON_SUPERADMIN: may manage user accounts. */
+  superadmin?: boolean;
 }
 
 export type AuthMeResponse =
@@ -792,4 +794,39 @@ export interface ContributorProfileResponse {
   range: ContributorRange;
 }
 
+export interface AccountDeletion {
+  id: string;
+  userId: string;
+  source: "self" | "admin" | "workos";
+  requestedBy: string;
+  requestedAt: number;
+  status: "running" | "done" | "failed";
+  finishedAt: number | null;
+  report: Record<string, number> | null;
+  error: string | null;
+  workflow: string | null;
+}
 
+export interface UserLookupOrg {
+  id: string;
+  name: string;
+  role: string | null;
+  soleMember: boolean;
+  lastAdmin: boolean;
+}
+
+export interface UserLookupResponse {
+  user: { id: string; email: string | null; name: string | null; createdAt: string | null };
+  inWorkOs: boolean;
+  orgs: UserLookupOrg[];
+  usernames: string[];
+  inventory: { orgs: number; chats: number; devices: number };
+  deletions: AccountDeletion[];
+}
+
+export interface DeleteUserResponse {
+  ok: true;
+  deletionId: string | null;
+  alreadyRunning: boolean;
+  deletedOrgs: string[];
+}

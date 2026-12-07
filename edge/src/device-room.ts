@@ -2,6 +2,7 @@ import { ensureNudges, enqueueNudge, pendingNudges, acknowledgeNudge, NUDGE_PAGE
 import { BytesReader, BytesWriter } from "loro-protocol";
 import { createBlobStore, getJsonBlob, putJsonBlob, type BlobStore } from "./blobs";
 import { AUTH_USER_HEADER, CALLER_DEVICE_HEADER, type Env } from "./env";
+import { isPurged, PURGE_PATH, purgedResponse, wipeRoom } from "./room-purge";
 import { RUNNER_DROP_PATH, admittedRunner, applyDrop, parseDrop, revoked, runnerDroppedKey, type RunnerDrop } from "./runner-revocation";
 
 export interface DeviceFrameHeader {
@@ -96,7 +97,14 @@ export class DeviceRoom implements DurableObject {
     const url = new URL(request.url);
     const userId = request.headers.get(AUTH_USER_HEADER);
     if (!userId) return new Response("unauthenticated", { status: 401 });
+    if (isPurged(this.ctx.storage.sql)) return url.pathname === PURGE_PATH ? json({ ok: true }) : purgedResponse();
     const owner = this.getMeta("owner");
+
+    if (url.pathname === PURGE_PATH && request.method === "POST") {
+      if (owner && owner !== userId) return new Response("forbidden", { status: 403 });
+      await wipeRoom(this.ctx);
+      return json({ ok: true });
+    }
 
     if (url.pathname === "/ws") {
       const role = url.searchParams.get("role") === "host" ? "host" : "client";
@@ -217,6 +225,7 @@ export class DeviceRoom implements DurableObject {
   }
 
   async alarm(): Promise<void> {
+    if (isPurged(this.ctx.storage.sql)) return;
     const host = this.liveHost();
     if (!host) return;
     const state = host.deserializeAttachment() as SocketState;

@@ -76,7 +76,8 @@ export default defineConfig({
           CLOUD_PROVISION: { name: "test-cloud-provision", className: "ProvisionWorkflow" },
           CLOUD_WAKE: { name: "test-cloud-wake", className: "WakeWorkflow" },
           CLOUD_SLEEP: { name: "test-cloud-sleep", className: "SleepWorkflow" },
-          CLOUD_DELETE: { name: "test-cloud-delete", className: "DeleteWorkflow" }
+          CLOUD_DELETE: { name: "test-cloud-delete", className: "DeleteWorkflow" },
+          ACCOUNT_PURGE: { name: "test-account-purge", className: "AccountPurgeWorkflow" }
         },
         serviceBindings: {
           VAULT: { name: kCurrentWorker, entrypoint: "VaultStub" }

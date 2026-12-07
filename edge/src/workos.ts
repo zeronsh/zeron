@@ -297,6 +297,13 @@ export const updateUserName = async (
     )
   );
 
+export const findUserByEmail = async (apiKey: string, email: string): Promise<WireProfile | undefined> => {
+  const query = new URLSearchParams({ email: email.trim().toLowerCase(), limit: "1" });
+  const page = await ok<{ data: WireProfile[] }>(await call(apiKey, "GET", `/user_management/users?${query}`));
+  const found = page.data[0];
+  return found ? profileOf(found) : undefined;
+};
+
 export const deleteUser = async (apiKey: string, userId: string): Promise<void> => {
   const res = await call(apiKey, "DELETE", `/user_management/users/${encodeURIComponent(userId)}`);
   if (!res.ok && res.status !== 404) await failed(res);

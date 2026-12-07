@@ -7,6 +7,7 @@ import { nameProblem, orgNameProblem } from "./names";
 import { MAX_LIVE_STEP_UPS, STEP_UP_TTL_MS, newStepUpToken, stepUpHash, stepUpRequired } from "./step-up";
 import { callUserDirectory, userDirectoryStub, type MemberProfile, type UserDirectory } from "./user-directory";
 import { deleteUserBlobs } from "./user-images";
+import { ensureAccountPurge } from "./account-purge";
 import {
   WorkOsAuthFailed,
   createOrg,
@@ -532,6 +533,13 @@ const deleteMe = async (request: Request, env: Env, apiKey: string, userId: stri
       return upstream(e, "me");
     }
     await tombstone(env, user, photoKey);
+    await ensureAccountPurge(env, {
+      userId,
+      orgIds: orgs.map((o) => o.organizationId),
+      source: "self",
+      requestedBy: "self",
+      email: user.email
+    }).catch((e) => console.warn("auth/me: starting the account purge failed", e instanceof Error ? e.message : "error"));
     return json({ ok: true });
   } finally {
     await locked.release();
@@ -612,6 +620,9 @@ const finishDeleted = async (env: Env, userId: string, confirm: string): Promise
     }
     await deleteUserBlobs(env, userId, photoKey, images);
   }
+  await ensureAccountPurge(env, { userId, orgIds: [], source: "self", requestedBy: "self" }).catch((e) =>
+    console.warn("auth/me: starting the account purge failed", e instanceof Error ? e.message : "error")
+  );
   return json({ ok: true });
 };
 

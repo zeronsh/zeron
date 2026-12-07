@@ -408,7 +408,7 @@ export const resolveAdminMcpAuth = async (
   if (env.ADMIN_TOKEN && (await adminBearerMatches(request, env.ADMIN_TOKEN))) {
     return {
       ok: true,
-      actor: { via: "token", userId: "admin-token", email: "operator@token", name: "Operator Token" }
+      actor: { via: "token", userId: "admin-token", email: "operator@token", name: "Operator Token", superadmin: false }
     };
   }
   const header = request.headers.get("authorization") ?? "";
@@ -481,7 +481,9 @@ export const resolveAdminMcpAuth = async (
       via: "workos",
       userId: payload.userId,
       email: access.email,
-      name: access.name
+      name: access.name,
+      // MCP access tokens never carry account-deletion rights, even for a superadmin.
+      superadmin: false
     }
   };
 };
@@ -1194,7 +1196,7 @@ export const handleAdminOAuthRoute = async (
           }
           return oauthError("temporarily_unavailable", "Could not verify account with WorkOS.", 503);
         }
-        if (adminAccessUsesOrgs(env.ADMIN_ACCESS)) {
+        if (adminAccessUsesOrgs(env.ADMIN_ACCESS, env.ZERON_SUPERADMIN)) {
           try {
             const orgs = await listOrgs(env.WORKOS_API_KEY, payload.userId);
             orgIds = orgs.map((o) => o.organizationId);

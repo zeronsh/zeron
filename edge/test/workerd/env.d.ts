@@ -14,6 +14,7 @@ declare module "cloudflare:test" {
     CLOUD_WAKE: Workflow;
     CLOUD_SLEEP: Workflow;
     CLOUD_DELETE: Workflow;
+    ACCOUNT_PURGE: Workflow;
     VAULT: { calls(): Promise<{ method: string; args: unknown[] }[]> };
     BLOBS: R2Bucket;
     RELEASES: R2Bucket;
@@ -21,6 +22,7 @@ declare module "cloudflare:test" {
     AUTH_MODE: string;
     ADMIN_TOKEN: string;
     ADMIN_ACCESS?: string;
+    ZERON_SUPERADMIN?: string;
     ADMIN_SESSION_SECRET?: string;
     WORKOS_API_KEY?: string;
     RUNNER_JWT_PUBLIC_KEY: string;

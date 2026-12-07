@@ -139,6 +139,10 @@ export const createWorkOsFake = () => {
       failing.times -= 1;
       return reply(failing.status, { message: "fake WorkOS failure", ...(failing.code ? { code: failing.code } : {}) });
     }
+    if (request.method === "GET" && url.pathname === "/user_management/users") {
+      const email = url.searchParams.get("email")?.toLowerCase();
+      return reply(200, page(users.filter((u) => !email || u.email.toLowerCase() === email), url));
+    }
     const userMatch = /^\/user_management\/users\/([^/]+)$/.exec(url.pathname);
     if (userMatch) {
       const user = users.find((u) => u.id === decodeURIComponent(userMatch[1]!));

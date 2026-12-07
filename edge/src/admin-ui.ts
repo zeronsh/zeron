@@ -18,6 +18,7 @@ import { handleAdminOAuthRoute } from "./admin-oauth";
 import { handleAdminPagesApi } from "./admin-pages";
 import { handleAdminPrsApi } from "./admin-prs";
 import { handleAdminSettingsApi } from "./admin-settings";
+import { handleAdminUsersApi } from "./admin-users";
 import type { Env } from "./env";
 
 const ADMIN_HOSTS = new Set(["admin.zeron.sh", "admin-staging.zeron.sh", "admin.localhost"]);
@@ -74,6 +75,7 @@ const isAdminSpaPath = (pathname: string): boolean => {
   if (
     pathname === "/" ||
     pathname === "/errors" ||
+    pathname === "/users" ||
     pathname === "/admin" ||
     pathname === "/pages" ||
     pathname === "/prs" ||
@@ -142,6 +144,9 @@ export const handleAdminDashboard = async (
   ) {
     return serveDashboardHtml(env, url);
   }
+
+  const users = await handleAdminUsersApi(request, env, url, nowMs);
+  if (users) return users;
 
   if ((request.method === "GET" || request.method === "HEAD") && url.pathname.startsWith("/admin/") && env.ASSETS) {
     const assetRes = await env.ASSETS.fetch(request);

@@ -30,9 +30,10 @@ import {
   SearchIcon,
   SettingsIcon,
   UsersIcon,
+  UserXIcon,
   ZeronMark,
 } from "../icons";
-import { ADMIN_NAV_GROUPS, type AdminPageId } from "../nav";
+import { navGroupsFor, type AdminPageId } from "../nav";
 import type { AdminUser } from "../types";
 
 export interface ShellSubNavItem {
@@ -101,6 +102,8 @@ function PageIcon(props: { id: AdminPageId }) {
       return <FileTextIcon size={15} />;
     case "settings":
       return <SettingsIcon size={15} />;
+    case "users":
+      return <UserXIcon size={15} />;
   }
 }
 
@@ -300,7 +303,7 @@ export function AppShell(props: AppShellProps) {
           <Show
             when={!collapsed()}
             fallback={
-              <For each={ADMIN_NAV_GROUPS}>
+              <For each={navGroupsFor(props.user.superadmin === true)}>
                 {(group) => (
                   <div class="rail-group">
                     <For each={group.items}>
@@ -343,7 +346,7 @@ export function AppShell(props: AppShellProps) {
               </For>
             }
           >
-            <For each={ADMIN_NAV_GROUPS}>
+            <For each={navGroupsFor(props.user.superadmin === true)}>
               {(group) => {
                 const groupItemIds = group.items.map((i) => i.id);
                 const groupExpanded = createMemo(() =>

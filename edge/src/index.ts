@@ -17,6 +17,7 @@ import { ChatRoom } from "./chat-room";
 import { CloudAccount } from "./cloud/cloud-account";
 import { CloudIndex } from "./cloud/cloud-index";
 import { DeleteWorkflow, ProvisionWorkflow, SleepWorkflow, WakeWorkflow } from "./cloud/workflows";
+import { AccountPurgeWorkflow } from "./account-purge";
 import {
   autoWakeCloudDevice,
   handleBillingPublicRoute,
@@ -42,7 +43,7 @@ import { captureWorkerError, handleErrorIngest, runErrorRetentionCron, withEdgeF
 import installSh from "./install.sh";
 
 export { SessionRoom, DeviceRoom, RegistryRoom, ChatRoom, PreviewRoom, CloudAccount, CloudIndex, UserDirectory, PrReviewer };
-export { ProvisionWorkflow, WakeWorkflow, SleepWorkflow, DeleteWorkflow };
+export { ProvisionWorkflow, WakeWorkflow, SleepWorkflow, DeleteWorkflow, AccountPurgeWorkflow };
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
