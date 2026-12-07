@@ -76,16 +76,19 @@ runs:
           fi
         } > "$conf"
 
-        {
-          echo "RUSTC_WRAPPER=sccache"
-          echo "CARGO_INCREMENTAL=0"
-          echo "SCCACHE_CONF=$conf"
-          echo "SCCACHE_IDLE_TIMEOUT=0"
-          echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
-          echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
-        } >> "$GITHUB_ENV"
-
-        SCCACHE_CONF="$conf" SCCACHE_IDLE_TIMEOUT=0 "$bin_dir/sccache" --start-server || true
+        if SCCACHE_CONF="$conf" SCCACHE_IDLE_TIMEOUT=0 "$bin_dir/sccache" --start-server; then
+          {
+            echo "RUSTC_WRAPPER=sccache"
+            echo "CARGO_INCREMENTAL=0"
+            echo "SCCACHE_CONF=$conf"
+            echo "SCCACHE_IDLE_TIMEOUT=0"
+            echo "SCCACHE_IGNORE_SERVER_IO_ERROR=1"
+            echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
+          } >> "$GITHUB_ENV"
+        else
+          echo "::warning::sccache server failed to start; continuing without remote compiler cache"
+        fi
 
     - name: Install and configure sccache (Windows)
       if: runner.os == 'Windows'
@@ -128,15 +131,19 @@ runs:
         }
         Set-Content -Encoding utf8NoBOM -LiteralPath $conf -Value $lines
 
-        @(
-          'RUSTC_WRAPPER=sccache'
-          'CARGO_INCREMENTAL=0'
-          "SCCACHE_CONF=$conf"
-          'SCCACHE_IDLE_TIMEOUT=0'
-          'CMAKE_C_COMPILER_LAUNCHER=sccache'
-          'CMAKE_CXX_COMPILER_LAUNCHER=sccache'
-        ) >> $env:GITHUB_ENV
-
         $env:SCCACHE_CONF = $conf
         $env:SCCACHE_IDLE_TIMEOUT = '0'
-        try { & $exe --start-server } catch { Write-Warning "sccache server start warning: $_" }
+        & $exe --start-server
+        if ($LASTEXITCODE -eq 0) {
+          @(
+            'RUSTC_WRAPPER=sccache'
+            'CARGO_INCREMENTAL=0'
+            "SCCACHE_CONF=$conf"
+            'SCCACHE_IDLE_TIMEOUT=0'
+            'SCCACHE_IGNORE_SERVER_IO_ERROR=1'
+            'CMAKE_C_COMPILER_LAUNCHER=sccache'
+            'CMAKE_CXX_COMPILER_LAUNCHER=sccache'
+          ) >> $env:GITHUB_ENV
+        } else {
+          Write-Warning "sccache server failed to start (exit $LASTEXITCODE); continuing without remote compiler cache"
+        }

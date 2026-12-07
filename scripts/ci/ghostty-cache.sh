@@ -47,6 +47,12 @@ case "$mode" in
     fi
     tarball="${RUNNER_TEMP:-/tmp}/${artifact}"
     tar -czf "$tarball" -C "$HOME/Library/Caches" zgx-ghostty
+    bytes="$(wc -c < "$tarball" | tr -d ' ')"
+    if [ "$bytes" -gt 99614720 ]; then
+      echo "::notice::zgx-ghostty archive is ${bytes} bytes (>95 MiB Worker body limit); relying on actions/cache fallback"
+      rm -f "$tarball"
+      exit 0
+    fi
     if curl --proto '=https' --tlsv1.2 -fsS -X PUT \
       -H "Authorization: Bearer ${CI_CACHE_WRITE_TOKEN}" \
       --data-binary "@${tarball}" "$url"; then
