@@ -104,6 +104,7 @@ local engine: { [string]: any } = {
 	GetBackgroundSettings = { keepRunningAfterQuit = true },
 }
 local banners = { desktop = true, background_only = true, agent_updates = true }
+local error_reporting = { enabled = true, envDisabled = false }
 
 local function find(list: { any }, id: string): number?
 	for i, item in list do
@@ -325,6 +326,23 @@ local answers: { [string]: (arg: any) -> any } = {
 			end
 		end
 		return r
+	end,
+	["errors.get"] = function()
+		return settled({
+			enabled = error_reporting.enabled and not error_reporting.envDisabled,
+			envDisabled = error_reporting.envDisabled,
+		})
+	end,
+	["errors.set"] = function(on: any)
+		local r = change(nil)
+		if r.error then
+			return r
+		end
+		error_reporting.enabled = on == true
+		return settled({
+			enabled = error_reporting.enabled and not error_reporting.envDisabled,
+			envDisabled = error_reporting.envDisabled,
+		})
 	end,
 	["agents.update"] = function()
 		return settled(nil)
@@ -630,6 +648,13 @@ ui.command {
 	title = "Refuse the next change",
 	run = function()
 		refuse:set(true)
+	end,
+}
+ui.command {
+	id = "settings_stub.error_reporting_env_disabled",
+	title = "Error reporting disabled by env",
+	run = function()
+		error_reporting.envDisabled = true
 	end,
 }
 ui.command {
