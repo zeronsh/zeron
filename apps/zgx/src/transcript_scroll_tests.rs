@@ -245,3 +245,66 @@ fn a_synced_chat_scrolled_up_from_its_end_passes_through_every_message() {
         scroll_up_through(24., meanwhile);
     }
 }
+
+/// Regression for err_abee9da546272ba1: `waiting_line` in `ds/transcript.luau`
+/// called `turn_line(said)` before `local function turn_line` was in lexical
+/// scope, throwing `attempt to call a nil value` whenever `turn_state` returned
+/// a non-step `TurnLine` under a waiting prompt (e.g. host offline / signed out).
+#[test]
+fn waiting_prompt_renders_plain_turn_state_line_without_error() {
+    const SCRIPT: &str = r#"
+local ds = require("@ds")
+ds.setup()
+local T = require("@ds/transcript")
+local messages = ui.state("messages", {
+	{ id = "u1", role = "user", text = "Hello", waiting = true },
+})
+local View = ui.component(function()
+	return ui.column {
+		w_full = true,
+		h_full = true,
+		T.Transcript {
+			messages = messages,
+			turn_state = function(_m, _sending)
+				return { text = "Can't reach desktop", spinner = false }
+			end,
+		},
+	}
+end)
+return View {}
+"#;
+    let ui_path = ui();
+    let dir = std::env::temp_dir().join(format!(
+        "zeron-waiting-turn-state-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(dir.join("ds").join("themes")).unwrap();
+    for theme in ["zeron-dark.json", "zeron-light.json"] {
+        std::fs::copy(
+            ui_path.join("ds").join("themes").join(theme),
+            dir.join("ds").join("themes").join(theme),
+        )
+        .unwrap();
+    }
+    let entry = dir.join("app.luau");
+    std::fs::write(&entry, SCRIPT).unwrap();
+    let mut app = TestApp::new(move |runtime| {
+        ScriptHost::new(runtime, entry)
+            .package("ds", ui_path.join("ds"))
+            .i18n(ui_path.join("locales"), "en")
+    });
+    app.frame();
+    app.frame();
+    let error = app.error();
+    let tree = app.tree();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(error, None);
+    assert!(
+        tree.contains("Can't reach desktop"),
+        "expected turn_state status line in tree:\n{tree}"
+    );
+}

@@ -412,6 +412,31 @@ pub async fn retire_key(data_dir: &Path, directory: Option<&dyn KeyDirectory>, a
     let _ = std::fs::remove_file(data_dir.join(REGISTRATION_FILE));
 }
 
+#[derive(Debug)]
+pub(super) enum RegisterAttemptError {
+    /// Registration discovered `RegisterError::Revoked`, and recording the
+    /// durable revocation generation in `data_dir` failed before rotating the
+    /// key (so the old key was NOT deleted and callers must fail closed).
+    RevocationRecordFailed(String),
+    Other(String),
+}
+
+impl RegisterAttemptError {
+    pub(super) fn into_string(self) -> String {
+        match self {
+            Self::RevocationRecordFailed(s) | Self::Other(s) => s,
+        }
+    }
+}
+
+/// Register this device's key for `account` unless it already is (`step_up`:
+/// the ticket of the sign-in just made, which a new key needs). When the
+/// edge says it's revoked, or someone else's, a fresh key replaces it: the
+/// old one revoked first where it's still live on another account we were
+/// signed in as (owed until that account signs in). On `RegisterError::Revoked`,
+/// recording the durable revocation generation is a mandatory prerequisite
+/// BEFORE rotating the signing key so owned plugins can never be re-signed
+/// with revoked outside-sandbox grants intact. Returns whether the key changed.
 pub async fn ensure_registered(
     data_dir: &Path,
     directory: &dyn KeyDirectory,
@@ -419,41 +444,190 @@ pub async fn ensure_registered(
     account: &str,
     step_up: Option<&str>,
 ) -> Result<bool, String> {
-    let mut key = super::signing::load_or_create_key(data_dir)?;
-    let registration = Registration::load(data_dir);
-    if registration.covers(&key.public(), account) {
+    let mut recorded = std::collections::HashSet::new();
+    ensure_registered_checked(
+        data_dir,
+        directory,
+        device_id,
+        account,
+        step_up,
+        None,
+        |revoked_key| {
+            if recorded.contains(revoked_key) {
+                return Ok(false);
+            }
+            super::record_key_revocation_epoch(data_dir)?;
+            recorded.insert(revoked_key.to_owned());
+            Ok(true)
+        },
+        || {},
+    )
+    .await
+    .map_err(RegisterAttemptError::into_string)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn ensure_registered_checked<F, S>(
+    data_dir: &Path,
+    directory: &dyn KeyDirectory,
+    device_id: &str,
+    account: &str,
+    step_up: Option<&str>,
+    rotate_lock: Option<&std::sync::Mutex<()>>,
+    mut record_revocation: F,
+    mut after_revocation_unlocked: S,
+) -> Result<bool, RegisterAttemptError>
+where
+    F: FnMut(&str) -> Result<bool, String> + Send,
+    S: FnMut() + Send,
+{
+    let (mut key, initial_reg) = {
+        let _rotate_guard =
+            rotate_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        let key = super::signing::load_or_create_key(data_dir)
+            .map_err(RegisterAttemptError::Other)?;
+        let reg = Registration::load(data_dir);
+        (key, reg)
+    };
+    if initial_reg.covers(&key.public(), account) {
         return Ok(false);
     }
     let mut rotated = false;
-    for _ in 0..2 {
+    for _ in 0..4 {
+        let attempted_public = key.public();
         match directory
-            .register(&key.public(), device_id, &key.proof(), step_up)
+            .register(&attempted_public, device_id, &key.proof(), step_up)
             .await
         {
             Ok(()) => {
-                Registration {
-                    registered_for: Some(account.to_owned()),
-                    key: Some(key.public()),
+                let stale = {
+                    let _rotate_guard =
+                        rotate_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                    let current = super::signing::load_or_create_key(data_dir)
+                        .map_err(RegisterAttemptError::Other)?;
+                    let current_reg = Registration::load(data_dir);
+                    if current.public() == attempted_public {
+                        Registration {
+                            registered_for: Some(account.to_owned()),
+                            key: Some(attempted_public),
+                        }
+                        .save(data_dir);
+                        return Ok(rotated);
+                    }
+                    (current, current_reg)
+                };
+                key = stale.0;
+                if stale.1.covers(&key.public(), account) {
+                    return Ok(rotated);
                 }
-                .save(data_dir);
-                return Ok(rotated);
             }
-            Err(error @ (RegisterError::Revoked | RegisterError::Taken)) if !rotated => {
-                tracing::info!(
-                    "plugins: this device's signing key can't be used for this account; making a new one"
-                );
-                if error == RegisterError::Taken
-                    && let Some(other) = registration.registered_for.as_deref().filter(|a| *a != account)
-                {
-                    owe_revoke(data_dir, &key.public(), other);
+            Err(error @ (RegisterError::Revoked | RegisterError::Taken)) => {
+                enum RotationStep {
+                    Rotated {
+                        new_key: super::signing::SigningKey,
+                        revoked_now: bool,
+                    },
+                    Stale {
+                        current: super::signing::SigningKey,
+                        current_reg: Registration,
+                        revoked_now: bool,
+                    },
+                    AlreadyRotated {
+                        revoked_now: bool,
+                    },
                 }
-                key = super::signing::rotate_key(data_dir)?;
-                rotated = true;
+                let step = {
+                    let _rotate_guard =
+                        rotate_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                    let current = super::signing::load_or_create_key(data_dir)
+                        .map_err(RegisterAttemptError::Other)?;
+                    let current_reg = Registration::load(data_dir);
+                    if current.public() != attempted_public {
+                        let revoked_now = if error == RegisterError::Revoked {
+                            record_revocation(&attempted_public)
+                                .map_err(RegisterAttemptError::RevocationRecordFailed)?
+                        } else {
+                            false
+                        };
+                        RotationStep::Stale {
+                            current,
+                            current_reg,
+                            revoked_now,
+                        }
+                    } else if rotated {
+                        let mut revoked_now = false;
+                        if error == RegisterError::Revoked {
+                            revoked_now = record_revocation(&attempted_public)
+                                .map_err(RegisterAttemptError::RevocationRecordFailed)?;
+                            super::signing::delete_key(data_dir);
+                            let _ = std::fs::remove_file(data_dir.join(REGISTRATION_FILE));
+                        }
+                        RotationStep::AlreadyRotated { revoked_now }
+                    } else {
+                        tracing::info!(
+                            "plugins: this device's signing key can't be used for this account; making a new one"
+                        );
+                        if error == RegisterError::Taken
+                            && let Some(other) = current_reg
+                                .registered_for
+                                .as_deref()
+                                .filter(|a| *a != account)
+                        {
+                            owe_revoke(data_dir, &attempted_public, other);
+                        }
+                        let revoked_now = if error == RegisterError::Revoked {
+                            record_revocation(&attempted_public)
+                                .map_err(RegisterAttemptError::RevocationRecordFailed)?
+                        } else {
+                            false
+                        };
+                        let new_key = super::signing::rotate_key(data_dir)
+                            .map_err(RegisterAttemptError::Other)?;
+                        let _ = std::fs::remove_file(data_dir.join(REGISTRATION_FILE));
+                        RotationStep::Rotated {
+                            new_key,
+                            revoked_now,
+                        }
+                    }
+                };
+                match step {
+                    RotationStep::Rotated {
+                        new_key,
+                        revoked_now,
+                    } => {
+                        key = new_key;
+                        rotated = true;
+                        if revoked_now {
+                            after_revocation_unlocked();
+                        }
+                    }
+                    RotationStep::Stale {
+                        current,
+                        current_reg,
+                        revoked_now,
+                    } => {
+                        if revoked_now {
+                            after_revocation_unlocked();
+                        }
+                        key = current;
+                        if current_reg.covers(&key.public(), account) {
+                            return Ok(rotated);
+                        }
+                    }
+                    RotationStep::AlreadyRotated { revoked_now } => {
+                        if revoked_now {
+                            after_revocation_unlocked();
+                        }
+                        return Err(RegisterAttemptError::Other(format!("{error:?}")));
+                    }
+                }
             }
-            Err(err) => return Err(format!("{err:?}")),
+            Err(err) => return Err(RegisterAttemptError::Other(format!("{err:?}"))),
         }
     }
-    Err("the new signing key couldn't be registered either".into())
+    Err(RegisterAttemptError::Other(
+        "the new signing key couldn't be registered either".into(),
+    ))
 }
 
 pub fn watermark(data_dir: &Path, account: &str) -> Option<i64> {
@@ -744,5 +918,368 @@ pub(crate) mod tests {
         let seen = new_keys_elsewhere(dir.path(), &fake, "dev1", "u1").await.unwrap();
         assert_eq!(seen.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), vec!["NEW"]);
         assert!(new_keys_elsewhere(dir.path(), &fake, "dev1", "u1").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_registration_rechecks_current_key_before_rotating_or_saving() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct StagedDirectory {
+            initial_key: String,
+            first_calls: AtomicUsize,
+            both_on_k1: tokio::sync::Barrier,
+            second_release: Mutex<Option<tokio::sync::oneshot::Receiver<Result<(), RegisterError>>>>,
+        }
+
+        #[async_trait]
+        impl KeyDirectory for StagedDirectory {
+            async fn register(
+                &self,
+                key: &str,
+                _device_id: &str,
+                _proof: &str,
+                _step_up: Option<&str>,
+            ) -> Result<(), RegisterError> {
+                if key == self.initial_key {
+                    let call_idx = self.first_calls.fetch_add(1, Ordering::SeqCst);
+                    self.both_on_k1.wait().await;
+                    if call_idx == 0 {
+                        Err(RegisterError::Revoked)
+                    } else {
+                        let rx = self.second_release.lock().unwrap().take().unwrap();
+                        rx.await.unwrap()
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+
+            async fn lookup(&self, _key: &str) -> Result<Lookup, String> {
+                Ok(Lookup::Unknown)
+            }
+
+            async fn keys_since(&self, _since: i64) -> Result<(Vec<KeyRow>, i64), String> {
+                Ok((Vec::new(), 0))
+            }
+
+            async fn revoke(&self, _key: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        // Case 1 & 2: Two tasks concurrently register K1. Task 1 receives `Revoked`,
+        // rotates K1 -> K2, and registers K2. Task 2 then receives a delayed `Revoked`
+        // (must NOT advance revocation or rotate K2 away) or a delayed `Ok(())`
+        // (must NOT overwrite Registration with discarded K1).
+        for delayed_reply in [Err(RegisterError::Revoked), Ok(())] {
+            let dir = tempfile::tempdir().unwrap();
+            let k1 = super::super::signing::load_or_create_key(dir.path())
+                .unwrap()
+                .public();
+            let rotate_lock = Arc::new(Mutex::new(()));
+            let revocations = Arc::new(AtomicUsize::new(0));
+            let recorded_keys = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let directory = Arc::new(StagedDirectory {
+                initial_key: k1.clone(),
+                first_calls: AtomicUsize::new(0),
+                both_on_k1: tokio::sync::Barrier::new(2),
+                second_release: Mutex::new(Some(release_rx)),
+            });
+
+            let (done_tx, mut done_rx) =
+                tokio::sync::mpsc::unbounded_channel::<Result<bool, RegisterAttemptError>>();
+            for _ in 0..2 {
+                let dir_path = dir.path().to_path_buf();
+                let directory = Arc::clone(&directory);
+                let rotate_lock = Arc::clone(&rotate_lock);
+                let revocations = Arc::clone(&revocations);
+                let recorded_keys = Arc::clone(&recorded_keys);
+                let done_tx = done_tx.clone();
+                tokio::spawn(async move {
+                    let res = ensure_registered_checked(
+                        &dir_path,
+                        directory.as_ref(),
+                        "dev1",
+                        "u1",
+                        None,
+                        Some(rotate_lock.as_ref()),
+                        |revoked_key| {
+                            if !recorded_keys.lock().unwrap().insert(revoked_key.to_owned()) {
+                                return Ok(false);
+                            }
+                            revocations.fetch_add(1, Ordering::SeqCst);
+                            Ok(true)
+                        },
+                        || {},
+                    )
+                    .await;
+                    let _ = done_tx.send(res);
+                });
+            }
+
+            // Wait until the winning task finishes rotating K1 -> K2 and saving K2's registration.
+            let rotated1 = tokio::time::timeout(std::time::Duration::from_secs(5), done_rx.recv())
+                .await
+                .expect("winning registration task finished")
+                .unwrap()
+                .unwrap();
+            assert!(rotated1);
+            let k2 = super::super::signing::load_key(dir.path()).unwrap().public();
+            assert_ne!(k2, k1);
+
+            // Release the losing task's delayed reply for discarded K1.
+            release_tx.send(delayed_reply).unwrap();
+            let rotated2 = tokio::time::timeout(std::time::Duration::from_secs(5), done_rx.recv())
+                .await
+                .expect("delayed registration task finished")
+                .unwrap()
+                .unwrap();
+            assert!(!rotated2, "stale K1 reply must not trigger a second rotation");
+
+            assert_eq!(
+                revocations.load(Ordering::SeqCst),
+                1,
+                "revocation epoch must advance once"
+            );
+            assert_eq!(
+                super::super::signing::load_key(dir.path()).unwrap().public(),
+                k2,
+                "stale K1 reply must not rotate replacement key K2 away"
+            );
+            assert_eq!(
+                Registration::load(dir.path()),
+                Registration {
+                    registered_for: Some("u1".into()),
+                    key: Some(k2),
+                },
+                "delayed reply for discarded K1 must never overwrite K2 registration"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn revocation_of_still_current_replacement_key_is_persisted_after_rotation_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDirectory::default();
+        let rotate_lock = Mutex::new(());
+        // Attempt 1 on K1 receives Taken -> rotates to K2 (consumes rotation budget).
+        // Attempt 2 on still-current K2 receives Revoked -> must persist revocation
+        // and invoke the post-revocation callback even though it will not rotate again.
+        fake.register_answers.lock().unwrap().extend([
+            Err(RegisterError::Taken),
+            Err(RegisterError::Revoked),
+        ]);
+        let revocations = AtomicUsize::new(0);
+        let after_callbacks = AtomicUsize::new(0);
+        let res = ensure_registered_checked(
+            dir.path(),
+            &fake,
+            "dev1",
+            "u1",
+            None,
+            Some(&rotate_lock),
+            |_| {
+                revocations.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            },
+            || {
+                after_callbacks.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert!(
+            matches!(res, Err(RegisterAttemptError::Other(_))),
+            "replacement key revocation after rotation limit should still return error: {res:?}"
+        );
+        assert_eq!(
+            revocations.load(Ordering::SeqCst),
+            1,
+            "confirmed revocation of still-current replacement key must persist revocation epoch"
+        );
+        assert_eq!(
+            after_callbacks.load(Ordering::SeqCst),
+            1,
+            "confirmed revocation of still-current replacement key must run post-revocation hook"
+        );
+        assert!(
+            super::super::signing::load_key(dir.path()).is_none(),
+            "confirmed revoked replacement key must be deleted once epoch is recorded"
+        );
+
+        // If persisting the revocation epoch fails on the still-current replacement key,
+        // propagate RevocationRecordFailed and keep the key on disk for retry.
+        let dir2 = tempfile::tempdir().unwrap();
+        let fake2 = FakeDirectory::default();
+        fake2.register_answers.lock().unwrap().extend([
+            Err(RegisterError::Taken),
+            Err(RegisterError::Revoked),
+        ]);
+        let res2 = ensure_registered_checked(
+            dir2.path(),
+            &fake2,
+            "dev1",
+            "u1",
+            None,
+            Some(&rotate_lock),
+            |_| Err("disk full".into()),
+            || {},
+        )
+        .await;
+        assert!(
+            matches!(res2, Err(RegisterAttemptError::RevocationRecordFailed(_))),
+            "failed epoch persistence on replacement revocation must fail closed: {res2:?}"
+        );
+        assert!(
+            super::super::signing::load_key(dir2.path()).is_some(),
+            "replacement key must remain on disk until revocation epoch persists"
+        );
+    }
+
+    #[tokio::test]
+    async fn overlapping_taken_rotation_preserves_delayed_revocation_without_deleting_replacement() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct TakenThenRevokedDirectory {
+            initial_key: String,
+            first_calls: AtomicUsize,
+            both_on_k1: tokio::sync::Barrier,
+            second_release: Mutex<Option<tokio::sync::oneshot::Receiver<Result<(), RegisterError>>>>,
+        }
+
+        #[async_trait]
+        impl KeyDirectory for TakenThenRevokedDirectory {
+            async fn register(
+                &self,
+                key: &str,
+                _device_id: &str,
+                _proof: &str,
+                _step_up: Option<&str>,
+            ) -> Result<(), RegisterError> {
+                if key == self.initial_key {
+                    let call_idx = self.first_calls.fetch_add(1, Ordering::SeqCst);
+                    self.both_on_k1.wait().await;
+                    if call_idx == 0 {
+                        Err(RegisterError::Taken)
+                    } else {
+                        let rx = self.second_release.lock().unwrap().take().unwrap();
+                        rx.await.unwrap()
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+
+            async fn lookup(&self, _key: &str) -> Result<Lookup, String> {
+                Ok(Lookup::Unknown)
+            }
+
+            async fn keys_since(&self, _since: i64) -> Result<(Vec<KeyRow>, i64), String> {
+                Ok((Vec::new(), 0))
+            }
+
+            async fn revoke(&self, _key: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let k1 = super::super::signing::load_or_create_key(dir.path())
+            .unwrap()
+            .public();
+        let rotate_lock = Arc::new(Mutex::new(()));
+        let revocations = Arc::new(AtomicUsize::new(0));
+        let after_callbacks = Arc::new(AtomicUsize::new(0));
+        let recorded_keys = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let directory = Arc::new(TakenThenRevokedDirectory {
+            initial_key: k1.clone(),
+            first_calls: AtomicUsize::new(0),
+            both_on_k1: tokio::sync::Barrier::new(2),
+            second_release: Mutex::new(Some(release_rx)),
+        });
+
+        let (done_tx, mut done_rx) =
+            tokio::sync::mpsc::unbounded_channel::<Result<bool, RegisterAttemptError>>();
+        for _ in 0..2 {
+            let dir_path = dir.path().to_path_buf();
+            let directory = Arc::clone(&directory);
+            let rotate_lock = Arc::clone(&rotate_lock);
+            let revocations = Arc::clone(&revocations);
+            let after_callbacks = Arc::clone(&after_callbacks);
+            let recorded_keys = Arc::clone(&recorded_keys);
+            let done_tx = done_tx.clone();
+            tokio::spawn(async move {
+                let res = ensure_registered_checked(
+                    &dir_path,
+                    directory.as_ref(),
+                    "dev1",
+                    "u1",
+                    None,
+                    Some(rotate_lock.as_ref()),
+                    |revoked_key| {
+                        if !recorded_keys.lock().unwrap().insert(revoked_key.to_owned()) {
+                            return Ok(false);
+                        }
+                        revocations.fetch_add(1, Ordering::SeqCst);
+                        Ok(true)
+                    },
+                    || {
+                        after_callbacks.fetch_add(1, Ordering::SeqCst);
+                    },
+                )
+                .await;
+                let _ = done_tx.send(res);
+            });
+        }
+
+        // Task 1 receives Taken, rotates K1 -> K2 without recording revocation, and registers K2.
+        let rotated1 = tokio::time::timeout(std::time::Duration::from_secs(5), done_rx.recv())
+            .await
+            .expect("winning Taken rotation task finished")
+            .unwrap()
+            .unwrap();
+        assert!(rotated1);
+        assert_eq!(revocations.load(Ordering::SeqCst), 0);
+        let k2 = super::super::signing::load_key(dir.path()).unwrap().public();
+        assert_ne!(k2, k1);
+
+        // Task 2 then receives a delayed Revoked reply for K1: must record K1's revocation
+        // and run post-revocation hooks WITHOUT rotating or deleting K2.
+        release_tx.send(Err(RegisterError::Revoked)).unwrap();
+        let rotated2 = tokio::time::timeout(std::time::Duration::from_secs(5), done_rx.recv())
+            .await
+            .expect("delayed Revoked task finished")
+            .unwrap()
+            .unwrap();
+        assert!(!rotated2, "stale Revoked reply must not rotate replacement K2");
+        assert_eq!(
+            revocations.load(Ordering::SeqCst),
+            1,
+            "delayed Revoked reply for K1 must still record revocation when Taken rotated first"
+        );
+        assert_eq!(
+            after_callbacks.load(Ordering::SeqCst),
+            1,
+            "delayed Revoked reply for K1 must run post-revocation hook once"
+        );
+        assert_eq!(
+            super::super::signing::load_key(dir.path()).unwrap().public(),
+            k2,
+            "recording K1's revocation must leave replacement key K2 intact"
+        );
+        assert_eq!(
+            Registration::load(dir.path()),
+            Registration {
+                registered_for: Some("u1".into()),
+                key: Some(k2),
+            },
+            "recording K1's revocation must preserve K2's registration"
+        );
     }
 }

@@ -601,6 +601,17 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 			table.insert(props, ui.span(span))
 			return
 		end
+		if #fading > 0 and #marks == 0 and span[1] == text and veil and span.padding then
+			local newest: VeilChunk? = nil
+			veil_pieces(fading, from, to, function(_s: number, _e: number, c: VeilChunk?)
+				newest = c or newest
+			end)
+			if newest then
+				span.color = veil_color(veil, span.color or props.color, newest)
+			end
+			table.insert(props, ui.span(span))
+			return
+		end
 		if #fading > 0 and #marks == 0 and span[1] == text and veil then
 			veil_pieces(fading, from, to, function(s: number, e: number, c: VeilChunk?)
 				local piece = table.clone(span)

@@ -11,7 +11,7 @@ use serde_json::{Value as Json, json};
 use zeron_plugin_guard::net;
 
 pub use vm::{Described, Failure, Kind, Limits};
-use vm::{Done, MemoryPool, Ops, Spec, StartError, Vm};
+use vm::{Done, Ops, Spec, Vm};
 
 pub mod reason {
     pub const NOT_INSTALLED: &str = "not_installed";
@@ -76,8 +76,21 @@ pub trait Hooks: Send + Sync + 'static {
     fn folders(&self) -> Vec<String> {
         Vec::new()
     }
-    fn verify(&self, _plan: &Plan) -> Result<(), String> {
-        Ok(())
+    /// Whether `plan`'s snapshot is still what was allowed, checked before
+    /// each load (a changed one is never run). Returns a handle-anchored
+    /// verified snapshot whose bytes bind entry loading and `require()`.
+    fn verify(
+        &self,
+        _plan: &Plan,
+    ) -> Result<Option<Arc<crate::plugins::snapshot::VerifiedSnapshot>>, String> {
+        #[cfg(test)]
+        {
+            Ok(None)
+        }
+        #[cfg(not(test))]
+        {
+            Err("snapshot verification not configured".into())
+        }
     }
     fn agents(&self, _plugin: &str, _args: Json, done: Done) {
         done(Err("Usage, accounts and models aren't available here".into()));
@@ -85,18 +98,12 @@ pub trait Hooks: Send + Sync + 'static {
     fn listeners(&self, _plugin: &str, _listeners: &[(String, String, Json)]) {}
 }
 
-#[cfg(target_pointer_width = "64")]
-const DEFAULT_MAX_TOTAL_MEMORY: usize = 1024 << 20;
-#[cfg(not(target_pointer_width = "64"))]
-const DEFAULT_MAX_TOTAL_MEMORY: usize = 512 << 20;
-
 #[derive(Debug, Clone)]
 pub struct Config {
     pub idle: Duration,
     pub tick: Duration,
     pub load_timeout: Duration,
     pub limits: Limits,
-    pub max_total_memory: usize,
 }
 
 impl Default for Config {
@@ -106,7 +113,6 @@ impl Default for Config {
             tick: Duration::from_secs(5),
             load_timeout: Duration::from_secs(10),
             limits: Limits::default(),
-            max_total_memory: DEFAULT_MAX_TOTAL_MEMORY,
         }
     }
 }
@@ -131,34 +137,7 @@ struct Shared {
     store_dir: PathBuf,
     hooks: OnceLock<Arc<dyn Hooks>>,
     slots: Mutex<HashMap<String, Arc<Slot>>>,
-    retiring: Mutex<HashMap<String, Vec<Vm>>>,
-    memory_pool: Arc<MemoryPool>,
     closed: AtomicBool,
-}
-
-impl Shared {
-    fn record_retiring(&self, plugin: &str, vm: Vm) {
-        let mut map = lock(&self.retiring);
-        let list = map.entry(plugin.to_owned()).or_default();
-        list.retain(|v| !v.status().ended());
-        if !vm.status().ended() && !list.iter().any(|v| v.same(&vm)) {
-            list.push(vm);
-        }
-        if list.is_empty() {
-            map.remove(plugin);
-        }
-    }
-
-    fn next_retiring(&self, plugin: &str) -> Option<Vm> {
-        let mut map = lock(&self.retiring);
-        let list = map.get_mut(plugin)?;
-        list.retain(|v| !v.status().ended());
-        let next = list.first().cloned();
-        if list.is_empty() {
-            map.remove(plugin);
-        }
-        next
-    }
 }
 
 struct Slot {
@@ -181,61 +160,12 @@ impl Drop for Slot {
 struct SlotState {
     plan: Option<Plan>,
     running: Option<Running>,
-    starting: Option<Vm>,
-    draining: Vec<Vm>,
     described: Option<(String, Described)>,
     failed: Option<(String, String)>,
     timers: Vec<Timer>,
     swapping: bool,
-    retired: bool,
     supervisor: Option<tokio::task::JoinHandle<()>>,
     starts: u32,
-}
-
-impl SlotState {
-    fn track_draining(&mut self, vm: Vm) {
-        self.draining.retain(|v| !v.status().ended());
-        if !vm.status().ended() {
-            self.draining.push(vm);
-        }
-    }
-}
-
-struct StartingGuard {
-    shared: Arc<Shared>,
-    slot: Arc<Slot>,
-    vm: Option<Vm>,
-}
-
-impl StartingGuard {
-    fn new(shared: Arc<Shared>, slot: Arc<Slot>, vm: Vm) -> Self {
-        Self {
-            shared,
-            slot,
-            vm: Some(vm),
-        }
-    }
-
-    fn disarm(&mut self) -> Vm {
-        self.vm.take().expect("starting vm already disarmed")
-    }
-
-    fn clear_without_lock(&mut self) {
-        self.vm = None;
-    }
-}
-
-impl Drop for StartingGuard {
-    fn drop(&mut self) {
-        if let Some(vm) = self.vm.take() {
-            let mut st = lock(&self.slot.state);
-            vm.stop();
-            if st.starting.as_ref().is_some_and(|s| s.same(&vm)) {
-                st.starting = None;
-            }
-            self.shared.record_retiring(&self.slot.plugin, vm);
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -263,15 +193,12 @@ impl Slot {
 
 impl Services {
     pub fn new(store_dir: &Path, config: Config) -> Self {
-        let memory_pool = MemoryPool::new(config.max_total_memory);
         Self {
             inner: Arc::new(Shared {
                 config,
                 store_dir: store_dir.to_path_buf(),
                 hooks: OnceLock::new(),
                 slots: Mutex::new(HashMap::new()),
-                retiring: Mutex::new(HashMap::new()),
-                memory_pool,
                 closed: AtomicBool::new(false),
             }),
         }
@@ -313,94 +240,69 @@ impl Services {
     }
 
     pub fn sync(&self, plans: Vec<Plan>) {
-        {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let gone: Vec<Arc<Slot>> = {
             let mut slots = lock(&self.inner.slots);
-            if self.inner.closed.load(Ordering::SeqCst) {
-                return;
-            }
             let wanted: Vec<&str> = plans.iter().map(|p| p.plugin.as_str()).collect();
             let gone: Vec<String> = slots
                 .keys()
                 .filter(|id| !wanted.contains(&id.as_str()))
                 .cloned()
                 .collect();
-            for id in gone {
-                if let Some(slot) = slots.remove(&id) {
-                    retire(&self.inner, &slot, "it's off, removed or no longer allowed here");
-                }
-            }
+            gone.iter().filter_map(|id| slots.remove(id)).collect()
+        };
+        for slot in gone {
+            retire(&slot, "it's off, removed or no longer allowed here");
         }
         for plan in plans {
             let slot = self.slot(&plan.plugin);
             let load = {
                 let mut st = lock(&slot.state);
-                if st.retired {
-                    continue;
-                }
                 if st.plan.as_ref() == Some(&plan) {
-                    None
+                    false
                 } else {
                     if st.failed.as_ref().is_some_and(|(hash, _)| *hash != plan.hash) {
                         st.failed = None;
                     }
                     st.plan = Some(plan.clone());
-                    let swap = st.running.is_some();
-                    let needed = match &st.running {
+                    match &st.running {
                         Some(running) => running.plan != plan,
                         None => st.described.as_ref().is_none_or(|(hash, _)| *hash != plan.hash),
-                    };
-                    if needed && swap {
-                        st.swapping = true;
                     }
-                    needed.then_some(swap)
                 }
             };
             self.supervise(&slot);
-            if let Some(swap) = load {
-                self.load_beside(slot, plan, swap);
+            if load {
+                self.load_beside(slot, plan);
             }
         }
     }
 
-    fn load_beside(&self, slot: Arc<Slot>, plan: Plan, swap: bool) {
-        struct SwapGuard {
-            slot: Arc<Slot>,
-            plan: Plan,
-        }
-        impl Drop for SwapGuard {
-            fn drop(&mut self) {
-                let mut st = lock(&self.slot.state);
-                if st.plan.as_ref() == Some(&self.plan) {
-                    st.swapping = false;
-                }
-            }
-        }
-        let guard = swap.then(|| SwapGuard {
-            slot: slot.clone(),
-            plan: plan.clone(),
-        });
+    fn load_beside(&self, slot: Arc<Slot>, plan: Plan) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            drop(guard);
             return;
         };
         let this = self.clone();
         runtime.spawn(async move {
-            let _guard = guard;
+            let swap = {
+                let mut st = lock(&slot.state);
+                let swap = st.running.is_some();
+                st.swapping = swap;
+                swap
+            };
             let loaded = this.ensure(&slot, &plan, false).await;
             let mut st = lock(&slot.state);
-            if st.plan.as_ref() == Some(&plan) {
-                st.swapping = false;
-            }
+            st.swapping = false;
             if let Ok(running) = loaded
                 && !swap
                 && running.described.timers.is_empty()
                 && !running.vm.status().busy()
-                && !running.vm.status().called()
                 && st.running.as_ref().is_some_and(|r| r.vm.same(&running.vm))
             {
                 st.running = None;
                 running.vm.stop();
-                this.inner.record_retiring(&plan.plugin, running.vm);
             }
         });
     }
@@ -412,24 +314,11 @@ impl Services {
                 .filter(|r| !r.vm.status().ended() && (r.plan == *plan || (swapping_ok && st.swapping)))
                 .cloned()
         };
-        let off = || Refusal::new(reason::OFF, format!("{} was turned off here", plan.name));
         let not_loaded = |why: &str| {
             Refusal::new(reason::NOT_LOADED, format!("{}'s service didn't load: {why}", plan.name))
         };
-        let superseded = || {
-            Refusal::new(
-                reason::INTERRUPTED,
-                format!("{}'s service was updated before this call could run", plan.name),
-            )
-        };
         {
             let st = lock(&slot.state);
-            if st.retired || self.inner.closed.load(Ordering::SeqCst) {
-                return Err(off());
-            }
-            if st.plan.as_ref().is_some_and(|p| p != plan) {
-                return Err(superseded());
-            }
             if let Some(running) = usable(&st, serve_old) {
                 return Ok(running);
             }
@@ -438,45 +327,25 @@ impl Services {
             }
         }
         let _one = slot.start.lock().await;
-        let wait_deadline = Instant::now() + self.inner.config.load_timeout;
-        loop {
-            {
-                let st = lock(&slot.state);
-                if st.retired || self.inner.closed.load(Ordering::SeqCst) {
-                    return Err(off());
-                }
-                if st.plan.as_ref().is_some_and(|p| p != plan) {
-                    return Err(superseded());
-                }
-                if let Some(running) = usable(&st, false) {
-                    return Ok(running);
-                }
-                if let Some((_, why)) = st.failed.as_ref().filter(|(hash, _)| *hash == plan.hash) {
-                    return Err(not_loaded(why));
-                }
+        {
+            let st = lock(&slot.state);
+            if let Some(running) = usable(&st, false) {
+                return Ok(running);
             }
-            let Some(retiring_vm) = self.inner.next_retiring(&plan.plugin) else {
-                break;
-            };
-            let remaining = wait_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero()
-                || tokio::time::timeout(remaining, retiring_vm.status().wait_ended())
-                    .await
-                    .is_err()
-            {
-                return Err(not_loaded(&format!(
-                    "it took over {} s",
-                    self.inner.config.load_timeout.as_secs()
-                )));
+            if let Some((_, why)) = st.failed.as_ref().filter(|(hash, _)| *hash == plan.hash) {
+                return Err(not_loaded(why));
             }
         }
         let Some(hooks) = self.hooks() else {
             return Err(Refusal::new(reason::NOT_LOADED, "Plugin services aren't ready yet"));
         };
-        if let Err(why) = hooks.verify(plan) {
-            slot.note(format!("not loaded: {why}"));
-            return Err(not_loaded(&why));
-        }
+        let verified = match hooks.verify(plan) {
+            Ok(verified) => verified,
+            Err(why) => {
+                slot.note(format!("not loaded: {why}"));
+                return Err(not_loaded(&why));
+            }
+        };
         let ops = Arc::new(PluginOps {
             plan: plan.clone(),
             hooks: hooks.clone(),
@@ -490,122 +359,51 @@ impl Services {
         let spec = Spec {
             plugin: plan.plugin.clone(),
             dir: plan.dir.clone(),
+            verified,
             entry: plan.entry.clone(),
             device: hooks.device(),
             store: Some(Self::store_path(&self.inner.store_dir, &plan.plugin)),
             limits: self.inner.config.limits.clone(),
-            memory_pool: Some(self.inner.memory_pool.clone()),
         };
-        {
-            let st = lock(&slot.state);
-            if st.retired || self.inner.closed.load(Ordering::SeqCst) {
-                return Err(off());
-            }
-            if st.plan.as_ref().is_some_and(|p| p != plan) {
-                return Err(superseded());
-            }
-        }
-        let load_remaining = wait_deadline.saturating_duration_since(Instant::now());
-        if load_remaining.is_zero() {
-            return Err(not_loaded(&format!(
-                "it took over {} s",
-                self.inner.config.load_timeout.as_secs()
-            )));
-        }
-        let (vm, loaded) = Vm::start_checked(spec, ops);
-        let mut starting = StartingGuard::new(self.inner.clone(), slot.clone(), vm.clone());
-        {
-            let mut st = lock(&slot.state);
-            if st.retired || self.inner.closed.load(Ordering::SeqCst) {
-                drop(st);
-                drop(starting);
-                return Err(off());
-            }
-            if st.plan.as_ref().is_some_and(|p| p != plan) {
-                drop(st);
-                drop(starting);
-                return Err(superseded());
-            }
-            st.starting = Some(vm.clone());
-        }
-        enum LoadFailure {
-            Permanent(String),
-            BudgetFull(String),
-            Timeout,
-        }
-        let outcome = match tokio::time::timeout(load_remaining, loaded).await {
+        let (vm, loaded) = Vm::start(spec, ops);
+        let outcome = match tokio::time::timeout(self.inner.config.load_timeout, loaded).await {
             Ok(Ok(Ok(described))) => Ok(described),
-            Ok(Ok(Err(StartError::Failed(why)))) => Err(LoadFailure::Permanent(why)),
-            Ok(Ok(Err(StartError::BudgetFull(why)))) => Err(LoadFailure::BudgetFull(why)),
-            Ok(Err(_)) => Err(LoadFailure::Permanent("it crashed while loading".to_owned())),
-            Err(_) => Err(LoadFailure::Timeout),
+            Ok(Ok(Err(why))) => Err(Some(why)),
+            Ok(Err(_)) => Err(Some("it crashed while loading".to_owned())),
+            Err(_) => Err(None),
         };
         let described = match outcome {
             Ok(described) => described,
-            Err(failure) => {
-                let mut st = lock(&slot.state);
-                if st.starting.as_ref().is_some_and(|s| s.same(&vm)) {
-                    st.starting = None;
-                }
+            Err(why) => {
                 vm.stop();
-                starting.clear_without_lock();
-                self.inner.record_retiring(&plan.plugin, vm);
-                if st.retired || self.inner.closed.load(Ordering::SeqCst) {
-                    return Err(off());
+                let mut st = lock(&slot.state);
+                if let Some(old) = st.running.take_if(|r| r.plan != *plan) {
+                    old.vm.stop();
                 }
-                if st.plan.as_ref().is_some_and(|p| p != plan) {
-                    return Err(superseded());
-                }
-                return Err(match failure {
-                    LoadFailure::BudgetFull(why) => {
-                        slot.note(format!("didn't load: {why}"));
-                        not_loaded(&why)
-                    }
-                    LoadFailure::Permanent(why) => {
-                        if let Some(old) = st.running.take_if(|r| r.plan != *plan) {
-                            old.vm.stop();
-                            self.inner.record_retiring(&plan.plugin, old.vm);
-                        }
+                return Err(match why {
+                    Some(why) => {
                         slot.note(format!("didn't load: {why}"));
                         st.failed = Some((plan.hash.clone(), why.clone()));
                         not_loaded(&why)
                     }
-                    LoadFailure::Timeout => {
-                        if let Some(old) = st.running.take_if(|r| r.plan != *plan) {
-                            old.vm.stop();
-                            self.inner.record_retiring(&plan.plugin, old.vm);
-                        }
-                        not_loaded(&format!(
-                            "it took over {} s",
-                            self.inner.config.load_timeout.as_secs()
-                        ))
-                    }
+                    None => not_loaded(&format!(
+                        "it took over {} s",
+                        self.inner.config.load_timeout.as_secs()
+                    )),
                 });
             }
         };
-        let running = {
+        if !self.current(slot) || self.inner.closed.load(Ordering::SeqCst) {
+            vm.stop();
+            return Err(Refusal::new(reason::OFF, format!("{} was turned off here", plan.name)));
+        }
+        let running = Running {
+            plan: plan.clone(),
+            vm,
+            described: described.clone(),
+        };
+        let old = {
             let mut st = lock(&slot.state);
-            if st.starting.as_ref().is_some_and(|s| s.same(&vm)) {
-                st.starting = None;
-            }
-            if st.retired || self.inner.closed.load(Ordering::SeqCst) {
-                vm.stop();
-                self.inner.record_retiring(&plan.plugin, vm);
-                starting.clear_without_lock();
-                return Err(off());
-            }
-            if st.plan.as_ref().is_some_and(|p| p != plan) {
-                vm.stop();
-                self.inner.record_retiring(&plan.plugin, vm);
-                starting.clear_without_lock();
-                return Err(superseded());
-            }
-            let vm = starting.disarm();
-            let running = Running {
-                plan: plan.clone(),
-                vm,
-                described: described.clone(),
-            };
             st.starts += 1;
             st.failed = None;
             st.described = Some((plan.hash.clone(), described.clone()));
@@ -628,15 +426,13 @@ impl Services {
                 })
                 .collect();
             st.timers = timers;
-            running.vm.publish();
-            if let Some(old) = st.running.replace(running.clone()) {
-                old.vm.drain();
-                st.track_draining(old.vm);
-            }
-            running
+            st.running.replace(running.clone())
         };
         slot.note(format!("started ({} {})", plan.name, plan.version));
         hooks.listeners(&plan.plugin, &described.listeners);
+        if let Some(old) = old {
+            old.vm.stop();
+        }
         self.supervise(slot);
         Ok(running)
     }
@@ -678,37 +474,14 @@ impl Services {
                 Ok(Ok(Ok(value))) => return Ok(value),
                 Ok(Ok(Err(Failure::Error(why)))) => return Err(Refusal::new(reason::FAILED, why)),
                 Ok(Ok(Err(Failure::Unknown))) => return Err(unknown()),
-                Ok(Ok(Err(Failure::Stopping))) => {
-                    let still_current = {
-                        let mut st = lock(&slot.state);
-                        if let Some(dead) = st.running.take_if(|r| r.vm.same(&running.vm)) {
-                            dead.vm.stop();
-                            self.inner.record_retiring(&plan.plugin, dead.vm);
-                        }
-                        !st.retired
-                            && !self.inner.closed.load(Ordering::SeqCst)
-                            && st.plan.as_ref().is_none_or(|p| p == plan)
-                    } && self.current(&slot);
-                    if still_current && attempt == 0 {
-                        continue;
-                    }
-                    return Err(Refusal::new(
-                        reason::INTERRUPTED,
-                        format!("{}'s service stopped before {name} could run", plan.name),
-                    ));
-                }
                 Ok(Err(_)) => {
-                    let still_current = {
+                    {
                         let mut st = lock(&slot.state);
                         if let Some(dead) = st.running.take_if(|r| r.vm.same(&running.vm)) {
                             dead.vm.stop();
-                            self.inner.record_retiring(&plan.plugin, dead.vm);
                         }
-                        !st.retired
-                            && !self.inner.closed.load(Ordering::SeqCst)
-                            && st.plan.as_ref().is_none_or(|p| p == plan)
-                    } && self.current(&slot);
-                    if safe && still_current && attempt == 0 {
+                    }
+                    if safe && attempt == 0 {
                         slot.note(format!("stopped during {name}; running it again (it's safe)"));
                         continue;
                     }
@@ -745,9 +518,6 @@ impl Services {
             return;
         };
         let mut st = lock(&slot.state);
-        if st.retired || self.inner.closed.load(Ordering::SeqCst) {
-            return;
-        }
         if st
             .supervisor
             .as_ref()
@@ -803,29 +573,19 @@ impl Services {
     }
 
     pub fn shutdown(&self) {
-        let mut slots = lock(&self.inner.slots);
         self.inner.closed.store(true, Ordering::SeqCst);
-        for (_, slot) in slots.drain() {
-            retire(&self.inner, &slot, "Zeron is stopping");
+        let slots: Vec<Arc<Slot>> = lock(&self.inner.slots).drain().map(|(_, s)| s).collect();
+        for slot in slots {
+            retire(&slot, "Zeron is stopping");
         }
     }
 }
 
-fn retire(shared: &Shared, slot: &Arc<Slot>, why: &str) {
+fn retire(slot: &Arc<Slot>, why: &str) {
     let mut st = lock(&slot.state);
-    st.retired = true;
-    if let Some(vm) = st.starting.take() {
-        vm.stop();
-        shared.record_retiring(&slot.plugin, vm);
-    }
     if let Some(running) = st.running.take() {
         running.vm.stop();
-        shared.record_retiring(&slot.plugin, running.vm);
         slot.note(format!("stopped: {why}"));
-    }
-    for vm in st.draining.drain(..) {
-        vm.stop();
-        shared.record_retiring(&slot.plugin, vm);
     }
     if let Some(task) = st.supervisor.take() {
         task.abort();
@@ -857,10 +617,8 @@ async fn supervisor(slot: Weak<Slot>, shared: Weak<Shared>) {
                 if status.ended() {
                     st.running = None;
                 } else if !status.busy() && idle_for >= config.idle {
-                    if let Some(old) = st.running.take() {
-                        old.vm.stop();
-                        services.inner.record_retiring(&slot.plugin, old.vm);
-                    }
+                    running.vm.stop();
+                    st.running = None;
                     slot.note("stopped (idle)".into());
                 } else if status.busy() {
                     look_at = Some(now + config.tick);

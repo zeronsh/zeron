@@ -140,6 +140,9 @@ pub fn install_panic_hook() {
 }
 
 fn on_tracing_error(record: &ErrorLogRecord<'_>) {
+    if !zeron_cli::should_capture_error_log(record.target) {
+        return;
+    }
     if IN_PANIC_HOOK.with(Cell::get) {
         return;
     }
@@ -603,5 +606,21 @@ mod tests {
             resolve_upload_edge_url(dir.path(), "https://edge.zeron.sh"),
             "https://edge-staging.zeron.sh"
         );
+    }
+
+    #[test]
+    fn filters_webrtc_ice_probe_errors_while_keeping_engine_errors() {
+        assert!(!zeron_cli::should_capture_error_log(
+            "webrtc::peer_connection::driver"
+        ));
+        assert!(!zeron_cli::should_capture_error_log(
+            "webrtc::peer_connection::transports::stun_gatherer"
+        ));
+        assert!(!zeron_cli::should_capture_error_log(
+            "rtc_sctp::association"
+        ));
+        assert!(zeron_cli::should_capture_error_log(
+            "zeron_engine::doc_host"
+        ));
     }
 }

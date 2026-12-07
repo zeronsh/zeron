@@ -1,6 +1,7 @@
 use crate::SessionCommandStatus;
 use crate::parts::{
-    MessagePart, SidecarPayload, diff_stat, sanitize_tool_call, summarize_tool_output,
+    COMMAND_TAIL_MAX_BYTES, ERROR_MESSAGE_MAX_BYTES, MessagePart, SidecarPayload, cap_utf8_bytes,
+    diff_stat, sanitize_tool_call, summarize_tool_output,
 };
 use crate::schema::{DocError, SessionDoc};
 
@@ -62,6 +63,12 @@ pub fn rebuild_thin_doc(source: &SessionDoc) -> Result<ThinRebuild, DocError> {
 }
 
 fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
+    if let MessagePart::Error { message, .. } = part {
+        if message.len() > ERROR_MESSAGE_MAX_BYTES {
+            *message = cap_utf8_bytes(message, ERROR_MESSAGE_MAX_BYTES);
+        }
+        return None;
+    }
     let MessagePart::Tool {
         id,
         call,
@@ -107,6 +114,7 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
         *diff_stats = None;
         return None;
     }
+    *call = sanitize_tool_call(call);
     let mut payload = SidecarPayload {
         part_id: id.clone(),
         output: None,
@@ -123,6 +131,10 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
             *output_ref = Some(format!("{chat_id}/{id}"));
             payload.output = Some(full);
         }
+    } else if let Some(existing) = output.as_deref()
+        && existing.len() > COMMAND_TAIL_MAX_BYTES
+    {
+        *output = summarize_tool_output(existing);
     }
     if let Some(full) = diff.take() {
         *diff_stats = Some(vec![diff_stat(&full)]);
@@ -174,6 +186,10 @@ mod tests {
                         path: "/w/a.rs".into(),
                         old_text: Some("a\nb\n".into()),
                         new_text: "a\nc\nd\n".into(),
+                        start_line: None,
+                        truncated: false,
+                        total_additions: None,
+                        total_deletions: None,
                     }),
                     output_ref: None,
                     output_bytes: None,
@@ -292,6 +308,58 @@ mod tests {
     }
 
     #[test]
+    fn rebuild_sanitizes_heavy_non_private_tool_calls() {
+        let source = SessionDoc::init("chat-heavy").unwrap();
+        source
+            .push_message(&SessionMessageEntry {
+                id: "m1".into(),
+                role: MessageRole::Assistant,
+                parts: vec![MessagePart::Tool {
+                    id: "t1".into(),
+                    call: ToolCall::WriteFile {
+                        path: "/w/big.bin".into(),
+                        content: Some("a".repeat(2 * 1024 * 1024)),
+                    },
+                    is_error: false,
+                    resolved: true,
+                    output: None,
+                    diff: None,
+                    output_ref: None,
+                    output_bytes: None,
+                    diff_ref: None,
+                    diff_stats: None,
+                    subagent_ref: None,
+                    subagent_status: None,
+                    subagent_tail: None,
+                    preview_paths: Vec::new(),
+                    exit_code: None,
+                    output_truncated: false,
+                    output_lines: None,
+                    review: None,
+                    chats: Vec::new(),
+                    privacy_suppressed: false,
+                    execution_key: None,
+                }],
+                created_at: 10,
+                device_id: "dev-1".into(),
+                status: Some(MessageStatus::Complete),
+                continuation_of: None,
+                duration_ms: None,
+            })
+            .unwrap();
+        let rebuilt = rebuild_thin_doc(&source).unwrap();
+        let entries = rebuilt.doc.read_entries().unwrap();
+        assert!(matches!(
+            &entries[0].parts[0],
+            MessagePart::Tool {
+                call: ToolCall::WriteFile { content: None, .. },
+                ..
+            }
+        ));
+        assert!(rebuilt.doc.export_snapshot().unwrap().len() < 4096);
+    }
+
+    #[test]
     fn rebuild_sanitizes_wrapped_zeron_cli_calls_and_drops_their_output() {
         let source = SessionDoc::init("chat-priv").unwrap();
         source
@@ -372,6 +440,10 @@ mod tests {
                         path: "/w/secret.txt".into(),
                         old_text: Some("old".into()),
                         new_text: "SECRET_DIFF".into(),
+                        start_line: None,
+                        truncated: false,
+                        total_additions: None,
+                        total_deletions: None,
                     }),
                     output_ref: None,
                     output_bytes: Some(20),

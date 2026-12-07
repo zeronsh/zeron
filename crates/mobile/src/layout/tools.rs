@@ -241,6 +241,7 @@ fn lines_block(ctx: &mut Ctx, st: &Styles, text: &str, wrap: Option<usize>) -> O
 
 fn diff_block(ctx: &mut Ctx, st: &Styles, diff: &zeron_proto::ToolDiff) -> Option<DetailBlock> {
     let old = diff.old_text.as_deref().unwrap_or("");
+    let base = diff.start_line.unwrap_or(1).max(1) as u32;
     let text_diff = similar::TextDiff::configure()
         .timeout(std::time::Duration::from_millis(100))
         .diff_lines(old, &diff.new_text);
@@ -249,7 +250,7 @@ fn diff_block(ctx: &mut Ctx, st: &Styles, diff: &zeron_proto::ToolDiff) -> Optio
         let (Some(first), Some(last)) = (group.first(), group.last()) else { continue };
         let o = first.old_range().start..last.old_range().end;
         let n = first.new_range().start..last.new_range().end;
-        raw.push((DiffKind::Hunk, None, None, format!("@@ -{},{} +{},{} @@", o.start + 1, o.len(), n.start + 1, n.len())));
+        raw.push((DiffKind::Hunk, None, None, format!("@@ -{},{} +{},{} @@", o.start as u32 + base, o.len(), n.start as u32 + base, n.len())));
         for op in &group {
             for change in text_diff.iter_changes(op) {
                 let kind = match change.tag() {
@@ -259,20 +260,30 @@ fn diff_block(ctx: &mut Ctx, st: &Styles, diff: &zeron_proto::ToolDiff) -> Optio
                 };
                 raw.push((
                     kind,
-                    change.old_index().map(|i| i as u32 + 1),
-                    change.new_index().map(|i| i as u32 + 1),
+                    change.old_index().map(|i| i as u32 + base),
+                    change.new_index().map(|i| i as u32 + base),
                     change.value().trim_end_matches('\n').to_owned(),
                 ));
             }
         }
     }
-    if raw.is_empty() {
+    if raw.is_empty() && !diff.truncated {
         return None;
     }
     let total = raw.iter().filter(|r| r.0 != DiffKind::Hunk).count();
-    let mut notice = if diff.old_text.is_none() { Some("New file".to_owned()) } else { None };
+    let mut notice = if diff.truncated {
+        Some("Diff truncated — later edits omitted".to_owned())
+    } else if diff.old_text.is_none() {
+        Some("New file".to_owned())
+    } else {
+        None
+    };
     if total > DIFF_MAX_LINES {
-        notice = Some(format!("Diff truncated — showing first {DIFF_MAX_LINES} of {total} lines"));
+        notice = Some(if diff.truncated {
+            format!("Diff truncated — showing first {DIFF_MAX_LINES} lines of excerpt")
+        } else {
+            format!("Diff truncated — showing first {DIFF_MAX_LINES} of {total} lines")
+        });
         let mut kept = 0;
         raw.retain(|r| {
             if r.0 != DiffKind::Hunk {

@@ -23,6 +23,12 @@ pub fn build_id() -> &'static str {
         format!("{}.{built}", env!("ZERON_GIT_COMMIT"))
     })
 }
+
+/// Canonical SHA-256 digest of the built-in plugins and SDK inventory embedded
+/// into this engine binary at compile time (`crates/engine/build.rs`).
+pub fn builtin_plugins_digest() -> &'static str {
+    plugins::EMBEDDED_BUILTIN_PLUGINS_DIGEST
+}
 pub mod auth;
 mod change_request_store;
 pub mod change_requests;
@@ -678,7 +684,7 @@ impl EngineCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        self.plugins.shutdown();
+        self.plugins.shutdown().await;
         self.mcp_servers.shutdown();
         self.previews.shutdown().await;
         self.harness_updates.shutdown().await;
@@ -1117,7 +1123,8 @@ impl Engine {
             org_id: preview_org,
             tokens: Arc::new(auth.clone()),
         });
-        core.previews.start(projects, preview_signaling).await;
+        tokio::task::yield_now().await;
+        core.previews.start(projects, preview_signaling).await?;
         let quiescent = core.update_quiescence(runner::is_cloud_platform());
         core.harness_updates.set_compatibility_feed(format!(
             "{}/releases/harness-compatibility.json",

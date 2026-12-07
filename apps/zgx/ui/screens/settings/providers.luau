@@ -130,6 +130,15 @@ local function device_name(): string
 	end
 	return ui.t("settings.providers.this_mac"):get()
 end
+local function remote_name(): string
+	local id = now().target
+	for _, d in computers() do
+		if d.id == id then
+			return d.name
+		end
+	end
+	return ui.t("settings.providers.that_device"):get()
+end
 local function choose_device(id: string)
 	agents.target(if id == here() then nil else id)
 	if id ~= CLOUD then
@@ -404,20 +413,20 @@ local function card(row: State<agents.Agent>): Node
 		on_add_to = function(provider: string)
 			agents.sign_in_to(id, provider)
 		end,
-		on_add_key = function(provider: string, key: string, name: string?): any
-			return agents.add_key(id, provider, key, name)
+		on_add_key = function(provider: string, key: string, name: string?, base_url: string?): any
+			return agents.add_key(id, provider, key, name, base_url)
 		end,
 		on_rename = function(acc, name: string): any
 			return agents.rename(id, acc.id, name)
 		end,
-		keys_here = function(): boolean
-			return agents.now:get().target == nil or on_cloud()
-		end,
-		keys_kept = if cloud_card
-			then function(): string
+		keys_kept = function(): string?
+			if on_cloud() then
 				return ui.t("settings.providers.cloud_key_kept"):get()
+			elseif now().target then
+				return ui.t("settings.providers.remote_key_kept", { device = remote_name(), agent = first.name }):get()
 			end
-			else nil,
+			return nil
+		end,
 		key_request = function(): string?
 			local agent, provider = string.match(agents.key_request:get(), "^([^:]+):(.+)$")
 			return if agent == id then provider else nil
@@ -515,7 +524,7 @@ local function more(): Node
 							ui.show(function()
 								return top() ~= a.id
 							end, ds.Settings.Rule()),
-							ds.ProviderCard.InstallRow({ name = a.name, mark = a.mark :: string, manual = not a.can_install }, function()
+							ds.ProviderCard.InstallRow({ id = a.id, name = a.name, mark = a.mark, icon = a.icon, manual = not a.can_install }, function()
 								return row:get().installing
 							end, function()
 								agents.install(a.id)
