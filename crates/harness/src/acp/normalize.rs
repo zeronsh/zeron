@@ -676,7 +676,14 @@ fn resolved_result(update: &Value, id: String) -> Option<AgentEvent> {
     let status = update.get("status").and_then(Value::as_str)?;
     let is_error = match status {
         "completed" => false,
-        "failed" => true,
+        "failed"
+        | "error"
+        | "errored"
+        | "cancelled"
+        | "canceled"
+        | "rejected"
+        | "stopped"
+        | "interrupted" => true,
         _ => return None,
     };
     Some(AgentEvent::ToolResult {
@@ -1455,4 +1462,38 @@ fn empty_assistant_delta_does_not_open_a_segment() {
         }))
         .is_empty()
     );
+}
+
+#[cfg(test)]
+#[test]
+fn terminal_tool_statuses_resolve_as_errors() {
+    for status in [
+        "failed",
+        "error",
+        "errored",
+        "cancelled",
+        "canceled",
+        "rejected",
+        "stopped",
+        "interrupted",
+    ] {
+        let events = map_update(&serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": format!("tc-{status}"),
+            "status": status,
+        }));
+        assert_eq!(
+            events,
+            vec![AgentEvent::ToolResult {
+                id: format!("tc-{status}"),
+                is_error: true,
+                output: None,
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: None,
+            }],
+            "status={status}"
+        );
+    }
 }
