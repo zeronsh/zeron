@@ -81,6 +81,7 @@ export type VaultErrorCode =
   | "not_found"
   | "bad_signature"
   | "stale"
+  | "slot_mismatch"
   | "device_unknown"
   | "device_revoked"
   | "not_authorized"
@@ -186,6 +187,7 @@ export type VaultMaterial =
   | { readonly authJson: Record<string, unknown> }
   | { readonly claudeAiOauth: Record<string, unknown> }
   | { readonly oauthToken: string; readonly expiresAt?: number }
+  | { readonly endpointKey: string; readonly baseUrl: string }
   | { readonly key: string; readonly expiresAt?: number }
   | { readonly copilotToken: string; readonly login: string }
   | { readonly devinCredentials: Record<string, unknown> }
@@ -209,12 +211,15 @@ export interface EnrollDeviceRequest {
 }
 
 export interface GrantRequest {
+  readonly supportsClaudeBaseUrl?: boolean;
   readonly provider: VaultProviderId;
   readonly deviceId: string;
   readonly ts: number;
   readonly sig: string;
   readonly repo?: string;
   readonly inheritFrom?: string;
+  readonly forceRefresh?: boolean;
+  readonly slot?: string;
 }
 
 export interface Grant {
@@ -233,6 +238,7 @@ export interface Grant {
 }
 
 export interface GrantManyRequest {
+  readonly supportsClaudeBaseUrl?: boolean;
   readonly providers: readonly VaultProviderId[];
   readonly deviceId: string;
   readonly ts: number;
@@ -394,6 +400,12 @@ export interface VaultRpc {
     caller: VaultCaller,
     provider: VaultProviderId,
     slot: string | null
+  ): Promise<VaultResult<readonly VaultAccountView[]>>;
+  renameAccount(
+    caller: VaultCaller,
+    provider: VaultProviderId,
+    slot: string,
+    displayName: string | null
   ): Promise<VaultResult<readonly VaultAccountView[]>>;
   forgetAccount(
     caller: VaultCaller,

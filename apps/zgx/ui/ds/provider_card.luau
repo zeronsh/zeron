@@ -40,6 +40,7 @@ export type Account = {
 	active: boolean?,
 	switchable: boolean?,
 	key: boolean?,
+	credit_meter: boolean?,
 	provider: string?,
 }
 
@@ -176,10 +177,9 @@ export type CardProps = {
 	groups: (() -> { AccountGroup })?,
 	login_for: (() -> string?)?,
 	on_add_to: ((provider: string) -> ())?,
-	on_add_key: ((provider: string, key: string, name: string?) -> any)?,
+	on_add_key: ((provider: string, key: string, name: string?, base_url: string?) -> any)?,
 	on_rename: ((a: Account, name: string) -> any)?,
-	keys_here: (() -> boolean)?,
-	keys_kept: (() -> string)?,
+	keys_kept: (() -> string?)?,
 	key_request: (() -> string?)?,
 	key_request_seen: (() -> ())?,
 	note: (() -> string?)?,
@@ -367,6 +367,9 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 				meter("ds.provider_card.session", session),
 				meter("ds.provider_card.week", week),
 			}),
+			ui.show(function(): boolean
+				return row:get().credit_meter == true
+			end, meter("ds.provider_card.credit", session)),
 			if group and group.read_only
 				then ui.div { w = ui.raw(24, "the actions button's width"), shrink = 0, aria_hidden = true }
 				else Actions { card = c, account = row, rename = if group then group.rename else nil },
@@ -725,7 +728,12 @@ local function waiting(provider: Provider, settle: (next: string) -> (), note: (
 	}
 end
 
-local function code_row(provider: Provider, settle: (next: string) -> (), on_code: ((code: string) -> ())?): Node
+local function code_row(
+	provider: Provider,
+	settle: (next: string) -> (),
+	on_code: ((code: string) -> ())?,
+	note: (() -> string?)?
+): Node
 	return ui.component(function(): Node
 		local code = ui.use_state("")
 		local function finish()
@@ -736,7 +744,13 @@ local function code_row(provider: Provider, settle: (next: string) -> (), on_cod
 		end
 		return Settings.Row {
 			label = locale.t("ds.provider_card.paste_code"),
-			description = locale.t("ds.provider_card.paste_code_hint", { name = provider.name }),
+			description = function(): string
+				local msg = if note then note() else nil
+				if msg and msg ~= "" then
+					return msg
+				end
+				return locale.s("ds.provider_card.paste_code_hint", { name = provider.name })
+			end,
 			lead = M.disc(Icon { name = "keyboard", size = 16 }),
 			stacked = true,
 			control = ui.row {
@@ -843,7 +857,7 @@ local function login_row(c: CardProps, group: State<AccountGroup>, kind: () -> s
 			if k == "waiting" then
 				return waiting(named, c.settle, c.login_note, c)
 			elseif k == "code" then
-				return code_row(named, c.settle, c.on_code)
+				return code_row(named, c.settle, c.on_code, c.login_note)
 			elseif k == "failed" then
 				return failed(named, c.settle, c.login_note, c)
 			end
@@ -866,6 +880,7 @@ end
 local function key_dialog(c: CardProps, open: State<boolean>, choice: State<string>, keyed: () -> { AccountGroup }): Node
 	return ui.component(function(): Node
 		local key = ui.use_state("")
+		local base_url = ui.use_state("")
 		local name = ui.use_state("")
 		local busy = ui.use_state(false)
 		local why = ui.use_state("")
@@ -873,6 +888,7 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 		ui.effect(function()
 			if not open:get() then
 				key:set("")
+				base_url:set("")
 				name:set("")
 				why:set("")
 				busy:set(false)
@@ -910,7 +926,7 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 			busy:set(true)
 			why:set("")
 			local called = string.gsub(name:peek(), "^%s*(.-)%s*$", "%1")
-			c.on_add_key(provider, value, if called == "" then nil else called):after(function()
+			c.on_add_key(provider, value, if called == "" then nil else called, base_url:peek()):after(function()
 				key:set("")
 				busy:set(false)
 				open:set(false)
@@ -919,7 +935,6 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 				local message = if type(err) == "table" then err.message else tostring(err)
 				why:set(if message == "offline"
 					then locale.s("ds.provider_card.key_offline")
-					elseif message == "remote" then locale.s("ds.provider_card.key_remote", { name = c.provider.name })
 					else message or locale.s("ds.provider_card.key_failed"))
 				focus_key()
 			end)
@@ -984,9 +999,8 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 						autofocus = true,
 						input_ref = input,
 						hint = function(): string
-							return if c.keys_kept
-								then c.keys_kept()
-								else locale.s("ds.provider_card.key_kept", { agent = c.provider.name })
+							return (if c.keys_kept then c.keys_kept() else nil)
+								or locale.s("ds.provider_card.key_kept", { agent = c.provider.name })
 						end,
 						error = function(): string?
 							local w = why:get()
@@ -1003,7 +1017,17 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 							return nil
 						end,
 					},
-					if c.keys_kept then nil else TextField {
+					if c.provider.id == "claude-code" then TextField {
+						value = base_url,
+						label = locale.t("ds.provider_card.key_base_url"),
+						placeholder = "https://api.anthropic.com",
+						size = "md",
+						w_full = true,
+						disabled = function(): boolean
+							return busy:get()
+						end,
+					} else nil,
+					TextField {
 						value = name,
 						label = locale.t("ds.provider_card.key_name_optional"),
 						placeholder = locale.t("ds.provider_card.key_name_placeholder"),
@@ -1110,11 +1134,8 @@ local function rename_dialog(c: CardProps, open: State<boolean>, target: State<A
 end
 
 local function key_row_foot(c: CardProps, keyed: () -> { AccountGroup }, open_keys: (provider: string?) -> ()): Node
-	local function keys_here(): boolean
-		return c.keys_here == nil or c.keys_here()
-	end
 	return ui.show(function(): boolean
-		return keys_here() and #keyed() > 0
+		return #keyed() > 0
 	end, ui.column {
 		w_full = true,
 		id = `account-add-key-{c.provider.id}`,
@@ -1293,7 +1314,7 @@ function M.Card(c: CardProps): Node
 		if kind == "waiting" then
 			return waiting(provider, c.settle, c.login_note, c)
 		elseif kind == "code" then
-			return code_row(provider, c.settle, c.on_code)
+			return code_row(provider, c.settle, c.on_code, c.login_note)
 		elseif kind == "failed" then
 			return failed(provider, c.settle, c.login_note, c)
 		end

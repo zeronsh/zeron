@@ -62,6 +62,8 @@ import {
   parseDeviceList
 } from "./validate";
 
+const ACCOUNT_NAME_MAX = 200;
+
 export class Vault implements VaultRpc {
   constructor(private readonly env: Env) {}
 
@@ -172,8 +174,16 @@ export class Vault implements VaultRpc {
         return fail("forbidden", "runners may only request grants for their own device");
       }
       const devices = devicesStub(this.env, userId);
+      const subject = request.forceRefresh
+        ? request.slot !== undefined
+          ? `${request.provider}:refresh:${request.slot}`
+          : `${request.provider}:refresh`
+        : request.slot !== undefined
+          ? `${request.provider}:slot:${request.slot}`
+          : undefined;
       const verified = await devices.verifyGrant(userId, caller.orgId, {
         provider: request.provider,
+        ...(subject !== undefined ? { subject } : {}),
         deviceId: request.deviceId,
         ts: request.ts,
         sig: request.sig
@@ -185,7 +195,10 @@ export class Vault implements VaultRpc {
         request.deviceId,
         verified.value.parentId,
         request.repo,
-        caller.kind === "runner" ? request.inheritFrom : undefined
+        caller.kind === "runner" ? request.inheritFrom : undefined,
+        request.supportsClaudeBaseUrl === true,
+        request.forceRefresh,
+        request.slot
       );
       await this.audit(userId, {
         event: grant.ok ? "grant" : "grant_denied",
@@ -225,7 +238,8 @@ export class Vault implements VaultRpc {
                 userId,
                 provider,
                 request.deviceId,
-                verified.value.parentId
+                verified.value.parentId,
+                undefined, undefined, request.supportsClaudeBaseUrl === true
               )
             };
           } catch (error) {
@@ -334,6 +348,24 @@ export class Vault implements VaultRpc {
         await this.audit(userId, { event: "activate", orgId: caller.orgId, provider, detail: slot ?? "none" });
       }
       return result;
+    });
+  }
+
+  renameAccount(
+    caller: VaultCaller,
+    provider: VaultProviderId,
+    slot: string,
+    displayName: string | null
+  ): Promise<VaultResult<readonly VaultAccountView[]>> {
+    return this.run(caller, {}, async (userId) => {
+      if (!isProvider(provider)) return fail("bad_request", "unknown provider");
+      if (!isId(slot)) return fail("bad_request", "malformed account id");
+      if (displayName !== null && (typeof displayName !== "string" || displayName.length > ACCOUNT_NAME_MAX)) {
+        return fail("bad_request", `displayName must be a string of at most ${ACCOUNT_NAME_MAX} characters, or null`);
+      }
+      const disabled = await this.userDisabled(userId);
+      if (disabled) return disabled;
+      return accountStub(this.env, userId, provider).rename(userId, provider, slot, displayName);
     });
   }
 

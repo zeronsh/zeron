@@ -112,6 +112,9 @@ export class VaultStub extends WorkerEntrypoint {
     return this.answer("activateAccount", [caller, provider, slot], ACCOUNTS);
   }
   forgetAccount(caller: Caller, provider: string, slot: string) { return this.answer("forgetAccount", [caller, provider, slot], []); }
+  renameAccount(caller: Caller, provider: string, slot: string, displayName: string | null) {
+    return this.answer("renameAccount", [caller, provider, slot, displayName], ACCOUNTS);
+  }
   accountUsage(caller: Caller, provider: string, slot: string) {
     return this.answer("accountUsage", [caller, provider, slot], { body: { five_hour: { utilization: 10 } }, fetchedAt: 1 });
   }

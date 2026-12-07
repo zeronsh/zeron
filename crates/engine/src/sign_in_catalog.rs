@@ -111,6 +111,10 @@ pub fn home_env(harness: HarnessId, home: &Path) -> Vec<(String, OsString)> {
                 "SSH_CONNECTION".into(),
                 zeron_harness::acp::ANTIGRAVITY_SSH_FILE_STORAGE_VALUE.into(),
             ),
+            (
+                zeron_harness::acp::ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV.into(),
+                "1".into(),
+            ),
         ],
         HarnessId::Grok => vec![("GROK_HOME".into(), at(home.to_path_buf()))],
         HarnessId::Devin => vec![

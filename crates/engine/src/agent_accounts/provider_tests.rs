@@ -453,6 +453,7 @@ async fn a_rejected_saved_grok_token_refreshes_once_against_its_issuer() {
         saved_at: 1,
         created_at: None,
         store_key: detected.store_key,
+        source_fingerprint: None,
     };
     accounts.write_slot(&slot).unwrap();
     let live = accounts.grok_usage(&slot, true).await;
@@ -529,6 +530,7 @@ async fn antigravity_usage_is_its_projects_limits_and_its_paid_plan() {
         saved_at: 1,
         created_at: None,
         store_key: None,
+        source_fingerprint: None,
     };
     let filed = slot(
         "google:a",
@@ -1111,6 +1113,7 @@ done
 [ -n "$gemini_dir" ] || gemini_dir="$GEMINI_HOME"
 [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "1" ] || exit 11
 [ -n "$SSH_CONNECTION" ] || exit 12
+[ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = "1" ] || exit 14
 if [ "$is_login" = "1" ]; then
   printf 'Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=cid&redirect_uri=https%%3A%%2F%%2Fantigravity.google%%2Foauth-callback\n\nThen paste the authorization code:\n'
   read -r pasted
@@ -1808,6 +1811,7 @@ async fn keyed_logins_probe_the_vendor_behind_them() {
         saved_at: 1,
         created_at: None,
         store_key: Some("github-copilot".into()),
+        source_fingerprint: None,
     };
     let usage = accounts.keyed_usage(HarnessId::Pi, &copilot).await.unwrap();
     assert_eq!(usage.plan_label.as_deref(), Some("Copilot Business"));
