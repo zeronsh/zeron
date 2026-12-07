@@ -40,6 +40,9 @@ struct Chats {
     held_watch: RefCell<Option<Watch>>,
     made_here: RefCell<Vec<String>>,
     creating: RefCell<HashMap<String, Json>>,
+    /// Hosts the engine named when it made a chat, kept until WatchChats
+    /// lists the chat with its own, so a snapshot from before it can't lose it.
+    made_hosts: RefCell<HashMap<String, String>>,
     starting: RefCell<HashMap<String, Json>>,
     after_create: RefCell<HashMap<String, Vec<Value>>>,
     rpc: RefCell<Option<Rpc>>,
@@ -1011,6 +1014,7 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
     host.action("chat.create_failed", move |id| {
         let id = text(&id);
         c.creating.borrow_mut().remove(&id);
+        c.made_hosts.borrow_mut().remove(&id);
         c.starting.borrow_mut().remove(&id);
         c.after_create.borrow_mut().remove(&id);
         c.made_here.borrow_mut().retain(|m| *m != id);
@@ -1224,6 +1228,9 @@ impl Chats {
                     }
                 }
                 me.made_here.borrow_mut().extend(kept);
+                me.made_hosts
+                    .borrow_mut()
+                    .retain(|id, _| !chats.get(id).is_some_and(|c| c["deviceId"].is_string()));
                 me.starting
                     .borrow_mut()
                     .retain(|id, sent| chats.get(id).is_none_or(|c| c["config"]["harness"] != sent["harness"]));
@@ -1827,6 +1834,9 @@ impl Chats {
         // A row may already be here (the composer's stub while a chat is being
         // created): fill in what it lacks, such as the host device, so the
         // first send's files go to the device that runs the chat.
+        if let Some(device) = row["deviceId"].as_str().filter(|d| !d.is_empty()) {
+            self.made_hosts.borrow_mut().insert(id.to_owned(), device.to_owned());
+        }
         if let Some(stub) = self.creating.borrow_mut().get_mut(id) {
             fill_missing(stub, &row);
         }
@@ -1875,14 +1885,14 @@ impl Chats {
         (self.here.borrow().as_deref() != Some(device)).then(|| device.to_owned())
     }
 
-    /// Where a send's files go. A chat made a moment ago may not know its
-    /// host yet; then the device the composer picked for it is the host.
-    fn send_target(&self, chat: &Json, req: &Value) -> Option<String> {
+    /// Where a send's files go: the chat row's host, or for a chat made a
+    /// moment ago whose row isn't listed yet, the host the engine named.
+    fn send_target(&self, id: &str, chat: &Json) -> Option<String> {
         if chat["deviceId"].is_string() {
             return self.target(chat);
         }
-        let picked = req.field("device").map(text).filter(|d| !d.is_empty())?;
-        self.target(&json!({ "deviceId": picked }))
+        let made = self.made_hosts.borrow().get(id).cloned()?;
+        self.target(&json!({ "deviceId": made }))
     }
 }
 
@@ -2613,7 +2623,7 @@ impl View {
             chats.starts_with(&id, merged_config(&chat["config"], &req));
             chats.publish_views();
         }
-        let target = chats.send_target(&chat, &req);
+        let target = chats.send_target(&id, &chat);
         let words = req.field("text").map(text).unwrap_or_default();
         let message_id = req
             .field("message_id")
@@ -6981,16 +6991,15 @@ mod tests {
     }
 
     #[test]
-    fn a_first_send_uploads_to_the_picked_device_before_the_row_knows_it() {
+    fn a_first_send_keeps_the_made_host_when_an_older_snapshot_drops_the_row() {
         let chats = Chats::default();
         *chats.here.borrow_mut() = Some("laptop".into());
-        let req = |device: &str| Value::record([("device", Value::from(device))]);
-        let unknown = json!({ "id": "c", "spaceId": "p" });
-        assert_eq!(chats.send_target(&unknown, &req("desktop")).as_deref(), Some("desktop"));
-        assert_eq!(chats.send_target(&unknown, &req("laptop")), None, "picked here: no target");
-        assert_eq!(chats.send_target(&unknown, &Value::Nil), None);
-        let known = json!({ "id": "c", "deviceId": "laptop" });
-        assert_eq!(chats.send_target(&known, &req("desktop")), None, "the row's host wins");
+        assert_eq!(chats.send_target("c", &Json::Null), None, "nothing known: here");
+        chats.made("c", json!({ "id": "c", "spaceId": "p", "deviceId": "desktop" }));
+        chats.chats.borrow_mut().remove("c");
+        assert_eq!(chats.send_target("c", &Json::Null).as_deref(), Some("desktop"));
+        let listed = json!({ "id": "c", "deviceId": "laptop" });
+        assert_eq!(chats.send_target("c", &listed), None, "the listed row's host wins");
     }
 
     #[test]
