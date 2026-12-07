@@ -42,9 +42,21 @@ impl SteerMessage {
     }
 }
 
+#[derive(Default)]
+struct StopRequestState {
+    /// `None` = no stop pending;
+    /// `Some(None)` = unscoped stop (`stop_turn()`);
+    /// `Some(Some(gen))` = stop scoped to turn generation `gen` (`stop_turn_for(gen)`).
+    pending: Option<Option<u64>>,
+}
+
 #[derive(Clone, Default)]
 pub struct TurnControl {
     stop: std::sync::Arc<tokio::sync::Notify>,
+    stop_state: std::sync::Arc<std::sync::Mutex<StopRequestState>>,
+    generation_scoped_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    active_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    steer_generations: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
     background: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     processes: std::sync::Arc<background::BackgroundWork>,
     agent_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -52,12 +64,113 @@ pub struct TurnControl {
 }
 
 impl TurnControl {
+    pub fn enable_generation_scoped_stop(&self) {
+        self.generation_scoped_stop
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn generation_scoped_stop(&self) -> bool {
+        self.generation_scoped_stop
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set_turn_gen(&self, generation: u64) {
+        self.active_generation
+            .store(generation, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn turn_gen(&self) -> u64 {
+        self.active_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn record_steer_gen(&self, message_id: &str, generation: u64) {
+        self.steer_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(message_id.to_owned(), generation);
+    }
+
+    pub fn peek_steer_gen(&self, message_id: Option<&str>) -> Option<u64> {
+        let id = message_id?;
+        self.steer_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .copied()
+    }
+
+    pub fn take_steer_gen(&self, message_id: Option<&str>) -> Option<u64> {
+        let id = message_id?;
+        self.steer_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id)
+    }
     pub fn stop_turn(&self) {
+        self.stop_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending = Some(None);
+        self.stop.notify_one();
+    }
+
+    pub fn stop_turn_for(&self, generation: u64) {
+        let mut state = self
+            .stop_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match state.pending {
+            Some(None) => {}
+            Some(Some(prev)) if prev > generation => {}
+            _ => state.pending = Some(Some(generation)),
+        }
+        drop(state);
         self.stop.notify_one();
     }
 
     pub async fn stop_requested(&self) {
-        self.stop.notified().await;
+        let _ = self.stop_requested_for().await;
+    }
+
+    pub async fn stop_requested_for(&self) -> Option<u64> {
+        loop {
+            let notified = self.stop.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(target) = self
+                .stop_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending
+                .take()
+            {
+                return target;
+            }
+            notified.await;
+        }
+    }
+
+    pub fn take_pending_stop_for(&self, active_turn_gen: u64) -> bool {
+        let mut state = self
+            .stop_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match state.pending {
+            Some(None) => {
+                state.pending = None;
+                true
+            }
+            Some(Some(target)) if target == active_turn_gen => {
+                state.pending = None;
+                true
+            }
+            Some(Some(target)) if target < active_turn_gen => {
+                state.pending = None;
+                false
+            }
+            _ => false,
+        }
     }
 
     pub fn set_recovery_prompt(&self, prompt: Option<String>) {

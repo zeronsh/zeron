@@ -61,6 +61,7 @@ interface IssueInspectorProps {
   loading: boolean;
   error: string | null;
   selectedId: string;
+  mobileBack?: boolean;
   onClose: () => void;
   onUpdateStatus: (issueId: string, status: IssueStatus) => Promise<void>;
   onSaveNotes: (issueId: string, notes: string) => Promise<void>;
@@ -236,6 +237,19 @@ export function IssueInspector(props: IssueInspectorProps) {
 
   return (
     <div class="inspector-pane">
+      <Show when={props.mobileBack}>
+        <div class="inspector-mobile-bar">
+          <button
+            type="button"
+            class="btn btn-ghost inspector-back-btn"
+            onClick={() => props.onClose()}
+          >
+            <ChevronLeftIcon size={15} />
+            <span>Issues</span>
+          </button>
+          <span class="inspector-mobile-id mono">{props.selectedId}</span>
+        </div>
+      </Show>
       <Show
         when={issue()}
         fallback={
@@ -403,24 +417,26 @@ export function IssueInspector(props: IssueInspectorProps) {
                       </MenuContent>
                     </Menu>
 
-                    <Tooltip delay={350}>
-                      <TooltipTrigger
-                        render={(tProps) => (
-                          <button
-                            {...tProps}
-                            type="button"
-                            class="btn btn-icon btn-ghost"
-                            aria-label="Close inspector"
-                            onClick={() => props.onClose()}
-                          >
-                            <CloseIcon size={14} />
-                          </button>
-                        )}
-                      />
-                      <TooltipContent side="bottom">
-                        Close <span class="kbd">esc</span>
-                      </TooltipContent>
-                    </Tooltip>
+                    <Show when={!props.mobileBack}>
+                      <Tooltip delay={350}>
+                        <TooltipTrigger
+                          render={(tProps) => (
+                            <button
+                              {...tProps}
+                              type="button"
+                              class="btn btn-icon btn-ghost"
+                              aria-label="Close inspector"
+                              onClick={() => props.onClose()}
+                            >
+                              <CloseIcon size={14} />
+                            </button>
+                          )}
+                        />
+                        <TooltipContent side="bottom">
+                          Close <span class="kbd">esc</span>
+                        </TooltipContent>
+                      </Tooltip>
+                    </Show>
                   </div>
                 </div>
 
@@ -829,49 +845,51 @@ export function IssueInspector(props: IssueInspectorProps) {
                         </p>
                       }
                     >
-                      <table class="users-table">
-                        <thead>
-                          <tr>
-                            <th>Account</th>
-                            <th>Events</th>
-                            <th>Last seen</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          <For each={props.detail?.affectedUsers ?? []}>
-                            {(u) => (
-                              <tr>
-                                <td>
-                                  <button
-                                    type="button"
-                                    class="user-filter-btn"
-                                    onClick={() =>
-                                      props.onFilterByUser(u.userId ?? u.email ?? u.actorKey)
-                                    }
-                                    title="Filter ledger by this user"
-                                  >
-                                    <div>{u.name ?? u.email ?? u.actorKey}</div>
-                                    <Show when={u.email && u.name}>
-                                      <div class="mono" style={{ "font-size": "11px", color: "var(--ink-3)" }}>
-                                        {u.email}
-                                      </div>
-                                    </Show>
-                                    <Show when={u.userId}>
-                                      {(uid) => (
-                                        <div class="mono" style={{ "font-size": "10.5px", color: "var(--ink-4)" }}>
-                                          {uid()}
+                      <div class="users-table-wrap">
+                        <table class="users-table">
+                          <thead>
+                            <tr>
+                              <th>Account</th>
+                              <th>Events</th>
+                              <th>Last seen</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <For each={props.detail?.affectedUsers ?? []}>
+                              {(u) => (
+                                <tr>
+                                  <td>
+                                    <button
+                                      type="button"
+                                      class="user-filter-btn"
+                                      onClick={() =>
+                                        props.onFilterByUser(u.userId ?? u.email ?? u.actorKey)
+                                      }
+                                      title="Filter ledger by this user"
+                                    >
+                                      <div>{u.name ?? u.email ?? u.actorKey}</div>
+                                      <Show when={u.email && u.name}>
+                                        <div class="mono" style={{ "font-size": "11px", color: "var(--ink-3)" }}>
+                                          {u.email}
                                         </div>
-                                      )}
-                                    </Show>
-                                  </button>
-                                </td>
-                                <td class="mono tabular">{formatExactCount(u.eventCount)}</td>
-                                <td class="mono tabular">{formatRelativeTime(u.lastSeen)} ago</td>
-                              </tr>
-                            )}
-                          </For>
-                        </tbody>
-                      </table>
+                                      </Show>
+                                      <Show when={u.userId}>
+                                        {(uid) => (
+                                          <div class="mono" style={{ "font-size": "10.5px", color: "var(--ink-4)" }}>
+                                            {uid()}
+                                          </div>
+                                        )}
+                                      </Show>
+                                    </button>
+                                  </td>
+                                  <td class="mono tabular">{formatExactCount(u.eventCount)}</td>
+                                  <td class="mono tabular">{formatRelativeTime(u.lastSeen)} ago</td>
+                                </tr>
+                              )}
+                            </For>
+                          </tbody>
+                        </table>
+                      </div>
                     </Show>
                   </div>
                 </TabsPanel>

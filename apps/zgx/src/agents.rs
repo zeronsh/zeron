@@ -70,6 +70,7 @@ struct Agents {
     resets: RefCell<HashMap<String, Reset>>,
     reset_keys: RefCell<HashMap<(String, String), String>>,
     reset_generation: Cell<u64>,
+    changes: RefCell<HashMap<String, u64>>,
 }
 
 const RESET_SHOWN: Duration = Duration::from_secs(5 * 60);
@@ -261,9 +262,10 @@ pub fn install(host: &ScriptHost) {
         let provider = args.field("provider").map(text).unwrap_or_default();
         let key = args.field("key").map(text).unwrap_or_default();
         let name = args.field("name").map(text).filter(|n| !n.trim().is_empty());
+        let base_url = args.field("baseUrl").map(text).filter(|url| !url.trim().is_empty());
         { let allowed = crate::plugins::preview::refuse("agents.add_key"); async move {
             allowed?;
-            a.add_key(id, provider, key, name).await
+            a.add_key(id, provider, key, name, base_url).await
         } }
     });
     let a = agents.clone();
@@ -468,7 +470,7 @@ fn provider_groups_on(harness: zeron_proto::HarnessId, accounts: &[Json], cloud:
                 (cloud_login(&provider).or(only), keys.first().and_then(|c| c.vault.key_vendor()).map(String::from))
             } else {
                 (
-                    login_option(harness, &provider).map(|o| o.label.to_owned()),
+                    login_option(harness, &provider).or_else(|| (harness == zeron_proto::HarnessId::ClaudeCode).then(|| login_options(harness)[0])).map(|o| o.label.to_owned()),
                     api_key_option(harness, &provider).map(|o| o.label.to_owned()),
                 )
             };
@@ -507,6 +509,32 @@ fn login_provider(id: &str) -> Option<&'static str> {
     }
 }
 
+fn is_retryable_paste_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("start again")
+        || lower.contains("expired")
+        || lower.contains("already completed")
+        || lower.contains("cancelled")
+        || lower.contains("canceled")
+        || lower.contains("saved no ")
+        || lower.contains("can't read")
+        || lower.contains("did not complete within")
+        || lower.contains("sign-in failed")
+        || lower.contains("sign-in process failed")
+        || lower.contains("failed sending authorization code")
+    {
+        return false;
+    }
+    lower.contains("that code looks empty")
+        || lower.contains("single-line")
+        || lower.contains("sign-in link, not")
+        || lower.contains("already finishing")
+        || lower.contains("try again")
+        || lower.contains("token exchange")
+        || lower.contains("could not identify the signed-in account")
+        || lower.contains("temporarily unavailable")
+}
+
 fn openable(url: &str) -> bool {
     !url.chars().any(char::is_control)
         && (url.starts_with("https://")
@@ -543,6 +571,7 @@ impl Agents {
             resets: RefCell::default(),
             reset_keys: RefCell::default(),
             reset_generation: Cell::new(0),
+            changes: RefCell::default(),
         }
     }
 
@@ -581,7 +610,7 @@ impl Agents {
                     Some(login) if login.failed => "failed",
                     _ => "idle",
                 };
-                let groups = harness_id(id).filter(|h| cloud || zeron_proto::providers::groups_by_provider(*h)).map(|harness| {
+                let groups = harness_id(id).filter(|h| cloud || *h == zeron_proto::HarnessId::ClaudeCode || zeron_proto::providers::groups_by_provider(*h)).map(|harness| {
                     let list = accounts.get(id).map(Vec::as_slice).unwrap_or_default();
                     let read_only = !cloud && !zeron_proto::providers::switches_accounts(harness);
                     let groups: Vec<Value> = provider_groups_on(harness, list, cloud)
@@ -902,6 +931,7 @@ impl Agents {
     }
 
     fn take_accounts_for(&self, key: String, snapshot: &Json) {
+        self.changed(&key);
         self.invalidate_device_loads(&key);
         if self.target.borrow().as_deref().unwrap_or_default() == key {
             self.apply_accounts_snapshot(key, snapshot);
@@ -1325,7 +1355,10 @@ impl Agents {
             }
             Err(error) => {
                 eprintln!("zeron-zgx: agents: {id}'s code didn't finish the sign-in: {error}");
-                self.settle(&id, generation, true);
+                self.note(&id, generation, Some(&error));
+                if !is_retryable_paste_error(&error) {
+                    self.settle(&id, generation, true);
+                }
                 Err(fail(&error))
             }
         }
@@ -1375,13 +1408,19 @@ impl Agents {
             }
         }
         if start["mode"].as_str() == Some("paste-code") {
-            if let Some(url) = start["url"].as_str().filter(|u| !u.is_empty() && openable(u))
+            let page = start["url"]
+                .as_str()
+                .filter(|u| !u.is_empty() && openable(u));
+            if let Some(url) = page
                 && let Err(error) = crate::auth::open_sign_in(url)
             {
                 eprintln!("zeron-zgx: agents: the browser didn't open: {error}");
             }
-            if let Some(login) = self.logins.borrow_mut().get_mut(&id) {
+            if let Some(login) = self.logins.borrow_mut().get_mut(&id)
+                && login.generation == generation
+            {
                 login.code = true;
+                login.page = page.map(str::to_owned);
             }
             self.publish();
             return Ok(Value::Nil);
@@ -1544,17 +1583,17 @@ impl Agents {
         }
     }
 
-    async fn add_key(&self, id: String, provider: String, key: String, name: Option<String>) -> Result<Value, String> {
+    async fn add_key(&self, id: String, provider: String, key: String, name: Option<String>, base_url: Option<String>) -> Result<Value, String> {
         if self.target.borrow().as_deref() == Some(zeron_proto::CLOUD_ACCOUNTS_DEVICE) {
-            return self.add_cloud_key(&id, &provider, key.trim()).await;
+            return self.add_cloud_key(&id, &provider, key.trim(), name, base_url).await;
         }
-        if self.target.borrow().is_some() {
-            return Err("remote".into());
-        }
-        let params = json!({ "harness": id, "provider": provider, "key": key, "name": name });
-        match engine::get().call("AddAgentApiKey", params).await {
+        let mut params = json!({ "harness": id, "provider": provider, "name": name, "baseUrl": base_url });
+        params[if base_url.is_some() { "endpointKey" } else { "key" }] = json!(key);
+        let asked_of = self.target.borrow().clone();
+        let before = self.change_of(asked_of.as_deref().unwrap_or_default());
+        match engine::get().call("AddAgentApiKey", addressed_to(asked_of.as_deref(), params)).await {
             Ok(snapshot) => {
-                self.take_accounts_for(String::new(), &snapshot);
+                self.apply_change(asked_of.as_deref(), before, &snapshot).await;
                 Ok(Value::Nil)
             }
             Err(error) if engine::outcome(&error) == "offline" => Err("offline".into()),
@@ -1562,24 +1601,37 @@ impl Agents {
         }
     }
 
-    async fn add_cloud_key(&self, id: &str, group: &str, key: &str) -> Result<Value, String> {
+    async fn add_cloud_key(
+        &self,
+        id: &str,
+        group: &str,
+        key: &str,
+        name: Option<String>,
+        base_url: Option<String>,
+    ) -> Result<Value, String> {
         let provider = cloud_key_provider(id, group).ok_or("Cloud doesn't take that kind of key")?;
         if key.is_empty() || key.len() > 4096 || key.chars().any(char::is_control) {
             return Err("That isn't an API key".into());
         }
-        let params = json!({ "provider": provider.as_str(), "key": key });
-        engine::get().call("VaultPutApiKey", params).await.map_err(|error| engine::outcome(&error).to_string())?;
-        self.load_accounts(true).await;
+        let mut params = json!({ "provider": provider.as_str(), "name": name, "baseUrl": base_url });
+        params[if base_url.is_some() { "endpointKey" } else { "key" }] = json!(key);
+        engine::get()
+            .call("VaultPutApiKey", params)
+            .await
+            .map_err(|error| if engine::outcome(&error) == "offline" { "offline".into() } else { error })?;
+        self.changed(zeron_proto::CLOUD_ACCOUNTS_DEVICE);
+        self.invalidate_device_loads(zeron_proto::CLOUD_ACCOUNTS_DEVICE);
+        self.reconcile(zeron_proto::CLOUD_ACCOUNTS_DEVICE, true).await;
         Ok(Value::Nil)
     }
 
     async fn rename(&self, id: String, account: String, name: String) -> Result<Value, String> {
-        let key = self.target.borrow().clone().unwrap_or_default();
-        let target = (!key.is_empty()).then_some(key.as_str());
-        let params = addressed_to(target, json!({ "harness": id, "accountId": account, "name": name }));
+        let asked_of = self.target.borrow().clone();
+        let before = self.change_of(asked_of.as_deref().unwrap_or_default());
+        let params = addressed_to(asked_of.as_deref(), json!({ "harness": id, "accountId": account, "name": name }));
         match engine::get().call("RenameAgentAccount", params).await {
             Ok(snapshot) => {
-                self.take_accounts_for(key, &snapshot);
+                self.apply_change(asked_of.as_deref(), before, &snapshot).await;
                 Ok(Value::Nil)
             }
             Err(error) if engine::outcome(&error) == "offline" => Err("offline".into()),
@@ -1587,14 +1639,49 @@ impl Agents {
         }
     }
 
+    fn change_of(&self, device: &str) -> u64 {
+        self.changes.borrow().get(device).copied().unwrap_or_default()
+    }
+
+    fn changed(&self, device: &str) {
+        *self.changes.borrow_mut().entry(device.to_owned()).or_default() += 1;
+    }
+
+    async fn apply_change(&self, device: Option<&str>, before: u64, snapshot: &Json) {
+        let key = device.unwrap_or_default();
+        let fresh = self.change_of(key) == before && snapshot["accounts"].is_array();
+        if fresh {
+            self.take_accounts_for(key.to_owned(), snapshot);
+        } else {
+            self.changed(key);
+            self.invalidate_device_loads(key);
+            self.reconcile(key, false).await;
+        }
+    }
+
+    async fn reconcile(&self, key: &str, fresh_usage: bool) {
+        if self.target.borrow().as_deref().unwrap_or_default() == key {
+            return self.load_accounts(fresh_usage).await;
+        }
+        let generation = self.start_device_load(key);
+        let target = (!key.is_empty()).then_some(key);
+        let params = addressed_to(target, json!({ "forceUsage": fresh_usage }));
+        if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params).await {
+            self.keep_device_if_current(key.to_owned(), generation, &snapshot);
+        }
+    }
+
     async fn account_call(self: Rc<Self>, method: &'static str, id: String, account: String) -> Result<Value, String> {
-        let key = self.target.borrow().clone().unwrap_or_default();
+        let asked_of = self.target.borrow().clone();
+        let key = asked_of.clone().unwrap_or_default();
         let _lock = self.lock_device_switch(&key).await;
-        let target = (!key.is_empty()).then_some(key.as_str());
-        let params = addressed_to(target, json!({ "harness": id, "accountId": account }));
-        match engine::get().call(method, params).await {
+        let before = self.change_of(&key);
+        match engine::get()
+            .call(method, addressed_to(asked_of.as_deref(), json!({ "harness": id, "accountId": account })))
+            .await
+        {
             Ok(snapshot) => {
-                self.take_accounts_for(key, &snapshot);
+                self.apply_change(asked_of.as_deref(), before, &snapshot).await;
                 Ok(Value::Nil)
             }
             Err(error) => {
@@ -1812,6 +1899,8 @@ fn account_value(account: &Json, reset: Option<&Reset>, cloud: bool) -> Value {
         ("id", Value::from(account["id"].as_str().unwrap_or_default())),
         ("email", Value::from(who)),
         ("plan", Value::from(account["planLabel"].as_str().unwrap_or(""))),
+        ("credit_meter", Value::Bool(account["authKind"].as_str() == Some("api-key")
+            && windows.first().and_then(|w| w["label"].as_str()) == Some("Credit used"))),
         ("session", Value::from(session)),
         ("week", Value::from(week_used)),
         ("active", Value::Bool(account["active"].as_bool().unwrap_or(false))),
@@ -2326,6 +2415,33 @@ mod tests {
     }
 
     #[test]
+    fn paste_code_errors_distinguish_retryable_from_terminal() {
+        // Retryable errors where the engine kept the login flow open: keep paste form open.
+        assert!(is_retryable_paste_error("That code looks empty — paste the authorization code or callback URL."));
+        assert!(is_retryable_paste_error("That code looks empty — paste the whole code."));
+        assert!(is_retryable_paste_error("Paste a single-line authorization code or callback URL."));
+        assert!(is_retryable_paste_error("That's the sign-in link, not the callback URL or code from Google — finish signing in and paste the code shown."));
+        assert!(is_retryable_paste_error("This sign-in is already finishing — wait a moment."));
+        assert!(is_retryable_paste_error("vault temporarily unavailable"));
+        assert!(is_retryable_paste_error("Save credential failed: 503 — try again."));
+        assert!(is_retryable_paste_error("Anthropic rejected the code (400) — try again."));
+        assert!(is_retryable_paste_error("token exchange failed: connection reset"));
+        assert!(is_retryable_paste_error("Could not identify the signed-in account."));
+
+        // Terminal failures where the CLI/engine consumed or removed the flow: close paste form.
+        assert!(!is_retryable_paste_error("This sign-in attempt expired — start again."));
+        assert!(!is_retryable_paste_error("This sign-in attempt already completed — start again."));
+        assert!(!is_retryable_paste_error("Antigravity reported a successful sign-in, but saved no Google login."));
+        assert!(!is_retryable_paste_error("Antigravity saved a Google login zeron can't read."));
+        assert!(!is_retryable_paste_error("Sign-in cancelled."));
+        assert!(!is_retryable_paste_error("protocol error: Antigravity sign-in failed: invalid_grant"));
+        assert!(!is_retryable_paste_error("protocol error: Antigravity sign-in did not complete within 60s"));
+        assert!(!is_retryable_paste_error("protocol error: Antigravity sign-in process failed: broken pipe"));
+        assert!(!is_retryable_paste_error("protocol error: failed sending authorization code to Antigravity: epipe"));
+        assert!(!is_retryable_paste_error("unexpected fatal save failure"));
+    }
+
+    #[test]
     fn idempotency_keys_are_fresh_uuids() {
         let (a, b) = (idempotency_key(), idempotency_key());
         assert_ne!(a, b);
@@ -2340,6 +2456,17 @@ mod tests {
         assert!(openable("http://localhost:1455/auth"));
         assert!(!openable("file:///etc/passwd"));
         assert!(!openable("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn busy_paste_error_is_not_terminal() {
+        assert!(is_retryable_paste_error(
+            "This sign-in is already finishing — wait a moment."
+        ));
+        assert!(!is_retryable_paste_error(
+            "This sign-in attempt expired — start again."
+        ));
+        assert!(!is_retryable_paste_error("Sign-in cancelled."));
     }
 
     #[test]

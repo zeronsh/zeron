@@ -24,6 +24,7 @@ import {
   handleRunnerPublicRoute
 } from "./cloud/routes";
 import { handleAdminRoute, runCloudCron } from "./cloud/billing";
+import { cleanupExpiredMcpLoginStates } from "./admin-auth";
 import { sandboxProvider } from "./cloud/providers";
 import { FakeProvider } from "./cloud/providers/fake";
 import { handleAttachmentBlob, handleToolSidecarBlob } from "./attachment-blobs";
@@ -35,10 +36,12 @@ import { handlePluginKeyRoute } from "./plugin-keys";
 import { handleVaultRoute } from "./vault-routes";
 import { handleUserDirectoryRoute, UserDirectory } from "./user-directory";
 import { handleAdminDashboard, isAdminHost } from "./admin-ui";
+import { handlePublicPagesHost, isPublicPagesHost } from "./public-pages";
+import { PrReviewer } from "./pr-reviewer-do";
 import { captureWorkerError, handleErrorIngest, runErrorRetentionCron } from "./errors";
 import installSh from "./install.sh";
 
-export { SessionRoom, DeviceRoom, RegistryRoom, ChatRoom, PreviewRoom, CloudAccount, CloudIndex, UserDirectory };
+export { SessionRoom, DeviceRoom, RegistryRoom, ChatRoom, PreviewRoom, CloudAccount, CloudIndex, UserDirectory, PrReviewer };
 export { ProvisionWorkflow, WakeWorkflow, SleepWorkflow, DeleteWorkflow };
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -62,6 +65,9 @@ const json = (value: unknown, status = 200): Response =>
 const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> => {
     if (isAdminHost(url)) {
       return handleAdminDashboard(request, env, url);
+    }
+    if (isPublicPagesHost(url)) {
+      return handlePublicPagesHost(request, env, url);
     }
 
     const parts = url.pathname.split("/").filter(Boolean);
@@ -307,6 +313,10 @@ export default {
         runErrorRetentionCron(env, controller.scheduledTime).catch((err) => {
           console.error("edge: error retention cron failed", String(err));
           return captureWorkerError(env, err, { handler: "scheduled", path: "cron:error-retention" });
+        }),
+        cleanupExpiredMcpLoginStates(env, controller.scheduledTime).catch((err) => {
+          console.error("edge: mcp login state cleanup failed", String(err));
+          return captureWorkerError(env, err, { handler: "scheduled", path: "cron:mcp-login-state-cleanup" });
         })
       ])
     );

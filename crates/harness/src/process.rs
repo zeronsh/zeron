@@ -469,6 +469,10 @@ pub type KnownServer = (String, Vec<String>);
 pub fn unexpected_descendants(root: u32, known: &[KnownServer]) -> Vec<String> {
     #[cfg(unix)]
     {
+        let launchers: Vec<(&KnownServer, KnownServer)> = known
+            .iter()
+            .filter_map(|server| Some((server, shell_exec_target(&server.0, &server.1)?)))
+            .collect();
         let table = proc_table::read();
         if table.is_empty() {
             return vec!["(the process table can't be read)".to_owned()];
@@ -479,7 +483,8 @@ pub fn unexpected_descendants(root: u32, known: &[KnownServer]) -> Vec<String> {
             .any(|entry| entry.pid == root && entry.pgid == root)
             .then_some(root);
         let tree = group.map(|_| tree_of(root, &table)).unwrap_or_default();
-        let mut found = Vec::new();
+        let mut shells: Vec<Vec<usize>> = Vec::new();
+        let mut candidates: Vec<(i32, Option<u64>, Vec<String>)> = Vec::new();
         for entry in table.iter().filter(|entry| {
             entry.pid > 1
                 && entry.pid != root
@@ -494,15 +499,63 @@ pub fn unexpected_descendants(root: u32, known: &[KnownServer]) -> Vec<String> {
                 .iter()
                 .any(|(command, args)| started_as(&argv, command, args))
             {
+                shells.push(
+                    launchers
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, ((command, args), _))| started_as(&argv, command, args))
+                        .map(|(slot, _)| slot)
+                        .collect(),
+                );
                 continue;
             }
-            let name = proc_table::name(entry.pid)
+            candidates.push((entry.pid, entry.start, argv));
+        }
+        let options: Vec<Vec<usize>> = shells
+            .into_iter()
+            .chain(candidates.iter().map(|(_, _, argv)| {
+                launchers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, (program, args)))| exec_matches(argv, program, args))
+                    .map(|(slot, _)| slot)
+                    .collect()
+            }))
+            .collect();
+        let reserved = options.len() - candidates.len();
+        let mut owner: Vec<Option<usize>> = vec![None; launchers.len()];
+        for vertex in 0..options.len() {
+            assign(
+                vertex,
+                &options,
+                &mut owner,
+                &mut vec![false; launchers.len()],
+            );
+        }
+        let mut matched = vec![false; candidates.len()];
+        for vertex in owner.iter().flatten() {
+            if let Some(candidate) = vertex.checked_sub(reserved) {
+                matched[candidate] = true;
+            }
+        }
+        let mut found = Vec::new();
+        for ((pid, start, argv), matched) in candidates.into_iter().zip(matched) {
+            if matched {
+                if still_same(pid, start) && !proc_table::zombie(pid) {
+                    continue;
+                }
+                found.push(format!(
+                    "{pid} (an MCP server that exited during the check)"
+                ));
+                continue;
+            }
+            let name = proc_table::name(pid)
                 .or_else(|| {
                     let program = std::path::Path::new(argv.first()?).file_name()?;
                     Some(program.to_string_lossy().into_owned())
                 })
                 .unwrap_or_else(|| "?".to_owned());
-            found.push(format!("{} {name}", entry.pid));
+            found.push(format!("{pid} {name}"));
         }
         found
     }
@@ -511,6 +564,336 @@ pub fn unexpected_descendants(root: u32, known: &[KnownServer]) -> Vec<String> {
         let _ = (root, known);
         Vec::new()
     }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn assign(
+    candidate: usize,
+    options: &[Vec<usize>],
+    owner: &mut [Option<usize>],
+    seen: &mut [bool],
+) -> bool {
+    for &slot in &options[candidate] {
+        if std::mem::replace(&mut seen[slot], true) {
+            continue;
+        }
+        if owner[slot].is_none_or(|other| assign(other, options, owner, seen)) {
+            owner[slot] = Some(candidate);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn exec_matches(argv: &[String], program: &str, args: &[String]) -> bool {
+    let name = |path: &str| {
+        std::path::Path::new(path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let is_program =
+        |arg: &String| arg == program || (!program.contains('/') && name(arg) == program);
+    let interpreter = argv.first().is_some_and(|first| is_interpreter(first));
+    let at = if argv.first().is_some_and(is_program) {
+        0
+    } else if interpreter
+        && argv.get(1).is_some_and(|script| {
+            !script.starts_with('-') && script.contains('/') && is_program(script)
+        })
+    {
+        1
+    } else {
+        return false;
+    };
+    argv[at + 1..].starts_with(args)
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn shell_exec_target(command: &str, args: &[String]) -> Option<KnownServer> {
+    const SHELLS: [&str; 8] = ["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"];
+    let shell = std::path::Path::new(command).file_name()?.to_str()?;
+    if !SHELLS.contains(&shell) {
+        return None;
+    }
+    let script = command_string(shell, args)?;
+    let commands = shell_commands(&join_continuations(script), matches!(shell, "bash" | "zsh"))?;
+    let only = commands.len() == 1;
+    let mut commands = commands.into_iter();
+    let last = commands.next_back()?;
+    for earlier in commands {
+        let (exec, rest) = leading_words(&earlier);
+        if rest < earlier.len() && (exec || (rest > 0 && earlier[rest].starts_with('-'))) {
+            return None;
+        }
+    }
+    let (exec, rest) = leading_words(&last);
+    let mut words = last.into_iter().skip(rest);
+    let dynamic = |word: &String| word.contains('$') || word.contains('`');
+    let program = words.next()?;
+    let relative = program.contains('/') && !program.starts_with('/');
+    if !(exec || only) || relative || program.starts_with('-') || dynamic(&program) {
+        return None;
+    }
+    let mut args = Vec::new();
+    for word in words {
+        if dynamic(&word) {
+            if args.is_empty() {
+                return None;
+            }
+            break;
+        }
+        args.push(word);
+    }
+    if is_interpreter(&program) && args.first().is_none_or(|script| !script.starts_with('/')) {
+        return None;
+    }
+    Some((program, args))
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn leading_words(words: &[String]) -> (bool, usize) {
+    let mut exec = false;
+    for (at, word) in words.iter().enumerate() {
+        let assignment = word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty()
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        if !(assignment || matches!(word.as_str(), "exec" | "command" | "env" | "nohup")) {
+            return (exec, at);
+        }
+        exec |= word == "exec";
+    }
+    (exec, words.len())
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn is_interpreter(program: &str) -> bool {
+    const INTERPRETERS: [&str; 11] = [
+        "node", "nodejs", "bun", "python", "python3", "ruby", "perl", "sh", "bash", "zsh", "dash",
+    ];
+    let name = std::path::Path::new(program)
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    INTERPRETERS.contains(&name.as_ref()) || name.starts_with("python3.")
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn command_string<'a>(shell: &str, args: &'a [String]) -> Option<&'a String> {
+    let mut command_string = false;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let operands = match (shell, arg.as_str()) {
+            (_, "--" | "-") => return rest.next().filter(|_| command_string),
+            (
+                "bash",
+                "--login" | "--noprofile" | "--norc" | "--posix" | "--restricted" | "--verbose"
+                | "--noediting",
+            ) => 0,
+            ("bash", "--rcfile" | "--init-file") => 1,
+            ("zsh", "--emulate") => 1,
+            ("fish", "--login" | "--interactive" | "--no-config" | "--private") => 0,
+            ("fish", "-C" | "--init-command") => 1,
+            (_, _) => match arg.strip_prefix('-').or_else(|| arg.strip_prefix('+')) {
+                Some(flags)
+                    if !flags.is_empty() && flags.chars().all(|c| c.is_ascii_alphabetic()) =>
+                {
+                    command_string |= arg.starts_with('-') && flags.contains('c');
+                    flags.chars().filter(|c| matches!(c, 'o' | 'O')).count()
+                }
+                Some(_) => return None,
+                None => return command_string.then_some(arg),
+            },
+        };
+        for _ in 0..operands {
+            rest.next()?;
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn join_continuations(script: &str) -> String {
+    let mut out = String::with_capacity(script.len());
+    let (mut single, mut double) = (false, false);
+    let mut chars = script.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '\\' if !single => {
+                if chars.next_if_eq(&'\n').is_none() {
+                    out.push(c);
+                    out.extend(chars.next());
+                }
+                continue;
+            }
+            '#' if !single
+                && !double
+                && out.ends_with(|c: char| c.is_whitespace() || ";&|(".contains(c))
+                || out.is_empty() =>
+            {
+                out.push(c);
+                while let Some(c) = chars.next_if(|c| *c != '\n') {
+                    out.push(c);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Default)]
+struct ShellLexer {
+    commands: Vec<Vec<String>>,
+    words: Vec<String>,
+    word: String,
+    started: bool,
+    quoted: bool,
+    redirected: bool,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl ShellLexer {
+    fn end_word(&mut self) -> Option<()> {
+        if std::mem::take(&mut self.started) {
+            let word = std::mem::take(&mut self.word);
+            if !std::mem::take(&mut self.redirected) {
+                const COMPOUND: [&str; 19] = [
+                    "{", "}", "!", "if", "then", "else", "elif", "fi", "while", "until", "do",
+                    "done", "for", "case", "esac", "function", "select", "[[", "coproc",
+                ];
+                if self.words.is_empty() && !self.quoted && COMPOUND.contains(&word.as_str()) {
+                    return None;
+                }
+                self.words.push(word);
+            }
+        }
+        self.quoted = false;
+        Some(())
+    }
+
+    fn end_command(&mut self) -> Option<()> {
+        self.end_word()?;
+        if self.redirected {
+            return None;
+        }
+        if !self.words.is_empty() {
+            self.commands.push(std::mem::take(&mut self.words));
+        }
+        Some(())
+    }
+
+    fn redirect(
+        &mut self,
+        first: char,
+        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    ) -> Option<()> {
+        if self.started && !self.quoted && self.word.chars().all(|c| c.is_ascii_digit()) {
+            self.word.clear();
+            self.started = false;
+        } else {
+            self.end_word()?;
+        }
+        let mut operator = String::from(first);
+        while let Some(c) = chars.next_if(|c| matches!(c, '<' | '>' | '&' | '|')) {
+            operator.push(c);
+        }
+        if operator.contains("<<") || self.redirected {
+            return None;
+        }
+        self.redirected = true;
+        Some(())
+    }
+
+    fn substitution(&mut self, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<()> {
+        chars.next_if_eq(&'(')?;
+        self.word.push_str("$(");
+        loop {
+            match chars.next()? {
+                ')' => break,
+                '\'' | '"' | '`' | '(' | '$' | '\\' | '\n' => return None,
+                c => self.word.push(c),
+            }
+        }
+        self.word.push(')');
+        Some(())
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn shell_commands(script: &str, combined_redirects: bool) -> Option<Vec<Vec<String>>> {
+    let mut lexer = ShellLexer::default();
+    let mut chars = script.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => lexer.end_word()?,
+            '#' if !lexer.started => while chars.next_if(|c| *c != '\n').is_some() {},
+            '\n' | ';' => lexer.end_command()?,
+            '&' if chars.next_if_eq(&'&').is_some() => lexer.end_command()?,
+            '<' | '>' => lexer.redirect(c, &mut chars)?,
+            '&' if combined_redirects && chars.peek() == Some(&'>') => {
+                lexer.redirect(c, &mut chars)?
+            }
+            '&' | '|' | '(' | ')' | '`' => return None,
+            '\'' => {
+                lexer.started = true;
+                lexer.quoted = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => lexer.word.push(c),
+                    }
+                }
+            }
+            '"' => {
+                lexer.started = true;
+                lexer.quoted = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '`' => return None,
+                        '$' if chars.peek() == Some(&'{') => return None,
+                        '$' if chars.peek() == Some(&'(') => lexer.substitution(&mut chars)?,
+                        '\\' => match chars.next()? {
+                            c @ ('$' | '`' | '"' | '\\') => lexer.word.push(c),
+                            c => {
+                                lexer.word.push('\\');
+                                lexer.word.push(c);
+                            }
+                        },
+                        c => lexer.word.push(c),
+                    }
+                }
+            }
+            '\\' => match chars.next()? {
+                '\n' => return None,
+                c => {
+                    lexer.started = true;
+                    lexer.quoted = true;
+                    lexer.word.push(c);
+                }
+            },
+            '$' if chars.peek() == Some(&'{') => return None,
+            '$' if chars.peek() == Some(&'(') => {
+                lexer.started = true;
+                lexer.substitution(&mut chars)?;
+            }
+            c => {
+                lexer.started = true;
+                lexer.word.push(c);
+            }
+        }
+    }
+    lexer.end_command()?;
+    Some(lexer.commands)
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -895,6 +1278,340 @@ mod unexpected_descendants_tests {
             "npx",
             &[]
         ));
+    }
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    fn target(shell: &str, args: &[&str]) -> Option<KnownServer> {
+        shell_exec_target(shell, &argv(args))
+    }
+
+    #[test]
+    fn a_server_a_shell_execs_into_still_counts_as_configured() {
+        let server = Some(("xcodebuildmcp".to_owned(), argv(&["mcp"])));
+        for script in [
+            r#"root=$(git rev-parse --show-toplevel) && cd "$root" && exec xcodebuildmcp mcp"#,
+            "git fetch --all && exec xcodebuildmcp mcp",
+            "xcodebuildmcp mcp",
+            "cd /x && exec xcodebuildmcp mcp 2>/dev/null",
+            "cd /x && exec xcodebuildmcp 2>&1 mcp",
+            "cd /x && exec xcodebuildmcp mcp 2> /dev/null </dev/null",
+            "cd /x && exec xcodebuildmcp mcp >|/tmp/log",
+            "cd /x && exec xcodebuildmcp mcp>/tmp/log",
+            "cd /x && exec xcodebuildmcp mcp 2>'/tmp/a log'",
+            "cd /x && exec xcodebuildmcp mcp # it's the server",
+            "# setup\ncd /x\nexec xcodebuildmcp mcp",
+            "cd /x && \\\n  exec xcodebuildmcp \\\n    mcp",
+            "exec \"xcode\\\nbuildmcp\" mcp",
+            "root=\"$(pwd)\"; exec xcodebuildmcp mcp",
+            "exec 2>/dev/null; exec xcodebuildmcp mcp",
+        ] {
+            assert_eq!(target("/bin/sh", &["-c", script]), server, "{script:?}");
+        }
+        for args in [
+            &["-euo", "pipefail", "-c"][..],
+            &["-o", "errexit", "+O", "extglob", "-lc"],
+            &["--norc", "--rcfile", "x", "-c"],
+            &["-c", "-e"],
+        ] {
+            let mut args = args.to_vec();
+            args.push("cd / && exec xcodebuildmcp mcp");
+            assert_eq!(target("bash", &args), server, "{args:?}");
+        }
+        assert_eq!(
+            target("fish", &["-C", "cd /", "-c", "exec xcodebuildmcp mcp"]),
+            server
+        );
+        assert_eq!(
+            target("zsh", &["--emulate", "sh", "-c", "exec xcodebuildmcp mcp"]),
+            server
+        );
+        for redirect in ["&>/tmp/log", "&>>/tmp/log"] {
+            let script = format!("exec xcodebuildmcp mcp {redirect}");
+            assert_eq!(target("bash", &["-c", &script]), server, "{script}");
+            assert_eq!(target("sh", &["-c", &script]), None, "{script}");
+        }
+        assert_eq!(
+            target("sh", &["-c", "exec node /srv/mcp/server.js --stdio"]),
+            Some(("node".into(), argv(&["/srv/mcp/server.js", "--stdio"])))
+        );
+        assert_eq!(
+            target("sh", &["-c", "exec server --label '>probe' 'a#b'"]),
+            Some(("server".into(), argv(&["--label", ">probe", "a#b"])))
+        );
+        assert_eq!(
+            target(
+                "bash",
+                &["-lc", "FOO='a b' exec env X=1 server --port 3 \"$P\""]
+            ),
+            Some(("server".into(), argv(&["--port", "3"])))
+        );
+    }
+
+    #[test]
+    fn a_launcher_the_parser_cannot_follow_infers_nothing() {
+        for script in [
+            "(exec server)",
+            "exec server | tee log",
+            "exec server &",
+            "{ exec server; }",
+            "exec server; cd /",
+            "false && exec sleep 3620 || exec sleep 3621",
+            "! { :; exec sleep 30; :; } & wait; exec sleep 60",
+            "printf x |\nexec cat; exec sleep 60",
+            "cat <<'EOF' >t\nexec npm run build\nEOF\nexec server",
+            "cat <\\\n<EOF\nexec sleep 30\nEOF\nexec server",
+            "root=\"$(printf '%s' \"a; exec sleep 30; b\")\"; exec sleep 60",
+            "exec `which server`",
+            "exec node \"$root/tools/mcp.js\"",
+            "exec \"$HOME/bin/server\"",
+            "exec -a name server",
+            "cd /opt/mcp && exec ./server --stdio",
+            "exec node --no-warnings \"$root/server.js\"",
+            "exec node",
+            "exec cat -u; exec sleep 60",
+            "command -- exec /bin/true; exec cat -u",
+            "cd /srv/mcp && exec node server.js",
+            "exec node inspect \"$ENTRY\"",
+            "cd / && env X=1 exec cat; exec sleep 60",
+            "exec server --stdio &>/tmp/log",
+            "printf '%s\\n' ${LABEL:-; exec cat #}",
+            "x=\"${A:-;}\"; exec server",
+            "if true; then exec server; fi",
+        ] {
+            assert_eq!(target("sh", &["-c", script]), None, "{script:?}");
+        }
+        assert_eq!(target("node", &["-c", "exec server"]), None);
+        assert_eq!(target("sh", &["script.sh", "-c", "exec server"]), None);
+        assert_eq!(target("bash", &["-e", "script.sh", "exec server"]), None);
+    }
+
+    #[test]
+    fn an_inferred_program_must_be_what_runs() {
+        assert!(exec_matches(
+            &argv(&["node", "/opt/homebrew/bin/xcodebuildmcp", "mcp"]),
+            "xcodebuildmcp",
+            &argv(&["mcp"])
+        ));
+        assert!(exec_matches(
+            &argv(&["/usr/local/bin/xcodebuildmcp", "mcp", "--x"]),
+            "xcodebuildmcp",
+            &argv(&["mcp"])
+        ));
+        assert!(!exec_matches(
+            &argv(&["node", "/opt/homebrew/bin/other", "mcp"]),
+            "xcodebuildmcp",
+            &argv(&["mcp"])
+        ));
+        assert!(!exec_matches(&argv(&["tail", "-f", "cat"]), "cat", &[]));
+        assert!(exec_matches(
+            &argv(&["bun", "/opt/homebrew/bin/xcodebuildmcp", "mcp"]),
+            "xcodebuildmcp",
+            &argv(&["mcp"])
+        ));
+        assert!(!exec_matches(
+            &argv(&["/workspace/tools/server", "--stdio"]),
+            "/opt/mcp/bin/server",
+            &argv(&["--stdio"])
+        ));
+        assert!(exec_matches(
+            &argv(&["/opt/mcp/bin/server", "--stdio"]),
+            "/opt/mcp/bin/server",
+            &argv(&["--stdio"])
+        ));
+        assert!(!exec_matches(
+            &argv(&["/usr/bin/server", "--stdio"]),
+            "/opt/mcp/bin/server",
+            &argv(&["--stdio"])
+        ));
+        assert!(!exec_matches(
+            &argv(&["node", "--require=./server.js", "./worker.js"]),
+            "server.js",
+            &[]
+        ));
+        assert!(exec_matches(
+            &argv(&["node", "/srv/mcp/server.js", "--stdio"]),
+            "server.js",
+            &argv(&["--stdio"])
+        ));
+        assert!(!exec_matches(
+            &argv(&["bun", "build", "./src/main.ts", "--watch"]),
+            "build",
+            &argv(&["./src/main.ts", "--watch"])
+        ));
+        assert!(!exec_matches(
+            &argv(&["node", "inspect", "x"]),
+            "inspect",
+            &argv(&["x"])
+        ));
+        assert!(!exec_matches(&argv(&["vim", "cat"]), "cat", &[]));
+    }
+
+    struct Fixture(Option<std::process::Child>);
+
+    impl Fixture {
+        fn spawn(script: &str) -> Self {
+            use std::os::unix::process::CommandExt as _;
+            Self(Some(
+                std::process::Command::new("/bin/sh")
+                    .args(["-c", script])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .process_group(0)
+                    .spawn()
+                    .unwrap(),
+            ))
+        }
+
+        fn pid(&self) -> i32 {
+            self.0.as_ref().unwrap().id() as i32
+        }
+
+        fn await_children(&self, ready: impl Fn(&[Vec<String>]) -> bool) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let children: Vec<Vec<String>> = proc_table::read()
+                    .iter()
+                    .filter(|entry| entry.ppid == self.pid())
+                    .filter_map(|entry| proc_table::argv(entry.pid))
+                    .collect();
+                if ready(&children) {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the fixture never became ready: {children:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+
+        fn stop(&mut self) -> bool {
+            let Some(mut shell) = self.0.take() else {
+                return true;
+            };
+            drop(shell.stdin.take());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if shell.try_wait().unwrap().is_some() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            unsafe { libc::kill(-(shell.id() as i32), libc::SIGKILL) };
+            let _ = shell.wait();
+            false
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    fn launcher(script: &str) -> KnownServer {
+        ("/bin/sh".into(), argv(&["-c", script]))
+    }
+
+    #[test]
+    fn a_shell_that_exec_replaced_itself_is_not_reported() {
+        let script = "cd / && exec cat";
+        let mut fixture = Fixture::spawn(&format!("/bin/sh -c '{script}'; :"));
+        fixture.await_children(|children| children.iter().any(|argv| argv == &["cat"]));
+        let pid = fixture.pid() as u32;
+        assert_eq!(
+            unexpected_descendants(pid, &[launcher(script)]),
+            Vec::<String>::new()
+        );
+        assert_eq!(unexpected_descendants(pid, &[]).len(), 1);
+        assert!(fixture.stop(), "the shell never reaped its server");
+    }
+
+    #[test]
+    fn an_exec_target_covers_only_one_process() {
+        let mut fixture = Fixture::spawn("exec 3<&0; cat -u <&3 & cat -u <&3 & wait");
+        fixture.await_children(|children| {
+            children
+                .iter()
+                .filter(|argv| *argv == &["cat", "-u"])
+                .count()
+                == 2
+        });
+        let pid = fixture.pid() as u32;
+        let found = unexpected_descendants(pid, &[launcher("cd / && exec cat -u")]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(
+            unexpected_descendants(pid, &[("cat".into(), argv(&["-u"]))]),
+            Vec::<String>::new()
+        );
+        assert!(fixture.stop());
+    }
+
+    #[test]
+    fn a_launcher_still_running_as_its_shell_claims_its_exemption() {
+        let script = "cat <&3; exec cat -u <&3";
+        let mut fixture = Fixture::spawn(&format!(
+            "exec 3<&0; /bin/sh -c '{script}' & cat -u <&3 & wait"
+        ));
+        fixture.await_children(|children| {
+            children
+                .iter()
+                .any(|argv| argv == &["/bin/sh", "-c", script])
+                && children.iter().any(|argv| argv == &["cat", "-u"])
+        });
+        let found = unexpected_descendants(fixture.pid() as u32, &[launcher(script)]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with(" cat"), "{found:?}");
+        assert!(fixture.stop());
+    }
+
+    #[test]
+    fn live_launchers_reserve_their_slots_in_any_order() {
+        let script = "cat <&3; exec cat -u <&3";
+        let mut fixture = Fixture::spawn(&format!(
+            "exec 3<&0; /bin/sh -c '{script}' & /bin/sh -c '{script}' tag & cat -u <&3 & wait"
+        ));
+        fixture.await_children(|children| {
+            children
+                .iter()
+                .any(|argv| argv == &["/bin/sh", "-c", script])
+                && children
+                    .iter()
+                    .any(|argv| argv == &["/bin/sh", "-c", script, "tag"])
+                && children.iter().any(|argv| argv == &["cat", "-u"])
+        });
+        let pid = fixture.pid() as u32;
+        let broad = launcher(script);
+        let tagged: KnownServer = ("/bin/sh".into(), argv(&["-c", script, "tag"]));
+        for known in [[broad.clone(), tagged.clone()], [tagged, broad]] {
+            let found = unexpected_descendants(pid, &known);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].ends_with(" cat"), "{found:?}");
+        }
+        assert!(fixture.stop());
+    }
+
+    #[test]
+    fn overlapping_exec_targets_match_in_any_order() {
+        let mut fixture = Fixture::spawn("exec 3<&0; cat <&3 & cat -s <&3 & wait");
+        fixture.await_children(|children| {
+            children.iter().any(|argv| argv == &["cat"])
+                && children.iter().any(|argv| argv == &["cat", "-s"])
+        });
+        let pid = fixture.pid() as u32;
+        let (short, long) = (launcher("exec cat"), launcher("exec cat -s"));
+        assert_eq!(
+            unexpected_descendants(pid, &[short.clone(), long.clone()]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            unexpected_descendants(pid, &[long, short]),
+            Vec::<String>::new()
+        );
+        assert!(fixture.stop());
     }
 
     #[test]

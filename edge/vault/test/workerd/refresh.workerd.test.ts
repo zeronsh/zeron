@@ -12,6 +12,7 @@ import {
   enroll,
   json,
   mockUpstream,
+  nextTs,
   sec,
   setup,
   signedGrant,
@@ -51,6 +52,23 @@ describe("codex refresh", () => {
       generation: 1,
       expiresAt: jwtExpMs(tokens.access_token)
     });
+    expect(upstream.calls).toHaveLength(0);
+  });
+
+  it("ignores forceRefresh for a single-use refresh token", async () => {
+    const { userId, caller, device, tokens } = await withCodex(5 * DAY);
+    const upstream = mockUpstream({});
+    const ts = nextTs();
+    const grant = value(
+      await vault().grant(caller, {
+        provider: "codex",
+        deviceId: device.deviceId,
+        ts,
+        sig: await device.grantSig(userId, "codex:refresh", ts),
+        forceRefresh: true
+      })
+    );
+    expect(grant.accessToken).toBe(tokens.access_token);
     expect(upstream.calls).toHaveLength(0);
   });
 
