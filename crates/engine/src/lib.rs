@@ -1117,7 +1117,8 @@ impl Engine {
             org_id: preview_org,
             tokens: Arc::new(auth.clone()),
         });
-        core.previews.start(projects, preview_signaling).await;
+        tokio::task::yield_now().await;
+        core.previews.start(projects, preview_signaling).await?;
         let quiescent = core.update_quiescence(runner::is_cloud_platform());
         core.harness_updates.set_compatibility_feed(format!(
             "{}/releases/harness-compatibility.json",

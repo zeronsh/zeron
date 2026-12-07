@@ -93,7 +93,8 @@ async fn only_agent_started_http_processes_are_exposed_and_removals_are_live() {
     let occupied = tokio::net::TcpListener::bind("127.0.0.1:7331").await.ok();
     service
         .start(Arc::new(move || projects.lock().unwrap().clone()), None)
-        .await;
+        .await
+        .unwrap();
     wait(&service, Some(local.0.id())).await;
     {
         tokio::time::timeout(Duration::from_secs(6), async {
@@ -166,7 +167,10 @@ async fn a_discovered_server_is_probed_once_not_every_cycle() {
     )
     .unwrap();
     let roots = scope(&[(chat.as_str(), &app)]);
-    service.start(Arc::new(move || roots.clone()), None).await;
+    service
+        .start(Arc::new(move || roots.clone()), None)
+        .await
+        .unwrap();
     wait(&service, Some(server.0.id())).await;
     tokio::time::sleep(Duration::from_secs(7)).await;
     assert_eq!(
@@ -256,7 +260,10 @@ c.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK'
     )
     .unwrap();
     let roots = scope(&[(chat.as_str(), &app)]);
-    service.start(Arc::new(move || roots.clone()), None).await;
+    service
+        .start(Arc::new(move || roots.clone()), None)
+        .await
+        .unwrap();
     wait(&service, Some(server.0.id())).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert!(
@@ -364,7 +371,10 @@ async fn backgrounded_scrubbed_terminal_and_out_of_tree_servers_stay_attributed(
     .unwrap();
     let mut roots = scope(&[(chat.as_str(), &app)]);
     roots.terminals.insert(terminal.clone(), chat.clone());
-    service.start(Arc::new(move || roots.clone()), None).await;
+    service
+        .start(Arc::new(move || roots.clone()), None)
+        .await
+        .unwrap();
     let app = app.canonicalize().unwrap();
     let services = tokio::time::timeout(CONVERGE, async {
         loop {
