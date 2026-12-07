@@ -1217,6 +1217,10 @@ async fn carried_over_suppressed_tool_result_publishes_redacted_live_event() {
                             path: "/secret.txt".into(),
                             old_text: Some("old".into()),
                             new_text: "RAW_PROTECTED_SECRET_DIFF".into(),
+                            start_line: None,
+                            truncated: false,
+                            total_additions: None,
+                            total_deletions: None,
                         }),
                         preview_paths: Vec::new(),
                         image_payloads: vec![zeron_proto::ToolResultImage {

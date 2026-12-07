@@ -12181,6 +12181,10 @@ mod tests {
             path: "/secret.txt".into(),
             old_text: Some("old".into()),
             new_text: "MAYBE_DIFF".into(),
+            start_line: None,
+            truncated: false,
+            total_additions: None,
+            total_deletions: None,
         };
         let mut withheld_folded = vec![MessagePart::Tool {
             id: "bg-pending".into(),
