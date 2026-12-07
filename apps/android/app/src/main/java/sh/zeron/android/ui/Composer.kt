@@ -304,25 +304,28 @@ private fun DeliveryChip(current: Delivery, canSteer: Boolean, onChange: (Delive
 private fun SessionChips(client: CoreClient, c: ComposerState, row: SessionRow?, onOpenPicker: () -> Unit) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val harness = row?.harness ?: "claude-code"
-    var models by remember { mutableStateOf<List<ModelInfo>?>(null) }
+    val harness = row?.harness
+    var models by remember(harness) { mutableStateOf<List<ModelInfo>?>(null) }
     var menu by remember { mutableStateOf<String?>(null) }
 
     fun open(which: String) {
+        val h = harness ?: return
         menu = which
         if (models == null) scope.launch {
-            models = runCatching { client.listModels(c.host.deviceId, harness) }.getOrNull() ?: fallbackModels(harness)
+            models = runCatching { client.listModels(c.host.deviceId, h) }.getOrNull() ?: fallbackModels(h)
         }
     }
 
     fun setConfig(change: (ChatConfig) -> ChatConfig) {
-        val current = client.sessionConfig(c.chatId) ?: ChatConfig(harness, row?.model, row?.reasoning, emptyMap(), SandboxLevel.WORKSPACE_WRITE)
+        val current = client.sessionConfig(c.chatId)
+            ?: harness?.let { ChatConfig(it, row?.model, row?.reasoning, emptyMap(), SandboxLevel.WORKSPACE_WRITE) }
+            ?: return
         runCatching { client.setSessionConfig(c.chatId, change(current)) }
     }
 
-    val fallback = remember(harness) { fallbackModels(harness).firstOrNull() }
+    val fallback = remember(harness) { harness?.let { fallbackModels(it).firstOrNull() } }
     val modelLabel = row?.modelLabel ?: fallback?.label ?: row?.harnessLabel
-    if (modelLabel != null) {
+    if (modelLabel != null && harness != null) {
         ContextChip(modelLabel, leading = { HarnessMark(harness, 14.dp) }, onClick = onOpenPicker)
     }
     row?.reasoning?.takeIf { it.isNotEmpty() }?.let { level ->
@@ -437,19 +440,26 @@ private fun gate(item: QueueItem): String? = when (val g = item.gate) {
 
 @Composable
 private fun SessionModelPicker(client: CoreClient, c: ComposerState, row: SessionRow?, open: Boolean, onDismiss: () -> Unit) {
-    val harness = row?.harness ?: "claude-code"
+    val knownHarness = row?.harness
     fun setConfig(change: (ChatConfig) -> ChatConfig) {
-        val current = client.sessionConfig(c.chatId) ?: ChatConfig(harness, row?.model, row?.reasoning, emptyMap(), SandboxLevel.WORKSPACE_WRITE)
+        val current = client.sessionConfig(c.chatId)
+            ?: knownHarness?.let { ChatConfig(it, row?.model, row?.reasoning, emptyMap(), SandboxLevel.WORKSPACE_WRITE) }
+            ?: return
         runCatching { client.setSessionConfig(c.chatId, change(current)) }
     }
     val sendPending = c.sendState == uniffi.zeron_core.SendState.SENDING || c.sendState == uniffi.zeron_core.SendState.QUEUED
     val hostSwitches = c.host.capabilities.providerSwitch
     val canSwitch = hostSwitches && !c.live.turnRunning && !sendPending
     val cloud = row?.isCloud == true
-    var hostHarnesses by remember { mutableStateOf<List<uniffi.zeron_core.HarnessInfo>>(emptyList()) }
+    var hostHarnesses by remember(c.host.deviceId) { mutableStateOf<List<uniffi.zeron_core.HarnessInfo>>(emptyList()) }
     LaunchedEffect(c.host.deviceId, canSwitch, cloud) {
         if (canSwitch && !cloud && hostHarnesses.isEmpty()) hostHarnesses = runCatching { client.listHarnesses(c.host.deviceId) }.getOrNull().orEmpty()
     }
+    if (knownHarness == null) {
+        if (open) LaunchedEffect(Unit) { onDismiss() }
+        return
+    }
+    val harness = knownHarness
     val fallback = remember(harness) { fallbackModels(harness).firstOrNull() }
     val currentModel = row?.model ?: fallback?.id
     if (open) {

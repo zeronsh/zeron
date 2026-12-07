@@ -345,7 +345,9 @@ final class CoreSessionSource: SessionSource {
     }
 
     private func setConfig(_ change: (inout ChatConfig) -> Void) {
-        var config = client.sessionConfig(chatId: chatId) ?? ChatConfig(harness: app?.row(chatId)?.harness ?? "claude-code", model: nil, reasoning: nil, modelOptions: [:], sandbox: .workspaceWrite)
+        guard var config = client.sessionConfig(chatId: chatId) ?? app?.row(chatId)?.harness.map({
+            ChatConfig(harness: $0, model: nil, reasoning: nil, modelOptions: [:], sandbox: .workspaceWrite)
+        }) else { return }
         change(&config)
         try? client.setSessionConfig(chatId: chatId, config: config)
     }

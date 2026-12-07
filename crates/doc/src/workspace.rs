@@ -2,7 +2,10 @@ use chrono::{DateTime, Utc};
 use loro::{ExportMode, LoroDoc, LoroMap, LoroValue, ToJson};
 use serde::{Deserialize, Serialize};
 
-use zeron_proto::{Chat, ChatConfig, Device, Session, SessionStatus, Space};
+use zeron_proto::{
+    AccessMode, Chat, ChatConfig, Device, HarnessId, ReasoningLevel, SandboxLevel, Session,
+    SessionStatus, Space,
+};
 
 use crate::schema::DocError;
 
@@ -660,13 +663,61 @@ where
     D: serde::Deserializer<'de>,
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.and_then(|value| match serde_json::from_value::<ChatConfig>(value) {
+    Ok(value.and_then(|value| match serde_json::from_value::<ChatConfig>(value.clone()) {
         Ok(config) => Some(config),
         Err(err) => {
-            tracing::warn!(error = %err, "chat config from a newer peer; showing the row without it");
-            None
+            if let Some(recovered) = recover_chat_config(&value) {
+                tracing::warn!(
+                    error = %err,
+                    harness = %recovered.harness.as_str(),
+                    "chat config from a newer peer had an unknown field; preserving harness and model"
+                );
+                Some(recovered)
+            } else {
+                tracing::warn!(
+                    error = %err,
+                    "chat config from a newer peer; showing the row without it"
+                );
+                None
+            }
         }
     }))
+}
+
+fn recover_chat_config(value: &serde_json::Value) -> Option<ChatConfig> {
+    let obj = value.as_object()?;
+    let harness: HarnessId = serde_json::from_value(obj.get("harness")?.clone()).ok()?;
+    let model = obj
+        .get("model")
+        .and_then(|v| serde_json::from_value::<Option<String>>(v.clone()).ok())
+        .flatten();
+    let reasoning = obj
+        .get("reasoning")
+        .and_then(|v| serde_json::from_value::<Option<ReasoningLevel>>(v.clone()).ok())
+        .flatten();
+    let model_options = obj
+        .get("modelOptions")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let sandbox = obj
+        .get("sandbox")
+        .and_then(|v| serde_json::from_value::<SandboxLevel>(v.clone()).ok())
+        .unwrap_or(SandboxLevel::WorkspaceWrite);
+    let access = obj
+        .get("access")
+        .and_then(|v| serde_json::from_value::<AccessMode>(v.clone()).ok())
+        .unwrap_or_default();
+    let plan = obj.get("plan").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    Some(ChatConfig {
+        harness,
+        model,
+        reasoning,
+        model_options,
+        sandbox,
+        access,
+        plan,
+    })
 }
 
 impl From<RawChat> for Chat {
@@ -1238,5 +1289,36 @@ mod tests {
             Some("from a") | Some("from b")
         ));
         assert_eq!(a.chat("chat-1").unwrap().unwrap().device_id, "dev-a");
+    }
+
+    #[test]
+    fn lenient_chat_config_preserves_harness_and_model_when_newer_enum_values_appear() {
+        let ws = WorkspaceDoc::new();
+        ws.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+        let newer = serde_json::json!({
+            "harness": "codex",
+            "model": "gpt-5.4",
+            "reasoning": "future-reasoning-tier",
+            "sandbox": "workspace-write",
+            "access": "future-access-mode",
+            "plan": true
+        });
+        ws.row("chats", "chat-1")
+            .unwrap()
+            .insert("config", LoroValue::from(newer))
+            .unwrap();
+
+        let loaded = ws
+            .chat("chat-1")
+            .unwrap()
+            .expect("chat exists")
+            .config
+            .expect("config preserves known harness and model");
+        assert_eq!(loaded.harness, HarnessId::Codex);
+        assert_eq!(loaded.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(loaded.reasoning, None);
+        assert_eq!(loaded.sandbox, SandboxLevel::WorkspaceWrite);
+        assert_eq!(loaded.access, AccessMode::FullAccess);
+        assert!(loaded.plan);
     }
 }
