@@ -82,7 +82,6 @@ import uniffi.zeron_core.InputRequest
 import uniffi.zeron_core.ModelInfo
 import uniffi.zeron_core.QueueGate
 import uniffi.zeron_core.QueueItem
-import uniffi.zeron_core.SandboxLevel
 import uniffi.zeron_core.SendRequest
 import uniffi.zeron_core.SessionHandle
 import uniffi.zeron_core.SessionRow
@@ -316,11 +315,10 @@ private fun SessionChips(client: CoreClient, c: ComposerState, row: SessionRow?,
         }
     }
 
-    fun setConfig(change: (ChatConfig) -> ChatConfig) {
-        val current = client.sessionConfig(c.chatId)
-            ?: harness?.let { ChatConfig(it, row?.model, row?.reasoning, emptyMap(), SandboxLevel.WORKSPACE_WRITE) }
-            ?: return
-        runCatching { client.setSessionConfig(c.chatId, change(current)) }
+    fun setConfig(change: (ChatConfig) -> ChatConfig?) {
+        val current = client.sessionConfig(c.chatId) ?: return
+        val next = change(current) ?: return
+        runCatching { client.setSessionConfig(c.chatId, next) }
     }
 
     val fallback = remember(harness) { harness?.let { fallbackModels(it).firstOrNull() } }
@@ -332,7 +330,9 @@ private fun SessionChips(client: CoreClient, c: ComposerState, row: SessionRow?,
         ContextChip(reasoningLabel(level), leading = { ZIcon(ZIcons.Effort, null, Modifier.size(16.dp)) }, onClick = { open("effort") }) {
             val levels = models?.let { list -> (list.firstOrNull { it.id == row.model } ?: list.firstOrNull())?.reasoningLevels }.orEmpty()
             ChoiceMenu(menu == "effort", { menu = null }, listOf(MenuSection("Reasoning effort", levels.map { l ->
-                MenuChoice(reasoningLabel(l), l == level) { setConfig { it.copy(reasoning = l) } }
+                MenuChoice(reasoningLabel(l), l == level) {
+                    setConfig { if (it.harness != harness) null else it.copy(reasoning = l) }
+                }
             })))
         }
     }
@@ -441,11 +441,11 @@ private fun gate(item: QueueItem): String? = when (val g = item.gate) {
 @Composable
 private fun SessionModelPicker(client: CoreClient, c: ComposerState, row: SessionRow?, open: Boolean, onDismiss: () -> Unit) {
     val knownHarness = row?.harness
-    fun setConfig(change: (ChatConfig) -> ChatConfig) {
-        val current = client.sessionConfig(c.chatId)
-            ?: knownHarness?.let { ChatConfig(it, row?.model, row?.reasoning, emptyMap(), SandboxLevel.WORKSPACE_WRITE) }
-            ?: return
-        runCatching { client.setSessionConfig(c.chatId, change(current)) }
+    val currentConfig = remember(c.chatId, row) { client.sessionConfig(c.chatId) }
+    fun setConfig(change: (ChatConfig) -> ChatConfig?) {
+        val current = client.sessionConfig(c.chatId) ?: return
+        val next = change(current) ?: return
+        runCatching { client.setSessionConfig(c.chatId, next) }
     }
     val sendPending = c.sendState == uniffi.zeron_core.SendState.SENDING || c.sendState == uniffi.zeron_core.SendState.QUEUED
     val hostSwitches = c.host.capabilities.providerSwitch
@@ -455,11 +455,11 @@ private fun SessionModelPicker(client: CoreClient, c: ComposerState, row: Sessio
     LaunchedEffect(c.host.deviceId, canSwitch, cloud) {
         if (canSwitch && !cloud && hostHarnesses.isEmpty()) hostHarnesses = runCatching { client.listHarnesses(c.host.deviceId) }.getOrNull().orEmpty()
     }
-    if (knownHarness == null) {
+    if (knownHarness == null || currentConfig == null) {
         if (open) LaunchedEffect(Unit) { onDismiss() }
         return
     }
-    val harness = knownHarness
+    val harness = currentConfig.harness
     val fallback = remember(harness) { fallbackModels(harness).firstOrNull() }
     val currentModel = row?.model ?: fallback?.id
     if (open) {
@@ -491,11 +491,11 @@ private fun SessionModelPicker(client: CoreClient, c: ComposerState, row: Sessio
             hostIcon = if (cloud) ZIcons.Cloud else ZIcons.Laptop,
             note = note,
             onPick = { picked, model ->
-                if (picked == harness || canSwitch) {
-                    setConfig {
-                        val switched = if (picked != it.harness) it.copy(harness = picked, reasoning = null, modelOptions = emptyMap()) else it
-                        switched.copy(model = model.id)
-                    }
+                setConfig { current ->
+                    if (current.harness != harness) return@setConfig null
+                    if (picked != current.harness && !canSwitch) return@setConfig null
+                    val switched = if (picked != current.harness) current.copy(harness = picked, reasoning = null, modelOptions = emptyMap()) else current
+                    switched.copy(model = model.id)
                 }
             },
             onDismiss = onDismiss,

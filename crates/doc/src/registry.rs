@@ -4,7 +4,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use zeron_proto::{Chat, ChatConfig, Device, MAX_SIDEBAR_PINS, Session, SidebarPreferences, Space};
+use zeron_proto::{
+    Chat, ChatConfig, Device, HarnessId, MAX_SIDEBAR_PINS, ReasoningLevel, Session,
+    SidebarPreferences, Space,
+};
 
 use crate::schema::DocError;
 use crate::workspace::{DeletedSpace, WorkspaceState};
@@ -1713,6 +1716,56 @@ impl RegistryDoc {
             return Ok(false);
         }
         let value = serde_json::to_value(config)?;
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([("config", value)]),
+        );
+        Ok(true)
+    }
+
+    pub fn update_chat_config_fields(
+        &mut self,
+        chat_id: &str,
+        harness: HarnessId,
+        model: Option<String>,
+        reasoning: Option<ReasoningLevel>,
+        model_options: serde_json::Map<String, Value>,
+    ) -> Result<bool, DocError> {
+        let Some(existing) = self.overlay_row(KIND_CHATS, chat_id) else {
+            return Ok(false);
+        };
+        let Some(mut current) = existing
+            .fields
+            .get("config")
+            .and_then(crate::workspace::parse_chat_config)
+        else {
+            return Ok(false);
+        };
+        let same_harness = current.harness == harness;
+        if !same_harness {
+            current.harness = harness;
+            current.model_options = model_options;
+        }
+        current.model = model;
+        current.reasoning = reasoning;
+        let mut value = serde_json::to_value(&current)?;
+        if same_harness
+            && reasoning.is_none()
+            && let (Some(raw_reasoning), Some(next_cfg)) = (
+                existing
+                    .fields
+                    .get("config")
+                    .and_then(Value::as_object)
+                    .and_then(|obj| obj.get("reasoning")),
+                value.as_object_mut(),
+            )
+            && !raw_reasoning.is_null()
+            && serde_json::from_value::<ReasoningLevel>(raw_reasoning.clone()).is_err()
+        {
+            next_cfg.insert("reasoning".to_owned(), raw_reasoning.clone());
+        }
         self.write(
             KIND_CHATS,
             chat_id,

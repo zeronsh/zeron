@@ -658,19 +658,15 @@ pub(crate) struct RawChat {
     sleep_woke_at: Option<i64>,
 }
 
-fn lenient_chat_config<'de, D>(deserializer: D) -> Result<Option<ChatConfig>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.and_then(|value| match serde_json::from_value::<ChatConfig>(value.clone()) {
+pub(crate) fn parse_chat_config(value: &serde_json::Value) -> Option<ChatConfig> {
+    match serde_json::from_value::<ChatConfig>(value.clone()) {
         Ok(config) => Some(config),
         Err(err) => {
-            if let Some(recovered) = recover_chat_config(&value) {
+            if let Some(recovered) = recover_chat_config(value) {
                 tracing::warn!(
                     error = %err,
                     harness = %recovered.harness.as_str(),
-                    "chat config from a newer peer had an unknown field; preserving harness and model"
+                    "chat config from a newer peer had an unknown non-policy field; preserving harness and model"
                 );
                 Some(recovered)
             } else {
@@ -681,12 +677,25 @@ where
                 None
             }
         }
-    }))
+    }
+}
+
+fn lenient_chat_config<'de, D>(deserializer: D) -> Result<Option<ChatConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| parse_chat_config(&value)))
 }
 
 fn recover_chat_config(value: &serde_json::Value) -> Option<ChatConfig> {
     let obj = value.as_object()?;
     let harness: HarnessId = serde_json::from_value(obj.get("harness")?.clone()).ok()?;
+    let sandbox: SandboxLevel = serde_json::from_value(obj.get("sandbox")?.clone()).ok()?;
+    let access: AccessMode = match obj.get("access") {
+        None => AccessMode::FullAccess,
+        Some(v) => serde_json::from_value(v.clone()).ok()?,
+    };
     let model = obj
         .get("model")
         .and_then(|v| serde_json::from_value::<Option<String>>(v.clone()).ok())
@@ -699,14 +708,6 @@ fn recover_chat_config(value: &serde_json::Value) -> Option<ChatConfig> {
         .get("modelOptions")
         .and_then(|v| v.as_object())
         .cloned()
-        .unwrap_or_default();
-    let sandbox = obj
-        .get("sandbox")
-        .and_then(|v| serde_json::from_value::<SandboxLevel>(v.clone()).ok())
-        .unwrap_or(SandboxLevel::WorkspaceWrite);
-    let access = obj
-        .get("access")
-        .and_then(|v| serde_json::from_value::<AccessMode>(v.clone()).ok())
         .unwrap_or_default();
     let plan = obj.get("plan").and_then(serde_json::Value::as_bool).unwrap_or(false);
     Some(ChatConfig {
@@ -1292,7 +1293,7 @@ mod tests {
     }
 
     #[test]
-    fn lenient_chat_config_preserves_harness_and_model_when_newer_enum_values_appear() {
+    fn lenient_chat_config_preserves_harness_and_model_when_reasoning_is_newer() {
         let ws = WorkspaceDoc::new();
         ws.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
         let newer = serde_json::json!({
@@ -1300,7 +1301,7 @@ mod tests {
             "model": "gpt-5.4",
             "reasoning": "future-reasoning-tier",
             "sandbox": "workspace-write",
-            "access": "future-access-mode",
+            "access": "auto",
             "plan": true
         });
         ws.row("chats", "chat-1")
@@ -1313,12 +1314,71 @@ mod tests {
             .unwrap()
             .expect("chat exists")
             .config
-            .expect("config preserves known harness and model");
+            .expect("config preserves known harness, model, and policy");
         assert_eq!(loaded.harness, HarnessId::Codex);
         assert_eq!(loaded.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(loaded.reasoning, None);
         assert_eq!(loaded.sandbox, SandboxLevel::WorkspaceWrite);
-        assert_eq!(loaded.access, AccessMode::FullAccess);
+        assert_eq!(loaded.access, AccessMode::Auto);
         assert!(loaded.plan);
+    }
+
+    #[test]
+    fn lenient_chat_config_refuses_to_fabricate_unknown_access_or_sandbox_policy() {
+        let ws = WorkspaceDoc::new();
+        ws.upsert_chat(&chat("chat-access", "dev-a")).unwrap();
+        ws.row("chats", "chat-access")
+            .unwrap()
+            .insert(
+                "config",
+                LoroValue::from(serde_json::json!({
+                    "harness": "codex",
+                    "model": "gpt-5.4",
+                    "sandbox": "workspace-write",
+                    "access": "future-access-mode"
+                })),
+            )
+            .unwrap();
+        assert_eq!(ws.chat("chat-access").unwrap().unwrap().config, None);
+
+        ws.upsert_chat(&chat("chat-sandbox", "dev-a")).unwrap();
+        ws.row("chats", "chat-sandbox")
+            .unwrap()
+            .insert(
+                "config",
+                LoroValue::from(serde_json::json!({
+                    "harness": "codex",
+                    "model": "gpt-5.4",
+                    "sandbox": "future-sandbox-level"
+                })),
+            )
+            .unwrap();
+        assert_eq!(ws.chat("chat-sandbox").unwrap().unwrap().config, None);
+    }
+
+    #[test]
+    fn lenient_chat_config_keeps_wire_default_full_access_only_when_access_is_omitted() {
+        let ws = WorkspaceDoc::new();
+        ws.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+        let legacy_omitted = serde_json::json!({
+            "harness": "codex",
+            "model": "gpt-5.4",
+            "reasoning": "future-reasoning-tier",
+            "sandbox": "workspace-write"
+        });
+        ws.row("chats", "chat-1")
+            .unwrap()
+            .insert("config", LoroValue::from(legacy_omitted))
+            .unwrap();
+
+        let loaded = ws
+            .chat("chat-1")
+            .unwrap()
+            .expect("chat exists")
+            .config
+            .expect("config recovered");
+        assert_eq!(loaded.harness, HarnessId::Codex);
+        assert_eq!(loaded.sandbox, SandboxLevel::WorkspaceWrite);
+        assert_eq!(loaded.access, AccessMode::FullAccess);
     }
 }
