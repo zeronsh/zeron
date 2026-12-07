@@ -2153,6 +2153,22 @@ pub fn apply_headless(app_root: &Path, version: &str) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         let target = app_root.join(managed_dir(version));
+        if !app_root.exists() {
+            bail!("{} is not a staged install", target.display());
+        }
+        let _install_lock = try_lock_install_root_checked(app_root)
+            .with_context(|| {
+                format!(
+                    "locking {}",
+                    install_lock_path(app_root).display()
+                )
+            })?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "another Zeron installation is in progress ({}); retry shortly",
+                    install_lock_path(app_root).display()
+                )
+            })?;
         if !target.join("zeron").exists() {
             bail!("{} is not a staged install", target.display());
         }
@@ -2219,18 +2235,38 @@ fn strip_unused_from_versions(app_root: &Path) {
 }
 
 #[cfg(unix)]
-fn try_lock_install_root(app_root: &Path) -> Option<std::fs::File> {
+fn install_lock_path(app_root: &Path) -> PathBuf {
+    app_root.parent().unwrap_or(app_root).join(".install.lock")
+}
+
+#[cfg(unix)]
+fn try_lock_install_root_checked(app_root: &Path) -> std::io::Result<Option<std::fs::File>> {
     use std::os::unix::io::AsRawFd as _;
-    let lock_dir = app_root.parent().unwrap_or(app_root);
-    let lock_path = lock_dir.join(".install.lock");
+    let lock_path = install_lock_path(app_root);
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(&lock_path)
-        .ok()?;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 { Some(file) } else { None }
+        .open(&lock_path)?;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(file));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(unix)]
+fn try_lock_install_root(app_root: &Path) -> Option<std::fs::File> {
+    try_lock_install_root_checked(app_root).ok().flatten()
 }
 
 fn parse_managed_dir_version(name: &str) -> Option<Version> {
@@ -4616,6 +4652,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn apply_headless_refuses_when_install_lock_is_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_root = tmp.path().join("app");
+        versions_installed(&app_root, &["0.2.10", "0.2.11"]);
+        apply_headless(&app_root, "0.2.10").unwrap();
+
+        let held = try_lock_install_root(&app_root).expect("acquire install lock");
+        let err = apply_headless(&app_root, "0.2.11").unwrap_err();
+        assert!(
+            err.to_string().contains("in progress"),
+            "expected retryable lock-busy error, got {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_link(app_root.join("current")).unwrap(),
+            app_root.join("0.2.10"),
+            "current symlink must remain unchanged while lock is held"
+        );
+        drop(held);
+
+        apply_headless(&app_root, "0.2.11").unwrap();
+        assert_eq!(
+            std::fs::read_link(app_root.join("current")).unwrap(),
+            app_root.join("0.2.11")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn prune_installed_versions_applies_retention_to_beta_generations_and_stable_switch() {
         let tmp = tempfile::tempdir().unwrap();
         let app_root = tmp.path().join("app");
@@ -4793,15 +4857,23 @@ mod tests {
         assert_eq!(managed_dir("0.2.137-beta.1"), "beta-0.2.137-beta.1");
         assert!(parse_version(&managed_dir("0.2.137-beta.1")).is_none());
         let root = tempfile::tempdir().unwrap();
+        let app_root = root.path().join("app");
         for dir in ["beta-0.2.137-beta.1", "0.2.136"] {
-            std::fs::create_dir_all(root.path().join(dir)).unwrap();
-            std::fs::write(root.path().join(dir).join("zeron"), "").unwrap();
+            std::fs::create_dir_all(app_root.join(dir)).unwrap();
+            std::fs::write(app_root.join(dir).join("zeron"), "").unwrap();
         }
-        let managed = InstallKind::Managed { app_root: root.path().to_path_buf() };
-        apply_headless(root.path(), "0.2.137-beta.1").unwrap();
+        let managed = InstallKind::Managed { app_root: app_root.clone() };
+        apply_headless(&app_root, "0.2.137-beta.1").unwrap();
         assert_eq!(installed_version(&managed), None);
-        apply_headless(root.path(), "0.2.136").unwrap();
+        apply_headless(&app_root, "0.2.136").unwrap();
         assert_eq!(installed_version(&managed).as_deref(), Some("0.2.136"));
+
+        let prerelease_gen = app_root.join(".releases/0.2.137-beta.1.gen-aaaaaa/0.2.137-beta.1");
+        std::fs::create_dir_all(&prerelease_gen).unwrap();
+        std::fs::write(prerelease_gen.join("zeron"), "").unwrap();
+        std::fs::remove_file(app_root.join("current")).unwrap();
+        std::os::unix::fs::symlink(&prerelease_gen, app_root.join("current")).unwrap();
+        assert_eq!(installed_version(&managed).as_deref(), Some("0.2.137-beta.1"));
     }
 
     #[test]

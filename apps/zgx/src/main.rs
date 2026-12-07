@@ -1301,64 +1301,222 @@ fn linux_engine_helper_valid(resource_root: &std::path::Path) -> bool {
     true
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn linux_engine_helper_starts(resource_root: &std::path::Path) -> Result<(), String> {
+#[cfg(all(unix, any(target_os = "linux", test)))]
+const HELPER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(all(unix, any(target_os = "linux", test)))]
+const HELPER_PROBE_MAX_BYTES: usize = 64 * 1024;
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn set_nonblocking(fd: std::os::unix::io::RawFd) -> Result<(), String> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(format!(
+            "fcntl(F_GETFL) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if rc < 0 {
+        return Err(format!(
+            "fcntl(F_SETFL) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn drain_pipe_nonblocking<R: std::io::Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    truncated: &mut bool,
+    eof: &mut bool,
+    deadline: std::time::Instant,
+) {
+    if *eof {
+        return;
+    }
+    let mut chunk = [0u8; 4096];
+    while std::time::Instant::now() < deadline {
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                *eof = true;
+                break;
+            }
+            Ok(n) => {
+                if buf.len() < HELPER_PROBE_MAX_BYTES {
+                    let take = n.min(HELPER_PROBE_MAX_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        *truncated = true;
+                    }
+                } else {
+                    *truncated = true;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => {
+                *eof = true;
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn linux_engine_helper_starts(
+    resource_root: &std::path::Path,
+    expected_engine_version: &str,
+) -> Result<(), String> {
+    linux_engine_helper_starts_within(resource_root, expected_engine_version, HELPER_PROBE_TIMEOUT)
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn linux_engine_helper_starts_within(
+    resource_root: &std::path::Path,
+    expected_engine_version: &str,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+
     if !linux_engine_helper_valid(resource_root) {
         return Err(format!(
             "Zeron {} couldn't find an executable zeron-engine helper next to this executable. Reinstall Zeron and try again.",
             about::APP_VERSION
         ));
     }
+    let expected_version = expected_engine_version.trim();
+    if expected_version.is_empty() {
+        return Err("package-manifest.json has an empty engine_version".into());
+    }
     let engine = resource_root.join("zeron-engine");
-    let mut child = std::process::Command::new(&engine)
-        .arg("--version")
+    let mut cmd = std::process::Command::new(&engine);
+    cmd.arg("--version")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|err| format!("failed to launch {}: {err}", engine.display()))?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let pgid = child.id() as libc::pid_t;
+    let kill_group = |child: &mut std::process::Child| {
+        if pgid > 0 {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("missing stdout pipe for {}", engine.display()))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("missing stderr pipe for {}", engine.display()))?;
+    if let Err(err) = set_nonblocking(stdout_pipe.as_raw_fd())
+        .and_then(|()| set_nonblocking(stderr_pipe.as_raw_fd()))
+    {
+        kill_group(&mut child);
+        return Err(err);
+    }
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let mut stdout_truncated = false;
+    let mut stderr_truncated = false;
+    let mut stdout_eof = false;
+    let mut stderr_eof = false;
+
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut stdout = String::new();
-                let mut stderr = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = std::io::Read::read_to_string(&mut out, &mut stdout);
+        drain_pipe_nonblocking(
+            &mut stdout_pipe,
+            &mut stdout_buf,
+            &mut stdout_truncated,
+            &mut stdout_eof,
+            deadline,
+        );
+        drain_pipe_nonblocking(
+            &mut stderr_pipe,
+            &mut stderr_buf,
+            &mut stderr_truncated,
+            &mut stderr_eof,
+            deadline,
+        );
+        if stdout_eof && stderr_eof {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let stdout = String::from_utf8_lossy(&stdout_buf);
+                    let stdout = stdout.trim();
+                    let stderr = String::from_utf8_lossy(&stderr_buf);
+                    let stderr = stderr.trim();
+                    let expected = format!("zeron-engine {expected_version}");
+                    if status.success() && !stdout_truncated && stdout == expected {
+                        return Ok(());
+                    }
+                    return Err(if stderr.is_empty() {
+                        format!(
+                            "{} --version failed ({status}; got {stdout:?}, expected {expected:?})",
+                            engine.display()
+                        )
+                    } else {
+                        format!(
+                            "{} --version failed ({status}; expected {expected:?}): {stderr}",
+                            engine.display()
+                        )
+                    });
                 }
-                if let Some(mut err) = child.stderr.take() {
-                    let _ = std::io::Read::read_to_string(&mut err, &mut stderr);
-                }
-                let stdout = stdout.trim();
-                let stderr = stderr.trim();
-                if status.success() && stdout.starts_with("zeron-engine ") {
-                    return Ok(());
-                }
-                return Err(if stderr.is_empty() {
-                    format!(
-                        "{} --version failed ({status}; stdout={stdout:?})",
+                Ok(None) => {}
+                Err(err) => {
+                    kill_group(&mut child);
+                    return Err(format!(
+                        "waiting for {} --version failed: {err}",
                         engine.display()
-                    )
-                } else {
-                    format!("{} --version failed ({status}): {stderr}", engine.display())
-                });
-            }
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("{} --version timed out", engine.display()));
+                    ));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "waiting for {} --version failed: {err}",
-                    engine.display()
-                ));
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            kill_group(&mut child);
+            return Err(format!("{} --version timed out", engine.display()));
+        }
+        let remaining_ms = deadline
+            .saturating_duration_since(now)
+            .min(std::time::Duration::from_millis(25))
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as libc::c_int;
+        if !stdout_eof || !stderr_eof {
+            let mut fds = [
+                libc::pollfd {
+                    fd: if stdout_eof { -1 } else { stdout_pipe.as_raw_fd() },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: if stderr_eof { -1 } else { stderr_pipe.as_raw_fd() },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            unsafe {
+                libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, remaining_ms);
             }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(remaining_ms as u64));
         }
     }
 }
@@ -1372,7 +1530,13 @@ fn verify_packaged_resources() -> Result<(), Box<dyn std::error::Error>> {
         let Some(root) = ui.parent() else {
             return Err(missing_bundled_ui_message().into());
         };
-        linux_engine_helper_starts(root)?;
+        let manifest = zeron_update::verify_packaged_resources(
+            root,
+            zeron_update::ManifestPolicy::Required,
+        )
+        .map_err(|err| err.to_string())?
+        .ok_or_else(missing_bundled_ui_message)?;
+        linux_engine_helper_starts(root, &manifest.engine_version)?;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = ui;
@@ -1827,9 +1991,14 @@ mod bundled_ui_tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            std::fs::write(&engine_path, b"#!/bin/sh\necho 'zeron-engine 0.3.24'\n").unwrap();
+            std::fs::write(&engine_path, b"#!/bin/sh\necho 'zeron-engine 0.3.23'\n").unwrap();
             std::fs::set_permissions(&engine_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert!(linux_engine_helper_starts(&helper_root).is_ok());
+            assert!(linux_engine_helper_starts(&helper_root, "0.3.23").is_ok());
+            let mismatch = linux_engine_helper_starts(&helper_root, "0.3.24").unwrap_err();
+            assert!(
+                mismatch.contains("0.3.23") && mismatch.contains("0.3.24"),
+                "mismatched helper version must be rejected with reported & expected versions, got {mismatch:?}"
+            );
 
             std::fs::write(
                 &engine_path,
@@ -1837,7 +2006,7 @@ mod bundled_ui_tests {
             )
             .unwrap();
             std::fs::set_permissions(&engine_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let err = linux_engine_helper_starts(&helper_root).unwrap_err();
+            let err = linux_engine_helper_starts(&helper_root, "0.3.23").unwrap_err();
             assert!(
                 err.contains("libmissing.so.1"),
                 "expected loader error in message, got {err:?}"
@@ -1846,17 +2015,40 @@ mod bundled_ui_tests {
             std::fs::write(&engine_path, b"#!/bin/sh\necho 'not-an-engine'\n").unwrap();
             std::fs::set_permissions(&engine_path, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(
-                linux_engine_helper_starts(&helper_root).is_err(),
+                linux_engine_helper_starts(&helper_root, "0.3.23").is_err(),
                 "helper printing unexpected --version output must be rejected"
             );
 
+            std::fs::write(
+                &engine_path,
+                b"#!/bin/sh\necho 'zeron-engine 0.3.23'\nsleep 30 &\nexit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&engine_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let started = std::time::Instant::now();
+            let timed_out = linux_engine_helper_starts_within(
+                &helper_root,
+                "0.3.23",
+                std::time::Duration::from_millis(250),
+            )
+            .unwrap_err();
+            assert!(
+                timed_out.contains("timed out"),
+                "expected timeout when descendant holds pipe open, got {timed_out:?}"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(3),
+                "probe must not wait past deadline for descendant EOF (elapsed {:?})",
+                started.elapsed()
+            );
+
             let target = root.join("external-engine");
-            std::fs::write(&target, b"#!/bin/sh\necho 'zeron-engine 0.3.24'\n").unwrap();
+            std::fs::write(&target, b"#!/bin/sh\necho 'zeron-engine 0.3.23'\n").unwrap();
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
             std::fs::remove_file(&engine_path).unwrap();
             std::os::unix::fs::symlink(&target, &engine_path).unwrap();
             assert!(!linux_engine_helper_valid(&helper_root), "symlinked zeron-engine must be rejected");
-            assert!(linux_engine_helper_starts(&helper_root).is_err());
+            assert!(linux_engine_helper_starts(&helper_root, "0.3.23").is_err());
         }
 
         let _ = std::fs::remove_dir_all(&root);

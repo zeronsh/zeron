@@ -240,12 +240,14 @@ esac
 GEN_ROOT=""
 CUR_TMP=""
 BIN_TMP=""
+ENG_OUT=""
 PUBLISHING=0
 PUBLISHED=0
 cleanup() {
   trap '' INT TERM HUP
   [ -n "$CUR_TMP" ] && rm -f "$CUR_TMP" || true
   [ -n "$BIN_TMP" ] && rm -f "$BIN_TMP" || true
+  [ -n "$ENG_OUT" ] && rm -f "$ENG_OUT" || true
   if [ "$PUBLISHED" -eq 0 ] && [ -n "$GEN_ROOT" ]; then
     local cur_now="" cur_now_real="" gen_now="$GEN_ROOT/$DIR_NAME" gen_now_real=""
     [ -L "$APP_ROOT/current" ] && cur_now="$(readlink "$APP_ROOT/current" 2>/dev/null || true)"
@@ -286,13 +288,13 @@ dir_in_use() {
 
 verify_staged_release() {
   local target="$1"
-  if ! "$target/zeron" --version >/dev/null; then
+  if ! "$target/zeron" --version </dev/null >/dev/null; then
     echo "Zeron could not start; see the loader error above. Install the missing runtime libraries (including ALSA, libasound.so.2), then retry." >&2
     return 1
   fi
   if [ -f "$target/package-manifest.json" ] || [ -f "$target/zgx-package" ] \
     || LC_ALL=C grep -aq -- "--verify-package" "$target/zeron" 2>/dev/null; then
-    if ! "$target/zeron" --verify-package >/dev/null; then
+    if ! "$target/zeron" --verify-package </dev/null >/dev/null; then
       echo "Zeron install: the staged desktop package is incomplete or damaged; existing installation was not modified." >&2
       return 1
     fi
@@ -304,6 +306,41 @@ verify_staged_release() {
       echo "Zeron install: the staged desktop package is incomplete or damaged; existing installation was not modified." >&2
       return 1
     fi
+    local eng_ver eng_num
+    ENG_OUT="$(mktemp)"
+    if command -v timeout >/dev/null 2>&1; then
+      timeout -s KILL 10 "$target/zeron-engine" --version </dev/null >"$ENG_OUT" || {
+        rm -f "$ENG_OUT"
+        ENG_OUT=""
+        echo "Zeron install: the staged desktop engine helper could not start; existing installation was not modified." >&2
+        return 1
+      }
+    else
+      "$target/zeron-engine" --version </dev/null >"$ENG_OUT" || {
+        rm -f "$ENG_OUT"
+        ENG_OUT=""
+        echo "Zeron install: the staged desktop engine helper could not start; existing installation was not modified." >&2
+        return 1
+      }
+    fi
+    eng_ver="$(head -n 2 "$ENG_OUT" 2>/dev/null || true)"
+    rm -f "$ENG_OUT"
+    ENG_OUT=""
+    eng_num="${eng_ver#zeron-engine }"
+    case "$eng_ver" in
+      "zeron-engine "[0-9]*)
+        case "$eng_num" in
+          *[!A-Za-z0-9._+-]*)
+            echo "Zeron install: the staged desktop engine helper reported an invalid version; existing installation was not modified." >&2
+            return 1
+            ;;
+        esac
+        ;;
+      *)
+        echo "Zeron install: the staged desktop engine helper reported an invalid version; existing installation was not modified." >&2
+        return 1
+        ;;
+    esac
   fi
   return 0
 }

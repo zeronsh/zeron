@@ -33,10 +33,7 @@ case "$ver" in
     exit 1
     ;;
 esac
-case "$ver" in
-  *-beta.*) dir_name="beta-$ver" ;;
-  *) dir_name="$ver" ;;
-esac
+dir_name="$ver"
 file="zeron-$ver-$plat-$arch.tar.gz"
 data_root="$HOME/.zeron"
 app_root="$data_root/app"
@@ -46,6 +43,7 @@ tmp=""
 gen_root=""
 cur_tmp=""
 bin_tmp=""
+eng_out=""
 publishing=0
 published=0
 cleanup() {
@@ -53,6 +51,7 @@ cleanup() {
   [ -n "$tmp" ] && rm -rf "$tmp" || true
   [ -n "$cur_tmp" ] && rm -f "$cur_tmp" || true
   [ -n "$bin_tmp" ] && rm -f "$bin_tmp" || true
+  [ -n "$eng_out" ] && rm -f "$eng_out" || true
   if [ "$published" -eq 0 ] && [ -n "$gen_root" ]; then
     cur_now=""
     cur_now_real=""
@@ -96,14 +95,14 @@ dir_in_use() {
 
 verify_staged_release() {
   v_target="$1"
-  if ! "$v_target/zeron" --version >/dev/null; then
+  if ! "$v_target/zeron" --version </dev/null >/dev/null; then
     echo "zeron install: the downloaded executable could not start; see the loader error above." >&2
     echo "Install the missing runtime libraries (including ALSA, libasound.so.2), then rerun this installer." >&2
     return 1
   fi
   if [ -f "$v_target/package-manifest.json" ] || [ -f "$v_target/zgx-package" ] \
     || LC_ALL=C grep -aq -- "--verify-package" "$v_target/zeron" 2>/dev/null; then
-    if ! "$v_target/zeron" --verify-package >/dev/null; then
+    if ! "$v_target/zeron" --verify-package </dev/null >/dev/null; then
       echo "zeron install: the staged desktop package is incomplete or damaged; existing installation was not modified." >&2
       return 1
     fi
@@ -115,6 +114,40 @@ verify_staged_release() {
       echo "zeron install: the staged desktop package is incomplete or damaged; existing installation was not modified." >&2
       return 1
     fi
+    eng_out="$(mktemp)"
+    if command -v timeout >/dev/null 2>&1; then
+      timeout -s KILL 10 "$v_target/zeron-engine" --version </dev/null >"$eng_out" || {
+        rm -f "$eng_out"
+        eng_out=""
+        echo "zeron install: the staged desktop engine helper could not start; existing installation was not modified." >&2
+        return 1
+      }
+    else
+      "$v_target/zeron-engine" --version </dev/null >"$eng_out" || {
+        rm -f "$eng_out"
+        eng_out=""
+        echo "zeron install: the staged desktop engine helper could not start; existing installation was not modified." >&2
+        return 1
+      }
+    fi
+    v_eng_ver="$(head -n 2 "$eng_out" 2>/dev/null || true)"
+    rm -f "$eng_out"
+    eng_out=""
+    v_eng_num="${v_eng_ver#zeron-engine }"
+    case "$v_eng_ver" in
+      "zeron-engine "[0-9]*)
+        case "$v_eng_num" in
+          *[!A-Za-z0-9._+-]*)
+            echo "zeron install: the staged desktop engine helper reported an invalid version; existing installation was not modified." >&2
+            return 1
+            ;;
+        esac
+        ;;
+      *)
+        echo "zeron install: the staged desktop engine helper reported an invalid version; existing installation was not modified." >&2
+        return 1
+        ;;
+    esac
   fi
   return 0
 }

@@ -7,6 +7,7 @@ trap 'rm -rf "$WORK"' EXIT
 VERSION=9.9.9
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
+ENGINE_VERSION=9.9.8
 PKG="zeron-$VERSION-linux-x86_64"
 mkdir -p "$WORK/site/releases" "$WORK/pkg/$PKG/ui/ds" "$WORK/shim"
 cat >"$WORK/pkg/$PKG/zeron" <<'SHIM'
@@ -22,22 +23,25 @@ case "${1:-}" in
       && [ -x "$dir/zeron-engine" ] \
       && [ -s "$dir/zeron-engine" ] \
       || { echo "missing packaged desktop file or engine helper" >&2; exit 1; }
+    want_eng="$(sed -n 's/.*"engine_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/package-manifest.json")"
+    [ -n "$want_eng" ] || { echo "missing engine_version in package-manifest.json" >&2; exit 1; }
     eng_ver="$("$dir/zeron-engine" --version)" || exit 1
-    case "$eng_ver" in
-      "zeron-engine "*) exit 0 ;;
-      *) echo "unexpected zeron-engine --version output: $eng_ver" >&2; exit 1 ;;
-    esac
+    [ "$eng_ver" = "zeron-engine $want_eng" ] || {
+      echo "mismatched zeron-engine --version output: got '$eng_ver', expected 'zeron-engine $want_eng'" >&2
+      exit 1
+    }
+    exit 0
     ;;
   *) exit 0 ;;
 esac
 SHIM
 chmod 755 "$WORK/pkg/$PKG/zeron"
-printf '#!/bin/sh\necho "zeron-engine 9.9.9"\n' >"$WORK/pkg/$PKG/zeron-engine"
+printf '#!/bin/sh\necho "zeron-engine %s"\n' "$ENGINE_VERSION" >"$WORK/pkg/$PKG/zeron-engine"
 chmod 755 "$WORK/pkg/$PKG/zeron-engine"
 cp "$ROOT/dist/zeron.desktop" "$WORK/pkg/$PKG/zeron.desktop"
 printf 'not-really-a-png' >"$WORK/pkg/$PKG/zeron.png"
 printf 'return "ok"\n' >"$WORK/pkg/$PKG/ui/ds/transcript.luau"
-printf '{"version":"%s","os":"linux","ui":["ds/transcript.luau"]}\n' "$VERSION" >"$WORK/pkg/$PKG/package-manifest.json"
+printf '{"version":"%s","engine_version":"%s","os":"linux","ui":["ds/transcript.luau"]}\n' "$VERSION" "$ENGINE_VERSION" >"$WORK/pkg/$PKG/package-manifest.json"
 echo "$VERSION" >"$WORK/site/releases/latest.txt"
 tar -czf "$WORK/site/releases/$PKG.tar.gz" -C "$WORK/pkg" "$PKG"
 printf '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; *) exec /usr/bin/uname "$@" ;; esac\n' >"$WORK/shim/uname"
@@ -73,6 +77,14 @@ chmod 755 "$WORK/broken-engine-pkg/$PKG/zeron-engine"
 echo "$VERSION" >"$WORK/broken-engine-site/releases/latest.txt"
 tar -czf "$WORK/broken-engine-site/releases/$PKG.tar.gz" -C "$WORK/broken-engine-pkg" "$PKG"
 
+# Desktop package whose zeron-engine starts cleanly but reports a mismatched engine version.
+mkdir -p "$WORK/mismatch-engine-site/releases" "$WORK/mismatch-engine-pkg"
+cp -R "$WORK/pkg/$PKG" "$WORK/mismatch-engine-pkg/$PKG"
+printf '#!/bin/sh\necho "zeron-engine 9.9.7"\n' >"$WORK/mismatch-engine-pkg/$PKG/zeron-engine"
+chmod 755 "$WORK/mismatch-engine-pkg/$PKG/zeron-engine"
+echo "$VERSION" >"$WORK/mismatch-engine-site/releases/latest.txt"
+tar -czf "$WORK/mismatch-engine-site/releases/$PKG.tar.gz" -C "$WORK/mismatch-engine-pkg" "$PKG"
+
 # Pre-PR legacy desktop archive: ships ui/intro.luau, plugins-builtin/, and zeron-engine,
 # WITHOUT package-manifest.json, zgx-package, or verifier flag support.
 mkdir -p "$WORK/prepr-site/releases" "$WORK/prepr-pkg/$PKG/ui" "$WORK/prepr-pkg/$PKG/plugins-builtin/sample"
@@ -100,6 +112,18 @@ cp -R "$WORK/prepr-pkg/$PKG" "$WORK/prepr-bad-pkg/$PKG"
 rm -f "$WORK/prepr-bad-pkg/$PKG/zeron-engine"
 echo "$VERSION" >"$WORK/prepr-bad-site/releases/latest.txt"
 tar -czf "$WORK/prepr-bad-site/releases/$PKG.tar.gz" -C "$WORK/prepr-bad-pkg" "$PKG"
+
+# Pre-PR legacy desktop archive whose zeron-engine exists & is executable but fails to start.
+mkdir -p "$WORK/prepr-broken-eng-site/releases" "$WORK/prepr-broken-eng-pkg"
+cp -R "$WORK/prepr-pkg/$PKG" "$WORK/prepr-broken-eng-pkg/$PKG"
+cat >"$WORK/prepr-broken-eng-pkg/$PKG/zeron-engine" <<'SHIM'
+#!/bin/sh
+echo "zeron-engine: error while loading shared libraries: liblegacy.so.1: cannot open shared object file" >&2
+exit 127
+SHIM
+chmod 755 "$WORK/prepr-broken-eng-pkg/$PKG/zeron-engine"
+echo "$VERSION" >"$WORK/prepr-broken-eng-site/releases/latest.txt"
+tar -czf "$WORK/prepr-broken-eng-site/releases/$PKG.tar.gz" -C "$WORK/prepr-broken-eng-pkg" "$PKG"
 
 # Legacy CLI-only package: no desktop markers, rejects unknown flags.
 mkdir -p "$WORK/legacy-site/releases" "$WORK/legacy-pkg/$PKG"
@@ -286,6 +310,21 @@ for installer in curl tarball; do
     || fail "$installer: package with unstartable zeron-engine altered current symlink"
   check_clean_app_root "$home" "$installer-after-broken-engine"
 
+  # 2b3. Staged desktop package whose zeron-engine starts cleanly but reports a mismatched
+  #      engine version (different from package-manifest.json) must be rejected.
+  if [ "$installer" = "curl" ]; then
+    if run_curl_from "$WORK/mismatch-engine-site" "$home" >"$WORK/mismatch-engine.log" 2>&1; then
+      fail "$installer: staged desktop package with mismatched zeron-engine version unexpectedly succeeded"
+    fi
+  else
+    if run_tarball_from "$WORK/mismatch-engine-pkg/$PKG" "$home" >"$WORK/mismatch-engine.log" 2>&1; then
+      fail "$installer: staged desktop package with mismatched zeron-engine version unexpectedly succeeded"
+    fi
+  fi
+  [ "$(readlink "$home/.zeron/app/current")" = "$healthy_target" ] \
+    || fail "$installer: package with mismatched zeron-engine altered current symlink"
+  check_clean_app_root "$home" "$installer-after-mismatch-engine"
+
   # 2c. Running desktop/engine process in previous generation preserves that generation's
   #     files during a same-version reinstall, then cleans up once the process exits.
   SLEEP_BIN="$(command -v sleep)"
@@ -440,6 +479,17 @@ for installer in curl tarball; do
   fi
   [ "$(readlink "$home_prepr/.zeron/app/current")" = "$prepr_target" ] \
     || fail "$installer: damaged pre-PR desktop archive altered current symlink"
+  if [ "$installer" = "curl" ]; then
+    if run_curl_from "$WORK/prepr-broken-eng-site" "$home_prepr" >"$WORK/prepr-broken.log" 2>&1; then
+      fail "$installer: pre-PR desktop archive with unstartable zeron-engine unexpectedly succeeded"
+    fi
+  else
+    if run_tarball_from "$WORK/prepr-broken-eng-pkg/$PKG" "$home_prepr" >"$WORK/prepr-broken.log" 2>&1; then
+      fail "$installer: pre-PR desktop archive with unstartable zeron-engine unexpectedly succeeded"
+    fi
+  fi
+  [ "$(readlink "$home_prepr/.zeron/app/current")" = "$prepr_target" ] \
+    || fail "$installer: pre-PR desktop archive with unstartable zeron-engine altered current symlink"
   check_clean_app_root "$home_prepr" "$installer-prepr-after-bad"
 
   # 6c. Missing flock fails cleanly before modifying an existing installation.
