@@ -1,7 +1,7 @@
 import { authenticate } from "./auth";
 import { chatRoute } from "./chat-route";
 import { dialDeviceRoom } from "./device-link";
-import { deviceParam, forward } from "./forward";
+import { deviceParam, forward, isRegistryRowsSafeToRetry } from "./forward";
 import { handleAuthRoute } from "./auth-routes";
 import { handlePublicCardRoute, handleUsernameRoute } from "./card-routes";
 import { publicCardGate } from "./card-gate";
@@ -38,7 +38,7 @@ import { handleUserDirectoryRoute, UserDirectory } from "./user-directory";
 import { handleAdminDashboard, isAdminHost } from "./admin-ui";
 import { handlePublicPagesHost, isPublicPagesHost } from "./public-pages";
 import { PrReviewer } from "./pr-reviewer-do";
-import { captureWorkerError, handleErrorIngest, runErrorRetentionCron } from "./errors";
+import { captureWorkerError, handleErrorIngest, runErrorRetentionCron, withEdgeFetchErrorHandling } from "./errors";
 import installSh from "./install.sh";
 
 export { SessionRoom, DeviceRoom, RegistryRoom, ChatRoom, PreviewRoom, CloudAccount, CloudIndex, UserDirectory, PrReviewer };
@@ -92,7 +92,7 @@ const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url
     const errorIngest = await handleErrorIngest(request, env, url);
     if (errorIngest) return errorIngest;
 
-    const authRouted = await handleAuthRoute(request, env, url);
+    const authRouted = await handleAuthRoute(request, env, url, ctx);
     if (authRouted) return authRouted;
 
     const adminRouted = await handleAdminRoute(request, env, url);
@@ -226,7 +226,12 @@ const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url
         return forward(env.REGISTRY_ROOMS, room, request, auth, "/stats", "");
       }
       if (parts[2] === "rows" && request.method === "GET") {
-        return forward(env.REGISTRY_ROOMS, room, request, auth, "/rows", url.search);
+        // `beat=1` mutates device presence and runner polls increment persisted
+        // full-view recovery attempts inside RegistryRoom, so neither may retry
+        // automatically or advertise client-side replay on a lost response.
+        return forward(env.REGISTRY_ROOMS, room, request, auth, "/rows", url.search, undefined, undefined, undefined, {
+          safeToRetry: isRegistryRowsSafeToRetry(url, auth)
+        });
       }
       if (parts[2] === "push" && request.method === "POST") {
         return forward(env.REGISTRY_ROOMS, room, request, auth, "/push", url.search);
@@ -287,20 +292,7 @@ const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    try {
-      return await routeFetch(request, env, ctx, url);
-    } catch (err) {
-      console.error("edge: unhandled fetch exception", request.method, url.pathname, String(err));
-      ctx.waitUntil(
-        captureWorkerError(env, err, {
-          handler: "fetch",
-          method: request.method,
-          path: url.pathname,
-          host: url.hostname
-        })
-      );
-      return json({ error: "internal_error" }, 500);
-    }
+    return withEdgeFetchErrorHandling(request, env, ctx, url, () => routeFetch(request, env, ctx, url));
   },
 
   scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): void {

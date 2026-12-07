@@ -330,6 +330,7 @@ end)
 
 boundary.on_fail(function(module: string, why: string): Node?
 	local ours = string.find(why, "/.loaded/", 1, true) ~= nil
+		or string.find(why, "\\.loaded\\", 1, true) ~= nil
 	for _, replaced in state.now:peek().replaced or {} do
 		local stem = string.gsub(replaced, "^@app/", "")
 		if replaced == module or string.find(why, stem .. ".luau:", 1, true) or string.find(why, stem .. "/init.luau:", 1, true) then

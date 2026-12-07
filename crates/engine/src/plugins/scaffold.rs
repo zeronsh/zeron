@@ -53,6 +53,9 @@ pub fn manifest(
     })
 }
 
+/// Write the folder's files (not yet signed) strictly relative to an
+/// already-existing real parent directory handle, never following a symlink or
+/// junction at the parent or recreating a missing `<data>/plugins/` root.
 pub fn write(
     dir: &Path,
     id: &str,
@@ -60,25 +63,85 @@ pub fn write(
     description: &str,
     permissions: &[String],
 ) -> Result<(), String> {
-    if dir.exists() {
-        return Err(format!("There's already a plugin called {id}"));
+    let Some(parent) = dir.parent() else {
+        return Err(
+            "Your plugins folder is temporarily unavailable; try again once it's back".into(),
+        );
+    };
+    let child = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(id);
+    let init = init_luau(id, name);
+    let en = super::signing::pretty(&english(name));
+    let manifest_bytes =
+        super::signing::pretty(&manifest(id, name, description, permissions));
+    let files: Vec<(&str, &[u8])> = vec![
+        ("init.luau", init.as_bytes()),
+        ("zeron.luau", SDK.as_bytes()),
+        ("locales/en.json", &en),
+        (MANIFEST_FILE, &manifest_bytes),
+    ];
+    map_tree_err(
+        super::snapshot::create_dir_tree_nofollow(parent, child, &files),
+        id,
+    )
+}
+
+/// Stage a new plugin's scaffold files (including its README and signed
+/// `zeron-plugin.json`) inside a private `.new-<id>-<uuid>` directory strictly
+/// relative to a verified nofollow handle on `plugins_dir`, without publishing
+/// `<plugins>/<id>` yet. Callers commit `.state.json` (with rollback journal)
+/// and then call [`super::snapshot::StagedDirTree::publish`].
+pub fn stage_signed_in_root(
+    plugins_dir: &Path,
+    id: &str,
+    name: &str,
+    description: &str,
+    permissions: &[String],
+    readme: &str,
+    key: &super::signing::SigningKey,
+) -> Result<(Vec<u8>, super::snapshot::StagedDirTree), String> {
+    let init = init_luau(id, name);
+    let en = super::signing::pretty(&english(name));
+    let mut hashes = super::signing::FileHashes::new();
+    hashes.insert("init.luau".to_string(), super::signing::sha256_hex(init.as_bytes()));
+    hashes.insert("zeron.luau".to_string(), super::signing::sha256_hex(SDK.as_bytes()));
+    hashes.insert("locales/en.json".to_string(), super::signing::sha256_hex(&en));
+    hashes.insert(
+        super::guides::README.to_string(),
+        super::signing::sha256_hex(readme.as_bytes()),
+    );
+    let raw_manifest = manifest(id, name, description, permissions);
+    let signed_bytes = super::signing::pretty(&key.sign_manifest(&raw_manifest, &hashes));
+    let files: Vec<(&str, &[u8])> = vec![
+        ("init.luau", init.as_bytes()),
+        ("zeron.luau", SDK.as_bytes()),
+        ("locales/en.json", &en),
+        (super::guides::README, readme.as_bytes()),
+        (MANIFEST_FILE, &signed_bytes),
+    ];
+    let staged = map_tree_err(
+        super::snapshot::stage_dir_tree_nofollow(plugins_dir, id, &files),
+        id,
+    )?;
+    Ok((signed_bytes, staged))
+}
+
+fn map_tree_err<T>(
+    res: Result<T, super::snapshot::CreateDirTreeError>,
+    id: &str,
+) -> Result<T, String> {
+    match res {
+        Ok(val) => Ok(val),
+        Err(super::snapshot::CreateDirTreeError::AlreadyExists) => {
+            Err(format!("There's already a plugin called {id}"))
+        }
+        Err(super::snapshot::CreateDirTreeError::RootUnavailable) => Err(
+            "Your plugins folder is temporarily unavailable; try again once it's back".into(),
+        ),
+        Err(super::snapshot::CreateDirTreeError::Failed(_)) => {
+            Err(format!("Couldn't make the folder for {id}"))
+        }
     }
-    let result = (|| -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        std::fs::write(dir.join("init.luau"), init_luau(id, name))?;
-        std::fs::write(dir.join("zeron.luau"), SDK)?;
-        std::fs::create_dir_all(dir.join("locales"))?;
-        std::fs::write(
-            dir.join("locales").join("en.json"),
-            super::signing::pretty(&english(name)),
-        )?;
-        std::fs::write(
-            dir.join(MANIFEST_FILE),
-            super::signing::pretty(&manifest(id, name, description, permissions)),
-        )
-    })();
-    result.map_err(|_| {
-        let _ = std::fs::remove_dir_all(dir);
-        format!("Couldn't make the folder for {id}")
-    })
 }

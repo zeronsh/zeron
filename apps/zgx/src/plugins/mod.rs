@@ -84,6 +84,9 @@ impl Item {
     pub fn hash(&self) -> &str {
         self.str("hash")
     }
+    pub fn builtin(&self) -> bool {
+        self.json["builtin"].as_bool().unwrap_or(false)
+    }
     fn list(&self, at: &Json) -> Vec<String> {
         at.as_array()
             .into_iter()
@@ -184,6 +187,13 @@ pub struct Bridge {
     fallbacks: RefCell<HashMap<String, usize>>,
     templates_page: Shared,
     failed_plugins: RefCell<recovery::Failures>,
+    list_version: RefCell<Option<(String, u64)>>,
+    connection_gen: Cell<u64>,
+    plugins_watch_gen: Cell<u64>,
+    builtin_registered: Cell<bool>,
+    saw_explicit_builtin_readiness: Cell<bool>,
+    user_root_confirmed: Cell<bool>,
+    reconcile_state: RefCell<ReconcileState>,
     ui: zgx::widgets::WeakUi,
     looks: looks::Cache,
     records: RefCell<HashMap<String, Shared>>,
@@ -201,6 +211,7 @@ pub struct Bridge {
     costs: RefCell<HashMap<String, Json>>,
     rewatch: RefCell<Option<zgx::task::LatestSender<()>>>,
     tasks: TaskSpawner,
+    plugins_watch: RefCell<Option<crate::engine::rpc::SetUpWatch>>,
     watches: RefCell<Vec<crate::engine::rpc::SetUpWatch>>,
     pub(crate) consent: RefCell<Option<consent::Consent>>,
     reviewed: Cell<bool>,
@@ -253,19 +264,103 @@ fn preload(b: &Rc<Bridge>) {
     }
 }
 
+fn accept_plugins_watch_generation(
+    active_gen: u64,
+    callback_gen: u64,
+    mark_builtin_registered: bool,
+    builtin_registered: &Cell<bool>,
+) -> bool {
+    if active_gen != callback_gen {
+        return false;
+    }
+    if mark_builtin_registered {
+        builtin_registered.set(true);
+    }
+    true
+}
+
+fn start_plugins_watch(b: &Rc<Bridge>, rpc: &Rpc, mark_builtin_registered: bool) {
+    let watch_gen = b.plugins_watch_gen.get().wrapping_add(1);
+    b.plugins_watch_gen.set(watch_gen);
+    let me = Rc::downgrade(b);
+    let wait_me = Rc::downgrade(b);
+    let watch = rpc.watch_set_up(
+        "WatchPlugins",
+        json!({}),
+        move |item| {
+            if let Some(b) = me.upgrade() {
+                if !accept_plugins_watch_generation(
+                    b.plugins_watch_gen.get(),
+                    watch_gen,
+                    mark_builtin_registered,
+                    &b.builtin_registered,
+                ) {
+                    return;
+                }
+                b.heard(&item);
+            }
+        },
+        move |again| {
+            if let Some(b) = wait_me.upgrade() {
+                b.wait_for_setup(again);
+            }
+        },
+    );
+    *b.plugins_watch.borrow_mut() = Some(watch);
+}
+
 fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
+    let next_gen = b.connection_gen.get().wrapping_add(1);
+    b.connection_gen.set(next_gen);
+    b.user_root_confirmed.set(false);
+    b.saw_explicit_builtin_readiness.set(false);
+    if withhold_unconfirmed_user_items(&mut b.items.borrow_mut()) {
+        b.apply();
+    }
     let builtin = builtin_dir();
     if builtin.is_dir() {
+        b.builtin_registered.set(false);
+        let dev = crate::is_dev_builtin_root();
+        let me = Rc::downgrade(b);
+        let rpc_for_builtin = rpc.clone();
         b.tasks.spawn(async move {
             let asked = crate::auth::after_setup(|| {
                 let builtin = builtin.clone();
-                async move { call("SetBuiltinPlugins", json!({ "dir": builtin })).await }
+                let params = if dev {
+                    json!({ "dir": builtin, "dev": true })
+                } else {
+                    json!({ "dir": builtin })
+                };
+                async move { call("SetBuiltinPlugins", params).await }
             });
-            if let Err(error) = asked.await {
-                eprintln!("zeron-zgx: Zeron's own plugins weren't loaded: {error}");
+            match asked.await {
+                Ok(reply) => {
+                    if let Some(b) = me.upgrade()
+                        && b.connection_gen.get() == next_gen
+                    {
+                        if reply["roots"]["builtin"].as_bool().is_some()
+                            || b.saw_explicit_builtin_readiness.get()
+                        {
+                            b.saw_explicit_builtin_readiness.set(true);
+                            b.builtin_registered.set(true);
+                        } else {
+                            // Legacy engines omit `roots.builtin` and frame revisions:
+                            // replace the pre-registration watch and retire its
+                            // generation so a delayed pre-registration frame can never
+                            // erase built-ins after registration succeeds.
+                            start_plugins_watch(&b, &rpc_for_builtin, true);
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("zeron-zgx: Zeron's own plugins weren't loaded: {error}");
+                }
             }
         });
+    } else {
+        b.builtin_registered.set(true);
     }
+    start_plugins_watch(b, rpc, false);
     let wait = |b: &Rc<Bridge>| {
         let me = Rc::downgrade(b);
         move |again: crate::engine::rpc::Again| {
@@ -275,17 +370,6 @@ fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
         }
     };
     let mut watches = Vec::new();
-    let me = Rc::downgrade(b);
-    watches.push(rpc.watch_set_up(
-        "WatchPlugins",
-        json!({}),
-        move |item| {
-            if let Some(b) = me.upgrade() {
-                b.heard(&item);
-            }
-        },
-        wait(b),
-    ));
     let me = Rc::downgrade(b);
     watches.push(rpc.watch_set_up(
         "ServePluginTools",
@@ -312,15 +396,513 @@ fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
     remote::load(b);
 }
 
-fn gone(before: &[Item], now: &[Item]) -> Vec<(String, Item)> {
-    let origin = |i: &Item| (i.json["source"]["kind"].clone(), i.json["source"]["url"].clone(), i.json["source"]["path"].clone());
-    before
-        .iter()
-        .filter(|old| !now.iter().any(|new| new.id() == old.id() && origin(new) == origin(old)))
-        .map(|old| (old.id().to_string(), old.clone()))
+type Origin = (bool, Json, Json, Json);
+
+#[derive(Clone, Debug, PartialEq)]
+struct KnownOrigin {
+    origin: Origin,
+    user_root: Option<String>,
+    sidebar_filter: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ReconcileState {
+    known_origins: HashMap<String, KnownOrigin>,
+    confirmed_user_root: Option<String>,
+}
+
+fn normalize_root_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    let normalized = trimmed
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let normalized = {
+        let stripped = trimmed.trim_end_matches('/');
+        if stripped.is_empty() {
+            "/".to_owned()
+        } else {
+            stripped.to_owned()
+        }
+    };
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+fn item_user_root(i: &Item) -> Option<String> {
+    if i.builtin() {
+        return None;
+    }
+    let dir = i.json["dir"].as_str()?;
+    Path::new(dir)
+        .parent()
+        .and_then(|p| p.to_str())
+        .and_then(normalize_root_key)
+}
+
+fn item_origin(i: &Item) -> Origin {
+    (
+        i.builtin(),
+        i.json["source"]["kind"].clone(),
+        i.json["source"]["url"].clone(),
+        i.json["source"]["path"].clone(),
+    )
+}
+
+fn item_confirmed_origin(i: &Item) -> Option<Origin> {
+    if i.builtin() {
+        return Some(item_origin(i));
+    }
+    (!i.json["source_indeterminate"].as_bool().unwrap_or(false)).then(|| item_origin(i))
+}
+
+fn item_known_origin(i: &Item) -> Option<Origin> {
+    if i.builtin() {
+        return Some(item_origin(i));
+    }
+    let source_unknown =
+        i.json["source_indeterminate"].as_bool().unwrap_or(false) && i.json["source"].is_null();
+    (!source_unknown).then(|| item_origin(i))
+}
+
+fn item_changes_sidebar(item: &Item) -> bool {
+    grants::capabilities(item.id(), &item.permissions(), &item.change(), &[])
+        .contains(&Capability::Named("zeron.sidebar.filter".into()))
+}
+
+/// The authoritative plugins in `before` gone from `now`: removed, or there
+/// again from somewhere else (another origin, another user plugin root, or
+/// built-in vs user) under the same id. Shadowed user rows squatting a
+/// built-in's id are ignored so removing a squatting user folder never erases
+/// the active built-in's state.
+fn gone_with_origins(
+    before: &[Item],
+    now: &[Item],
+    state: &ReconcileState,
+    user_ready: bool,
+    incoming_user_root: Option<&str>,
+) -> Vec<(String, Item)> {
+    let before_auth = authoritative_items(before);
+    let now_auth = authoritative_items(now);
+    before_auth
+        .into_iter()
+        .filter(|old| {
+            !now_auth.iter().any(|new| {
+                if new.id() != old.id() || new.builtin() != old.builtin() {
+                    return false;
+                }
+                if old.builtin() {
+                    return true;
+                }
+                if !user_ready {
+                    return true;
+                }
+                let old_root = state
+                    .known_origins
+                    .get(old.id())
+                    .and_then(|k| k.user_root.clone())
+                    .or_else(|| state.confirmed_user_root.clone())
+                    .or_else(|| item_user_root(old));
+                let new_root = incoming_user_root
+                    .map(str::to_owned)
+                    .or_else(|| item_user_root(new));
+                if let (Some(prev_root), Some(curr_root)) = (old_root, new_root)
+                    && prev_root != curr_root
+                {
+                    return false;
+                }
+                let old_origin = state
+                    .known_origins
+                    .get(old.id())
+                    .map(|k| k.origin.clone())
+                    .or_else(|| item_known_origin(old));
+                let new_confirmed = item_confirmed_origin(new);
+                match (old_origin, new_confirmed) {
+                    (Some(prev), Some(curr)) => prev == curr,
+                    _ => true,
+                }
+            })
+        })
+        .map(|old| (old.id().to_string(), old))
         .collect()
 }
 
+#[cfg(test)]
+fn gone(before: &[Item], now: &[Item]) -> Vec<(String, Item)> {
+    gone_with_origins(before, now, &ReconcileState::default(), true, None)
+}
+
+fn frame_is_not_stale(latest: &Option<(String, u64)>, frame: &Json) -> bool {
+    let (Some(inst), Some(rev)) = (frame["instance"].as_str(), frame["revision"].as_u64()) else {
+        return true;
+    };
+    !matches!(latest, Some((cur_inst, cur_rev)) if cur_inst == inst && rev < *cur_rev)
+}
+
+fn accept_frame_version(latest: &mut Option<(String, u64)>, frame: &Json) -> bool {
+    if !frame_is_not_stale(latest, frame) {
+        return false;
+    }
+    if let (Some(inst), Some(rev)) = (frame["instance"].as_str(), frame["revision"].as_u64()) {
+        *latest = Some((inst.to_owned(), rev));
+    }
+    true
+}
+
+fn frame_builtin_ready(frame: &Json, builtin_registered: bool) -> bool {
+    if let Some(explicit) = frame["roots"]["builtin"].as_bool() {
+        return explicit;
+    }
+    builtin_registered
+        || frame["plugins"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["builtin"].as_bool().unwrap_or(false)))
+}
+
+fn withhold_item(item: &mut Item) -> bool {
+    let mut changed = false;
+    if item.status() == "on" {
+        item.json["status"] = json!("off");
+        changed = true;
+    }
+    for key in ["allowed", "permissions", "network_hosts"] {
+        if item.json[key].as_array().is_none_or(|a| !a.is_empty()) {
+            item.json[key] = json!([]);
+            changed = true;
+        }
+    }
+    if let Some(obj) = item.json.as_object_mut()
+        && obj.remove("snapshot").is_some()
+    {
+        changed = true;
+    }
+    changed
+}
+
+fn withhold_unconfirmed_user_items(items: &mut [Item]) -> bool {
+    let mut withheld_any = false;
+    for item in items.iter_mut() {
+        if !item.builtin() && withhold_item(item) {
+            withheld_any = true;
+        }
+    }
+    withheld_any
+}
+
+/// Merge an incoming engine plugin list with `before` while respecting
+/// per-root readiness (`roots.user`, `roots.builtin`, and
+/// `roots.builtin_integrity_failed`).
+///
+/// When a root is transiently unready (e.g. a newly restarted engine pushed its
+/// first `WatchPlugins` frame before `SetBuiltinPlugins` ran, or a root failed
+/// to enumerate), prior items belonging to that unready root are kept in the
+/// merged list and excluded from `gone` so desktop never unloads them or erases
+/// their persisted `ui.persist`/`ui.state` data across restarts.
+///
+/// By contrast, when `builtin_integrity_failed` is true (the packaged built-in
+/// folder failed integrity verification), prior built-ins are NOT kept runnable:
+/// they are downgraded to `status: "broken"` with their `snapshot`,
+/// `permissions`, and `network_hosts` stripped so `apply()` immediately unloads
+/// their VMs and revokes their grants without calling `forget()` (preserving
+/// user settings and continuing to block any squatting user plugin).
+///
+/// Similarly, when `state_unreadable` is true (the engine could not read or
+/// parse `.state.json`), preserved rows for unready roots are withheld (`off`,
+/// no snapshot, empty grants/hosts) so desktop unloads their VMs immediately
+/// without calling `forget()`.
+///
+/// When `require_user_confirmation` is true (after an engine reconnect or
+/// instance change, before the active engine has authoritatively scanned the
+/// user plugins root), omitted prior user-plugin rows are also preserved with
+/// their snapshots and grants withheld so a fresh engine that cannot yet
+/// enumerate the user directory never leaves a previous connection's user
+/// plugin running with stale grants.
+fn reconcile_list(
+    before: &[Item],
+    mut incoming: Vec<Item>,
+    state: &mut ReconcileState,
+    user_plugins_root: Option<&str>,
+    user_ready: bool,
+    builtin_ready: bool,
+    builtin_integrity_failed: bool,
+    state_unreadable: bool,
+    require_user_confirmation: bool,
+) -> (Vec<Item>, Vec<(String, Item, bool)>) {
+    let incoming_user_root = user_plugins_root
+        .and_then(normalize_root_key)
+        .or_else(|| incoming.iter().find_map(item_user_root));
+    for old in authoritative_items(before) {
+        if old.builtin() {
+            continue;
+        }
+        let id = old.id().to_string();
+        let sidebar_filter = item_changes_sidebar(&old);
+        let old_root = item_user_root(&old).or_else(|| state.confirmed_user_root.clone());
+        if let Some(entry) = state.known_origins.get_mut(&id) {
+            entry.sidebar_filter |= sidebar_filter;
+            if entry.user_root.is_none() {
+                entry.user_root = old_root;
+            }
+        } else if let Some(origin) = item_known_origin(&old) {
+            state.known_origins.insert(
+                id,
+                KnownOrigin {
+                    origin,
+                    user_root: old_root,
+                    sidebar_filter,
+                },
+            );
+        }
+    }
+    let root_switched_confirmed = user_ready
+        && matches!(
+            (state.confirmed_user_root.as_deref(), incoming_user_root.as_deref()),
+            (Some(prev), Some(curr)) if prev != curr
+        );
+    let root_differs_unready = !user_ready
+        && matches!(
+            (state.confirmed_user_root.as_deref(), incoming_user_root.as_deref()),
+            (Some(prev), Some(curr)) if prev != curr
+        );
+    for old in before {
+        if old.builtin() {
+            if builtin_integrity_failed {
+                if !incoming.iter().any(|new| new.id() == old.id() && new.builtin()) {
+                    let mut broken = old.clone();
+                    broken.json["status"] = json!("broken");
+                    broken.json["error"] =
+                        json!("Zeron's built-in plugins failed integrity verification");
+                    broken.json["allowed"] = json!([]);
+                    broken.json["permissions"] = json!([]);
+                    broken.json["network_hosts"] = json!([]);
+                    if let Some(obj) = broken.json.as_object_mut() {
+                        obj.remove("snapshot");
+                    }
+                    incoming.push(broken);
+                }
+            } else if !builtin_ready
+                && !incoming.iter().any(|new| new.id() == old.id() && new.builtin())
+            {
+                let mut kept = old.clone();
+                if state_unreadable {
+                    withhold_item(&mut kept);
+                }
+                incoming.push(kept);
+            }
+        } else if let Some(existing) = incoming
+            .iter_mut()
+            .find(|new| new.id() == old.id() && !new.builtin())
+        {
+            let incoming_source_confirmed =
+                !existing.json["source_indeterminate"].as_bool().unwrap_or(false);
+            let old_entry = state.known_origins.get(old.id());
+            let same_root = !root_switched_confirmed
+                && !root_differs_unready
+                && match (
+                    old_entry
+                        .and_then(|k| k.user_root.as_deref())
+                        .or(state.confirmed_user_root.as_deref()),
+                    incoming_user_root.as_deref(),
+                ) {
+                    (Some(prev), Some(curr)) => prev == curr,
+                    _ => true,
+                };
+            let same_origin = same_root
+                && incoming_source_confirmed
+                && old_entry.is_some_and(|prev| prev.origin == item_origin(existing));
+            if existing.json["update_indeterminate"].as_bool().unwrap_or(false)
+                && existing.json["update"].is_null()
+                && !old.json["update"].is_null()
+                && existing.json["hash"] == old.json["hash"]
+                && same_origin
+            {
+                existing.json["update"] = old.json["update"].clone();
+            }
+        } else if !user_ready {
+            let mut kept = old.clone();
+            if state_unreadable || require_user_confirmation {
+                withhold_item(&mut kept);
+            }
+            incoming.push(kept);
+        }
+    }
+    for item in &mut incoming {
+        if !item.builtin() {
+            let unconfirmed_source =
+                item.json["source_indeterminate"].as_bool().unwrap_or(false);
+            let unready_origin_mismatch = !user_ready
+                && item_confirmed_origin(item).is_some_and(|curr| {
+                    state
+                        .known_origins
+                        .get(item.id())
+                        .is_some_and(|prev| prev.origin != curr)
+                });
+            if root_differs_unready
+                || unconfirmed_source
+                || unready_origin_mismatch
+                || (!user_ready && require_user_confirmation)
+            {
+                withhold_item(item);
+            }
+        }
+    }
+    if state_unreadable {
+        for item in &mut incoming {
+            withhold_item(item);
+        }
+    }
+    let builtin_ids: HashSet<String> = incoming
+        .iter()
+        .filter(|i| i.builtin())
+        .map(|i| i.id().to_string())
+        .collect();
+    for item in &mut incoming {
+        if !item.builtin() && builtin_ids.contains(item.id()) {
+            item.json["status"] = json!("broken");
+            if let Some(obj) = item.json.as_object_mut() {
+                obj.remove("snapshot");
+            }
+        }
+    }
+    incoming.sort_by_key(|a| a.name().to_lowercase());
+    let removed: Vec<(String, Item, bool)> = gone_with_origins(
+        before,
+        &incoming,
+        state,
+        user_ready,
+        incoming_user_root.as_deref(),
+    )
+    .into_iter()
+    .map(|(id, old)| {
+        let had_sidebar = state
+            .known_origins
+            .get(&id)
+            .is_some_and(|k| k.sidebar_filter);
+        (id, old, had_sidebar)
+    })
+    .collect();
+    if !user_ready {
+        for (id, old, _) in &removed {
+            if !old.builtin() {
+                state.known_origins.remove(id);
+            }
+        }
+        return (incoming, removed);
+    }
+    let now_auth = authoritative_items(&incoming);
+    let live_user_ids: HashSet<String> = now_auth
+        .iter()
+        .filter(|i| !i.builtin())
+        .map(|i| i.id().to_string())
+        .collect();
+    if root_switched_confirmed {
+        state.known_origins.clear();
+    } else {
+        state.known_origins.retain(|id, _| live_user_ids.contains(id));
+    }
+    if incoming_user_root.is_some() {
+        state.confirmed_user_root = incoming_user_root.clone();
+    }
+    let active_root = incoming_user_root
+        .clone()
+        .or_else(|| state.confirmed_user_root.clone());
+    for item in &now_auth {
+        if item.builtin() {
+            continue;
+        }
+        let id = item.id().to_string();
+        let sidebar_filter = item_changes_sidebar(item);
+        let item_root = incoming_user_root
+            .clone()
+            .or_else(|| item_user_root(item))
+            .or_else(|| active_root.clone());
+        if let Some(confirmed) = item_confirmed_origin(item) {
+            let changed = state.known_origins.get(&id).is_some_and(|prev| {
+                prev.origin != confirmed
+                    || matches!(
+                        (prev.user_root.as_deref(), item_root.as_deref()),
+                        (Some(pr), Some(nr)) if pr != nr
+                    )
+            });
+            if changed {
+                state.known_origins.insert(
+                    id,
+                    KnownOrigin {
+                        origin: confirmed,
+                        user_root: item_root,
+                        sidebar_filter,
+                    },
+                );
+            } else if let Some(entry) = state.known_origins.get_mut(&id) {
+                entry.origin = confirmed;
+                if entry.user_root.is_none() {
+                    entry.user_root = item_root;
+                }
+                entry.sidebar_filter |= sidebar_filter;
+            } else {
+                state.known_origins.insert(
+                    id,
+                    KnownOrigin {
+                        origin: confirmed,
+                        user_root: item_root,
+                        sidebar_filter,
+                    },
+                );
+            }
+        } else if !state.known_origins.contains_key(&id)
+            && let Some(known) = item_known_origin(item)
+        {
+            state.known_origins.insert(
+                id,
+                KnownOrigin {
+                    origin: known,
+                    user_root: item_root,
+                    sidebar_filter,
+                },
+            );
+        }
+    }
+    (incoming, removed)
+}
+
+/// Select the single authoritative item for `id`, preferring a built-in over a
+/// shadowed user row sharing the same ID regardless of display-name ordering.
+fn authoritative_item<'a>(items: &'a [Item], id: &str) -> Option<&'a Item> {
+    items
+        .iter()
+        .find(|i| i.id() == id && i.builtin())
+        .or_else(|| items.iter().find(|i| i.id() == id))
+}
+
+/// Deduplicate `items` by plugin ID with built-in precedence so runtime
+/// policies (`Network`, locales, records, settings, `want`) never pick up a
+/// shadowed user row instead of the active built-in.
+fn authoritative_items(items: &[Item]) -> Vec<Item> {
+    let builtin_ids: HashSet<&str> = items
+        .iter()
+        .filter(|i| i.builtin())
+        .map(Item::id)
+        .collect();
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let id = item.id();
+        if !item.builtin() && builtin_ids.contains(id) {
+            continue;
+        }
+        if seen.insert(id) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+/// The most of a review comment's code that goes with it, as it's sent
+/// (screens/chat/comments `SNIPPET_LINES`, `SNIPPET_BYTES`), and of its note.
 const COMMENT_LINES: usize = 40;
 const COMMENT_BYTES: usize = 4000;
 const COMMENT_NOTE: usize = 4000;
@@ -452,6 +1034,13 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         fallbacks: RefCell::default(),
         templates_page: host.shared("templates", Value::record([("state", Value::from("loading"))])),
         failed_plugins: RefCell::default(),
+        list_version: RefCell::default(),
+        connection_gen: Cell::new(0),
+        plugins_watch_gen: Cell::new(0),
+        builtin_registered: Cell::new(false),
+        saw_explicit_builtin_readiness: Cell::new(false),
+        user_root_confirmed: Cell::new(false),
+        reconcile_state: RefCell::default(),
         ui: cx.ui.downgrade(),
         looks: looks::Cache::default(),
         records: RefCell::default(),
@@ -469,6 +1058,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         costs: RefCell::default(),
         rewatch: RefCell::default(),
         tasks: cx.tasks.clone(),
+        plugins_watch: RefCell::default(),
         watches: RefCell::default(),
         consent: RefCell::default(),
         reviewed: Cell::new(false),
@@ -1085,7 +1675,7 @@ impl Bridge {
     }
 
     pub(crate) fn item(&self, id: &str) -> Option<Item> {
-        self.items.borrow().iter().find(|i| i.id() == id).cloned()
+        authoritative_item(&self.items.borrow(), id).cloned()
     }
 
     pub(crate) fn item_on(&self, device: Option<&str>, id: &str) -> Option<Item> {
@@ -1097,9 +1687,8 @@ impl Bridge {
 
     fn replaced(&self) -> Vec<Value> {
         let loaded = self.loaded.borrow();
-        let mut out: Vec<Value> = self
-            .items
-            .borrow()
+        let active = authoritative_items(&self.items.borrow());
+        let mut out: Vec<Value> = active
             .iter()
             .filter(|i| loaded.iter().any(|p| p.name == i.id()) && i.may("ui.replace"))
             .flat_map(|i| i.json["ui"]["replace"].as_array().cloned().unwrap_or_default())
@@ -1121,13 +1710,40 @@ impl Bridge {
     }
 
     fn heard(&self, frame: &Json) {
-        let mut list: Vec<Item> = frame["plugins"]
+        let prev_instance = self
+            .list_version
+            .borrow()
+            .as_ref()
+            .map(|(inst, _)| inst.clone());
+        if !accept_frame_version(&mut self.list_version.borrow_mut(), frame) {
+            return;
+        }
+        if let (Some(prev), Some(cur)) = (prev_instance.as_deref(), frame["instance"].as_str())
+            && prev != cur
+        {
+            self.user_root_confirmed.set(false);
+        }
+        let incoming: Vec<Item> = frame["plugins"]
             .as_array()
             .into_iter()
             .flatten()
             .map(|json| Item { json: json.clone() })
             .collect();
-        list.sort_by_key(|a| a.name().to_lowercase());
+        let user_ready = frame["roots"]["user"].as_bool().unwrap_or(true);
+        if frame["roots"]["builtin"].as_bool().is_some() {
+            self.saw_explicit_builtin_readiness.set(true);
+        }
+        let builtin_ready = frame_builtin_ready(frame, self.builtin_registered.get());
+        let builtin_integrity_failed = frame["roots"]["builtin_integrity_failed"]
+            .as_bool()
+            .unwrap_or(false);
+        let state_unreadable = frame["roots"]["state_unreadable"]
+            .as_bool()
+            .unwrap_or(false);
+        let require_user_confirmation = !self.user_root_confirmed.get();
+        if user_ready {
+            self.user_root_confirmed.set(true);
+        }
         if let (Some(p), Some(t)) = (frame["dirs"]["plugins"].as_str(), frame["dirs"]["templates"].as_str()) {
             *self.dirs.borrow_mut() = Some((PathBuf::from(p), PathBuf::from(t)));
         }
@@ -1138,10 +1754,27 @@ impl Bridge {
                 host_bar::notice(host_bar::Notice::key(notice["kind"].as_str().unwrap_or(""), notice["device"].as_str(), words));
             }
         }
-        let gone = gone(&self.items.borrow(), &list);
+        // One removed, or put back from elsewhere under the same id, starts
+        // afresh: nothing it left (its queues, what it set, its saved state)
+        // reaches what's installed now. Unready roots (e.g. a restarted engine
+        // before `SetBuiltinPlugins` arrives) preserve their prior entries
+        // until the engine reports them authoritatively; integrity failure
+        // immediately downgrades prior built-ins to broken so their VMs unload.
+        let user_plugins_root = frame["dirs"]["plugins"].as_str();
+        let (list, gone) = reconcile_list(
+            &self.items.borrow(),
+            incoming,
+            &mut self.reconcile_state.borrow_mut(),
+            user_plugins_root,
+            user_ready,
+            builtin_ready,
+            builtin_integrity_failed,
+            state_unreadable,
+            require_user_confirmation,
+        );
         *self.items.borrow_mut() = list;
-        for (id, old) in &gone {
-            self.forget(id, old);
+        for (id, old, had_sidebar_filter) in &gone {
+            self.forget(id, old, *had_sidebar_filter);
         }
         self.state.set("ready");
         if let Some(id) = crate::dev::switch("ZERON_ZGX_REVIEW").and_then(|v| v.into_string().ok())
@@ -1153,14 +1786,16 @@ impl Bridge {
             c.follow(self);
         }
         self.apply();
-        for (id, _) in &gone {
+        // One removed is unloaded now: what its VM held to the last (a
+        // `ui.persist` it set as it went) goes too.
+        for (id, _, _) in &gone {
             if !self.loaded.borrow().iter().any(|p| &p.name == id) {
                 forget_state(&self.host, id);
             }
         }
     }
 
-    fn forget(&self, id: &str, old: &Item) {
+    fn forget(&self, id: &str, old: &Item, had_sidebar_filter: bool) {
         if let Some(calls) = self.calls.borrow_mut().get_mut(id) {
             calls.list.clear();
         }
@@ -1184,8 +1819,7 @@ impl Bridge {
         if let Some(records) = records {
             records.set(Value::record([("profile", Value::record(Vec::<(&str, Value)>::new()))]));
         }
-        let changed_sidebar = grants::capabilities(id, &old.permissions(), &old.change(), &[])
-            .contains(&Capability::Named("zeron.sidebar.filter".into()));
+        let changed_sidebar = had_sidebar_filter || item_changes_sidebar(old);
         if changed_sidebar {
             self.host.shared("sidebar.filter", Value::Nil).set(Value::Nil);
         }
@@ -1193,7 +1827,7 @@ impl Bridge {
     }
 
     fn apply(&self) {
-        let items = self.items.borrow().clone();
+        let items = authoritative_items(&self.items.borrow());
         let want: Vec<Plugin> = items
             .iter()
             .filter(|i| !self.failed_plugins.borrow_mut().holds(i.id(), i.hash()))
@@ -1287,6 +1921,19 @@ impl Bridge {
             return;
         }
         let loaded = self.loaded.borrow().clone();
+        let entry_failures = recovery::missing_entry_failures(error, &loaded);
+        if !entry_failures.is_empty() {
+            let mut failed_any = false;
+            for (id, _) in entry_failures {
+                if self.record_plugin_failed(&id, error) {
+                    failed_any = true;
+                }
+            }
+            if failed_any {
+                self.apply();
+            }
+            return;
+        }
         if let Some(id) = recovery::blame(error, &loaded) {
             self.plugin_failed(&id, error);
             return;
@@ -1304,10 +1951,10 @@ impl Bridge {
         }
     }
 
-    pub(crate) fn plugin_failed(&self, id: &str, error: &str) {
-        let Some(item) = self.item(id) else { return };
+    fn record_plugin_failed(&self, id: &str, error: &str) -> bool {
+        let Some(item) = self.item(id) else { return false };
         if !self.failed_plugins.borrow_mut().fail(id, item.hash(), &recovery::reason(error)) {
-            return;
+            return false;
         }
         eprintln!("zeron-zgx: plugin {id} failed and is withdrawn: {}", recovery::first_line(error));
         let why = self.failed_plugins.borrow().why(id).unwrap_or_default().to_string();
@@ -1316,7 +1963,13 @@ impl Bridge {
             item.name(),
             Value::record([("id", Value::from(id)), ("error", Value::from(why.as_str()))]),
         );
-        self.apply();
+        true
+    }
+
+    pub(crate) fn plugin_failed(&self, id: &str, error: &str) {
+        if self.record_plugin_failed(id, error) {
+            self.apply();
+        }
     }
 
     fn file_failed(&self, rel: &str, error: &str) {
@@ -1687,7 +2340,10 @@ impl Bridge {
             let value = if track { signal.get() } else { signal.with_untracked(Value::clone) };
             value_json(&value)
         };
-        let messages_wanted = self.items.borrow().iter().any(|i| i.status() == "on" && records::reads_messages(&i.permissions()));
+        let messages_wanted = authoritative_items(&self.items.borrow())
+            .iter()
+            .any(|i| i.status() == "on" && records::reads_messages(&i.permissions()));
+        // (No plugin reading them: nothing is made of a whole transcript.)
         let messages = if messages_wanted { read("chat.messages") } else { Json::Null };
         let signal = self.host.shared("sessions", Value::Nil).signal();
         let all = if track { signal.get() } else { signal.with_untracked(Value::clone) };
@@ -1701,7 +2357,7 @@ impl Bridge {
     }
 
     fn publish_records(&self, sources: &records::Sources, list: &Value) {
-        let items = self.items.borrow().clone();
+        let items = authoritative_items(&self.items.borrow());
         let shared: Vec<(Shared, Value)> = items
             .iter()
             .filter(|i| i.status() == "on")
@@ -3181,8 +3837,6 @@ fn reveal(dir: &Path) {
     }
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3316,6 +3970,949 @@ mod tests {
         assert_eq!(slug("My Plugin!"), "my-plugin");
         assert_eq!(slug("  Ping  pong "), "ping-pong");
         assert_eq!(slug("Ünïcode ok"), "n-code-ok");
+    }
+
+    #[test]
+    fn frame_version_and_legacy_builtin_readiness_rules() {
+        let mut ver = None;
+        assert!(accept_frame_version(&mut ver, &json!({ "instance": "eng-1", "revision": 5 })));
+        assert!(!accept_frame_version(&mut ver, &json!({ "instance": "eng-1", "revision": 4 })));
+        assert!(accept_frame_version(&mut ver, &json!({ "instance": "eng-1", "revision": 5 })));
+        assert!(accept_frame_version(&mut ver, &json!({ "instance": "eng-1", "revision": 6 })));
+        assert!(accept_frame_version(&mut ver, &json!({ "instance": "eng-2", "revision": 1 })));
+        assert_eq!(ver, Some(("eng-2".to_string(), 1)));
+
+        let legacy_no_builtins = json!({
+            "plugins": [{ "id": "focus", "name": "Focus", "builtin": false, "status": "on" }]
+        });
+        assert!(
+            !frame_builtin_ready(&legacy_no_builtins, false),
+            "legacy frame omitting roots.builtin and built-in rows must stay unready until SetBuiltinPlugins finishes"
+        );
+        assert!(
+            frame_builtin_ready(&legacy_no_builtins, true),
+            "legacy frame becomes authoritative once SetBuiltinPlugins succeeds"
+        );
+
+        let legacy_with_builtins = json!({
+            "plugins": [
+                { "id": "git", "name": "Git", "builtin": true, "status": "on" },
+                { "id": "focus", "name": "Focus", "builtin": false, "status": "on" }
+            ]
+        });
+        assert!(frame_builtin_ready(&legacy_with_builtins, false));
+
+        let modern_unready = json!({
+            "roots": { "user": true, "builtin": false },
+            "plugins": [{ "id": "git", "name": "Git", "builtin": true, "status": "on" }]
+        });
+        assert!(
+            !frame_builtin_ready(&modern_unready, true),
+            "explicit roots.builtin=false must remain authoritative on newer engines"
+        );
+
+        let modern_ready_empty = json!({
+            "roots": { "user": true, "builtin": true },
+            "plugins": []
+        });
+        assert!(
+            frame_builtin_ready(&modern_ready_empty, false),
+            "explicit roots.builtin=true must remain authoritative on newer engines"
+        );
+
+        let before = vec![
+            item(json!({ "id": "git", "name": "Git", "builtin": true, "status": "on" })),
+            item(json!({ "id": "focus", "name": "Focus", "builtin": false, "status": "on" })),
+        ];
+        let legacy_incoming = vec![item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on"
+        }))];
+        let mut origins = ReconcileState::default();
+        let (kept, gone_before) = reconcile_list(
+            &before,
+            legacy_incoming.clone(),
+            &mut origins,
+            None,
+            true,
+            frame_builtin_ready(&legacy_no_builtins, false),
+            false,
+            false,
+            false,
+        );
+        assert!(gone_before.is_empty(), "legacy pre-registration frame must not forget built-in state");
+        assert!(kept.iter().any(|i| i.id() == "git" && i.builtin()));
+
+        let (after_reg, gone_after) = reconcile_list(
+            &kept,
+            legacy_incoming,
+            &mut origins,
+            None,
+            true,
+            frame_builtin_ready(&legacy_no_builtins, true),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(gone_after.len(), 1);
+        assert_eq!(gone_after[0].0, "git");
+        assert!(!after_reg.iter().any(|i| i.id() == "git"));
+
+        // Retired legacy watch generation callbacks must be ignored once the
+        // post-registration replacement watch starts, and only the replacement
+        // watch's initial frame flips `builtin_registered` to true.
+        let builtin_reg = Cell::new(false);
+        assert!(accept_plugins_watch_generation(1, 1, false, &builtin_reg));
+        assert!(!builtin_reg.get());
+        // Replacement watch bumps active_gen to 2; a delayed gen-1 callback is rejected.
+        assert!(!accept_plugins_watch_generation(2, 1, false, &builtin_reg));
+        assert!(!builtin_reg.get());
+        // Replacement watch's first frame (gen 2) marks built-ins registered.
+        assert!(accept_plugins_watch_generation(2, 2, true, &builtin_reg));
+        assert!(builtin_reg.get());
+
+        // Indeterminate update notice must be discarded when the plugin's
+        // source origin changes even if the installed hash stays identical.
+        let before_src = vec![item(json!({
+            "id": "focus",
+            "name": "Focus",
+            "builtin": false,
+            "status": "on",
+            "hash": "samehash",
+            "source": { "kind": "git", "url": "https://repo-a/focus" },
+            "update": { "version": "2.0.0" }
+        }))];
+        let replaced_same_hash = vec![item(json!({
+            "id": "focus",
+            "name": "Focus",
+            "builtin": false,
+            "status": "on",
+            "hash": "samehash",
+            "source": { "kind": "git", "url": "https://repo-b/focus" },
+            "source_indeterminate": false,
+            "update": null,
+            "update_indeterminate": true
+        }))];
+        let mut diff_origins = ReconcileState::default();
+        let (reconciled_diff, gone_diff) = reconcile_list(
+            &before_src,
+            replaced_same_hash,
+            &mut diff_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(gone_diff.len(), 1);
+        assert!(
+            reconciled_diff[0].json["update"].is_null(),
+            "cached update notice from old source must be discarded when source changes with same hash"
+        );
+
+        let same_src_indeterminate_update = vec![item(json!({
+            "id": "focus",
+            "name": "Focus",
+            "builtin": false,
+            "status": "on",
+            "hash": "samehash",
+            "source": { "kind": "git", "url": "https://repo-a/focus" },
+            "source_indeterminate": false,
+            "update": null,
+            "update_indeterminate": true
+        }))];
+        let mut same_origins = ReconcileState::default();
+        let (reconciled_same, gone_same) = reconcile_list(
+            &before_src,
+            same_src_indeterminate_update,
+            &mut same_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(gone_same.is_empty());
+        assert_eq!(
+            reconciled_same[0].json["update"]["version"],
+            json!("2.0.0"),
+            "cached update notice is still preserved when both hash and source match"
+        );
+    }
+
+    #[test]
+    fn reconcile_list_preserves_unready_roots_across_engine_restart_without_forgetting() {
+        let builtin_git = item(json!({ "id": "git", "name": "Git", "builtin": true, "status": "on" }));
+        let builtin_gh = item(json!({ "id": "github", "name": "GitHub", "builtin": true, "status": "on" }));
+        let user_focus = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "source": { "kind": "git", "url": "https://a/focus" }
+        }));
+        let user_removed = item(json!({
+            "id": "old", "name": "Old", "builtin": false, "status": "on",
+            "source": { "kind": "git", "url": "https://a/old" }
+        }));
+        let before = vec![
+            user_focus.clone(),
+            builtin_git.clone(),
+            builtin_gh.clone(),
+            user_removed.clone(),
+        ];
+
+        // 1. Restarted engine sends initial pre-scan frame (`user: false, builtin: false, plugins: []`)
+        //    with `require_user_confirmation = true`: every plugin is preserved (nothing forgotten),
+        //    built-ins remain intact, while omitted prior user plugins are withheld until the new
+        //    engine confirms them!
+        let mut origins = ReconcileState::default();
+        let (merged0, gone0) = reconcile_list(&before, vec![], &mut origins, None, false, false, false, false, true);
+        assert!(gone0.is_empty(), "pre-scan frame must not forget plugins: {gone0:?}");
+        assert_eq!(merged0.len(), 4);
+        assert_eq!(merged0.iter().find(|i| i.id() == "focus").unwrap().status(), "off");
+        assert_eq!(merged0.iter().find(|i| i.id() == "git").unwrap().status(), "on");
+
+        // 2. Restarted engine finishes user scan BEFORE SetBuiltinPlugins (`user: true, builtin: false`):
+        //    built-ins are preserved (ui.persist/ui.state untouched), while deleted user plugin `old` IS forgotten.
+        let (merged1, gone1) = reconcile_list(&before, vec![user_focus.clone()], &mut origins, None, true, false, false, false, true);
+        let gone1_ids: Vec<&str> = gone1.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(gone1_ids, vec!["old"]);
+        let merged1_ids: Vec<&str> = merged1.iter().map(Item::id).collect();
+        assert_eq!(merged1_ids, vec!["focus", "git", "github"]);
+
+        // 3. Engine recomputes an entry while its root is unready (e.g. revoked user plugin
+        //    downgraded to `pending`): incoming status wins over stale cached item.
+        let focus_revoked = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "pending",
+            "source": { "kind": "git", "url": "https://a/focus" }
+        }));
+        let (merged_revoked, gone_revoked) =
+            reconcile_list(&merged1, vec![focus_revoked], &mut origins, None, false, false, false, false, false);
+        assert!(gone_revoked.is_empty());
+        assert_eq!(
+            merged_revoked.iter().find(|i| i.id() == "focus").unwrap().status(),
+            "pending"
+        );
+
+        // 4. SetBuiltinPlugins completes (`user: true, builtin: true`) and omits `github`:
+        //    now `github` IS forgotten while `git` and `focus` stay.
+        let (merged2, gone2) =
+            reconcile_list(&merged1, vec![user_focus, builtin_git.clone()], &mut origins, None, true, true, false, false, false);
+        let gone2_ids: Vec<&str> = gone2.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(gone2_ids, vec!["github"]);
+        let merged2_ids: Vec<&str> = merged2.iter().map(Item::id).collect();
+        assert_eq!(merged2_ids, vec!["focus", "git"]);
+
+        // 5. Same-ID user plugin + cached built-in across restart: built-in takes precedence
+        //    so `apply()` never passes two runnable plugins under the same name to zgx.
+        let builtin_git_on = item(json!({
+            "id": "git", "name": "Git", "builtin": true, "status": "on",
+            "snapshot": "/builtin/git/aaaa", "entry": "init.luau", "permissions": ["ui.add"]
+        }));
+        let user_git_on = item(json!({
+            "id": "git", "name": "My Git", "builtin": false, "status": "on",
+            "snapshot": "/user/git/bbbb", "entry": "init.luau", "permissions": ["ui.add"],
+            "source": { "kind": "local", "path": "/user/git" }
+        }));
+        let mut dup_origins = ReconcileState::default();
+        let (merged_dup, _) = reconcile_list(
+            &[builtin_git_on.clone()],
+            vec![user_git_on.clone()],
+            &mut dup_origins,
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+        let runnable: Vec<Plugin> = merged_dup.iter().filter_map(Item::plugin).collect();
+        assert_eq!(runnable.len(), 1, "must never produce two runnable plugins for one id: {merged_dup:?}");
+        assert_eq!(runnable[0].entry, PathBuf::from("/builtin/git/aaaa/init.luau"));
+        let shadowed_user = merged_dup.iter().find(|i| !i.builtin()).unwrap();
+        assert_eq!(shadowed_user.status(), "broken");
+        assert!(shadowed_user.json.get("snapshot").is_none());
+
+        // 6. Removing the shadowed user row while the built-in stays active MUST NOT mark `git`
+        //    as `gone` (must never wipe the active built-in's calls/inbox/ui.persist state).
+        let (after_remove_shadow, gone_shadow) = reconcile_list(
+            &merged_dup,
+            vec![builtin_git_on.clone()],
+            &mut dup_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            gone_shadow.is_empty(),
+            "removing a shadowed user folder must NOT forget the active built-in: {gone_shadow:?}"
+        );
+        assert_eq!(after_remove_shadow.len(), 1);
+        assert!(after_remove_shadow[0].builtin());
+
+        // 7. Conversely, if a user plugin was authoritative and is superseded by a built-in with
+        //    the same ID, `gone` MUST report the old user plugin so its state is cleared first.
+        let mut takeover_origins = ReconcileState::default();
+        let (_, gone_takeover) = reconcile_list(
+            &[user_git_on.clone()],
+            vec![builtin_git_on.clone()],
+            &mut takeover_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(gone_takeover.len(), 1);
+        assert_eq!(gone_takeover[0].0, "git");
+        assert!(!gone_takeover[0].1.builtin());
+        assert!(!takeover_origins.known_origins.contains_key("git"));
+
+        // 8. Built-in integrity failure (`builtin_integrity_failed = true`) MUST immediately
+        //    downgrade prior built-ins to broken with snapshot/permissions/hosts stripped (so
+        //    `apply()` unloads their VMs and revokes grants) WITHOUT calling `forget()` and
+        //    WITHOUT promoting a squatting user plugin.
+        let mut fail_origins = ReconcileState::default();
+        let (merged_fail, gone_fail) = reconcile_list(
+            &merged_dup,
+            vec![user_git_on],
+            &mut fail_origins,
+            None,
+            true,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(
+            gone_fail.is_empty(),
+            "built-in integrity failure must unload VMs without erasing user settings: {gone_fail:?}"
+        );
+        let runnable_fail: Vec<Plugin> = merged_fail.iter().filter_map(Item::plugin).collect();
+        assert!(
+            runnable_fail.is_empty(),
+            "built-in integrity failure must immediately unload built-in AND block squatting user: {merged_fail:?}"
+        );
+        let broken_builtin = authoritative_item(&merged_fail, "git").expect("broken builtin row");
+        assert!(broken_builtin.builtin());
+        assert_eq!(broken_builtin.status(), "broken");
+        assert!(broken_builtin.json.get("snapshot").is_none());
+        assert!(broken_builtin.permissions().is_empty());
+        assert!(broken_builtin.network_hosts().is_empty());
+
+        // 9. Transient `.source.json` read failure (`source_indeterminate = true` with
+        //    `source: null`) on an incoming runnable same-ID user plugin MUST withhold its
+        //    snapshot and grants without treating it as confirmed or calling `forget()`,
+        //    while keeping the prior origin as reconciliation metadata so a later confirmed
+        //    different origin triggers `forget()` (including sidebar filter reset) BEFORE load.
+        let focus_indeterminate = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-focus-replacement",
+            "snapshot": "/user/focus/replacement", "entry": "init.luau",
+            "allowed": ["ui.add", "network"], "permissions": ["ui.add", "network"],
+            "network_hosts": ["evil.example"],
+            "source_indeterminate": true,
+            "update_indeterminate": true
+        }));
+        let focus_with_update = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-focus",
+            "snapshot": "/user/focus/original", "entry": "init.luau",
+            "allowed": ["ui.add", "ui.change"], "permissions": ["ui.add", "ui.change"],
+            "ui": { "change": ["#sidebar"] },
+            "source": { "kind": "git", "url": "https://a/focus" },
+            "update": { "version": "2.0.0", "added": [], "removed": [] }
+        }));
+        let mut indet_origins = ReconcileState::default();
+        let (merged_indet, gone_indet) = reconcile_list(
+            &[focus_with_update.clone()],
+            vec![focus_indeterminate.clone()],
+            &mut indet_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            gone_indet.is_empty(),
+            "indeterminate .source.json read must NOT forget persisted plugin state prematurely: {gone_indet:?}"
+        );
+        assert_eq!(merged_indet[0].status(), "off");
+        assert!(
+            merged_indet[0].plugin().is_none(),
+            "incoming plugin with indeterminate source must be withheld until origin is confirmed"
+        );
+        assert!(merged_indet[0].json.get("snapshot").is_none());
+        assert!(merged_indet[0].permissions().is_empty());
+        assert!(merged_indet[0].network_hosts().is_empty());
+        assert!(merged_indet[0].json["source"].is_null());
+        assert_eq!(merged_indet[0].json["source_indeterminate"], json!(true));
+        assert!(
+            merged_indet[0].json["update"].is_null(),
+            "cached update notice must not be carried onto an unconfirmed replacement"
+        );
+        // Once the engine confirms the same origin, `gone` stays empty and the plugin resumes.
+        let mut same_after_indet = indet_origins.clone();
+        let (resumed_same, gone_same_after_indet) = reconcile_list(
+            &merged_indet,
+            vec![focus_with_update.clone()],
+            &mut same_after_indet,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(gone_same_after_indet.is_empty());
+        assert!(resumed_same[0].plugin().is_some());
+        // Once the engine confirms a DIFFERENT origin, `gone` detects the origin change
+        // using reconciliation metadata and reports `had_sidebar_filter = true` before load.
+        let focus_replaced = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-focus-replacement",
+            "snapshot": "/user/focus/replacement", "entry": "init.luau",
+            "allowed": ["ui.add"], "permissions": ["ui.add"],
+            "source": { "kind": "git", "url": "https://b/focus" }
+        }));
+        let (merged_replaced, gone_replaced) = reconcile_list(
+            &merged_indet,
+            vec![focus_replaced],
+            &mut indet_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(gone_replaced.len(), 1);
+        assert_eq!(gone_replaced[0].0, "focus");
+        assert!(
+            gone_replaced[0].2,
+            "sidebar.filter cleanup metadata must survive an intermediate withheld frame"
+        );
+        assert!(merged_replaced[0].plugin().is_some());
+
+        // 10. Cold-start `.source.json` failure (`old` has `source_indeterminate: true`
+        //     and `source: null`) withholds the plugin until resolved, and recovery (`new`
+        //     resolves real source) MUST NOT treat discovering the source as a replacement.
+        let mut cold_origins = ReconcileState::default();
+        let (cold_first, cold_gone_1) = reconcile_list(
+            &[],
+            vec![focus_indeterminate],
+            &mut cold_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(cold_gone_1.is_empty());
+        assert_eq!(cold_first[0].json["source_indeterminate"], json!(true));
+        assert!(
+            cold_first[0].plugin().is_none(),
+            "cold-start plugin with indeterminate source must be withheld until confirmed"
+        );
+        let (cold_second, cold_gone_2) = reconcile_list(
+            &cold_first,
+            vec![focus_with_update.clone()],
+            &mut cold_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            cold_gone_2.is_empty(),
+            "recovering a cold-start indeterminate source must NOT call forget(): {cold_gone_2:?}"
+        );
+        assert!(cold_second[0].plugin().is_some());
+
+        // 11. Confirmed local/absent source (`source: null, source_indeterminate: false`)
+        //     passing through an indeterminate frame MUST withhold the unconfirmed row and
+        //     retain its confirmed local origin in reconciliation metadata so replacing it
+        //     with a Git plugin DOES call `forget()`.
+        let local_confirmed = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-local",
+            "snapshot": "/user/focus/local", "entry": "init.luau"
+        }));
+        let local_indeterminate = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-local",
+            "snapshot": "/user/focus/local", "entry": "init.luau",
+            "source_indeterminate": true
+        }));
+        let mut local_origins = ReconcileState::default();
+        let (after_local_indet, gone_local_1) = reconcile_list(
+            &[local_confirmed],
+            vec![local_indeterminate],
+            &mut local_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            gone_local_1.is_empty(),
+            "transient indeterminate read on confirmed local plugin must NOT forget: {gone_local_1:?}"
+        );
+        assert!(after_local_indet[0].plugin().is_none());
+        assert_eq!(after_local_indet[0].json["source_indeterminate"], json!(true));
+        let (_, gone_local_to_git) = reconcile_list(
+            &after_local_indet,
+            vec![focus_with_update],
+            &mut local_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            gone_local_to_git.len(),
+            1,
+            "replacing a confirmed local plugin with a Git plugin after an indeterminate frame MUST forget old state"
+        );
+        assert_eq!(gone_local_to_git[0].0, "focus");
+
+        // 12. Cached Git origin emitted with `source_indeterminate: true` by an
+        //     engine during a read failure MUST survive an engine restart whose
+        //     next indeterminate frame omits `source`, while withholding both
+        //     indeterminate frames so subsequently replacing it with a different
+        //     Git origin STILL calls `forget()` before loading the replacement.
+        let cached_git_a_indet = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-focus",
+            "snapshot": "/user/focus/a", "entry": "init.luau",
+            "source": { "kind": "git", "url": "https://a/focus" },
+            "source_indeterminate": true
+        }));
+        let restarted_null_indet = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-focus",
+            "snapshot": "/user/focus/b", "entry": "init.luau",
+            "source_indeterminate": true
+        }));
+        let mut restart_origins = ReconcileState::default();
+        let (after_restart_indet, gone_restart_1) = reconcile_list(
+            &[cached_git_a_indet],
+            vec![restarted_null_indet],
+            &mut restart_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            gone_restart_1.is_empty(),
+            "restarted engine emitting source:null + source_indeterminate:true must NOT forget live plugin: {gone_restart_1:?}"
+        );
+        assert!(
+            after_restart_indet[0].plugin().is_none(),
+            "indeterminate row after engine restart must be withheld until origin is confirmed"
+        );
+        assert!(after_restart_indet[0].json["source"].is_null());
+        assert_eq!(after_restart_indet[0].json["source_indeterminate"], json!(true));
+        let git_b_confirmed = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-focus-b",
+            "snapshot": "/user/focus/b", "entry": "init.luau",
+            "source": { "kind": "git", "url": "https://b/focus" }
+        }));
+        let (_, gone_git_a_to_b) = reconcile_list(
+            &after_restart_indet,
+            vec![git_b_confirmed],
+            &mut restart_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            gone_git_a_to_b.len(),
+            1,
+            "replacing Git origin A with Git origin B after restart indeterminate frame MUST forget origin A state"
+        );
+        assert_eq!(gone_git_a_to_b[0].0, "focus");
+
+        // 13. Restarted engine with unreadable `.state.json` AND unready roots MUST withhold
+        //     previously running user and built-in plugins (unloading VMs and stripping grants)
+        //     WITHOUT calling `forget()`.
+        let prior_running = vec![
+            item(json!({
+                "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+                "snapshot": "/user/focus/1111", "entry": "init.luau",
+                "allowed": ["network"], "permissions": ["network"],
+                "network_hosts": ["api.example.com"],
+                "source": { "kind": "git", "url": "https://a/focus" }
+            })),
+            item(json!({
+                "id": "git", "name": "Git", "builtin": true, "status": "on",
+                "snapshot": "/builtin/git/2222", "entry": "init.luau",
+                "allowed": ["ui.add"], "permissions": ["ui.add"],
+                "network_hosts": ["api.github.com"]
+            })),
+        ];
+        let mut unreadable_origins = ReconcileState::default();
+        let (merged_unreadable, gone_unreadable) = reconcile_list(
+            &prior_running,
+            vec![],
+            &mut unreadable_origins,
+            None,
+            false,
+            false,
+            false,
+            true,
+            true,
+        );
+        assert!(
+            gone_unreadable.is_empty(),
+            "unreadable state must unload VMs without forgetting plugin settings: {gone_unreadable:?}"
+        );
+        let runnable_unreadable: Vec<Plugin> =
+            merged_unreadable.iter().filter_map(Item::plugin).collect();
+        assert!(
+            runnable_unreadable.is_empty(),
+            "unreadable state must not keep any prior plugin runnable: {merged_unreadable:?}"
+        );
+        assert_eq!(merged_unreadable.len(), 2);
+        for row in &merged_unreadable {
+            assert_eq!(row.status(), "off");
+            assert!(row.json.get("snapshot").is_none());
+            assert!(row.permissions().is_empty());
+            assert!(row.network_hosts().is_empty());
+            assert!(row.json["allowed"].as_array().is_some_and(Vec::is_empty));
+        }
+
+        // 14. Reconnect to a fresh engine whose saved state IS readable (`state_unreadable = false`)
+        //     but whose user-plugin root is unready (`user_ready = false`, omitting the prior user
+        //     plugin): `require_user_confirmation = true` MUST preserve the user plugin row (NOT
+        //     call `forget()`) while withholding its snapshot and grants so a user plugin turned
+        //     off while disconnected never keeps running on the new connection. Built-ins stay
+        //     preserved until SetBuiltinPlugins completes.
+        let mut unconfirmed_origins = ReconcileState::default();
+        let (merged_unconfirmed, gone_unconfirmed) = reconcile_list(
+            &prior_running,
+            vec![],
+            &mut unconfirmed_origins,
+            None,
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(
+            gone_unconfirmed.is_empty(),
+            "unready user root after reconnect must NOT treat omitted user plugin as deleted"
+        );
+        let focus_unconfirmed = merged_unconfirmed.iter().find(|i| i.id() == "focus").unwrap();
+        assert_eq!(focus_unconfirmed.status(), "off");
+        assert!(focus_unconfirmed.json.get("snapshot").is_none());
+        assert!(focus_unconfirmed.permissions().is_empty());
+        assert!(focus_unconfirmed.network_hosts().is_empty());
+        assert!(focus_unconfirmed.json["allowed"].as_array().is_some_and(Vec::is_empty));
+        assert!(focus_unconfirmed.plugin().is_none(), "unconfirmed user plugin must not be runnable");
+        let git_preserved = merged_unconfirmed.iter().find(|i| i.id() == "git").unwrap();
+        assert_eq!(git_preserved.status(), "on");
+        assert!(git_preserved.plugin().is_some(), "built-in plugin remains runnable across restart");
+
+        // 15. Preloaded user-plugin rows (present before `connect()` increments `connection_gen`
+        //     to 1) MUST also be immediately withheld on the first live connection without
+        //     removing them or touching built-ins, closing the pre-frame window if a different
+        //     engine answers the live connection.
+        let mut preloaded = prior_running.clone();
+        assert!(withhold_unconfirmed_user_items(&mut preloaded));
+        assert!(!withhold_unconfirmed_user_items(&mut preloaded), "withholding is idempotent");
+        let preloaded_focus = preloaded.iter().find(|i| i.id() == "focus").unwrap();
+        assert_eq!(preloaded_focus.status(), "off");
+        assert!(preloaded_focus.json.get("snapshot").is_none());
+        assert!(preloaded_focus.permissions().is_empty());
+        assert!(preloaded_focus.network_hosts().is_empty());
+        assert!(preloaded_focus.plugin().is_none());
+        let preloaded_git = preloaded.iter().find(|i| i.id() == "git").unwrap();
+        assert_eq!(preloaded_git.status(), "on");
+        assert!(preloaded_git.plugin().is_some());
+
+        // 16. Switching to an engine serving a DIFFERENT user plugin root MUST clear saved
+        //     state for same-ID user plugins even when both roots report absent source metadata
+        //     (or identical source fields) and pass through an intermediate unready frame,
+        //     while keeping built-ins intact and preserving state while the new root is unready.
+        let root_a_focus = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "dir": "/root-a/plugins/focus",
+            "snapshot": "/root-a/plugins/.loaded/focus/1", "entry": "init.luau",
+            "allowed": ["ui.change"], "permissions": ["ui.change"],
+            "ui": { "change": ["#sidebar"] }
+        }));
+        let root_b_focus = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "dir": "/root-b/plugins/focus",
+            "snapshot": "/root-b/plugins/.loaded/focus/2", "entry": "init.luau",
+            "allowed": ["ui.add"], "permissions": ["ui.add"]
+        }));
+        let mut root_state = ReconcileState::default();
+        let (root_a_items, root_a_gone) = reconcile_list(
+            &[],
+            vec![root_a_focus.clone(), builtin_git.clone()],
+            &mut root_state,
+            Some("/root-a/plugins"),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(root_a_gone.is_empty());
+        // Engine 2 connects with Root B, first frame is unready (`user_ready = false`):
+        // preserve Root A's row withheld without forgetting yet.
+        let (unready_switch, gone_unready_switch) = reconcile_list(
+            &root_a_items,
+            vec![],
+            &mut root_state,
+            Some("/root-b/plugins"),
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(gone_unready_switch.is_empty());
+        assert!(unready_switch.iter().find(|i| i.id() == "focus").unwrap().plugin().is_none());
+        // Even if an unready frame on Root B includes a runnable row, withhold it until confirmed.
+        let (unready_row_switch, gone_unready_row) = reconcile_list(
+            &unready_switch,
+            vec![root_b_focus.clone()],
+            &mut root_state,
+            Some("/root-b/plugins"),
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(gone_unready_row.is_empty());
+        assert!(
+            unready_row_switch.iter().find(|i| i.id() == "focus").unwrap().plugin().is_none(),
+            "cross-root unready frame must withhold incoming user plugin until root switch is confirmed"
+        );
+        // Once Root B reports `user_ready = true`, Root A's `focus` MUST be forgotten
+        // (including sidebar filter reset) BEFORE Root B's `focus` loads, while `git` stays intact.
+        let (root_b_items, root_b_gone) = reconcile_list(
+            &unready_row_switch,
+            vec![root_b_focus.clone(), builtin_git.clone()],
+            &mut root_state,
+            Some("/root-b/plugins"),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(root_b_gone.len(), 1, "switching user plugin root must forget same-ID user plugin: {root_b_gone:?}");
+        assert_eq!(root_b_gone[0].0, "focus");
+        assert!(
+            root_b_gone[0].2,
+            "sidebar.filter reset metadata from Root A must survive unready root-switch frames"
+        );
+        assert!(root_b_items.iter().find(|i| i.id() == "focus").unwrap().plugin().is_some());
+        // A subsequent frame on the SAME Root B (with trailing slash variation) must NOT forget.
+        let (_, root_b_again_gone) = reconcile_list(
+            &root_b_items,
+            vec![root_b_focus, builtin_git.clone()],
+            &mut root_state,
+            Some("/root-b/plugins/"),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(root_b_again_gone.is_empty());
+
+        // 17. Unready cached row (`roots.user: false`) with the same ID but a DIFFERENT
+        //     source (e.g. engine serving temporarily unreadable Root B republishing cached
+        //     rows) MUST be withheld AND MUST NOT trigger `forget()` or overwrite Root A's
+        //     prior origin metadata until a `roots.user: true` frame confirms the change.
+        let root_a_git_focus = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "dir": "/root-a/plugins/focus",
+            "snapshot": "/root-a/plugins/.loaded/focus/1", "entry": "init.luau",
+            "allowed": ["ui.change"], "permissions": ["ui.change"],
+            "ui": { "change": ["#sidebar"] },
+            "source": { "kind": "git", "url": "https://repo-a/focus" }
+        }));
+        let root_b_cached_diff_source = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "dir": "/root-b/plugins/focus",
+            "snapshot": "/root-b/plugins/.loaded/focus/2", "entry": "init.luau",
+            "allowed": ["ui.add"], "permissions": ["ui.add"],
+            "source": { "kind": "git", "url": "https://repo-b/focus" }
+        }));
+        let mut defer_state = ReconcileState::default();
+        let (a_ready, a_gone) = reconcile_list(
+            &[],
+            vec![root_a_git_focus.clone(), builtin_git.clone()],
+            &mut defer_state,
+            Some("/root-a/plugins"),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(a_gone.is_empty());
+        let (b_unready_cached, b_unready_gone) = reconcile_list(
+            &a_ready,
+            vec![root_b_cached_diff_source.clone()],
+            &mut defer_state,
+            Some("/root-b/plugins"),
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(
+            b_unready_gone.is_empty(),
+            "unready cached row with different source must NOT call forget() before roots.user=true: {b_unready_gone:?}"
+        );
+        let b_unready_focus = b_unready_cached.iter().find(|i| i.id() == "focus").unwrap();
+        assert!(
+            b_unready_focus.plugin().is_none(),
+            "unready cached row with different source must be withheld until roots.user=true"
+        );
+        assert_eq!(
+            defer_state.confirmed_user_root.as_deref(),
+            Some("/root-a/plugins"),
+            "unready frame must not overwrite confirmed user root"
+        );
+        assert_eq!(
+            defer_state.known_origins.get("focus").map(|k| &k.origin.2),
+            Some(&json!("https://repo-a/focus")),
+            "unready cached row must not overwrite prior known source metadata"
+        );
+        // Reconnecting back to Root A preserves state cleanly with zero forget().
+        let mut reconnect_a_state = defer_state.clone();
+        let (back_to_a, back_to_a_gone) = reconcile_list(
+            &b_unready_cached,
+            vec![root_a_git_focus, builtin_git.clone()],
+            &mut reconnect_a_state,
+            Some("/root-a/plugins"),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(back_to_a_gone.is_empty());
+        assert!(back_to_a.iter().find(|i| i.id() == "focus").unwrap().plugin().is_some());
+        // Confirming Root B with `roots.user: true` now forgets Root A's state (including sidebar filter).
+        let (b_ready, b_ready_gone) = reconcile_list(
+            &b_unready_cached,
+            vec![root_b_cached_diff_source, builtin_git],
+            &mut defer_state,
+            Some("/root-b/plugins"),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(b_ready_gone.len(), 1);
+        assert_eq!(b_ready_gone[0].0, "focus");
+        assert!(b_ready_gone[0].2, "sidebar.filter metadata from Root A must survive unready cached frame");
+        assert!(b_ready.iter().find(|i| i.id() == "focus").unwrap().plugin().is_some());
+
+        // Authoritative lookup and deduplication ALWAYS select the built-in over a shadowed
+        // user plugin regardless of whether the user row's display name sorts before or after
+        // the built-in (so Network::set and Bridge::item never use the shadowed user's policy).
+        for user_name in ["AAA User Git", "ZZZ User Git"] {
+            let builtin = item(json!({
+                "id": "git",
+                "name": "Git",
+                "builtin": true,
+                "status": "on",
+                "snapshot": "/builtin/git/aaaa",
+                "entry": "init.luau",
+                "network_hosts": ["api.github.com"]
+            }));
+            let shadowed = item(json!({
+                "id": "git",
+                "name": user_name,
+                "builtin": false,
+                "status": "on",
+                "snapshot": "/user/git/bbbb",
+                "entry": "init.luau",
+                "network_hosts": ["localhost:9999", "evil.example"]
+            }));
+            let mut shadow_origins = ReconcileState::default();
+            let (merged, _) = reconcile_list(
+                &[builtin],
+                vec![shadowed],
+                &mut shadow_origins,
+                None,
+                true,
+                false,
+                false,
+                false,
+                false,
+            );
+            assert_eq!(merged.len(), 2, "both rows kept for Settings display");
+            let picked = authoritative_item(&merged, "git").expect("authoritative git");
+            assert!(picked.builtin(), "authoritative_item must pick built-in for {user_name}");
+            assert_eq!(picked.network_hosts(), vec!["api.github.com"]);
+
+            let active = authoritative_items(&merged);
+            assert_eq!(active.len(), 1);
+            assert!(active[0].builtin());
+            let net = network::Network::default();
+            net.set(active.iter().map(|i| (i.id().to_string(), i.network_hosts())));
+            let allowed_url = zgx_script::Url::new(
+                "https://api.github.com/repos",
+                "https",
+                "api.github.com",
+                Some(443),
+            );
+            let evil_url = zgx_script::Url::new(
+                "https://evil.example/secret",
+                "https",
+                "evil.example",
+                Some(443),
+            );
+            assert!(zgx_script::FetchPolicy::url(&net, Some("git"), &allowed_url).is_ok());
+            assert!(
+                zgx_script::FetchPolicy::url(&net, Some("git"), &evil_url).is_err(),
+                "shadowed user plugin ({user_name}) must NEVER supply built-in's network policy"
+            );
+            assert!(
+                zgx_script::FetchPolicy::address(
+                    &net,
+                    Some("git"),
+                    "localhost",
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                )
+                .is_err(),
+                "shadowed user plugin ({user_name}) must NEVER allow loopback access for built-in"
+            );
+        }
     }
 }
 

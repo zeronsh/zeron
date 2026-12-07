@@ -327,7 +327,7 @@ async fn r14_deliveries_fail_closed() {
         r#"{"id":"git","name":"Git","version":"1","entry":"init.luau","permissions":["devices"]}"#,
     )
     .unwrap();
-    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped })).await.unwrap();
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true })).await.unwrap();
     let r = call(&f.plugins, methods::PLUGIN_DELIVER, deliver("git", None, serde_json::json!(1))).await.unwrap();
     assert_eq!(r["outcome"], "not_allowed", "an unsigned plugin named git isn't Zeron's");
     let r = call(&f.plugins, methods::PLUGIN_DELIVER, deliver("git", Some("zeron".into()), serde_json::json!(1))).await.unwrap();
@@ -460,7 +460,7 @@ async fn r13_new_keys_on_other_devices_are_noticed_at_start() {
     .expect("noticed at start");
     assert_eq!(found["new_keys"][0]["key"], "B-KEY");
     assert!(notices.lock().unwrap().iter().any(|n| n.contains("A new signing key was added")));
-    f.plugins.shutdown();
+    f.plugins.shutdown().await;
 }
 
 #[tokio::test]
