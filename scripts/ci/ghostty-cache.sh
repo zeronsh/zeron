@@ -45,7 +45,7 @@ case "$mode" in
     if [ -z "${CI_CACHE_WRITE_TOKEN:-}" ] || [ ! -d "$cache_dir" ]; then
       exit 0
     fi
-    if ! find "$cache_dir" -type f -size +0c | grep -q .; then
+    if [ -z "$(find "$cache_dir" -type f -size +0c -print -quit)" ]; then
       echo "zgx-ghostty cache directory has no built files; skipping upload"
       exit 0
     fi

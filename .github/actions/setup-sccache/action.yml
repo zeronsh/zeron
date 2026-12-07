@@ -51,7 +51,7 @@ runs:
         if [ ! -x "$bin_dir/sccache" ]; then
           mkdir -p "$bin_dir"
           archive="$RUNNER_TEMP/$asset"
-          if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 5 -o "$archive" \
+          if ! curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 60 --retry 3 -o "$archive" \
             "https://github.com/mozilla/sccache/releases/download/v${version}/${asset}"; then
             rm -f "$archive"
             echo "::warning::Failed to download sccache v${version}; continuing without remote compiler cache"
