@@ -799,7 +799,7 @@ M.Panel = ui.component(function(props: Props): Node
 				end, function(other: string)
 					local k = key:peek()
 					if k then
-						state.activate(k, other)
+						state.activate(k, other, false)
 					end
 				end, function(other: string): any
 					return chip_refs[other]
