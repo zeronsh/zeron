@@ -2113,7 +2113,9 @@ mod tests {
         assert!(put("sk-or-v1-0001").await.is_err(), "a key is not a name");
         assert!(put(&"x".repeat(49)).await.is_err());
         assert!(put("or-v1-0001").await.is_err(), "a name holding the key");
+        assert!(put("Backup or-v1-0001").await.is_err(), "a piece of the key in a name");
         assert_eq!(edge.requests().len(), before, "a bad name never leaves the device");
+        put("Backup 0001").await.expect("the key's last four are a fine name");
 
         let renamed = client.vault_rename(VaultProvider::OpenrouterKey, "s1", " Personal ").await.unwrap();
         assert_eq!(renamed[0].display_name.as_deref(), Some("Personal"));

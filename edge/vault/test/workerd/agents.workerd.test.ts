@@ -207,6 +207,8 @@ describe("other sign-ins", () => {
       "sk-or-v1-named",
       "sk-ant-api03-someOtherAccountsKey",
       "backup a1B2c3D4e5F6g7H8i9",
+      "Backup named-0001",
+      "work (v1-named-0001)",
       "x".repeat(49),
       "two\nlines"
     ]) {

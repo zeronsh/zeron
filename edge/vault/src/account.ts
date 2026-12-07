@@ -181,7 +181,8 @@ const holdsTheKey = (name: string, secret: unknown): boolean => {
   const key = isObject(secret) ? secret.key : undefined;
   if (typeof key !== "string" || key === "") return false;
   const squashed = name.replace(/\s+/g, "");
-  return squashed.includes(key) || (squashed.length >= 8 && key.includes(squashed));
+  const pieces = [squashed, ...name.split(/[\s:;,()[\]{}<>"'`|]+/)];
+  return squashed.includes(key) || pieces.some((piece) => piece.length >= 8 && key.includes(piece));
 };
 
 export const keyNameRefusal = (name: string | undefined, secret: unknown): string | undefined => {

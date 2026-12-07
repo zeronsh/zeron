@@ -69,7 +69,8 @@ struct Agents {
     resets: RefCell<HashMap<String, Reset>>,
     reset_keys: RefCell<HashMap<(String, String), String>>,
     reset_generation: Cell<u64>,
-    changes: Cell<u64>,
+    changes: RefCell<HashMap<String, u64>>,
+    visits: Cell<u64>,
 }
 
 const RESET_SHOWN: Duration = Duration::from_secs(5 * 60);
@@ -564,7 +565,8 @@ impl Agents {
             resets: RefCell::default(),
             reset_keys: RefCell::default(),
             reset_generation: Cell::new(0),
-            changes: Cell::new(0),
+            changes: RefCell::default(),
+            visits: Cell::new(0),
         }
     }
 
@@ -763,7 +765,7 @@ impl Agents {
             return;
         }
         *self.target.borrow_mut() = target;
-        self.changed();
+        self.visits.set(self.visits.get() + 1);
         let leaving: Vec<(Option<String>, String)> = self
             .logins
             .borrow()
@@ -912,9 +914,10 @@ impl Agents {
     async fn load_accounts(&self, fresh_usage: bool) {
         let params = self.addressed(json!({ "forceUsage": fresh_usage }));
         let asked_of = self.target.borrow().clone();
-        let changed = self.changes.get();
+        let key = asked_of.clone().unwrap_or_default();
+        let (visit, change) = (self.visits.get(), self.change_of(&key));
         match engine::get().call("ListAgentAccounts", params).await {
-            Ok(_) if *self.target.borrow() != asked_of || self.changes.get() != changed => {}
+            Ok(_) if *self.target.borrow() != asked_of || self.visits.get() != visit || self.change_of(&key) != change => {}
             Ok(snapshot) => self.take_accounts(&snapshot),
             Err(error) => eprintln!("zeron-zgx: agents: accounts unavailable: {error}"),
         }
@@ -991,10 +994,16 @@ impl Agents {
         engine::get().spawn(async move {
             let target = (!key.is_empty()).then_some(key.as_str());
             let params = |force: bool| addressed_to(target, json!({ "forceUsage": force }));
-            if paint_first && let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(false)).await {
+            let change = me.change_of(&key);
+            if paint_first
+                && let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(false)).await
+                && me.change_of(&key) == change
+            {
                 me.keep_device(key.clone(), &snapshot);
             }
-            if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(force)).await {
+            if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(force)).await
+                && me.change_of(&key) == change
+            {
                 me.keep_device(key.clone(), &snapshot);
             }
         });
@@ -1014,8 +1023,8 @@ impl Agents {
                     device.accounts = before;
                 }
                 self.keep_device(key.clone(), &snapshot);
+                self.changed(&key);
                 if self.target.borrow().as_deref().unwrap_or_default() == key {
-                    self.changed();
                     self.take_accounts(&snapshot);
                 }
                 Ok(Value::Nil)
@@ -1077,8 +1086,10 @@ impl Agents {
                 if self.login_generation(&id) != generation {
                     return Err("cancelled");
                 }
-                self.changed();
-                self.take_accounts(&snapshot);
+                self.changed(device.as_deref().unwrap_or_default());
+                if *self.target.borrow() == device {
+                    self.take_accounts(&snapshot);
+                }
                 self.settle(&id, generation, false);
                 self.load_accounts(true).await;
                 Ok(Value::Nil)
@@ -1305,9 +1316,10 @@ impl Agents {
         let mut params = json!({ "harness": id, "provider": provider, "name": name, "baseUrl": base_url });
         params[if base_url.is_some() { "endpointKey" } else { "key" }] = json!(key);
         let asked_of = self.target.borrow().clone();
+        let before = self.change_of(asked_of.as_deref().unwrap_or_default());
         match engine::get().call("AddAgentApiKey", addressed_to(asked_of.as_deref(), params)).await {
-            Ok(_) => {
-                self.refresh_changed(asked_of.as_deref()).await;
+            Ok(snapshot) => {
+                self.apply_change(asked_of.as_deref(), before, &snapshot).await;
                 Ok(Value::Nil)
             }
             Err(error) if engine::outcome(&error) == "offline" => Err("offline".into()),
@@ -1333,17 +1345,18 @@ impl Agents {
             .call("VaultPutApiKey", params)
             .await
             .map_err(|error| if engine::outcome(&error) == "offline" { "offline".into() } else { error })?;
-        self.changed();
+        self.changed(zeron_proto::CLOUD_ACCOUNTS_DEVICE);
         self.load_accounts(true).await;
         Ok(Value::Nil)
     }
 
     async fn rename(&self, id: String, account: String, name: String) -> Result<Value, String> {
         let asked_of = self.target.borrow().clone();
+        let before = self.change_of(asked_of.as_deref().unwrap_or_default());
         let params = addressed_to(asked_of.as_deref(), json!({ "harness": id, "accountId": account, "name": name }));
         match engine::get().call("RenameAgentAccount", params).await {
-            Ok(_) => {
-                self.refresh_changed(asked_of.as_deref()).await;
+            Ok(snapshot) => {
+                self.apply_change(asked_of.as_deref(), before, &snapshot).await;
                 Ok(Value::Nil)
             }
             Err(error) if engine::outcome(&error) == "offline" => Err("offline".into()),
@@ -1351,25 +1364,36 @@ impl Agents {
         }
     }
 
-    fn changed(&self) {
-        self.changes.set(self.changes.get() + 1);
+    fn change_of(&self, device: &str) -> u64 {
+        self.changes.borrow().get(device).copied().unwrap_or_default()
     }
 
-    async fn refresh_changed(&self, device: Option<&str>) {
-        self.changed();
-        if self.target.borrow().as_deref() == device {
-            self.load_accounts(false).await;
+    fn changed(&self, device: &str) {
+        *self.changes.borrow_mut().entry(device.to_owned()).or_default() += 1;
+    }
+
+    async fn apply_change(&self, device: Option<&str>, before: u64, snapshot: &Json) {
+        let key = device.unwrap_or_default();
+        let fresh = self.change_of(key) == before && snapshot["accounts"].is_array();
+        self.changed(key);
+        let shown = self.target.borrow().as_deref() == device;
+        match (fresh, shown) {
+            (true, true) => self.take_accounts(snapshot),
+            (true, false) => self.keep_device(key.to_owned(), snapshot),
+            (false, true) => self.load_accounts(false).await,
+            (false, false) => {}
         }
     }
 
     async fn account_call(&self, method: &'static str, id: String, account: String) -> Result<Value, String> {
+        let asked_of = self.target.borrow().clone();
+        let before = self.change_of(asked_of.as_deref().unwrap_or_default());
         match engine::get()
-            .call(method, self.addressed(json!({ "harness": id, "accountId": account })))
+            .call(method, addressed_to(asked_of.as_deref(), json!({ "harness": id, "accountId": account })))
             .await
         {
             Ok(snapshot) => {
-                self.changed();
-                self.take_accounts(&snapshot);
+                self.apply_change(asked_of.as_deref(), before, &snapshot).await;
                 Ok(Value::Nil)
             }
             Err(error) => {

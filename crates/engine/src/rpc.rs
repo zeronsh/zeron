@@ -5711,6 +5711,13 @@ impl RpcService for EngineRpc {
                 if crate::runner::is_cloud_platform() {
                     return Err(RpcError::Failed(CLOUD_KEYS_IN_VAULT.into()));
                 }
+                if let zeron_rpc::Caller::Peer { device: Some(sender) } = zeron_rpc::caller()
+                    && sender.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX)
+                {
+                    return Err(RpcError::Failed(
+                        "A Cloud machine can't add API keys to your computers — add the key here.".into(),
+                    ));
+                }
                 if matches!(zeron_rpc::caller(), zeron_rpc::Caller::Peer { device: None }) {
                     return Err(RpcError::Failed(
                         "This computer takes an API key from another device only when the relay has \

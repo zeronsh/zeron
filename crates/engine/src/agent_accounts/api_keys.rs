@@ -135,7 +135,12 @@ pub(crate) fn key_name(name: &str) -> Result<Option<String>, EngineError> {
 
 pub(crate) fn name_holds_key(name: &str, key: &str) -> bool {
     let squashed: String = name.split_whitespace().collect();
-    !key.is_empty() && (squashed.contains(key) || (squashed.len() >= 8 && key.contains(&squashed)))
+    let separators = |c: char| c.is_whitespace() || ":;,()[]{}<>\"'`|".contains(c);
+    !key.is_empty()
+        && (squashed.contains(key)
+            || std::iter::once(squashed.as_str())
+                .chain(name.split(separators))
+                .any(|piece| piece.len() >= 8 && key.contains(piece)))
 }
 
 fn looks_like_a_key(text: &str) -> bool {
