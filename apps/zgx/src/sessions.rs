@@ -480,7 +480,11 @@ fn child_row(rows: &mut HashMap<String, Row>, c: &Json, id: &str, parent: &str, 
         ("id", Value::from(id)),
         ("parent", Value::from(parent)),
         ("title", Value::from(title)),
+        ("project", opt(c["spaceId"].as_str())),
         ("device", Value::from(c["deviceId"].as_str().unwrap_or_default())),
+        ("branch", opt(c["branch"].as_str())),
+        ("cwd", opt(c["cwd"].as_str())),
+        ("checkout", opt(c["checkoutId"].as_str())),
         ("status", status.map_or(Value::Nil, Value::from)),
         ("updated", Value::from(updated as f64)),
         ("created", Value::from(created as f64)),
@@ -538,6 +542,7 @@ fn top_row(
         ("device", Value::from(c["deviceId"].as_str().unwrap_or_default())),
         ("branch", opt(c["branch"].as_str())),
         ("cwd", opt(c["cwd"].as_str())),
+        ("checkout", opt(c["checkoutId"].as_str())),
         ("source_branch", opt(c["sourceContext"]["branch"].as_str())),
         ("status", with.status.map_or(Value::Nil, Value::from)),
         ("updated", Value::from(updated as f64)),
@@ -2119,6 +2124,70 @@ mod tests {
         assert_eq!(p.field("side_chats").and_then(|n| n.as_f64()), Some(2.));
         assert_eq!(p.field("working_side_chats").and_then(|n| n.as_f64()), Some(1.));
         assert_eq!(p.field("running_subagents").and_then(|n| n.as_f64()), Some(2.));
+    }
+
+    #[test]
+    fn a_child_carries_where_it_works() {
+        let s = super::Sessions::default();
+        s.set_chats(json!([
+            { "id": "p", "title": "Parent", "deviceId": "d", "createdAt": "2026-11-01T10:00:00Z", "checkoutId": "top-checkout" },
+            { "id": "full", "parentChatId": "p", "title": "Full", "deviceId": "d", "createdAt": "2026-11-01T10:05:00Z",
+              "spaceId": "proj", "branch": "bb/tree", "cwd": "/w/tree", "checkoutId": "checkout-tree" },
+            { "id": "empty", "parentChatId": "p", "title": "Empty", "deviceId": "d", "createdAt": "2026-11-01T10:06:00Z",
+              "spaceId": "", "branch": "", "cwd": "", "checkoutId": "" },
+            { "id": "missing", "parentChatId": "p", "title": "Missing", "deviceId": "d", "createdAt": "2026-11-01T10:07:00Z" },
+        ]));
+        let v = s.value();
+        let kids = v.field("children").unwrap().field("p").unwrap().list();
+        let kid = |id: &str| kids.iter().find(|c| c.field("id").map(crate::auth::text).as_deref() == Some(id)).unwrap();
+        let full = kid("full");
+        for (key, want) in [("project", "proj"), ("branch", "bb/tree"), ("cwd", "/w/tree"), ("checkout", "checkout-tree")] {
+            assert_eq!(full.field(key).map(crate::auth::text).as_deref(), Some(want), "{key}");
+        }
+        for row in [kid("empty"), kid("missing")] {
+            for key in ["project", "branch", "cwd", "checkout"] {
+                assert!(row.field(key).is_some_and(|v| matches!(v, zgx_script::Value::Nil)), "{key}");
+            }
+        }
+        assert_eq!(chat(&v, "p").field("checkout").map(crate::auth::text).as_deref(), Some("top-checkout"));
+    }
+
+    #[test]
+    fn a_child_s_worktree_change_republishes_its_row() {
+        use crate::engine::lists::{Changes, Frame};
+
+        let s = super::Sessions::default();
+        s.set_chats(json!([
+            { "id": "p", "title": "Parent", "deviceId": "d", "createdAt": "2026-11-01T10:00:00Z" },
+            { "id": "kid", "parentChatId": "p", "title": "Kid", "deviceId": "d", "createdAt": "2026-11-01T10:05:00Z",
+              "branch": "b1", "cwd": "/w1", "checkoutId": "co1" },
+        ]));
+        s.heard.set(true);
+        let same = |a: &zgx_script::Value, b: &zgx_script::Value| match (a, b) {
+            (zgx_script::Value::Map(a), zgx_script::Value::Map(b)) => std::rc::Rc::ptr_eq(a, b),
+            _ => false,
+        };
+        let kid = |v: &zgx_script::Value| v.field("children").unwrap().field("p").unwrap().list()[0].clone();
+        let mut before_row = kid(&s.value());
+        let mut chats = s.chats.borrow().clone();
+        for (wire, key, value) in [("branch", "branch", "b2"), ("cwd", "cwd", "/w2")] {
+            chats[1][wire] = json!(value);
+            let changes = Changes { changed: vec![chats[1].clone()], removed: vec![], reordered: false };
+            let before = s.published.get();
+            s.heard_list(Slot::Chats, &Frame::for_tests(&chats, Some(&changes), "id"));
+            assert_eq!(s.published.get(), before + 1, "{key}");
+            let row = kid(s.last_published.borrow().as_ref().unwrap());
+            assert_eq!(row.field(key).map(crate::auth::text).as_deref(), Some(value), "{key}");
+            assert!(!same(&row, &before_row), "{key}");
+            before_row = row;
+        }
+        chats[1]["checkoutId"] = json!("co2");
+        let before = s.published.get();
+        s.heard(Slot::Chats, chats);
+        assert_eq!(s.published.get(), before + 1);
+        let row = kid(s.last_published.borrow().as_ref().unwrap());
+        assert_eq!(row.field("checkout").map(crate::auth::text).as_deref(), Some("co2"));
+        assert!(!same(&row, &before_row));
     }
 
     #[test]
