@@ -148,7 +148,7 @@ SOFTWARE.
 
 ## transcribe.cpp
 
-transcribe.cpp 0.4.2, built into Zeron through `transcribe-cpp-sys` for dictation.
+transcribe.cpp 0.6.0, built into Zeron through `transcribe-cpp-sys` for dictation.
 
 MIT License
 
@@ -174,7 +174,7 @@ SOFTWARE.
 
 ## ggml
 
-ggml, vendored by transcribe.cpp 0.4.2.
+ggml, vendored by transcribe.cpp 0.6.0.
 
 MIT License
 
@@ -244,7 +244,7 @@ Cohere Transcribe 03-2026 model weights are by Cohere under the Apache License 2
 
 Settings → Voice names each model's makers with their marks (referential use; the marks are their owners' trademarks): NVIDIA's and Cohere's from LobeHub's icon set (`@lobehub/icons-static-svg` 1.102.0, MIT, © LobeHub, https://github.com/lobehub/lobe-icons), and Moondream's traced to vector from its official image (https://moondream.ai/images/moondream_logo_color.png). In `apps/zgx/ui/assets/icons`.
 
-Native runtime dependencies: transcribe.cpp 0.4.2 via transcribe-cpp/transcribe-cpp-sys (MIT), with the ggml, miniz and Silero VAD code it vendors (MIT), cpal 0.17.3 (Apache-2.0), and rubato 0.16.2 (MIT). See `crates/voice/NOTICE.md` for conversion provenance, changes, runtime and supported languages. Models are not included in the application bundle.
+Native runtime dependencies: transcribe.cpp 0.6.0 via transcribe-cpp/transcribe-cpp-sys (MIT), with the ggml, miniz and Silero VAD code it vendors (MIT), cpal 0.17.3 (Apache-2.0), and rubato 0.16.2 (MIT). See `crates/voice/NOTICE.md` for conversion provenance, changes, runtime and supported languages. Models are not included in the application bundle.
 
 ## Bezel thinking orbs
 
