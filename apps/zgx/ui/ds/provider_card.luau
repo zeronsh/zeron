@@ -729,7 +729,12 @@ local function waiting(provider: Provider, settle: (next: string) -> (), note: (
 	}
 end
 
-local function code_row(provider: Provider, settle: (next: string) -> (), on_code: ((code: string) -> ())?): Node
+local function code_row(
+	provider: Provider,
+	settle: (next: string) -> (),
+	on_code: ((code: string) -> ())?,
+	note: (() -> string?)?
+): Node
 	return ui.component(function(): Node
 		local code = ui.use_state("")
 		local function finish()
@@ -740,7 +745,13 @@ local function code_row(provider: Provider, settle: (next: string) -> (), on_cod
 		end
 		return Settings.Row {
 			label = locale.t("ds.provider_card.paste_code"),
-			description = locale.t("ds.provider_card.paste_code_hint", { name = provider.name }),
+			description = function(): string
+				local msg = if note then note() else nil
+				if msg and msg ~= "" then
+					return msg
+				end
+				return locale.s("ds.provider_card.paste_code_hint", { name = provider.name })
+			end,
 			lead = M.disc(Icon { name = "keyboard", size = 16 }),
 			stacked = true,
 			control = ui.row {
@@ -847,7 +858,7 @@ local function login_row(c: CardProps, group: State<AccountGroup>, kind: () -> s
 			if k == "waiting" then
 				return waiting(named, c.settle, c.login_note, c)
 			elseif k == "code" then
-				return code_row(named, c.settle, c.on_code)
+				return code_row(named, c.settle, c.on_code, c.login_note)
 			elseif k == "failed" then
 				return failed(named, c.settle, c.login_note, c)
 			end
@@ -1309,7 +1320,7 @@ function M.Card(c: CardProps): Node
 		if kind == "waiting" then
 			return waiting(provider, c.settle, c.login_note, c)
 		elseif kind == "code" then
-			return code_row(provider, c.settle, c.on_code)
+			return code_row(provider, c.settle, c.on_code, c.login_note)
 		elseif kind == "failed" then
 			return failed(provider, c.settle, c.login_note, c)
 		end

@@ -231,12 +231,14 @@ export const handleVaultRoute = async (
   if (rest[0] === "grant" && rest.length === 1 && method === "POST") {
     const b = await body();
     if (b instanceof Response) return b;
-    const { provider, deviceId, ts, sig, repo } = b;
+    const { provider, deviceId, ts, sig, repo, forceRefresh, slot } = b;
     if (!isProvider(provider)) return bad("Unknown provider.");
     if (typeof deviceId !== "string" || !ID_RE.test(deviceId)) return bad("Bad deviceId.");
     if (typeof ts !== "number" || !Number.isSafeInteger(ts)) return bad("Bad ts.");
     if (typeof sig !== "string" || !KEY_RE.test(sig)) return bad("Bad sig.");
     if (repo !== undefined && (typeof repo !== "string" || repo.length > 200)) return bad("Bad repo.");
+    if (forceRefresh !== undefined && typeof forceRefresh !== "boolean") return bad("Bad forceRefresh.");
+    if (slot !== undefined && (typeof slot !== "string" || !ID_RE.test(slot))) return bad("Bad slot.");
     if (auth.kind === "runner" && deviceId !== auth.deviceId) {
       return json({ error: "forbidden", message: "A runner may only request grants for itself." }, 403);
     }
@@ -260,7 +262,9 @@ export const handleVaultRoute = async (
       ts,
       sig,
       ...(repo !== undefined ? { repo } : {}),
-      ...(inheritFrom !== undefined ? { inheritFrom } : {})
+      ...(inheritFrom !== undefined ? { inheritFrom } : {}),
+      ...(forceRefresh !== undefined ? { forceRefresh } : {}),
+      ...(slot !== undefined ? { slot } : {})
     };
     return call(() => vault.grant(caller, req));
   }

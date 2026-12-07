@@ -634,6 +634,10 @@ pub struct GrantRequest {
     pub sig: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub force_refresh: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
 }
 
 impl RunnerIdentity {
@@ -666,6 +670,27 @@ impl RunnerIdentity {
             last_ts: Mutex::new(0),
             grant_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generate_for_test(
+        org_id: &str,
+        user_id: &str,
+        device_id: &str,
+        edge_url: &str,
+    ) -> Self {
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        Self::from_parts(
+            RunnerConfig {
+                org_id: org_id.into(),
+                user_id: user_id.into(),
+                device_id: device_id.into(),
+                edge_url: edge_url.into(),
+            },
+            pkcs8.as_ref(),
+        )
+        .unwrap()
     }
 
     pub fn config(&self) -> &RunnerConfig {
@@ -732,8 +757,24 @@ impl RunnerIdentity {
     }
 
     pub fn grant_request(&self, provider: &str, repo: Option<&str>) -> GrantRequest {
+        self.grant_request_with_refresh(provider, repo, false, None)
+    }
+
+    pub fn grant_request_with_refresh(
+        &self,
+        provider: &str,
+        repo: Option<&str>,
+        force_refresh: bool,
+        expected_slot: Option<&str>,
+    ) -> GrantRequest {
         let ts = self.next_ts();
-        let message = Self::grant_message(self.user_id(), self.device_id(), provider, ts);
+        let subject = match (force_refresh, expected_slot) {
+            (true, Some(slot)) => format!("{provider}:refresh:{slot}"),
+            (true, None) => format!("{provider}:refresh"),
+            (false, Some(slot)) => format!("{provider}:slot:{slot}"),
+            (false, None) => provider.to_owned(),
+        };
+        let message = Self::grant_message(self.user_id(), self.device_id(), &subject, ts);
         GrantRequest {
             supports_claude_base_url: true,
             provider: provider.into(),
@@ -741,6 +782,8 @@ impl RunnerIdentity {
             ts,
             sig: self.sign(&message),
             repo: repo.map(str::to_owned),
+            force_refresh: force_refresh.then_some(true),
+            slot: expected_slot.map(str::to_owned),
         }
     }
 
@@ -1637,6 +1680,30 @@ mod tests {
         assert!(
             key.verify(forged.as_bytes(), &B64URL.decode(&grant.sig).unwrap())
                 .is_err()
+        );
+
+        let refresh_slot = id.grant_request_with_refresh("antigravity", None, true, Some("slot-a"));
+        assert_eq!(refresh_slot.force_refresh, Some(true));
+        assert_eq!(refresh_slot.slot.as_deref(), Some("slot-a"));
+        let msg_slot = format!(
+            "zeron-vault-grant\nuser_1\ncloud-1\nantigravity:refresh:slot-a\n{}",
+            refresh_slot.ts
+        );
+        key.verify(
+            msg_slot.as_bytes(),
+            &B64URL.decode(&refresh_slot.sig).unwrap(),
+        )
+        .expect("slot-bound forced refresh signature verifies");
+        let msg_no_slot = format!(
+            "zeron-vault-grant\nuser_1\ncloud-1\nantigravity:refresh\n{}",
+            refresh_slot.ts
+        );
+        assert!(
+            key.verify(
+                msg_no_slot.as_bytes(),
+                &B64URL.decode(&refresh_slot.sig).unwrap()
+            )
+            .is_err()
         );
     }
 

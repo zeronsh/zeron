@@ -8552,6 +8552,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2",
+ "similar",
  "tar",
  "tempfile",
  "thiserror 2.0.20",

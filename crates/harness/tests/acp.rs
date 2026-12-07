@@ -1135,10 +1135,15 @@ async fn antigravity_stale_login_stops_background_probes_and_runs() {
     std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
     let harness = AcpHarness::antigravity().with_executable(&server);
 
-    tokio::time::timeout(Duration::from_secs(10), harness.models())
+    let models_err = tokio::time::timeout(Duration::from_secs(10), harness.models())
         .await
         .expect("model probe waited for the sign-in timeout")
-        .expect("static model fallback");
+        .expect_err("signed-out Antigravity must surface AuthRequired instead of stale fallback");
+    assert_eq!(
+        zeron_harness::CatalogFailure::classify(&models_err),
+        zeron_harness::CatalogFailureCode::AuthRequired,
+        "unexpected error: {models_err}"
+    );
     assert_eq!(std::fs::read_to_string(&prompted).unwrap(), "x");
 
     let commands = tokio::time::timeout(Duration::from_secs(10), harness.commands())
@@ -1181,10 +1186,15 @@ async fn antigravity_stale_login_stops_background_probes_and_runs() {
     .unwrap();
     std::fs::set_permissions(&stdout_server, std::fs::Permissions::from_mode(0o755)).unwrap();
     let stdout_harness = AcpHarness::antigravity().with_executable(stdout_server);
-    tokio::time::timeout(Duration::from_secs(10), stdout_harness.models())
+    let stdout_err = tokio::time::timeout(Duration::from_secs(10), stdout_harness.models())
         .await
         .expect("stdout sign-in prompt waited for the discovery timeout")
-        .expect("static model fallback");
+        .expect_err("signed-out stdout prompt must surface AuthRequired");
+    assert_eq!(
+        zeron_harness::CatalogFailure::classify(&stdout_err),
+        zeron_harness::CatalogFailureCode::AuthRequired,
+        "unexpected error: {stdout_err}"
+    );
 
     let turn_server = dir.path().join("turn-antigravity-acp");
     std::fs::write(
@@ -3966,3 +3976,124 @@ for line in sys.stdin:
     assert_eq!(reply, "ok");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_unified_cli_command_strips_acp_server_args() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("antigravity");
+    std::fs::write(&bin, "#!/bin/sh\nprintf '%s\\n' \"$*\"\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let harness = AcpHarness::antigravity().with_executable(&bin);
+    let mut cmd = harness.cli_command(&["--version"]).await.unwrap();
+    let output = cmd.output().await.unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "--version",
+        "unified Antigravity CLI must strip `acp --disable-telemetry` in cli_command"
+    );
+}
+
+#[test]
+fn acp_same_runtime_and_reconfigures_in_place_respect_instructions_mcp_and_plan() {
+    let harness = AcpHarness::antigravity();
+    let base = request("hi");
+    assert!(harness.same_runtime(&base, &base));
+    assert!(harness.reconfigures_in_place(&base, &base));
+
+    let with_instructions = RunRequest {
+        system_instructions: Some("new instructions".into()),
+        ..base.clone()
+    };
+    assert!(!harness.same_runtime(&base, &with_instructions));
+    assert!(!harness.reconfigures_in_place(&base, &with_instructions));
+
+    let with_plan = RunRequest {
+        plan: true,
+        ..base.clone()
+    };
+    assert!(!harness.same_runtime(&base, &with_plan));
+    assert!(!harness.reconfigures_in_place(&base, &with_plan));
+
+    let with_mcp = RunRequest {
+        mcp: Some(zeron_proto::McpServer {
+            name: "zeron".into(),
+            command: "http://127.0.0.1:9999/mcp".into(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            http: None,
+        }),
+        ..base.clone()
+    };
+    assert!(!harness.same_runtime(&base, &with_mcp));
+    assert!(!harness.reconfigures_in_place(&base, &with_mcp));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_skills_keep_local_skills_when_command_discovery_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let skill_dir = dir.path().join(".gemini/skills/local-only");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: local-only\ndescription: Works offline.\n---\n",
+    )
+    .unwrap();
+
+    let failing_server = dir.path().join("failing-antigravity-acp");
+    std::fs::write(&failing_server, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&failing_server, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let harness = AcpHarness::antigravity().with_executable(&failing_server);
+    let skills = harness
+        .skills(&dir.path().canonicalize().unwrap())
+        .await
+        .expect("local skill discovery must not fail when command probe fails")
+        .expect("ACP harnesses return Some(skills)");
+    assert!(
+        skills.iter().any(|skill| skill.name == "local-only"),
+        "expected local skill to be preserved: {skills:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_sign_out_fails_fast_when_signed_out() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = dir.path().join("signed-out-antigravity");
+    std::fs::write(
+        &server,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+      ;;
+    *'"method":"logout"'*)
+      printf 'Open the following link to authenticate the ACP server: https://accounts.google.com/o/oauth2/auth\n' >&2
+      sleep 60
+      ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let harness = AcpHarness::antigravity().with_executable(&server);
+
+    let err = tokio::time::timeout(Duration::from_secs(5), harness.sign_out())
+        .await
+        .expect("sign_out must fail fast on sign-in prompt instead of waiting 30s")
+        .expect_err("expected NotSignedIn/Protocol error");
+    assert!(
+        err.to_string().contains("isn't signed in"),
+        "unexpected error: {err}"
+    );
+}

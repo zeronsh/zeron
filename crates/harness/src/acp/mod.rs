@@ -36,7 +36,7 @@ use crate::{
     shutdown_child,
 };
 use child::Child;
-use normalize::{map_update, parse_commands, preferred_allow_option};
+use normalize::{map_update_with_kinds, parse_commands, preferred_allow_option};
 use subagent::SubagentTracker;
 use subagent_devin::DevinTracker;
 
@@ -1205,6 +1205,7 @@ pub(crate) fn antigravity_skill_dirs() -> Vec<PathBuf> {
     antigravity_paths::home()
         .map(|home| {
             vec![
+                home.join("skills"),
                 home.join("config").join("skills"),
                 home.join("antigravity-cli").join("skills"),
             ]
@@ -1277,8 +1278,23 @@ fn signs_in_to(env: &[(String, std::ffi::OsString)], live: Option<&Path>) -> Opt
     env.iter()
         .rev()
         .find(|(key, _)| key == "GEMINI_HOME")
-        .map(|(_, home)| PathBuf::from(home))
+        .filter(|(_, home)| !home.is_empty())
+        .and_then(|(_, home)| {
+            antigravity_paths::resolve_override(Some(home.as_os_str()))
+                .ok()
+                .or_else(|| Some(PathBuf::from(home)))
+        })
         .or_else(|| live.map(Path::to_path_buf))
+}
+
+fn resolve_antigravity_home(
+    run_env: &std::collections::BTreeMap<String, String>,
+) -> Result<PathBuf, HarnessError> {
+    let override_home = run_env
+        .get("GEMINI_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::ffi::OsStr::new);
+    antigravity_paths::resolve_override(override_home)
 }
 
 pub const ANTIGRAVITY_SSH_FILE_STORAGE_VALUE: &str = "127.0.0.1 0 127.0.0.1 0";
@@ -1502,12 +1518,7 @@ async fn antigravity_has_active_background_task(
     {
         return false;
     }
-    let home = run_env
-        .get("GEMINI_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| antigravity_home().ok());
-    let Some(home) = home else {
+    let Some(home) = resolve_antigravity_home(run_env).ok() else {
         return false;
     };
     let db_path = home
@@ -2203,20 +2214,18 @@ impl AcpHarness {
         gemini_home: &Path,
     ) -> Result<AntigravityPasteLogin, HarnessError> {
         let (exe, _) = self.resolve_program(false).await?;
+        let effective_home =
+            antigravity_paths::resolve_override(Some(gemini_home.as_os_str()))
+                .unwrap_or_else(|_| gemini_home.to_path_buf());
         let mut cmd = Command::new(&exe);
-        cmd.args(["acp", "--login", "--disable-telemetry"])
-            .arg("--gemini-dir")
-            .arg(gemini_home)
-            .args(["--app-data-dir", "antigravity-acp"]);
+        cmd.args(["acp", "--login", "--disable-telemetry"]);
         crate::compose_child_path(&mut cmd, &exe);
         self.configure_adapter_environment(&mut cmd, &exe);
         if let Some(home) = crate::executable::home_dir() {
             cmd.current_dir(home);
         }
-        cmd.env("GEMINI_HOME", gemini_home)
-            .env("SSH_CONNECTION", ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
-            .env(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV, "1")
-            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+        self.configure_antigravity_cli(&mut cmd, &exe, &effective_home, None, true)
+            .await?;
         if let Ok(browser) = noop_browser() {
             cmd.env("BROWSER", browser);
         }
@@ -2394,7 +2403,7 @@ impl AcpHarness {
     }
 
     pub async fn sign_out(&self) -> Result<(), HarnessError> {
-        let home = std::env::var("HOME").ok();
+        let home = crate::executable::home_dir().map(|p| p.to_string_lossy().into_owned());
         let (_guards, mut child, _stderr, sign_in_prompted) = self
             .spawn_agent(
                 home.as_deref(),
@@ -2428,6 +2437,7 @@ impl AcpHarness {
             )
             .await
         };
+        let flow = unless_sign_in_prompted(flow, &sign_in_prompted, self.spec.display_name);
         let result = tokio::time::timeout(SIGN_OUT_TIMEOUT, flow).await;
         client.close_stdin_for_teardown();
         child.shutdown(self.kill_grace).await;
@@ -2478,7 +2488,10 @@ impl AcpHarness {
         let gemini_home = (self.spec.id == HarnessId::Antigravity)
             .then(antigravity_paths::home)
             .transpose()?;
-        let configured_method = signs_in_to(&env, gemini_home.as_deref())
+        let effective_gemini_home = (self.spec.id == HarnessId::Antigravity)
+            .then(|| signs_in_to(&env, gemini_home.as_deref()))
+            .flatten();
+        let configured_method = effective_gemini_home
             .as_ref()
             .map(|home| {
                 configured_auth_method_in(&home.join("antigravity-acp").join("settings.json"))
@@ -2489,18 +2502,26 @@ impl AcpHarness {
         cmd.args(args);
         crate::compose_child_path(&mut cmd, &exe);
         self.configure_adapter_environment(&mut cmd, &exe);
-        if let Some(home) = std::env::var_os("HOME") {
+        let user_home = crate::executable::home_dir();
+        if let Some(home) = &user_home {
             cmd.current_dir(home);
         }
-        if let Some(home) = gemini_home {
-            cmd.env("GEMINI_HOME", home);
+        if let Some(home) = &effective_gemini_home {
+            self.configure_antigravity_cli(&mut cmd, &exe, home, None, false)
+                .await?;
         }
         self.registry_environment(&mut cmd);
         if let Some(browser) = browser {
             cmd.env("BROWSER", browser);
         }
         for (key, value) in env {
-            cmd.env(key, value);
+            if key == "GEMINI_HOME"
+                && let Some(home) = &effective_gemini_home
+            {
+                cmd.env(key, home);
+            } else {
+                cmd.env(key, value);
+            }
         }
         let scratch = self.adapter_scratch()?;
         if let Some(dir) = &scratch {
@@ -2511,9 +2532,9 @@ impl AcpHarness {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
-            let home = std::env::var_os("HOME");
-            let cwd = home.as_deref().map(std::path::Path::new);
-            crate::executable::spawn_error(e, cwd, || crate::executable::binary_hint(&exe))
+            crate::executable::spawn_error(e, user_home.as_deref(), || {
+                crate::executable::binary_hint(&exe)
+            })
         })?;
         if !exits_on_stdin_eof(self.spec.id) {
             crate::process::ignores_stdin_eof(&mut child);
@@ -3181,12 +3202,61 @@ impl AcpHarness {
 
     pub async fn cli_command(&self, args: &[&str]) -> Result<Command, HarnessError> {
         let (exe, mut launch_args) = self.resolve_program(false).await?;
-        let prefix = launch_args.len().saturating_sub(self.spec.args.len());
-        launch_args.truncate(prefix);
+        let spec_args: Vec<String> = self.spec.args.iter().map(|a| a.to_string()).collect();
+        let server_args = self.antigravity_launch_args(&exe, &spec_args);
+        if launch_args.ends_with(&server_args) {
+            launch_args.truncate(launch_args.len() - server_args.len());
+        } else {
+            let prefix = launch_args.len().saturating_sub(self.spec.args.len());
+            launch_args.truncate(prefix);
+        }
         let mut cmd = Command::new(&exe);
         cmd.args(launch_args).args(args);
         crate::compose_child_path(&mut cmd, &exe);
         Ok(cmd)
+    }
+
+    async fn configure_antigravity_cli(
+        &self,
+        cmd: &mut Command,
+        exe: &Path,
+        effective_home: &Path,
+        access: Option<AccessMode>,
+        force_file_storage: bool,
+    ) -> Result<(), HarnessError> {
+        if is_unified_antigravity_cli(exe) {
+            let home_for_lock = effective_home.to_path_buf();
+            let reads_token_file = tokio::task::spawn_blocking(move || {
+                with_antigravity_token_lock(&home_for_lock, || {
+                    ensure_antigravity_oauth_token_locked(&home_for_lock);
+                    antigravity_reads_unified_token_file(&home_for_lock)
+                })
+            })
+            .await
+            .map_err(|err| {
+                HarnessError::Protocol(format!("antigravity token preparation failed: {err}"))
+            })??;
+            cmd.arg("--gemini-dir")
+                .arg(effective_home)
+                .args(["--app-data-dir", "antigravity-acp"]);
+            if access == Some(AccessMode::FullAccess) {
+                cmd.arg("--dangerously-skip-permissions");
+            }
+            cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+            if force_file_storage || reads_token_file {
+                cmd.env("SSH_CONNECTION", ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
+                    .env(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV, "1");
+            } else if std::env::var("SSH_CONNECTION").as_deref()
+                == Ok(ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
+            {
+                cmd.env_remove("SSH_CONNECTION")
+                    .env_remove(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV);
+            }
+        } else if force_file_storage || antigravity_reads_legacy_token_file(effective_home) {
+            cmd.env("AGY_ACP_FORCE_FILE_STORAGE", "1");
+        }
+        cmd.env("GEMINI_HOME", effective_home);
+        Ok(())
     }
 
     fn configure_adapter_environment(&self, cmd: &mut Command, executable: &Path) {
@@ -3238,45 +3308,12 @@ impl AcpHarness {
             cmd.current_dir(cwd);
         }
         self.registry_environment(&mut cmd);
+        let mut effective_antigravity_home = None;
         if self.spec.id == HarnessId::Antigravity {
-            let effective_home = run_env
-                .get("GEMINI_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .map(Ok)
-                .unwrap_or_else(antigravity_paths::home)?;
-            if is_unified_antigravity_cli(&exe) {
-                let home_for_lock = effective_home.clone();
-                let use_file_storage = tokio::task::spawn_blocking(move || {
-                    with_antigravity_token_lock(&home_for_lock, || {
-                        ensure_antigravity_oauth_token_locked(&home_for_lock);
-                        antigravity_reads_unified_token_file(&home_for_lock)
-                    })
-                })
-                .await
-                .map_err(|err| {
-                    HarnessError::Protocol(format!("antigravity token preparation failed: {err}"))
-                })??;
-                cmd.arg("--gemini-dir")
-                    .arg(&effective_home)
-                    .args(["--app-data-dir", "antigravity-acp"]);
-                if access == Some(AccessMode::FullAccess) {
-                    cmd.arg("--dangerously-skip-permissions");
-                }
-                cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
-                if use_file_storage {
-                    cmd.env("SSH_CONNECTION", ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
-                        .env(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV, "1");
-                } else if std::env::var("SSH_CONNECTION").as_deref()
-                    == Ok(ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
-                {
-                    cmd.env_remove("SSH_CONNECTION")
-                        .env_remove(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV);
-                }
-            } else if antigravity_reads_legacy_token_file(&effective_home) {
-                cmd.env("AGY_ACP_FORCE_FILE_STORAGE", "1");
-            }
-            cmd.env("GEMINI_HOME", &effective_home);
+            let effective_home = resolve_antigravity_home(run_env)?;
+            self.configure_antigravity_cli(&mut cmd, &exe, &effective_home, access, false)
+                .await?;
+            effective_antigravity_home = Some(effective_home);
             match noop_browser() {
                 Ok(browser) => {
                     cmd.env("BROWSER", browser);
@@ -3305,6 +3342,9 @@ impl AcpHarness {
             None
         };
         crate::apply_run_env(&mut cmd, run_env);
+        if let Some(home) = &effective_antigravity_home {
+            cmd.env("GEMINI_HOME", home);
+        }
         if let Some(proxy) = &thoughts_proxy {
             cmd.env(ccpa_thoughts::CCPA_BASE_URL_ENV, proxy.base_url());
             cmd.env(ccpa_thoughts::CLOUD_CODE_URL_ENV, proxy.base_url());
@@ -3350,13 +3390,14 @@ impl AcpHarness {
         &self,
         cwd: Option<&std::path::Path>,
     ) -> Result<Vec<SlashCommand>, HarnessError> {
+        let env = crate::catalog_env::get(self.id());
         let (_guards, mut child, _stderr, sign_in_prompted) = self
             .spawn_agent(
                 cwd.and_then(|p| p.to_str()),
                 false,
                 &[],
                 None,
-                &Default::default(),
+                &env,
                 false,
                 None,
             )
@@ -3816,10 +3857,17 @@ impl Harness for AcpHarness {
             && live.cwd == next.cwd
             && live.access == next.access
             && live.plan == next.plan
+            && live.system_instructions == next.system_instructions
+            && live.mcp == next.mcp
+            && live.extra_mcp == next.extra_mcp
             && self.access_for(live) == self.access_for(next)
     }
     fn reconfigures_in_place(&self, live: &RunRequest, next: &RunRequest) -> bool {
         live.cwd == next.cwd
+            && live.plan == next.plan
+            && live.system_instructions == next.system_instructions
+            && live.mcp == next.mcp
+            && live.extra_mcp == next.extra_mcp
             && self.access_for(next).is_some()
             && self.access_for(live) == self.access_for(next)
             && (next.model.is_some() || live.model.is_none())
@@ -3900,7 +3948,6 @@ impl Harness for AcpHarness {
         let extra = if self.id() == HarnessId::Antigravity {
             let root = antigravity_paths::home()?.join("antigravity-acp");
             vec![
-                root.join("settings.json"),
                 root.join("oauth_creds.json"),
                 root.join("google_accounts.json"),
                 root.join("credentials.json"),
@@ -3928,7 +3975,13 @@ impl Harness for AcpHarness {
                             .refresh(&exe, self.model_discovery_timeout)
                             .await
                     } else {
-                        self.discover_models().await
+                        self.discover_models().await.map_err(|error| {
+                            if is_auth_required(&error) {
+                                HarnessError::NotSignedIn(signed_out(self.display_name(), &error))
+                            } else {
+                                error
+                            }
+                        })
                     }
                 },
             )
@@ -3958,12 +4011,25 @@ impl Harness for AcpHarness {
         if self.id() == HarnessId::Fx {
             return crate::skills::discover(self.id(), cwd).await.map(Some);
         }
-        let (mut skills, commands) = tokio::try_join!(
+        let (skills, commands) = tokio::join!(
             crate::skills::discover(self.id(), cwd),
             self.workspace_commands
                 .get(cwd, self.discover_commands(Some(cwd))),
-        )?;
-        crate::skills::attach_advertised_commands(self.id(), &mut skills, &commands);
+        );
+        let mut skills = skills?;
+        match commands {
+            Ok(commands) => {
+                crate::skills::attach_advertised_commands(self.id(), &mut skills, &commands);
+            }
+            Err(error) => {
+                tracing::debug!(
+                    target: "zeron_harness::acp",
+                    harness = ?self.id(),
+                    %error,
+                    "command discovery failed during skill scan; returning local skills only"
+                );
+            }
+        }
         Ok(Some(skills))
     }
 
@@ -4158,12 +4224,7 @@ impl AcpHarness {
             _ => None,
         };
         let eligibility_home = if self.spec.id == HarnessId::Antigravity {
-            request
-                .env
-                .get("GEMINI_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| antigravity_paths::home().ok())
+            resolve_antigravity_home(&request.env).ok()
         } else {
             None
         };
@@ -4692,21 +4753,24 @@ fn config_option_sets(
 
 enum SubagentObserver {
     Devin(DevinTracker),
-    Grok(SubagentTracker),
+    Grok {
+        tracker: SubagentTracker,
+        tool_kinds: std::collections::HashMap<String, String>,
+    },
 }
 
 impl SubagentObserver {
     fn observe(&mut self, update: &Value) {
         match self {
             SubagentObserver::Devin(_) => {}
-            SubagentObserver::Grok(tracker) => tracker.observe(update),
+            SubagentObserver::Grok { tracker, .. } => tracker.observe(update),
         }
     }
 
     fn finish_open(&mut self, status: DoneStatus) -> Vec<AgentEvent> {
         match self {
             SubagentObserver::Devin(tracker) => tracker.finish_open(status),
-            SubagentObserver::Grok(_) => Vec::new(),
+            SubagentObserver::Grok { .. } => Vec::new(),
         }
     }
 }
@@ -4724,9 +4788,12 @@ fn session_update_events(
     match method {
         "session/update" => match subagents {
             SubagentObserver::Devin(tracker) => tracker.map(update),
-            _ => {
-                subagents.observe(update);
-                map_update(update)
+            SubagentObserver::Grok {
+                tracker,
+                tool_kinds,
+            } => {
+                tracker.observe(update);
+                map_update_with_kinds(update, tool_kinds)
             }
         },
         "_x.ai/session_notification" => {
@@ -6184,11 +6251,14 @@ async fn run_session(session: Session) {
     let mut subagents = if harness == HarnessId::Devin {
         SubagentObserver::Devin(DevinTracker::default())
     } else {
-        SubagentObserver::Grok(SubagentTracker::new(
-            session_id.clone(),
-            event_tx.clone(),
-            sessions_root,
-        ))
+        SubagentObserver::Grok {
+            tracker: SubagentTracker::new(
+                session_id.clone(),
+                event_tx.clone(),
+                sessions_root,
+            ),
+            tool_kinds: std::collections::HashMap::new(),
+        }
     };
 
     let mut prompt_seq: u64 = 1;

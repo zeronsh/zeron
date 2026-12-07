@@ -124,16 +124,24 @@ pub(crate) fn context(
         HarnessId::Hermes => &["HERMES_", "OPENAI_", "ANTHROPIC_"],
         HarnessId::Pi => &["PI_", "OPENAI_", "ANTHROPIC_"],
         HarnessId::Devin => &["DEVIN_"],
-        HarnessId::Antigravity => &["GEMINI_", "GOOGLE_"],
+        HarnessId::Antigravity => &["GEMINI_", "GOOGLE_", "AGY_ACP_"],
         HarnessId::Cursor => &["CURSOR_"],
         HarnessId::Fx => &["FX_", "AI_GATEWAY_", "OPENAI_", "ANTHROPIC_"],
         _ => &[],
     };
+    let exact_env: &[&str] = match id {
+        HarnessId::Antigravity => &[
+            "ANTIGRAVITY_ACP_EXECUTABLE",
+            "ANTIGRAVITY_HARNESS_PATH",
+            "CLOUD_CODE_URL",
+        ],
+        _ => &[],
+    };
     let mut env: Vec<_> = std::env::vars_os()
         .filter(|(key, _)| {
-            prefixes
-                .iter()
-                .any(|prefix| key.to_string_lossy().starts_with(prefix))
+            let name = key.to_string_lossy();
+            prefixes.iter().any(|prefix| name.starts_with(prefix))
+                || exact_env.iter().any(|exact| name == *exact)
         })
         .collect();
     env.sort();
@@ -201,11 +209,14 @@ fn hash_antigravity_oauth(hash: &mut Sha256, acp_dir: &Path) -> Result<(), Harne
                         field(hash, rt.as_bytes());
                         return Ok(());
                     }
-                    let access = doc
-                        .pointer("/token/access_token")
-                        .or_else(|| doc.get("access_token"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty());
+                    fn non_expired(value: Option<&serde_json::Value>) -> Option<&str> {
+                        value
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty() && *s != "expired")
+                    }
+                    let access = non_expired(doc.pointer("/token/access_token"))
+                        .or_else(|| non_expired(doc.get("access_token")))
+                        .or_else(|| non_expired(doc.get("token")));
                     if let Some(at) = access {
                         hash.update([2]);
                         field(hash, b"at");
@@ -315,6 +326,24 @@ mod tests {
         std::fs::remove_file(dir.path().join("antigravity-oauth-token")).unwrap();
         std::fs::remove_file(dir.path().join("acp_token.json")).unwrap();
         assert_eq!(key(), signed_out);
+
+        std::fs::write(
+            dir.path().join("acp_token.json"),
+            r#"{"token":"ya29.legacy-only"}"#,
+        )
+        .unwrap();
+        let legacy_access = key();
+        assert_ne!(legacy_access, signed_out);
+        std::fs::write(
+            dir.path().join("antigravity-oauth-token"),
+            r#"{"token":{"access_token":"expired"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            key(),
+            legacy_access,
+            "expired sentinel in unified token must not shadow legacy token field"
+        );
     }
 
     #[cfg(unix)]

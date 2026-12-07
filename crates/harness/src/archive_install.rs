@@ -505,10 +505,11 @@ fn extract_zip_blocking(archive_path: &Path, dest: &Path) -> Result<(), HarnessE
         let mut entry = archive.by_index(index).map_err(|error| {
             HarnessError::Install(format!("could not read archive entry {index}: {error}"))
         })?;
-        extracted = extracted.checked_add(entry.size()).ok_or_else(|| {
+        let remaining = MAX_EXTRACTED_BYTES.saturating_sub(extracted);
+        let declared_total = extracted.checked_add(entry.size()).ok_or_else(|| {
             HarnessError::Install("archive's extracted size overflows its limit".into())
         })?;
-        if extracted > MAX_EXTRACTED_BYTES {
+        if declared_total > MAX_EXTRACTED_BYTES {
             return Err(HarnessError::Install(format!(
                 "archive expands beyond the {} MiB limit",
                 MAX_EXTRACTED_BYTES / (1024 * 1024)
@@ -529,7 +530,14 @@ fn extract_zip_blocking(archive_path: &Path, dest: &Path) -> Result<(), HarnessE
             std::fs::create_dir_all(parent)?;
         }
         let mut output_file = std::fs::File::create(&output)?;
-        let copied = std::io::copy(&mut entry, &mut output_file)?;
+        let mut limited = std::io::Read::take(&mut entry, remaining.saturating_add(1));
+        let copied = std::io::copy(&mut limited, &mut output_file)?;
+        if copied > remaining {
+            return Err(HarnessError::Install(format!(
+                "archive expands beyond the {} MiB limit",
+                MAX_EXTRACTED_BYTES / (1024 * 1024)
+            )));
+        }
         if copied != entry.size() {
             return Err(HarnessError::Install(format!(
                 "archive entry {} extracted {copied} bytes but declared {}",
@@ -537,6 +545,9 @@ fn extract_zip_blocking(archive_path: &Path, dest: &Path) -> Result<(), HarnessE
                 entry.size()
             )));
         }
+        extracted = extracted.checked_add(copied).ok_or_else(|| {
+            HarnessError::Install("archive's extracted size overflows its limit".into())
+        })?;
         output_file.flush()?;
     }
     Ok(())
