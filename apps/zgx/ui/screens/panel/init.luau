@@ -152,11 +152,16 @@ end
 
 local no_project_panel = false
 
-local function route_key(): string?
+local function shell_route(): any
 	local ok, route = pcall(function(): any
 		return (require :: any)("@app/screens/shell/route")
 	end)
-	if not ok or not route then
+	return if ok then route else nil
+end
+
+local function route_key(): string?
+	local route = shell_route()
+	if not route then
 		return nil
 	end
 	local session = if route.session then route.session:peek() else nil
@@ -515,7 +520,12 @@ M.Panel = ui.component(function(props: Props): Node
 		no_project_panel = true
 	end
 	local key = ui.computed(function(): string?
-		return state.key(read(session), read(project), read(page)) or (if props.no_project then state.NO_PROJECT else nil)
+		local k = state.key(read(session), read(project), read(page))
+		if k or not props.no_project then
+			return k
+		end
+		local route = shell_route()
+		return if not route or (route.chat and route.chat:get().name == "home") then state.NO_PROJECT else nil
 	end)
 	local leaving = ui.use_state(nil :: { key: string, tab: Tab }?)
 	local function held(k: string?): Tab?
