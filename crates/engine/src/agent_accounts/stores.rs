@@ -359,6 +359,7 @@ fn unresolved(store_key: &str, upstream: Upstream) -> Detected {
         claude_config: None,
         store_key: Some(store_key.to_string()),
         identity_known: false,
+        credentials_verified: false,
     }
 }
 
@@ -809,7 +810,7 @@ impl AgentAccounts {
         let fingerprint = format!("{store_key}:{}", hashed_key(&secret));
         let cached = lock(&self.inner.identities).get(&fingerprint).cloned();
         let (account_key, profile) = match cached {
-            Some(IdentityLookup::Known(key, profile)) => (key, profile),
+            Some(IdentityLookup::Known(key, profile, _)) => (key, profile),
             Some(IdentityLookup::Failed(at)) if at.elapsed() < IDENTITY_RETRY => return None,
             _ => {
                 let known = match upstream {
@@ -821,7 +822,9 @@ impl AgentAccounts {
                     Upstream::OpenAi => None,
                 };
                 let lookup = match &known {
-                    Some((key, profile)) => IdentityLookup::Known(key.clone(), profile.clone()),
+                    Some((key, profile)) => {
+                        IdentityLookup::Known(key.clone(), profile.clone(), None)
+                    }
                     None => IdentityLookup::Failed(Instant::now()),
                 };
                 lock(&self.inner.identities).insert(fingerprint, lookup);
@@ -836,6 +839,16 @@ impl AgentAccounts {
         store_key: &str,
         access_token: &str,
     ) -> Option<(String, SlotProfile)> {
+        self.anthropic_identity_with_org(store_key, access_token)
+            .await
+            .map(|(key, profile, _)| (key, profile))
+    }
+
+    pub(super) async fn anthropic_identity_with_org(
+        &self,
+        store_key: &str,
+        access_token: &str,
+    ) -> Option<(String, SlotProfile, Option<String>)> {
         let response = self
             .inner
             .http
@@ -860,6 +873,7 @@ impl AgentAccounts {
         let org = profile.get("organization").cloned().unwrap_or_default();
         let email = str_field(account, "email_address")?;
         let uuid = str_field(account, "uuid").unwrap_or_else(|| email.clone());
+        let org_uuid = str_field(&org, "uuid");
         Some((
             format!("{store_key}:{uuid}"),
             SlotProfile {
@@ -875,6 +889,7 @@ impl AgentAccounts {
                 .or_else(|| Some("Claude".to_string())),
                 auth_kind: AgentAuthKind::Oauth,
             },
+            org_uuid,
         ))
     }
 
@@ -986,6 +1001,7 @@ impl AgentAccounts {
                     saved_at: 0,
                     created_at: None,
                     store_key: Some(provider.clone()),
+                    credentials_verified: false,
                     source_fingerprint: None,
                 });
             }

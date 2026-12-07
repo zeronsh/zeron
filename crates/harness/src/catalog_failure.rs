@@ -46,9 +46,12 @@ impl CatalogFailure {
             _ => {}
         }
         let text = error.to_string().to_ascii_lowercase();
-        if text.contains("enoent")
-            || text.contains("harness binary not found")
-            || text.contains("no such file or directory")
+        let runtime_fs_enoent =
+            text.contains("enoent: no such file or directory,") && !text.contains("spawn ");
+        if !runtime_fs_enoent
+            && (text.contains("enoent")
+                || text.contains("harness binary not found")
+                || text.contains("no such file or directory"))
         {
             return CatalogFailureCode::MissingExecutable;
         }
@@ -114,6 +117,10 @@ mod tests {
             ("HTTP 401", CatalogFailureCode::AuthRequired),
             ("status: 403", CatalogFailureCode::AuthRequired),
             ("spawn ENOENT", CatalogFailureCode::MissingExecutable),
+            (
+                "claude exited unexpectedly (exit code 1): Error: ENOENT: no such file or directory, open '/tmp/plugin.json'",
+                CatalogFailureCode::Failed,
+            ),
             ("operation timed out", CatalogFailureCode::Timeout),
             ("model v401 not found", CatalogFailureCode::Failed),
             ("rate limit 429", CatalogFailureCode::Failed),

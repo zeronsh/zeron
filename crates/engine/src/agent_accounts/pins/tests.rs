@@ -58,6 +58,7 @@ fn claude_slot(uuid: &str, email: &str, access: &str, expires_at: i64) -> Slot {
         saved_at: now_ms(),
         created_at: None,
         store_key: None,
+        credentials_verified: true,
         source_fingerprint: None,
     }
 }
@@ -314,6 +315,7 @@ async fn a_pinned_muse_chat_runs_on_its_accounts_own_config_root() {
         saved_at: now_ms(),
         created_at: None,
         store_key: None,
+        credentials_verified: false,
         source_fingerprint: None,
     };
     accounts.write_slot(&slot).unwrap();

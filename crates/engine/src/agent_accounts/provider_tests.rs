@@ -453,6 +453,7 @@ async fn a_rejected_saved_grok_token_refreshes_once_against_its_issuer() {
         saved_at: 1,
         created_at: None,
         store_key: detected.store_key,
+        credentials_verified: false,
         source_fingerprint: None,
     };
     accounts.write_slot(&slot).unwrap();
@@ -530,6 +531,7 @@ async fn antigravity_usage_is_its_projects_limits_and_its_paid_plan() {
         saved_at: 1,
         created_at: None,
         store_key: None,
+        credentials_verified: false,
         source_fingerprint: None,
     };
     let filed = slot(
@@ -1811,6 +1813,7 @@ async fn keyed_logins_probe_the_vendor_behind_them() {
         saved_at: 1,
         created_at: None,
         store_key: Some("github-copilot".into()),
+        credentials_verified: false,
         source_fingerprint: None,
     };
     let usage = accounts.keyed_usage(HarnessId::Pi, &copilot).await.unwrap();

@@ -59,6 +59,7 @@ struct Agents {
     update_status: RefCell<HashMap<String, Update>>,
     target: RefCell<Option<String>>,
     device_accounts: RefCell<BTreeMap<String, DeviceAccounts>>,
+    switch_locks: RefCell<HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>,
     device_shared: RefCell<Vec<Shared>>,
     installing: RefCell<Vec<String>>,
     logins: RefCell<HashMap<String, Login>>,
@@ -70,7 +71,6 @@ struct Agents {
     reset_keys: RefCell<HashMap<(String, String), String>>,
     reset_generation: Cell<u64>,
     changes: RefCell<HashMap<String, u64>>,
-    visits: Cell<u64>,
 }
 
 const RESET_SHOWN: Duration = Duration::from_secs(5 * 60);
@@ -178,13 +178,18 @@ pub fn install(host: &ScriptHost) {
         });
         let weak = Rc::downgrade(&agents);
         engine::get().on_connect(move |rpc| {
+            let closed = rpc.is_closed();
             engine::get().spawn(learn_icons());
             let Some(agents) = weak.upgrade() else { return };
             agents.watch_updates(rpc);
+            if closed {
+                return;
+            }
             if agents.wanted.get() {
                 let agents = agents.clone();
                 engine::get().spawn(async move { agents.load().await });
             }
+            agents.reload_watched_devices();
         });
     }
 
@@ -555,6 +560,7 @@ impl Agents {
             update_status: RefCell::default(),
             target: RefCell::default(),
             device_accounts: RefCell::default(),
+            switch_locks: RefCell::default(),
             device_shared: RefCell::default(),
             installing: RefCell::default(),
             logins: RefCell::default(),
@@ -566,7 +572,6 @@ impl Agents {
             reset_keys: RefCell::default(),
             reset_generation: Cell::new(0),
             changes: RefCell::default(),
-            visits: Cell::new(0),
         }
     }
 
@@ -765,7 +770,6 @@ impl Agents {
             return;
         }
         *self.target.borrow_mut() = target;
-        self.visits.set(self.visits.get() + 1);
         let leaving: Vec<(Option<String>, String)> = self
             .logins
             .borrow()
@@ -812,7 +816,10 @@ impl Agents {
             self.publish();
         }
         match engine::get()
-            .call("ListHarnesses", self.addressed(json!({ "includeRegistry": true })))
+            .call(
+                "ListHarnesses",
+                self.addressed(json!({ "includeRegistry": true, "refresh": true })),
+            )
             .await
         {
             Ok(Json::Array(list)) if self.loading.get() == run => {
@@ -913,34 +920,55 @@ impl Agents {
 
     async fn load_accounts(&self, fresh_usage: bool) {
         let params = self.addressed(json!({ "forceUsage": fresh_usage }));
-        let asked_of = self.target.borrow().clone();
-        let key = asked_of.clone().unwrap_or_default();
-        let (visit, change) = (self.visits.get(), self.change_of(&key));
+        let key = self.target.borrow().clone().unwrap_or_default();
+        let generation = self.start_device_load(&key);
         match engine::get().call("ListAgentAccounts", params).await {
-            Ok(_) if *self.target.borrow() != asked_of || self.visits.get() != visit || self.change_of(&key) != change => {}
-            Ok(snapshot) => self.take_accounts(&snapshot),
+            Ok(snapshot) => {
+                self.keep_device_if_current(key, generation, &snapshot);
+            }
             Err(error) => eprintln!("zeron-zgx: agents: accounts unavailable: {error}"),
         }
     }
 
-    fn take_accounts(&self, snapshot: &Json) {
+    fn take_accounts_for(&self, key: String, snapshot: &Json) {
+        self.changed(&key);
+        self.invalidate_device_loads(&key);
+        if self.target.borrow().as_deref().unwrap_or_default() == key {
+            self.apply_accounts_snapshot(key, snapshot);
+        } else {
+            self.keep_device(key, snapshot);
+        }
+    }
+
+    fn apply_accounts_snapshot(&self, key: String, snapshot: &Json) {
+        let Some(accounts) = snapshot["accounts"].as_array() else { return };
         let mut by: BTreeMap<String, Vec<Json>> = BTreeMap::new();
-        for account in snapshot["accounts"].as_array().into_iter().flatten() {
+        for account in accounts {
             if let Some(harness) = account["harness"].as_str() {
                 by.entry(harness.into()).or_default().push(account.clone());
             }
         }
         *self.accounts.borrow_mut() = by;
         self.publish();
-        let key = self.target.borrow().clone().unwrap_or_default();
         self.keep_device(key, snapshot);
+    }
+
+    fn displayed_device_accounts(device: &DeviceAccounts) -> Vec<Json> {
+        let mut rows = device.accounts.clone();
+        for pending in &device.pending_switches {
+            if pending.base_version == device.rows_version {
+                mark_switched(&mut rows, &pending.harness, &pending.account);
+            }
+        }
+        rows
     }
 
     fn device_value(&self) -> Value {
         let devices = self.device_accounts.borrow();
         Value::record(devices.iter().map(|(key, device)| {
             let cloud = key == zeron_proto::CLOUD_ACCOUNTS_DEVICE;
-            (key.as_str(), device_accounts_value(&device.accounts, cloud))
+            let rows = Self::displayed_device_accounts(device);
+            (key.as_str(), device_accounts_value(&rows, cloud))
         }))
     }
 
@@ -951,6 +979,42 @@ impl Agents {
         }
     }
 
+    fn start_device_load(&self, key: &str) -> u64 {
+        let mut devices = self.device_accounts.borrow_mut();
+        let device = devices.entry(key.to_owned()).or_default();
+        device.next_load = device.next_load.wrapping_add(1);
+        device.next_load
+    }
+
+    fn invalidate_device_loads(&self, key: &str) {
+        let mut devices = self.device_accounts.borrow_mut();
+        let device = devices.entry(key.to_owned()).or_default();
+        device.next_load = device.next_load.wrapping_add(1);
+        device.applied_load = device.next_load;
+    }
+
+    fn is_current_device_load(&self, key: &str, generation: u64) -> bool {
+        self.device_accounts
+            .borrow()
+            .get(key)
+            .is_some_and(|device| generation > device.applied_load)
+    }
+
+    fn keep_device_if_current(&self, key: String, generation: u64, snapshot: &Json) -> bool {
+        if snapshot["accounts"].as_array().is_none() || !self.is_current_device_load(&key, generation) {
+            return false;
+        }
+        if let Some(device) = self.device_accounts.borrow_mut().get_mut(&key) {
+            device.applied_load = generation;
+        }
+        if self.target.borrow().as_deref().unwrap_or_default() == key {
+            self.apply_accounts_snapshot(key, snapshot);
+        } else {
+            self.keep_device(key, snapshot);
+        }
+        true
+    }
+
     fn keep_device(&self, key: String, snapshot: &Json) {
         let Some(accounts) = snapshot["accounts"].as_array() else { return };
         let changed = {
@@ -959,6 +1023,20 @@ impl Agents {
             let changed = if device.seen { changed_logins(&device.accounts, accounts) } else { Vec::new() };
             device.seen = true;
             device.accounts = accounts.clone();
+            device.rows_version = device.rows_version.wrapping_add(1);
+            let version = device.rows_version;
+            device.pending_switches.retain_mut(|pending| {
+                let exists = accounts.iter().any(|row| {
+                    row["harness"].as_str() == Some(pending.harness.as_str())
+                        && row["id"].as_str() == Some(pending.account.as_str())
+                });
+                if pending.queued && exists {
+                    pending.base_version = version;
+                    true
+                } else {
+                    false
+                }
+            });
             changed
         };
         self.publish_devices();
@@ -978,69 +1056,247 @@ impl Agents {
         }
     }
 
-    fn load_device(self: &Rc<Self>, key: String, force: bool) {
-        let paint_first = {
-            let mut devices = self.device_accounts.borrow_mut();
-            let device = devices.entry(key.clone()).or_default();
-            if force {
-                if device.last_forced.is_some_and(|at| at.elapsed() < DEVICE_USAGE_MIN) {
-                    return;
-                }
-                device.last_forced = Some(Instant::now());
+    fn reload_watched_devices(self: &Rc<Self>) {
+        let keys = self.take_watched_device_keys();
+        for key in keys {
+            self.load_device(key, true);
+        }
+    }
+
+    fn take_watched_device_keys(&self) -> Vec<String> {
+        let mut devices = self.device_accounts.borrow_mut();
+        devices
+            .iter_mut()
+            .filter(|(_, device)| device.asked)
+            .map(|(key, device)| {
+                device.last_forced = None;
+                device.next_load = device.next_load.wrapping_add(1);
+                device.applied_load = device.next_load;
+                key.clone()
+            })
+            .collect()
+    }
+
+    fn reserve_device_load(&self, key: &str, force: bool) -> Option<(Option<u64>, Option<u64>, u64)> {
+        let mut devices = self.device_accounts.borrow_mut();
+        let device = devices.entry(key.to_owned()).or_default();
+        let force_token = if force {
+            if device.last_forced.is_some_and(|(at, _)| at.elapsed() < DEVICE_USAGE_MIN) {
+                return None;
             }
-            force && device.accounts.is_empty()
+            device.force_token = device.force_token.wrapping_add(1);
+            let token = device.force_token;
+            device.last_forced = Some((Instant::now(), token));
+            Some(token)
+        } else {
+            None
+        };
+        let paint_generation = if force && device.accounts.is_empty() {
+            device.next_load = device.next_load.wrapping_add(1);
+            Some(device.next_load)
+        } else {
+            None
+        };
+        device.next_load = device.next_load.wrapping_add(1);
+        Some((paint_generation, force_token, device.next_load))
+    }
+
+    fn clear_failed_force(&self, key: &str, token: u64) {
+        if let Some(device) = self.device_accounts.borrow_mut().get_mut(key)
+            && device.last_forced.is_some_and(|(_, current)| current == token)
+        {
+            device.last_forced = None;
+        }
+    }
+
+    fn load_device(self: &Rc<Self>, key: String, force: bool) {
+        let Some((paint_generation, force_token, generation)) = self.reserve_device_load(&key, force) else {
+            return;
         };
         let me = self.clone();
+        let mut reservation = ForceReservation {
+            agents: self.clone(),
+            key: key.clone(),
+            token: force_token,
+        };
         engine::get().spawn(async move {
             let target = (!key.is_empty()).then_some(key.as_str());
             let params = |force: bool| addressed_to(target, json!({ "forceUsage": force }));
-            let change = me.change_of(&key);
-            if paint_first
-                && let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(false)).await
-                && me.change_of(&key) == change
-            {
-                me.keep_device(key.clone(), &snapshot);
+            if let Some(paint_gen) = paint_generation {
+                if !me.is_current_device_load(&key, paint_gen) {
+                    return;
+                }
+                if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(false)).await
+                    && !me.keep_device_if_current(key.clone(), paint_gen, &snapshot)
+                {
+                    return;
+                }
+            }
+            if !me.is_current_device_load(&key, generation) {
+                return;
             }
             if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(force)).await
-                && me.change_of(&key) == change
+                && me.keep_device_if_current(key.clone(), generation, &snapshot)
             {
-                me.keep_device(key.clone(), &snapshot);
+                reservation.keep();
             }
         });
     }
 
-    async fn switch_on(self: Rc<Self>, key: String, id: String, account: String) -> Result<Value, &'static str> {
-        let before = self.device_accounts.borrow().get(&key).map(|d| d.accounts.clone());
-        let change = self.change_of(&key);
-        if let Some(device) = self.device_accounts.borrow_mut().get_mut(&key) {
-            mark_switched(&mut device.accounts, &id, &account);
+    fn begin_optimistic_switch(&self, key: &str, id: &str, account: &str) -> Option<u64> {
+        let mut devices = self.device_accounts.borrow_mut();
+        let device = devices.get_mut(key)?;
+        device.next_load = device.next_load.wrapping_add(1);
+        device.applied_load = device.next_load;
+        device.switch_seq = device.switch_seq.wrapping_add(1);
+        let switch_id = device.switch_seq;
+        device.pending_switches.push(PendingSwitch {
+            id: switch_id,
+            harness: id.to_owned(),
+            account: account.to_owned(),
+            base_version: device.rows_version,
+            queued: true,
+        });
+        Some(switch_id)
+    }
+
+    fn remove_pending_switch(&self, key: &str, switch_id: u64) -> bool {
+        let mut devices = self.device_accounts.borrow_mut();
+        let Some(device) = devices.get_mut(key) else {
+            return false;
+        };
+        let before = device.pending_switches.len();
+        device.pending_switches.retain(|p| p.id != switch_id);
+        device.pending_switches.len() != before
+    }
+
+    fn rollback_optimistic_switch(&self, key: &str, switch_id: Option<u64>) -> bool {
+        let Some(switch_id) = switch_id else {
+            return false;
+        };
+        let removed = self.remove_pending_switch(key, switch_id);
+        if removed {
+            self.publish_devices();
         }
+        removed
+    }
+
+    fn prune_switch_lock(&self, key: &str) {
+        let mut locks = self.switch_locks.borrow_mut();
+        if locks
+            .get(key)
+            .is_some_and(|lock| std::sync::Arc::strong_count(lock) == 1)
+        {
+            locks.remove(key);
+        }
+    }
+
+    async fn lock_device_switch(self: &Rc<Self>, key: &str) -> SwitchLockGuard {
+        let lock = self
+            .switch_locks
+            .borrow_mut()
+            .entry(key.to_owned())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .clone();
+        let mut guard = SwitchLockGuard {
+            agents: self.clone(),
+            key: key.to_owned(),
+            permit: None,
+            lock: Some(lock.clone()),
+        };
+        let permit = lock
+            .acquire_owned()
+            .await
+            .expect("device switch semaphore is never closed");
+        guard.permit = Some(permit);
+        guard
+    }
+
+    fn reapply_pending_switch(
+        &self,
+        key: &str,
+        switch_id: Option<u64>,
+        id: &str,
+        account: &str,
+    ) -> Option<u64> {
+        let mut devices = self.device_accounts.borrow_mut();
+        let device = devices.get_mut(key)?;
+        device.next_load = device.next_load.wrapping_add(1);
+        device.applied_load = device.next_load;
+        let version = device.rows_version;
+        if let Some(existing_id) = switch_id
+            && let Some(entry) = device
+                .pending_switches
+                .iter_mut()
+                .find(|p| p.id == existing_id)
+        {
+            entry.base_version = version;
+            entry.queued = false;
+            return Some(existing_id);
+        }
+        let next_id = switch_id.unwrap_or_else(|| {
+            device.switch_seq = device.switch_seq.wrapping_add(1);
+            device.switch_seq
+        });
+        device.pending_switches.push(PendingSwitch {
+            id: next_id,
+            harness: id.to_owned(),
+            account: account.to_owned(),
+            base_version: version,
+            queued: false,
+        });
+        Some(next_id)
+    }
+
+    async fn switch_on(self: Rc<Self>, key: String, id: String, account: String) -> Result<Value, &'static str> {
+        self.switch_on_with(key, id, account, |params| async move {
+            engine::get()
+                .call("ActivateAgentAccount", params)
+                .await
+                .map_err(|error| {
+                    eprintln!("zeron-zgx: agents: ActivateAgentAccount failed: {error}");
+                    fail(&error)
+                })
+        })
+        .await
+    }
+
+    async fn switch_on_with<F, Fut>(
+        self: Rc<Self>,
+        key: String,
+        id: String,
+        account: String,
+        call: F,
+    ) -> Result<Value, &'static str>
+    where
+        F: FnOnce(Json) -> Fut,
+        Fut: std::future::Future<Output = Result<Json, &'static str>>,
+    {
+        let switch_id = self.begin_optimistic_switch(&key, &id, &account);
+        let mut guard = PendingSwitchGuard {
+            agents: self.clone(),
+            key: key.clone(),
+            switch_id,
+        };
+        self.publish_devices();
+        let _lock = self.lock_device_switch(&key).await;
+        guard.switch_id = self.reapply_pending_switch(&key, guard.switch_id, &id, &account);
         self.publish_devices();
         let target = (!key.is_empty()).then_some(key.as_str());
         let params = addressed_to(target, json!({ "harness": id, "accountId": account }));
-        match engine::get().call("ActivateAgentAccount", params).await {
+        match call(params).await {
             Ok(snapshot) => {
-                if let (Some(before), Some(device)) = (before, self.device_accounts.borrow_mut().get_mut(&key)) {
-                    device.accounts = before;
-                }
-                self.keep_device(key.clone(), &snapshot);
-                self.changed(&key);
-                if self.target.borrow().as_deref().unwrap_or_default() == key {
-                    self.take_accounts(&snapshot);
+                if snapshot["accounts"].as_array().is_some() {
+                    guard.clear();
+                    self.take_accounts_for(key, &snapshot);
+                } else {
+                    drop(guard);
                 }
                 Ok(Value::Nil)
             }
             Err(error) => {
-                eprintln!("zeron-zgx: agents: ActivateAgentAccount failed: {error}");
-                if self.change_of(&key) == change {
-                    if let (Some(before), Some(device)) = (before, self.device_accounts.borrow_mut().get_mut(&key)) {
-                        device.accounts = before;
-                    }
-                    self.publish_devices();
-                } else {
-                    self.reconcile(&key, false).await;
-                }
-                Err(fail(&error))
+                drop(guard);
+                Err(error)
             }
         }
     }
@@ -1086,15 +1342,13 @@ impl Agents {
             _ => return Err("cancelled"),
         };
         let params = addressed_to(device.as_deref(), json!({ "loginId": login_id, "code": code.trim() }));
+        let key = device.unwrap_or_default();
         match engine::get().call("CompleteAgentLogin", params).await {
             Ok(snapshot) => {
                 if self.login_generation(&id) != generation {
                     return Err("cancelled");
                 }
-                self.changed(device.as_deref().unwrap_or_default());
-                if *self.target.borrow() == device {
-                    self.take_accounts(&snapshot);
-                }
+                self.take_accounts_for(key, &snapshot);
                 self.settle(&id, generation, false);
                 self.load_accounts(true).await;
                 Ok(Value::Nil)
@@ -1291,18 +1545,33 @@ impl Agents {
         }
     }
 
+    fn apply_harness_mutation(&self, target: Option<&str>, list: Vec<Json>) -> bool {
+        remember_icons(&list);
+        if self.target.borrow().as_deref() == target {
+            *self.harnesses.borrow_mut() = list;
+            true
+        } else {
+            false
+        }
+    }
+
     async fn set_enabled(&self, id: String, enabled: bool) -> Result<Value, Outcome> {
+        let target = self.target.borrow().clone();
         match engine::get()
             .call(
                 "SetHarnessEnabled",
-                self.addressed(json!({ "harness": id, "enabled": enabled, "includeRegistry": true })),
+                addressed_to(
+                    target.as_deref(),
+                    json!({ "harness": id, "enabled": enabled, "includeRegistry": true }),
+                ),
             )
             .await
         {
             Ok(Json::Array(list)) => {
-                remember_icons(&list);
-                *self.harnesses.borrow_mut() = list;
-                self.publish();
+                if self.apply_harness_mutation(target.as_deref(), list) {
+                    self.publish();
+                }
+                crate::chat::harnesses_changed(target.as_deref());
                 Ok(Value::Nil)
             }
             Ok(_) => Ok(Value::Nil),
@@ -1351,6 +1620,7 @@ impl Agents {
             .await
             .map_err(|error| if engine::outcome(&error) == "offline" { "offline".into() } else { error })?;
         self.changed(zeron_proto::CLOUD_ACCOUNTS_DEVICE);
+        self.invalidate_device_loads(zeron_proto::CLOUD_ACCOUNTS_DEVICE);
         self.reconcile(zeron_proto::CLOUD_ACCOUNTS_DEVICE, true).await;
         Ok(Value::Nil)
     }
@@ -1380,12 +1650,12 @@ impl Agents {
     async fn apply_change(&self, device: Option<&str>, before: u64, snapshot: &Json) {
         let key = device.unwrap_or_default();
         let fresh = self.change_of(key) == before && snapshot["accounts"].is_array();
-        self.changed(key);
-        let shown = self.target.borrow().as_deref() == device;
-        match (fresh, shown) {
-            (true, true) => self.take_accounts(snapshot),
-            (true, false) => self.keep_device(key.to_owned(), snapshot),
-            (false, _) => self.reconcile(key, false).await,
+        if fresh {
+            self.take_accounts_for(key.to_owned(), snapshot);
+        } else {
+            self.changed(key);
+            self.invalidate_device_loads(key);
+            self.reconcile(key, false).await;
         }
     }
 
@@ -1393,19 +1663,19 @@ impl Agents {
         if self.target.borrow().as_deref().unwrap_or_default() == key {
             return self.load_accounts(fresh_usage).await;
         }
-        let change = self.change_of(key);
+        let generation = self.start_device_load(key);
         let target = (!key.is_empty()).then_some(key);
         let params = addressed_to(target, json!({ "forceUsage": fresh_usage }));
-        if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params).await
-            && self.change_of(key) == change
-        {
-            self.keep_device(key.to_owned(), &snapshot);
+        if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params).await {
+            self.keep_device_if_current(key.to_owned(), generation, &snapshot);
         }
     }
 
-    async fn account_call(&self, method: &'static str, id: String, account: String) -> Result<Value, String> {
+    async fn account_call(self: Rc<Self>, method: &'static str, id: String, account: String) -> Result<Value, String> {
         let asked_of = self.target.borrow().clone();
-        let before = self.change_of(asked_of.as_deref().unwrap_or_default());
+        let key = asked_of.clone().unwrap_or_default();
+        let _lock = self.lock_device_switch(&key).await;
+        let before = self.change_of(&key);
         match engine::get()
             .call(method, addressed_to(asked_of.as_deref(), json!({ "harness": id, "accountId": account })))
             .await
@@ -1493,15 +1763,18 @@ impl Agents {
         if self.installing.borrow().contains(&id) {
             return Err("failed");
         }
+        let target = self.target.borrow().clone();
         self.installing.borrow_mut().push(id.clone());
         self.publish();
-        let result = engine::get().call("InstallHarness", self.addressed(json!({ "harness": id }))).await;
+        let result = engine::get()
+            .call("InstallHarness", addressed_to(target.as_deref(), json!({ "harness": id })))
+            .await;
         self.installing.borrow_mut().retain(|i| *i != id);
         match result {
             Ok(Json::Array(list)) => {
-                remember_icons(&list);
-                *self.harnesses.borrow_mut() = list;
+                self.apply_harness_mutation(target.as_deref(), list);
                 self.publish();
+                crate::chat::harnesses_changed(target.as_deref());
                 Ok(Value::Nil)
             }
             Ok(_) => {
@@ -1659,12 +1932,83 @@ fn account_value(account: &Json, reset: Option<&Reset>, cloud: bool) -> Value {
     Value::record(fields)
 }
 
+struct PendingSwitch {
+    id: u64,
+    harness: String,
+    account: String,
+    base_version: u64,
+    queued: bool,
+}
+
 #[derive(Default)]
 struct DeviceAccounts {
     accounts: Vec<Json>,
     seen: bool,
     asked: bool,
-    last_forced: Option<Instant>,
+    last_forced: Option<(Instant, u64)>,
+    force_token: u64,
+    next_load: u64,
+    applied_load: u64,
+    rows_version: u64,
+    switch_seq: u64,
+    pending_switches: Vec<PendingSwitch>,
+}
+
+struct PendingSwitchGuard {
+    agents: Rc<Agents>,
+    key: String,
+    switch_id: Option<u64>,
+}
+
+impl PendingSwitchGuard {
+    fn clear(&mut self) {
+        if let Some(id) = self.switch_id.take() {
+            self.agents.remove_pending_switch(&self.key, id);
+        }
+    }
+}
+
+impl Drop for PendingSwitchGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.switch_id.take() {
+            self.agents.rollback_optimistic_switch(&self.key, Some(id));
+        }
+    }
+}
+
+struct SwitchLockGuard {
+    agents: Rc<Agents>,
+    key: String,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    lock: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+}
+
+impl Drop for SwitchLockGuard {
+    fn drop(&mut self) {
+        self.permit.take();
+        self.lock.take();
+        self.agents.prune_switch_lock(&self.key);
+    }
+}
+
+struct ForceReservation {
+    agents: Rc<Agents>,
+    key: String,
+    token: Option<u64>,
+}
+
+impl ForceReservation {
+    fn keep(&mut self) {
+        self.token = None;
+    }
+}
+
+impl Drop for ForceReservation {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.agents.clear_failed_force(&self.key, token);
+        }
+    }
 }
 
 fn changed_logins(before: &[Json], after: &[Json]) -> Vec<String> {
@@ -2123,6 +2467,421 @@ mod tests {
             "This sign-in attempt expired — start again."
         ));
         assert!(!is_retryable_paste_error("Sign-in cancelled."));
+    }
+
+    #[test]
+    fn watched_devices_clear_throttle_on_reconnect_and_failed_load() {
+        let agents = Rc::new(Agents::new());
+        let started = Instant::now();
+        {
+            let mut devices = agents.device_accounts.borrow_mut();
+            devices.insert(
+                String::new(),
+                DeviceAccounts {
+                    asked: true,
+                    ..DeviceAccounts::default()
+                },
+            );
+            devices.insert(
+                "cloud".into(),
+                DeviceAccounts {
+                    last_forced: Some((started, 1)),
+                    force_token: 1,
+                    ..DeviceAccounts::default()
+                },
+            );
+        }
+
+        let fresh_snapshot = json!({
+            "accounts": [{ "harness": "claude-code", "id": "new-acct", "active": true }]
+        });
+        let stale_snapshot = json!({
+            "accounts": [{ "harness": "claude-code", "id": "old-acct", "active": true }]
+        });
+
+        let (paint_gen, token1, gen1) = agents.reserve_device_load("", true).unwrap();
+        let paint_gen = paint_gen.unwrap();
+        let token1 = token1.unwrap();
+        assert!(agents.reserve_device_load("", true).is_none());
+        let failed_settings_gen = agents.start_device_load("");
+        assert!(
+            agents.is_current_device_load("", paint_gen) && agents.is_current_device_load("", gen1),
+            "starting a newer Settings load must not invalidate an in-flight watched load before Settings succeeds"
+        );
+        assert!(agents.keep_device_if_current("".into(), paint_gen, &stale_snapshot));
+        assert!(
+            agents.keep_device_if_current("".into(), gen1, &fresh_snapshot),
+            "when the newer Settings load fails, the earlier watched load must still apply both paint and forced snapshots"
+        );
+        assert_eq!(agents.device_accounts.borrow()[""].accounts[0]["id"], "new-acct");
+        assert_eq!(agents.accounts.borrow()["claude-code"][0]["id"], "new-acct");
+        assert!(agents.is_current_device_load("", failed_settings_gen));
+        drop(ForceReservation {
+            agents: agents.clone(),
+            key: String::new(),
+            token: Some(token1),
+        });
+        assert!(agents.device_accounts.borrow()[""].last_forced.is_none());
+
+        let (_, token2, gen2) = agents.reserve_device_load("", true).unwrap();
+        let token2 = token2.unwrap();
+        assert_ne!(token1, token2);
+        drop(ForceReservation {
+            agents: agents.clone(),
+            key: String::new(),
+            token: Some(token1),
+        });
+        assert!(
+            agents.device_accounts.borrow()[""].last_forced.is_some(),
+            "stale reservation token must not clear a newer force reservation"
+        );
+        let mut kept = ForceReservation {
+            agents: agents.clone(),
+            key: String::new(),
+            token: Some(token2),
+        };
+        kept.keep();
+        drop(kept);
+        assert!(agents.device_accounts.borrow()[""].last_forced.is_some());
+
+        let keys = agents.take_watched_device_keys();
+        assert_eq!(keys, vec![String::new()]);
+        assert!(agents.device_accounts.borrow()[""].last_forced.is_none());
+        assert!(agents.device_accounts.borrow()["cloud"].last_forced.is_some());
+        assert!(
+            !agents.is_current_device_load("", gen2),
+            "reconnect must invalidate pre-reconnect in-flight loads"
+        );
+        assert!(!agents.keep_device_if_current("".into(), gen2, &stale_snapshot));
+
+        let (_, discarded_token, discarded_gen) = agents.reserve_device_load("", true).unwrap();
+        let discarded_token = discarded_token.unwrap();
+        let newer_settings_gen = agents.start_device_load("");
+        assert!(agents.keep_device_if_current("".into(), newer_settings_gen, &fresh_snapshot));
+        let discarded_reservation = ForceReservation {
+            agents: agents.clone(),
+            key: String::new(),
+            token: Some(discarded_token),
+        };
+        assert!(
+            !agents.keep_device_if_current("".into(), discarded_gen, &stale_snapshot),
+            "once a newer Settings snapshot succeeds, an older watched snapshot must be discarded"
+        );
+        drop(discarded_reservation);
+        assert!(
+            agents.device_accounts.borrow()[""].last_forced.is_none(),
+            "discarded stale watched snapshot must release its force throttle"
+        );
+
+        let before_mutation_gen = agents.start_device_load("");
+        agents.invalidate_device_loads("");
+        assert!(
+            !agents.keep_device_if_current("".into(), before_mutation_gen, &stale_snapshot),
+            "account mutations must invalidate prior in-flight reads"
+        );
+
+        let settings_for_a_gen = agents.start_device_load("");
+        *agents.target.borrow_mut() = Some("device-b".into());
+        assert!(
+            agents.keep_device_if_current("".into(), settings_for_a_gen, &stale_snapshot),
+            "Settings reply for device A arriving after navigating to B must still update device A's cache"
+        );
+        assert_eq!(
+            agents.device_accounts.borrow()[""].accounts[0]["id"],
+            "old-acct"
+        );
+        assert_eq!(
+            agents.accounts.borrow()["claude-code"][0]["id"],
+            "new-acct",
+            "reply for a non-selected device must not overwrite Settings target accounts"
+        );
+
+        let three_accounts = json!({
+            "accounts": [
+                { "harness": "claude-code", "id": "acct-1", "active": true },
+                { "harness": "claude-code", "id": "acct-2", "active": false },
+                { "harness": "claude-code", "id": "acct-3", "active": false }
+            ]
+        });
+        let post_reconnect = json!({
+            "accounts": [
+                { "harness": "claude-code", "id": "acct-4", "active": true }
+            ]
+        });
+        let shown = |agents: &Agents| {
+            let devices = agents.device_accounts.borrow();
+            Agents::displayed_device_accounts(&devices[""])
+        };
+        let active_id = |agents: &Agents| {
+            shown(agents)
+                .into_iter()
+                .find(|a| a["active"].as_bool() == Some(true))
+                .and_then(|a| a["id"].as_str().map(str::to_owned))
+        };
+
+        let seed_gen = agents.start_device_load("");
+        assert!(agents.keep_device_if_current("".into(), seed_gen, &three_accounts));
+        assert_eq!(active_id(&agents).as_deref(), Some("acct-1"));
+
+        let opt_v1 = agents.begin_optimistic_switch("", "claude-code", "acct-2");
+        assert_eq!(active_id(&agents).as_deref(), Some("acct-2"));
+        let _ = agents.take_watched_device_keys();
+        assert!(
+            agents.rollback_optimistic_switch("", opt_v1),
+            "failed switch must still roll back if reconnect has not yet applied replacement rows"
+        );
+        assert_eq!(active_id(&agents).as_deref(), Some("acct-1"));
+
+        let sw_b = agents.begin_optimistic_switch("", "claude-code", "acct-2");
+        assert_eq!(active_id(&agents).as_deref(), Some("acct-2"));
+        let sw_c = agents.begin_optimistic_switch("", "claude-code", "acct-3");
+        assert_eq!(active_id(&agents).as_deref(), Some("acct-3"));
+        assert!(agents.rollback_optimistic_switch("", sw_c));
+        assert_eq!(
+            active_id(&agents).as_deref(),
+            Some("acct-2"),
+            "while the first switch is still in flight, second failure falls back to the first pending switch"
+        );
+        assert!(agents.rollback_optimistic_switch("", sw_b));
+        assert_eq!(
+            active_id(&agents).as_deref(),
+            Some("acct-1"),
+            "when both overlapping switches fail and the second fails first, authoritative acct-1 must be restored"
+        );
+
+        let guard_sw = PendingSwitchGuard {
+            agents: agents.clone(),
+            key: String::new(),
+            switch_id: agents.begin_optimistic_switch("", "claude-code", "acct-3"),
+        };
+        assert_eq!(active_id(&agents).as_deref(), Some("acct-3"));
+        drop(guard_sw);
+        assert_eq!(
+            active_id(&agents).as_deref(),
+            Some("acct-1"),
+            "dropping an in-flight switch future must roll back its optimistic state"
+        );
+
+        let opt_v2 = agents.begin_optimistic_switch("", "claude-code", "acct-2");
+        let _ = agents.take_watched_device_keys();
+        let reconnect_gen = agents.start_device_load("");
+        assert!(agents.keep_device_if_current("".into(), reconnect_gen, &post_reconnect));
+        assert!(
+            !agents.rollback_optimistic_switch("", opt_v2),
+            "failed switch must not roll back over a newer applied reconnect snapshot"
+        );
+        assert_eq!(active_id(&agents).as_deref(), Some("acct-4"));
+
+        *agents.harnesses.borrow_mut() = vec![json!({ "id": "codex" })];
+        assert!(!agents.apply_harness_mutation(
+            Some("device-a"),
+            vec![json!({ "id": "claude-code" })],
+        ));
+        assert_eq!(agents.harnesses.borrow()[0]["id"], "codex");
+        assert!(agents.apply_harness_mutation(
+            Some("device-b"),
+            vec![json!({ "id": "claude-code" })],
+        ));
+        assert_eq!(agents.harnesses.borrow()[0]["id"], "claude-code");
+
+        *agents.target.borrow_mut() = Some("device-b".into());
+        let device_a_load = agents.start_device_load("device-a");
+        let device_b_load = agents.start_device_load("device-b");
+        let device_a_renamed = json!({
+            "accounts": [{ "harness": "claude-code", "id": "renamed-on-a", "active": true }]
+        });
+        let device_b_fresh = json!({
+            "accounts": [{ "harness": "claude-code", "id": "fresh-on-b", "active": true }]
+        });
+        agents.take_accounts_for("device-a".into(), &device_a_renamed);
+        assert!(
+            !agents.is_current_device_load("device-a", device_a_load),
+            "mutation reply for device A must invalidate device A's older load"
+        );
+        assert!(
+            agents.is_current_device_load("device-b", device_b_load),
+            "mutation reply for device A arriving after switching to device B must not invalidate device B's load"
+        );
+        assert_eq!(
+            agents.device_accounts.borrow()["device-a"].accounts[0]["id"],
+            "renamed-on-a"
+        );
+        assert!(
+            agents.keep_device_if_current("device-b".into(), device_b_load, &device_b_fresh),
+            "device B's in-flight load must still apply cleanly"
+        );
+        assert_eq!(agents.accounts.borrow()["claude-code"][0]["id"], "fresh-on-b");
+    }
+
+    #[test]
+    fn same_device_switches_serialize_replies_and_prune_lock() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let agents = Rc::new(Agents::new());
+            let snapshot_for = |active: &str| {
+                json!({
+                    "accounts": [
+                        { "harness": "claude-code", "id": "acct-1", "active": active == "acct-1" },
+                        { "harness": "claude-code", "id": "acct-2", "active": active == "acct-2" },
+                        { "harness": "claude-code", "id": "acct-3", "active": active == "acct-3" }
+                    ]
+                })
+            };
+            let active_id = |agents: &Agents| {
+                let devices = agents.device_accounts.borrow();
+                Agents::displayed_device_accounts(&devices["mac"])
+                    .into_iter()
+                    .find(|a| a["active"].as_bool() == Some(true))
+                    .and_then(|a| a["id"].as_str().map(str::to_owned))
+            };
+            let seed = agents.start_device_load("mac");
+            assert!(agents.keep_device_if_current("mac".into(), seed, &snapshot_for("acct-1")));
+
+            let log = Rc::new(RefCell::new(Vec::<String>::new()));
+            let (b_started_tx, b_started_rx) = tokio::sync::oneshot::channel();
+            let (release_b_tx, release_b_rx) = tokio::sync::oneshot::channel();
+            let b_task = tokio::task::spawn_local({
+                let agents = agents.clone();
+                let log = log.clone();
+                let snap = snapshot_for("acct-2");
+                async move {
+                    agents
+                        .switch_on_with("mac".into(), "claude-code".into(), "acct-2".into(), |_| async move {
+                            log.borrow_mut().push("start:acct-2".into());
+                            let _ = b_started_tx.send(());
+                            let _ = release_b_rx.await;
+                            log.borrow_mut().push("end:acct-2".into());
+                            Ok(snap)
+                        })
+                        .await
+                }
+            });
+            b_started_rx.await.unwrap();
+            assert_eq!(active_id(&agents).as_deref(), Some("acct-2"));
+
+            let mut c_fut = Box::pin(agents.clone().switch_on_with(
+                "mac".into(),
+                "claude-code".into(),
+                "acct-3".into(),
+                {
+                    let log = log.clone();
+                    let snap = snapshot_for("acct-3");
+                    move |_| async move {
+                        log.borrow_mut().push("start:acct-3".into());
+                        log.borrow_mut().push("end:acct-3".into());
+                        Ok(snap)
+                    }
+                },
+            ));
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(
+                matches!(c_fut.as_mut().poll(&mut cx), std::task::Poll::Pending),
+                "second switch on the same device must wait until the first finishes"
+            );
+            assert_eq!(
+                *log.borrow(),
+                vec!["start:acct-2".to_owned()],
+                "second switch on the same device must wait until the first finishes"
+            );
+            assert_eq!(active_id(&agents).as_deref(), Some("acct-3"));
+
+            release_b_tx.send(()).unwrap();
+            b_task.await.unwrap().unwrap();
+            assert_eq!(
+                *log.borrow(),
+                vec!["start:acct-2".to_owned(), "end:acct-2".to_owned()],
+                "queued switch has not resumed yet right after the first reply commits"
+            );
+            assert_eq!(
+                active_id(&agents).as_deref(),
+                Some("acct-3"),
+                "committing the first reply must preserve and rebase the queued selection without flickering back"
+            );
+            c_fut.await.unwrap();
+            assert_eq!(
+                *log.borrow(),
+                vec![
+                    "start:acct-2".to_owned(),
+                    "end:acct-2".to_owned(),
+                    "start:acct-3".to_owned(),
+                    "end:acct-3".to_owned(),
+                ]
+            );
+            assert_eq!(
+                active_id(&agents).as_deref(),
+                Some("acct-3"),
+                "serialized same-device switches must end on the newer account"
+            );
+            assert_eq!(
+                agents.device_accounts.borrow()["mac"].accounts[2]["active"],
+                true
+            );
+            assert!(
+                agents.switch_locks.borrow().is_empty(),
+                "device switch locks must be pruned when idle"
+            );
+
+            let queued_removed = agents.begin_optimistic_switch("mac", "claude-code", "acct-1");
+            assert_eq!(active_id(&agents).as_deref(), Some("acct-1"));
+            let without_acct_1 = json!({
+                "accounts": [
+                    { "harness": "claude-code", "id": "acct-2", "active": true },
+                    { "harness": "claude-code", "id": "acct-3", "active": false }
+                ]
+            });
+            agents.keep_device("mac".into(), &without_acct_1);
+            assert_eq!(
+                active_id(&agents).as_deref(),
+                Some("acct-2"),
+                "queued selection for an account absent from the new snapshot must be dropped"
+            );
+            assert!(!agents.rollback_optimistic_switch("mac", queued_removed));
+            let restore_all = agents.start_device_load("mac");
+            assert!(agents.keep_device_if_current("mac".into(), restore_all, &snapshot_for("acct-3")));
+
+            let (b2_started_tx, b2_started_rx) = tokio::sync::oneshot::channel();
+            let (release_b2_tx, release_b2_rx) = tokio::sync::oneshot::channel();
+            let ok_first = tokio::task::spawn_local({
+                let agents = agents.clone();
+                let snap = snapshot_for("acct-2");
+                async move {
+                    agents
+                        .switch_on_with("mac".into(), "claude-code".into(), "acct-2".into(), |_| async move {
+                            let _ = b2_started_tx.send(());
+                            let _ = release_b2_rx.await;
+                            Ok(snap)
+                        })
+                        .await
+                }
+            });
+            b2_started_rx.await.unwrap();
+            let err_second = tokio::task::spawn_local({
+                let agents = agents.clone();
+                async move {
+                    agents
+                        .switch_on_with("mac".into(), "claude-code".into(), "acct-1".into(), |_| async move {
+                            Err("failed")
+                        })
+                        .await
+                }
+            });
+            tokio::task::yield_now().await;
+            assert_eq!(active_id(&agents).as_deref(), Some("acct-1"));
+            release_b2_tx.send(()).unwrap();
+            ok_first.await.unwrap().unwrap();
+            assert!(err_second.await.unwrap().is_err());
+            assert_eq!(
+                active_id(&agents).as_deref(),
+                Some("acct-2"),
+                "when the first serialized switch succeeds and the second fails, the first switch remains active"
+            );
+            assert!(agents.switch_locks.borrow().is_empty());
+        });
     }
 }
 
