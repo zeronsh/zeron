@@ -6906,6 +6906,80 @@ sys.exit(0)
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn antigravity_usage_skips_keychain_when_slot_token_is_fresh() {
+        let _lock = SECURITY_TEST_LOCK.lock().await;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct SecurityOverrideGuard;
+        impl Drop for SecurityOverrideGuard {
+            fn drop(&mut self) {
+                *keychain::SECURITY_OVERRIDE.lock().unwrap() = None;
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("security-called");
+        let security = dir.path().join("security");
+        std::fs::write(
+            &security,
+            format!("#!/bin/sh\ntouch '{}'\nexit 44\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).unwrap();
+        *keychain::SECURITY_OVERRIDE.lock().unwrap() = Some(security);
+        let _override_guard = SecurityOverrideGuard;
+
+        let mut config = AgentAccountsConfig::isolated(&dir.path().join("root"));
+        config.antigravity_home = Some(dir.path().join("gemini"));
+        config.antigravity_keychain = true;
+        let endpoints = ProbeEndpoints {
+            antigravity_api: "http://127.0.0.1:1".into(),
+            google_userinfo: "http://127.0.0.1:1/userinfo".into(),
+            google_token: "http://127.0.0.1:1/token".into(),
+            allow_slot_refresh: false,
+            ..ProbeEndpoints::default()
+        };
+        let accounts = AgentAccounts::with_endpoints(config, endpoints, Default::default());
+        let fresh = serde_json::json!({
+            "token": {
+                "access_token": "ya29.fresh",
+                "token_type": "Bearer",
+                "refresh_token": "1//fresh",
+                "expiry": "2099-01-01T00:00:00Z"
+            },
+            "auth_method": "consumer"
+        });
+        let key = antigravity_account_key(&fresh).unwrap();
+        let slot = Slot {
+            id: slot_id_for(HarnessId::Antigravity, &key),
+            harness: HarnessId::Antigravity,
+            account_key: key,
+            profile: SlotProfile {
+                email: "ada@gmail.com".into(),
+                display_name: None,
+                organization: None,
+                plan: None,
+                auth_kind: AgentAuthKind::Oauth,
+            },
+            credentials: fresh,
+            claude_config: None,
+            saved_at: 1,
+            created_at: None,
+            store_key: None,
+        };
+        let outcome = accounts.antigravity_usage(&slot).await;
+        assert!(
+            !matches!(outcome, Err(ProbeError::Unauthorized { .. })),
+            "{outcome:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "a fresh slot token must not read the macOS Keychain"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn keychain_helper_terminates_and_reaps_child_on_cancellation() {
         let _lock = SECURITY_TEST_LOCK.lock().await;
         use std::os::unix::fs::PermissionsExt;
@@ -6938,7 +7012,13 @@ sys.exit(0)
         // Part A: dropping SupervisedExec directly (before calling wait) cancels the
         // supervisor and kills + reaps the child.
         let supervised = keychain::spawn_exec_code_with_timeout(
-            &["find-generic-password", "-s", "gemini", "-a", "antigravity"],
+            &[
+                "find-generic-password",
+                "-s",
+                "zeron-test-nonexistent-service",
+                "-a",
+                "zeron-test-nonexistent-account",
+            ],
             Duration::from_secs(30),
         );
         let mut pid_opt = None;
@@ -6977,7 +7057,13 @@ sys.exit(0)
         let _ = std::fs::remove_file(&pid_file);
         let handle = tokio::spawn(async {
             keychain::exec_code_with_timeout(
-                &["find-generic-password", "-s", "gemini", "-a", "antigravity"],
+                &[
+                    "find-generic-password",
+                    "-s",
+                    "zeron-test-nonexistent-service",
+                    "-a",
+                    "zeron-test-nonexistent-account",
+                ],
                 Duration::from_secs(30),
             )
             .await
@@ -7050,7 +7136,13 @@ sys.exit(0)
         // 2s gives `/bin/sh` plenty of headroom to start and write the pid file even under
         // background QoS (`taskpolicy -b`) or loaded CI runners, while still well below `sleep 30`.
         let (code, _, stderr) = keychain::exec_code_with_timeout(
-            &["delete-generic-password", "-s", "gemini", "-a", "antigravity"],
+            &[
+                "find-generic-password",
+                "-s",
+                "zeron-test-nonexistent-service",
+                "-a",
+                "zeron-test-nonexistent-account",
+            ],
             Duration::from_secs(2),
         )
         .await;

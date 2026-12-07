@@ -3544,7 +3544,8 @@ def send(obj):
 
 seen_append = ""
 seen_mode = ""
-ssh_val = os.environ.get("SSH_CONNECTION", "")
+ssh_val = os.environ.get("SSH_CONNECTION", "") == "127.0.0.1 0 127.0.0.1 0"
+force_val = os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "-")
 
 for raw in sys.stdin:
     msg = json.loads(raw)
@@ -3581,7 +3582,7 @@ for raw in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif method == "session/prompt":
         prompt_text = "".join(b.get("text", "") for b in params.get("prompt", []) if b.get("type") == "text")
-        summary = f"append={seen_append}|mode={seen_mode}|prompt={prompt_text}|ssh={bool(ssh_val)}"
+        summary = f"append={seen_append}|mode={seen_mode}|prompt={prompt_text}|ssh={bool(ssh_val)}|force={force_val}"
         send({"jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": "s-1524",
             "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": summary}}
@@ -3623,7 +3624,7 @@ for raw in sys.stdin:
         .collect();
     assert_eq!(
         reply,
-        "append=<zeron_cli>test</zeron_cli>|mode=auto|prompt=hello world|ssh=False",
+        "append=<zeron_cli>test</zeron_cli>|mode=auto|prompt=hello world|ssh=False|force=-",
         "expected native systemPrompt.append, auto mode, unprefixed prompt, and no SSH_CONNECTION on expired token file"
     );
 
@@ -3649,7 +3650,10 @@ for raw in sys.stdin:
             _ => None,
         })
         .collect();
-    assert_eq!(reply2, "append=|mode=auto|prompt=hello file|ssh=True");
+    assert_eq!(
+        reply2,
+        "append=|mode=auto|prompt=hello file|ssh=True|force=1"
+    );
 
     // 3. Access-token-only legacy acp_token.json (no refresh_token, no unified oauth file)
     //    must NOT force SSH_CONNECTION on a unified CLI launch (would block working Keychain auth).
@@ -3681,7 +3685,7 @@ for raw in sys.stdin:
         .collect();
     assert_eq!(
         reply3,
-        "append=|mode=auto|prompt=hello keychain|ssh=False",
+        "append=|mode=auto|prompt=hello keychain|ssh=False|force=-",
         "access-token-only legacy acp_token.json must not force SSH_CONNECTION on unified CLI"
     );
 
@@ -3715,7 +3719,7 @@ for raw in sys.stdin:
         .collect();
     assert_eq!(
         reply4,
-        "append=|mode=auto|prompt=hello cloud|ssh=True",
+        "append=|mode=auto|prompt=hello cloud|ssh=True|force=1",
         "access-token-only unified Cloud Runner token file (no expiry) must still force SSH_CONNECTION"
     );
 
@@ -3744,7 +3748,7 @@ for raw in sys.stdin:
         .collect();
     assert_eq!(
         reply4b,
-        "append=|mode=auto|prompt=hello cloud future|ssh=True",
+        "append=|mode=auto|prompt=hello cloud future|ssh=True|force=1",
         "access-token-only unified Cloud Runner token file (future expiry) must still force SSH_CONNECTION"
     );
 
@@ -3779,7 +3783,7 @@ for raw in sys.stdin:
         .collect();
     assert_eq!(
         reply5,
-        "append=|mode=auto|prompt=hello elapsed|ssh=False",
+        "append=|mode=auto|prompt=hello elapsed|ssh=False|force=-",
         "elapsed access-token-only unified file must not force SSH_CONNECTION"
     );
 
@@ -3810,7 +3814,7 @@ for raw in sys.stdin:
         .collect();
     assert_eq!(
         reply5b,
-        "append=|mode=auto|prompt=hello migrated|ssh=True",
+        "append=|mode=auto|prompt=hello migrated|ssh=True|force=1",
         "migration must replace elapsed access-only unified file with valid legacy refresh_token"
     );
     let migrated_doc: serde_json::Value = serde_json::from_slice(
@@ -3821,6 +3825,64 @@ for raw in sys.stdin:
         migrated_doc["token"]["refresh_token"],
         "1//migrated-over-elapsed"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_token_refresh_forces_file_token_storage() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("antigravity");
+    std::fs::write(
+        &bin,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+file_storage = (
+    os.environ.get("SSH_CONNECTION") == "127.0.0.1 0 127.0.0.1 0"
+    and os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") == "1"
+)
+token_path = os.path.join(os.environ["GEMINI_HOME"], "antigravity-acp", "antigravity-oauth-token")
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        if file_storage:
+            doc = json.load(open(token_path))
+            doc["token"]["access_token"] = "ya29.refreshed"
+            doc["token"]["expiry"] = "2099-01-01T00:00:00Z"
+            json.dump(doc, open(token_path, "w"))
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-refresh"}})
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let harness = AcpHarness::antigravity().with_executable(&bin);
+    let token = serde_json::json!({
+        "token": {
+            "access_token": "ya29.stale",
+            "token_type": "Bearer",
+            "refresh_token": "1//refresh",
+            "expiry": "2020-01-01T00:00:00Z"
+        },
+        "auth_method": "consumer"
+    });
+    let refreshed = harness
+        .refresh_antigravity_oauth_token(&token)
+        .await
+        .expect("refresh succeeds");
+    assert_eq!(refreshed["token"]["access_token"], "ya29.refreshed");
+    assert_eq!(refreshed["token"]["refresh_token"], "1//refresh");
 }
 
 #[cfg(unix)]

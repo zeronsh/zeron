@@ -1283,6 +1283,8 @@ fn signs_in_to(env: &[(String, std::ffi::OsString)], live: Option<&Path>) -> Opt
 
 pub const ANTIGRAVITY_SSH_FILE_STORAGE_VALUE: &str = "127.0.0.1 0 127.0.0.1 0";
 
+pub const ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+
 pub fn antigravity_oauth_token_file(home: &Path) -> PathBuf {
     home.join("antigravity-acp").join("antigravity-oauth-token")
 }
@@ -2213,6 +2215,7 @@ impl AcpHarness {
         }
         cmd.env("GEMINI_HOME", gemini_home)
             .env("SSH_CONNECTION", ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
+            .env(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV, "1")
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
         if let Ok(browser) = noop_browser() {
             cmd.env("BROWSER", browser);
@@ -2331,6 +2334,7 @@ impl AcpHarness {
             "SSH_CONNECTION".into(),
             ANTIGRAVITY_SSH_FILE_STORAGE_VALUE.into(),
         );
+        env.insert(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV.into(), "1".into());
         env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "1".into());
         env.insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
 
@@ -3261,11 +3265,13 @@ impl AcpHarness {
                 }
                 cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
                 if use_file_storage {
-                    cmd.env("SSH_CONNECTION", ANTIGRAVITY_SSH_FILE_STORAGE_VALUE);
+                    cmd.env("SSH_CONNECTION", ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
+                        .env(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV, "1");
                 } else if std::env::var("SSH_CONNECTION").as_deref()
                     == Ok(ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
                 {
-                    cmd.env_remove("SSH_CONNECTION");
+                    cmd.env_remove("SSH_CONNECTION")
+                        .env_remove(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV);
                 }
             } else if antigravity_reads_legacy_token_file(&effective_home) {
                 cmd.env("AGY_ACP_FORCE_FILE_STORAGE", "1");
@@ -4593,6 +4599,7 @@ const NO_PROMPT_MODES: [&str; 7] = [
 const ASKING_MODES: [&str; 1] = ["default"];
 
 fn config_option_sets(
+    harness: HarnessId,
     session_response: &Value,
     model: Option<&str>,
     efforts: &[&'static str],
@@ -4633,11 +4640,15 @@ fn config_option_sets(
                 .filter(|c| available.contains(c))
                 .or_else(|| NO_PROMPT_MODES.into_iter().find(|v| available.contains(v)))
                 .map(|v| Value::String(v.to_owned())),
-            ("select", Some("mode")) if access == AccessMode::Auto => ["auto"]
-                .into_iter()
-                .chain(ASKING_MODES)
-                .find(|v| available.contains(v))
-                .map(|v| Value::String(v.to_owned())),
+            ("select", Some("mode"))
+                if access == AccessMode::Auto && harness == HarnessId::Antigravity =>
+            {
+                ["auto"]
+                    .into_iter()
+                    .chain(ASKING_MODES)
+                    .find(|v| available.contains(v))
+                    .map(|v| Value::String(v.to_owned()))
+            }
             ("select", Some("mode")) => ASKING_MODES
                 .into_iter()
                 .find(|v| available.contains(v))
@@ -5816,6 +5827,7 @@ async fn select_session_config(
     let efforts = (rules.effort_values)(request.reasoning, request.model.as_deref());
     let mut options_snapshot = session_response;
     let mut sets = config_option_sets(
+        rules.harness,
         &options_snapshot,
         requested_model.as_deref(),
         &efforts,
@@ -5901,6 +5913,7 @@ async fn select_session_config(
             break;
         }
         sets = config_option_sets(
+            rules.harness,
             &options_snapshot,
             requested_model.as_deref(),
             &efforts,
@@ -7598,12 +7611,46 @@ mod tests {
             }]
         });
         assert_eq!(
-            config_option_sets(&session, None, &[], &serde_json::Map::new(), AccessMode::Auto),
+            config_option_sets(
+                HarnessId::Antigravity,
+                &session,
+                None,
+                &[],
+                &serde_json::Map::new(),
+                AccessMode::Auto
+            ),
             vec![("mode".into(), json!({ "value": "auto" }))]
         );
         assert_eq!(
-            config_option_sets(&session, None, &[], &serde_json::Map::new(), AccessMode::Supervised),
+            config_option_sets(
+                HarnessId::Antigravity,
+                &session,
+                None,
+                &[],
+                &serde_json::Map::new(),
+                AccessMode::Supervised
+            ),
             vec![]
+        );
+        let grok_session = json!({
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "auto",
+                "options": [{"value": "default"}, {"value": "auto"}]
+            }]
+        });
+        assert_eq!(
+            config_option_sets(
+                HarnessId::Grok,
+                &grok_session,
+                None,
+                &[],
+                &serde_json::Map::new(),
+                AccessMode::Auto
+            ),
+            vec![("mode".into(), json!({ "value": "default" }))]
         );
 
         let init_with_append = json!({
@@ -8389,6 +8436,7 @@ mod tests {
         let full = AccessMode::FullAccess;
         assert_eq!(
             config_option_sets(
+                HarnessId::ClaudeCode,
                 &response,
                 Some("claude-opus-5"),
                 &["medium"],
@@ -8401,14 +8449,28 @@ mod tests {
             ]
         );
         assert_eq!(
-            config_option_sets(&response, None, &["xhigh", "max"], &no_opts, full),
+            config_option_sets(
+                HarnessId::ClaudeCode,
+                &response,
+                None,
+                &["xhigh", "max"],
+                &no_opts,
+                full
+            ),
             vec![("effort".to_owned(), json!({ "value": "max" }))]
         );
         let mut opts = serde_json::Map::new();
         opts.insert("contextWindow".into(), json!("1m"));
         opts.insert("fastMode".into(), json!("on"));
         assert_eq!(
-            config_option_sets(&response, Some("claude-opus-5"), &["high"], &opts, full),
+            config_option_sets(
+                HarnessId::ClaudeCode,
+                &response,
+                Some("claude-opus-5"),
+                &["high"],
+                &opts,
+                full
+            ),
             vec![
                 ("model".to_owned(), json!({ "value": "claude-opus-5[1m]" })),
                 (
@@ -8419,6 +8481,7 @@ mod tests {
         );
         assert_eq!(
             config_option_sets(
+                HarnessId::ClaudeCode,
                 &response,
                 Some("claude-sonnet-5"),
                 &["high"],
@@ -8428,11 +8491,19 @@ mod tests {
             Vec::new()
         );
         assert_eq!(
-            config_option_sets(&response, Some("gpt-5.6-sol"), &[], &no_opts, full),
+            config_option_sets(
+                HarnessId::ClaudeCode,
+                &response,
+                Some("gpt-5.6-sol"),
+                &[],
+                &no_opts,
+                full
+            ),
             Vec::new()
         );
         assert_eq!(
             config_option_sets(
+                HarnessId::ClaudeCode,
                 &json!({"sessionId": "s"}),
                 Some("x"),
                 &["high"],
@@ -8830,7 +8901,7 @@ mod tests {
         let no_opts = serde_json::Map::new();
         let full = AccessMode::FullAccess;
         assert_eq!(
-            config_option_sets(&codex, None, &[], &no_opts, full),
+            config_option_sets(HarnessId::Codex, &codex, None, &[], &no_opts, full),
             vec![("mode".to_owned(), json!({ "value": "agent-full-access" }))]
         );
     }
@@ -8855,8 +8926,16 @@ mod tests {
         };
         let mut opts = serde_json::Map::new();
         opts.insert("mode".into(), json!("yolo"));
-        let sets =
-            |current, access| config_option_sets(&antigravity(current), None, &[], &opts, access);
+        let sets = |current, access| {
+            config_option_sets(
+                HarnessId::Antigravity,
+                &antigravity(current),
+                None,
+                &[],
+                &opts,
+                access,
+            )
+        };
         let mode = |value: &str| vec![("mode".to_owned(), json!({ "value": value }))];
         assert_eq!(sets("default", AccessMode::FullAccess), mode("yolo"));
         for access in [AccessMode::Supervised, AccessMode::AutoAcceptEdits] {
