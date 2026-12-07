@@ -116,6 +116,15 @@ export class VaultApi extends WorkerEntrypoint<Env> implements VaultRpc {
     return this.vault().activateAccount(caller, provider, slot);
   }
 
+  renameAccount(
+    caller: VaultCaller,
+    provider: VaultProviderId,
+    slot: string,
+    displayName: string | null
+  ): Promise<VaultResult<readonly VaultAccountView[]>> {
+    return this.vault().renameAccount(caller, provider, slot, displayName);
+  }
+
   forgetAccount(caller: VaultCaller, provider: VaultProviderId, slot: string): Promise<VaultResult<readonly VaultAccountView[]>> {
     return this.vault().forgetAccount(caller, provider, slot);
   }

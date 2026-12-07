@@ -196,6 +196,15 @@ export const handleVaultRoute = async (
     const slot = rest[2];
     if (slot === undefined || !ID_RE.test(slot)) return bad("Bad account id.");
     if (rest.length === 3 && method === "DELETE") return list(() => vault.forgetAccount(caller, provider, slot));
+    if (rest.length === 3 && method === "PATCH") {
+      const b = await body();
+      if (b instanceof Response) return b;
+      const name = b.displayName;
+      if (name !== null && (typeof name !== "string" || name.length > 200)) {
+        return bad("Expected {displayName: string | null}.");
+      }
+      return list(() => vault.renameAccount(caller, provider, slot, name));
+    }
     if (rest.length === 4 && rest[3] === "usage" && method === "GET") {
       return call(() => vault.accountUsage(caller, provider, slot));
     }

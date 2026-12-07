@@ -76,6 +76,13 @@ describe("/vault routes → VAULT service binding", () => {
     expect((await lastCall("activateAccount")).args).toEqual([caller, "codex", null]);
     expect(await (await call("DELETE", "/vault/org1/accounts/anthropic-key/a1", bearer)).json()).toEqual({ accounts: [] });
     expect((await lastCall("forgetAccount")).args).toEqual([caller, "anthropic-key", "a1"]);
+    expect((await call("PATCH", "/vault/org1/accounts/anthropic-key/a1", bearer, { displayName: "Work" })).status).toBe(200);
+    expect((await lastCall("renameAccount")).args).toEqual([caller, "anthropic-key", "a1", "Work"]);
+    expect((await call("PATCH", "/vault/org1/accounts/anthropic-key/a1", bearer, { displayName: null })).status).toBe(200);
+    expect((await lastCall("renameAccount")).args).toEqual([caller, "anthropic-key", "a1", null]);
+    for (const displayName of [7, "x".repeat(201), undefined]) {
+      expect((await call("PATCH", "/vault/org1/accounts/anthropic-key/a1", bearer, { displayName })).status).toBe(400);
+    }
     expect(await (await call("GET", "/vault/org1/accounts/claude/a1/usage", bearer)).json()).toMatchObject({
       body: { five_hour: { utilization: 10 } }
     });

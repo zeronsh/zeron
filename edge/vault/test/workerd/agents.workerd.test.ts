@@ -180,6 +180,66 @@ describe("other sign-ins", () => {
     await put(ctx, "ai-gateway-key", { key: "vck_gateway_000001" });
     expect(value(await vault().accounts(ctx.caller, "ai-gateway-key"))[0]).toMatchObject({ kind: "api-key", account: "…0001" });
   });
+
+  it("names a key when it's added, renames it, and clears the name", async () => {
+    const ctx = await setup();
+    value(
+      await vault().putCredential(ctx.caller, "openrouter-key", {
+        material: { key: "sk-or-v1-named-0001" } as never,
+        authorizedDevices: [ctx.device.deviceId],
+        profile: { displayName: "Work" }
+      })
+    );
+    const [added] = value(await vault().accounts(ctx.caller, "openrouter-key"));
+    expect(added).toMatchObject({ kind: "api-key", account: "…0001", displayName: "Work" });
+    const renamed = value(await vault().renameAccount(ctx.caller, "openrouter-key", added!.slot, "  Personal  "));
+    expect(renamed[0]).toMatchObject({ slot: added!.slot, account: "…0001", displayName: "Personal" });
+    const cleared = value(await vault().renameAccount(ctx.caller, "openrouter-key", added!.slot, null));
+    expect(cleared[0]).not.toHaveProperty("displayName");
+    expect(cleared[0]).toMatchObject({ account: "…0001", updatedAt: added!.updatedAt });
+    const grant = value(await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "openrouter-key")));
+    expect(grant.accessToken).toBe("sk-or-v1-named-0001");
+
+    for (const name of [
+      "sk-or-v1-named-0001",
+      "mine: sk-or-v1-named-0001",
+      "named-0001",
+      "sk-or-v1-named",
+      "sk-ant-api03-someOtherAccountsKey",
+      "backup a1B2c3D4e5F6g7H8i9",
+      "Backup named-0001",
+      "work (v1-named-0001)",
+      "Backup=named-0001",
+      "x".repeat(49),
+      "two\nlines"
+    ]) {
+      expect(await vault().renameAccount(ctx.caller, "openrouter-key", added!.slot, name), name).toMatchObject({
+        ok: false,
+        error: "bad_request"
+      });
+    }
+    expect(value(await vault().renameAccount(ctx.caller, "openrouter-key", added!.slot, "0001"))[0]).toMatchObject({ displayName: "0001" });
+    expect(
+      await vault().putCredential(ctx.caller, "xai-key", {
+        material: { key: "xai-short-key-01" } as never,
+        authorizedDevices: [ctx.device.deviceId],
+        profile: { displayName: "key xai-short-key-01" }
+      })
+    ).toMatchObject({ ok: false, error: "bad_request" });
+    expect(value(await vault().accounts(ctx.caller, "xai-key"))).toEqual([]);
+
+    expect(await vault().renameAccount(ctx.caller, "openrouter-key", "nope", "x")).toMatchObject({ ok: false, error: "not_found" });
+    expect(await vault().renameAccount(ctx.caller, "openrouter-key", "bad id!", "x")).toMatchObject({ ok: false, error: "bad_request" });
+    expect(await vault().renameAccount(ctx.caller, "openrouter-key", added!.slot, "x".repeat(201))).toMatchObject({
+      ok: false,
+      error: "bad_request"
+    });
+    await put(ctx, "devin", {
+      devinCredentials: { windsurf_api_key: "devin-key-0123456789", api_server_url: "https://server.codeium.com" }
+    });
+    const devin = value(await vault().accounts(ctx.caller, "devin"))[0]!;
+    expect(await vault().renameAccount(ctx.caller, "devin", devin.slot, "x")).toMatchObject({ ok: false, error: "bad_request" });
+  });
 });
 
 describe("Hermes, Antigravity and Muse sign-ins", () => {

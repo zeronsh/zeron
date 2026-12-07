@@ -44,7 +44,7 @@ import {
   type FoundInstallation,
   type ListedRepo
 } from "./providers/github-repos";
-import type { FetchFn, GrantMaterial, ProviderAdapter } from "./providers/types";
+import { isObject, type FetchFn, type GrantMaterial, type ProviderAdapter } from "./providers/types";
 import { fetchUsage, hasUsage } from "./providers/usage";
 import { fail, ok, type VaultFailure } from "./result";
 
@@ -163,6 +163,39 @@ export const cleanProfile = (profile: VaultAccountProfile | undefined): VaultAcc
     if (typeof value === "string" && value.trim() && value.length <= PROFILE_FIELD_MAX) out[key] = value.trim();
   }
   return out;
+};
+
+const KEY_NAME_MAX = 48;
+const KEY_FRAGMENT = 8;
+const KEY_PREFIXES = ["sk-", "sk_", "xai-", "aiza", "ghp_", "gho_", "ghu_", "ghs_", "github_pat_"];
+
+const looksLikeAKey = (name: string): boolean =>
+  name
+    .split(/\s+/)
+    .some(
+      (word) =>
+        KEY_PREFIXES.some((prefix) => word.toLowerCase().startsWith(prefix)) ||
+        word.split(/[^A-Za-z0-9_-]/).some((run) => run.length >= 16)
+    );
+
+const holdsTheKey = (name: string, secret: unknown): boolean => {
+  const key = isObject(secret) ? secret.key : undefined;
+  if (typeof key !== "string" || key === "") return false;
+  const squashed = [...name.replace(/\s+/g, "")];
+  if (squashed.join("").includes(key)) return true;
+  for (let i = 0; i + KEY_FRAGMENT <= squashed.length; i++) {
+    if (key.includes(squashed.slice(i, i + KEY_FRAGMENT).join(""))) return true;
+  }
+  return false;
+};
+
+export const keyNameRefusal = (name: string | undefined, secret: unknown): string | undefined => {
+  if (name === undefined) return undefined;
+  if ([...name].length > KEY_NAME_MAX || /[\u0000-\u001f\u007f]/.test(name)) {
+    return `a key's name is one short line, ${KEY_NAME_MAX} characters at most`;
+  }
+  if (looksLikeAKey(name) || holdsTheKey(name, secret)) return "that name looks like a key; give it a name instead";
+  return undefined;
 };
 
 const flowAad = (userId: string, flowId: string): string => `${userId}|github|flow:${flowId}`;
@@ -408,7 +441,10 @@ export class VaultAccount extends DurableObject<Env> {
       if (!adapter.parseUpload) return fail("bad_request", `${provider} cannot be uploaded; use the device flow`);
       const parsed = adapter.parseUpload(material, Date.now());
       if (!parsed.ok) return fail("bad_request", parsed.message);
-      const stored = await this.store(parsed.secret, authorizedDevices, cleanProfile(profile));
+      const cleaned = cleanProfile(profile);
+      const refused = isKeyProvider(provider) ? keyNameRefusal(cleaned.displayName, parsed.secret) : undefined;
+      if (refused) return fail("bad_request", refused);
+      const stored = await this.store(parsed.secret, authorizedDevices, cleaned);
       return stored.ok ? ok(null) : stored;
     });
   }
@@ -431,6 +467,39 @@ export class VaultAccount extends DurableObject<Env> {
       this.setMeta("active", slot);
     }
     return ok(this.accountViews());
+  }
+
+  rename(
+    userId: string,
+    provider: VaultProviderId,
+    slot: string,
+    displayName: string | null
+  ): Promise<VaultResult<VaultAccountView[]>> {
+    const owner = this.claim(userId, provider);
+    if (owner) return Promise.resolve(owner);
+    return this.guard(async () => {
+      const row = this.row(slot);
+      if (!row) return fail("not_found", `no such ${provider} account`);
+      if (row.kind !== "api-key") return fail("bad_request", "only an API key takes a name");
+      const { displayName: _was, ...rest } = parseProfile(row.profile);
+      const profile = cleanProfile(displayName === null ? rest : { ...rest, displayName });
+      if (profile.displayName !== undefined) {
+        const refused = keyNameRefusal(profile.displayName, await this.open(row));
+        if (refused) return fail("bad_request", refused);
+      }
+      const written = this.sql.exec(
+        "UPDATE accounts SET profile = ? WHERE slot = ? AND generation = ?",
+        JSON.stringify(profile),
+        slot,
+        row.generation
+      ).rowsWritten;
+      if (written === 0) {
+        return this.row(slot)
+          ? fail("stale", `that ${provider} key changed while it was being renamed; try again`, 409)
+          : fail("not_found", `no such ${provider} account`);
+      }
+      return ok(this.accountViews());
+    });
   }
 
   async forget(

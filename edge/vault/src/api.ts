@@ -401,6 +401,12 @@ export interface VaultRpc {
     provider: VaultProviderId,
     slot: string | null
   ): Promise<VaultResult<readonly VaultAccountView[]>>;
+  renameAccount(
+    caller: VaultCaller,
+    provider: VaultProviderId,
+    slot: string,
+    displayName: string | null
+  ): Promise<VaultResult<readonly VaultAccountView[]>>;
   forgetAccount(
     caller: VaultCaller,
     provider: VaultProviderId,

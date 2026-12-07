@@ -822,7 +822,6 @@ return {
 	["ds.provider_card.add_named_account"] = "Add {name} account",
 	["ds.provider_card.add_api_key"] = "Add API key",
 	["ds.provider_card.key_offline"] = "Zeron's engine isn't answering — try again in a moment.",
-	["ds.provider_card.key_remote"] = "API keys are added on the computer that runs {name}.",
 	["ds.provider_card.key_failed"] = "The key couldn't be added — try again.",
 	["ds.provider_card.key_title"] = "Add API key",
 	["ds.provider_card.key_provider"] = "Provider",

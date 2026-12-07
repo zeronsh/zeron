@@ -32,6 +32,7 @@ pub(crate) fn handles(method: &str) -> bool {
         methods::LIST_AGENT_ACCOUNTS
             | methods::ACTIVATE_AGENT_ACCOUNT
             | methods::FORGET_AGENT_ACCOUNT
+            | methods::RENAME_AGENT_ACCOUNT
             | methods::START_AGENT_LOGIN
             | methods::COMPLETE_AGENT_LOGIN
             | methods::POLL_AGENT_LOGIN
@@ -75,6 +76,14 @@ struct ListParams {
 struct AccountParams {
     harness: HarnessId,
     account_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenameParams {
+    harness: HarnessId,
+    account_id: String,
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -128,6 +137,21 @@ pub(crate) async fn dispatch(
             cloud.vault_forget(provider, slot).await.map_err(failed)?;
             forget_usage(provider, slot);
             RpcReply::value(&snapshot(&cloud, false).await?)
+        }
+        methods::RENAME_AGENT_ACCOUNT => {
+            let p: RenameParams = parse_params(params)?;
+            let (provider, slot) = account_ref(p.harness, &p.account_id)?;
+            if !provider.is_api_key() {
+                return Err(RpcError::Failed("Only an API key takes a name here.".into()));
+            }
+            let renamed = cloud.vault_rename(provider, slot, &p.name).await.map_err(failed)?;
+            match snapshot_knowing(&cloud, false, Some((provider, renamed))).await {
+                Ok(snapshot) => RpcReply::value(&snapshot),
+                Err(error) => {
+                    tracing::warn!(%error, "Cloud accounts: renamed, but the list didn't refresh");
+                    RpcReply::value(&serde_json::json!({ "renamed": true }))
+                }
+            }
         }
         methods::START_AGENT_LOGIN => {
             let p: StartParams = parse_params(params)?;
@@ -217,14 +241,25 @@ async fn snapshot(
     cloud: &CloudClient,
     force_usage: bool,
 ) -> Result<AgentAccountsSnapshot, RpcError> {
-    let providers = cloud_vault_providers();
+    snapshot_knowing(cloud, force_usage, None).await
+}
+
+async fn snapshot_knowing(
+    cloud: &CloudClient,
+    force_usage: bool,
+    known: Option<(VaultProvider, Vec<VaultAccount>)>,
+) -> Result<AgentAccountsSnapshot, RpcError> {
+    let providers: Vec<VaultProvider> = cloud_vault_providers()
+        .into_iter()
+        .filter(|p| known.as_ref().is_none_or(|(k, _)| k != p))
+        .collect();
     let fetched = futures::future::join_all(
         providers
             .iter()
             .map(|provider| async move { (*provider, cloud.vault_accounts(*provider).await) }),
     )
     .await;
-    let mut by_provider: HashMap<VaultProvider, Vec<VaultAccount>> = HashMap::new();
+    let mut by_provider: HashMap<VaultProvider, Vec<VaultAccount>> = known.into_iter().collect();
     for (provider, listed) in fetched {
         match listed {
             Ok(listed) => {
