@@ -379,6 +379,7 @@ struct Inner {
     harness_sessions: Mutex<HashMap<String, HarnessSessionRef>>,
     rejected_resumes: Mutex<HashMap<String, std::collections::HashSet<String>>>,
     fresh_start_notices: Mutex<std::collections::HashSet<String>>,
+    legacy_mcp_notice_sent: Mutex<std::collections::HashSet<String>>,
     titles: OnceLock<crate::titles::TitleGenerator>,
     generated_images: OnceLock<(crate::uploads::Uploads, std::path::PathBuf)>,
     scratch_root: OnceLock<std::path::PathBuf>,
@@ -572,6 +573,7 @@ impl SessionsEngine {
                 harness_sessions: Mutex::new(HashMap::new()),
                 rejected_resumes: Mutex::new(HashMap::new()),
                 fresh_start_notices: Mutex::new(std::collections::HashSet::new()),
+                legacy_mcp_notice_sent: Mutex::new(std::collections::HashSet::new()),
                 titles: OnceLock::new(),
                 generated_images: OnceLock::new(),
                 scratch_root: OnceLock::new(),
@@ -4386,6 +4388,60 @@ impl Inner {
     }
 }
 
+fn legacy_mcp_migration_notice(mode: ZeronToolsMode) -> Option<&'static str> {
+    match mode {
+        ZeronToolsMode::CliOnly => Some(
+            "This chat previously used the legacy `zeron` MCP server (`mcp__zeron__*` tools), which has been replaced by the `zeron` CLI — it has not disconnected. Do not say `zeron` MCP disconnected; use `zeron tool list`, `zeron tool schema <name>`, `zeron tool call <name> --stdin`, and `zeron mcp call <server> <tool> --stdin` in your shell instead.",
+        ),
+        ZeronToolsMode::CompactBridge => Some(
+            "This chat previously used the legacy `zeron` MCP tools (`mcp__zeron__*`), which have been replaced by `zeron_discover` and `zeron_call` — the server has not disconnected. Use `zeron_discover` and `zeron_call` instead.",
+        ),
+        ZeronToolsMode::LegacyMcp | ZeronToolsMode::None => None,
+    }
+}
+
+fn history_used_legacy_zeron_mcp(entries: &[zeron_doc::SessionMessageEntry]) -> bool {
+    for entry in entries.iter().rev() {
+        for part in entry.parts.iter().rev() {
+            let zeron_doc::MessagePart::Tool { call, .. } = part else {
+                continue;
+            };
+            match call {
+                zeron_proto::ToolCall::Exec { command }
+                    if zeron_proto::delegation::contains_zeron_cli_invocation(command) =>
+                {
+                    return false;
+                }
+                zeron_proto::ToolCall::Mcp { server, tool, .. }
+                    if server.eq_ignore_ascii_case("zeron")
+                        && !matches!(
+                            tool.as_str(),
+                            "create_chat"
+                                | "create_chats"
+                                | "send_message"
+                                | "send_messages"
+                                | "show_visual"
+                                | "show_image"
+                                | "zeron_discover"
+                                | "zeron_call"
+                        ) =>
+                {
+                    return true;
+                }
+                zeron_proto::ToolCall::Unknown { name, .. }
+                    if ["mcp__zeron__", "zeron__", "zeron.", "zeron/"]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 fn format_history_prompt(
     entries: &[zeron_doc::SessionMessageEntry],
     prompt: &str,
@@ -5790,6 +5846,25 @@ async fn drive_run(
             &request.prompt,
             Some(&resume_state.user_message_id),
         ));
+    }
+    let active_tools_mode = lock(&inner.runs)
+        .get(&chat_id)
+        .filter(|h| h.run_id == run_id)
+        .map(|h| h.tools_mode)
+        .unwrap_or(expected_tools_mode);
+    if !resume_state.idle
+        && let Some(resumed) = request.resume.as_deref()
+        && !native_command(&request.prompt, harness_id)
+        && let Some(notice) = legacy_mcp_migration_notice(active_tools_mode)
+    {
+        let notice_key = format!("{chat_id}:{resumed}");
+        let already_sent = lock(&inner.legacy_mcp_notice_sent).contains(&notice_key);
+        if !already_sent
+            && history_used_legacy_zeron_mcp(&doc.read_entries().unwrap_or_default())
+        {
+            lock(&inner.legacy_mcp_notice_sent).insert(notice_key);
+            request.prompt = format!("<zeron_notice>\n{notice}\n</zeron_notice>\n\n{}", request.prompt);
+        }
     }
     let doc_ref: &SessionDoc = &doc;
     let mut folded: Vec<MessagePart> = Vec::new();
@@ -10427,5 +10502,76 @@ mod tests {
         prior.finish_tool("watcher");
         assert!(prior.segments.is_empty());
         assert!(prior.tools.is_empty());
+    }
+
+    #[test]
+    fn legacy_mcp_history_detector_flags_old_zeron_mcp_until_cli_is_used() {
+        let tool_entry = |id: &str, call: zeron_proto::ToolCall| zeron_doc::SessionMessageEntry {
+            id: id.into(),
+            role: zeron_doc::MessageRole::Assistant,
+            parts: vec![zeron_doc::MessagePart::Tool {
+                id: format!("{id}-tool"),
+                call,
+                is_error: false,
+                resolved: true,
+                output: None,
+                diff: None,
+                output_ref: None,
+                output_bytes: None,
+                diff_ref: None,
+                diff_stats: None,
+                subagent_ref: None,
+                subagent_status: None,
+                subagent_tail: None,
+                preview_paths: Vec::new(),
+                exit_code: None,
+                output_truncated: false,
+                output_lines: None,
+                review: None,
+                chats: Vec::new(),
+                privacy_suppressed: false,
+                execution_key: None,
+            }],
+            created_at: 1,
+            device_id: "dev".into(),
+            status: Some(zeron_doc::MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        };
+        let legacy_entry = tool_entry(
+            "m1",
+            zeron_proto::ToolCall::Mcp {
+                server: "zeron".into(),
+                tool: "run_command".into(),
+                input: None,
+            },
+        );
+        assert!(history_used_legacy_zeron_mcp(&[legacy_entry.clone()]));
+
+        // Once the chat has executed a zeron CLI command, no migration notice is needed.
+        let cli_entry = tool_entry(
+            "m2",
+            zeron_proto::ToolCall::Exec {
+                command: "zeron tool call whoami".into(),
+            },
+        );
+        assert!(!history_used_legacy_zeron_mcp(&[legacy_entry, cli_entry]));
+
+        // CLI-normalized delegation/display tools alone do not indicate a legacy MCP chat.
+        let delegation_only = tool_entry(
+            "m3",
+            zeron_proto::ToolCall::Mcp {
+                server: "zeron".into(),
+                tool: "create_chat".into(),
+                input: None,
+            },
+        );
+        assert!(!history_used_legacy_zeron_mcp(&[delegation_only]));
+        assert!(
+            legacy_mcp_migration_notice(ZeronToolsMode::CliOnly)
+                .unwrap()
+                .contains("zeron tool call")
+        );
+        assert!(legacy_mcp_migration_notice(ZeronToolsMode::LegacyMcp).is_none());
     }
 }

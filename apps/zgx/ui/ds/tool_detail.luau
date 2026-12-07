@@ -659,11 +659,28 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 		local r = affordance()
 		return r ~= nil
 	end
+	local function top_fold(): boolean
+		return whole() ~= nil and not is_open()
+	end
+	local function bottom_fold(): boolean
+		return long() and not top_fold()
+	end
+	local function toggle_fold()
+		if loading() then
+			return
+		end
+		local opening = not is_open()
+		OUTPUT_OPEN:set_key(open_key(), if opening then true else nil)
+		local t = tool()
+		if opening and whole_key(t) and type(t.chat) == "string" and t.chat ~= "" and type(t.id) == "string" and t.id ~= "" then
+			request_whole(t.chat, t.id, t.execution_key)
+		end
+	end
 	local function has_footer(): boolean
-		return code() ~= nil or long() or has_affordance() or trouble() ~= nil or #cleaned:get().lines >= 2
+		return code() ~= nil or bottom_fold() or has_affordance() or #cleaned:get().lines >= 2
 	end
 	local function show_line_count(): boolean
-		return code() == nil and not long() and not has_affordance() and #cleaned:get().lines >= 2
+		return code() == nil and not bottom_fold() and not has_affordance() and #cleaned:get().lines >= 2
 	end
 	local function label(): string
 		if loading() then
@@ -676,9 +693,62 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 	return ui.column {
 		w_full = true,
 		class = "tool-output",
+		ui.show(
+			top_fold,
+			function(): Node
+				return ui.column {
+					w_full = true,
+					ui.button {
+						label = label,
+						expanded = false,
+						class = "tool-output-fold",
+						w_full = true,
+						h = 28,
+						px = "$space.3",
+						gap = "$space.1",
+						items = "center",
+						bg = "#00000000",
+						color = "$text.tertiary",
+						hover = { bg = "$hover", color = "$text.primary" },
+						active = { bg = "$pressed", color = "$text.primary" },
+						focus = control.ring,
+						cursor = "pointer",
+						selectable = false,
+						on_click = toggle_fold,
+						Icon { name = "alt-arrow-up", size = 12 },
+						ui.text {
+							label,
+							text_size = "$font.size.xs",
+							weight = "$font.weight.medium",
+						},
+					},
+					ui.show(
+						function(): boolean
+							return trouble() ~= nil
+						end,
+						function(): Node
+							return ui.text {
+								function(): string
+									return trouble() or ""
+								end,
+								class = "tool-output-trouble",
+								px = "$space.3",
+								pb = "$space.1",
+								text_size = "$font.size.xs",
+								line_height = "$font.line.xs",
+								color = "$text.tertiary",
+							}
+						end
+					),
+				}
+			end
+		),
 		ui.column {
 			w_full = true,
-			py = "$zeron.space.snug",
+			pt = function(): string
+				return if top_fold() then "$zeron.space.hair" else "$zeron.space.snug"
+			end,
+			pb = "$zeron.space.snug",
 			gap = "$space.1",
 			ui.show(function(): boolean
 				return cleaned:get().earlier or source().earlier == true
@@ -696,7 +766,13 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 						w_full = true,
 						min_w = 0,
 						fade = function(): { number }
-							return if folded() and #cleaned:get().lines > M.FOLD_LINES then { 0, OUT_LINE * FADE_LINES } else { 0, 0 }
+							if top_fold() then
+								return { OUT_LINE * 1.15, 0 }
+							end
+							if folded() and #cleaned:get().lines > M.FOLD_LINES then
+								return { 0, OUT_LINE * FADE_LINES }
+							end
+							return { 0, 0 }
 						end,
 						ui.scroll_x {
 							w_full = true,
@@ -775,7 +851,7 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 							end
 						),
 						ui.show(
-							long,
+							bottom_fold,
 							function(): Node
 								return ui.button {
 									label = label,
@@ -794,17 +870,7 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 									focus = control.ring,
 									cursor = "pointer",
 									selectable = false,
-									on_click = function()
-										if loading() then
-											return
-										end
-										local opening = not is_open()
-										OUTPUT_OPEN:set_key(open_key(), if opening then true else nil)
-										local t = tool()
-										if opening and whole_key(t) and type(t.chat) == "string" and t.chat ~= "" and type(t.id) == "string" and t.id ~= "" then
-											request_whole(t.chat, t.id, t.execution_key)
-										end
-									end,
+									on_click = toggle_fold,
 									Icon {
 										name = function()
 											return if is_open() then "alt-arrow-up" else "alt-arrow-down"
@@ -848,7 +914,7 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 					},
 					ui.show(
 						function(): boolean
-							return trouble() ~= nil
+							return not top_fold() and trouble() ~= nil
 						end,
 						function(): Node
 							return ui.text {

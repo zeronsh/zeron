@@ -217,12 +217,11 @@ local function target_line(now: () -> Tool): Node
 end
 
 local BRANCHES: { [string]: any } = {}
-local function branch_of(h: number, on: boolean, mid: number?): any
-	local y = mid or ROW / 2
-	local k = `{h}:{on}:{y}`
+local function branch_of(h: number, on: boolean): any
+	local k = `{h}:{on}`
 	local path = BRANCHES[k]
 	if path == nil then
-		path = tree_line.branch { x = TRUNK, mid = y, tip = BRANCH_END, h = h, bend = BEND, on = on }
+		path = tree_line.branch { x = TRUNK, mid = ROW / 2, tip = BRANCH_END, h = h, bend = BEND, on = on }
 		kept_set(BRANCHES, k, path)
 	end
 	return path
@@ -620,9 +619,7 @@ local function row(
 		return ui.button {
 			w_full = true,
 			min_w = 0,
-			h = function(): number
-				return if showing() then 34 else ROW - 2
-			end,
+			h = ROW - 2,
 			pl = "$zeron.space.snug",
 			pr = "$space.2",
 			gap = "$space.2",
@@ -757,7 +754,7 @@ local function row(
 		return ui.row {
 			w_full = true,
 			min_w = 0,
-			h = 34,
+			h = ROW - 2,
 			pl = "$zeron.space.snug",
 			pr = "$space.1",
 			gap = "$space.2",
@@ -769,7 +766,7 @@ local function row(
 				gap = "$space.1",
 				items = "center",
 				ui.button {
-					h = 26,
+					h = 24,
 					p = 0,
 					gap = "$space.2",
 					shrink = 0,
@@ -857,14 +854,14 @@ local function row(
 			w = BRANCH_END + 1,
 			pointer_events = "none",
 			draw = function(c, _, h)
-				c:fill(branch_of(h, below(), if showing() then 21 else ROW / 2), "$zeron.tree")
+				c:fill(branch_of(h, below()), "$zeron.tree")
 			end,
 		},
 		ui.column {
 			w_full = true,
 			pl = ui.raw(BRANCH_END, "past the tree's branch"),
-			py = function(): number
-				return if showing() then 3 else 0
+			pb = function(): string | number
+				return if showing() then "$zeron.space.tight" else 0
 			end,
 			ui.column {
 				w_full = true,
