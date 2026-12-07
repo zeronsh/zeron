@@ -144,6 +144,7 @@ end
 test("a command the chat kept the end of shows those ten lines, then all of them from its host", function()
 	local app = work()
 	open_row(app, "Ran cargo test --workspace")
+	expect(app:has('.tool-command-scroll >> ~"cargo test --workspace"')).to_be(true)
 	expect(app:has('.tool-output-text >> ~"case 291 ok"')).to_be(true)
 	expect(app:has('.tool-output-text >> ~"case 300 ok"')).to_be(true)
 	expect(app:has('.tool-output-text >> ~"case 290 ok"')).to_be(false)

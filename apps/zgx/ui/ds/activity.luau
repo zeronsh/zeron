@@ -149,32 +149,46 @@ local Opened = ui.component(function(props: { now: () -> Tool, pictures: ReplyPi
 	local pictures = props.pictures
 	return ui.column {
 		w_full = true,
-		pt = "$space.1",
-		pb = "$space.2",
-		gap = "$space.2",
+		min_w = 0,
 		if pictures
 			then ui.show(
 				function(): boolean
 					local list = now().pictures
 					return list ~= nil and #list > 0
 				end,
-				ui.div {
-					ml = ui.raw(GUTTER, "under the line's words, past the tree's gutter"),
-					tool_pictures(now, pictures),
-				}
+				function(): Node
+					return ui.div {
+						px = "$space.3",
+						py = "$space.2",
+						tool_pictures(now, pictures),
+					}
+				end
 			)
 			else nil,
 		ui.show(
 			function(): boolean
 				return ToolDetail.has(now() :: any)
 			end,
-			ui.div {
-				ml = ui.raw(GUTTER, "under the line's words, past the tree's gutter"),
-				ToolDetail.ToolDetail { tool = now :: any },
-			}
+			function(): Node
+				return ToolDetail.ToolDetail { tool = now :: any, embedded = true }
+			end
 		),
 	}
 end)
+
+local function single_line_command(t: Tool): string
+	local raw = if type(t.call) == "string" and t.call ~= "" then t.call else (t.target or "")
+	local nl = string.find(raw, "\n", 1, true)
+	local first = if nl then string.sub(raw, 1, nl - 1) else raw
+	return (string.gsub(first, "%s+$", ""))
+end
+
+local function copy_command_text(t: Tool): string
+	if type(t.call) == "string" and t.call ~= "" then
+		return t.call
+	end
+	return t.target or ""
+end
 
 local function target_line(now: () -> Tool): Node
 	local clip, text = ui.ref(), ui.ref()
@@ -203,11 +217,12 @@ local function target_line(now: () -> Tool): Node
 end
 
 local BRANCHES: { [string]: any } = {}
-local function branch_of(h: number, on: boolean): any
-	local k = `{h}:{on}`
+local function branch_of(h: number, on: boolean, mid: number?): any
+	local y = mid or ROW / 2
+	local k = `{h}:{on}:{y}`
 	local path = BRANCHES[k]
 	if path == nil then
-		path = tree_line.branch { x = TRUNK, mid = ROW / 2, tip = BRANCH_END, h = h, bend = BEND, on = on }
+		path = tree_line.branch { x = TRUNK, mid = y, tip = BRANCH_END, h = h, bend = BEND, on = on }
 		kept_set(BRANCHES, k, path)
 	end
 	return path
@@ -557,96 +572,95 @@ local function row(
 			return if n.target then `{v} {line_of(n)}` else v
 		end
 	end
-	return ui.column {
-		w_full = true,
-		relative = true,
-		on_resize = resized,
-		ui.canvas {
-			absolute = true,
-			left = 0,
-			top = 0,
-			bottom = 0,
-			w = BRANCH_END + 1,
-			pointer_events = "none",
-			draw = function(c, _, h)
-				c:fill(branch_of(h, below()), "$zeron.tree")
-			end,
-		},
-		ui.row {
-			w_full = true,
-			h = ROW,
+	local function toggle()
+		local sub = lane()
+		if sub and open_subagent then
+			open_subagent(sub)
+			return
+		end
+		if has_expandable() then
+			CALLS_OPEN:set_key(id, if showing() then nil else true)
+		end
+	end
+	local function glyph_node(): Node
+		return ui.div {
+			w = GLYPH_SIZE,
+			h = GLYPH_SIZE,
+			shrink = 0,
 			items = "center",
-			ui.button {
-				ml = ui.raw(BRANCH_END, "past the tree's branch"),
+			justify = "center",
+			ui.show(
+				reviewed(now),
+				function(): Node
+					return review_glyph(now, GLYPH_SIZE)
+				end,
+				function(): Node
+					return ui.div {
+						color = tint,
+						if settled
+							then Icon { name = GLYPH[t.kind], size = GLYPH_SIZE }
+							else ui.show(
+								running,
+								function(): Node
+									return status.StatusIcon { kind = "working", size = GLYPH_SIZE }
+								end,
+								function(): Node
+									return Icon {
+										name = GLYPH[t.kind],
+										size = GLYPH_SIZE,
+									}
+								end
+							),
+					}
+				end
+			),
+		}
+	end
+	local function standard_header(): Node
+		return ui.button {
+			w_full = true,
+			min_w = 0,
+			h = function(): number
+				return if showing() then 34 else ROW - 2
+			end,
+			pl = "$zeron.space.snug",
+			pr = "$space.2",
+			gap = "$space.2",
+			items = "center",
+			overflow = "hidden",
+			bg = function(): string
+				return if showing() then "$surface.base" else "#00000000"
+			end,
+			hover = if opens then { bg = "$hover" } else { bg = "#00000000" },
+			active = if opens then { bg = "$pressed" } else { bg = "#00000000" },
+			focusable = opens,
+			focus = if opens then control.ring else { border = 0 },
+			selectable = false,
+			label = label,
+			expanded = if opens then showing else nil,
+			cursor = if opens then "pointer" else nil,
+			on_click = toggle,
+			glyph_node(),
+			ui.row {
 				grow = 1,
 				min_w = 0,
-				h = ROW,
-				pl = ui.raw(GLYPH_LEFT - BRANCH_END, "glyph aligned to the tree"),
-				pr = "$space.2",
-				gap = "$space.2",
+				gap = "$space.1",
 				items = "center",
-				rounded = "$radius.md",
-				overflow = "hidden",
-				bg = "#00000000",
-				hover = if opens then { bg = "$hover" } else { bg = "#00000000" },
-				active = if opens then { bg = "$pressed" } else { bg = "#00000000" },
-				focusable = opens,
-				focus = if opens then control.ring else { border = 0 },
-				selectable = false,
-				label = label,
-				expanded = if opens then showing else nil,
-				cursor = if opens then "pointer" else nil,
-				on_click = function()
-					local sub = lane()
-					if sub and open_subagent then
-						open_subagent(sub)
-						return
-					end
-					if has_expandable() then
-						local all = table.clone(CALLS_OPEN:peek())
-						all[id] = not showing()
-						CALLS_OPEN:set(all)
-					end
-				end,
-				ui.div {
-					w = GLYPH_SIZE,
-					h = GLYPH_SIZE,
+				ui.text {
+					verb,
+					literal = true,
 					shrink = 0,
-					items = "center",
-					justify = "center",
-					ui.show(
-						reviewed(now),
-						review_glyph(now, GLYPH_SIZE),
-						ui.div {
-							color = tint,
-							if settled
-								then Icon { name = GLYPH[t.kind], size = GLYPH_SIZE }
-								else ui.show(running, status.StatusIcon { kind = "working", size = GLYPH_SIZE }, Icon {
-									name = GLYPH[t.kind],
-									size = GLYPH_SIZE,
-								}),
-						}
-					),
+					text_size = "$font.size.sm",
+					color = "$text.secondary",
 				},
-				ui.row {
-					grow = 1,
-					min_w = 0,
-					gap = "$space.1",
-					items = "center",
-					ui.text {
-						verb,
-						literal = true,
-						shrink = 0,
-						text_size = "$font.size.sm",
-						color = "$text.secondary",
-					},
-					if t.target
-						then target_line(now)
-						else ui.show(
-						function(): boolean
-							return now().target ~= nil
-						end,
-						FadeText {
+				if t.target
+					then target_line(now)
+					else ui.show(
+					function(): boolean
+						return now().target ~= nil
+					end,
+					function(): Node
+						return FadeText {
 							function(): string
 								return line_of(now())
 							end,
@@ -656,13 +670,15 @@ local function row(
 							text_size = "$font.size.sm",
 							color = "$text.primary",
 						}
-					),
-					if COUNTS[t.kind] or t.added ~= nil
-						then ui.show(
-						function(): boolean
-							return now().added ~= nil
-						end,
-						ui.text {
+					end
+				),
+				if COUNTS[t.kind] or t.added ~= nil
+					then ui.show(
+					function(): boolean
+						return now().added ~= nil
+					end,
+					function(): Node
+						return ui.text {
 							function(): string
 								return `+{now().added or 0}`
 							end,
@@ -672,15 +688,17 @@ local function row(
 							text_size = "$font.size.xs",
 							color = "$success",
 						}
-					)
-						else nil,
-					if COUNTS[t.kind] or t.removed ~= nil
-						then ui.show(
-						function(): boolean
-							local r = now().removed
-							return r ~= nil and r > 0
-						end,
-						ui.text {
+					end
+				)
+					else nil,
+				if COUNTS[t.kind] or t.removed ~= nil
+					then ui.show(
+					function(): boolean
+						local r = now().removed
+						return r ~= nil and r > 0
+					end,
+					function(): Node
+						return ui.text {
 							function(): string
 								return `−{now().removed or 0}`
 							end,
@@ -690,14 +708,16 @@ local function row(
 							text_size = "$font.size.xs",
 							color = "$danger",
 						}
-					)
-						else nil,
-				},
-				ui.show(
-					function(): boolean
-						return lane() == nil and has_expandable()
-					end,
-					ui.div {
+					end
+				)
+					else nil,
+			},
+			ui.show(
+				function(): boolean
+					return lane() == nil and has_expandable()
+				end,
+				function(): Node
+					return ui.div {
 						w = 14,
 						h = 14,
 						shrink = 0,
@@ -713,12 +733,14 @@ local function row(
 							size = 12,
 						},
 					}
-				),
-				ui.show(
-					function(): boolean
-						return lane() ~= nil
-					end,
-					ui.div {
+				end
+			),
+			ui.show(
+				function(): boolean
+					return lane() ~= nil
+				end,
+				function(): Node
+					return ui.div {
 						w = 14,
 						h = 14,
 						shrink = 0,
@@ -727,10 +749,143 @@ local function row(
 						color = "$text.tertiary",
 						Icon { name = "arrow-up-right", size = 12 },
 					}
-				),
+				end
+			),
+		}
+	end
+	local function expanded_exec_header(): Node
+		return ui.row {
+			w_full = true,
+			min_w = 0,
+			h = 34,
+			pl = "$zeron.space.snug",
+			pr = "$space.1",
+			gap = "$space.2",
+			items = "center",
+			bg = "$surface.base",
+			ui.row {
+				grow = 1,
+				min_w = 0,
+				gap = "$space.1",
+				items = "center",
+				ui.button {
+					h = 26,
+					p = 0,
+					gap = "$space.2",
+					shrink = 0,
+					items = "center",
+					rounded = "$radius.sm",
+					bg = "#00000000",
+					color = "$text.secondary",
+					hover = { color = "$text.primary" },
+					focus = control.ring,
+					selectable = false,
+					label = label,
+					expanded = true,
+					cursor = "pointer",
+					on_click = toggle,
+					glyph_node(),
+					ui.text {
+						verb,
+						literal = true,
+						shrink = 0,
+						text_size = "$font.size.sm",
+						color = "$text.secondary",
+					},
+				},
+				ui.scroll_x {
+					grow = 1,
+					min_w = 0,
+					fade_x = { 12, 24 },
+					fade_overflow = true,
+					class = "tool-command-scroll",
+					ui.text {
+						function(): string
+							return single_line_command(now())
+						end,
+						literal = true,
+						shrink = 0,
+						pr = "$space.2",
+						font = "$font.mono",
+						text_size = "$font.size.sm",
+						color = "$text.primary",
+					},
+				},
+			},
+			ui.row {
+				shrink = 0,
+				gap = ui.raw(2, "tight icon pair"),
+				items = "center",
+				selectable = false,
+				ToolDetail.CopyButton {
+					text = function(): string
+						return copy_command_text(now())
+					end,
+					compact = true,
+				},
+				ui.button {
+					label = locale.t("common.close"),
+					w = 22,
+					h = 22,
+					p = 0,
+					shrink = 0,
+					items = "center",
+					justify = "center",
+					rounded = "$radius.sm",
+					bg = "#00000000",
+					color = "$text.tertiary",
+					hover = { bg = "$hover", color = "$text.primary" },
+					active = { bg = "$pressed" },
+					focus = control.ring,
+					cursor = "pointer",
+					selectable = false,
+					on_click = toggle,
+					Icon { name = "alt-arrow-down", size = 12 },
+				},
+			},
+		}
+	end
+	return ui.column {
+		w_full = true,
+		relative = true,
+		on_resize = resized,
+		ui.canvas {
+			absolute = true,
+			left = 0,
+			top = 0,
+			bottom = 0,
+			w = BRANCH_END + 1,
+			pointer_events = "none",
+			draw = function(c, _, h)
+				c:fill(branch_of(h, below(), if showing() then 21 else ROW / 2), "$zeron.tree")
+			end,
+		},
+		ui.column {
+			w_full = true,
+			pl = ui.raw(BRANCH_END, "past the tree's branch"),
+			py = function(): number
+				return if showing() then 3 else 0
+			end,
+			ui.column {
+				w_full = true,
+				min_w = 0,
+				rounded = "$radius.lg",
+				overflow = "hidden",
+				border = 1,
+				border_color = function(): string
+					return if showing() then "$zeron.prose.code.edge" else "#00000000"
+				end,
+				bg = function(): string
+					return if showing() then "$zeron.prose.code.bg" else "#00000000"
+				end,
+				if t.kind == "exec"
+					then ui.show(showing, expanded_exec_header, standard_header)
+					else standard_header(),
+				ui.show(showing, function(): Node
+					return Opened { now = now, pictures = pictures }
+				end),
 			},
 		},
-		ui.show(showing, Opened { now = now, pictures = pictures }),
 	}
 end
 
