@@ -145,7 +145,13 @@ pub(crate) async fn dispatch(
                 return Err(RpcError::Failed("Only an API key takes a name here.".into()));
             }
             cloud.vault_rename(provider, slot, &p.name).await.map_err(failed)?;
-            RpcReply::value(&snapshot(&cloud, false).await?)
+            match snapshot(&cloud, false).await {
+                Ok(snapshot) => RpcReply::value(&snapshot),
+                Err(error) => {
+                    tracing::warn!(%error, "Cloud accounts: renamed, but the list didn't refresh");
+                    RpcReply::value(&serde_json::json!({ "renamed": true }))
+                }
+            }
         }
         methods::START_AGENT_LOGIN => {
             let p: StartParams = parse_params(params)?;

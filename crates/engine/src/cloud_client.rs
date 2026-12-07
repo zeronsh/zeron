@@ -632,6 +632,12 @@ impl CloudClient {
             ));
         }
         let name = name.map(crate::agent_accounts::key_name).transpose()?.flatten();
+        if name.as_deref().is_some_and(|name| {
+            let squashed: String = name.split_whitespace().collect();
+            squashed.contains(key) || (squashed.len() >= 8 && key.contains(&squashed))
+        }) {
+            return Err(EngineError::Other("That looks like a key — give it a name instead.".into()));
+        }
         self.put_credential_with(
             provider,
             match base_url {
@@ -2069,7 +2075,7 @@ mod tests {
 
     #[tokio::test]
     async fn cloud_keys_take_a_name_when_saved_and_after() {
-        fn edge(method: &str, target: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
+        fn routes(method: &str, target: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
             let key = |name: &serde_json::Value| {
                 serde_json::json!({"accounts": [{
                     "slot": "s1", "status": "connected", "active": true, "kind": "api-key",
@@ -2085,7 +2091,7 @@ mod tests {
                 _ => (404, serde_json::json!({"error": "not_found"})),
             }
         }
-        let edge = MockEdge::start(edge).await;
+        let edge = MockEdge::start(routes).await;
         let client = edge.client("org_1");
         let tmp = tempfile::tempdir().unwrap();
         let accounts = AgentAccounts::new(crate::agent_accounts::AgentAccountsConfig::detect(tmp.path()));
@@ -2109,6 +2115,7 @@ mod tests {
         let before = edge.requests().len();
         assert!(put("sk-or-v1-0001").await.is_err(), "a key is not a name");
         assert!(put(&"x".repeat(49)).await.is_err());
+        assert!(put("or-v1-0001").await.is_err(), "a name holding the key");
         assert_eq!(edge.requests().len(), before, "a bad name never leaves the device");
 
         let renamed = client.vault_rename(VaultProvider::OpenrouterKey, "s1", " Personal ").await.unwrap();
@@ -2147,6 +2154,24 @@ mod tests {
             .await;
             assert!(refused.is_err(), "{harness} {account}");
         }
+
+        fn unlisted(method: &str, target: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
+            match method {
+                "GET" => (500, serde_json::json!({"error": "unavailable"})),
+                _ => routes(method, target, body),
+            }
+        }
+        let down = MockEdge::start(unlisted).await;
+        let renamed = crate::cloud_accounts::dispatch(
+            down.client("org_1"),
+            accounts.clone(),
+            zeron_rpc::methods::RENAME_AGENT_ACCOUNT,
+            serde_json::json!({ "harness": "pi", "accountId": "openrouter-key:s1", "name": "Personal" }),
+        )
+        .await
+        .expect("the rename stands though the list didn't refresh");
+        let RpcReply::Value(renamed) = renamed else { panic!("a reply") };
+        assert_eq!(renamed, serde_json::json!({ "renamed": true }));
     }
 
     #[tokio::test]

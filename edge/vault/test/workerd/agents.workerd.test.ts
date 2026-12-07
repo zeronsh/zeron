@@ -200,6 +200,22 @@ describe("other sign-ins", () => {
     const grant = value(await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "openrouter-key")));
     expect(grant.accessToken).toBe("sk-or-v1-named-0001");
 
+    for (const name of ["sk-or-v1-named-0001", "mine: sk-or-v1-named-0001", "named-0001", "sk-or-v1-named"]) {
+      expect(await vault().renameAccount(ctx.caller, "openrouter-key", added!.slot, name), name).toMatchObject({
+        ok: false,
+        error: "bad_request"
+      });
+    }
+    expect(value(await vault().renameAccount(ctx.caller, "openrouter-key", added!.slot, "0001"))[0]).toMatchObject({ displayName: "0001" });
+    expect(
+      await vault().putCredential(ctx.caller, "xai-key", {
+        material: { key: "xai-short-key-01" } as never,
+        authorizedDevices: [ctx.device.deviceId],
+        profile: { displayName: "key xai-short-key-01" }
+      })
+    ).toMatchObject({ ok: false, error: "bad_request" });
+    expect(value(await vault().accounts(ctx.caller, "xai-key"))).toEqual([]);
+
     expect(await vault().renameAccount(ctx.caller, "openrouter-key", "nope", "x")).toMatchObject({ ok: false, error: "not_found" });
     expect(await vault().renameAccount(ctx.caller, "openrouter-key", "bad id!", "x")).toMatchObject({ ok: false, error: "bad_request" });
     expect(await vault().renameAccount(ctx.caller, "openrouter-key", added!.slot, "x".repeat(201))).toMatchObject({

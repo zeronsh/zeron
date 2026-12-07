@@ -44,7 +44,7 @@ import {
   type FoundInstallation,
   type ListedRepo
 } from "./providers/github-repos";
-import type { FetchFn, GrantMaterial, ProviderAdapter } from "./providers/types";
+import { isObject, type FetchFn, type GrantMaterial, type ProviderAdapter } from "./providers/types";
 import { fetchUsage, hasUsage } from "./providers/usage";
 import { fail, ok, type VaultFailure } from "./result";
 
@@ -163,6 +163,15 @@ export const cleanProfile = (profile: VaultAccountProfile | undefined): VaultAcc
     if (typeof value === "string" && value.trim() && value.length <= PROFILE_FIELD_MAX) out[key] = value.trim();
   }
   return out;
+};
+
+const KEY_AS_NAME = "that name holds the key itself; give it a name instead";
+
+const namesTheKey = (name: string | undefined, secret: unknown): boolean => {
+  const key = isObject(secret) ? secret.key : undefined;
+  if (name === undefined || typeof key !== "string" || key === "") return false;
+  const squashed = name.replace(/\s+/g, "");
+  return squashed.includes(key) || (squashed.length >= 8 && key.includes(squashed));
 };
 
 const flowAad = (userId: string, flowId: string): string => `${userId}|github|flow:${flowId}`;
@@ -408,7 +417,9 @@ export class VaultAccount extends DurableObject<Env> {
       if (!adapter.parseUpload) return fail("bad_request", `${provider} cannot be uploaded; use the device flow`);
       const parsed = adapter.parseUpload(material, Date.now());
       if (!parsed.ok) return fail("bad_request", parsed.message);
-      const stored = await this.store(parsed.secret, authorizedDevices, cleanProfile(profile));
+      const cleaned = cleanProfile(profile);
+      if (namesTheKey(cleaned.displayName, parsed.secret)) return fail("bad_request", KEY_AS_NAME);
+      const stored = await this.store(parsed.secret, authorizedDevices, cleaned);
       return stored.ok ? ok(null) : stored;
     });
   }
@@ -433,16 +444,31 @@ export class VaultAccount extends DurableObject<Env> {
     return ok(this.accountViews());
   }
 
-  rename(userId: string, provider: VaultProviderId, slot: string, displayName: string | null): VaultResult<VaultAccountView[]> {
+  rename(
+    userId: string,
+    provider: VaultProviderId,
+    slot: string,
+    displayName: string | null
+  ): Promise<VaultResult<VaultAccountView[]>> {
     const owner = this.claim(userId, provider);
-    if (owner) return owner;
-    const row = this.row(slot);
-    if (!row) return fail("not_found", `no such ${provider} account`);
-    if (row.kind !== "api-key") return fail("bad_request", "only an API key takes a name");
-    const { displayName: _was, ...rest } = parseProfile(row.profile);
-    const profile = cleanProfile(displayName === null ? rest : { ...rest, displayName });
-    this.sql.exec("UPDATE accounts SET profile = ? WHERE slot = ?", JSON.stringify(profile), slot);
-    return ok(this.accountViews());
+    if (owner) return Promise.resolve(owner);
+    return this.guard(async () => {
+      const row = this.row(slot);
+      if (!row) return fail("not_found", `no such ${provider} account`);
+      if (row.kind !== "api-key") return fail("bad_request", "only an API key takes a name");
+      const { displayName: _was, ...rest } = parseProfile(row.profile);
+      const profile = cleanProfile(displayName === null ? rest : { ...rest, displayName });
+      if (profile.displayName !== undefined && namesTheKey(profile.displayName, await this.open(row))) {
+        return fail("bad_request", KEY_AS_NAME);
+      }
+      this.sql.exec(
+        "UPDATE accounts SET profile = ? WHERE slot = ? AND generation = ?",
+        JSON.stringify(profile),
+        slot,
+        row.generation
+      );
+      return ok(this.accountViews());
+    });
   }
 
   async forget(
