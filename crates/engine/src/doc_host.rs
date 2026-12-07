@@ -947,14 +947,15 @@ impl ChatDocHandle {
             } else if retired {
                 kick_pending = true;
             }
-        }
-        if let Ok(rejected) = store.rejected_chat_updates(&self.chat_id) {
-            for (batch_id, bytes) in rejected {
-                let covered = loro::LoroDoc::decode_import_blob_meta(&bytes, true)
-                    .ok()
-                    .is_some_and(|meta| vv.includes_vv(&meta.partial_end_vv));
-                if covered && store.acknowledge_chat_update(&self.chat_id, &batch_id).is_ok() {
-                    retired = true;
+            drop(failed);
+            if let Ok(rejected) = store.rejected_chat_updates(&self.chat_id) {
+                for (batch_id, bytes) in rejected {
+                    let covered = loro::LoroDoc::decode_import_blob_meta(&bytes, true)
+                        .ok()
+                        .is_some_and(|meta| vv.includes_vv(&meta.partial_end_vv));
+                    if covered && store.acknowledge_chat_update(&self.chat_id, &batch_id).is_ok() {
+                        retired = true;
+                    }
                 }
             }
         }
@@ -962,6 +963,27 @@ impl ChatDocHandle {
             self.sync_kick.notify_one();
         }
         if retired {
+            self.release_checkpoint_barrier(store);
+        }
+    }
+
+    pub(crate) fn retire_rejection_batch_ids(&self, store: &DocsStore, batch_ids: &[String]) {
+        if batch_ids.is_empty() {
+            return;
+        }
+        let mut retired_any = false;
+        {
+            let _barrier = lock(&self.checkpoint_barrier_lock);
+            for batch_id in batch_ids {
+                match store.acknowledge_chat_update(&self.chat_id, batch_id) {
+                    Ok(()) => retired_any = true,
+                    Err(err) => {
+                        tracing::warn!(%err, "chat2: checkpoint obligation retirement failed; will retry");
+                    }
+                }
+            }
+        }
+        if retired_any {
             self.release_checkpoint_barrier(store);
         }
     }
@@ -3933,19 +3955,21 @@ impl DocHost {
                     if relay_state.is_none() && reason == relay::HEAL_REASON {
                         relay_host.finish_rollback_heal(&chat_id);
                     }
-                    let mut retired_any = false;
-                    for batch_id in &covered_rejections {
-                        match publication_store.acknowledge_chat_update(&chat_id, batch_id) {
-                            Ok(()) => retired_any = true,
-                            Err(err) => {
-                                tracing::warn!(%err, "chat2: checkpoint obligation retirement failed; will retry");
+                    if !covered_rejections.is_empty() {
+                        if let Some(handle) = weak_note.upgrade() {
+                            handle.retire_rejection_batch_ids(
+                                &publication_store,
+                                &covered_rejections,
+                            );
+                        } else {
+                            for batch_id in &covered_rejections {
+                                if let Err(err) =
+                                    publication_store.acknowledge_chat_update(&chat_id, batch_id)
+                                {
+                                    tracing::warn!(%err, "chat2: checkpoint obligation retirement failed; will retry");
+                                }
                             }
                         }
-                    }
-                    if retired_any
-                        && let Some(handle) = weak_note.upgrade()
-                    {
-                        handle.release_checkpoint_barrier(&publication_store);
                     }
 
                     if !at_floor

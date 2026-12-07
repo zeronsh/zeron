@@ -1,7 +1,7 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
-import { CHUNK_BYTES } from "../../src/blobs";
-import { appendRow, getMeta, logStats } from "../../src/chat-log";
+import { CHUNK_BYTES, createBlobStore } from "../../src/blobs";
+import { appendRow, CHECKPOINT_BLOB, FRONTIER_BLOB, getMeta, logStats, setMeta } from "../../src/chat-log";
 import { AUTH_USER_HEADER } from "../../src/env";
 import { MAX_CHECKPOINT_BYTES } from "../../src/chat-room";
 
@@ -238,4 +238,35 @@ it("does not reuse checkpoint ETags across a room reset", async () => {
   });
   expect(bareResumeAfterReset.status).toBe(200);
   expect(new Uint8Array(await bareResumeAfterReset.arrayBuffer())).toEqual(afterBody);
+});
+
+it("detects first same-sequence replacement of a pre-upgrade checkpoint without checkpointRev", async () => {
+  const stub = env.CHAT_ROOMS.get(env.CHAT_ROOMS.idFromName("pre-upgrade-same-seq"));
+  await runInDurableObject(stub, (_instance, state) => {
+    const sql = state.storage.sql;
+    const blobs = createBlobStore(sql);
+    blobs.put(CHECKPOINT_BLOB, new Uint8Array(64).fill(0x11));
+    blobs.put(FRONTIER_BLOB, new Uint8Array([1, 1, 20]));
+    setMeta(sql, "owner", "user");
+    setMeta(sql, "seqFloor", "1");
+    setMeta(sql, "checkpointSeq", "1");
+    setMeta(sql, "checkpointSize", "64");
+    setMeta(sql, "checkpointAt", "1000");
+    setMeta(sql, "headSeq", "1");
+  });
+
+  const replacement = new Uint8Array(96).fill(0x22);
+  const post = await stub.fetch("https://chat/checkpoint?seqCovered=1", {
+    method: "POST",
+    headers: { [AUTH_USER_HEADER]: "user", "x-chat2-frontier": "AgEUAgY=" },
+    body: replacement
+  });
+  expect(post.status).toBe(200);
+  await post.arrayBuffer();
+
+  const bareResume = await stub.fetch("https://chat/checkpoint", {
+    headers: { [AUTH_USER_HEADER]: "user", range: "bytes=32-" }
+  });
+  expect(bareResume.status).toBe(200);
+  expect(new Uint8Array(await bareResume.arrayBuffer())).toEqual(replacement);
 });

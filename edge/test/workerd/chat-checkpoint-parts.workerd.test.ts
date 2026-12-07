@@ -154,23 +154,36 @@ it("isolates interleaved multipart uploads by upload id and drops stale staged b
   });
   const postPart = async (offset: number, upload: string, bytes: Uint8Array) => {
     const res = await stub.fetch(
-      `https://chat/checkpoint-part?offset=${offset}&upload=${encodeURIComponent(upload)}`,
+      `https://chat/checkpoint-upload-part?offset=${offset}&upload=${encodeURIComponent(upload)}`,
       { method: "POST", headers: user, body: bytes }
     );
     return { status: res.status, body: (await res.json()) as Record<string, unknown> };
   };
   const commit = async (upload: string, staged: number, frontier: string) => {
     const res = await stub.fetch(
-      `https://chat/checkpoint?seqCovered=1&staged=${staged}&upload=${encodeURIComponent(upload)}`,
+      `https://chat/checkpoint-upload-commit?seqCovered=1&staged=${staged}&upload=${encodeURIComponent(upload)}`,
       { method: "POST", headers: { ...user, "x-chat2-frontier": frontier } }
     );
     return { status: res.status, body: (await res.json()) as Record<string, unknown> };
   };
 
-  const probe = await stub.fetch("https://chat/checkpoint-part?upload=upload-a", { headers: user });
-  expect(probe.status).toBe(200);
-  expect(await probe.json()).toEqual({ ok: true, upload: "upload-a", staged: 0 });
-  expect((await stub.fetch("https://chat/checkpoint-part", { headers: user })).status).toBe(400);
+  expect(
+    (
+      await stub.fetch("https://chat/checkpoint-upload-part?offset=0", {
+        method: "POST",
+        headers: user,
+        body: new Uint8Array(4)
+      })
+    ).status
+  ).toBe(400);
+  expect(
+    (
+      await stub.fetch("https://chat/checkpoint-upload-commit?seqCovered=1&staged=4", {
+        method: "POST",
+        headers: { ...user, "x-chat2-frontier": "AQEU" }
+      })
+    ).status
+  ).toBe(400);
 
   expect((await postPart(0, "bad/id", new Uint8Array(4))).status).toBe(400);
   expect(await postPart(0, "upload-a", new Uint8Array(8).fill(0xaa))).toEqual({
@@ -205,6 +218,27 @@ it("isolates interleaved multipart uploads by upload id and drops stale staged b
     ...state.storage.sql.exec("SELECT name FROM blobs WHERE name LIKE 'checkpoint-upload:%'")
   ]);
   expect(leftover).toEqual([]);
+
+  const legacyStage = await stub.fetch("https://chat/checkpoint-part?offset=0", {
+    method: "POST",
+    headers: user,
+    body: new Uint8Array(12).fill(0x5a)
+  });
+  expect(legacyStage.status).toBe(200);
+  await legacyStage.arrayBuffer();
+  const staleLegacyCommit = await stub.fetch("https://chat/checkpoint?seqCovered=1&staged=12", {
+    method: "POST",
+    headers: { ...user, "x-chat2-frontier": "AQIG" }
+  });
+  expect(staleLegacyCommit.status).toBe(409);
+  await staleLegacyCommit.arrayBuffer();
+  const legacyNextPart = await stub.fetch("https://chat/checkpoint-part?offset=12", {
+    method: "POST",
+    headers: user,
+    body: new Uint8Array(4).fill(0x5b)
+  });
+  expect(legacyNextPart.status).toBe(200);
+  await legacyNextPart.arrayBuffer();
 });
 
 it("expires abandoned multipart uploads via alarm without further upload traffic", async () => {

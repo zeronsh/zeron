@@ -52,18 +52,14 @@ pub(crate) async fn post_chat2_checkpoint(
         return Ok(());
     }
     let upload = uuid::Uuid::new_v4().to_string();
-    let probe_body = send(http.get(format!("{base}/checkpoint-part?upload={upload}"))).await?;
-    if !acked_upload_id(&probe_body, &upload) {
-        return Err(CheckpointPost::Failed(
-            "edge did not acknowledge multipart upload id".into(),
-        ));
-    }
     let snapshot = bytes::Bytes::from(snapshot);
     for offset in (0..len).step_by(CHAT2_CHECKPOINT_PART_BYTES) {
         let part = snapshot.slice(offset..(offset + CHAT2_CHECKPOINT_PART_BYTES).min(len));
         let body = send(
-            http.post(format!("{base}/checkpoint-part?offset={offset}&upload={upload}"))
-                .body(part),
+            http.post(format!(
+                "{base}/checkpoint-upload-part?offset={offset}&upload={upload}"
+            ))
+            .body(part),
         )
         .await?;
         if !acked_upload_id(&body, &upload) {
@@ -73,7 +69,7 @@ pub(crate) async fn post_chat2_checkpoint(
         }
     }
     let url = format!(
-        "{base}/checkpoint?seqCovered={seq_covered}&staged={len}&upload={upload}{commit_flags}"
+        "{base}/checkpoint-upload-commit?seqCovered={seq_covered}&staged={len}&upload={upload}{commit_flags}"
     );
     send(http.post(url).header("x-chat2-frontier", frontier)).await?;
     Ok(())
@@ -204,21 +200,20 @@ mod tests {
                         }
                         let body = buf[head_end..head_end + len].to_vec();
                         buf.drain(..head_end + len);
-                        let is_part = target.contains("/checkpoint-part");
-                        let refuse = (matches!(mode, EdgeMode::NoParts) && is_part)
-                            || (matches!(mode, EdgeMode::LegacySharedSlot) && method == "GET" && is_part);
+                        let is_versioned_part = target.contains("/checkpoint-upload-part");
+                        let is_versioned_commit = target.contains("/checkpoint-upload-commit");
+                        let refuse = (matches!(mode, EdgeMode::NoParts | EdgeMode::LegacySharedSlot)
+                            && (is_versioned_part || is_versioned_commit));
                         let upload_param = target
                             .split("upload=")
                             .nth(1)
                             .map(|v| v.split('&').next().unwrap_or(v));
                         let reply_body = if !refuse
-                            && is_part
+                            && is_versioned_part
                             && matches!(mode, EdgeMode::Current)
                             && let Some(upload) = upload_param
                         {
                             format!(r#"{{"ok":true,"staged":{},"upload":"{upload}"}}"#, body.len())
-                        } else if !refuse && is_part {
-                            format!(r#"{{"ok":true,"staged":{}}}"#, body.len())
                         } else {
                             "{}".to_owned()
                         };
@@ -272,7 +267,7 @@ mod tests {
         assert_eq!(posted, Ok(()));
         let heard = lock(&heard).clone();
         let parts = chat2_checkpoint_parts(snapshot.len());
-        assert_eq!(heard.len(), parts + 2, "preflight probe, its parts, then the commit");
+        assert_eq!(heard.len(), parts + 1, "versioned parts, then versioned commit");
         let upload = heard[0]
             .0
             .split("upload=")
@@ -280,14 +275,12 @@ mod tests {
             .expect("upload query parameter")
             .to_owned();
         assert!(!upload.is_empty());
-        assert_eq!(heard[0].0, format!("GET /chat2/chat-1/checkpoint-part?upload={upload}"));
-        assert!(heard[0].1.is_empty());
         let mut whole = Vec::new();
-        for (i, (target, body)) in heard[1..1 + parts].iter().enumerate() {
+        for (i, (target, body)) in heard[..parts].iter().enumerate() {
             assert_eq!(
                 target,
                 &format!(
-                    "POST /chat2/chat-1/checkpoint-part?offset={}&upload={upload}",
+                    "POST /chat2/chat-1/checkpoint-upload-part?offset={}&upload={upload}",
                     i * CHAT2_CHECKPOINT_PART_BYTES
                 )
             );
@@ -295,13 +288,13 @@ mod tests {
             whole.extend_from_slice(body);
         }
         assert_eq!(
-            heard[parts + 1].0,
+            heard[parts].0,
             format!(
-                "POST /chat2/chat-1/checkpoint?seqCovered=42&staged={}&upload={upload}&atFloor=1",
+                "POST /chat2/chat-1/checkpoint-upload-commit?seqCovered=42&staged={}&upload={upload}&atFloor=1",
                 snapshot.len()
             )
         );
-        assert!(heard[parts + 1].1.is_empty());
+        assert!(heard[parts].1.is_empty());
         assert!(whole == snapshot, "the parts make the snapshot");
         let reader = loro::LoroDoc::new();
         reader.import(&whole).unwrap();
@@ -322,9 +315,8 @@ mod tests {
             Err(CheckpointPost::Rejected(404, "{}".to_owned()))
         );
         let heard = lock(&heard).clone();
-        assert_eq!(heard.len(), 1, "stops at the non-mutating preflight");
-        assert!(heard[0].0.starts_with("GET /chat2/c/checkpoint-part?upload="));
-        assert!(heard[0].1.is_empty());
+        assert_eq!(heard.len(), 1, "stops at the first refused versioned part");
+        assert!(heard[0].0.starts_with("POST /chat2/c/checkpoint-upload-part?offset=0&upload="));
     }
 
     #[tokio::test]
@@ -335,9 +327,8 @@ mod tests {
         let result = post_chat2_checkpoint(&http, &url, "c", "b", 3, b"\x01", "", large).await;
         assert!(matches!(result, Err(CheckpointPost::Rejected(404, _))));
         let heard = lock(&heard).clone();
-        assert_eq!(heard.len(), 1, "must abort on preflight without sending any POST bytes");
-        assert!(heard[0].0.starts_with("GET /chat2/c/checkpoint-part?upload="));
-        assert!(heard[0].1.is_empty());
+        assert_eq!(heard.len(), 1, "legacy edge rejects versioned route with 404 without mutating shared slot");
+        assert!(heard[0].0.starts_with("POST /chat2/c/checkpoint-upload-part?offset=0&upload="));
     }
 
     #[tokio::test]

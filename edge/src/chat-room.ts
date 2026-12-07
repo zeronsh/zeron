@@ -140,7 +140,10 @@ export class ChatRoom implements DurableObject {
       return json({ closed });
     }
 
-    if (url.pathname === "/checkpoint" && request.method === "POST") {
+    if (
+      (url.pathname === "/checkpoint" || url.pathname === "/checkpoint-upload-commit")
+      && request.method === "POST"
+    ) {
       if (!owner) setMeta(sql, "owner", userId);
       else if (owner !== userId) return json({ error: "forbidden" }, 403);
       const seqCovered = Number(url.searchParams.get("seqCovered") ?? "");
@@ -152,17 +155,23 @@ export class ChatRoom implements DurableObject {
       if (frontier.byteLength === 0 && seqCovered > 0) {
         return json({ error: "bad_frontier", message: "empty frontier on a content checkpoint" }, 400);
       }
+      const versionedCommit = url.pathname === "/checkpoint-upload-commit";
       const relayEra = url.searchParams.get("atFloor") === "1";
       const staged = url.searchParams.get("staged");
       let outcome: ReturnType<typeof commitCheckpoint>;
-      if (staged !== null) {
-        const size = Number(staged);
+      if (versionedCommit || staged !== null) {
+        const size = Number(staged ?? "");
         if (!Number.isSafeInteger(size) || size <= 0) return json({ error: "bad_staged" }, 400);
-        const stagedBlob = stagedCheckpointBlob(url.searchParams.get("upload"));
+        const uploadParam = url.searchParams.get("upload");
+        if (versionedCommit && uploadParam === null) return json({ error: "bad_upload" }, 400);
+        const stagedBlob = stagedCheckpointBlob(uploadParam);
         if (!stagedBlob) return json({ error: "bad_upload" }, 400);
+        const isolated = uploadParam !== null;
         if (!this.checkpointMovesForward(frontier)) {
-          this.dropStagedUpload(stagedBlob);
-          await this.syncStagedUploadAlarm();
+          if (isolated) {
+            this.dropStagedUpload(stagedBlob);
+            await this.syncStagedUploadAlarm();
+          }
           return json({ error: "stale" }, 409);
         }
         const atFloor = this.relayEnabled() && relayEra;
@@ -170,7 +179,7 @@ export class ChatRoom implements DurableObject {
         outcome = commitStagedCheckpoint(sql, this.blobs, covered, frontier, size, Date.now(), stagedBlob);
         if (outcome.ok) {
           this.finishStagedUpload(stagedBlob);
-        } else if (outcome.error === "floor_regression" || outcome.error === "ahead_of_head") {
+        } else if (isolated && (outcome.error === "floor_regression" || outcome.error === "ahead_of_head")) {
           this.dropStagedUpload(stagedBlob);
           await this.syncStagedUploadAlarm();
         }
@@ -186,7 +195,7 @@ export class ChatRoom implements DurableObject {
       }
       if (!outcome.ok) return json({ error: outcome.error }, 409);
       await this.markBackupDirty();
-      if (staged !== null) await this.syncStagedUploadAlarm();
+      if (versionedCommit || staged !== null) await this.syncStagedUploadAlarm();
       const atFloor = this.relayEnabled() && relayEra;
       if (relayEra && url.searchParams.get("heal") === "1") this.healed();
       else if (url.searchParams.get("notify") === "1") {
@@ -195,26 +204,19 @@ export class ChatRoom implements DurableObject {
       return json({ ok: true, seqFloor: outcome.seqFloor, pruned: outcome.pruned });
     }
 
-    if (url.pathname === "/checkpoint-part" && request.method === "GET") {
-      if (owner && owner !== userId) return json({ error: "forbidden" }, 403);
-      const uploadParam = url.searchParams.get("upload");
-      if (uploadParam === null) return json({ error: "bad_upload" }, 400);
-      const stagedBlob = stagedCheckpointBlob(uploadParam);
-      if (!stagedBlob) return json({ error: "bad_upload" }, 400);
-      return json({
-        ok: true,
-        upload: uploadParam,
-        staged: this.blobs.size(stagedBlob) ?? 0
-      });
-    }
-
     if (!owner) setMeta(sql, "owner", userId);
     else if (owner !== userId) return json({ error: "forbidden" }, 403);
 
-    if (url.pathname === "/checkpoint-part" && request.method === "POST") {
+    if (
+      (url.pathname === "/checkpoint-part" || url.pathname === "/checkpoint-upload-part")
+      && request.method === "POST"
+    ) {
       const offset = Number(url.searchParams.get("offset") ?? "");
       if (!Number.isSafeInteger(offset) || offset < 0) return json({ error: "bad_offset" }, 400);
       const uploadParam = url.searchParams.get("upload");
+      if (url.pathname === "/checkpoint-upload-part" && uploadParam === null) {
+        return json({ error: "bad_upload" }, 400);
+      }
       const stagedBlob = stagedCheckpointBlob(uploadParam);
       if (!stagedBlob) return json({ error: "bad_upload" }, 400);
       const body = await readCapped(request, MAX_CHECKPOINT_PART_BYTES);
@@ -424,12 +426,17 @@ export class ChatRoom implements DurableObject {
     if (url.pathname === "/reset" && request.method === "POST") {
       const prevCheckpointSeq =
         this.blobs.size(CHECKPOINT_BLOB) !== undefined ? getMeta(sql, "checkpointSeq") : undefined;
+      const existingResetSeq = getMeta(sql, "resetCheckpointSeq");
+      const nextResetSeq =
+        prevCheckpointSeq !== undefined && existingResetSeq !== undefined
+          ? String(Math.max(Number(prevCheckpointSeq), Number(existingResetSeq)))
+          : prevCheckpointSeq ?? existingResetSeq;
       sql.exec("DELETE FROM rows");
       sql.exec("DELETE FROM meta");
       sql.exec("DELETE FROM blobs");
       sql.exec("DELETE FROM chat_wake");
       sql.exec("DROP TABLE IF EXISTS relay_queue");
-      if (prevCheckpointSeq !== undefined) setMeta(sql, "resetCheckpointSeq", prevCheckpointSeq);
+      if (nextResetSeq !== undefined) setMeta(sql, "resetCheckpointSeq", nextResetSeq);
       this.relayQueueReady = false;
       this.unflushedOutcomes.clear();
       this.flushAt = undefined;

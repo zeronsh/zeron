@@ -1382,6 +1382,7 @@ fn acked_upload_id(body: &str, expected: &str) -> bool {
 async fn post_checkpoint_http<F, Fut>(
     checkpoint_url: &str,
     part_url: &str,
+    commit_url: &str,
     device: &str,
     seq_covered: u64,
     frontier: Vec<u8>,
@@ -1422,33 +1423,6 @@ where
         };
     }
     let upload = crate::new_id();
-    {
-        let _permit = zeron_sync::budget::shared()
-            .http(zeron_sync::budget::Priority::Interactive)
-            .await
-            .map_err(|_| ViewerCheckpointError::Transient)?;
-        let token = get_token()
-            .await
-            .map_err(|_| ViewerCheckpointError::Transient)?;
-        let response = crate::auth::http()
-            .get(format!("{part_url}?upload={upload}"))
-            .bearer_auth(&token)
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-            .map_err(|_| ViewerCheckpointError::Transient)?;
-        match response.status().as_u16() {
-            200..=299 => {
-                let body = response.text().await.unwrap_or_default();
-                if !acked_upload_id(&body, &upload) {
-                    return Err(ViewerCheckpointError::Transient);
-                }
-            }
-            413 => return Err(ViewerCheckpointError::TooLarge),
-            409 => return Err(ViewerCheckpointError::Conflict),
-            _ => return Err(ViewerCheckpointError::Transient),
-        }
-    }
     for offset in (0..len).step_by(part_bytes) {
         let _permit = zeron_sync::budget::shared()
             .http(zeron_sync::budget::Priority::Interactive)
@@ -1486,7 +1460,7 @@ where
         .await
         .map_err(|_| ViewerCheckpointError::Transient)?;
     let url = format!(
-        "{checkpoint_url}?seqCovered={seq_covered}&staged={len}&upload={upload}&notify=1&device={device}"
+        "{commit_url}?seqCovered={seq_covered}&staged={len}&upload={upload}&notify=1&device={device}"
     );
     let response = crate::auth::http()
         .post(url)
@@ -1513,12 +1487,14 @@ impl CheckpointPoster for ChatHttp {
     ) -> BoxFuture<'static, Result<(), ViewerCheckpointError>> {
         let bearer = self.bearer.clone();
         let checkpoint_url = urls::chat_checkpoint(&self.edge, &self.chat_id);
-        let part_url = urls::chat_checkpoint_part(&self.edge, &self.chat_id);
+        let part_url = urls::chat_checkpoint_upload_part(&self.edge, &self.chat_id);
+        let commit_url = urls::chat_checkpoint_upload_commit(&self.edge, &self.chat_id);
         let device = urls::encode(&self.device_id);
         Box::pin(async move {
             post_checkpoint_http(
                 &checkpoint_url,
                 &part_url,
+                &commit_url,
                 &device,
                 seq_covered,
                 frontier,
@@ -3770,7 +3746,9 @@ mod tests {
                     let method = parts.next().unwrap_or_default().to_owned();
                     let target = parts.next().unwrap_or_default().to_owned();
                     heard_srv.lock().unwrap().push(format!("{method} {target}"));
-                    let reply = if method == "GET" {
+                    let reply = if target.contains("/checkpoint-upload-part")
+                        || target.contains("/checkpoint-upload-commit")
+                    {
                         "HTTP/1.1 404 Not Found\r\ncontent-length: 9\r\nconnection: close\r\n\r\nnot found".to_owned()
                     } else {
                         let body = r#"{"ok":true,"staged":16}"#;
@@ -3785,10 +3763,12 @@ mod tests {
         });
 
         let cp_url = format!("http://{addr}/chat2/legacy-edge/checkpoint");
-        let part_url = format!("http://{addr}/chat2/legacy-edge/checkpoint-part");
+        let part_url = format!("http://{addr}/chat2/legacy-edge/checkpoint-upload-part");
+        let commit_url = format!("http://{addr}/chat2/legacy-edge/checkpoint-upload-commit");
         let result = post_checkpoint_http(
             &cp_url,
             &part_url,
+            &commit_url,
             "viewer-1",
             3,
             vec![1, 1, 20],
@@ -3801,7 +3781,7 @@ mod tests {
         assert_eq!(result, Err(ViewerCheckpointError::Transient));
         let requests = heard.lock().unwrap().clone();
         assert_eq!(requests.len(), 1);
-        assert!(requests[0].starts_with("GET /chat2/legacy-edge/checkpoint-part?upload="));
+        assert!(requests[0].starts_with("POST /chat2/legacy-edge/checkpoint-upload-part?offset=0&upload="));
         server.abort();
     }
 

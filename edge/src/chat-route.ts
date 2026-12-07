@@ -34,7 +34,11 @@ export function chatRoute(
     if (host !== null) url.searchParams.set("hostDevice", host);
   } else {
     const routes: Record<string, string[]> = {
-      checkpoint: ["GET", "POST"], "checkpoint-part": ["GET", "POST"], rows: ["GET", "POST"],
+      checkpoint: ["GET", "POST"],
+      "checkpoint-part": ["POST"],
+      "checkpoint-upload-part": ["POST"],
+      "checkpoint-upload-commit": ["POST"],
+      rows: ["GET", "POST"],
       tail: ["GET", "PUT"], diff: ["GET", "PUT"], stats: ["GET"], reset: ["POST"]
     };
     if (!routes[route]?.includes(request.method)) return new Response("not found", { status: 404 });

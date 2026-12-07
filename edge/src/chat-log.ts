@@ -164,11 +164,11 @@ const landCheckpoint = (
   sql.exec("DELETE FROM rows WHERE seq <= ?", seqCovered);
   const pruned = before - rowCount(sql);
   const prevSeq = getMeta(sql, "checkpointSeq");
-  const prevRev = getMeta(sql, "checkpointRev");
   const resetSeq = getMeta(sql, "resetCheckpointSeq");
+  const resetSeqNum = resetSeq !== undefined ? Number(resetSeq) : undefined;
   const sameSeqReplaced =
-    (prevRev !== undefined && prevSeq === String(seqCovered))
-    || (resetSeq !== undefined && resetSeq === String(seqCovered));
+    (prevSeq !== undefined && prevSeq === String(seqCovered))
+    || (resetSeqNum !== undefined && seqCovered <= resetSeqNum);
   const nextRev = crypto.randomUUID();
   setMeta(sql, "seqFloor", String(seqCovered));
   setMeta(sql, "checkpointSeq", String(seqCovered));
@@ -176,7 +176,9 @@ const landCheckpoint = (
   setMeta(sql, "checkpointAt", String(committedAt));
   setMeta(sql, "checkpointRev", nextRev);
   setMeta(sql, "checkpointSameSeqReplaced", sameSeqReplaced ? "1" : "0");
-  if (resetSeq !== undefined) sql.exec("DELETE FROM meta WHERE key = 'resetCheckpointSeq'");
+  if (resetSeqNum !== undefined && seqCovered >= resetSeqNum) {
+    sql.exec("DELETE FROM meta WHERE key = 'resetCheckpointSeq'");
+  }
   return { ok: true, seqFloor: seqCovered, pruned };
 };
 
