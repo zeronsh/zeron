@@ -367,7 +367,7 @@ return function(zeron: any, pulls: any)
 		round()
 	end)
 	ui.command {
-		id = "refresh",
+		id = "github.refresh",
 		title = zeron.s("command.refresh"),
 		run = function()
 			table.clear(asked_at)

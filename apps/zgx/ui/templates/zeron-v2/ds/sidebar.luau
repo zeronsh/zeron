@@ -4298,7 +4298,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 	end
 	if foot then
 		table.insert(feet, ui.column {
-			hook = false,
 			w_full = true,
 			h = SLOT + PAD,
 			shrink = 0,

@@ -61,14 +61,14 @@ fn zeron_s_shortcuts_survive_plugins_coming_and_going() {
     let mut on: Vec<&'static str> = builtins.to_vec();
     let all = ["git", "github", "parallax-scenes", "keys", "rival", "flaky"];
     let set = |w: &mut Window, on: &[&str]| {
-        let plugins: Vec<zgx_script::Plugin> = on
+        let plugins: Vec<zgx_script::Script> = on
             .iter()
             .map(|id| match builtin_items.iter().find(|i| i.id() == *id) {
                 Some(item) => item.plugin().expect("a built-in loads"),
-                None => zgx_script::Plugin { name: (*id).into(), entry: dir.join(id).join("init.luau"), grants: vec![] },
+                None => zgx_script::Script::file(*id, dir.join(id).join("init.luau")),
             })
             .collect();
-        w.app.host.set_plugins(plugins);
+        w.app.host.set_scripts(plugins);
         let _ = w.app.host.reload();
         w.app.frames(5);
     };
@@ -168,18 +168,25 @@ fn zeron_s_shortcuts_survive_plugins_coming_and_going() {
                     continue;
                 }
                 taken.push(name);
-                theirs.push((format!("{id}/{cmd}"), key));
+                theirs.push((cmd.to_string(), key));
             }
         }
         let wrong = unreached(&mut w, &desktop, &theirs);
         assert!(wrong.is_empty(), "step {step}, the plugins':\n{}\n({})", wrong.join("\n"), at());
 
+        let commands = w.app.host.commands().get();
         for (_, action, _) in items(&desktop.menus.borrow()) {
-            if action.starts_with(crate::menu_bar::HOST_COMMANDS) || !action.contains('/') {
+            if action.starts_with(crate::menu_bar::HOST_COMMANDS) {
                 continue;
             }
-            let plugin = action.split('/').next().unwrap_or_default();
-            assert!(loaded.contains(&plugin), "step {step}: {action} of {plugin}, which isn't loaded ({})", at());
+            let Some(command) = commands.iter().find(|c| c.id == action) else {
+                panic!("step {step}: {action} is in the menu bar, but no script declares it ({})", at());
+            };
+            if command.script.is_empty() {
+                continue;
+            }
+            let plugin = command.script.as_str();
+            assert!(loaded.iter().any(|l| *l == plugin), "step {step}: {action} of {plugin}, which isn't loaded ({})", at());
             assert!(w.app.host.run_command(&action), "step {step}: {action} is in the menu bar but runs nothing ({})", at());
         }
     }

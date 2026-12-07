@@ -7,7 +7,7 @@ use std::{
 
 use serde_json::{Value as Json, json};
 use zgx_desktop::WindowContext;
-use zgx_script::{ScriptHost, Shared, Value};
+use zgx_script::{Field, List, ScriptHost, Shared, Slice, Str, Value};
 
 use crate::auth::text;
 use crate::engine::{
@@ -206,8 +206,8 @@ struct Built {
 }
 
 struct Aside {
-    runs: Vec<(Rc<str>, Rc<[Value]>)>,
-    blocks: Rc<[Value]>,
+    runs: Vec<(Str, List)>,
+    blocks: List,
 }
 
 const LONG_REPLY: usize = 48;
@@ -215,7 +215,7 @@ const RUN: u64 = 32;
 const RUN_MOST: usize = 64;
 
 thread_local! {
-    static ASIDE: RefCell<rustc_hash::FxHashMap<Rc<str>, std::rc::Weak<Aside>>> = RefCell::default();
+    static ASIDE: RefCell<rustc_hash::FxHashMap<Str, std::rc::Weak<Aside>>> = RefCell::default();
 }
 
 fn starts_run(id: &str) -> bool {
@@ -236,7 +236,7 @@ fn guess_block(block: &Value) -> f64 {
                     *chars = 0;
                 }
             };
-            let text = s("text").unwrap_or_else(|| Rc::from(""));
+            let text = s("text").unwrap_or_default();
             for line in text.split('\n') {
                 if line.trim_start().starts_with("```") {
                     if fenced {
@@ -289,8 +289,8 @@ fn block_sum(block: &Value) -> u64 {
 
 fn set_aside(row: Value) -> (Value, Option<Rc<Aside>>) {
     let Value::Map(fields) = &row else { return (row, None) };
-    let field = |key: &str| fields.iter().find(|(k, _)| &**k == key).map(|(_, v)| v);
-    let settled = matches!(field("role"), Some(Value::Str(r)) if &**r == "assistant")
+    let field = |key: &str| row.field(key);
+    let settled = matches!(field("role"), Some(Value::Str(r)) if r == "assistant")
         && matches!(field("streaming"), Some(Value::Bool(false)));
     let (Some(Value::Str(id)), Some(Value::List(blocks))) = (field("id"), field("blocks")) else {
         return (row, None);
@@ -300,7 +300,7 @@ fn set_aside(row: Value) -> (Value, Option<Rc<Aside>>) {
     }
     let id_of = |b: &Value| match b.field("id") {
         Some(Value::Str(s)) => s.clone(),
-        _ => Rc::from(""),
+        _ => Str::default(),
     };
     let mut cuts: Vec<(usize, usize)> = Vec::new();
     let mut from = 0;
@@ -314,7 +314,7 @@ fn set_aside(row: Value) -> (Value, Option<Rc<Aside>>) {
     let mut runs = Vec::with_capacity(cuts.len());
     let mut listed = Vec::with_capacity(cuts.len());
     for (from, to) in cuts {
-        let slice: Rc<[Value]> = blocks[from..to].iter().cloned().collect();
+        let slice: List = blocks[from..to].iter().cloned().collect();
         let key = id_of(&slice[0]);
         let guess = slice.iter().map(|b| guess_block(b) + 12.).sum::<f64>() - 12.;
         let sum = slice.iter().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(block_sum(b)));
@@ -328,7 +328,7 @@ fn set_aside(row: Value) -> (Value, Option<Rc<Aside>>) {
     }
     let aside = Rc::new(Aside { runs, blocks: blocks.clone() });
     let mut kept: Vec<(&str, Value)> =
-        fields.iter().filter(|(k, _)| !matches!(&**k, "blocks" | "tools")).map(|(k, v)| (&**k, v.clone())).collect();
+        fields.iter().filter(|f| !matches!(&*f.0, "blocks" | "tools")).map(|f| (&*f.0, f.1.clone())).collect();
     kept.push(("runs", Value::List(listed.into())));
     ASIDE.with_borrow_mut(|held| {
         if held.len() >= 64 {
@@ -343,10 +343,10 @@ fn aside_of(id: &str) -> Option<Rc<Aside>> {
     ASIDE.with_borrow(|held| held.get(id).and_then(std::rc::Weak::upgrade))
 }
 
-fn text_field(arg: &Value, key: &str) -> Rc<str> {
+fn text_field(arg: &Value, key: &str) -> Str {
     match arg.field(key) {
         Some(Value::Str(s)) => s.clone(),
-        _ => Rc::from(""),
+        _ => Str::default(),
     }
 }
 
@@ -400,7 +400,7 @@ fn built_for(entry: &Json, context: &Rc<RowContext>, fold: bool) -> Built {
     let row = match row {
         Some(_) if fold && entry["status"].as_str() != Some("streaming") => match (entry["id"].as_str(), serde_json::to_vec(entry)) {
             (Some(id), Ok(bytes)) => Some(Value::folded(
-                id.into(),
+                id,
                 FoldedEntry {
                     bytes: {
                         let bytes = compressed(&bytes);
@@ -842,7 +842,7 @@ impl Chats {
 }
 
 fn one_row_per_id(list: &mut Vec<Value>) {
-    let mut ids: std::collections::HashSet<Rc<str>> = std::collections::HashSet::with_capacity(list.len());
+    let mut ids: std::collections::HashSet<Str> = std::collections::HashSet::with_capacity(list.len());
     list.retain(|row| match row.field("id") {
         Some(Value::Str(id)) => ids.insert(id.clone()),
         _ => true,
@@ -899,8 +899,8 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
     chats.ask_parts_shared.borrow_mut().push(host.shared("chat.ask_details", chats.ask_details_value()));
     let view = Rc::new(View {
         session: host.shared("chat.session", Value::Nil),
-        messages: host.shared("chat.messages", Value::List(Rc::from([]))),
-        subagents: host.shared("chat.subagents", Value::List(Rc::from([]))),
+        messages: host.shared("chat.messages", Value::List(zgx_script::Slice::from([]))),
+        subagents: host.shared("chat.subagents", Value::List(zgx_script::Slice::from([]))),
         draft: host.shared("chat.draft", draft_value("", "")),
         rpc: RefCell::default(),
         open: RefCell::default(),
@@ -1132,8 +1132,8 @@ fn lane_view(host: &ScriptHost, slot: &str) -> Rc<View> {
     let chats = CHATS.with(Rc::clone);
     let view = Rc::new(View {
         session: host.shared(&format!("chat.lane.{slot}.session"), Value::Nil),
-        messages: host.shared(&format!("chat.lane.{slot}.messages"), Value::List(Rc::from([]))),
-        subagents: host.shared(&format!("chat.lane.{slot}.subagents"), Value::List(Rc::from([]))),
+        messages: host.shared(&format!("chat.lane.{slot}.messages"), Value::List(zgx_script::Slice::from([]))),
+        subagents: host.shared(&format!("chat.lane.{slot}.subagents"), Value::List(zgx_script::Slice::from([]))),
         draft: host.shared(&format!("chat.lane.{slot}.draft"), draft_value("", "")),
         rpc: RefCell::default(),
         open: RefCell::default(),
@@ -2126,8 +2126,8 @@ impl View {
         if has_rows {
             self.publish_messages();
         } else {
-            self.messages.set(Value::List(Rc::from([])));
-            self.subagents.set(Value::List(Rc::from([])));
+            self.messages.set(Value::List(zgx_script::Slice::from([])));
+            self.subagents.set(Value::List(zgx_script::Slice::from([])));
         }
         self.draft.set(draft_value("", ""));
         self.subscribe();
@@ -2149,8 +2149,8 @@ impl View {
         self.generation.set(self.generation.get() + 1);
         self.snapshot.set(true);
         *self.open.borrow_mut() = Some(Open { id: id.clone(), ..Open::default() });
-        self.messages.set(Value::List(Rc::from([])));
-        self.subagents.set(Value::List(Rc::from([])));
+        self.messages.set(Value::List(zgx_script::Slice::from([])));
+        self.subagents.set(Value::List(zgx_script::Slice::from([])));
         self.draft.set(draft_value("", ""));
         self.publish_session();
         let generation = self.generation.get();
@@ -3671,7 +3671,7 @@ fn merged_config(config: &Json, args: &Value) -> Json {
         {
             next.insert(key.clone(), v.clone());
         }
-        for (key, choice) in picked.iter() {
+        for Field(key, choice) in picked.iter() {
             if let Value::Str(choice) = choice
                 && !choice.is_empty()
             {
@@ -4372,14 +4372,14 @@ fn settle(entry: &mut Entry, at: usize, older_todo: &mut Option<(usize, Json)>) 
 
 #[derive(Default)]
 struct Seen {
-    words: std::collections::HashSet<Rc<str>>,
-    records: HashMap<Rc<str>, Value>,
+    words: std::collections::HashSet<Str>,
+    records: HashMap<Str, Value>,
 }
 
 const COMMON_LEN: usize = 16;
 const COMMON_MOST: usize = 4096;
 thread_local! {
-    static COMMON: RefCell<std::collections::HashSet<Rc<str>>> = RefCell::default();
+    static COMMON: RefCell<std::collections::HashSet<Str>> = RefCell::default();
     static ROW_BUILD: RefCell<Option<RowBuild>> = const { RefCell::new(None) };
     static LIVE_TOOLS: RefCell<rustc_hash::FxHashMap<String, [Option<(Json, Option<Value>)>; 2]>> = RefCell::default();
     static LIVE_PASS: RefCell<Option<rustc_hash::FxHashMap<(*const Json, bool), Option<Value>>>> = const { RefCell::new(None) };
@@ -4403,7 +4403,7 @@ struct RowBuild {
     tools: HashMap<*const Json, Option<Value>>,
 }
 
-fn share_word(text: &mut Rc<str>, own: &mut std::collections::HashSet<Rc<str>>) {
+fn share_word(text: &mut Str, own: &mut std::collections::HashSet<Str>) {
     if text.len() <= COMMON_LEN {
         let shared = COMMON.with_borrow_mut(|common| {
             if let Some(known) = common.get(&**text) {
@@ -4431,13 +4431,13 @@ fn share_parts(value: &mut Value, seen: &mut Seen) {
     match value {
         Value::Str(text) => share_word(text, &mut seen.words),
         Value::List(items) => {
-            if let Some(items) = Rc::get_mut(items) {
+            if let Some(items) = Slice::get_mut(items) {
                 items.iter_mut().for_each(|item| share_parts(item, seen));
             }
         }
         Value::Map(fields) => {
-            if let Some(fields) = Rc::get_mut(fields) {
-                for (key, field) in fields.iter_mut() {
+            if let Some(fields) = Slice::get_mut(fields) {
+                for Field(key, field) in fields.iter_mut() {
                     share_word(key, &mut seen.words);
                     share_parts(field, seen);
                 }
@@ -4726,7 +4726,7 @@ fn subagents_in(message: &Value) -> Option<Rc<[Value]>> {
 }
 
 #[derive(Default)]
-struct Subagents(Vec<Value>, std::collections::HashSet<Rc<str>>);
+struct Subagents(Vec<Value>, std::collections::HashSet<Str>);
 
 impl Subagents {
     fn add(&mut self, found: Option<&[Value]>) {
@@ -5975,7 +5975,7 @@ fn todos(open: &Open) -> Value {
     let latest = latest_todo(open.entries.iter().rev().filter_map(|e| e.json.as_ref()))
         .or(open.older_todo.as_ref().map(|(_, part)| part));
     let Some(part) = latest else {
-        return Value::List(Rc::from([]));
+        return Value::List(zgx_script::Slice::from([]));
     };
     let items: Vec<Value> = part["call"]["items"]
         .as_array()
@@ -6022,10 +6022,10 @@ fn from_its_send(row: Value, id: &str, prompt: Option<&(String, f64)>) -> Value 
 
 fn with_fields<const N: usize>(record: Value, extra: [(&str, Value); N]) -> Value {
     let Value::Map(fields) = &record else { return record };
-    let mut all: Vec<(std::rc::Rc<str>, Value)> = fields.iter().cloned().collect();
+    let mut all: Vec<Field> = fields.iter().cloned().collect();
     for (key, value) in extra {
-        all.retain(|(k, _)| &**k != key);
-        all.push((key.into(), value));
+        all.retain(|f| &*f.0 != key);
+        all.push((key, value).into());
     }
     Value::record(all)
 }
@@ -6561,8 +6561,8 @@ mod tests {
         let mut row = Value::record([
             ("text", Value::from(words)),
             ("copy", Value::from(words)),
-            ("tools", Value::List(Rc::from([tool()]))),
-            ("blocks", Value::List(Rc::from([Value::record([("kind", Value::from("group")), ("tools", Value::List(Rc::from([tool()])))])]))),
+            ("tools", Value::List(zgx_script::Slice::from([tool()]))),
+            ("blocks", Value::List(zgx_script::Slice::from([Value::record([("kind", Value::from("group")), ("tools", Value::List(zgx_script::Slice::from([tool()])))])]))),
         ]);
         let before = row.clone();
         drop(before.clone());
@@ -6573,9 +6573,9 @@ mod tests {
         let tools = row.field("tools").unwrap().list();
         let grouped = row.field("blocks").unwrap().list()[0].field("tools").unwrap().list();
         let (Value::Map(one), Value::Map(two)) = (&tools[0], &grouped[0]) else { panic!("records") };
-        assert!(Rc::ptr_eq(one, two), "one copy of a tool");
+        assert!(Slice::ptr_eq(one, two), "one copy of a tool");
         let (Some(Value::Str(text)), Some(Value::Str(copy))) = (row.field("text"), row.field("copy")) else { panic!("words") };
-        assert!(Rc::ptr_eq(text, copy), "one copy of its words");
+        assert!(Str::ptr_eq(text, copy), "one copy of its words");
     }
 
     #[test]
@@ -6593,7 +6593,7 @@ mod tests {
         let tools = row.field("tools").unwrap().list();
         let grouped = row.field("blocks").unwrap().list()[0].field("tools").unwrap().list();
         let (Value::Map(one), Value::Map(two)) = (&tools[1], &grouped[1]) else { panic!("records") };
-        assert!(Rc::ptr_eq(one, two), "one tool, in both layouts");
+        assert!(Slice::ptr_eq(one, two), "one tool, in both layouts");
         assert!(super::ROW_BUILD.with_borrow(Option::is_none));
     }
 
@@ -7525,7 +7525,7 @@ mod tests {
         let picked = merged_config(&chat, &Value::record([("options", Value::record([("lead", Value::from("b"))]))]));
         assert!(runs_otherwise(&chat, &picked));
         assert_eq!(picked["modelOptions"], json!({ "lead": "b" }));
-        let none = merged_config(&chat, &Value::record([("options", Value::record::<&str>([]))]));
+        let none = merged_config(&chat, &Value::record([("options", Value::record::<Field>([]))]));
         assert_eq!(none["modelOptions"], json!({}));
     }
 
@@ -8004,8 +8004,8 @@ mod tests {
         let view = |open: Open| {
             Rc::new(View {
                 session: app.host.shared("t.session", Value::Nil),
-                messages: app.host.shared("t.messages", Value::List(Rc::from([]))),
-                subagents: app.host.shared("t.subagents", Value::List(Rc::from([]))),
+                messages: app.host.shared("t.messages", Value::List(zgx_script::Slice::from([]))),
+                subagents: app.host.shared("t.subagents", Value::List(zgx_script::Slice::from([]))),
                 draft: app.host.shared("t.draft", draft_value("", "")),
                 rpc: RefCell::default(),
                 open: RefCell::new(Some(open)),
@@ -8050,8 +8050,8 @@ mod tests {
         let app = TestApp::new(|runtime| ScriptHost::inline(runtime, "app", "return ui.text { \"x\" }"));
         let view = Rc::new(View {
             session: app.host.shared("t.session", Value::Nil),
-            messages: app.host.shared("t.messages", Value::List(Rc::from([]))),
-            subagents: app.host.shared("t.subagents", Value::List(Rc::from([]))),
+            messages: app.host.shared("t.messages", Value::List(zgx_script::Slice::from([]))),
+            subagents: app.host.shared("t.subagents", Value::List(zgx_script::Slice::from([]))),
             draft: app.host.shared("t.draft", draft_value("", "")),
             rpc: RefCell::default(),
             open: RefCell::new(Some(Open { id: "c".into(), ..Open::default() })),
@@ -8088,8 +8088,8 @@ mod tests {
         let held: Vec<Entry> = (0..50).map(|i| Entry::new(reply(&format!("a{i}"), "done"))).collect();
         let view = Rc::new(View {
             session: app.host.shared("t.session", Value::Nil),
-            messages: app.host.shared("t.messages", Value::List(Rc::from([]))),
-            subagents: app.host.shared("t.subagents", Value::List(Rc::from([]))),
+            messages: app.host.shared("t.messages", Value::List(zgx_script::Slice::from([]))),
+            subagents: app.host.shared("t.subagents", Value::List(zgx_script::Slice::from([]))),
             draft: app.host.shared("t.draft", draft_value("", "")),
             rpc: RefCell::default(),
             open: RefCell::new(Some(Open { id: "c".into(), entries: held, heard: true, has_whole: true, ..Open::default() })),
@@ -8167,8 +8167,8 @@ mod tests {
         let held: Vec<Entry> = [prompt("u0"), reply("a0"), prompt("u1"), writing(thought)].into_iter().map(Entry::new).collect();
         let view = Rc::new(View {
             session: app.host.shared("t.session", Value::Nil),
-            messages: app.host.shared("t.messages", Value::List(Rc::from([]))),
-            subagents: app.host.shared("t.subagents", Value::List(Rc::from([]))),
+            messages: app.host.shared("t.messages", Value::List(zgx_script::Slice::from([]))),
+            subagents: app.host.shared("t.subagents", Value::List(zgx_script::Slice::from([]))),
             draft: app.host.shared("t.draft", draft_value("", "")),
             rpc: RefCell::default(),
             open: RefCell::new(Some(Open { id: "c".into(), entries: held, heard: true, has_whole: true, ..Open::default() })),
@@ -8207,8 +8207,8 @@ mod tests {
         let held: Vec<Entry> = (0..10).map(|i| Entry::new(reply(&format!("a{i}"), "done"))).collect();
         let view = Rc::new(View {
             session: app.host.shared("t.session", Value::Nil),
-            messages: app.host.shared("t.messages", Value::List(Rc::from([]))),
-            subagents: app.host.shared("t.subagents", Value::List(Rc::from([]))),
+            messages: app.host.shared("t.messages", Value::List(zgx_script::Slice::from([]))),
+            subagents: app.host.shared("t.subagents", Value::List(zgx_script::Slice::from([]))),
             draft: app.host.shared("t.draft", draft_value("", "")),
             rpc: RefCell::default(),
             open: RefCell::new(Some(Open { id: "c".into(), entries: held, heard: true, has_whole: true, ..Open::default() })),
@@ -8255,8 +8255,8 @@ mod tests {
         let held: Vec<Entry> = [prompt("u0"), reply("a0")].into_iter().map(Entry::new).collect();
         let view = Rc::new(View {
             session: app.host.shared("t.session", Value::Nil),
-            messages: app.host.shared("t.messages", Value::List(Rc::from([]))),
-            subagents: app.host.shared("t.subagents", Value::List(Rc::from([]))),
+            messages: app.host.shared("t.messages", Value::List(zgx_script::Slice::from([]))),
+            subagents: app.host.shared("t.subagents", Value::List(zgx_script::Slice::from([]))),
             draft: app.host.shared("t.draft", draft_value("", "")),
             rpc: RefCell::default(),
             open: RefCell::new(Some(Open { id: "c".into(), entries: held, heard: true, has_whole: true, ..Open::default() })),
