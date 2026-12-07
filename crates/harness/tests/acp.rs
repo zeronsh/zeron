@@ -4695,6 +4695,112 @@ for raw in sys.stdin:
 
 #[cfg(unix)]
 #[tokio::test]
+async fn stop_for_settled_generation_still_stops_promoted_pre_stop_steer() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_executable_script(
+        &dir,
+        "antigravity",
+        r#"#!/usr/bin/env python3
+import json, sys, threading
+
+lock = threading.Lock()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+prompt_num = 0
+cancel_event = threading.Event()
+
+def run_p2(mid):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": "agy-race",
+        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "P2_START"}}
+    }})
+    if cancel_event.wait(timeout=3.0):
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}})
+    else:
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "agy-race",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "|P2_END"}}
+        }})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy-race"}})
+    elif method == "session/cancel":
+        cancel_event.set()
+    elif method == "session/prompt":
+        prompt_num += 1
+        if prompt_num == 1:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        else:
+            threading.Thread(target=run_p2, args=(mid,), daemon=True).start()
+"#,
+    );
+    let harness = AcpHarness::antigravity().with_executable(&script);
+    let (controls, steer_tx, _token) = controls();
+    let turn = controls.turn.clone();
+    let mut stream = harness.run(request("first"), controls).await.unwrap();
+    let mut events = Vec::new();
+    let mut done_count = 0;
+    let mut stopped = false;
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(6), stream.next())
+        .await
+        .expect("turn settled")
+    {
+        let ev = item.expect("event");
+        if matches!(&ev, AgentEvent::TextDelta { text } if text.contains("P2_START")) && !stopped {
+            stopped = true;
+            turn.stop_turn_for(1);
+        }
+        if matches!(ev, AgentEvent::Done { .. }) {
+            done_count += 1;
+            events.push(ev);
+            if done_count == 1 {
+                turn.record_steer_gen("msg-pre-stop", 1);
+                steer_tx
+                    .send(SteerMessage {
+                        prompt: "queued before stop".into(),
+                        message_id: Some("msg-pre-stop".into()),
+                        attachments: vec![],
+                        config: None,
+                    })
+                    .await
+                    .unwrap();
+            } else {
+                drop(steer_tx);
+                break;
+            }
+            continue;
+        }
+        events.push(ev);
+    }
+    assert!(stopped, "the promoted steer must have started");
+    assert_eq!(
+        dones(&events),
+        vec![
+            (DoneStatus::Completed, None),
+            (DoneStatus::Interrupted, None),
+        ],
+        "a Stop aimed at the settled generation must stop the promoted pre-Stop steer"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, AgentEvent::TextDelta { text } if text.contains("P2_END"))),
+        "the promoted steer must not run to completion after Stop"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn pre_cutover_output_does_not_acknowledge_replacement_prompt_instructions() {
     let dir = tempfile::tempdir().unwrap();
     let script = write_executable_script(

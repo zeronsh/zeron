@@ -172,6 +172,33 @@ impl TurnState {
             self.generation
         }
     }
+
+    fn stop_target(&mut self, in_flight: bool) -> Option<u64> {
+        if !self.active {
+            if !in_flight {
+                return None;
+            }
+            self.generation += 1;
+            self.active = true;
+        }
+        Some(self.generation)
+    }
+
+    fn begin_turn(&mut self) -> u64 {
+        if !self.active {
+            self.generation += 1;
+            self.active = true;
+        }
+        self.generation
+    }
+}
+
+fn signal_stop(turn: &TurnControl, generation: u64) {
+    if turn.generation_scoped_stop() {
+        turn.stop_turn_for(generation);
+    } else {
+        turn.stop_turn();
+    }
 }
 
 #[derive(Default)]
@@ -1588,7 +1615,7 @@ impl SessionsEngine {
                     // raised immediately by a preserved post-Stop steer (G+1) before drive_run
                     // processes Done(Interrupted) for G is tagged G+1 instead of G.
                     let harness_gen = turn_for_input.turn_gen();
-                    let turn_gen = if harness_gen > 0 {
+                    let turn_gen = if harness_gen > 0 && turn_for_input.generation_scoped_stop() {
                         harness_gen.max(st.generation)
                     } else {
                         st.generation
@@ -2151,6 +2178,7 @@ impl SessionsEngine {
     async fn stop_turn_keeping_runtime(&self, chat_id: &str) -> bool {
         use std::sync::atomic::Ordering::Acquire;
         const STOP_SETTLE: std::time::Duration = std::time::Duration::from_secs(15);
+        let in_flight = self.turn_in_flight(chat_id);
         let target = {
             let runs = lock(&self.inner.runs);
             runs.get(chat_id)
@@ -2159,12 +2187,9 @@ impl SessionsEngine {
                 })
                 .and_then(|h| {
                     let mut st = lock(&h.turn_state);
-                    if !st.active {
-                        return None;
-                    }
-                    let target_gen = st.generation;
+                    let target_gen = st.stop_target(in_flight)?;
                     st.redeliver_on_stop_gen = Some(target_gen);
-                    h.turn.stop_turn_for(target_gen);
+                    signal_stop(&h.turn, target_gen);
                     Some((
                         h.run_id.clone(),
                         h.turn_state.clone(),
@@ -2243,6 +2268,7 @@ impl SessionsEngine {
                 target_gen: u64,
             },
         }
+        let in_flight = self.turn_in_flight(chat_id);
         let target = {
             let runs = lock(&self.inner.runs);
             match runs.get(chat_id).filter(|h| {
@@ -2251,21 +2277,27 @@ impl SessionsEngine {
                 None => StopTarget::Terminate,
                 Some(h) => {
                     let mut st = lock(&h.turn_state);
-                    if !st.active {
-                        StopTarget::Idle
-                    } else {
-                        let target_gen = st.generation;
-                        st.stop_requested_gen = Some(target_gen);
-                        // Detach pending input resolvers owned by the stopped generation BEFORE
-                        // signaling the harness so a preserved post-Stop steer (target_gen + 1)
-                        // can never have its newly registered question cancelled by this Stop.
-                        let parked = drain_pending_inputs_up_to(&h.pending_inputs, target_gen);
-                        h.turn.stop_turn_for(target_gen);
-                        StopTarget::InPlace {
-                            run_id: h.run_id.clone(),
-                            parked,
-                            turn_state: h.turn_state.clone(),
-                            target_gen,
+                    match st.stop_target(in_flight) {
+                        None => StopTarget::Idle,
+                        Some(target_gen) => {
+                            st.stop_requested_gen = Some(target_gen);
+                            // Detach pending input resolvers owned by the stopped generation BEFORE
+                            // signaling the harness so a preserved post-Stop steer (target_gen + 1)
+                            // can never have its newly registered question cancelled by this Stop.
+                            let drain_through = if h.turn.generation_scoped_stop() {
+                                target_gen
+                            } else {
+                                u64::MAX
+                            };
+                            let parked =
+                                drain_pending_inputs_up_to(&h.pending_inputs, drain_through);
+                            signal_stop(&h.turn, target_gen);
+                            StopTarget::InPlace {
+                                run_id: h.run_id.clone(),
+                                parked,
+                                turn_state: h.turn_state.clone(),
+                                target_gen,
+                            }
                         }
                     }
                 }
@@ -7052,6 +7084,18 @@ async fn drive_run(
                         last_stream_activity = tokio::time::Instant::now();
                         entry_id = new_id();
                         segment_started = now_ms();
+                        if let Some(turn_state) = lock(&inner.runs)
+                            .get(&chat_id)
+                            .filter(|h| h.run_id == run_id)
+                            .map(|h| h.turn_state.clone())
+                        {
+                            let new_gen = lock(&turn_state).begin_turn();
+                            release_deferred_inputs(
+                                &mut deferred_future_inputs,
+                                &mut prepared_events,
+                                new_gen,
+                            );
+                        }
                         inner.set_status(&chat_id, SessionStatus::Working, true);
                     }
                     continue;
@@ -7671,17 +7715,17 @@ async fn drive_run(
             let input_state = lock(&inner.runs).get(&chat_id).map(|h| {
                 let st = lock(&h.turn_state);
                 let entry_gen = lock(&h.pending_inputs).get(request_id).map(|e| e.turn_gen);
-                (st.generation, entry_gen)
+                (st.generation, entry_gen, h.turn.generation_scoped_stop())
             });
             match input_state {
-                Some((cur_gen, Some(entry_gen)))
+                Some((cur_gen, Some(entry_gen), true))
                     if entry_gen > cur_gen
                         || (awaiting_promoted_steered && entry_gen == cur_gen) =>
                 {
                     deferred_future_inputs.push_back((entry_gen, event));
                     continue;
                 }
-                Some((_, Some(_))) => {}
+                Some((_, Some(_), _)) => {}
                 _ => {
                     tracing::warn!(
                         chat = %chat_id,
@@ -8490,6 +8534,10 @@ async fn drive_run(
             {
                 titles.maybe_generate(&chat_id, harness_id, &user_prompt, &run_cwd);
             }
+            let scoped_stop = lock(&inner.runs)
+                .get(&chat_id)
+                .filter(|h| h.run_id == run_id)
+                .is_some_and(|h| h.turn.generation_scoped_stop());
             let pending_steer = if let Some((ledger, turn_state, redeliver)) = lock(&inner.runs)
                 .get(&chat_id)
                 .filter(|h| h.run_id == run_id)
@@ -8506,7 +8554,12 @@ async fn drive_run(
                 if redeliver_this {
                     st.redeliver_on_stop_gen = None;
                 }
-                if stopped_in_place {
+                if stopped_in_place && !scoped_stop {
+                    let cancelled: Vec<RoutedSteer> = pending.entries.drain(..).collect();
+                    if redeliver_this {
+                        lock(&redeliver).extend(cancelled);
+                    }
+                } else if stopped_in_place {
                     if redeliver_this {
                         let mut keep = std::collections::VecDeque::new();
                         let mut cancelled = Vec::new();
@@ -8553,7 +8606,7 @@ async fn drive_run(
                 entry_id = new_id();
                 segment_started = now_ms();
                 saw_session_started = true;
-                idle_since = (!pending_steer).then(tokio::time::Instant::now);
+                idle_since = (!pending_steer || !scoped_stop).then(tokio::time::Instant::now);
                 reap_deferred_until = None;
                 self_continued_turn = false;
                 let outcome = (!pending_steer && turn_was_active).then_some(*status);
@@ -10105,6 +10158,109 @@ mod tests {
                 .expect("WakeHarness serves one run per test");
             Ok(futures::stream::poll_fn(move |cx| feed.poll_recv(cx).map(|e| e.map(Ok))).boxed())
         }
+    }
+
+    struct InPlaceWakeHarness(WakeHarness);
+
+    #[async_trait::async_trait]
+    impl Harness for InPlaceWakeHarness {
+        fn id(&self) -> HarnessId {
+            self.0.id()
+        }
+        fn display_name(&self) -> &str {
+            self.0.display_name()
+        }
+        fn supports_steering(&self) -> bool {
+            true
+        }
+        fn stops_turn_in_place(&self) -> bool {
+            true
+        }
+        fn steering_mode(&self) -> zeron_proto::SteeringMode {
+            self.0.steering_mode()
+        }
+        fn reasoning_levels(&self) -> &[zeron_proto::ReasoningLevel] {
+            self.0.reasoning_levels()
+        }
+        async fn models(&self) -> Result<Vec<zeron_proto::Model>, zeron_harness::HarnessError> {
+            Ok(vec![])
+        }
+        async fn run(
+            &self,
+            request: RunRequest,
+            controls: RunControls,
+        ) -> Result<
+            futures::stream::BoxStream<'static, Result<AgentEvent, zeron_harness::HarnessError>>,
+            zeron_harness::HarnessError,
+        > {
+            self.0.run(request, controls).await
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_during_a_wake_turn_reaches_the_harness_and_settles() {
+        unsafe { std::env::set_var("ZERON_WAKE_GRACE_MS", "300") };
+        let chat = "chat-stop-wake-turn";
+        let (feed, rx) = mpsc::unbounded_channel();
+        let turn_slot = Arc::new(Mutex::new(None));
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(InPlaceWakeHarness(WakeHarness {
+            feed: Mutex::new(Some(rx)),
+            turn: turn_slot.clone(),
+        })));
+        let dir = tempfile::tempdir().unwrap();
+        let core =
+            crate::EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None)
+                .unwrap();
+        core.sessions
+            .dispatch(chat, HarnessId::Mock, request(), None)
+            .await
+            .unwrap();
+        feed.send(started()).unwrap();
+        let turn = loop {
+            if let Some(turn) = turn_slot.lock().unwrap().clone() {
+                break turn;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        feed.send(AgentEvent::TextDelta {
+            text: "on it".into(),
+        })
+        .unwrap();
+        feed.send(done(DoneStatus::Completed)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        turn.note_wake();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        feed.send(AgentEvent::TextDelta {
+            text: "woke".into(),
+        })
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(
+            core.sessions.session_status(chat).unwrap().status,
+            SessionStatus::Working
+        );
+
+        let sessions = core.sessions.clone();
+        let stop = tokio::spawn(async move { sessions.stop_turn(chat).await.unwrap() });
+        tokio::time::timeout(std::time::Duration::from_secs(2), turn.stop_requested())
+            .await
+            .expect("Stop during a wake turn must reach the harness");
+        feed.send(done(DoneStatus::Interrupted)).unwrap();
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(5), stop)
+            .await
+            .expect("Stop must settle")
+            .unwrap();
+        assert!(
+            settled,
+            "Stop during a wake turn must report a settled stop"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(
+            core.sessions.session_status(chat).unwrap().status,
+            SessionStatus::Idle
+        );
+        core.sessions.shutdown().await;
     }
 
     struct WakeRig {

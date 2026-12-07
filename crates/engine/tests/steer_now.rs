@@ -506,6 +506,7 @@ impl Harness for UnsolicitedCancelAgent {
         request: RunRequest,
         mut controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        controls.turn.enable_generation_scoped_stop();
         let seen_before = self.got_steer_with_user_entry.clone();
         let doc_holder = self.core_doc.clone();
         let (tx, rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(32);
@@ -707,6 +708,7 @@ impl Harness for BackgroundToolAndIdleStopAgent {
         request: RunRequest,
         mut controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        controls.turn.enable_generation_scoped_stop();
         let redelivered = self.redelivered.clone();
         let bg_result_gate = self.bg_result_gate.clone();
         let (tx, rx) = mpsc::channel(32);

@@ -5926,7 +5926,9 @@ async fn run_session(session: Session) {
         interrupt,
         turn: turn_control,
     } = controls;
-    turn_control.enable_generation_scoped_stop();
+    if concurrent_prompt_steer {
+        turn_control.enable_generation_scoped_stop();
+    }
     let request_input = std::sync::Arc::new(request_input);
     let rules = ConfigRules {
         harness,
@@ -7701,6 +7703,26 @@ async fn run_session(session: Session) {
                         let applied = match wait_outcome {
                             ConfigWait::Applied(res) => res,
                             ConfigWait::Interrupted => break 'main,
+                            ConfigWait::Stopped if !concurrent_prompt_steer => {
+                                deferred.clear();
+                                deferred_check_deadline = None;
+                                released = None;
+                                done_current = true;
+                                if !send(
+                                    &event_tx,
+                                    AgentEvent::Done {
+                                        status: DoneStatus::Interrupted,
+                                        result: None,
+                                        error: None,
+                                        session_id: Some(session_id.clone()),
+                                    },
+                                )
+                                .await
+                                {
+                                    break 'main;
+                                }
+                                continue 'main;
+                            }
                             ConfigWait::Stopped => {
                                 done_current = true;
                                 // An in-flight session/set_config_option or session/set_model RPC
@@ -7885,11 +7907,16 @@ async fn run_session(session: Session) {
 
             target_gen = turn_control.stop_requested_for(), if !interrupted => {
                 if turn.is_some() {
-                    if let Some(g) = target_gen && g != turn_gen {
-                        if g < turn_gen {
-                            note_stopped_gen(&mut stopped_through_gen, g);
+                    if let Some(g) = target_gen
+                        && g != turn_gen
+                    {
+                        if g > turn_gen {
+                            continue 'main;
                         }
-                        continue 'main;
+                        note_stopped_gen(&mut stopped_through_gen, g);
+                        if current_prompt.turn_gen.is_none_or(|pg| pg > g) {
+                            continue 'main;
+                        }
                     }
                 } else if let Some(g) = target_gen && g <= completed_turn_gen {
                     note_stopped_gen(&mut stopped_through_gen, g);
