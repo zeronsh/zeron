@@ -473,7 +473,31 @@ M.Panel = ui.component(function(props: Props): Node
 		return state.of(key:get()).tabs
 	end
 	local tab_list = ui.computed(function(): { Tab }
-		return tabs()
+		local raw = tabs()
+		if #raw <= 1 then
+			return raw
+		end
+		local seen: { [string]: boolean } = {}
+		local dup = false
+		for _, t in raw do
+			if seen[t.id] then
+				dup = true
+				break
+			end
+			seen[t.id] = true
+		end
+		if not dup then
+			return raw
+		end
+		table.clear(seen)
+		local out: { Tab } = {}
+		for _, t in raw do
+			if not seen[t.id] then
+				seen[t.id] = true
+				table.insert(out, t)
+			end
+		end
+		return out
 	end)
 	local function active(): string?
 		return state.of(key:get()).active
@@ -870,22 +894,29 @@ M.Panel = ui.component(function(props: Props): Node
 			Icon { name = "plus", size = 14 },
 		}
 	end
+	local pinned_now = false
 	local new_pinned = ui.computed(function(): boolean
 		local list = tabs()
 		if #list == 0 then
+			pinned_now = false
 			return false
 		end
 		local view = strip_ref.width or 0
 		if view <= 0 then
+			pinned_now = false
 			return false
 		end
 		local gap = (ui.theme.get("zeron.space.hair") :: number?) or 2
+		local one = (ui.theme.get("space.1") :: number?) or 4
 		local w = 0
 		for _, t in list do
 			local r = chip_refs[t.id]
 			w += (if r then r.width or 0 else 0) + gap
 		end
-		return w + CHIP_H > view + 0.5
+		local room = view + (if pinned_now then CHIP_H + one else 0)
+		local threshold = if pinned_now then -2 else 0.5
+		pinned_now = w + CHIP_H > room + threshold
+		return pinned_now
 	end)
 	local strip = ui.row {
 		id = "panel-strip",
