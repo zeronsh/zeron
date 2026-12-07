@@ -1702,6 +1702,10 @@ mod tests {
                 path: "/w/src/main.rs".into(),
                 old_text: Some("fn main() {\n    old();\n}\n".into()),
                 new_text: "fn main() {\n    new();\n    more();\n}\n".into(),
+                start_line: None,
+                truncated: false,
+                total_additions: None,
+                total_deletions: None,
             }
         );
         assert_eq!(counts(&diff), ("/w/src/main.rs".into(), 2, 1));
