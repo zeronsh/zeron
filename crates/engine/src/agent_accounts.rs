@@ -35,6 +35,7 @@ mod oauth;
 mod registry_login;
 #[cfg(test)]
 mod provider_tests;
+pub(crate) use api_keys::key_name;
 pub use muse::MuseRunEnvironment;
 pub use pins::{ChatPin, PinHook, PinRunEnvironment};
 mod stores;

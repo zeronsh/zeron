@@ -1016,7 +1016,6 @@
       "add_named_account": "Add {name} account",
       "add_api_key": "Add API key",
       "key_offline": "Zeron's engine isn't answering — try again in a moment.",
-      "key_remote": "API keys are added on the computer that runs {name}.",
       "key_failed": "The key couldn't be added — try again.",
       "key_title": "Add API key",
       "key_provider": "Provider",
@@ -1697,6 +1696,8 @@
       "couldnt_switch": "Couldn't switch accounts",
       "cloud": "Cloud",
       "cloud_key_kept": "Kept in Zeron's vault for Cloud, never on this computer. Every Cloud machine uses it from its next turn, wherever no sign-in is in use.",
+      "that_device": "that device",
+      "remote_key_kept": "Stored on {device} in {agent}'s settings. It goes there over your devices' link and stays only on that computer.",
       "zeron_mcp_only": {
         "label": "Only Zeron's MCP servers",
         "description": "Hide {name}'s own MCP servers and connectors, so it uses the ones in Settings → MCP without duplicates or extra tokens.",

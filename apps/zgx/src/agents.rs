@@ -1294,16 +1294,16 @@ impl Agents {
 
     async fn add_key(&self, id: String, provider: String, key: String, name: Option<String>, base_url: Option<String>) -> Result<Value, String> {
         if self.target.borrow().as_deref() == Some(zeron_proto::CLOUD_ACCOUNTS_DEVICE) {
-            return self.add_cloud_key(&id, &provider, key.trim(), base_url).await;
-        }
-        if self.target.borrow().is_some() {
-            return Err("remote".into());
+            return self.add_cloud_key(&id, &provider, key.trim(), name, base_url).await;
         }
         let mut params = json!({ "harness": id, "provider": provider, "name": name, "baseUrl": base_url });
         params[if base_url.is_some() { "endpointKey" } else { "key" }] = json!(key);
-        match engine::get().call("AddAgentApiKey", params).await {
+        let asked_of = self.target.borrow().clone();
+        match engine::get().call("AddAgentApiKey", addressed_to(asked_of.as_deref(), params)).await {
             Ok(snapshot) => {
-                self.take_accounts(&snapshot);
+                if *self.target.borrow() == asked_of {
+                    self.take_accounts(&snapshot);
+                }
                 Ok(Value::Nil)
             }
             Err(error) if engine::outcome(&error) == "offline" => Err("offline".into()),
@@ -1311,14 +1311,24 @@ impl Agents {
         }
     }
 
-    async fn add_cloud_key(&self, id: &str, group: &str, key: &str, base_url: Option<String>) -> Result<Value, String> {
+    async fn add_cloud_key(
+        &self,
+        id: &str,
+        group: &str,
+        key: &str,
+        name: Option<String>,
+        base_url: Option<String>,
+    ) -> Result<Value, String> {
         let provider = cloud_key_provider(id, group).ok_or("Cloud doesn't take that kind of key")?;
         if key.is_empty() || key.len() > 4096 || key.chars().any(char::is_control) {
             return Err("That isn't an API key".into());
         }
-        let mut params = json!({ "provider": provider.as_str(), "baseUrl": base_url });
+        let mut params = json!({ "provider": provider.as_str(), "name": name, "baseUrl": base_url });
         params[if base_url.is_some() { "endpointKey" } else { "key" }] = json!(key);
-        engine::get().call("VaultPutApiKey", params).await.map_err(|error| engine::outcome(&error).to_string())?;
+        engine::get()
+            .call("VaultPutApiKey", params)
+            .await
+            .map_err(|error| if engine::outcome(&error) == "offline" { "offline".into() } else { error })?;
         self.load_accounts(true).await;
         Ok(Value::Nil)
     }

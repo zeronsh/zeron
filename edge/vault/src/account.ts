@@ -433,6 +433,18 @@ export class VaultAccount extends DurableObject<Env> {
     return ok(this.accountViews());
   }
 
+  rename(userId: string, provider: VaultProviderId, slot: string, displayName: string | null): VaultResult<VaultAccountView[]> {
+    const owner = this.claim(userId, provider);
+    if (owner) return owner;
+    const row = this.row(slot);
+    if (!row) return fail("not_found", `no such ${provider} account`);
+    if (row.kind !== "api-key") return fail("bad_request", "only an API key takes a name");
+    const { displayName: _was, ...rest } = parseProfile(row.profile);
+    const profile = cleanProfile(displayName === null ? rest : { ...rest, displayName });
+    this.sql.exec("UPDATE accounts SET profile = ? WHERE slot = ?", JSON.stringify(profile), slot);
+    return ok(this.accountViews());
+  }
+
   async forget(
     userId: string,
     provider: VaultProviderId,

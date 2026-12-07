@@ -104,9 +104,6 @@ local function card(row: State<agents.Agent>): Node
 		on_rename = function(acc, name: string): any
 			return agents.rename(id, acc.id, name)
 		end,
-		keys_here = function(): boolean
-			return agents.now:get().target == nil
-		end,
 		key_request = function(): string?
 			local agent, provider = string.match(agents.key_request:get(), "^([^:]+):(.+)$")
 			return if agent == id then provider else nil

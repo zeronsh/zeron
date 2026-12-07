@@ -113,7 +113,7 @@ pub(super) fn name_key_profile(
     profile.display_name = name.map(str::to_string);
 }
 
-pub(super) fn key_name(name: &str) -> Result<Option<String>, EngineError> {
+pub(crate) fn key_name(name: &str) -> Result<Option<String>, EngineError> {
     let name = name.trim();
     if name.is_empty() {
         return Ok(None);

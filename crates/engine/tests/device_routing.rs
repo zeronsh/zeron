@@ -2875,32 +2875,47 @@ async fn per_provider_accounts_are_managed_on_the_device_that_runs_the_agent() {
         .expect_err("B refuses a provider its OpenCode can't sign in to");
     assert!(refused.to_string().contains("Anthropic API key"), "{refused}");
 
-    let before = seen.lock().unwrap().len();
+    let added = client
+        .call(
+            methods::ADD_AGENT_API_KEY,
+            remote(serde_json::json!({
+                "harness": "claude-code", "provider": "anthropic", "endpointKey": KEY,
+                "baseUrl": "https://gateway.example.com/", "name": "Gateway"
+            })),
+        )
+        .await
+        .expect("A adds a key to B's Claude Code");
+    let named: Vec<&serde_json::Value> = added["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["harness"] == "claude-code" && a["authKind"] == "api-key")
+        .collect();
+    assert_eq!(named.len(), 1, "{added}");
+    assert_eq!(named[0]["displayName"], "Gateway");
     let refused = client
         .call(
             methods::ADD_AGENT_API_KEY,
-            remote(serde_json::json!({ "harness": "pi", "provider": "openrouter", "key": KEY })),
+            remote(serde_json::json!({
+                "harness": "claude-code", "provider": "anthropic", "endpointKey": KEY,
+                "baseUrl": "https://gateway.example.com/", "name": KEY
+            })),
         )
         .await
-        .expect_err("a key is never carried to another device");
-    assert!(refused.to_string().contains("device that runs the agent"), "{refused}");
-    assert!(!refused.to_string().contains(KEY));
-    assert_eq!(seen.lock().unwrap().len(), before, "nothing went to the relay");
-    let mut peer_config =
-        LinkCacheConfig::new(relay_url.clone(), Arc::new(StaticToken("test-user".into())));
-    peer_config.probe_timeout = Duration::from_secs(5);
-    let peer_links = LinkCache::new(peer_config);
-    let peer = peer_links.client("device-b").await.expect("peer link");
-    let refused = peer
-        .call(
-            methods::ADD_AGENT_API_KEY,
-            serde_json::json!({ "harness": "pi", "provider": "openrouter", "key": KEY }),
-        )
-        .await
-        .expect_err("B answers keys over its own IPC only");
-    assert!(refused.to_string().contains("local IPC"), "{refused}");
-    let live: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&pi_b).unwrap()).unwrap();
-    assert!(live.get("openrouter").is_none());
+        .expect_err("B refuses a key for a name");
+    assert!(!refused.to_string().contains(KEY), "{refused}");
+    for cloud in ["cloud", "cloud-session-1"] {
+        let refused = client
+            .call(
+                methods::ADD_AGENT_API_KEY,
+                serde_json::json!({
+                    "targetDeviceId": cloud, "harness": "pi", "provider": "openrouter", "key": KEY
+                }),
+            )
+            .await
+            .expect_err("Cloud's keys go to its vault");
+        assert!(refused.to_string().contains("Providers → Cloud"), "{cloud}: {refused}");
+    }
     fn holds(dir: &std::path::Path, needle: &str) -> bool {
         std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
             let path = entry.path();
@@ -2913,5 +2928,8 @@ async fn per_provider_accounts_are_managed_on_the_device_that_runs_the_agent() {
             }
         })
     }
-    assert!(!holds(dirs.path(), KEY), "the key is in a file");
+    assert!(holds(&dirs.path().join("b-agents"), KEY), "B keeps the key");
+    for a in ["a", "a-agents"] {
+        assert!(!holds(&dirs.path().join(a), KEY), "A kept a copy of the key in {a}");
+    }
 }

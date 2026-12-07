@@ -179,8 +179,7 @@ export type CardProps = {
 	on_add_to: ((provider: string) -> ())?,
 	on_add_key: ((provider: string, key: string, name: string?, base_url: string?) -> any)?,
 	on_rename: ((a: Account, name: string) -> any)?,
-	keys_here: (() -> boolean)?,
-	keys_kept: (() -> string)?,
+	keys_kept: (() -> string?)?,
 	key_request: (() -> string?)?,
 	key_request_seen: (() -> ())?,
 	note: (() -> string?)?,
@@ -936,7 +935,6 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 				local message = if type(err) == "table" then err.message else tostring(err)
 				why:set(if message == "offline"
 					then locale.s("ds.provider_card.key_offline")
-					elseif message == "remote" then locale.s("ds.provider_card.key_remote", { name = c.provider.name })
 					else message or locale.s("ds.provider_card.key_failed"))
 				focus_key()
 			end)
@@ -1001,9 +999,8 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 						autofocus = true,
 						input_ref = input,
 						hint = function(): string
-							return if c.keys_kept
-								then c.keys_kept()
-								else locale.s("ds.provider_card.key_kept", { agent = c.provider.name })
+							return (if c.keys_kept then c.keys_kept() else nil)
+								or locale.s("ds.provider_card.key_kept", { agent = c.provider.name })
 						end,
 						error = function(): string?
 							local w = why:get()
@@ -1030,7 +1027,7 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 							return busy:get()
 						end,
 					} else nil,
-					if c.keys_kept then nil else TextField {
+					TextField {
 						value = name,
 						label = locale.t("ds.provider_card.key_name_optional"),
 						placeholder = locale.t("ds.provider_card.key_name_placeholder"),
@@ -1137,11 +1134,8 @@ local function rename_dialog(c: CardProps, open: State<boolean>, target: State<A
 end
 
 local function key_row_foot(c: CardProps, keyed: () -> { AccountGroup }, open_keys: (provider: string?) -> ()): Node
-	local function keys_here(): boolean
-		return c.keys_here == nil or c.keys_here()
-	end
 	return ui.show(function(): boolean
-		return keys_here() and #keyed() > 0
+		return #keyed() > 0
 	end, ui.column {
 		w_full = true,
 		id = `account-add-key-{c.provider.id}`,

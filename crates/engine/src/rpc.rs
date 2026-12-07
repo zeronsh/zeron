@@ -506,8 +506,6 @@ struct AddAgentApiKeyParams {
     key: String,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
-    target_device_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1695,6 +1693,19 @@ impl EngineRpc {
         self.forward(target, methods::APPLY_UPDATE, params).await
     }
 
+    async fn forward_api_key(&self, target: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        if target.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX)
+            || crate::cloud_accounts::is_cloud_accounts_target(target)
+        {
+            return Err(RpcError::Failed(
+                "Cloud keeps API keys in its vault — add one in Settings → Providers → Cloud.".into(),
+            ));
+        }
+        self.forward(target, methods::ADD_AGENT_API_KEY, params)
+            .await
+            .map_err(older_key_engine)
+    }
+
     async fn forward(
         &self,
         target: &str,
@@ -2418,6 +2429,18 @@ fn warm_signed_out(
             .any(|account| account.harness == harness && account.active)
 }
 
+fn older_key_engine(error: RpcError) -> RpcError {
+    if error.to_string().contains("only answered over this device's local IPC") {
+        RpcError::Failed(
+            "That device's Zeron is too old to take an API key from another device. \
+             Update Zeron there, or add the key on that device."
+                .into(),
+        )
+    } else {
+        error
+    }
+}
+
 fn forwardable(method: &str) -> bool {
     if voice_remote::handles(method) {
         return true;
@@ -2535,6 +2558,7 @@ fn forwardable(method: &str) -> bool {
             | methods::ACTIVATE_AGENT_ACCOUNT
             | methods::FORGET_AGENT_ACCOUNT
             | methods::RENAME_AGENT_ACCOUNT
+            | methods::ADD_AGENT_API_KEY
             | methods::START_AGENT_LOGIN
             | methods::COMPLETE_AGENT_LOGIN
             | methods::POLL_AGENT_LOGIN
@@ -3204,6 +3228,9 @@ impl RpcService for EngineRpc {
                 }
                 let reply = self.forward(&target, method, params).await;
                 return reply.map_err(|error| remote_plugins::older_engine(&target, method, error));
+            }
+            if method == methods::ADD_AGENT_API_KEY {
+                return self.forward_api_key(&target, params).await;
             }
             if crate::cloud_accounts::handles(method)
                 && (crate::cloud_accounts::is_cloud_accounts_target(&target)
@@ -5676,16 +5703,6 @@ impl RpcService for EngineRpc {
             methods::ADD_AGENT_API_KEY => {
                 let p: AddAgentApiKeyParams = serde_json::from_value(params)
                     .map_err(|_| RpcError::BadParams("expected {harness, provider, key}".into()))?;
-                if p
-                    .target_device_id
-                    .as_deref()
-                    .is_some_and(|target| !target.is_empty() && target != self.doc_host.device_id())
-                {
-                    return Err(RpcError::Failed(
-                        "API keys are added on the device that runs the agent — open Zeron there."
-                            .into(),
-                    ));
-                }
                 let snapshot = self
                     .agent_accounts
                     .add_key_at(p.harness, &p.provider, &p.key, p.name.as_deref(), p.base_url.as_deref())
@@ -6622,9 +6639,9 @@ mod tests {
         assert!(!forwardable(methods::ENGINE_INFO));
         assert!(!forwardable(methods::ENGINE_READY));
         assert!(!forwardable(methods::ACCESS_TOKEN));
-        assert!(!forwardable(methods::ADD_AGENT_API_KEY));
-        assert!(zeron_rpc::local_only(methods::ADD_AGENT_API_KEY));
-        assert!(zeron_rpc::peer_refused(methods::ADD_AGENT_API_KEY, &serde_json::json!({})));
+        assert!(forwardable(methods::ADD_AGENT_API_KEY));
+        assert!(!zeron_rpc::local_only(methods::ADD_AGENT_API_KEY));
+        assert!(!zeron_rpc::peer_refused(methods::ADD_AGENT_API_KEY, &serde_json::json!({})));
         assert!(!zeron_rpc::agent_allowed(methods::ADD_AGENT_API_KEY));
         assert!(forwardable(methods::START_AGENT_LOGIN));
         assert!(forwardable(methods::ACTIVATE_AGENT_ACCOUNT));
