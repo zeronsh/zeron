@@ -30,7 +30,7 @@ export type Props = {
 }
 
 local TITLE_H = 38
-local TOP_BAR = 42
+local TOP_BAR = ds.TitleBar.top_bar_height()
 local WINDOW_EDGE = 5
 local SIDEBAR_GAP = 5
 local EXPAND = 24

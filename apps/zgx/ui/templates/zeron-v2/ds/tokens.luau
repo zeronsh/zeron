@@ -14,6 +14,7 @@ function M.setup()
 	end)
 	ui.theme.tokens {
 		zeron = {
+			font = { sans = "Geist", mono = "Geist Mono" },
 			space = { hair = 2, tight = 6, snug = 10 },
 			list = { gap = 2 },
 			icon_button = {

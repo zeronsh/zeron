@@ -12,6 +12,7 @@ local status = require("@self/status")
 local Working = require("@self/working")
 local Mark = require("@self/mark")
 local glass = require("@self/glass")
+local material = require("@self/material")
 local control = require("@self/control")
 local Quote = require("@self/quote")
 local SelectionMenu = require("@self/selection_menu")
@@ -1994,12 +1995,14 @@ local function Transcript(props: Props): Node
 			end,
 			gap = "$zeron.space.hair",
 			items = "center",
-			shadow = "$shadow.md",
 			selectable = false,
 			word(locale.t("ds.transcript.mention"), locale.t("ds.transcript.mention_hint"), props.on_mention),
 			word(locale.t("ds.transcript.attach"), locale.t("ds.transcript.attach_hint"), props.on_attach),
 		}
 		control.contain(glass.style(bar, "menu"), { radius = "$radius.full", inset = "$zeron.space.hair", border = 1 })
+		bar.shadow = function()
+			return if material.see_through() then "$zeron.menu.shadow" else false
+		end
 		return ui.row(bar)
 	end)
 	local pending: (() -> ())? = nil

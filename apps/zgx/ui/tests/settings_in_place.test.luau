@@ -244,6 +244,24 @@ local function box(app: any, target: string): (number, number, number, number)
 	return tonumber(x) or 0, tonumber(y) or 0, tonumber(w) or 0, tonumber(h) or 0
 end
 
+test("settings page titles and descriptions line up with the cards below them", function()
+	local app = open("Appearance")
+	for _, width in { 1200, 900 } do
+		app:resize(width, 900)
+		app:frames(30)
+		local _, page_y = box(app, PAGE)
+		local title_x, title_y = box(app, `{PAGE} >> role:heading "Appearance"`)
+		local description_x, description_y, _, description_h = box(app, `{PAGE} >> "How Zeron looks on this computer."`)
+		local card_x, card_y, card_w = box(app, `{PAGE} >> .settings-group[1]`)
+		expect(card_w > 0).to_be(true)
+		-- The tree rounds layout bounds to whole points.
+		expect(math.abs(title_x - card_x) <= 1).to_be(true)
+		expect(math.abs(description_x - card_x) <= 1).to_be(true)
+		expect(math.abs(title_y - page_y - 24) <= 1).to_be(true)
+		expect(math.abs(card_y - description_y - description_h - 24) <= 1).to_be(true)
+	end
+end)
+
 test("Profile, too narrow for two columns, centres the card over groups at the page's measure", function()
 	local app = open("Account")
 	app:resize(760, 900)
@@ -254,7 +272,7 @@ test("Profile, too narrow for two columns, centres the card over groups at the p
 	expect(cw > 0 and gw > 0).to_be(true)
 	expect(cy < gy).to_be(true)
 	expect(math.abs((cx + cw / 2) - (gx + gw / 2)) <= 1).to_be(true)
-	expect(tx - gx).to_be(16)
+	expect(tx).to_be(gx - 1)
 	expect(gw > 400).to_be(true)
 	app:resize(1200, 900)
 	app:frames(30)
