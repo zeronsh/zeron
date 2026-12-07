@@ -51,14 +51,22 @@ runs:
         if [ ! -x "$bin_dir/sccache" ]; then
           mkdir -p "$bin_dir"
           archive="$RUNNER_TEMP/$asset"
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 -o "$archive" \
-            "https://github.com/mozilla/sccache/releases/download/v${version}/${asset}"
+          if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 5 -o "$archive" \
+            "https://github.com/mozilla/sccache/releases/download/v${version}/${asset}"; then
+            rm -f "$archive"
+            echo "::warning::Failed to download sccache v${version}; continuing without remote compiler cache"
+            exit 0
+          fi
           if command -v sha256sum >/dev/null 2>&1; then
             echo "${sha256}  ${archive}" | sha256sum -c -
           else
             echo "${sha256}  ${archive}" | shasum -a 256 -c -
           fi
-          tar -xzf "$archive" --strip-components=1 -C "$bin_dir" "${asset%.tar.gz}/sccache"
+          if ! tar -xzf "$archive" --strip-components=1 -C "$bin_dir" "${asset%.tar.gz}/sccache"; then
+            rm -f "$archive"
+            echo "::warning::Failed to extract sccache; continuing without remote compiler cache"
+            exit 0
+          fi
           chmod +x "$bin_dir/sccache"
           rm -f "$archive"
         fi
@@ -107,15 +115,28 @@ runs:
         if (-not (Test-Path -LiteralPath $exe)) {
           New-Item -ItemType Directory -Force -Path $binDir | Out-Null
           $zip = Join-Path $env:RUNNER_TEMP $asset
-          Invoke-WebRequest -Uri "https://github.com/mozilla/sccache/releases/download/v$version/$asset" `
-            -OutFile $zip -MaximumRetryCount 5 -RetryIntervalSec 5
+          try {
+            Invoke-WebRequest -Uri "https://github.com/mozilla/sccache/releases/download/v$version/$asset" `
+              -OutFile $zip -MaximumRetryCount 5 -RetryIntervalSec 5
+          } catch {
+            Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+            Write-Warning "Failed to download sccache v${version}: $_; continuing without remote compiler cache"
+            exit 0
+          }
           if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant() -ne $sha256) {
+            Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
             throw 'sccache checksum mismatch'
           }
           $extract = Join-Path $env:RUNNER_TEMP 'sccache-extract'
-          Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
-          Copy-Item -LiteralPath (Join-Path $extract "$($asset -replace '\.zip$','')/sccache.exe") -Destination $exe -Force
-          Remove-Item -LiteralPath $zip, $extract -Recurse -Force
+          try {
+            Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+            Copy-Item -LiteralPath (Join-Path $extract "$($asset -replace '\.zip$','')/sccache.exe") -Destination $exe -Force
+          } catch {
+            Write-Warning "Failed to extract sccache: $_; continuing without remote compiler cache"
+            exit 0
+          } finally {
+            Remove-Item -LiteralPath $zip, $extract -Recurse -Force -ErrorAction SilentlyContinue
+          }
         }
         $binDir >> $env:GITHUB_PATH
 

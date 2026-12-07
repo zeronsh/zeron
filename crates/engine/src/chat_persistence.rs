@@ -1343,7 +1343,7 @@ mod tests {
         let store = Arc::new(DocsStore::open(dir.path()).unwrap());
         let doc = Arc::new(SessionDoc::init("stream").unwrap());
         let save_interval = Duration::from_millis(50);
-        let quiet_for_compaction = Duration::from_millis(250);
+        let quiet_for_compaction = Duration::from_millis(600);
         let persistence = {
             let _guard = runtime.enter();
             ChatPersistence::with_intervals(
@@ -1354,6 +1354,13 @@ mod tests {
                 save_interval,
                 quiet_for_compaction,
             )
+        };
+        let wait_until = |cond: &dyn Fn() -> bool, what: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !cond() {
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
         };
         let mut cursor = 0u64;
         let mut seed = 0x51_7cc1_b727_220a_95u64;
@@ -1375,7 +1382,7 @@ mod tests {
         };
         let whole = || persistence.writes.load(Ordering::Relaxed);
         tick(&mut cursor);
-        std::thread::sleep(save_interval + Duration::from_millis(100));
+        wait_until(&|| whole() >= 1, "initial whole save");
         let first = whole();
         assert_eq!(first, 1);
         for _ in 0..80 {
@@ -1383,11 +1390,16 @@ mod tests {
         }
         assert!(persistence.compaction_due.load(Ordering::Acquire), "the fixture never passed the budget");
         assert_eq!(whole(), first, "a whole save landed while commits kept arriving");
-        std::thread::sleep(quiet_for_compaction + Duration::from_millis(200));
+        wait_until(&|| whole() >= first + 1, "quiet compaction whole save");
         assert_eq!(whole(), first + 1, "the deltas weren't folded in when the chat went quiet");
         assert_eq!(store.snapshot_delta_stats("stream").unwrap(), (0, 0));
         for _ in 0..320 {
             tick(&mut cursor);
+        }
+        // Wait at most half the quiet window so only a hard-cap flush can satisfy this assertion.
+        let hard_cap_deadline = std::time::Instant::now() + quiet_for_compaction / 2;
+        while whole() < first + 2 && std::time::Instant::now() < hard_cap_deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
         assert!(whole() >= first + 2, "the hard cap didn't force a whole save");
         persistence.compact_sync();

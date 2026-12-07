@@ -38,7 +38,7 @@ function resolveKey(pathname: string): { key: string; isDir: boolean; immutable:
   if (normalized.startsWith("/tools/") || normalized.startsWith("/blobs/")) {
     const key = normalized.slice(1);
     if (!key || key.endsWith("/")) return null;
-    return { key, isDir: false, immutable: true };
+    return { key, isDir: false, immutable: false };
   }
   return null;
 }
@@ -102,7 +102,7 @@ export default {
         headers.set("Content-Length", String(obj.size));
         headers.set(
           "Cache-Control",
-          target.immutable ? "public, max-age=31536000, immutable" : "no-store",
+          target.immutable ? "public, max-age=31536000, immutable" : "no-cache",
         );
         return new Response(obj.body, { status: 200, headers });
       }
@@ -152,6 +152,15 @@ export default {
         }
         if (target.isDir || !target.key) {
           return new Response("Bad Request", { status: 400 });
+        }
+        if (request.headers.get("If-None-Match") === "*") {
+          const result = await env.BUCKET.put(target.key, request.body ?? "", {
+            onlyIf: { etagDoesNotMatch: "*" },
+          });
+          if (result === null) {
+            return new Response("Precondition Failed", { status: 412 });
+          }
+          return new Response(null, { status: 201 });
         }
         await env.BUCKET.put(target.key, request.body ?? "");
         return new Response(null, { status: 201 });

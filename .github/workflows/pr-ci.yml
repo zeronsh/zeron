@@ -64,7 +64,7 @@ jobs:
           scope edge edge apps/card-web
           scope installer edge/src/install.sh scripts/package-linux.sh scripts/test-linux-desktop-entry.sh dist/zeron.desktop dist/zeron.png scripts/ci/apt-install.sh
           scope windows-package "${windows_package_paths[@]}"
-          mobile_paths=("${toolchain_paths[@]}" crates/mobile crates/mobile-bindgen crates/client assets/fonts)
+          mobile_paths=("${toolchain_paths[@]}" crates/mobile crates/mobile-bindgen crates/client assets/fonts .github/actions/setup-sccache)
           scope ios "${mobile_paths[@]}" crates/text apps/ios scripts/ios .github/workflows/macos.yml
           scope android "${mobile_paths[@]}" apps/android scripts/android apps/ios/Zeron/Fonts apps/ios/Zeron/Assets.xcassets .github/workflows/android.yml
       - name: Run CI script tests

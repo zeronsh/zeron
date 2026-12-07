@@ -47,7 +47,7 @@ jobs:
           fi
           files="$(git diff --name-only "$before" "$GITHUB_SHA")"
           check() {
-            if printf '%s\n' "$files" | grep -qE "$2"; then
+            if grep -qE "$2" <<< "$files"; then
               echo "$1=true" >> "$GITHUB_OUTPUT"
             else
               echo "$1=false" >> "$GITHUB_OUTPUT"

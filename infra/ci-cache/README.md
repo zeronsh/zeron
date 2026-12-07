@@ -12,3 +12,9 @@ cd infra/ci-cache
 bun install
 CI_CACHE_WRITE_TOKEN=... bun run deploy
 ```
+
+On a fresh account where `zeron-ci-sccache` does not yet have a retention rule, add the 30-day expiration lifecycle rule once:
+
+```bash
+wrangler r2 bucket lifecycle add zeron-ci-sccache expire-30d "" --expire-days 30
+```

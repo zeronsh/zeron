@@ -44,7 +44,6 @@ env:
   NDK_VERSION: 29.0.14206865
   ZERON_ANDROID_ABIS: arm64-v8a
   ZERON_ANDROID_PROFILE: mobile-dist
-  CARGO_PROFILE_MOBILE_DIST_LTO: ${{ github.event_name == 'pull_request' && 'false' || 'thin' }}
 
 jobs:
   apk:

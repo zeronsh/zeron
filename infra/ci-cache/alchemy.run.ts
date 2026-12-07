@@ -19,22 +19,25 @@ if (!writeToken && !process.argv.includes("--destroy")) {
   throw new Error("CI_CACHE_WRITE_TOKEN env var is required to deploy zeron-ci-cache");
 }
 
+const stage = process.env.ALCHEMY_STAGE || "prod";
+const isProd = stage === "prod";
+
 const app = await alchemy("zeron-ci-cache", {
-  stage: process.env.ALCHEMY_STAGE || "prod",
-  password: process.env.ALCHEMY_PASSWORD || "zeron-ci-cache-local",
+  stage,
+  password: process.env.ALCHEMY_PASSWORD || `zeron-ci-cache-${stage}`,
 });
 
 const bucket = await R2Bucket("sccache-bucket", {
-  name: "zeron-ci-sccache",
-  adopt: true,
+  name: isProd ? "zeron-ci-sccache" : `zeron-ci-sccache-${stage}`,
+  adopt: isProd,
 });
 
 const worker = await Worker("ci-cache-worker", {
-  name: "zeron-ci-cache",
-  adopt: true,
+  name: isProd ? "zeron-ci-cache" : `zeron-ci-cache-${stage}`,
+  adopt: isProd,
   entrypoint: "./src/worker.ts",
   compatibilityDate: "2026-07-01",
-  domains: ["ci-cache.zeron.sh"],
+  ...(isProd ? { domains: ["ci-cache.zeron.sh"] } : {}),
   url: true,
   observability: {
     enabled: true,
@@ -45,6 +48,6 @@ const worker = await Worker("ci-cache-worker", {
   },
 });
 
-console.log(`Deployed zeron-ci-cache -> https://ci-cache.zeron.sh (${worker.url ?? "custom domain"})`);
+console.log(`Deployed ${worker.name} (${stage}) -> ${isProd ? "https://ci-cache.zeron.sh" : (worker.url ?? "workers.dev")}`);
 
 await app.finalize();

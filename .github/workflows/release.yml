@@ -99,7 +99,9 @@ jobs:
             put "$(basename "$f")" "$f" &
             pids+=($!)
           done
-          for pid in "${pids[@]}"; do wait "$pid"; done
+          failed=0
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          test "$failed" -eq 0
           put manifest.json manifest.json
           put "manifest-$VERSION.json" manifest.json
           printf '%s' "$VERSION" > latest.txt
@@ -128,7 +130,9 @@ jobs:
               put "beta/$(basename "$f")" "$f" &
               pids+=($!)
             done
-            for pid in "${pids[@]}"; do wait "$pid"; done
+            failed=0
+            for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+            test "$failed" -eq 0
             put "beta/manifest-$VERSION.json" manifest.json
             put beta/manifest.json manifest.json
           else

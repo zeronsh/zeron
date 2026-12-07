@@ -45,6 +45,10 @@ case "$mode" in
     if [ -z "${CI_CACHE_WRITE_TOKEN:-}" ] || [ ! -d "$cache_dir" ]; then
       exit 0
     fi
+    if ! find "$cache_dir" -type f -size +0c | grep -q .; then
+      echo "zgx-ghostty cache directory has no built files; skipping upload"
+      exit 0
+    fi
     tarball="${RUNNER_TEMP:-/tmp}/${artifact}"
     tar -czf "$tarball" -C "$HOME/Library/Caches" zgx-ghostty
     bytes="$(wc -c < "$tarball" | tr -d ' ')"
@@ -55,10 +59,11 @@ case "$mode" in
     fi
     if curl --proto '=https' --tlsv1.2 -fsS -X PUT \
       -H "Authorization: Bearer ${CI_CACHE_WRITE_TOKEN}" \
+      -H "If-None-Match: *" \
       --data-binary "@${tarball}" "$url"; then
       echo "Uploaded zgx-ghostty cache to ${url}"
     else
-      echo "::warning::Failed to upload ${artifact} to ${url}"
+      echo "::notice::Skipped or failed upload of ${artifact} to ${url}"
     fi
     rm -f "$tarball"
     ;;
