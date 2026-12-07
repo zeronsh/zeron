@@ -401,6 +401,75 @@ fn hermes_spec() -> AcpAgentSpec {
 fn antigravity_archive() -> Option<crate::archive_install::ArchivePin> {
     let (url, entry, sha512) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.24-5270640559783936/darwin-arm/cli_mac_arm64.tar.gz",
+            "antigravity",
+            "5cb17fd5932e686d715b87eb4a5b901d8d23a3350aad73210f4e1ec8efdce9058a0d2401084598eecfea6bd074b0efac2c5ae874a56ea3552d4af96091197e28",
+        )
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.24-5270640559783936/darwin-x64/cli_mac_x64.tar.gz",
+            "antigravity",
+            "144b130be74edece35dea9d2fc08acfcd23094303b1eacb975e33af3abd95a2faafdc4069db358ff5a5a9d9226e8aaec62dc0d37e8b5887f956872563fddb3b4",
+        )
+    } else if cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "musl"
+    )) {
+        (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.24-5270640559783936/linux-x64-musl/cli_linux_x64_musl.tar.gz",
+            "antigravity",
+            "d9e82be2b396e938571f02a44bc246b6ba0ac78a1ed82ee92ff9df103a9b0952f85bf3a7b21cfa98596d7ca79810c6508e92c3ff526464e25d2df92175965ecd",
+        )
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.24-5270640559783936/linux-x64/cli_linux_x64.tar.gz",
+            "antigravity",
+            "00366289579d1e30e65a8b98ffff59ede938f3c2faf0b216701e2c78f0e9b71406026a93fced86aec98746e52f4c509cf7f5a2a96831d0441de1f34da1e20fe4",
+        )
+    } else if cfg!(all(
+        target_os = "linux",
+        target_arch = "aarch64",
+        target_env = "musl"
+    )) {
+        (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.24-5270640559783936/linux-arm-musl/cli_linux_arm64_musl.tar.gz",
+            "antigravity",
+            "c67ba1b47c889d766116e95446e8d063ea57570d2dc3c10c157116ba3e306fefb939ae09c68efe62f93fd55cd50f61b23306607ceaa7326e43d2e61717679124",
+        )
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.24-5270640559783936/linux-arm/cli_linux_arm64.tar.gz",
+            "antigravity",
+            "5349ccec3d7bafc36cbdd06237a190717c24df57288cbcc26636fec4b9d2f366ff7337cc1c64c50e028ad251de2a48e1b83baaa0682fba7921e5e3149936186c",
+        )
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.24-5270640559783936/windows-x64/cli_windows_x64.exe",
+            "antigravity.exe",
+            "44165c2727647fdbb726cfc9198e34b96cde4d0c710f5300c5561cb357525432c864b07938cc4e08808fd91ebf98da1d4f223364de44c819b90481f4b8210ff9",
+        )
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.24-5270640559783936/windows-arm/cli_windows_arm64.exe",
+            "antigravity.exe",
+            "2e688c387408e52818d8a9f73042f985ec564491aad7842096a59d746d1c8ee3928a5c3ba051bdc10b1abb43a3f9121d52609cf481b3f924ab69320a23fff816",
+        )
+    } else {
+        return None;
+    };
+    Some(crate::archive_install::ArchivePin {
+        name: "antigravity-acp",
+        version: "1.5.24",
+        url,
+        entry,
+        sha512,
+    })
+}
+
+fn antigravity_legacy_1_5_15_archive() -> Option<crate::archive_install::ArchivePin> {
+    let (url, entry, sha512) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        (
             "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.15-5514532022517760/darwin-arm/cli_mac_arm64.tar.gz",
             "antigravity",
             "b03a841eb3a29be918a66960b775f68ed4f3bcc02f33962131bbbc26c46ea983ceac6c832ad46efd11d73d9a2cb97df4ab24d4bc92ee47d3d5ece7b8d8b61235",
@@ -708,6 +777,7 @@ fn antigravity_manifest_target() -> Option<&'static str> {
 fn trusted_antigravity_installs() -> Vec<(semver::Version, PathBuf)> {
     let pins: Vec<_> = [
         antigravity_archive(),
+        antigravity_legacy_1_5_15_archive(),
         antigravity_legacy_1_5_0_archive(),
         antigravity_previous_archive(),
         antigravity_legacy_archive(),
@@ -1229,6 +1299,8 @@ fn resolve_antigravity_home(
 
 pub const ANTIGRAVITY_SSH_FILE_STORAGE_VALUE: &str = "127.0.0.1 0 127.0.0.1 0";
 
+pub const ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+
 pub fn antigravity_oauth_token_file(home: &Path) -> PathBuf {
     home.join("antigravity-acp").join("antigravity-oauth-token")
 }
@@ -1244,32 +1316,136 @@ fn json_has_nonempty_str(value: &Value, pointer: &str) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
-pub fn antigravity_reads_token_file(home: &Path) -> bool {
-    let has_unified = std::fs::read(antigravity_oauth_token_file(home))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|doc| json_has_nonempty_str(&doc, "/token/refresh_token"));
-    if has_unified {
+fn json_has_valid_access_token(value: &Value, pointer: &str) -> bool {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty() && s != "expired")
+}
+
+pub fn parse_antigravity_expiry(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(naive.and_utc());
+    }
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S") {
+        return Some(naive.and_utc());
+    }
+    None
+}
+
+fn json_expiry_is_elapsed(value: &Value, pointer: &str) -> bool {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .and_then(parse_antigravity_expiry)
+        .is_some_and(|expiry| expiry <= chrono::Utc::now())
+}
+
+fn antigravity_unified_token_doc_usable(doc: &Value) -> bool {
+    if json_has_nonempty_str(doc, "/token/refresh_token") {
         return true;
     }
+    json_has_valid_access_token(doc, "/token/access_token")
+        && !json_expiry_is_elapsed(doc, "/token/expiry")
+}
+
+fn antigravity_legacy_token_doc_usable(token: &Value) -> bool {
+    if json_has_nonempty_str(token, "/refresh_token") {
+        return true;
+    }
+    (json_has_valid_access_token(token, "/token")
+        || json_has_valid_access_token(token, "/access_token"))
+        && !json_expiry_is_elapsed(token, "/expiry")
+}
+
+fn canonical_lock_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for part in missing.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+pub fn with_antigravity_token_lock<R>(
+    home: &Path,
+    f: impl FnOnce() -> R,
+) -> std::io::Result<R> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let dir = home.join("antigravity-acp");
+    std::fs::create_dir_all(&dir)?;
+
+    let canonical = canonical_lock_key(&dir);
+    let mem_lock = {
+        let mut map = LOCKS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            map.entry(canonical)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    };
+    let _mem_guard = mem_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let lock_path = dir.join(".token.lock");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path)?;
+    file.lock()?;
+    let _file_guard = file;
+
+    Ok(f())
+}
+
+pub fn antigravity_reads_unified_token_file(home: &Path) -> bool {
+    std::fs::read(antigravity_oauth_token_file(home))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|doc| antigravity_unified_token_doc_usable(&doc))
+}
+
+pub fn antigravity_reads_legacy_token_file(home: &Path) -> bool {
     std::fs::read(antigravity_token_file(home))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|token| json_has_nonempty_str(&token, "/refresh_token"))
+        .is_some_and(|token| antigravity_legacy_token_doc_usable(&token))
 }
 
-pub fn ensure_antigravity_oauth_token(home: &Path) {
-    let dest = antigravity_oauth_token_file(home);
-    let already_populated = std::fs::read(&dest)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|doc| {
-            json_has_nonempty_str(&doc, "/token/refresh_token")
-                || json_has_nonempty_str(&doc, "/token/access_token")
-        });
-    if already_populated {
+pub fn antigravity_reads_token_file(home: &Path) -> bool {
+    antigravity_reads_unified_token_file(home) || antigravity_reads_legacy_token_file(home)
+}
+
+fn ensure_antigravity_oauth_token_locked(home: &Path) {
+    if antigravity_reads_unified_token_file(home) {
         return;
     }
+    let dest = antigravity_oauth_token_file(home);
     let Ok(bytes) = std::fs::read(antigravity_token_file(home)) else {
         return;
     };
@@ -1304,6 +1480,10 @@ pub fn ensure_antigravity_oauth_token(home: &Path) {
             let _ = std::fs::remove_file(&tmp);
         }
     }
+}
+
+pub fn ensure_antigravity_oauth_token(home: &Path) -> std::io::Result<()> {
+    with_antigravity_token_lock(home, || ensure_antigravity_oauth_token_locked(home))
 }
 
 fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
@@ -1517,7 +1697,7 @@ fn antigravity_spec() -> AcpAgentSpec {
         skill_dirs: antigravity_skill_dirs,
         hidden_commands: &[],
         drops_unstarted_cancelled_prompt: false,
-        access_modes: &AccessMode::ALL,
+        access_modes: &AccessMode::WITH_AUTO,
     }
 }
 
@@ -2045,7 +2225,8 @@ impl AcpHarness {
         if let Some(home) = crate::executable::home_dir() {
             cmd.current_dir(home);
         }
-        self.configure_antigravity_cli(&mut cmd, &exe, &effective_home, None, true);
+        self.configure_antigravity_cli(&mut cmd, &exe, &effective_home, None, true)
+            .await?;
         if let Ok(browser) = noop_browser() {
             cmd.env("BROWSER", browser);
         }
@@ -2163,6 +2344,7 @@ impl AcpHarness {
             "SSH_CONNECTION".into(),
             ANTIGRAVITY_SSH_FILE_STORAGE_VALUE.into(),
         );
+        env.insert(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV.into(), "1".into());
         env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "1".into());
         env.insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
 
@@ -2326,7 +2508,8 @@ impl AcpHarness {
             cmd.current_dir(home);
         }
         if let Some(home) = &effective_gemini_home {
-            self.configure_antigravity_cli(&mut cmd, &exe, home, None, false);
+            self.configure_antigravity_cli(&mut cmd, &exe, home, None, false)
+                .await?;
         }
         self.registry_environment(&mut cmd);
         if let Some(browser) = browser {
@@ -3034,16 +3217,26 @@ impl AcpHarness {
         Ok(cmd)
     }
 
-    fn configure_antigravity_cli(
+    async fn configure_antigravity_cli(
         &self,
         cmd: &mut Command,
         exe: &Path,
         effective_home: &Path,
         access: Option<AccessMode>,
         force_file_storage: bool,
-    ) {
+    ) -> Result<(), HarnessError> {
         if is_unified_antigravity_cli(exe) {
-            ensure_antigravity_oauth_token(effective_home);
+            let home_for_lock = effective_home.to_path_buf();
+            let reads_token_file = tokio::task::spawn_blocking(move || {
+                with_antigravity_token_lock(&home_for_lock, || {
+                    ensure_antigravity_oauth_token_locked(&home_for_lock);
+                    antigravity_reads_unified_token_file(&home_for_lock)
+                })
+            })
+            .await
+            .map_err(|err| {
+                HarnessError::Protocol(format!("antigravity token preparation failed: {err}"))
+            })??;
             cmd.arg("--gemini-dir")
                 .arg(effective_home)
                 .args(["--app-data-dir", "antigravity-acp"]);
@@ -3051,16 +3244,20 @@ impl AcpHarness {
                 cmd.arg("--dangerously-skip-permissions");
             }
             cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
-            if force_file_storage
-                || antigravity_reads_token_file(effective_home)
-                || antigravity_oauth_token_file(effective_home).is_file()
+            if force_file_storage || reads_token_file {
+                cmd.env("SSH_CONNECTION", ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
+                    .env(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV, "1");
+            } else if std::env::var("SSH_CONNECTION").as_deref()
+                == Ok(ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
             {
-                cmd.env("SSH_CONNECTION", ANTIGRAVITY_SSH_FILE_STORAGE_VALUE);
+                cmd.env_remove("SSH_CONNECTION")
+                    .env_remove(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV);
             }
-        } else if force_file_storage || antigravity_reads_token_file(effective_home) {
+        } else if force_file_storage || antigravity_reads_legacy_token_file(effective_home) {
             cmd.env("AGY_ACP_FORCE_FILE_STORAGE", "1");
         }
         cmd.env("GEMINI_HOME", effective_home);
+        Ok(())
     }
 
     fn configure_adapter_environment(&self, cmd: &mut Command, executable: &Path) {
@@ -3115,7 +3312,8 @@ impl AcpHarness {
         let mut effective_antigravity_home = None;
         if self.spec.id == HarnessId::Antigravity {
             let effective_home = resolve_antigravity_home(run_env)?;
-            self.configure_antigravity_cli(&mut cmd, &exe, &effective_home, access, false);
+            self.configure_antigravity_cli(&mut cmd, &exe, &effective_home, access, false)
+                .await?;
             effective_antigravity_home = Some(effective_home);
             match noop_browser() {
                 Ok(browser) => {
@@ -4168,6 +4366,45 @@ fn run_initialize_params(harness: HarnessId, access: AccessMode) -> Value {
     params
 }
 
+fn antigravity_supports_system_prompt_append(init: &Value, harness: HarnessId) -> bool {
+    harness == HarnessId::Antigravity
+        && init
+            .pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append")
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+fn with_antigravity_system_prompt(
+    init: &Value,
+    harness: HarnessId,
+    system_instructions: Option<&str>,
+    mut params: Value,
+) -> Value {
+    if !antigravity_supports_system_prompt_append(init, harness) {
+        return params;
+    }
+    let Some(append) = system_instructions.map(str::trim).filter(|s| !s.is_empty()) else {
+        return params;
+    };
+    let meta = params
+        .as_object_mut()
+        .and_then(|obj| {
+            obj.entry("_meta")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+        });
+    if let Some(meta) = meta {
+        let agy = meta
+            .entry("antigravity")
+            .or_insert_with(|| json!({}))
+            .as_object_mut();
+        if let Some(agy) = agy {
+            agy.insert("systemPrompt".into(), json!({ "append": append }));
+        }
+    }
+    params
+}
+
 fn with_permission_meta(harness: HarnessId, access: AccessMode, mut params: Value) -> Value {
     let meta = match (harness, access) {
         (HarnessId::Grok, AccessMode::Auto) => json!({ "autoMode": true }),
@@ -4429,6 +4666,7 @@ const NO_PROMPT_MODES: [&str; 7] = [
 const ASKING_MODES: [&str; 1] = ["default"];
 
 fn config_option_sets(
+    harness: HarnessId,
     session_response: &Value,
     model: Option<&str>,
     efforts: &[&'static str],
@@ -4469,6 +4707,15 @@ fn config_option_sets(
                 .filter(|c| available.contains(c))
                 .or_else(|| NO_PROMPT_MODES.into_iter().find(|v| available.contains(v)))
                 .map(|v| Value::String(v.to_owned())),
+            ("select", Some("mode"))
+                if access == AccessMode::Auto && harness == HarnessId::Antigravity =>
+            {
+                ["auto"]
+                    .into_iter()
+                    .chain(ASKING_MODES)
+                    .find(|v| available.contains(v))
+                    .map(|v| Value::String(v.to_owned()))
+            }
             ("select", Some("mode")) => ASKING_MODES
                 .into_iter()
                 .find(|v| available.contains(v))
@@ -5102,17 +5349,22 @@ async fn open_session(
     turn_control: &TurnControl,
     event_tx: &mpsc::Sender<Result<AgentEvent, HarnessError>>,
 ) -> Result<(String, Value, Option<String>), HarnessError> {
-    let params = with_permission_meta(
+    let params = with_antigravity_system_prompt(
+        init,
         harness,
-        access,
-        json!({
-            "cwd": request.cwd,
-            "mcpServers": acp_session_mcp_servers(
-                request.mcp.as_ref(),
-                &request.extra_mcp,
-                takes_http_mcp(init),
-            ),
-        }),
+        request.system_instructions.as_deref(),
+        with_permission_meta(
+            harness,
+            access,
+            json!({
+                "cwd": request.cwd,
+                "mcpServers": acp_session_mcp_servers(
+                    request.mcp.as_ref(),
+                    &request.extra_mcp,
+                    takes_http_mcp(init),
+                ),
+            }),
+        ),
     );
     let mut fallback: Option<(String, HarnessError)> = None;
     if let Some(resume) = &request.resume {
@@ -5849,6 +6101,7 @@ async fn select_session_config(
     let efforts = (rules.effort_values)(request.reasoning, request.model.as_deref());
     let mut options_snapshot = session_response;
     let mut sets = config_option_sets(
+        rules.harness,
         &options_snapshot,
         requested_model.as_deref(),
         &efforts,
@@ -5934,6 +6187,7 @@ async fn select_session_config(
             break;
         }
         sets = config_option_sets(
+            rules.harness,
             &options_snapshot,
             requested_model.as_deref(),
             &efforts,
@@ -6010,6 +6264,7 @@ async fn run_session(session: Session) {
         let init_commands = scan_available_commands(&init);
         let inline_images =
             init["agentCapabilities"]["promptCapabilities"]["image"].as_bool() == Some(true);
+        let native_system_prompt = antigravity_supports_system_prompt_append(&init, harness);
 
         let mut authenticated = false;
         let (session_id, session_response, recovered_prompt) = loop {
@@ -6062,10 +6317,11 @@ async fn run_session(session: Session) {
             devin_selection.clone(),
         )
         .await?;
-        Ok::<(String, bool, bool, Vec<SlashCommand>, Value, Option<String>), HarnessError>((
+        Ok::<(String, bool, bool, bool, Vec<SlashCommand>, Value, Option<String>), HarnessError>((
             session_id,
             steer_ext,
             inline_images,
+            native_system_prompt,
             init_commands,
             session_options,
             recovered_prompt,
@@ -6126,6 +6382,7 @@ async fn run_session(session: Session) {
         session_id,
         steer_ext,
         inline_images,
+        native_system_prompt,
         init_commands,
         mut session_options,
         recovered_prompt,
@@ -6234,7 +6491,9 @@ async fn run_session(session: Session) {
         .map(ccpa_thoughts::ThoughtsProxy::subscribe_activity);
     let mut prompt_instructions = crate::PromptInstructions::new(
         harness,
-        request.system_instructions.as_deref(),
+        (!native_system_prompt)
+            .then_some(request.system_instructions.as_deref())
+            .flatten(),
         request.resume.as_deref(),
         recovered_prompt.is_some(),
     );
@@ -8410,7 +8669,7 @@ mod tests {
         std::fs::write(&file, r#"{"refresh_token":"grt","client_id":"c"}"#).unwrap();
         assert!(antigravity_reads_token_file(home.path()));
 
-        ensure_antigravity_oauth_token(home.path());
+        ensure_antigravity_oauth_token(home.path()).unwrap();
         let migrated: Value = serde_json::from_slice(
             &std::fs::read(antigravity_oauth_token_file(home.path())).unwrap(),
         )
@@ -8421,6 +8680,226 @@ mod tests {
 
         std::fs::remove_file(&file).unwrap();
         assert!(antigravity_reads_token_file(home.path()));
+
+        // Cloud Runner writes access-token-only files without a refresh_token (no expiry or future expiry).
+        std::fs::write(
+            antigravity_oauth_token_file(home.path()),
+            r#"{"token":{"access_token":"ya29.cloud","refresh_token":""},"auth_method":"consumer"}"#,
+        )
+        .unwrap();
+        assert!(antigravity_reads_token_file(home.path()));
+        std::fs::write(
+            antigravity_oauth_token_file(home.path()),
+            r#"{"token":{"access_token":"ya29.cloud","refresh_token":"","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer"}"#,
+        )
+        .unwrap();
+        assert!(antigravity_reads_token_file(home.path()));
+
+        // Explicitly elapsed access-only credentials must NOT force file storage / block Keychain,
+        // and migration must overwrite them when a valid legacy refresh_token exists.
+        std::fs::write(
+            antigravity_oauth_token_file(home.path()),
+            r#"{"token":{"access_token":"ya29.stale","refresh_token":"","expiry":"2020-01-01T00:00:00Z"},"auth_method":"consumer"}"#,
+        )
+        .unwrap();
+        assert!(!antigravity_reads_unified_token_file(home.path()));
+        assert!(!antigravity_reads_token_file(home.path()));
+
+        // Legacy access-only file with explicitly elapsed expiry is also unusable.
+        std::fs::write(
+            &file,
+            r#"{"token":"ya29.legacy-stale","refresh_token":"","expiry":"2020-01-01T00:00:00"}"#,
+        )
+        .unwrap();
+        assert!(!antigravity_reads_legacy_token_file(home.path()));
+        assert!(!antigravity_reads_token_file(home.path()));
+
+        // Migration replaces an elapsed access-only unified file when a valid legacy refresh_token exists.
+        std::fs::write(&file, r#"{"refresh_token":"grt-migrated","client_id":"c"}"#).unwrap();
+        ensure_antigravity_oauth_token(home.path()).unwrap();
+        let replaced: Value = serde_json::from_slice(
+            &std::fs::read(antigravity_oauth_token_file(home.path())).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(replaced["token"]["refresh_token"], "grt-migrated");
+        assert!(antigravity_reads_unified_token_file(home.path()));
+        std::fs::remove_file(&file).unwrap();
+
+        // Empty, corrupt, or expired-sentinel-only files must NOT force file storage / block Keychain.
+        std::fs::write(
+            antigravity_oauth_token_file(home.path()),
+            r#"{"token":{"access_token":"expired","refresh_token":""},"auth_method":"consumer"}"#,
+        )
+        .unwrap();
+        assert!(!antigravity_reads_token_file(home.path()));
+        std::fs::write(antigravity_oauth_token_file(home.path()), "not json").unwrap();
+        assert!(!antigravity_reads_token_file(home.path()));
+    }
+
+    #[test]
+    fn with_antigravity_token_lock_creates_lock_dir_and_propagates_lock_errors() {
+        // 1. Fresh home without `antigravity-acp` still creates and acquires `.token.lock`.
+        let fresh_home = tempfile::tempdir().unwrap();
+        let lock_path = fresh_home.path().join("antigravity-acp").join(".token.lock");
+        assert!(!lock_path.parent().unwrap().exists());
+        let ran = with_antigravity_token_lock(fresh_home.path(), || {
+            assert!(lock_path.is_file(), ".token.lock must exist while locked");
+            let probe = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            assert!(
+                matches!(
+                    probe.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ),
+                "OS file lock must be held even when antigravity-acp did not exist beforehand"
+            );
+            true
+        })
+        .expect("fresh home lock succeeds");
+        assert!(ran);
+
+        // 2. When `.token.lock` cannot be opened (e.g. it is a directory), the lock returns Err
+        //    and never executes the closure or mutates token files.
+        let blocked_home = tempfile::tempdir().unwrap();
+        let acp_dir = blocked_home.path().join("antigravity-acp");
+        std::fs::create_dir_all(acp_dir.join(".token.lock")).unwrap();
+        std::fs::write(
+            antigravity_token_file(blocked_home.path()),
+            r#"{"refresh_token":"1//should-not-migrate","client_id":"c"}"#,
+        )
+        .unwrap();
+        let mut closure_ran = false;
+        let err = with_antigravity_token_lock(blocked_home.path(), || {
+            closure_ran = true;
+        })
+        .expect_err("unopenable .token.lock must fail");
+        assert!(!closure_ran, "closure must not run without the lock ({err})");
+        assert!(
+            ensure_antigravity_oauth_token(blocked_home.path()).is_err(),
+            "migration must propagate lock error"
+        );
+        assert!(
+            !antigravity_oauth_token_file(blocked_home.path()).exists(),
+            "token file must not be created when lock acquisition fails"
+        );
+
+        // 3. When `antigravity-acp` is a regular file, create_dir_all fails and closure never runs.
+        let file_collision_home = tempfile::tempdir().unwrap();
+        std::fs::write(file_collision_home.path().join("antigravity-acp"), "blocker").unwrap();
+        let mut collision_ran = false;
+        assert!(
+            with_antigravity_token_lock(file_collision_home.path(), || {
+                collision_ran = true;
+            })
+            .is_err()
+        );
+        assert!(!collision_ran);
+    }
+
+    #[test]
+    fn antigravity_archive_pins_1_5_24_and_retains_1_5_15_legacy_pin() {
+        if let Some(pin) = antigravity_archive() {
+            assert_eq!(pin.version, "1.5.24");
+            assert!(is_sha512_hex(pin.sha512), "invalid sha512: {}", pin.sha512);
+            assert!(is_google_release_url(pin.url), "invalid url: {}", pin.url);
+        }
+        if let Some(legacy) = antigravity_legacy_1_5_15_archive() {
+            assert_eq!(legacy.version, "1.5.15");
+            assert!(is_sha512_hex(legacy.sha512));
+        }
+    }
+
+    #[test]
+    fn antigravity_1_5_24_auto_mode_and_native_system_prompt_helpers() {
+        let session = json!({
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "default",
+                "options": [
+                    {"value": "default"},
+                    {"value": "accept-edits"},
+                    {"value": "auto"},
+                    {"value": "plan"}
+                ]
+            }]
+        });
+        assert_eq!(
+            config_option_sets(
+                HarnessId::Antigravity,
+                &session,
+                None,
+                &[],
+                &serde_json::Map::new(),
+                AccessMode::Auto
+            ),
+            vec![("mode".into(), json!({ "value": "auto" }))]
+        );
+        assert_eq!(
+            config_option_sets(
+                HarnessId::Antigravity,
+                &session,
+                None,
+                &[],
+                &serde_json::Map::new(),
+                AccessMode::Supervised
+            ),
+            vec![]
+        );
+        let grok_session = json!({
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "auto",
+                "options": [{"value": "default"}, {"value": "auto"}]
+            }]
+        });
+        assert_eq!(
+            config_option_sets(
+                HarnessId::Grok,
+                &grok_session,
+                None,
+                &[],
+                &serde_json::Map::new(),
+                AccessMode::Auto
+            ),
+            vec![("mode".into(), json!({ "value": "default" }))]
+        );
+
+        let init_with_append = json!({
+            "agentCapabilities": {
+                "_meta": {
+                    "antigravity": {
+                        "systemPrompt": { "append": true }
+                    }
+                }
+            }
+        });
+        let base = json!({ "cwd": "/tmp", "mcpServers": [] });
+        let enriched = with_antigravity_system_prompt(
+            &init_with_append,
+            HarnessId::Antigravity,
+            Some("use zeron cli"),
+            base.clone(),
+        );
+        assert_eq!(
+            enriched.pointer("/_meta/antigravity/systemPrompt/append"),
+            Some(&json!("use zeron cli"))
+        );
+        assert_eq!(
+            with_antigravity_system_prompt(
+                &json!({ "agentCapabilities": {} }),
+                HarnessId::Antigravity,
+                Some("use zeron cli"),
+                base.clone(),
+            ),
+            base
+        );
     }
 
     #[test]
@@ -9175,6 +9654,7 @@ mod tests {
         let full = AccessMode::FullAccess;
         assert_eq!(
             config_option_sets(
+                HarnessId::ClaudeCode,
                 &response,
                 Some("claude-opus-5"),
                 &["medium"],
@@ -9187,14 +9667,28 @@ mod tests {
             ]
         );
         assert_eq!(
-            config_option_sets(&response, None, &["xhigh", "max"], &no_opts, full),
+            config_option_sets(
+                HarnessId::ClaudeCode,
+                &response,
+                None,
+                &["xhigh", "max"],
+                &no_opts,
+                full
+            ),
             vec![("effort".to_owned(), json!({ "value": "max" }))]
         );
         let mut opts = serde_json::Map::new();
         opts.insert("contextWindow".into(), json!("1m"));
         opts.insert("fastMode".into(), json!("on"));
         assert_eq!(
-            config_option_sets(&response, Some("claude-opus-5"), &["high"], &opts, full),
+            config_option_sets(
+                HarnessId::ClaudeCode,
+                &response,
+                Some("claude-opus-5"),
+                &["high"],
+                &opts,
+                full
+            ),
             vec![
                 ("model".to_owned(), json!({ "value": "claude-opus-5[1m]" })),
                 (
@@ -9205,6 +9699,7 @@ mod tests {
         );
         assert_eq!(
             config_option_sets(
+                HarnessId::ClaudeCode,
                 &response,
                 Some("claude-sonnet-5"),
                 &["high"],
@@ -9214,11 +9709,19 @@ mod tests {
             Vec::new()
         );
         assert_eq!(
-            config_option_sets(&response, Some("gpt-5.6-sol"), &[], &no_opts, full),
+            config_option_sets(
+                HarnessId::ClaudeCode,
+                &response,
+                Some("gpt-5.6-sol"),
+                &[],
+                &no_opts,
+                full
+            ),
             Vec::new()
         );
         assert_eq!(
             config_option_sets(
+                HarnessId::ClaudeCode,
                 &json!({"sessionId": "s"}),
                 Some("x"),
                 &["high"],
@@ -9616,7 +10119,7 @@ mod tests {
         let no_opts = serde_json::Map::new();
         let full = AccessMode::FullAccess;
         assert_eq!(
-            config_option_sets(&codex, None, &[], &no_opts, full),
+            config_option_sets(HarnessId::Codex, &codex, None, &[], &no_opts, full),
             vec![("mode".to_owned(), json!({ "value": "agent-full-access" }))]
         );
     }
@@ -9641,8 +10144,16 @@ mod tests {
         };
         let mut opts = serde_json::Map::new();
         opts.insert("mode".into(), json!("yolo"));
-        let sets =
-            |current, access| config_option_sets(&antigravity(current), None, &[], &opts, access);
+        let sets = |current, access| {
+            config_option_sets(
+                HarnessId::Antigravity,
+                &antigravity(current),
+                None,
+                &[],
+                &opts,
+                access,
+            )
+        };
         let mode = |value: &str| vec![("mode".to_owned(), json!({ "value": value }))];
         assert_eq!(sets("default", AccessMode::FullAccess), mode("yolo"));
         for access in [AccessMode::Supervised, AccessMode::AutoAcceptEdits] {

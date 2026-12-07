@@ -1003,9 +1003,18 @@ impl CredentialBroker {
                                 proxy_url.clone(),
                             );
                         }
-                        request.env.entry("SSH_CONNECTION".into()).or_insert_with(|| {
-                            zeron_harness::acp::ANTIGRAVITY_SSH_FILE_STORAGE_VALUE.into()
-                        });
+                        let ssh = request
+                            .env
+                            .entry("SSH_CONNECTION".into())
+                            .or_insert_with(|| {
+                                zeron_harness::acp::ANTIGRAVITY_SSH_FILE_STORAGE_VALUE.into()
+                            });
+                        if ssh.as_str() == zeron_harness::acp::ANTIGRAVITY_SSH_FILE_STORAGE_VALUE {
+                            request.env.insert(
+                                zeron_harness::acp::ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV.into(),
+                                "1".into(),
+                            );
+                        }
                         antigravity_proxy_url.is_some()
                     } else {
                         false

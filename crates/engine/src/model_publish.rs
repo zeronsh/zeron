@@ -105,6 +105,7 @@ pub fn credential_env(
         names.insert("AGY_ACP_CCPA_BASE_URL");
         names.insert("CLOUD_CODE_URL");
         names.insert("SSH_CONNECTION");
+        names.insert(zeron_harness::acp::ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV);
     }
     env.iter()
         .filter(|(key, _)| names.contains(key.as_str()))
