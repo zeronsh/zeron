@@ -224,6 +224,10 @@ function M.load_catalog()
 	ui.invoke("chat.catalog")
 end
 
+function M.refresh_models(force: boolean?): any
+	return ui.call("chat.refresh_models", { force = force == true })
+end
+
 function M.respond_child(chat: string, request: string, decision: string, option: string?): any
 	return ui.call("chat.respond_child", { chat = chat, request = request, decision = decision, option = option })
 end

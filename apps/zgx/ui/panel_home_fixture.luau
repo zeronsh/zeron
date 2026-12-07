@@ -104,6 +104,9 @@ stub_sessions.fork = function(source: string, _parent: string?, id: string?): an
 	return settled(true, id)
 end
 local stub_store = store :: any
+stub_store.refresh_models = function(): any
+	return { after = function() end }
+end
 stub_store.send = function(req: any): any
 	note(`send:{req.session}:{req.text}`)
 	return settled(true, nil)
