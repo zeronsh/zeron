@@ -1897,7 +1897,7 @@ impl Chats {
     /// Where a send's files go: the chat row's host, or for a chat made a
     /// moment ago whose row isn't listed yet, the host the engine named.
     fn send_target(&self, id: &str, chat: &Json) -> Option<String> {
-        if chat["deviceId"].is_string() {
+        if chat["deviceId"].as_str().is_some_and(|d| !d.is_empty()) {
             return self.target(chat);
         }
         let made = self.made_hosts.borrow().get(id).cloned()?;
@@ -7021,8 +7021,10 @@ mod tests {
         chats.chats.borrow_mut().remove("c");
         chats.forget_listed_hosts(&before);
         assert_eq!(chats.send_target("c", &Json::Null).as_deref(), Some("cloud-abc"), "frames before the chat keep it");
-        chats.forget_listed_hosts(&json!([{ "id": "c", "deviceId": "" }]));
+        let hostless = json!({ "id": "c", "deviceId": "" });
+        chats.forget_listed_hosts(&json!([hostless.clone()]));
         assert!(chats.made_hosts.borrow().contains_key("c"), "a listed row with no host doesn't count");
+        assert_eq!(chats.send_target("c", &hostless).as_deref(), Some("cloud-abc"), "nor does it override the made host");
         chats.forget_listed_hosts(&json!([{ "id": "c", "deviceId": "cloud-abc" }]));
         assert!(chats.made_hosts.borrow().is_empty(), "the listed host takes over");
     }
