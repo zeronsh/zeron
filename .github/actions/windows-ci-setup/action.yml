@@ -10,6 +10,9 @@ inputs:
       Whether this job saves the shared Windows Rust cache when it runs on main.
       Give it to exactly one job. Pull requests never save.
     default: 'false'
+  sccache-write-token:
+    description: Optional Bearer token (CI_CACHE_WRITE_TOKEN) to enable R2 sccache writes on trusted branches.
+    default: ''
 
 runs:
   using: composite
@@ -22,13 +25,9 @@ runs:
     - name: Rust toolchain
       shell: pwsh
       run: rustup show active-toolchain || rustup toolchain install
-    - name: Locate Windows SDK shader compiler
-      shell: pwsh
-      run: |
-        $fxc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" |
-          Sort-Object FullName -Descending | Select-Object -First 1
-        if (-not $fxc) { throw 'Windows SDK fxc.exe is required for GPUI release shaders' }
-        "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+    - uses: ./.github/actions/setup-sccache
+      with:
+        write-token: ${{ inputs.sccache-write-token }}
     - name: Cheaper release profile for CI builds
       shell: pwsh
       run: |
