@@ -17,7 +17,7 @@ import {
   SelectValue,
 } from "@ui-sdk/solid/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/solid/tooltip";
-import { createMemo, For, Show } from "solid-js";
+import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { Histogram } from "../components/Histogram";
 import { IssueInspector } from "../components/IssueInspector";
 import { IssueList } from "../components/IssueList";
@@ -163,6 +163,20 @@ function FacetSelect(props: FacetSelectProps) {
 }
 
 export function ErrorsPage(props: ErrorsPageProps) {
+  const [isMobile, setIsMobile] = createSignal(
+    typeof window !== "undefined" ? window.matchMedia("(max-width: 960px)").matches : false,
+  );
+
+  onSettled(() => {
+    const mq = window.matchMedia("(max-width: 960px)");
+    setIsMobile(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  });
+
+  const mobileInspecting = () => isMobile() && Boolean(props.selectedId);
+
   const severityValues = () => props.facets.severities ?? [];
 
   const severityOptions = createMemo(() =>
@@ -233,7 +247,9 @@ export function ErrorsPage(props: ErrorsPageProps) {
   });
 
   return (
-    <div class="errors-page">
+    <div class={{ "errors-page": true, "mobile-inspecting": mobileInspecting() }}>
+      {/* 52px Page Header (hidden on mobile while inspecting a single issue) */}
+      <Show when={!mobileInspecting()}>
       <header class="page-header">
         <div class="page-header-left">
           <button
@@ -272,7 +288,7 @@ export function ErrorsPage(props: ErrorsPageProps) {
             <SegmentedControlItem value="all">All</SegmentedControlItem>
           </SegmentedControl>
 
-          <span class="header-divider" aria-hidden="true" />
+          <span class="header-divider desktop-only" aria-hidden="true" />
 
           <Tooltip delay={350}>
             <TooltipTrigger
@@ -299,7 +315,7 @@ export function ErrorsPage(props: ErrorsPageProps) {
                 <button
                   {...tProps}
                   type="button"
-                  class="btn btn-icon btn-ghost"
+                  class="btn btn-icon btn-ghost desktop-only"
                   aria-label="Keyboard shortcuts"
                   onClick={() => props.onOpenShortcuts()}
                 >
@@ -314,6 +330,7 @@ export function ErrorsPage(props: ErrorsPageProps) {
         </div>
       </header>
 
+      {/* Open Typographic Overview Band + Borderless Activity Histogram */}
       <section class="overview-band" aria-label="Error summary">
         <div class="metrics-row">
           <button
@@ -384,6 +401,7 @@ export function ErrorsPage(props: ErrorsPageProps) {
         />
       </section>
 
+      {/* Single-Row Search & Facet Filter Bar */}
       <div class="filter-bar">
         <div class="filter-bar-left">
           <div class="inline-search">
@@ -533,7 +551,9 @@ export function ErrorsPage(props: ErrorsPageProps) {
           </Show>
         </div>
       </div>
+      </Show>
 
+      {/* Adaptive Body: Full-Width Ledger <-> Resizable Split Inspector (or single-pane on mobile) */}
       <div class="errors-body">
         <Show
           when={props.selectedId}
@@ -547,7 +567,7 @@ export function ErrorsPage(props: ErrorsPageProps) {
               filters={props.filters}
               hasActiveFilters={hasActiveFilters()}
               selectedId={null}
-              compact={false}
+              compact={isMobile()}
               onSelectIssue={props.onSelectIssue}
               onUpdateFilters={props.onUpdateFilters}
               onResetFilters={props.onResetFilters}
@@ -556,33 +576,15 @@ export function ErrorsPage(props: ErrorsPageProps) {
           }
         >
           {(selId) => (
-            <Resizable autoSaveId="zeron-admin-errors-split-v2">
-              <ResizablePanel id="ledger" defaultSize={40} minSize={28}>
-                <IssueList
-                  issues={props.issues}
-                  total={props.total}
-                  limit={props.limit}
-                  loading={props.loading}
-                  error={props.error}
-                  filters={props.filters}
-                  hasActiveFilters={hasActiveFilters()}
-                  selectedId={selId()}
-                  compact={true}
-                  onSelectIssue={props.onSelectIssue}
-                  onUpdateFilters={props.onUpdateFilters}
-                  onResetFilters={props.onResetFilters}
-                  onNotify={props.onNotify}
-                />
-              </ResizablePanel>
-
-              <ResizableHandle aria-label="Resize issue list and inspector" />
-
-              <ResizablePanel id="inspector" defaultSize={60} minSize={38}>
+            <Show
+              when={!isMobile()}
+              fallback={
                 <IssueInspector
                   detail={props.detail}
                   loading={props.detailLoading}
                   error={props.detailError}
                   selectedId={selId()}
+                  mobileBack={true}
                   onClose={props.onCloseInspector}
                   onUpdateStatus={props.onUpdateStatus}
                   onSaveNotes={props.onSaveNotes}
@@ -590,8 +592,45 @@ export function ErrorsPage(props: ErrorsPageProps) {
                   onFilterByUser={props.onFilterByUser}
                   onNotify={props.onNotify}
                 />
-              </ResizablePanel>
-            </Resizable>
+              }
+            >
+              <Resizable autoSaveId="zeron-admin-errors-split-v2">
+                <ResizablePanel id="ledger" defaultSize={40} minSize={28}>
+                  <IssueList
+                    issues={props.issues}
+                    total={props.total}
+                    limit={props.limit}
+                    loading={props.loading}
+                    error={props.error}
+                    filters={props.filters}
+                    hasActiveFilters={hasActiveFilters()}
+                    selectedId={selId()}
+                    compact={true}
+                    onSelectIssue={props.onSelectIssue}
+                    onUpdateFilters={props.onUpdateFilters}
+                    onResetFilters={props.onResetFilters}
+                    onNotify={props.onNotify}
+                  />
+                </ResizablePanel>
+
+                <ResizableHandle aria-label="Resize issue list and inspector" />
+
+                <ResizablePanel id="inspector" defaultSize={60} minSize={38}>
+                  <IssueInspector
+                    detail={props.detail}
+                    loading={props.detailLoading}
+                    error={props.detailError}
+                    selectedId={selId()}
+                    onClose={props.onCloseInspector}
+                    onUpdateStatus={props.onUpdateStatus}
+                    onSaveNotes={props.onSaveNotes}
+                    onDelete={props.onDeleteIssue}
+                    onFilterByUser={props.onFilterByUser}
+                    onNotify={props.onNotify}
+                  />
+                </ResizablePanel>
+              </Resizable>
+            </Show>
           )}
         </Show>
       </div>
