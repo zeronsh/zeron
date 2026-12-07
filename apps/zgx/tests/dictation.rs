@@ -12,9 +12,9 @@ fn models(installed: &Rc<RefCell<Vec<String>>>) -> Json {
             {"id":ULTRA, "name":"Parakeet Ultra", "size":740363168, "memory":1150000000,
                 "installed":here(ULTRA), "present":here(ULTRA), "marks":["nvidia", "moondream"],
                 "languages":vec![""; 25]},
-            {"id":"cohere-transcribe-q5", "name":"Cohere Transcribe", "size":1796963840u64, "memory":2800000000u64,
-                "installed":here("cohere-transcribe-q5"), "present":here("cohere-transcribe-q5"),
-                "slow":true, "marks":["cohere"], "languages":vec![""; 14]},
+            {"id":"cohere-transcribe-2-q6", "name":"Cohere Transcribe 2", "size":1864739200u64, "memory":2200000000u64,
+                "installed":here("cohere-transcribe-2-q6"), "present":here("cohere-transcribe-2-q6"),
+                "slow":true, "clean":true, "marks":["cohere"], "languages":vec![""; 14]},
         ],
     })
 }

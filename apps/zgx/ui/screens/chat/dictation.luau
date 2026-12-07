@@ -85,6 +85,13 @@ ui.effect(function()
 end)
 
 ui.effect(function()
+	local on = prefs.dictation_clean:get()
+	pcall(function()
+		ui.call("dictation.call", { op = "clean", on = on }):after(function() end, function() end)
+	end)
+end)
+
+ui.effect(function()
 	local model = prefs.dictation_model:get()
 	pcall(function()
 		ui.call("dictation.call", { op = "use", model = model }):after(function() end, function() end)

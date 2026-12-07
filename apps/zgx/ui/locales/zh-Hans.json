@@ -2403,6 +2403,10 @@
         "label": "快捷键",
         "description": "按住说话,松开转写。"
       },
+      "clean": {
+        "label": "省略口头停顿",
+        "description": "从听写内容中去掉“嗯”等语气词、重复的词和说错重来的部分。"
+      },
       "keep": {
         "label": "保持模型就绪",
         "description": "就绪时，{name} 占用 {memory} 内存。释放后，会在你开始说话时重新加载。",

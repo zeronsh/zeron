@@ -223,8 +223,17 @@ local keep_choices = {
 	{ value = 3600, key = "settings.voice.keep.h1" },
 	{ value = -1, key = "settings.voice.keep.always" },
 }
+local cleans = ui.computed(function(): boolean
+	local m = chosen()
+	return m ~= nil and m.installed and m.clean == true
+end)
 local function keep_row(): Node
 	return ui.show(installed, ds.Settings.Group {
+		ui.show(cleans, ds.Settings.Row {
+			label = ui.t("settings.voice.clean.label"),
+			description = ui.t("settings.voice.clean.description"),
+			control = ds.Switch { value = prefs.dictation_clean, label = ui.t("settings.voice.clean.label") },
+		}),
 		ds.Settings.Row {
 			label = ui.t("settings.voice.keep.label"),
 			description = function(): string
