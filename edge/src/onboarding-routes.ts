@@ -1,7 +1,7 @@
 import type { Verified } from "./auth";
 import type { Env } from "./env";
 import { json, jsonError, readJsonBody } from "./http";
-import { userDirectoryStub } from "./user-directory";
+import { callUserDirectory } from "./user-directory";
 
 export const PAGE_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const MAX_PAGES_PER_REQUEST = 50;
@@ -16,9 +16,10 @@ export const handleOnboardingRoute = async (
   url: URL
 ): Promise<Response | undefined> => {
   if (url.pathname !== "/onboarding") return undefined;
-  const directory = userDirectoryStub(env);
-  if (!directory) return jsonError(503, "unavailable", "The user directory isn't set up on this server.");
-  if (request.method === "GET") return json({ done: await directory.onboarding(auth.userId) });
+  if (!env.USER_DIRECTORY) return jsonError(503, "unavailable", "The user directory isn't set up on this server.");
+  if (request.method === "GET") {
+    return json({ done: await callUserDirectory(env, (d) => d.onboarding(auth.userId), { safeToRetry: true }) });
+  }
   if (request.method !== "POST") return jsonError(405, "method_not_allowed", "GET or POST only.");
   const done = ((await readJsonBody(request, MAX_BODY)) as { done?: unknown } | undefined)?.done;
   if (
@@ -28,6 +29,8 @@ export const handleOnboardingRoute = async (
   ) {
     return invalid();
   }
-  const recorded = await directory.markOnboarding(auth.userId, done as string[]);
+  const recorded = await callUserDirectory(env, (d) => d.markOnboarding(auth.userId, done as string[]), {
+    safeToRetry: false
+  });
   return recorded ? json({ done: recorded }) : invalid();
 };

@@ -121,6 +121,7 @@ local EMPTY_H = 128
 local function text(label: string | Message | () -> string, tone: string?): Node
 	return FadeText {
 		label,
+		literal = if type(label) == "string" then true else nil,
 		text_size = "$font.size.md",
 		color = tone or "$text.primary",
 		grow = 1,
@@ -150,7 +151,7 @@ local function tile(item: Item): Node
 	if item.mark then
 		return ui.div { w = 18, h = 18, shrink = 0, items = "center", justify = "center", Mark { name = item.mark, size = 14, bare = true } }
 	end
-	local label = item.label
+	local label = item.label or ""
 	return ui.div {
 		w = 18,
 		h = 18,
@@ -241,14 +242,17 @@ end
 return ui.component(function(props: Props): Node
 	local function items(): { Item }
 		local given: any = props.items
+		local out: any
 		if type(given) == "function" then
 			local call: () -> { Item } = given
-			return call()
+			out = call()
 		elseif type(given) == "userdata" then
 			local state: State<{ Item }> = given
-			return state:get()
+			out = state:get()
+		else
+			out = given
 		end
-		return given
+		return if type(out) == "table" then out else {}
 	end
 	local open = ui.use_state(false)
 	local query = ui.use_state("")
@@ -265,8 +269,8 @@ return ui.component(function(props: Props): Node
 		end
 		local v = value:get()
 		for _, item in items() do
-			if item.value == v then
-				return item.label
+			if type(item) == "table" and item.value == v then
+				return item.label or ""
 			end
 		end
 		return control.text(props.placeholder) or locale.s("ds.dropdown.placeholder")
@@ -285,7 +289,7 @@ return ui.component(function(props: Props): Node
 		return false
 	end
 	local function by_name(item: Item, q: string): boolean
-		return q == "" or string.find(string.lower(item.label), q, 1, true) ~= nil
+		return q == "" or string.find(string.lower(item.label or ""), q, 1, true) ~= nil
 	end
 	local function found(item: Item, q: string): boolean
 		if by_name(item, q) then
@@ -298,7 +302,7 @@ return ui.component(function(props: Props): Node
 		if word_start(hint, q) then
 			return true
 		end
-		local label = string.lower(item.label)
+		local label = string.lower(item.label or "")
 		local together = label .. " " .. string.lower(hint)
 		local from, to = string.find(together, q, 1, true)
 		while from do
@@ -309,8 +313,8 @@ return ui.component(function(props: Props): Node
 		end
 		return false
 	end
-	local function hint_shown(now: Item): boolean
-		return now.hint ~= nil and (not now.hint_when_found or not by_name(now, string.lower(query:get())))
+	local function hint_shown(now: Item?): boolean
+		return type(now) == "table" and now.hint ~= nil and (not now.hint_when_found or not by_name(now, string.lower(query:get())))
 	end
 	local NAMED_FADE = 24
 	local function named(item: Item, lit: () -> boolean): Node
@@ -371,7 +375,8 @@ return ui.component(function(props: Props): Node
 					el = node
 				end,
 				ui.text {
-					item.label,
+					item.label or "",
+					literal = true,
 					shrink = 0,
 					text_size = "$font.size.md",
 					color = "$text.primary",
@@ -379,7 +384,8 @@ return ui.component(function(props: Props): Node
 				ui.show(function(): boolean
 					return hint_shown(item)
 				end, ui.text {
-					item.hint :: string,
+					item.hint or "",
+					literal = true,
 					shrink = 0,
 					text_size = "$font.size.md",
 					color = "$text.tertiary",
@@ -387,13 +393,27 @@ return ui.component(function(props: Props): Node
 			},
 		}
 	end
+	local function key_of(item: Item?): string
+		if type(item) ~= "table" then
+			return ""
+		end
+		local v = if item.value ~= nil then tostring(item.value) else ""
+		return if item.hint
+			then `{v}\0{item.hint}\0{if item.hint_when_found then "found" else "always"}`
+			else v
+	end
 	local shown = ui.computed(function(): { Item }
 		local q = string.lower(query:get())
 		local out: { Item } = {}
+		local seen: { [string]: boolean } = {}
 		local keep = props.filter
 		for _, item in items() do
-			if (keep == nil or keep(item)) and found(item, q) then
-				table.insert(out, item)
+			if type(item) == "table" and (keep == nil or keep(item)) and found(item, q) then
+				local k = key_of(item)
+				if not seen[k] then
+					seen[k] = true
+					table.insert(out, item)
+				end
 			end
 		end
 		return out
@@ -409,11 +429,6 @@ return ui.component(function(props: Props): Node
 			end
 		end
 		return nil
-	end
-	local function key_of(item: Item): string
-		return if item.hint
-			then `{item.value}\0{item.hint}\0{if item.hint_when_found then "found" else "always"}`
-			else item.value
 	end
 	local tall_h: { [string]: number } = {}
 	local remeasured = ui.use_state(0)
@@ -524,7 +539,7 @@ return ui.component(function(props: Props): Node
 	local function settle(list: { Item })
 		local chosen_at = if query:peek() == "" then index_of(value:peek()) else nil
 		offset:set(0)
-		if chosen_at then
+		if chosen_at and list[chosen_at] then
 			hi:set(list[chosen_at].value)
 			reveal(chosen_at)
 		else
@@ -631,7 +646,7 @@ return ui.component(function(props: Props): Node
 	local function chosen_mark(): Mark.Name?
 		local v = value:get()
 		for _, item in items() do
-			if item.value == v then
+			if type(item) == "table" and item.value == v then
 				return if item.svg then nil else item.mark
 			end
 		end
@@ -640,8 +655,8 @@ return ui.component(function(props: Props): Node
 	local function chosen_svg(): string
 		local v = value:get()
 		for _, item in items() do
-			if item.value == v then
-				return if item.svg then `{item.svg_seed or item.label}\0{item.svg}` else ""
+			if type(item) == "table" and item.value == v then
+				return if item.svg then `{item.svg_seed or item.label or ""}\0{item.svg}` else ""
 			end
 		end
 		return ""
@@ -678,7 +693,7 @@ return ui.component(function(props: Props): Node
 		local function chosen_icon(): Icon.Name?
 			local v = value:get()
 			for _, item in items() do
-				if item.value == v then
+				if type(item) == "table" and item.value == v then
 					return item.icon
 				end
 			end
@@ -686,7 +701,7 @@ return ui.component(function(props: Props): Node
 		end
 		local any_icon = false
 		for _, item in items() do
-			any_icon = any_icon or item.icon ~= nil
+			any_icon = any_icon or (type(item) == "table" and item.icon ~= nil)
 		end
 		if any_icon then
 			local function glyph(): Node
@@ -1071,12 +1086,16 @@ return ui.component(function(props: Props): Node
 					end
 					return ui.show(expanded, node)
 				end
-				local function item_row(item: Item, measure: boolean): Node
+				local function item_row(item: Item?, measure: boolean): Node
+					if type(item) ~= "table" then
+						return ui.div {}
+					end
+					local item_label = item.label or ""
 					local r = row({
 						role = "option",
 						label = if item.hint
 							then function(): string
-								return if hint_shown(item) then `{item.label} {item.hint}` else item.label
+								return if hint_shown(item) then `{item_label} {item.hint}` else item_label
 							end
 							else nil,
 						selected = function(): boolean
@@ -1128,7 +1147,7 @@ return ui.component(function(props: Props): Node
 								gap = "$zeron.space.hair",
 								if item.private
 									then PrivateText {
-										item.label,
+										item_label,
 										reveal = false,
 										truncate = true,
 										text_size = "$font.size.md",
@@ -1137,7 +1156,8 @@ return ui.component(function(props: Props): Node
 										color = "$text.primary",
 									}
 									else ui.text {
-										item.label,
+										item_label,
+										literal = true,
 										text_size = "$font.size.md",
 										line_height = "$font.line.md",
 										weight = "$font.weight.medium",
@@ -1145,6 +1165,7 @@ return ui.component(function(props: Props): Node
 									},
 								ui.text {
 									item.description,
+									literal = true,
 									text_size = "$font.size.sm",
 									line_height = "$font.line.sm",
 									color = "$text.tertiary",
@@ -1154,10 +1175,11 @@ return ui.component(function(props: Props): Node
 							elseif item.hint then named(item, function(): boolean
 								return hi:get() == item.value
 							end)
-							else text(item.label),
+							else text(item_label),
 						if item.tag
 							then ui.text {
 								item.tag,
+								literal = true,
 								self = "center",
 								shrink = 0,
 								text_size = "$font.size.xs",
@@ -1196,7 +1218,10 @@ return ui.component(function(props: Props): Node
 				local function said(): Empty
 					local q = query:get()
 					if props.empty then
-						return props.empty(q)
+						local custom = props.empty(q)
+						if type(custom) == "table" then
+							return custom
+						end
 					end
 					return {
 						title = locale.s("ds.dropdown.no_matches"),
@@ -1244,7 +1269,8 @@ return ui.component(function(props: Props): Node
 							},
 							ui.text {
 								function(): string
-									return string.upper(control.text(said().title) or "")
+									local s = said()
+									return string.upper(control.text(if s then s.title else nil) or "")
 								end,
 								font = "$font.mono",
 								text_size = "$font.size.xs",
@@ -1252,10 +1278,12 @@ return ui.component(function(props: Props): Node
 								color = "$text.secondary",
 							},
 							ui.show(function(): boolean
-								return said().hint ~= nil
+								local s = said()
+								return s ~= nil and s.hint ~= nil
 							end, Text {
 								function(): string
-									return control.text(said().hint) or ""
+									local s = said()
+									return control.text(if s then s.hint else nil) or ""
 								end,
 								style = "caption",
 								tone = "tertiary",
@@ -1310,7 +1338,10 @@ return ui.component(function(props: Props): Node
 							on_resize = function()
 								back_on_chosen()
 							end,
-							row = function(item: Item): Node
+							row = function(item: Item?): Node
+								if type(item) ~= "table" then
+									return ui.div {}
+								end
 								return ui.column {
 									w_full = true,
 									py = ui.raw(gap() / 2, "half the list's gap, either side of a row"),

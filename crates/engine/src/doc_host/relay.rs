@@ -178,6 +178,14 @@ impl ChatRelayState {
         self.hosting.load(Ordering::Acquire) && !self.relaying()
     }
 
+    pub(crate) fn is_hosting(&self) -> bool {
+        self.hosting.load(Ordering::Acquire)
+    }
+
+    pub(super) fn mark_caught_up(&self) {
+        self.caught_up.store(true, Ordering::Release);
+    }
+
     pub(super) fn publish_local(&self, batch_id: &str, bytes: &[u8]) -> bool {
         self.commits.fetch_add(1, Ordering::Relaxed);
         let relaying = self.relaying();
@@ -187,6 +195,13 @@ impl ChatRelayState {
         }
         self.stirred.notify_one();
         relaying
+    }
+
+    pub(super) fn publish_oversized_local(&self, bytes: &[u8]) {
+        self.commits.fetch_add(1, Ordering::Relaxed);
+        let relaying = self.relaying();
+        self.relay.local_update(bytes.to_vec(), relaying);
+        self.stirred.notify_one();
     }
 
     fn settled(&self) -> bool {
@@ -339,7 +354,10 @@ impl DocHost {
                         adopt_owed |= state.relaying() != was_relaying;
                         if state.relaying()
                             && std::mem::take(&mut adopt_owed)
-                            && let Ok(pending) = host.inner.store.pending_chat_updates(&handle.chat_id)
+                            && let Ok(pending) = host
+                                .inner
+                                .store
+                                .pending_non_rejected_chat_updates(&handle.chat_id)
                             && !pending.is_empty()
                         {
                             let adopted = state.adopt_unrelayed(pending);
@@ -349,7 +367,11 @@ impl DocHost {
                         }
                         let saved = handle.persistence.as_ref().is_some_and(|p| p.is_clean());
                         let retired = state.retirable(saved);
-                        if let Err(err) = host.inner.store.acknowledge_chat_updates(&handle.chat_id, &retired) {
+                        if let Err(err) = host
+                            .inner
+                            .store
+                            .retire_non_rejected_chat_updates(&handle.chat_id, &retired)
+                        {
                             tracing::warn!(%err, "chat relay: outbox retirement failed");
                         }
                         if let Some(through) = state.retirable_journal(saved)
@@ -1321,5 +1343,1057 @@ mod tests {
         state.relaying.store(true, Ordering::Release);
         *lock(&state.heal_version) = None;
         assert_eq!(state.heal_claim(), None);
+    }
+
+    #[tokio::test]
+    async fn relay_adoption_and_retirement_preserve_checkpoint_obligations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = zeron_sync::DocsStore::open(dir.path()).unwrap();
+        store
+            .enqueue_chat_update("chat", "ordinary", b"regular-row")
+            .unwrap();
+        store
+            .enqueue_rejected_chat_update("chat", "obligation", b"indivisible-row")
+            .unwrap();
+
+        let state = state();
+        state.relaying.store(true, Ordering::Release);
+        let pending = store.pending_non_rejected_chat_updates("chat").unwrap();
+        assert_eq!(state.adopt_unrelayed(pending), 1);
+
+        let _ = state.retirable(false);
+        let retired = state.retirable(true);
+        assert_eq!(retired, vec!["ordinary".to_string()]);
+        store.acknowledge_chat_updates("chat", &retired).unwrap();
+
+        assert!(store.pending_non_rejected_chat_updates("chat").unwrap().is_empty());
+        assert_eq!(
+            store.rejected_chat_updates("chat").unwrap(),
+            vec![("obligation".to_string(), b"indivisible-row".to_vec())]
+        );
+    }
+
+    fn incompressible_string(len: usize, mut seed: u64) -> String {
+        (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (33 + (seed % 90) as u8) as char
+            })
+            .collect()
+    }
+
+    async fn read_http_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> Option<(String, Vec<(String, String)>, Vec<u8>)> {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut chunk = vec![0u8; 64 * 1024];
+        let head_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end - 4]).to_string();
+        let mut lines = head.lines();
+        let first = lines.next()?.to_string();
+        let mut headers = Vec::new();
+        let mut content_len = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim().to_string();
+                if key == "content-length" {
+                    content_len = val.parse().unwrap_or(0);
+                }
+                headers.push((key, val));
+            }
+        }
+        let mut body = buf[head_end..].to_vec();
+        while body.len() < content_len {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(content_len);
+        Some((first, headers, body))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dependent_outbox_rows_wait_for_covering_checkpoint_before_push() {
+        use base64::Engine as _;
+        use futures::{SinkExt, StreamExt};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt;
+        use zeron_sync::chat_frames::{decode, encode, frame_type};
+
+        let _budget_guard = super::super::SYNC_TEST_LOCK.lock().await;
+        let checkpoint_gate = Arc::new(tokio::sync::Notify::new());
+        let checkpoint_arrived = Arc::new(AtomicBool::new(false));
+        let checkpoint_committed = Arc::new(AtomicBool::new(false));
+        let checkpoint_body: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let checkpoint_frontier: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let pushed_before_checkpoint = Arc::new(AtomicUsize::new(0));
+        let pushed_after_checkpoint: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+
+        let srv_gate = checkpoint_gate.clone();
+        let srv_arrived = checkpoint_arrived.clone();
+        let srv_committed = checkpoint_committed.clone();
+        let srv_body = checkpoint_body.clone();
+        let srv_frontier = checkpoint_frontier.clone();
+        let srv_before = pushed_before_checkpoint.clone();
+        let srv_after = pushed_after_checkpoint.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return };
+                let gate = srv_gate.clone();
+                let arrived = srv_arrived.clone();
+                let committed = srv_committed.clone();
+                let cp_body = srv_body.clone();
+                let cp_frontier = srv_frontier.clone();
+                let before = srv_before.clone();
+                let after = srv_after.clone();
+                tokio::spawn(async move {
+                    let mut peek = vec![0u8; 64 * 1024];
+                    let headers = loop {
+                        let n = stream.peek(&mut peek).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        if let Some(end) = peek[..n].windows(4).position(|v| v == b"\r\n\r\n") {
+                            break String::from_utf8_lossy(&peek[..end]).to_ascii_lowercase();
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    };
+                    if !headers.contains("upgrade: websocket") {
+                        let Some((first, hdrs, body)) = read_http_request(&mut stream).await else {
+                            return;
+                        };
+                        if first.starts_with("POST") && first.contains("/checkpoint") {
+                            arrived.store(true, Ordering::Release);
+                            gate.notified().await;
+                            let frontier = hdrs
+                                .iter()
+                                .find(|(k, _)| k == "x-chat2-frontier")
+                                .and_then(|(_, v)| {
+                                    base64::engine::general_purpose::STANDARD.decode(v).ok()
+                                })
+                                .unwrap_or_default();
+                            *lock(&cp_frontier) = frontier;
+                            *lock(&cp_body) = Some(body);
+                            committed.store(true, Ordering::Release);
+                            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                            let _ = stream.write_all(reply).await;
+                        } else {
+                            let reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(reply).await;
+                        }
+                        return;
+                    }
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let mut head = 0u64;
+                    while let Some(Ok(message)) = ws.next().await {
+                        if let tokio_tungstenite::tungstenite::Message::Text(text) = &message {
+                            if text == "ping" {
+                                let _ = ws.send("pong".into()).await;
+                            }
+                            continue;
+                        }
+                        let Some(frame) = decode(&message.into_data()) else {
+                            continue;
+                        };
+                        let reply = match frame.kind {
+                            frame_type::HELLO => encode(
+                                frame_type::STATE,
+                                &serde_json::json!({
+                                    "headSeq": head, "seqFloor": 0, "checkpointSeq": 0,
+                                    "checkpointSize": 0, "rowCount": head, "rowBytes": 0,
+                                }),
+                                &[],
+                            ),
+                            frame_type::ROWS_REQ => encode(
+                                frame_type::ROWS_DONE,
+                                &serde_json::json!({ "headSeq": head }),
+                                &[],
+                            ),
+                            frame_type::PUSH => {
+                                if !committed.load(Ordering::Acquire) {
+                                    before.fetch_add(1, Ordering::SeqCst);
+                                } else {
+                                    lock(&after).push(frame.payload.to_vec());
+                                }
+                                head += 1;
+                                encode(
+                                    frame_type::ACK,
+                                    &serde_json::json!({
+                                        "batchId": frame.header["batchId"],
+                                        "seq": head,
+                                        "dup": false
+                                    }),
+                                    &[],
+                                )
+                            }
+                            frame_type::PRESENCE => continue,
+                            frame_type::PROBE => encode(
+                                frame_type::PROBE_OK,
+                                &serde_json::json!({ "headSeq": head }),
+                                &[],
+                            ),
+                            _ => continue,
+                        };
+                        if ws.send(reply.into()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let (host, store) = host_on(&url, dir.path());
+        let workspace = crate::workspace_host::WorkspaceHost::open(
+            store.clone(),
+            crate::workspace_host::WorkspaceHostConfig {
+                device_id: "host".into(),
+                device_name: "host".into(),
+                platform: "linux".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+                local_only: false,
+            },
+        )
+        .unwrap();
+        workspace.create_chat("gen2-barrier", None, Some("host"), None, None).unwrap();
+        let mut row = workspace.chat("gen2-barrier").unwrap().unwrap();
+        row.room_gen = Some(STORED_ROOM_GEN);
+        workspace.import_chat_row(&row).unwrap();
+        host.set_workspace(workspace);
+
+        let handle = host.open("gen2-barrier").unwrap();
+        until("gen2 client caught up", || {
+            lock(&handle.chat2)
+                .as_ref()
+                .is_some_and(|client| client.caught_up())
+        })
+        .await;
+        until("initial outbox flushed", || {
+            store
+                .pending_chat_updates("gen2-barrier")
+                .unwrap()
+                .is_empty()
+        })
+        .await;
+        pushed_before_checkpoint.store(0, Ordering::SeqCst);
+
+        let oversized = incompressible_string(1_300_000, 0x1234_abcd_5678_ef01);
+        handle
+            .doc
+            .doc()
+            .get_map("data")
+            .insert("big", oversized.as_str())
+            .unwrap();
+        handle.doc.doc().commit();
+
+        handle
+            .doc
+            .doc()
+            .get_map("data")
+            .insert("followup", "depends-on-big")
+            .unwrap();
+        handle.doc.doc().commit();
+
+        until("checkpoint request reaches server", || {
+            checkpoint_arrived.load(Ordering::Acquire)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        assert_eq!(
+            pushed_before_checkpoint.load(Ordering::SeqCst),
+            0,
+            "dependent row must not be pushed while checkpoint obligation is unresolved"
+        );
+        assert!(handle.has_checkpoint_barrier());
+        assert!(
+            store
+                .pending_uploadable_chat_updates("gen2-barrier")
+                .unwrap()
+                .is_empty(),
+            "durable replay must also hold dependent rows behind the checkpoint barrier"
+        );
+        assert_eq!(
+            store
+                .pending_non_rejected_chat_updates("gen2-barrier")
+                .unwrap()
+                .len(),
+            1,
+            "dependent row must be durably persisted while waiting"
+        );
+
+        checkpoint_gate.notify_waiters();
+        until("checkpoint retires obligation and pushes dependent row", || {
+            !handle.has_checkpoint_barrier()
+                && store
+                    .rejected_chat_updates("gen2-barrier")
+                    .unwrap()
+                    .is_empty()
+                && store
+                    .pending_chat_updates("gen2-barrier")
+                    .unwrap()
+                    .is_empty()
+        })
+        .await;
+
+        assert_eq!(
+            pushed_before_checkpoint.load(Ordering::SeqCst),
+            0,
+            "no dependent row may race ahead of checkpoint acceptance"
+        );
+        let after_rows = lock(&pushed_after_checkpoint).clone();
+        assert!(
+            !after_rows.is_empty(),
+            "dependent row must be pushed once checkpoint lands"
+        );
+        let snapshot = lock(&checkpoint_body).clone().expect("checkpoint uploaded");
+        let restored = loro::LoroDoc::new();
+        restored.import(&snapshot).unwrap();
+        for row_bytes in after_rows {
+            let status = restored.import(&row_bytes).unwrap();
+            assert!(status.pending.is_none());
+        }
+        let map = restored.get_map("data");
+        assert_eq!(
+            map.get("big")
+                .unwrap()
+                .into_value()
+                .unwrap()
+                .into_string()
+                .unwrap()
+                .as_ref(),
+            oversized.as_str()
+        );
+        assert_eq!(
+            map.get("followup")
+                .unwrap()
+                .into_value()
+                .unwrap()
+                .into_string()
+                .unwrap()
+                .as_ref(),
+            "depends-on-big"
+        );
+
+        host.shutdown_workers().await;
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn non_host_oversized_commit_routes_through_relay_to_host_checkpoint_with_followup() {
+        use base64::Engine as _;
+        use futures::{SinkExt, StreamExt};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt;
+        use zeron_sync::chat_frames::{decode, encode, frame_type, is_relay_frame};
+
+        let _budget_guard = super::super::SYNC_TEST_LOCK.lock().await;
+        let peers: Arc<
+            Mutex<std::collections::HashMap<String, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
+        > = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let checkpoint_body: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let checkpoint_frontier: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let pushed_rows = Arc::new(AtomicUsize::new(0));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+
+        let srv_peers = peers.clone();
+        let srv_cp_body = checkpoint_body.clone();
+        let srv_cp_frontier = checkpoint_frontier.clone();
+        let srv_pushed = pushed_rows.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return };
+                let peers = srv_peers.clone();
+                let cp_body = srv_cp_body.clone();
+                let cp_frontier = srv_cp_frontier.clone();
+                let pushed = srv_pushed.clone();
+                tokio::spawn(async move {
+                    let mut peek = vec![0u8; 64 * 1024];
+                    let headers = loop {
+                        let n = stream.peek(&mut peek).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        if let Some(end) = peek[..n].windows(4).position(|v| v == b"\r\n\r\n") {
+                            break String::from_utf8_lossy(&peek[..end]).to_ascii_lowercase();
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    };
+                    if !headers.contains("upgrade: websocket") {
+                        let Some((first, hdrs, body)) = read_http_request(&mut stream).await else {
+                            return;
+                        };
+                        if first.starts_with("POST") && first.contains("/checkpoint") {
+                            let frontier = hdrs
+                                .iter()
+                                .find(|(k, _)| k == "x-chat2-frontier")
+                                .and_then(|(_, v)| {
+                                    base64::engine::general_purpose::STANDARD.decode(v).ok()
+                                })
+                                .unwrap_or_default();
+                            *lock(&cp_frontier) = frontier;
+                            *lock(&cp_body) = Some(body);
+                            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                            let _ = stream.write_all(reply).await;
+                        } else if first.starts_with("GET") && first.contains("/rows") {
+                            let frontier = lock(&cp_frontier).clone();
+                            let cp_size = lock(&cp_body).as_ref().map_or(0, Vec::len);
+                            let state_frame = encode(
+                                frame_type::STATE,
+                                &serde_json::json!({
+                                    "headSeq": 0, "seqFloor": 0, "checkpointSeq": 0,
+                                    "checkpointSize": cp_size, "rowCount": 0, "rowBytes": 0,
+                                    "relay": 1,
+                                }),
+                                &frontier,
+                            );
+                            let mut payload = Vec::with_capacity(4 + state_frame.len());
+                            payload.extend_from_slice(&(state_frame.len() as u32).to_le_bytes());
+                            payload.extend_from_slice(&state_frame);
+                            let reply = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload.len()
+                            );
+                            let _ = stream.write_all(reply.as_bytes()).await;
+                            let _ = stream.write_all(&payload).await;
+                        } else {
+                            let reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(reply).await;
+                        }
+                        return;
+                    }
+                    let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let (mut ws_tx, mut ws_rx) = ws.split();
+                    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                    let writer = tokio::spawn(async move {
+                        while let Some(frame) = out_rx.recv().await {
+                            if ws_tx.send(frame.into()).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let mut device = String::new();
+                    while let Some(Ok(message)) = ws_rx.next().await {
+                        if let tokio_tungstenite::tungstenite::Message::Text(text) = &message {
+                            if text == "ping" {
+                                continue;
+                            }
+                            continue;
+                        }
+                        let Some(frame) = decode(&message.into_data()) else {
+                            continue;
+                        };
+                        match frame.kind {
+                            frame_type::HELLO => {
+                                device = frame.header["device"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string();
+                                lock(&peers).insert(device.clone(), out_tx.clone());
+                                let frontier = lock(&cp_frontier).clone();
+                                let cp_size = lock(&cp_body).as_ref().map_or(0, Vec::len);
+                                let _ = out_tx.send(encode(
+                                    frame_type::STATE,
+                                    &serde_json::json!({
+                                        "headSeq": 0, "seqFloor": 0, "checkpointSeq": 0,
+                                        "checkpointSize": cp_size, "rowCount": 0, "rowBytes": 0,
+                                        "relay": 1,
+                                    }),
+                                    &frontier,
+                                ));
+                            }
+                            frame_type::ROWS_REQ => {
+                                let _ = out_tx.send(encode(
+                                    frame_type::ROWS_DONE,
+                                    &serde_json::json!({ "headSeq": 0 }),
+                                    &[],
+                                ));
+                            }
+                            frame_type::PUSH | frame_type::ENQUEUE => {
+                                pushed.fetch_add(1, Ordering::SeqCst);
+                                let _ = out_tx.send(encode(
+                                    frame_type::QUEUED,
+                                    &serde_json::json!({ "batchId": frame.header["batchId"] }),
+                                    &[],
+                                ));
+                            }
+                            frame_type::QUEUE_REQ => {
+                                let _ = out_tx.send(encode(
+                                    frame_type::QUEUE_DONE,
+                                    &serde_json::json!({}),
+                                    &[],
+                                ));
+                            }
+                            frame_type::PROBE => {
+                                let _ = out_tx.send(encode(
+                                    frame_type::PROBE_OK,
+                                    &serde_json::json!({ "headSeq": 0 }),
+                                    &[],
+                                ));
+                            }
+                            kind if is_relay_frame(kind) => {
+                                let mut header = frame.header.clone();
+                                header["device"] = serde_json::json!(device);
+                                let to = header["to"].as_str().map(str::to_string);
+                                let forwarded = encode(kind, &header, &frame.payload);
+                                let map = lock(&peers);
+                                if let Some(target) = to {
+                                    if let Some(tx) = map.get(&target) {
+                                        let _ = tx.send(forwarded);
+                                    }
+                                } else {
+                                    for (peer_id, tx) in map.iter() {
+                                        if peer_id != &device {
+                                            let _ = tx.send(forwarded.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !device.is_empty() {
+                        lock(&peers).remove(&device);
+                    }
+                    writer.abort();
+                });
+            }
+        });
+
+        let make_peer = |dev: &str, dir: &std::path::Path| {
+            let store = Arc::new(zeron_sync::DocsStore::open(dir).unwrap());
+            let doc_host = DocHost::new(
+                store.clone(),
+                crate::doc_host::DocHostConfig {
+                    device_id: dev.into(),
+                    default_harness: zeron_proto::HarnessId::Mock,
+                    edge: Some(crate::doc_host::EdgeConfig::with_static_token(&url, "test")),
+                },
+            );
+            let workspace = crate::workspace_host::WorkspaceHost::open(
+                store.clone(),
+                crate::workspace_host::WorkspaceHostConfig {
+                    device_id: dev.into(),
+                    device_name: dev.into(),
+                    platform: "linux".into(),
+                    org_id: "org".into(),
+                    user_id: "user".into(),
+                    edge: None,
+                    local_only: false,
+                },
+            )
+            .unwrap();
+            workspace.upsert_device_row(&zeron_proto::Device {
+                id: "host".into(),
+                name: "host".into(),
+                platform: "linux".into(),
+                last_seen_at: Some(chrono::Utc::now()),
+                created_at: None,
+                version: None,
+                cursor_sdk_version: None,
+                capabilities: vec![zeron_proto::relay_gen::CHAT_RELAY_CAPABILITY.into()],
+            });
+            workspace
+                .create_chat("relay-big", None, Some("host"), None, None)
+                .unwrap();
+            let mut row = workspace.chat("relay-big").unwrap().unwrap();
+            row.room_gen = Some(RELAY_ROOM_GEN);
+            workspace.import_chat_row(&row).unwrap();
+            doc_host.set_workspace(workspace);
+            (doc_host, store)
+        };
+
+        let host_dir = tempfile::tempdir().unwrap();
+        let viewer_dir = tempfile::tempdir().unwrap();
+        let (host_engine, _host_store) = make_peer("host", host_dir.path());
+        let (viewer_engine, viewer_store) = make_peer("viewer", viewer_dir.path());
+
+        let host_handle = host_engine.open("relay-big").unwrap();
+        let viewer_handle = viewer_engine.open("relay-big").unwrap();
+
+        until("host and viewer connected to relay room", || {
+            lock(&host_handle.chat2)
+                .as_ref()
+                .is_some_and(|c| c.caught_up() && c.relay_room())
+                && lock(&viewer_handle.chat2)
+                    .as_ref()
+                    .is_some_and(|c| c.caught_up() && c.relay_room())
+                && lock(&host_handle.relay)
+                    .as_ref()
+                    .is_some_and(|s| s.is_hosting() && s.caught_up())
+        })
+        .await;
+        pushed_rows.store(0, Ordering::SeqCst);
+
+        let oversized = incompressible_string(1_300_000, 0xfeed_face_cafe_babe);
+        viewer_handle
+            .doc
+            .doc()
+            .get_map("data")
+            .insert("big", oversized.as_str())
+            .unwrap();
+        viewer_handle.doc.doc().commit();
+
+        viewer_handle
+            .doc
+            .doc()
+            .get_map("data")
+            .insert("followup", "dependent-from-viewer")
+            .unwrap();
+        viewer_handle.doc.doc().commit();
+
+        assert!(viewer_handle.has_checkpoint_barrier());
+        assert_eq!(
+            pushed_rows.load(Ordering::SeqCst),
+            0,
+            "non-host oversized commit and dependent followup must stay out of capped row queue"
+        );
+
+        until("host checkpoints oversized non-host commit and followup", || {
+            let Some(snapshot) = lock(&checkpoint_body).clone() else {
+                return false;
+            };
+            let doc = loro::LoroDoc::new();
+            if doc.import(&snapshot).is_err() {
+                return false;
+            }
+            let map = doc.get_map("data");
+            let has_big = map
+                .get("big")
+                .and_then(|v| v.into_value().ok())
+                .and_then(|v| v.into_string().ok())
+                .is_some_and(|s| s.as_ref() == oversized.as_str());
+            let has_followup = map
+                .get("followup")
+                .and_then(|v| v.into_value().ok())
+                .and_then(|v| v.into_string().ok())
+                .is_some_and(|s| s.as_ref() == "dependent-from-viewer");
+            has_big && has_followup
+        })
+        .await;
+
+        viewer_engine
+            .poll_host_checkpoint_for_rejection(&viewer_handle)
+            .await;
+        assert!(
+            viewer_store
+                .rejected_chat_updates("relay-big")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!viewer_handle.has_checkpoint_barrier());
+
+        host_engine.shutdown_workers().await;
+        viewer_engine.shutdown_workers().await;
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn release_checkpoint_barrier_stops_at_next_legacy_oversized_row_and_holds_dependent_row() {
+        let _budget_guard = super::super::SYNC_TEST_LOCK.lock().await;
+        let (url, seen) = room_without_the_layer().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (host, store) = host_on(&url, dir.path());
+        let workspace = crate::workspace_host::WorkspaceHost::open(
+            store.clone(),
+            crate::workspace_host::WorkspaceHostConfig {
+                device_id: "host".into(),
+                device_name: "host".into(),
+                platform: "linux".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+                local_only: false,
+            },
+        )
+        .unwrap();
+        workspace
+            .create_chat("legacy-chain", None, Some("host"), None, None)
+            .unwrap();
+        let mut row = workspace.chat("legacy-chain").unwrap().unwrap();
+        row.room_gen = Some(STORED_ROOM_GEN);
+        workspace.import_chat_row(&row).unwrap();
+        host.set_workspace(workspace);
+
+        let handle = host.open("legacy-chain").unwrap();
+        until("client connected", || {
+            lock(&handle.chat2)
+                .as_ref()
+                .is_some_and(|client| client.caught_up())
+        })
+        .await;
+        until("initial outbox flushed", || {
+            store.pending_chat_updates("legacy-chain").unwrap().is_empty()
+        })
+        .await;
+        lock(&seen).rows.clear();
+
+        let oversized = vec![0xCD; zeron_sync::chat_client::MAX_PUSH_BYTES + 256];
+        store
+            .enqueue_rejected_chat_update("legacy-chain", "row-a", &oversized)
+            .unwrap();
+        handle.note_checkpoint_barrier();
+        store
+            .enqueue_chat_update("legacy-chain", "row-b-legacy-big", &oversized)
+            .unwrap();
+        store
+            .enqueue_chat_update("legacy-chain", "row-c-dependent", b"depends-on-b")
+            .unwrap();
+
+        let mut events = lock(&handle.chat2)
+            .as_ref()
+            .expect("client connected")
+            .events();
+
+        store.acknowledge_chat_update("legacy-chain", "row-a").unwrap();
+        handle.release_checkpoint_barrier(&store);
+
+        let rejected: Vec<String> = store
+            .rejected_chat_updates("legacy-chain")
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(rejected, vec!["row-b-legacy-big"]);
+        assert!(handle.has_checkpoint_barrier());
+        assert!(
+            store
+                .pending_uploadable_chat_updates("legacy-chain")
+                .unwrap()
+                .is_empty(),
+            "dependent row-c must remain held behind newly promoted row-b"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            lock(&seen).rows.is_empty(),
+            "release loop must stop at oversized row-b and never push row-c"
+        );
+
+        let mut saw_rejected_event = false;
+        while let Ok(ev) = events.try_recv() {
+            if ev == zeron_sync::chat_client::ChatEvent::PushRejected {
+                saw_rejected_event = true;
+                break;
+            }
+        }
+        assert!(
+            saw_rejected_event,
+            "discovering legacy oversized row-b during release must trigger checkpoint recovery"
+        );
+
+        store
+            .acknowledge_chat_update("legacy-chain", "row-b-legacy-big")
+            .unwrap();
+        handle.release_checkpoint_barrier(&store);
+        until("row-c pushed once row-b retires", || {
+            !handle.has_checkpoint_barrier()
+                && store.pending_chat_updates("legacy-chain").unwrap().is_empty()
+                && lock(&seen)
+                    .rows
+                    .iter()
+                    .any(|bytes| bytes == b"depends-on-b")
+        })
+        .await;
+
+        host.shutdown_workers().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn barrier_clear_serializes_with_concurrent_durable_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, store) = host_on("http://127.0.0.1:1", dir.path());
+        let handle = host.open_local("barrier-race").unwrap();
+        let oversized = vec![0xEF; zeron_sync::chat_client::MAX_PUSH_BYTES + 256];
+
+        for iter in 0..30usize {
+            let a = format!("a-{iter}");
+            let b = format!("b-{iter}");
+            let c = format!("c-{iter}");
+            store
+                .enqueue_rejected_chat_update("barrier-race", &a, &oversized)
+                .unwrap();
+            handle.note_checkpoint_barrier();
+            store
+                .enqueue_chat_update("barrier-race", &b, &oversized)
+                .unwrap();
+            store
+                .enqueue_chat_update("barrier-race", &c, b"dep")
+                .unwrap();
+            store.acknowledge_chat_update("barrier-race", &a).unwrap();
+
+            let h1 = handle.clone();
+            let s1 = store.clone();
+            let h2 = handle.clone();
+            let s2 = store.clone();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let b1 = barrier.clone();
+            let b2 = barrier.clone();
+
+            let t1 = tokio::task::spawn_blocking(move || {
+                b1.wait();
+                h1.release_checkpoint_barrier(&s1);
+            });
+            let t2 = tokio::task::spawn_blocking(move || {
+                b2.wait();
+                let _ = h2.select_uploadable_prefix(&s2);
+            });
+            t1.await.unwrap();
+            t2.await.unwrap();
+
+            assert!(
+                store.has_rejected_chat_updates("barrier-race").unwrap(),
+                "legacy oversized row must be marked rejected"
+            );
+            assert!(
+                handle.has_checkpoint_barrier(),
+                "checkpoint_barrier must never be overwritten with stale false while a rejection exists"
+            );
+
+            store.acknowledge_chat_update("barrier-race", &b).unwrap();
+            store.acknowledge_chat_update("barrier-race", &c).unwrap();
+            handle.release_checkpoint_barrier(&store);
+            assert!(!handle.has_checkpoint_barrier());
+        }
+
+        host.shutdown_workers().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_checkpoint_parks_retries_until_document_changes() {
+        use futures::{SinkExt, StreamExt};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt;
+        use zeron_sync::chat_frames::{decode, encode, frame_type};
+
+        let _budget_guard = super::super::SYNC_TEST_LOCK.lock().await;
+        let checkpoint_posts = Arc::new(AtomicUsize::new(0));
+        let reject_413 = Arc::new(AtomicBool::new(true));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+
+        let srv_posts = checkpoint_posts.clone();
+        let srv_reject = reject_413.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return };
+                let posts = srv_posts.clone();
+                let reject = srv_reject.clone();
+                tokio::spawn(async move {
+                    let mut peek = vec![0u8; 64 * 1024];
+                    let headers = loop {
+                        let n = stream.peek(&mut peek).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        if let Some(end) = peek[..n].windows(4).position(|v| v == b"\r\n\r\n") {
+                            break String::from_utf8_lossy(&peek[..end]).to_ascii_lowercase();
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    };
+                    if !headers.contains("upgrade: websocket") {
+                        let Some((first, _, _)) = read_http_request(&mut stream).await else {
+                            return;
+                        };
+                        if first.starts_with("POST") && first.contains("/checkpoint") {
+                            posts.fetch_add(1, Ordering::SeqCst);
+                            let reply: &[u8] = if reject.load(Ordering::Acquire) {
+                                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"error\":\"too_large\"}"
+                            } else {
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                            };
+                            let _ = stream.write_all(reply).await;
+                        } else {
+                            let reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(reply).await;
+                        }
+                        return;
+                    }
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(message)) = ws.next().await {
+                        if matches!(&message, tokio_tungstenite::tungstenite::Message::Text(_)) {
+                            continue;
+                        }
+                        let Some(frame) = decode(&message.into_data()) else {
+                            continue;
+                        };
+                        let reply = match frame.kind {
+                            frame_type::HELLO => encode(
+                                frame_type::STATE,
+                                &serde_json::json!({
+                                    "headSeq": 0, "seqFloor": 0, "checkpointSeq": 0,
+                                    "checkpointSize": 0, "rowCount": 0, "rowBytes": 0,
+                                }),
+                                &[],
+                            ),
+                            frame_type::ROWS_REQ => encode(
+                                frame_type::ROWS_DONE,
+                                &serde_json::json!({ "headSeq": 0 }),
+                                &[],
+                            ),
+                            frame_type::PUSH => encode(
+                                frame_type::ACK,
+                                &serde_json::json!({
+                                    "batchId": frame.header["batchId"],
+                                    "seq": 1,
+                                    "dup": false
+                                }),
+                                &[],
+                            ),
+                            _ => continue,
+                        };
+                        if ws.send(reply.into()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let (host, store) = host_on(&url, dir.path());
+        let workspace = crate::workspace_host::WorkspaceHost::open(
+            store.clone(),
+            crate::workspace_host::WorkspaceHostConfig {
+                device_id: "host".into(),
+                device_name: "host".into(),
+                platform: "linux".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+                local_only: false,
+            },
+        )
+        .unwrap();
+        workspace
+            .create_chat("size-park", None, Some("host"), None, None)
+            .unwrap();
+        let mut row = workspace.chat("size-park").unwrap().unwrap();
+        row.room_gen = Some(STORED_ROOM_GEN);
+        workspace.import_chat_row(&row).unwrap();
+        host.set_workspace(workspace);
+
+        let handle = host.open("size-park").unwrap();
+        until("client caught up", || {
+            lock(&handle.chat2)
+                .as_ref()
+                .is_some_and(|client| client.caught_up())
+        })
+        .await;
+
+        handle.doc.doc().get_text("body").insert(0, "v1").unwrap();
+        handle.doc.doc().commit();
+        let blob = handle
+            .doc
+            .doc()
+            .export(loro::ExportMode::all_updates())
+            .unwrap();
+        handle.enqueue_checkpoint_obligation(&store, blob);
+
+        until("first checkpoint attempt rejected with 413 and parked", || {
+            checkpoint_posts.load(Ordering::SeqCst) == 1
+                && !handle.checkpointing.load(Ordering::Acquire)
+                && handle.checkpoint_parked_for_size()
+        })
+        .await;
+
+        assert!(handle.has_checkpoint_barrier());
+        assert!(store.has_rejected_chat_updates("size-park").unwrap());
+
+        host.spawn_chat2_checkpoint(&handle, "durable-rejection");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            checkpoint_posts.load(Ordering::SeqCst),
+            1,
+            "unchanged document must stay parked and not retry durable-rejection"
+        );
+
+        reject_413.store(false, Ordering::Release);
+        handle.doc.doc().get_text("body").insert(2, " v2").unwrap();
+        handle.doc.doc().commit();
+        assert!(
+            !handle.checkpoint_parked_for_size(),
+            "document version change must unpark checkpoint retries"
+        );
+
+        host.spawn_chat2_checkpoint(&handle, "durable-rejection");
+        until("checkpoint succeeds once document changed", || {
+            checkpoint_posts.load(Ordering::SeqCst) == 2
+                && !handle.has_checkpoint_barrier()
+                && !store.has_rejected_chat_updates("size-park").unwrap()
+        })
+        .await;
+
+        host.shutdown_workers().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_retirement_preserves_batch_rejected_after_adoption() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = zeron_sync::DocsStore::open(dir.path()).unwrap();
+        store
+            .enqueue_chat_update("relay-adopt-reject", "batch-a", &[1, 2, 3])
+            .unwrap();
+        store
+            .enqueue_chat_update("relay-adopt-reject", "batch-b", &[4, 5, 6])
+            .unwrap();
+
+        let state = state();
+        state.relaying.store(true, Ordering::Release);
+        let pending = store
+            .pending_non_rejected_chat_updates("relay-adopt-reject")
+            .unwrap();
+        assert_eq!(state.adopt_unrelayed(pending), 2);
+
+        store
+            .reject_chat_update("relay-adopt-reject", "batch-a")
+            .unwrap();
+
+        let _ = state.retirable(false);
+        let retired = state.retirable(true);
+        assert_eq!(retired.len(), 2);
+
+        store
+            .retire_non_rejected_chat_updates("relay-adopt-reject", &retired)
+            .unwrap();
+
+        let still_rejected = store.rejected_chat_updates("relay-adopt-reject").unwrap();
+        assert_eq!(still_rejected.len(), 1);
+        assert_eq!(still_rejected[0].0, "batch-a");
+        assert!(
+            store
+                .pending_non_rejected_chat_updates("relay-adopt-reject")
+                .unwrap()
+                .is_empty()
+        );
     }
 }

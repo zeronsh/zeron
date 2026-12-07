@@ -21,6 +21,10 @@ fn main() -> anyhow::Result<()> {
             println!("{}", zeron_engine::build_id());
             Ok(())
         }
+        Some("--builtin-plugins-digest") => {
+            println!("{}", zeron_engine::builtin_plugins_digest());
+            Ok(())
+        }
         None => zeron_app::background::run(),
         Some(_) => match zeron_cli::run(zeron_update::current_version(), Engines::InProcess) {
             Launch::Done(result) => result,

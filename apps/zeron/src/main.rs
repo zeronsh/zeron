@@ -5,6 +5,10 @@ fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--keychain-update-helper") {
         std::process::exit(zeron_engine::agent_accounts::run_keychain_update_helper());
     }
+    if std::env::args().nth(1).as_deref() == Some("--builtin-plugins-digest") {
+        println!("{}", zeron_engine::builtin_plugins_digest());
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("mcp-proxy") {
         return zeron_mcp::proxy::run();
     }

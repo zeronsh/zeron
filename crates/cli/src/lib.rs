@@ -12,7 +12,7 @@ pub use env::{
 };
 pub use logging::{
     ErrorLogRecord, RotatingLog, init_logging, long_running_setup, open_log_file,
-    set_error_log_sink,
+    set_error_log_sink, should_capture_error_log,
 };
 
 #[derive(Parser)]
