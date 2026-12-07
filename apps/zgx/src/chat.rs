@@ -1228,9 +1228,7 @@ impl Chats {
                     }
                 }
                 me.made_here.borrow_mut().extend(kept);
-                me.made_hosts
-                    .borrow_mut()
-                    .retain(|id, _| !chats.get(id).is_some_and(|c| c["deviceId"].is_string()));
+                me.forget_listed_hosts(frame.list);
                 me.starting
                     .borrow_mut()
                     .retain(|id, sent| chats.get(id).is_none_or(|c| c["config"]["harness"] != sent["harness"]));
@@ -1883,6 +1881,17 @@ impl Chats {
     fn target(&self, chat: &Json) -> Option<String> {
         let device = chat["deviceId"].as_str()?;
         (self.here.borrow().as_deref() != Some(device)).then(|| device.to_owned())
+    }
+
+    /// Lets go of a made chat's host once WatchChats itself lists the chat
+    /// with one; rows the client put back don't count.
+    fn forget_listed_hosts(&self, list: &Json) {
+        let Some(rows) = list.as_array() else { return };
+        self.made_hosts.borrow_mut().retain(|id, _| {
+            !rows.iter().any(|r| {
+                r["id"].as_str() == Some(id.as_str()) && r["deviceId"].as_str().is_some_and(|d| !d.is_empty())
+            })
+        });
     }
 
     /// Where a send's files go: the chat row's host, or for a chat made a
@@ -7000,6 +7009,22 @@ mod tests {
         assert_eq!(chats.send_target("c", &Json::Null).as_deref(), Some("desktop"));
         let listed = json!({ "id": "c", "deviceId": "laptop" });
         assert_eq!(chats.send_target("c", &listed), None, "the listed row's host wins");
+    }
+
+    #[test]
+    fn a_made_host_outlasts_watch_frames_until_one_lists_the_chat() {
+        let chats = Chats::default();
+        *chats.here.borrow_mut() = Some("laptop".into());
+        chats.made("c", json!({ "id": "c", "deviceId": "cloud-abc" }));
+        let before = json!([{ "id": "other", "deviceId": "laptop" }]);
+        chats.forget_listed_hosts(&before);
+        chats.chats.borrow_mut().remove("c");
+        chats.forget_listed_hosts(&before);
+        assert_eq!(chats.send_target("c", &Json::Null).as_deref(), Some("cloud-abc"), "frames before the chat keep it");
+        chats.forget_listed_hosts(&json!([{ "id": "c", "deviceId": "" }]));
+        assert!(chats.made_hosts.borrow().contains_key("c"), "a listed row with no host doesn't count");
+        chats.forget_listed_hosts(&json!([{ "id": "c", "deviceId": "cloud-abc" }]));
+        assert!(chats.made_hosts.borrow().is_empty(), "the listed host takes over");
     }
 
     #[test]
