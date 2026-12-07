@@ -35,7 +35,7 @@ mod oauth;
 mod registry_login;
 #[cfg(test)]
 mod provider_tests;
-pub(crate) use api_keys::{HERMES_KEY_TIMEOUT, key_name};
+pub(crate) use api_keys::{HERMES_KEY_TIMEOUT, key_name, name_holds_key};
 pub use muse::MuseRunEnvironment;
 pub use pins::{ChatPin, PinHook, PinRunEnvironment};
 mod stores;

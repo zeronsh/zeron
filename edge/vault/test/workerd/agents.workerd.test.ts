@@ -200,7 +200,16 @@ describe("other sign-ins", () => {
     const grant = value(await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "openrouter-key")));
     expect(grant.accessToken).toBe("sk-or-v1-named-0001");
 
-    for (const name of ["sk-or-v1-named-0001", "mine: sk-or-v1-named-0001", "named-0001", "sk-or-v1-named"]) {
+    for (const name of [
+      "sk-or-v1-named-0001",
+      "mine: sk-or-v1-named-0001",
+      "named-0001",
+      "sk-or-v1-named",
+      "sk-ant-api03-someOtherAccountsKey",
+      "backup a1B2c3D4e5F6g7H8i9",
+      "x".repeat(49),
+      "two\nlines"
+    ]) {
       expect(await vault().renameAccount(ctx.caller, "openrouter-key", added!.slot, name), name).toMatchObject({
         ok: false,
         error: "bad_request"

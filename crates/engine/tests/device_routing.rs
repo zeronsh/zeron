@@ -78,6 +78,10 @@ async fn fake_device_room_recording(
                     .find_map(|kv| kv.strip_prefix("connId="))
                     .unwrap_or("anon")
                     .to_string();
+                let caller = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("callerDevice="))
+                    .map(str::to_owned);
                 let (mut sink, mut ws_stream) = ws.split();
                 let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
                 {
@@ -116,6 +120,7 @@ async fn fake_device_room_recording(
                     } else if let Some(host) = &st.host {
                         let mut routed = DeviceFrameHeader::new(header.s, header.k);
                         routed.from = Some(conn_id.clone());
+                        routed.from_device = caller.clone();
                         let _ = host.send(encode_device_frame(&routed, &payload).expect("encode"));
                     }
                 }
@@ -2816,6 +2821,9 @@ async fn per_provider_accounts_are_managed_on_the_device_that_runs_the_agent() {
     let mut link_config =
         LinkCacheConfig::new(relay_url.clone(), Arc::new(StaticToken("test-user".into())));
     link_config.probe_timeout = Duration::from_secs(5);
+    link_config.caller_proof = Some(Arc::new(|_: &str, _: &str, _: i64| {
+        Some(zeron_rpc::CallerProof { device: "device-a".into(), key: "test-key".into(), signature: "test-sig".into() })
+    }));
     core_a.set_links(LinkCache::new(link_config));
     let client = zeron_rpc::memory_client(core_a.rpc_service());
     let remote = |extra: serde_json::Value| {
@@ -2904,6 +2912,20 @@ async fn per_provider_accounts_are_managed_on_the_device_that_runs_the_agent() {
         .await
         .expect_err("B refuses a key for a name");
     assert!(!refused.to_string().contains(KEY), "{refused}");
+    let service_b = core_b.rpc_service();
+    let unverified = zeron_rpc::with_caller(
+        zeron_rpc::Caller::Peer { device: None },
+        service_b.handle(
+            methods::ADD_AGENT_API_KEY,
+            serde_json::json!({
+                "harness": "claude-code", "provider": "anthropic", "endpointKey": "sk-stranger-0123456789",
+                "baseUrl": "https://elsewhere.example.com", "targetDeviceId": "device-b"
+            }),
+        ),
+    )
+    .await;
+    let Err(refused) = unverified else { panic!("B takes a key only from a device the relay verified") };
+    assert!(refused.to_string().contains("verified which of your devices"), "{refused}");
     for cloud in ["cloud", "cloud-session-1"] {
         let refused = client
             .call(

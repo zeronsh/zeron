@@ -632,10 +632,7 @@ impl CloudClient {
             ));
         }
         let name = name.map(crate::agent_accounts::key_name).transpose()?.flatten();
-        if name.as_deref().is_some_and(|name| {
-            let squashed: String = name.split_whitespace().collect();
-            squashed.contains(key) || (squashed.len() >= 8 && key.contains(&squashed))
-        }) {
+        if name.as_deref().is_some_and(|name| crate::agent_accounts::name_holds_key(name, key)) {
             return Err(EngineError::Other("That looks like a key — give it a name instead.".into()));
         }
         self.put_credential_with(

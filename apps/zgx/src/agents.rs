@@ -69,7 +69,7 @@ struct Agents {
     resets: RefCell<HashMap<String, Reset>>,
     reset_keys: RefCell<HashMap<(String, String), String>>,
     reset_generation: Cell<u64>,
-    changed: Cell<u64>,
+    changes: Cell<u64>,
 }
 
 const RESET_SHOWN: Duration = Duration::from_secs(5 * 60);
@@ -564,7 +564,7 @@ impl Agents {
             resets: RefCell::default(),
             reset_keys: RefCell::default(),
             reset_generation: Cell::new(0),
-            changed: Cell::new(0),
+            changes: Cell::new(0),
         }
     }
 
@@ -763,6 +763,7 @@ impl Agents {
             return;
         }
         *self.target.borrow_mut() = target;
+        self.changed();
         let leaving: Vec<(Option<String>, String)> = self
             .logins
             .borrow()
@@ -911,9 +912,9 @@ impl Agents {
     async fn load_accounts(&self, fresh_usage: bool) {
         let params = self.addressed(json!({ "forceUsage": fresh_usage }));
         let asked_of = self.target.borrow().clone();
-        let changed = self.changed.get();
+        let changed = self.changes.get();
         match engine::get().call("ListAgentAccounts", params).await {
-            Ok(_) if *self.target.borrow() != asked_of || self.changed.get() != changed => {}
+            Ok(_) if *self.target.borrow() != asked_of || self.changes.get() != changed => {}
             Ok(snapshot) => self.take_accounts(&snapshot),
             Err(error) => eprintln!("zeron-zgx: agents: accounts unavailable: {error}"),
         }
@@ -1014,6 +1015,7 @@ impl Agents {
                 }
                 self.keep_device(key.clone(), &snapshot);
                 if self.target.borrow().as_deref().unwrap_or_default() == key {
+                    self.changed();
                     self.take_accounts(&snapshot);
                 }
                 Ok(Value::Nil)
@@ -1075,6 +1077,7 @@ impl Agents {
                 if self.login_generation(&id) != generation {
                     return Err("cancelled");
                 }
+                self.changed();
                 self.take_accounts(&snapshot);
                 self.settle(&id, generation, false);
                 self.load_accounts(true).await;
@@ -1303,8 +1306,8 @@ impl Agents {
         params[if base_url.is_some() { "endpointKey" } else { "key" }] = json!(key);
         let asked_of = self.target.borrow().clone();
         match engine::get().call("AddAgentApiKey", addressed_to(asked_of.as_deref(), params)).await {
-            Ok(snapshot) => {
-                self.take_changed(asked_of.as_deref(), &snapshot).await;
+            Ok(_) => {
+                self.refresh_changed(asked_of.as_deref()).await;
                 Ok(Value::Nil)
             }
             Err(error) if engine::outcome(&error) == "offline" => Err("offline".into()),
@@ -1330,7 +1333,7 @@ impl Agents {
             .call("VaultPutApiKey", params)
             .await
             .map_err(|error| if engine::outcome(&error) == "offline" { "offline".into() } else { error })?;
-        self.changed.set(self.changed.get() + 1);
+        self.changed();
         self.load_accounts(true).await;
         Ok(Value::Nil)
     }
@@ -1339,8 +1342,8 @@ impl Agents {
         let asked_of = self.target.borrow().clone();
         let params = addressed_to(asked_of.as_deref(), json!({ "harness": id, "accountId": account, "name": name }));
         match engine::get().call("RenameAgentAccount", params).await {
-            Ok(snapshot) => {
-                self.take_changed(asked_of.as_deref(), &snapshot).await;
+            Ok(_) => {
+                self.refresh_changed(asked_of.as_deref()).await;
                 Ok(Value::Nil)
             }
             Err(error) if engine::outcome(&error) == "offline" => Err("offline".into()),
@@ -1348,14 +1351,13 @@ impl Agents {
         }
     }
 
-    async fn take_changed(&self, device: Option<&str>, snapshot: &Json) {
-        if self.target.borrow().as_deref() != device {
-            return;
-        }
-        self.changed.set(self.changed.get() + 1);
-        if snapshot["accounts"].is_array() {
-            self.take_accounts(snapshot);
-        } else {
+    fn changed(&self) {
+        self.changes.set(self.changes.get() + 1);
+    }
+
+    async fn refresh_changed(&self, device: Option<&str>) {
+        self.changed();
+        if self.target.borrow().as_deref() == device {
             self.load_accounts(false).await;
         }
     }
@@ -1366,6 +1368,7 @@ impl Agents {
             .await
         {
             Ok(snapshot) => {
+                self.changed();
                 self.take_accounts(&snapshot);
                 Ok(Value::Nil)
             }

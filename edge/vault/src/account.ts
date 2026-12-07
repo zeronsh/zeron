@@ -165,13 +165,32 @@ export const cleanProfile = (profile: VaultAccountProfile | undefined): VaultAcc
   return out;
 };
 
-const KEY_AS_NAME = "that name holds the key itself; give it a name instead";
+const KEY_NAME_MAX = 48;
+const KEY_PREFIXES = ["sk-", "sk_", "xai-", "aiza", "ghp_", "gho_", "ghu_", "ghs_", "github_pat_"];
 
-const namesTheKey = (name: string | undefined, secret: unknown): boolean => {
+const looksLikeAKey = (name: string): boolean =>
+  name
+    .split(/\s+/)
+    .some(
+      (word) =>
+        KEY_PREFIXES.some((prefix) => word.toLowerCase().startsWith(prefix)) ||
+        word.split(/[^A-Za-z0-9_-]/).some((run) => run.length >= 16)
+    );
+
+const holdsTheKey = (name: string, secret: unknown): boolean => {
   const key = isObject(secret) ? secret.key : undefined;
-  if (name === undefined || typeof key !== "string" || key === "") return false;
+  if (typeof key !== "string" || key === "") return false;
   const squashed = name.replace(/\s+/g, "");
   return squashed.includes(key) || (squashed.length >= 8 && key.includes(squashed));
+};
+
+export const keyNameRefusal = (name: string | undefined, secret: unknown): string | undefined => {
+  if (name === undefined) return undefined;
+  if ([...name].length > KEY_NAME_MAX || /[\u0000-\u001f\u007f]/.test(name)) {
+    return `a key's name is one short line, ${KEY_NAME_MAX} characters at most`;
+  }
+  if (looksLikeAKey(name) || holdsTheKey(name, secret)) return "that name looks like a key; give it a name instead";
+  return undefined;
 };
 
 const flowAad = (userId: string, flowId: string): string => `${userId}|github|flow:${flowId}`;
@@ -418,7 +437,8 @@ export class VaultAccount extends DurableObject<Env> {
       const parsed = adapter.parseUpload(material, Date.now());
       if (!parsed.ok) return fail("bad_request", parsed.message);
       const cleaned = cleanProfile(profile);
-      if (namesTheKey(cleaned.displayName, parsed.secret)) return fail("bad_request", KEY_AS_NAME);
+      const refused = isKeyProvider(provider) ? keyNameRefusal(cleaned.displayName, parsed.secret) : undefined;
+      if (refused) return fail("bad_request", refused);
       const stored = await this.store(parsed.secret, authorizedDevices, cleaned);
       return stored.ok ? ok(null) : stored;
     });
@@ -458,15 +478,21 @@ export class VaultAccount extends DurableObject<Env> {
       if (row.kind !== "api-key") return fail("bad_request", "only an API key takes a name");
       const { displayName: _was, ...rest } = parseProfile(row.profile);
       const profile = cleanProfile(displayName === null ? rest : { ...rest, displayName });
-      if (profile.displayName !== undefined && namesTheKey(profile.displayName, await this.open(row))) {
-        return fail("bad_request", KEY_AS_NAME);
+      if (profile.displayName !== undefined) {
+        const refused = keyNameRefusal(profile.displayName, await this.open(row));
+        if (refused) return fail("bad_request", refused);
       }
-      this.sql.exec(
+      const written = this.sql.exec(
         "UPDATE accounts SET profile = ? WHERE slot = ? AND generation = ?",
         JSON.stringify(profile),
         slot,
         row.generation
-      );
+      ).rowsWritten;
+      if (written === 0) {
+        return this.row(slot)
+          ? fail("stale", `that ${provider} key changed while it was being renamed; try again`, 409)
+          : fail("not_found", `no such ${provider} account`);
+      }
       return ok(this.accountViews());
     });
   }

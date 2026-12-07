@@ -1694,6 +1694,11 @@ impl EngineRpc {
     }
 
     async fn forward_api_key(&self, target: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        if !zeron_rpc::caller().is_local() {
+            return Err(RpcError::Failed(
+                "An API key is sent to another device only from this computer's own Zeron.".into(),
+            ));
+        }
         if target.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX)
             || crate::cloud_accounts::is_cloud_accounts_target(target)
         {
@@ -2388,7 +2393,7 @@ fn forward_deadline(method: &str) -> std::time::Duration {
         }
         methods::INSTALL_HARNESS | methods::ADD_ACP_AGENT => Duration::from_secs(15 * 60),
         methods::LIST_ACP_REGISTRY => Duration::from_secs(60),
-        methods::ADD_AGENT_API_KEY => Duration::from_secs(120),
+        methods::ADD_AGENT_API_KEY => crate::agent_accounts::HERMES_KEY_TIMEOUT * 2,
         methods::GET_ACP_AGENT_SIGN_IN | methods::SIGN_OUT_ACP_AGENT => Duration::from_secs(90),
         methods::CHECK_HARNESS_UPDATES => Duration::from_secs(4 * 60),
         methods::APPLY_HARNESS_UPDATE => crate::harness_updates::APPLY_REPLY_DEADLINE,
@@ -5705,6 +5710,13 @@ impl RpcService for EngineRpc {
             methods::ADD_AGENT_API_KEY => {
                 if crate::runner::is_cloud_platform() {
                     return Err(RpcError::Failed(CLOUD_KEYS_IN_VAULT.into()));
+                }
+                if matches!(zeron_rpc::caller(), zeron_rpc::Caller::Peer { device: None }) {
+                    return Err(RpcError::Failed(
+                        "This computer takes an API key from another device only when the relay has \
+                         verified which of your devices sent it. Update Zeron there, or add the key here."
+                            .into(),
+                    ));
                 }
                 let p: AddAgentApiKeyParams = serde_json::from_value(params)
                     .map_err(|_| RpcError::BadParams("expected {harness, provider, key}".into()))?;
