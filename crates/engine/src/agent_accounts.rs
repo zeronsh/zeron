@@ -714,72 +714,10 @@ impl AgentAccounts {
     }
 
     fn restore_verified_claude_bindings(&self) {
-        let mut slots: Vec<Slot> = self
-            .read_slots(HarnessId::ClaudeCode)
-            .into_iter()
-            .filter(|slot| slot.credentials_verified)
-            .collect();
-        slots.sort_by_key(|slot| slot.saved_at);
-        let mut owners: HashMap<String, Option<String>> = HashMap::new();
-        for slot in &slots {
-            let Some(oauth) = slot
-                .credentials
-                .get("claudeAiOauth")
-                .and_then(|v| v.as_object())
-            else {
-                continue;
-            };
-            for field in ["accessToken", "refreshToken"] {
-                if let Some(token) = oauth
-                    .get(field)
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    owners
-                        .entry(token.to_owned())
-                        .and_modify(|owner| {
-                            if owner.as_deref() != Some(slot.account_key.as_str()) {
-                                *owner = None;
-                            }
-                        })
-                        .or_insert_with(|| Some(slot.account_key.clone()));
-                }
-            }
-        }
-        for slot in &slots {
-            let Some(oauth) = slot
-                .credentials
-                .get("claudeAiOauth")
-                .and_then(|v| v.as_object())
-            else {
-                continue;
-            };
-            let mut filtered = serde_json::Map::new();
-            for field in ["accessToken", "refreshToken"] {
-                if let Some(token) = oauth
-                    .get(field)
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    && owners.get(token).and_then(|o| o.as_deref())
-                        == Some(slot.account_key.as_str())
-                {
-                    filtered.insert(field.into(), serde_json::json!(token));
-                }
-            }
-            if filtered.is_empty() {
-                continue;
-            }
-            let org_uuid = slot
-                .claude_config
-                .as_ref()
-                .and_then(|cc| cc.get("oauthAccount"))
-                .and_then(|oa| str_field(oa, "organizationUuid"));
-            zeron_harness::model_context::remember_verified_claude_binding(
-                &serde_json::json!({ "claudeAiOauth": filtered }),
-                &slot.account_key,
-                org_uuid.as_deref(),
-            );
-        }
+        let _ = seed_verified_claude_bindings_for(
+            &self.inner.config.data_dir,
+            &self.inner.config.claude_config_file,
+        );
     }
 
     pub fn watch_snapshots(&self) -> tokio::sync::watch::Receiver<Option<AgentAccountsSnapshot>> {
@@ -1452,6 +1390,7 @@ impl AgentAccounts {
         match harness {
             HarnessId::ClaudeCode => {
                 let _claude_lock = self.claude_refresh_lock().await?;
+                let mut expected_live = ExpectedLiveOauth::Any;
                 for attempt in 0..2 {
                     let (live, warning, source) = self.read_claude_credentials_with_source().await;
                     if self.live_account_key(harness, None).await.as_deref()
@@ -1468,6 +1407,31 @@ impl AgentAccounts {
                             "Couldn't sign Claude out: {warning}"
                         )));
                     }
+                    let live_oauth = live
+                        .as_ref()
+                        .and_then(|v| v.get("claudeAiOauth"))
+                        .filter(|v| !v.is_null())
+                        .cloned();
+                    match (&expected_live, live_oauth.as_ref()) {
+                        (ExpectedLiveOauth::Any, _) => {}
+                        (ExpectedLiveOauth::None, Some(_)) => {
+                            return Err(EngineError::Other(
+                                "The live login changed while it was being removed — refresh and \
+                                 try again."
+                                    .into(),
+                            ));
+                        }
+                        (ExpectedLiveOauth::None, None) => {}
+                        (ExpectedLiveOauth::Same(prev), Some(curr)) if curr == prev => {}
+                        (ExpectedLiveOauth::Same(_), Some(_)) => {
+                            return Err(EngineError::Other(
+                                "The live login changed while it was being removed — refresh and \
+                                 try again."
+                                    .into(),
+                            ));
+                        }
+                        (ExpectedLiveOauth::Same(_), None) => {}
+                    }
                     if let Some(mut credentials) = live {
                         if let Some(map) = credentials.as_object_mut() {
                             map.remove("claudeAiOauth");
@@ -1477,7 +1441,13 @@ impl AgentAccounts {
                             .await
                         {
                             Ok(()) => break,
-                            Err(StoreWriteError::StoreChanged) if attempt == 0 => continue,
+                            Err(StoreWriteError::StoreChanged) if attempt == 0 => {
+                                expected_live = match live_oauth {
+                                    Some(oauth) => ExpectedLiveOauth::Same(oauth),
+                                    None => ExpectedLiveOauth::None,
+                                };
+                                continue;
+                            }
                             Err(StoreWriteError::StoreChanged) => {
                                 return Err(EngineError::Other(
                                     "Claude Code's credential store changed while signing out — \
@@ -5500,6 +5470,158 @@ fn claude_oauth_fingerprint(
         str_field(oauth, "refreshToken"),
         oauth.get("expiresAt").and_then(|v| v.as_i64()),
     ))
+}
+
+enum ActiveClaudeScope {
+    Missing,
+    Known(Option<(String, Option<String>)>),
+    Unreadable,
+}
+
+fn read_active_claude_scope(claude_config_file: &Path) -> ActiveClaudeScope {
+    let raw = match std::fs::read_to_string(claude_config_file) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return ActiveClaudeScope::Missing;
+        }
+        Err(_) => return ActiveClaudeScope::Unreadable,
+    };
+    let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return ActiveClaudeScope::Unreadable;
+    };
+    if !cfg.is_object() {
+        return ActiveClaudeScope::Unreadable;
+    }
+    let scope = cfg.get("oauthAccount").and_then(|oauth| {
+        let account_key =
+            str_field(oauth, "accountUuid").or_else(|| str_field(oauth, "emailAddress"))?;
+        let org = str_field(oauth, "organizationUuid")
+            .or_else(|| str_field(oauth, "organization_uuid"))
+            .or_else(|| str_field(oauth, "org_uuid"))
+            .or_else(|| str_field(oauth, "orgUuid"))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Some((account_key, org))
+    });
+    ActiveClaudeScope::Known(scope)
+}
+
+fn slot_claude_org(slot: &Slot) -> Option<String> {
+    slot.claude_config
+        .as_ref()
+        .and_then(|cc| cc.get("oauthAccount"))
+        .and_then(|oa| {
+            str_field(oa, "organizationUuid")
+                .or_else(|| str_field(oa, "organization_uuid"))
+                .or_else(|| str_field(oa, "org_uuid"))
+                .or_else(|| str_field(oa, "orgUuid"))
+        })
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn seed_verified_claude_bindings_from_data_dir(data_dir: &Path) -> bool {
+    let cfg = AgentAccountsConfig::detect(data_dir);
+    seed_verified_claude_bindings_for(data_dir, &cfg.claude_config_file)
+}
+
+pub(crate) fn seed_verified_claude_bindings_for(
+    data_dir: &Path,
+    claude_config_file: &Path,
+) -> bool {
+    let active_scope = match read_active_claude_scope(claude_config_file) {
+        ActiveClaudeScope::Missing => None,
+        ActiveClaudeScope::Known(Some(scope)) => Some(scope),
+        ActiveClaudeScope::Known(None) | ActiveClaudeScope::Unreadable => return false,
+    };
+    let dir = data_dir
+        .join("agent-accounts")
+        .join(harness_slug(HarnessId::ClaudeCode));
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return false;
+    };
+    let mut slots: Vec<Slot> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Some(slot) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Slot>(&raw).ok())
+            && slot.harness == HarnessId::ClaudeCode
+            && slot.credentials_verified
+        {
+            slots.push(slot);
+        }
+    }
+    if slots.is_empty() {
+        return false;
+    }
+    slots.sort_by_key(|slot| slot.saved_at);
+    let mut owners: HashMap<String, Option<(String, Option<String>)>> = HashMap::new();
+    for slot in &slots {
+        let Some(oauth) = slot
+            .credentials
+            .get("claudeAiOauth")
+            .and_then(|v| v.as_object())
+        else {
+            continue;
+        };
+        let scope = (slot.account_key.clone(), slot_claude_org(slot));
+        for field in ["accessToken", "refreshToken"] {
+            if let Some(token) = oauth
+                .get(field)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                owners
+                    .entry(token.to_owned())
+                    .and_modify(|owner| {
+                        if owner.as_ref() != Some(&scope) {
+                            *owner = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(scope.clone()));
+            }
+        }
+    }
+    let mut changed = false;
+    for slot in &slots {
+        let scope = (slot.account_key.clone(), slot_claude_org(slot));
+        if let Some(ref active) = active_scope
+            && active != &scope
+        {
+            continue;
+        }
+        let Some(oauth) = slot
+            .credentials
+            .get("claudeAiOauth")
+            .and_then(|v| v.as_object())
+        else {
+            continue;
+        };
+        let mut filtered = serde_json::Map::new();
+        for field in ["accessToken", "refreshToken"] {
+            if let Some(token) = oauth
+                .get(field)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                && owners.get(token).and_then(|o| o.as_ref()) == Some(&scope)
+            {
+                filtered.insert(field.into(), serde_json::json!(token));
+            }
+        }
+        if filtered.is_empty() {
+            continue;
+        }
+        changed |= zeron_harness::model_context::remember_verified_claude_binding(
+            &serde_json::json!({ "claudeAiOauth": filtered }),
+            &slot.account_key,
+            scope.1.as_deref(),
+        );
+    }
+    changed
 }
 
 fn claude_identity(cfg: &serde_json::Value) -> Option<(String, String, serde_json::Value)> {
@@ -9597,6 +9719,75 @@ mod snapshot_watch_tests {
         assert_eq!(
             final_mirrored["mcpOAuth"]["srv"]["token"].as_str(),
             Some("mirrored-sibling")
+        );
+
+        let signout_dir = tempfile::tempdir().unwrap();
+        let signout_cfg = AgentAccountsConfig::isolated(signout_dir.path());
+        let signout_accounts = AgentAccounts::new(signout_cfg.clone());
+        let signout_creds_path = signout_cfg.claude_creds_file();
+        write(&signout_creds_path, &initial_oauth.to_string());
+        write(
+            &signout_cfg.claude_config_file,
+            &serde_json::json!({
+                "oauthAccount": { "accountUuid": "u-a", "emailAddress": "a@example.com" }
+            })
+            .to_string(),
+        );
+        let signout_competing = serde_json::json!({
+            "claudeAiOauth": { "accessToken": "at-b-signout-competing", "refreshToken": "rt-b-signout-competing", "expiresAt": 2000 }
+        })
+        .to_string();
+        let hook_path = signout_creds_path.clone();
+        *lock(&BEFORE_EXISTING_WRITE_COMMIT) = Some(Box::new(move || {
+            std::fs::write(&hook_path, signout_competing).unwrap();
+            true
+        }));
+        let err = signout_accounts
+            .sign_out(HarnessId::ClaudeCode, None, "u-a")
+            .await
+            .unwrap_err();
+        *lock(&BEFORE_EXISTING_WRITE_COMMIT) = None;
+        assert!(err.to_string().contains("The live login changed"), "{err}");
+        assert_eq!(
+            read_json(&signout_creds_path)
+                .unwrap()["claudeAiOauth"]["accessToken"]
+                .as_str(),
+            Some("at-b-signout-competing")
+        );
+        assert_eq!(
+            read_json(&signout_cfg.claude_config_file)
+                .unwrap()["oauthAccount"]["accountUuid"]
+                .as_str(),
+            Some("u-a")
+        );
+
+        write(&signout_creds_path, &initial_oauth.to_string());
+        let signout_mirrored = serde_json::json!({
+            "claudeAiOauth": { "accessToken": "at-a-live", "refreshToken": "rt-a-live", "expiresAt": 1000 },
+            "mcpOAuth": { "srv": { "token": "kept-on-signout" } }
+        })
+        .to_string();
+        let hook_path = signout_creds_path.clone();
+        *lock(&BEFORE_EXISTING_WRITE_COMMIT) = Some(Box::new(move || {
+            std::fs::write(&hook_path, signout_mirrored).unwrap();
+            true
+        }));
+        signout_accounts
+            .sign_out(HarnessId::ClaudeCode, None, "u-a")
+            .await
+            .unwrap();
+        *lock(&BEFORE_EXISTING_WRITE_COMMIT) = None;
+        let signed_out_creds = read_json(&signout_creds_path).unwrap();
+        assert!(signed_out_creds.get("claudeAiOauth").is_none());
+        assert_eq!(
+            signed_out_creds["mcpOAuth"]["srv"]["token"].as_str(),
+            Some("kept-on-signout")
+        );
+        assert!(
+            read_json(&signout_cfg.claude_config_file)
+                .unwrap()
+                .get("oauthAccount")
+                .is_none()
         );
     }
 

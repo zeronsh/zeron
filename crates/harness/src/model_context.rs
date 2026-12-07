@@ -320,20 +320,24 @@ pub fn remember_verified_claude_binding(
     credentials: &serde_json::Value,
     account_key: &str,
     org_uuid: Option<&str>,
-) {
+) -> bool {
     if account_key.is_empty() {
-        return;
+        return false;
     }
     let Some(oauth) = credentials.get("claudeAiOauth").and_then(|v| v.as_object()) else {
-        return;
+        return false;
     };
     let identity = VerifiedClaudeIdentity {
         account: account_key.to_owned(),
-        org: org_uuid.filter(|s| !s.is_empty()).map(str::to_owned),
+        org: org_uuid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
     };
     let mut table = verified_bindings()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut changed = false;
     for key in ["accessToken", "refreshToken"] {
         if let Some(token) = oauth
             .get(key)
@@ -341,6 +345,14 @@ pub fn remember_verified_claude_binding(
             .filter(|s| !s.is_empty())
         {
             let digest = token_digest(token);
+            let already_same = table
+                .iter()
+                .rev()
+                .find(|(d, _)| *d == digest)
+                .is_some_and(|(_, existing)| *existing == identity);
+            if !already_same {
+                changed = true;
+            }
             table.retain(|(d, _)| *d != digest);
             if table.len() >= MAX_VERIFIED_BINDINGS {
                 table.pop_front();
@@ -348,6 +360,7 @@ pub fn remember_verified_claude_binding(
             table.push_back((digest, identity.clone()));
         }
     }
+    changed
 }
 
 fn lookup_verified_claude_binding(

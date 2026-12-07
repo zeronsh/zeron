@@ -218,6 +218,16 @@ async fn list_inner(
     force: bool,
     lease: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
 ) -> Result<Vec<Model>, HarnessError> {
+    list_inner_with_claude_config(root, harness, force, lease, None).await
+}
+
+async fn list_inner_with_claude_config(
+    root: &Path,
+    harness: Arc<dyn Harness>,
+    force: bool,
+    lease: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
+    claude_config_override: Option<&Path>,
+) -> Result<Vec<Model>, HarnessError> {
     let hosted = crate::hosted_models::HostedModels::shared(root);
     let overlay = |catalog: ModelCatalog, cli: Option<&str>| {
         let source = if catalog.source == "static" {
@@ -249,6 +259,28 @@ async fn list_inner(
                 tracing::warn!(code = %failure.code, error = %failure, "Model discovery context unavailable");
                 HarnessError::from(failure)
             })?;
+    }
+    if harness.id() == zeron_proto::HarnessId::ClaudeCode
+        && initial.as_ref().is_some_and(|ctx| !ctx.cacheable)
+    {
+        let seed_root = root.to_path_buf();
+        let seed_cfg = claude_config_override.map(Path::to_path_buf);
+        let seeded = tokio::task::spawn_blocking(move || match seed_cfg {
+            Some(cfg) => crate::agent_accounts::seed_verified_claude_bindings_for(&seed_root, &cfg),
+            None => crate::agent_accounts::seed_verified_claude_bindings_from_data_dir(&seed_root),
+        })
+        .await
+        .unwrap_or(false);
+        if seeded {
+            initial = harness
+                .resolve_model_context(Duration::from_millis(1500))
+                .await
+                .map_err(|error| {
+                    let failure = CatalogFailure::from(error);
+                    tracing::warn!(code = %failure.code, error = %failure, "Model discovery context unavailable");
+                    HarnessError::from(failure)
+                })?;
+        }
     }
     let Some(context) = initial else {
         if harness.id() == zeron_proto::HarnessId::ClaudeCode {
@@ -1468,6 +1500,278 @@ mod tests {
         assert!(
             downgraded.to_string().contains("context changed; retry"),
             "a cacheable request whose context becomes uncacheable mid-probe must not persist and must retry: {downgraded}"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_list_models_before_account_detection_seeds_verified_slot_and_hits_disk_cache() {
+        struct OpaqueStartupProbe {
+            credentials: std::sync::Mutex<serde_json::Value>,
+            fail_live: std::sync::atomic::AtomicBool,
+            probe_calls: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Harness for OpaqueStartupProbe {
+            fn id(&self) -> zeron_proto::HarnessId {
+                zeron_proto::HarnessId::ClaudeCode
+            }
+            fn display_name(&self) -> &str {
+                "Claude"
+            }
+            fn supports_steering(&self) -> bool {
+                false
+            }
+            fn steering_mode(&self) -> zeron_proto::SteeringMode {
+                zeron_proto::SteeringMode::TurnBoundary
+            }
+            fn reasoning_levels(&self) -> &[zeron_proto::ReasoningLevel] {
+                &[]
+            }
+            fn model_context(&self) -> Result<Option<ModelContext>, HarnessError> {
+                let creds = self.credentials.lock().unwrap().clone();
+                if let Some((acct, org)) =
+                    zeron_harness::model_context::verified_claude_binding_for_test(&creds)
+                {
+                    let org_tag = org.as_deref().unwrap_or("none");
+                    Ok(Some(ModelContext {
+                        hash: format!("verified-{acct}-{org_tag}"),
+                        sample_fingerprint: Some(creds.to_string()),
+                        binary_path: "fixture".into(),
+                        binary_version: Some("1.0.0".into()),
+                        cacheable: true,
+                    }))
+                } else {
+                    Ok(Some(ModelContext {
+                        hash: format!("uncached-{}", creds),
+                        sample_fingerprint: Some(creds.to_string()),
+                        binary_path: "fixture".into(),
+                        binary_version: Some("1.0.0".into()),
+                        cacheable: false,
+                    }))
+                }
+            }
+            fn fallback_models(&self) -> Vec<Model> {
+                let mut rows = models();
+                rows[0].id = "static".into();
+                rows
+            }
+            async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+                Ok(models())
+            }
+            async fn model_catalog_with_context(
+                &self,
+                _force: bool,
+                _context: Option<&ModelContext>,
+            ) -> Result<ModelCatalog, HarnessError> {
+                self.probe_calls.fetch_add(1, SeqCst);
+                if self.fail_live.load(SeqCst) {
+                    return Err(HarnessError::Protocol("offline".into()));
+                }
+                Ok(ModelCatalog {
+                    models: models(),
+                    source: "live",
+                })
+            }
+            async fn run(
+                &self,
+                _: zeron_proto::RunRequest,
+                _: zeron_harness::RunControls,
+            ) -> Result<
+                futures::stream::BoxStream<'static, Result<zeron_proto::AgentEvent, HarnessError>>,
+                HarnessError,
+            > {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let slots_dir = data_dir.join("agent-accounts").join("claude-code");
+        std::fs::create_dir_all(&slots_dir).unwrap();
+        let claude_cfg = dir.path().join("claude.json");
+
+        let write_slot = |name: &str, account_key: &str, org: Option<&str>, at: &str, rt: &str, verified: bool| {
+            let mut oa = serde_json::json!({
+                "accountUuid": account_key,
+                "emailAddress": format!("{account_key}@example.com"),
+            });
+            if let Some(org) = org {
+                oa.as_object_mut()
+                    .unwrap()
+                    .insert("organizationUuid".into(), serde_json::json!(org));
+            }
+            let slot = serde_json::json!({
+                "id": name,
+                "harness": zeron_proto::HarnessId::ClaudeCode,
+                "accountKey": account_key,
+                "profile": {
+                    "email": format!("{account_key}@example.com"),
+                    "authKind": zeron_proto::AgentAuthKind::Oauth
+                },
+                "credentials": {
+                    "claudeAiOauth": {
+                        "accessToken": at,
+                        "refreshToken": rt,
+                        "expiresAt": 2000
+                    }
+                },
+                "claudeConfig": { "oauthAccount": oa },
+                "savedAt": 100,
+                "credentialsVerified": verified
+            });
+            std::fs::write(slots_dir.join(format!("{name}.json")), slot.to_string()).unwrap();
+        };
+
+        write_slot(
+            "slot-verified",
+            "startup-cold-acct",
+            Some("startup-cold-org"),
+            "startup-cold-at-1",
+            "startup-cold-rt-1",
+            true,
+        );
+        write_slot(
+            "slot-org-mismatch",
+            "startup-mismatch-acct",
+            Some("startup-org-one"),
+            "startup-mismatch-at-1",
+            "startup-mismatch-rt-1",
+            true,
+        );
+        write_slot(
+            "slot-legacy",
+            "startup-legacy-acct",
+            Some("startup-legacy-org"),
+            "startup-legacy-at-1",
+            "startup-legacy-rt-1",
+            false,
+        );
+
+        let verified_creds = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "startup-cold-at-1",
+                "refreshToken": "startup-cold-rt-1",
+                "expiresAt": 2000
+            }
+        });
+        assert!(
+            zeron_harness::model_context::verified_claude_binding_for_test(&verified_creds)
+                .is_none()
+        );
+        std::fs::write(
+            &claude_cfg,
+            serde_json::json!({
+                "oauthAccount": {
+                    "accountUuid": "startup-cold-acct",
+                    "organizationUuid": "startup-cold-org",
+                    "emailAddress": "startup-cold-acct@example.com"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let probe = Arc::new(OpaqueStartupProbe {
+            credentials: std::sync::Mutex::new(verified_creds),
+            fail_live: true.into(),
+            probe_calls: 0.into(),
+        });
+        let verified_ctx = context("verified-startup-cold-acct-startup-cold-org");
+        let cached_path = location(&data_dir, probe.as_ref(), &verified_ctx);
+        let mut persisted = models();
+        persisted[0].id = "cached-claude-subscription".into();
+        save(&cached_path, &verified_ctx, &persisted).unwrap();
+
+        let listed = list_inner_with_claude_config(
+            &data_dir,
+            probe.clone(),
+            false,
+            None,
+            Some(&claude_cfg),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            listed[0].id, "cached-claude-subscription",
+            "non-forced startup ListModels before account detection must seed verified slot binding and hit the persisted disk catalog"
+        );
+
+        let mismatch_creds = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "startup-mismatch-at-1",
+                "refreshToken": "startup-mismatch-rt-1",
+                "expiresAt": 2000
+            }
+        });
+        std::fs::write(
+            &claude_cfg,
+            serde_json::json!({
+                "oauthAccount": {
+                    "accountUuid": "startup-mismatch-acct",
+                    "organizationUuid": "startup-org-two",
+                    "emailAddress": "startup-mismatch-acct@example.com"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        *probe.credentials.lock().unwrap() = mismatch_creds.clone();
+        let mismatch_ctx = context("verified-startup-mismatch-acct-startup-org-one");
+        save(&location(&data_dir, probe.as_ref(), &mismatch_ctx), &mismatch_ctx, &persisted)
+            .unwrap();
+        let mismatch_listed = list_inner_with_claude_config(
+            &data_dir,
+            probe.clone(),
+            false,
+            None,
+            Some(&claude_cfg),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mismatch_listed[0].id, "static",
+            "slot whose organization scope differs from active config must not be seeded or hit disk cache"
+        );
+        assert!(
+            zeron_harness::model_context::verified_claude_binding_for_test(&mismatch_creds)
+                .is_none()
+        );
+
+        let legacy_creds = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "startup-legacy-at-1",
+                "refreshToken": "startup-legacy-rt-1",
+                "expiresAt": 2000
+            }
+        });
+        std::fs::write(
+            &claude_cfg,
+            serde_json::json!({
+                "oauthAccount": {
+                    "accountUuid": "startup-legacy-acct",
+                    "organizationUuid": "startup-legacy-org",
+                    "emailAddress": "startup-legacy-acct@example.com"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        *probe.credentials.lock().unwrap() = legacy_creds.clone();
+        let legacy_listed = list_inner_with_claude_config(
+            &data_dir,
+            probe,
+            false,
+            None,
+            Some(&claude_cfg),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            legacy_listed[0].id, "static",
+            "unverified legacy slot must not be seeded"
+        );
+        assert!(
+            zeron_harness::model_context::verified_claude_binding_for_test(&legacy_creds).is_none()
         );
     }
 }

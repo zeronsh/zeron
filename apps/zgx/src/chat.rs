@@ -1545,10 +1545,14 @@ impl Chats {
             .unwrap_or_default()
     }
 
-    fn catalog_probe_revision(&self, id: &str) -> Option<u64> {
+    fn advance_catalog_probe_revision(&self, id: &str) -> Option<u64> {
         let mut revisions = self.harness_revisions.borrow_mut();
         let entry = revisions.entry(id.to_owned()).or_default();
-        (!entry.account_refresh).then_some(entry.rev)
+        if entry.account_refresh {
+            return None;
+        }
+        entry.rev = entry.rev.wrapping_add(1);
+        Some(entry.rev)
     }
 
     fn catalog_probe_current(&self, id: &str, expected_rev: u64) -> bool {
@@ -1710,7 +1714,7 @@ impl Chats {
         }
         let probe_ids: Vec<(String, u64)> = ids
             .into_iter()
-            .filter_map(|id| self.catalog_probe_revision(&id).map(|rev| (id, rev)))
+            .filter_map(|id| self.advance_catalog_probe_revision(&id).map(|rev| (id, rev)))
             .collect();
         let left = Rc::new(Cell::new(probe_ids.len()));
         if probe_ids.is_empty() {
@@ -1855,7 +1859,7 @@ impl Chats {
         }
         let probe_ids: Vec<(String, u64)> = added_ids
             .into_iter()
-            .filter_map(|id| self.catalog_probe_revision(&id).map(|rev| (id, rev)))
+            .filter_map(|id| self.advance_catalog_probe_revision(&id).map(|rev| (id, rev)))
             .collect();
         if probe_ids.is_empty() {
             self.publish_catalog();
@@ -8328,7 +8332,7 @@ mod tests {
         );
         assert!(!chats.known_remotes.borrow().contains_key("desktop"));
 
-        let recovery_rev = chats.catalog_probe_revision("claude-code").unwrap();
+        let recovery_rev = chats.advance_catalog_probe_revision("claude-code").unwrap();
         let fresh_rev = chats.advance_account_refresh_revision("claude-code");
         assert_ne!(recovery_rev, fresh_rev);
         chats.advance_catalog_turn();
@@ -8338,7 +8342,7 @@ mod tests {
         );
         chats.retain_harnesses(&["claude-code".into(), "codex".into()]);
         assert_eq!(
-            chats.catalog_probe_revision("claude-code"),
+            chats.advance_catalog_probe_revision("claude-code"),
             None,
             "general and forced catalog reloads must defer to an in-flight account refresh"
         );
@@ -8401,8 +8405,50 @@ mod tests {
         assert!(chats.models.borrow().get("claude-code").is_none());
 
         *chats.harnesses.borrow_mut() = vec![json!({ "id": "claude-code" })];
-        let superseded_startup_rev = chats.catalog_probe_revision("claude-code").unwrap();
+        let original_probe_rev = chats.advance_catalog_probe_revision("claude-code").unwrap();
+        let replacement_probe_rev = chats.advance_catalog_probe_revision("claude-code").unwrap();
+        assert_ne!(
+            original_probe_rev, replacement_probe_rev,
+            "harness recovery starting a replacement probe must advance the harness revision"
+        );
+        assert!(
+            !chats.catalog_probe_current("claude-code", original_probe_rev),
+            "older catalog probe must be superseded immediately when recovery starts a replacement"
+        );
+        assert_eq!(
+            chats.apply_catalog_probe_models(
+                "claude-code",
+                replacement_probe_rev,
+                Some(vec![json!({ "id": "claude-replacement" })]),
+                false,
+            ),
+            Some(true),
+            "replacement probe finishing first commits its models"
+        );
+        assert_eq!(
+            chats.apply_catalog_probe_models(
+                "claude-code",
+                original_probe_rev,
+                Some(vec![json!({ "id": "claude-older" })]),
+                false,
+            ),
+            None,
+            "older probe finishing after replacement must be discarded"
+        );
+        assert_eq!(
+            chats.models.borrow()["claude-code"][0]["id"],
+            "claude-replacement"
+        );
+        chats.models.borrow_mut().remove("claude-code");
+
+        let superseded_startup_rev = chats.advance_catalog_probe_revision("claude-code").unwrap();
         let failed_refresh_rev = chats.advance_account_refresh_revision("claude-code");
+        assert_eq!(
+            chats.advance_catalog_probe_revision("claude-code"),
+            None,
+            "harness recovery must not supersede an in-flight account refresh"
+        );
+        assert!(chats.account_refresh_current("claude-code", failed_refresh_rev));
         assert_eq!(
             chats.apply_account_refresh_models("claude-code", failed_refresh_rev, None),
             Some(false)
@@ -8438,16 +8484,16 @@ mod tests {
         assert!(!chats.needs_missing_recovery("claude-code", failed_refresh_rev));
 
         let inflight_rev = chats.advance_account_refresh_revision("claude-code");
-        assert_eq!(chats.catalog_probe_revision("claude-code"), None);
+        assert_eq!(chats.advance_catalog_probe_revision("claude-code"), None);
         chats.advance_connect_turn();
         assert!(!chats.account_refresh_current("claude-code", inflight_rev));
-        let post_reconnect_rev = chats.catalog_probe_revision("claude-code").unwrap();
+        let post_reconnect_rev = chats.advance_catalog_probe_revision("claude-code").unwrap();
         assert_ne!(
             post_reconnect_rev, inflight_rev,
             "reconnect clears account-refresh ownership and advances revision"
         );
 
-        let codex_rev = chats.catalog_probe_revision("codex").unwrap();
+        let codex_rev = chats.advance_catalog_probe_revision("codex").unwrap();
         assert!(chats.apply_recovered_models(
             "codex",
             codex_rev,
