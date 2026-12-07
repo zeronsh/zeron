@@ -6742,7 +6742,7 @@ fn tool_row(part: &Json, live: bool) -> Option<Value> {
     if let Some(target) = &target {
         fields.push(("target", Value::from(target.as_str())));
     }
-    if let Some(call) = call_text(part).filter(|c| Some(c) != target.as_ref()) {
+    if let Some(call) = call_text(part).filter(|c| Some(c) != target.as_ref() || c.chars().count() > 56) {
         fields.push(("call", Value::from(call.as_str())));
     }
     if part["isError"].as_bool() == Some(true) {

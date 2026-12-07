@@ -125,6 +125,7 @@ local TOOLS = {
 		output_bytes = #WHOLE,
 		exit_code = 0,
 		chat = "c1",
+		execution_key = "ek-p9",
 	},
 }
 

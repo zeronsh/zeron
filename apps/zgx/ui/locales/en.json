@@ -1239,11 +1239,6 @@
         "on": "Chats keep working, and other devices can reach them.",
         "off": "When you quit, Zeron stops once its chats are done.",
         "terms": "background quit close engine agents running stop memory battery"
-      },
-      "async_delegation": {
-        "label": "Delegate in the background",
-        "description": "Agents hand work to subagents on any provider or device, end their turn, and are woken with the results. Off, they wait for each one. Applies to each chat's next turn.",
-        "terms": "subagents, orchestration, waiting, async"
       }
     },
     "engine": {

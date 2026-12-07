@@ -1,5 +1,6 @@
 local locale = require("@self/locale")
-local FoldButton = require("@self/fold_button")
+local Icon = require("@self/icon")
+local control = require("@self/control")
 
 local M = {}
 
@@ -9,6 +10,9 @@ export type Output = { kind: "output", lines: { string }, more: number? }
 export type Stat = { path: string, added: number, removed: number }
 export type Tool = {
 	id: string,
+	kind: string?,
+	call: string?,
+	prose: boolean?,
 	output: string?,
 	exit_code: number?,
 	output_truncated: boolean?,
@@ -31,6 +35,7 @@ M.KEEP_LINES = 400
 local LINE_CHARS = 2000
 local TAB = 8
 local FADE_LINES = 1.5
+local OUT_LINE = 18
 local LINE = 20
 local NUM, SIGN = 36, 16
 
@@ -48,9 +53,7 @@ M.fetch_output = function(chat: string, id: string, execution_key: string?): any
 end
 
 local function put(store: State<{ [string]: Blob }>, key: string, blob: Blob)
-	local now = table.clone(store:peek())
-	now[key] = blob
-	store:set(now)
+	store:set_key(key, blob)
 end
 
 local function word(err: any): string
@@ -344,6 +347,15 @@ local WHY = {
 	running = "ds.tool_detail.whole_running",
 }
 
+local function divider(): Node
+	return ui.div {
+		w_full = true,
+		h = 1,
+		bg = "$border.subtle",
+		shrink = 0,
+	}
+end
+
 local function mono_note(text: () -> string, color: string): Node
 	return ui.text {
 		text,
@@ -351,16 +363,180 @@ local function mono_note(text: () -> string, color: string): Node
 		px = "$space.3",
 		font = "$font.mono",
 		text_size = "$font.size.xs",
-		line_height = "$font.line.xs",
+		line_height = ui.raw(OUT_LINE, "crisp mono leading inside tool cards"),
 		color = color,
 	}
 end
 
-local function output_view(source: () -> Source, tool: () -> Tool): Node
+local CopyButton = ui.component(function(props: { text: () -> string, compact: boolean? }): Node
+	local copied = ui.use_state(false)
+	local stop: (() -> ())? = nil
+	local function copy()
+		local body = props.text()
+		if body == "" then
+			return
+		end
+		ui.clipboard.write(body)
+		copied:set(true)
+		if stop then
+			stop()
+		end
+		stop = ui.after(1400, function()
+			copied:set(false)
+		end)
+	end
+	if props.compact then
+		return ui.button {
+			label = function(): string
+				return if copied:get() then locale.s("ds.markdown.copied") else locale.s("common.copy")
+			end,
+			w = 22,
+			h = 22,
+			p = 0,
+			shrink = 0,
+			items = "center",
+			justify = "center",
+			rounded = "$radius.sm",
+			bg = "#00000000",
+			color = function(): string
+				return if copied:get() then "$success" else "$text.tertiary"
+			end,
+			hover = { bg = "$hover", color = "$text.primary" },
+			active = { bg = "$pressed" },
+			focus = control.ring,
+			cursor = "pointer",
+			selectable = false,
+			on_click = copy,
+			Icon {
+				name = function()
+					return if copied:get() then "check" else "copy"
+				end,
+				size = 12,
+			},
+		}
+	end
+	return ui.button {
+		label = function(): string
+			return if copied:get() then locale.s("ds.markdown.copied") else locale.s("common.copy")
+		end,
+		h = 22,
+		px = "$space.2",
+		gap = "$space.1",
+		shrink = 0,
+		items = "center",
+		rounded = "$radius.sm",
+		bg = "#00000000",
+		color = function(): string
+			return if copied:get() then "$success" else "$text.tertiary"
+		end,
+		hover = { bg = "$hover", color = "$text.primary" },
+		active = { bg = "$pressed" },
+		focus = control.ring,
+		cursor = "pointer",
+		selectable = false,
+		on_click = copy,
+		Icon {
+			name = function()
+				return if copied:get() then "check" else "copy"
+			end,
+			size = 12,
+		},
+		ui.text {
+			function(): string
+				return if copied:get() then locale.s("ds.markdown.copied") else locale.s("common.copy")
+			end,
+			text_size = "$font.size.xs",
+		},
+	}
+end)
+
+local function call_header(now: () -> Tool): Node
+	return ui.row {
+		w_full = true,
+		px = "$space.3",
+		py = "$space.2",
+		gap = "$space.2",
+		items = "start",
+		class = "tool-call-header",
+		ui.show(
+			function(): boolean
+				local t = now()
+				return t.kind == "exec" and not t.prose
+			end,
+			ui.text {
+				"$",
+				literal = true,
+				shrink = 0,
+				selectable = false,
+				font = "$font.mono",
+				text_size = "$font.size.xs",
+				line_height = ui.raw(OUT_LINE, "aligned with the command text"),
+				color = "$text.tertiary",
+			}
+		),
+		ui.text {
+			function(): string
+				local c = now().call
+				return if type(c) == "string" then c else ""
+			end,
+			literal = true,
+			wrap = true,
+			grow = 1,
+			min_w = 0,
+			font = if now().prose then nil else "$font.mono",
+			text_size = if now().prose then "$font.size.sm" else "$font.size.xs",
+			line_height = if now().prose then "$font.line.sm" else ui.raw(OUT_LINE, "comfortable mono leading"),
+			color = "$text.primary",
+		},
+		CopyButton {
+			text = function(): string
+				local c = now().call
+				return if type(c) == "string" then c else ""
+			end,
+			compact = true,
+		},
+	}
+end
+
+local function affordance_button(affordance: () -> (string?, string?)): Node
+	return ui.button {
+		label = function(): string
+			local _, label = affordance()
+			return label or ""
+		end,
+		h = 22,
+		px = "$space.2",
+		shrink = 0,
+		items = "center",
+		rounded = "$radius.sm",
+		bg = "#00000000",
+		color = "$text.secondary",
+		hover = { bg = "$hover", color = "$text.primary" },
+		active = { bg = "$pressed", color = "$text.primary" },
+		focus = control.ring,
+		cursor = "pointer",
+		selectable = false,
+		on_click = function()
+			local r = affordance()
+			if r then
+				request_blob(r)
+			end
+		end,
+		ui.text {
+			function(): string
+				local _, label = affordance()
+				return label or ""
+			end,
+			text_size = "$font.size.xs",
+			weight = "$font.weight.medium",
+		},
+	}
+end
+
+local function output_view(source: () -> Source, tool: () -> Tool, affordance: () -> (string?, string?)): Node
 	local cleaned = ui.computed(function(): Clean
 		return M.clean(source().text or "")
 	end)
-	local line = (ui.theme.get("font.line.xs") :: number?) or 14
 	local function whole(): string?
 		return whole_key(tool())
 	end
@@ -402,6 +578,9 @@ local function output_view(source: () -> Source, tool: () -> Tool): Node
 		end
 		return locale.s(WHY[b.error or ""] or "ds.tool_detail.whole_failed")
 	end
+	local function full_text(): string
+		return join_lines(cleaned:get().lines, nil)
+	end
 	local function text(): string
 		local c = cleaned:get()
 		if folded() then
@@ -413,11 +592,15 @@ local function output_view(source: () -> Source, tool: () -> Tool): Node
 		local c = tool().exit_code or cleaned:get().exit_code
 		return if c and c ~= 0 then c else nil
 	end
-	local function failed(): boolean
-		return tool().failed == true or code() ~= nil
-	end
 	local function more(): number
 		return if folded() then 0 else source().more
+	end
+	local function has_affordance(): boolean
+		local r = affordance()
+		return r ~= nil
+	end
+	local function has_footer(): boolean
+		return code() ~= nil or long() or has_affordance() or trouble() ~= nil
 	end
 	local function label(): string
 		if loading() then
@@ -429,19 +612,11 @@ local function output_view(source: () -> Source, tool: () -> Tool): Node
 	end
 	return ui.column {
 		w_full = true,
-		gap = "$space.1",
 		class = "tool-output",
 		ui.column {
 			w_full = true,
 			py = "$space.2",
 			gap = "$space.1",
-			rounded = "$radius.md",
-			bg = "$zeron.code.wash",
-			border = 1,
-			border_color = function(): string
-				return if failed() then "$zeron.tone.danger.edge" else "#00000000"
-			end,
-			overflow = "hidden",
 			ui.show(function(): boolean
 				return cleaned:get().earlier or source().earlier == true
 			end, mono_note(function(): string
@@ -451,27 +626,42 @@ local function output_view(source: () -> Source, tool: () -> Tool): Node
 				function(): boolean
 					return #cleaned:get().lines > 0
 				end,
-				ui.column {
+				ui.row {
 					w_full = true,
 					min_w = 0,
-					fade = function(): { number }
-						return if folded() and #cleaned:get().lines > M.FOLD_LINES then { 0, line * FADE_LINES } else { 0, 0 }
-					end,
-					ui.scroll_x {
-						w_full = true,
-						fade_x = { 16, 32 },
-						fade_overflow = true,
-						ui.text {
-							text,
-							literal = true,
-							class = "tool-output-text",
-							px = "$space.3",
-							font = "$font.mono",
-							text_size = "$font.size.xs",
-							line_height = "$font.line.xs",
-							color = "$text.secondary",
+					items = "start",
+					ui.column {
+						grow = 1,
+						min_w = 0,
+						fade = function(): { number }
+							return if folded() and #cleaned:get().lines > M.FOLD_LINES then { 0, OUT_LINE * FADE_LINES } else { 0, 0 }
+						end,
+						ui.scroll_x {
+							w_full = true,
+							fade_x = { 16, 32 },
+							fade_overflow = true,
+							ui.text {
+								text,
+								literal = true,
+								class = "tool-output-text",
+								px = "$space.3",
+								font = "$font.mono",
+								text_size = "$font.size.xs",
+								line_height = ui.raw(OUT_LINE, "comfortable mono leading"),
+								color = "$text.secondary",
+							},
 						},
 					},
+					ui.show(
+						function(): boolean
+							return not has_footer()
+						end,
+						ui.div {
+							pr = "$space.2",
+							shrink = 0,
+							CopyButton { text = full_text, compact = true },
+						}
+					),
 				}
 			),
 			ui.show(function(): boolean
@@ -479,57 +669,124 @@ local function output_view(source: () -> Source, tool: () -> Tool): Node
 			end, mono_note(function(): string
 				return locale.s("ds.tool_detail.more_lines", { n = more() })
 			end, "$text.tertiary")),
-			ui.show(
-				function(): boolean
-					return code() ~= nil
-				end,
-				ui.text {
-					function(): string
-						return locale.s("ds.tool_detail.exit_code", { code = tostring(code() or 0) })
-					end,
-					class = "tool-exit-code",
-					px = "$space.3",
-					text_size = "$font.size.xs",
-					line_height = "$font.line.xs",
-					color = "$zeron.tone.danger.ink",
-				}
-			),
 		},
 		ui.show(
-			function(): boolean
-				return trouble() ~= nil
-			end,
-			ui.text {
-				function(): string
-					return trouble() or ""
-				end,
-				class = "tool-output-trouble",
-				px = "$space.1",
-				text_size = "$font.size.xs",
-				line_height = "$font.line.xs",
-				color = "$text.tertiary",
-			}
-		),
-		ui.show(
-			long,
-			FoldButton.FoldButton {
-				label = label,
-				open = is_open,
-				class = "tool-output-fold",
-				on_click = function()
-					if loading() then
-						return
-					end
-					local opening = not is_open()
-					local all = table.clone(OUTPUT_OPEN:peek())
-					all[open_key()] = if opening then true else nil
-					OUTPUT_OPEN:set(all)
-					local t = tool()
-					if opening and whole_key(t) and type(t.chat) == "string" and t.chat ~= "" and type(t.id) == "string" and t.id ~= "" then
-						request_whole(t.chat, t.id, t.execution_key)
-					end
-				end,
-				place = { self = "start" },
+			has_footer,
+			ui.column {
+				w_full = true,
+				divider(),
+				ui.row {
+					w_full = true,
+					min_h = 30,
+					px = "$space.1",
+					py = "$space.1",
+					gap = "$space.1",
+					items = "center",
+					selectable = false,
+					ui.show(
+						function(): boolean
+							return code() ~= nil
+						end,
+						ui.row {
+							class = "tool-exit-code",
+							ml = "$space.2",
+							h = 20,
+							px = ui.raw(6, "compact status pill"),
+							gap = ui.raw(5, "dot to label"),
+							items = "center",
+							shrink = 0,
+							rounded = "$radius.sm",
+							bg = "$zeron.tone.danger.wash",
+							border = 1,
+							border_color = "$zeron.tone.danger.edge",
+							ui.div {
+								w = 5,
+								h = 5,
+								rounded = "$radius.full",
+								bg = "$zeron.tone.danger.ink",
+								shrink = 0,
+							},
+							ui.text {
+								function(): string
+									return locale.s("ds.tool_detail.exit_code", { code = tostring(code() or 0) })
+								end,
+								text_size = "$font.size.xs",
+								weight = "$font.weight.medium",
+								tabular = true,
+								color = "$zeron.tone.danger.ink",
+							},
+						}
+					),
+					ui.show(
+						long,
+						ui.button {
+							label = label,
+							expanded = is_open,
+							class = "tool-output-fold",
+							h = 22,
+							px = "$space.2",
+							gap = "$space.1",
+							shrink = 0,
+							items = "center",
+							rounded = "$radius.sm",
+							bg = "#00000000",
+							color = "$text.secondary",
+							hover = { bg = "$hover", color = "$text.primary" },
+							active = { bg = "$pressed", color = "$text.primary" },
+							focus = control.ring,
+							cursor = "pointer",
+							selectable = false,
+							on_click = function()
+								if loading() then
+									return
+								end
+								local opening = not is_open()
+								local all = table.clone(OUTPUT_OPEN:peek())
+								all[open_key()] = if opening then true else nil
+								OUTPUT_OPEN:set(all)
+								local t = tool()
+								if opening and whole_key(t) and type(t.chat) == "string" and t.chat ~= "" and type(t.id) == "string" and t.id ~= "" then
+									request_whole(t.chat, t.id, t.execution_key)
+								end
+							end,
+							Icon {
+								name = function()
+									return if is_open() then "alt-arrow-up" else "alt-arrow-down"
+								end,
+								size = 12,
+							},
+							ui.text {
+								label,
+								text_size = "$font.size.xs",
+								weight = "$font.weight.medium",
+							},
+						}
+					),
+					ui.show(has_affordance, affordance_button(affordance)),
+					ui.div { grow = 1 },
+					ui.show(
+						function(): boolean
+							return #cleaned:get().lines > 0
+						end,
+						CopyButton { text = full_text }
+					),
+				},
+				ui.show(
+					function(): boolean
+						return trouble() ~= nil
+					end,
+					ui.text {
+						function(): string
+							return trouble() or ""
+						end,
+						class = "tool-output-trouble",
+						px = "$space.3",
+						pb = "$space.2",
+						text_size = "$font.size.xs",
+						line_height = "$font.line.xs",
+						color = "$text.tertiary",
+					}
+				),
 			}
 		),
 	}
@@ -608,43 +865,96 @@ local function diff_view(d: Diff): Node
 			end
 		end
 	end
+	local has_head = type(d.path) == "string" and d.path ~= ""
 	return ui.column {
 		w_full = true,
-		rounded = "$radius.md",
-		bg = "$zeron.code.wash",
-		overflow = "hidden",
-		py = "$space.1",
 		class = "tool-diff",
-		label = if type(d.path) == "string" and d.path ~= "" then locale.t("ds.tool_detail.diff_of", { path = d.path }) else locale.t("ds.tool_detail.diff_of_file"),
-		ui.column { w_full = true, table.unpack(rows) },
+		label = if has_head then locale.t("ds.tool_detail.diff_of", { path = d.path :: string }) else locale.t("ds.tool_detail.diff_of_file"),
+		if has_head
+			then ui.column {
+				w_full = true,
+				ui.row {
+					w_full = true,
+					h = 30,
+					px = "$space.3",
+					gap = "$space.2",
+					items = "center",
+					selectable = false,
+					ui.text {
+						d.path :: string,
+						literal = true,
+						truncate = true,
+						grow = 1,
+						min_w = 0,
+						font = "$font.mono",
+						text_size = "$font.size.xs",
+						color = "$text.secondary",
+					},
+					if type(d.added) == "number" and d.added > 0
+						then ui.text { `+{d.added}`, shrink = 0, tabular = true, font = "$font.mono", text_size = "$font.size.xs", color = "$zeron.diff.added" }
+						else nil,
+					if type(d.removed) == "number" and d.removed > 0
+						then ui.text { `−{d.removed}`, shrink = 0, tabular = true, font = "$font.mono", text_size = "$font.size.xs", color = "$zeron.diff.removed" }
+						else nil,
+				},
+				divider(),
+			}
+			else nil,
+		ui.scroll_x {
+			w_full = true,
+			fade_x = { 16, 32 },
+			fade_overflow = true,
+			ui.column { w_full = true, py = "$space.1", table.unpack(rows) },
+		},
 		more_line(d.more),
 	}
 end
 
-local function stats_view(stats: { Stat }): Node
+local function stats_view(stats: { Stat }, affordance: () -> (string?, string?)): Node
 	local rows: { Node } = {}
 	if type(stats) == "table" then
 		for _, s in stats do
 			if type(s) == "table" then
 				table.insert(rows, ui.row {
+					w_full = true,
 					gap = "$space.2",
 					items = "center",
 					h = 24,
-					ui.text { if type(s.path) == "string" then s.path else "", literal = true, truncate = true, font = "$font.mono", text_size = "$font.size.xs", color = "$text.primary", min_w = 0 },
-					ui.text { `+{s.added or 0}`, shrink = 0, tabular = true, font = "$font.mono", text_size = "$font.size.xs", color = "$success" },
-					ui.text { `−{s.removed or 0}`, shrink = 0, tabular = true, font = "$font.mono", text_size = "$font.size.xs", color = "$danger" },
+					ui.text { if type(s.path) == "string" then s.path else "", literal = true, truncate = true, grow = 1, font = "$font.mono", text_size = "$font.size.xs", color = "$text.primary", min_w = 0 },
+					ui.text { `+{s.added or 0}`, shrink = 0, tabular = true, font = "$font.mono", text_size = "$font.size.xs", color = "$zeron.diff.added" },
+					ui.text { `−{s.removed or 0}`, shrink = 0, tabular = true, font = "$font.mono", text_size = "$font.size.xs", color = "$zeron.diff.removed" },
 				})
 			end
 		end
 	end
 	return ui.column {
 		w_full = true,
-		px = "$space.3",
-		py = "$space.1",
-		rounded = "$radius.md",
-		bg = "$zeron.code.wash",
 		class = "tool-stats",
-		table.unpack(rows),
+		ui.column {
+			w_full = true,
+			px = "$space.3",
+			py = "$space.2",
+			table.unpack(rows),
+		},
+		ui.show(
+			function(): boolean
+				local r = affordance()
+				return r ~= nil
+			end,
+			ui.column {
+				w_full = true,
+				divider(),
+				ui.row {
+					w_full = true,
+					min_h = 30,
+					px = "$space.1",
+					py = "$space.1",
+					items = "center",
+					selectable = false,
+					affordance_button(affordance),
+				},
+			}
+		),
 	}
 end
 
@@ -711,18 +1021,58 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
 		end
 		return nil, nil
 	end
+	local function has_call(): boolean
+		local c = now().call
+		return type(c) == "string" and c ~= ""
+	end
+	local function has_body(): boolean
+		if shown:get().key ~= "none" then
+			return true
+		end
+		local r = affordance()
+		return r ~= nil
+	end
+	local function failed(): boolean
+		local t = now()
+		return t.failed == true or (t.exit_code ~= nil and t.exit_code ~= 0)
+	end
 	return ui.column {
 		w_full = true,
-		gap = "$space.1",
+		min_w = 0,
+		rounded = "$radius.lg",
+		bg = "$zeron.prose.code.bg",
+		border = 1,
+		border_color = function(): string
+			return if failed() then "$zeron.tone.danger.edge" else "$zeron.prose.code.edge"
+		end,
+		overflow = "hidden",
 		class = "tool-detail",
+		ui.show(has_call, call_header(now)),
+		ui.show(function(): boolean
+			return has_call() and has_body()
+		end, divider()),
 		ui.presence(function(): string
 			return shown:get().key
 		end, function(key: string): Node
 			local s = shown:peek()
 			if key == "none" then
-				return ui.div {}
+				return ui.show(
+					function(): boolean
+						local r = affordance()
+						return r ~= nil
+					end,
+					ui.row {
+						w_full = true,
+						min_h = 30,
+						px = "$space.1",
+						py = "$space.1",
+						items = "center",
+						selectable = false,
+						affordance_button(affordance),
+					}
+				)
 			elseif key == "stats" then
-				return stats_view(s.value)
+				return stats_view(s.value, affordance)
 			elseif key == "output" then
 				return output_view(function(): Source
 					local t = now()
@@ -732,7 +1082,7 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
 						return { text = b.value.text, more = 0, earlier = b.value.trimmed == true }
 					end
 					return { text = if type(t.output) == "string" then t.output else "", more = 0 }
-				end, now)
+				end, now, affordance)
 			end
 			local v = s.value
 			if type(v) ~= "table" then
@@ -747,47 +1097,18 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
 			}
 			return output_view(function(): Source
 				return fetched
-			end, now)
+			end, now, affordance)
 		end),
-		ui.show(
-			function(): boolean
-				local r = affordance()
-				return r ~= nil
-			end,
-			ui.button {
-				label = function(): string
-					local _, label = affordance()
-					return label or ""
-				end,
-				self = "start",
-				h = 24,
-				px = "$space.1",
-				rounded = "$radius.md",
-				bg = "#00000000",
-				color = "$text.tertiary",
-				hover = { bg = "$hover", color = "$text.primary" },
-				active = { bg = "$pressed", color = "$text.primary" },
-				cursor = "pointer",
-				on_click = function()
-					local r = affordance()
-					if r then
-						request_blob(r)
-					end
-				end,
-				ui.text {
-					function(): string
-						local _, label = affordance()
-						return label or ""
-					end,
-					text_size = "$font.size.xs",
-				},
-			}
-		),
 	}
 end)
 
 function M.has(t: Tool): boolean
-	return has_output(t) or type(t.diff) == "table" or t.output_ref ~= nil or t.diff_ref ~= nil or (type(t.stats) == "table" and #t.stats > 0)
+	return (type(t.call) == "string" and t.call ~= "")
+		or has_output(t)
+		or type(t.diff) == "table"
+		or t.output_ref ~= nil
+		or t.diff_ref ~= nil
+		or (type(t.stats) == "table" and #t.stats > 0)
 end
 
 function M.forget()

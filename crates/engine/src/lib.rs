@@ -41,7 +41,6 @@ pub mod cloud_disk;
 pub mod commands;
 pub mod commit_credit;
 pub mod delegation;
-pub mod orchestration;
 pub mod credentials;
 pub mod deferred;
 pub mod desktop_notify;
@@ -251,7 +250,6 @@ impl EngineCore {
         let legacy_uploads_root = profile.claim_legacy_uploads_root()?;
         let device_id = load_or_create_device_id(data_dir)?;
         registry.load_prefs(data_dir);
-        let async_delegation = Arc::new(orchestration::AsyncDelegation::open(data_dir));
         let store = Arc::new(DocsStore::open(profile.store_root())?);
         if store.recovery().is_some() {
             runner::note_store_recovered(chrono::Utc::now().timestamp_millis());
@@ -259,7 +257,6 @@ impl EngineCore {
         let store_for_import = store.clone();
         let journal = Arc::new(RunJournal::open(profile.store_root().join("journals"))?);
         let sessions = SessionsEngine::new(device_id.clone(), journal, registry.clone());
-        sessions.set_async_delegation(async_delegation.clone());
         sessions.set_delegations(delegation::Delegations::open(profile.store_root()));
         let doc_host = DocHost::new(
             store.clone(),
@@ -286,7 +283,6 @@ impl EngineCore {
             },
         )?;
         doc_host.set_workspace(workspace.clone());
-        async_delegation.set_workspace(workspace.clone());
         if runner::is_cloud_platform() {
             let workspace = workspace.clone();
             registry.follow_cloud_choices(move |harness| workspace.cloud_agent_choices(harness));

@@ -87,22 +87,8 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
     else {
         return None;
     };
-    let is_zeron_cli = matches!(
-        call,
-        zeron_proto::ToolCall::Exec { command }
-            if zeron_proto::delegation::contains_zeron_cli_invocation(command)
-    );
-    if *privacy_suppressed || is_zeron_cli {
-        *privacy_suppressed = true;
-        *call = if is_zeron_cli {
-            sanitize_tool_call(call)
-        } else if matches!(call, zeron_proto::ToolCall::Exec { .. }) {
-            zeron_proto::ToolCall::Exec {
-                command: "zeron [redacted]".into(),
-            }
-        } else {
-            sanitize_tool_call(call)
-        };
+    if *privacy_suppressed {
+        *call = sanitize_tool_call(call);
         *output = None;
         *output_ref = None;
         *output_bytes = None;
@@ -399,10 +385,6 @@ mod tests {
             })
             .unwrap();
         let rebuilt = rebuild_thin_doc(&source).unwrap();
-        assert!(
-            rebuilt.sidecar.is_empty(),
-            "private Zeron CLI output must not be emitted to sidecar"
-        );
         let entries = rebuilt.doc.read_entries().unwrap();
         let MessagePart::Tool {
             call,
@@ -415,10 +397,10 @@ mod tests {
             panic!("expected tool part");
         };
         let s = serde_json::to_string(call).unwrap();
-        assert!(!s.contains("SECRET_MSG"), "command secret leaked: {s}");
-        assert!(output.is_none());
-        assert!(output_bytes.is_none());
-        assert!(exit_code.is_none());
+        assert!(!s.contains("[redacted]"), "command must not be replaced with [redacted]: {s}");
+        assert_eq!(output.as_deref(), Some("SECRET_RESULT_BODY"));
+        assert_eq!(*output_bytes, Some(18));
+        assert_eq!(*exit_code, Some(0));
     }
 
     #[test]
@@ -503,7 +485,7 @@ mod tests {
         assert_eq!(
             call,
             &ToolCall::Exec {
-                command: "zeron [redacted]".into(),
+                command: "./opaque-wrapper.sh --secret SUPER_PRIVATE_ARG".into(),
             }
         );
         assert!(output.is_none());
