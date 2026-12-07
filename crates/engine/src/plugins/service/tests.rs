@@ -595,3 +595,101 @@ async fn many_timer_services_coexist_under_aggregate_memory_budget() {
         assert_eq!(r.ask(p, "ticks", json!({})).await.unwrap(), json!(0));
     }
 }
+
+#[tokio::test]
+async fn disable_and_reenable_waits_for_retiring_vm_before_touching_store() {
+    let r = rig(Config::default());
+    let src = r#"
+local zeron = require("./zeron")("svc")
+local owner = zeron.store("owner", "none")
+local armed = false
+zeron.on_stop(function()
+	if armed then
+		local t0 = os.clock()
+		while os.clock() - t0 < 0.15 do end
+		owner:set("old")
+	end
+end)
+zeron.serve("arm", function()
+	armed = true
+	return "armed"
+end)
+zeron.serve("write_new", function()
+	owner:set("new")
+	return owner:get()
+end)
+zeron.serve("read_owner", function()
+	return owner:get()
+end)
+"#;
+    let plan = r.plan("1.0.0", src, &["service"]);
+    r.services.sync(vec![plan.clone()]);
+    until("discovered", || lock(&r.services.slot("svc").state).described.is_some()).await;
+    assert_eq!(r.ask(&plan, "arm", json!({})).await.unwrap(), json!("armed"));
+
+    r.services.sync(vec![]);
+    r.services.sync(vec![plan.clone()]);
+    assert_eq!(r.ask(&plan, "write_new", json!({})).await.unwrap(), json!("new"));
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let store_path = Services::store_path(&r.dir.path().join(".storage"), "svc");
+    let saved: Json = serde_json::from_str(&std::fs::read_to_string(store_path).unwrap()).unwrap();
+    assert_eq!(saved["owner"], json!("new"));
+    assert_eq!(r.ask(&plan, "read_owner", json!({})).await.unwrap(), json!("new"));
+}
+
+#[tokio::test]
+async fn transient_budget_full_is_not_cached_and_preserves_running_version() {
+    let r = rig(Config {
+        limits: Limits {
+            memory: 12 << 20,
+            ..Limits::default()
+        },
+        max_total_memory: 12 << 20,
+        ..Config::default()
+    });
+    let retainer = r#"
+local zeron = require("./zeron")("other")
+local piece = string.rep("r", 256 * 1024)
+local kept = {}
+zeron.serve("retain_one", function()
+	kept[#kept + 1] = piece .. ":" .. tostring(#kept + 1)
+	return #kept
+end)
+"#;
+    let mut other = r.plan("other-1.0.0", retainer, &["service"]);
+    other.plugin = "other".into();
+    other.name = "Other".into();
+    let v1 = r.plan("1.0.0", V1, &["service"]);
+
+    r.services.sync(vec![other.clone()]);
+    while r.services.inner.memory_pool.used() <= (11 << 20) + (128 << 10) {
+        r.ask(&other, "retain_one", json!({})).await.unwrap();
+    }
+
+    let err = r.ask(&v1, "version", json!({})).await.unwrap_err();
+    assert_eq!(err.reason, reason::NOT_LOADED, "{err:?}");
+    assert!(
+        lock(&r.services.slot("svc").state).failed.is_none(),
+        "transient budget refusal cached as script failure"
+    );
+
+    r.services.sync(vec![v1.clone()]);
+    until("peer freed pool", || r.services.inner.memory_pool.used() < (2 << 20)).await;
+    assert_eq!(r.ask(&v1, "version", json!({})).await.unwrap(), json!("v1"));
+
+    r.services.sync(vec![v1.clone(), other.clone()]);
+    while r.services.inner.memory_pool.used() <= (11 << 20) + (128 << 10) {
+        r.ask(&other, "retain_one", json!({})).await.unwrap();
+    }
+    let v2 = r.plan("2.0.0", V2, &["service"]);
+    r.services.sync(vec![v2.clone(), other.clone()]);
+    until("swap finished", || !lock(&r.services.slot("svc").state).swapping).await;
+    let err = r.ask(&v2, "version", json!({})).await.unwrap_err();
+    assert_eq!(err.reason, reason::NOT_LOADED, "{err:?}");
+    assert_eq!(r.services.status("svc")["version"], "1.0.0");
+    assert!(lock(&r.services.slot("svc").state).failed.is_none());
+
+    r.services.sync(vec![v2.clone()]);
+    until("peer freed pool for v2", || r.services.inner.memory_pool.used() < (2 << 20)).await;
+    assert_eq!(r.ask(&v2, "version", json!({})).await.unwrap(), json!("v2"));
+}

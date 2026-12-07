@@ -302,7 +302,7 @@ async fn calls_submitted_during_drain_are_rejected_without_invoking_lua() {
     described.unwrap();
     let slow = vm.call(Kind::Method, "nap", json!({}), json!({}));
     tokio::time::sleep(Duration::from_millis(10)).await;
-    vm.stop();
+    vm.drain();
     let rejected = ask(&vm, "spin", json!({})).await;
     assert_eq!(rejected, Ok(Err(Failure::Stopping)));
     assert_eq!(slow.await.unwrap().unwrap(), json!("napnap"));
@@ -317,44 +317,33 @@ async fn calls_submitted_during_drain_are_rejected_without_invoking_lua() {
 }
 
 #[tokio::test]
-async fn awaiting_sleeper_drains_cleanly_when_stop_interrupts_another_call() {
+async fn stop_escalates_active_drain_and_cancels_awaiting_calls() {
     let script = r#"
 local zeron = require("./zeron")("svc")
 
-zeron.serve("nap_loop", function()
-	zeron.sleep(0.03):await()
-	local sum = 0
-	for i = 1, 2000 do
-		sum += i
-	end
-	return sum
-end)
-
-zeron.serve("spin", function()
-	while true do end
+zeron.serve("wait_long", function()
+	zeron.sleep(30):await()
+	return "late"
 end)
 "#;
     let dir = folder(&[("service.luau", script)]);
-    let (vm, described, _) = start(dir.path(), Limits::default()).await;
+    let limits = Limits {
+        slice: Duration::from_secs(30),
+        drain: Duration::from_secs(30),
+        ..Limits::default()
+    };
+    let (vm, described, _) = start(dir.path(), limits).await;
     described.unwrap();
-    let sleeper = vm.call(Kind::Method, "nap_loop", json!({}), json!({}));
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    let spinner = vm.call(Kind::Method, "spin", json!({}), json!({}));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let waiting = vm.call(Kind::Method, "wait_long", json!({}), json!({}));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    vm.drain();
+    assert!(!vm.status().ended());
+    let t0 = Instant::now();
     vm.stop();
-    match tokio::time::timeout(Duration::from_secs(2), spinner).await.unwrap().unwrap() {
-        Err(Failure::Error(why)) => assert!(why.contains("stopping"), "{why}"),
-        other => panic!("{other:?}"),
-    }
-    let resumed = tokio::time::timeout(Duration::from_secs(2), sleeper).await.unwrap().unwrap().unwrap();
-    assert_eq!(resumed, json!(2001000));
-    for _ in 0..200 {
-        if vm.status().ended() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(vm.status().ended());
+    let res = tokio::time::timeout(Duration::from_secs(2), waiting).await.unwrap();
+    assert!(res.is_err(), "expected cancelled awaiting call to drop reply: {res:?}");
+    wait_vm_ended(&vm).await;
+    assert!(t0.elapsed() < Duration::from_secs(2), "escalated stop took {:?}", t0.elapsed());
 }
 
 #[tokio::test]
@@ -513,7 +502,7 @@ end)
     loaded.await.unwrap().unwrap();
     let call = vm.call(Kind::Method, "watch_late", json!({}), json!({}));
     tokio::time::sleep(Duration::from_millis(15)).await;
-    vm.stop();
+    vm.drain();
     let res = call.await.unwrap().unwrap();
     assert_eq!(res["ok"], json!(false), "{res}");
     assert!(res["err"].as_str().is_some_and(|s| s.contains("stopping")), "{res}");
@@ -698,4 +687,346 @@ zeron.serve("ping", function() return "ok" end)
     vm1.stop();
     wait_vm_ended(&vm1).await;
     assert_eq!(pool.used(), 0);
+}
+
+#[tokio::test]
+async fn unpublished_startup_discards_staged_store_and_emits() {
+    let dir = folder(&[(
+        "service.luau",
+        r#"
+local zeron = require("./zeron")("svc")
+local box = zeron.store("k", "default")
+box:set("broken")
+zeron.emit("early", { ok = true })
+error("init failed")
+"#,
+    )]);
+    let store_path = dir.path().join(".store.json");
+    std::fs::write(&store_path, r#"{"k":"before"}"#).unwrap();
+    let ops = Arc::new(Echo::default());
+    let (vm, loaded) = Vm::start_checked(spec(dir.path(), Limits::default()), ops.clone());
+    assert!(matches!(loaded.await.unwrap(), Err(StartError::Failed(_))));
+    wait_vm_ended(&vm).await;
+    assert_eq!(std::fs::read_to_string(&store_path).unwrap(), r#"{"k":"before"}"#);
+    assert!(ops.emitted.lock().unwrap().is_empty());
+
+    let ok_dir = folder(&[(
+        "service.luau",
+        r#"
+local zeron = require("./zeron")("svc")
+local box = zeron.store("k", "default")
+box:set("staged")
+zeron.emit("ready", { ok = true })
+zeron.serve("get", function() return box:get() end)
+"#,
+    )]);
+    let ok_store = ok_dir.path().join(".store.json");
+    std::fs::write(&ok_store, r#"{"k":"before"}"#).unwrap();
+    let ops2 = Arc::new(Echo::default());
+    let (vm2, loaded2) = Vm::start_checked(spec(ok_dir.path(), Limits::default()), ops2.clone());
+    loaded2.await.unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(&ok_store).unwrap(), r#"{"k":"before"}"#);
+    assert!(ops2.emitted.lock().unwrap().is_empty());
+    vm2.stop();
+    wait_vm_ended(&vm2).await;
+    assert_eq!(std::fs::read_to_string(&ok_store).unwrap(), r#"{"k":"before"}"#);
+    assert!(ops2.emitted.lock().unwrap().is_empty());
+
+    let ops3 = Arc::new(Echo::default());
+    let (vm3, loaded3) = Vm::start_checked(spec(ok_dir.path(), Limits::default()), ops3.clone());
+    loaded3.await.unwrap().unwrap();
+    vm3.publish();
+    assert_eq!(
+        vm3.call(Kind::Method, "get", json!({}), json!({})).await.unwrap().unwrap(),
+        json!("staged")
+    );
+    assert_eq!(
+        serde_json::from_str::<Json>(&std::fs::read_to_string(&ok_store).unwrap()).unwrap(),
+        json!({ "k": "staged" })
+    );
+    assert_eq!(ops3.emitted.lock().unwrap().len(), 1);
+    vm3.stop();
+    wait_vm_ended(&vm3).await;
+}
+
+#[tokio::test]
+async fn on_demand_leasing_allows_large_allocation_while_two_small_callbacks_stay_open() {
+    use std::sync::Condvar;
+    struct HoldOps {
+        state: Mutex<(usize, bool)>,
+        cv: Condvar,
+    }
+    impl Ops for HoldOps {
+        fn start(&self, _kind: &str, _args: Json, done: Done) {
+            done(Ok(Json::Null));
+        }
+        fn emit(&self, _event: &str, _data: Json) {}
+        fn log(&self, line: &str) {
+            if line == "hold" {
+                let mut st = self.state.lock().unwrap();
+                st.0 += 1;
+                self.cv.notify_all();
+                while !st.1 {
+                    st = self.cv.wait(st).unwrap();
+                }
+            }
+        }
+    }
+
+    let hold_dir = folder(&[(
+        "service.luau",
+        r#"
+local zeron = require("./zeron")("svc")
+zeron.serve("hold", function()
+	print("hold")
+	return "released"
+end)
+"#,
+    )]);
+    let big_dir = folder(&[(
+        "service.luau",
+        r#"
+local zeron = require("./zeron")("svc")
+zeron.serve("big", function()
+	local rep = string.rep("z", 20 * 1024 * 1024)
+	local tbl = table.create(1024 * 1024, 1)
+	local chunks = {}
+	local piece = string.rep("q", 1024 * 1024)
+	for i = 1, 20 do
+		chunks[i] = piece .. ":" .. tostring(i)
+	end
+	return { rep = #rep, tbl = #tbl, chunks = #chunks }
+end)
+"#,
+    )]);
+    let pool = MemoryPool::new(96 << 20);
+    let hold_ops = Arc::new(HoldOps {
+        state: Mutex::new((0, false)),
+        cv: Condvar::new(),
+    });
+    let make_spec = |dir: &Path| {
+        let mut s = spec(
+            dir,
+            Limits {
+                memory: 64 << 20,
+                ..Limits::default()
+            },
+        );
+        s.memory_pool = Some(pool.clone());
+        s
+    };
+    let (vm_a, load_a) = Vm::start(make_spec(hold_dir.path()), hold_ops.clone());
+    let (vm_b, load_b) = Vm::start(make_spec(hold_dir.path()), hold_ops.clone());
+    load_a.await.unwrap().unwrap();
+    load_b.await.unwrap().unwrap();
+    let call_a = vm_a.call(Kind::Method, "hold", json!({}), json!({}));
+    let call_b = vm_b.call(Kind::Method, "hold", json!({}), json!({}));
+    for _ in 0..200 {
+        if hold_ops.state.lock().unwrap().0 == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(hold_ops.state.lock().unwrap().0, 2);
+    assert!(
+        pool.used() < (24 << 20),
+        "two small open callbacks over-reserved pool: {}",
+        pool.used()
+    );
+
+    let (vm_c, load_c) = Vm::start(make_spec(big_dir.path()), Arc::new(Echo::default()));
+    load_c.await.unwrap().unwrap();
+    let res = vm_c
+        .call(Kind::Method, "big", json!({}), json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(res["rep"], json!(20 * 1024 * 1024));
+    assert_eq!(res["tbl"], json!(1024 * 1024));
+    assert_eq!(res["chunks"], json!(20));
+    assert!(pool.used() <= (96 << 20));
+
+    {
+        let mut st = hold_ops.state.lock().unwrap();
+        st.1 = true;
+        hold_ops.cv.notify_all();
+    }
+    assert_eq!(call_a.await.unwrap().unwrap(), json!("released"));
+    assert_eq!(call_b.await.unwrap().unwrap(), json!("released"));
+    vm_a.stop();
+    vm_b.stop();
+    vm_c.stop();
+    wait_vm_ended(&vm_a).await;
+    wait_vm_ended(&vm_b).await;
+    wait_vm_ended(&vm_c).await;
+    assert_eq!(pool.used(), 0);
+}
+
+#[tokio::test]
+async fn graceful_drain_finishes_accepted_work_before_and_after_resume() {
+    use std::sync::Condvar;
+    struct GateOps {
+        started: Mutex<Option<oneshot::Sender<()>>>,
+        release_op: Mutex<Option<oneshot::Receiver<()>>>,
+        resume_state: Mutex<(bool, bool)>,
+        resume_cv: Condvar,
+    }
+    impl Ops for GateOps {
+        fn start(&self, _kind: &str, _args: Json, done: Done) {
+            if let Some(tx) = self.started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let rx = self.release_op.lock().unwrap().take();
+            std::thread::spawn(move || {
+                if let Some(rx) = rx {
+                    let _ = rx.blocking_recv();
+                }
+                done(Ok(json!({ "ok": true })));
+            });
+        }
+        fn emit(&self, _event: &str, _data: Json) {}
+        fn log(&self, line: &str) {
+            if line == "resumed" {
+                let mut st = self.resume_state.lock().unwrap();
+                st.0 = true;
+                self.resume_cv.notify_all();
+                while !st.1 {
+                    st = self.resume_cv.wait(st).unwrap();
+                }
+            }
+        }
+    }
+
+    let script = r#"
+local zeron = require("./zeron")("svc")
+zeron.serve("work", function(args)
+	zeron.run("gate", {}):await()
+	if args.signal then
+		print("resumed")
+	end
+	local sum = 0
+	for i = 1, 20000 do
+		sum += i
+	end
+	return sum
+end)
+"#;
+    let dir = folder(&[("service.luau", script)]);
+
+    let (started_tx, started_rx) = oneshot::channel();
+    let (rel_tx, rel_rx) = oneshot::channel();
+    let ops_before = Arc::new(GateOps {
+        started: Mutex::new(Some(started_tx)),
+        release_op: Mutex::new(Some(rel_rx)),
+        resume_state: Mutex::new((false, true)),
+        resume_cv: Condvar::new(),
+    });
+    let (vm1, load1) = Vm::start(spec(dir.path(), Limits::default()), ops_before);
+    load1.await.unwrap().unwrap();
+    let c1 = vm1.call(Kind::Method, "work", json!({ "signal": false }), json!({}));
+    started_rx.await.unwrap();
+    vm1.drain();
+    assert_eq!(
+        vm1.call(Kind::Method, "work", json!({}), json!({})).await.unwrap(),
+        Err(Failure::Stopping)
+    );
+    let _ = rel_tx.send(());
+    assert_eq!(c1.await.unwrap().unwrap(), json!(200010000));
+    wait_vm_ended(&vm1).await;
+
+    let (started_tx2, started_rx2) = oneshot::channel();
+    let (rel_tx2, rel_rx2) = oneshot::channel();
+    let ops_after = Arc::new(GateOps {
+        started: Mutex::new(Some(started_tx2)),
+        release_op: Mutex::new(Some(rel_rx2)),
+        resume_state: Mutex::new((false, false)),
+        resume_cv: Condvar::new(),
+    });
+    let (vm2, load2) = Vm::start(spec(dir.path(), Limits::default()), ops_after.clone());
+    load2.await.unwrap().unwrap();
+    let c2 = vm2.call(Kind::Method, "work", json!({ "signal": true }), json!({}));
+    started_rx2.await.unwrap();
+    let _ = rel_tx2.send(());
+    for _ in 0..200 {
+        if ops_after.resume_state.lock().unwrap().0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ops_after.resume_state.lock().unwrap().0);
+    vm2.drain();
+    assert_eq!(
+        vm2.call(Kind::Method, "work", json!({}), json!({})).await.unwrap(),
+        Err(Failure::Stopping)
+    );
+    {
+        let mut st = ops_after.resume_state.lock().unwrap();
+        st.1 = true;
+        ops_after.resume_cv.notify_all();
+    }
+    assert_eq!(c2.await.unwrap().unwrap(), json!(200010000));
+    wait_vm_ended(&vm2).await;
+}
+
+#[tokio::test]
+async fn expired_replies_are_discarded_without_serializing_or_staging() {
+    struct Gated {
+        started: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+    impl Ops for Gated {
+        fn start(&self, _kind: &str, _args: Json, done: Done) {
+            if let Some(tx) = self.started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let rx = self.release.lock().unwrap().take();
+            std::thread::spawn(move || {
+                if let Some(rx) = rx {
+                    let _ = rx.blocking_recv();
+                }
+                done(Ok(json!(true)));
+            });
+        }
+        fn emit(&self, _event: &str, _data: Json) {}
+        fn log(&self, _line: &str) {}
+    }
+
+    let script = r#"
+local zeron = require("./zeron")("svc")
+local pending = nil
+zeron.serve("wait", function(args)
+	if not pending then
+		pending = zeron.run("gate", {})
+	end
+	pending:await()
+	if args.huge then
+		local t = {}
+		t.self = t
+		return t
+	end
+	return "live"
+end)
+"#;
+    let dir = folder(&[("service.luau", script)]);
+    let (started_tx, started_rx) = oneshot::channel();
+    let (rel_tx, rel_rx) = oneshot::channel();
+    let ops = Arc::new(Gated {
+        started: Mutex::new(Some(started_tx)),
+        release: Mutex::new(Some(rel_rx)),
+    });
+    let (vm, loaded) = Vm::start(spec(dir.path(), Limits::default()), ops);
+    loaded.await.unwrap().unwrap();
+
+    let dropped1 = vm.call(Kind::Method, "wait", json!({ "huge": true }), json!({}));
+    let dropped2 = vm.call(Kind::Method, "wait", json!({ "huge": true }), json!({}));
+    let live = vm.call(Kind::Method, "wait", json!({ "huge": false }), json!({}));
+    started_rx.await.unwrap();
+    drop(dropped1);
+    drop(dropped2);
+    let _ = rel_tx.send(());
+
+    assert_eq!(live.await.unwrap().unwrap(), json!("live"));
+    assert!(!vm.status().busy());
+    vm.stop();
+    wait_vm_ended(&vm).await;
 }
