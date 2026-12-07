@@ -14,5 +14,13 @@
     "saturnine": "Saturnine",
     "rooftops": "Rooftops",
     "station": "Station"
+  },
+  "settings": {
+    "scene": {
+      "label": "Scene"
+    },
+    "parallax": {
+      "label": "Parallax"
+    }
   }
 }

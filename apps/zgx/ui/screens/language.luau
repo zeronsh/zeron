@@ -5,6 +5,7 @@ export type Language = { value: string, label: Message }
 M.LANGUAGES = {
 	{ value = "system", label = ui.t("language.system") },
 	{ value = "en", label = ui.t("language.en") },
+	{ value = "ko", label = ui.t("language.ko") },
 	{ value = "zh-Hans", label = ui.t("language.zh_hans") },
 } :: { Language }
 

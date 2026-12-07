@@ -83,7 +83,7 @@ do
 	local rows = {}
 	for _, k in keys() do
 		if k.key then
-			table.insert(rows, { key = `key_{k.id}`, title = title_message(k), section = group_message(k.group), terms = ui.t("settings.shortcuts.row_terms") })
+			table.insert(rows, { key = `key_{k.id}`, title = title_message(k), section = group_message(k.group), terms = ui.t("settings.shortcuts.row_terms", { title = k.title }) })
 		end
 	end
 	table.insert(rows, {

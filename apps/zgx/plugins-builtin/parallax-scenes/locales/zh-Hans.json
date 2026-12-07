@@ -14,5 +14,13 @@
     "saturnine": "土星",
     "rooftops": "屋顶",
     "station": "车站"
+  },
+  "settings": {
+    "scene": {
+      "label": "Scene"
+    },
+    "parallax": {
+      "label": "Parallax"
+    }
   }
 }

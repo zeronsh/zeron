@@ -39,6 +39,8 @@ export type Entry = {
 	description: string?,
 }
 
+local shown_language = ui.shared("zeron.locale", "en")
+
 M.list = ui.shared("plugins.settings", {} :: { Entry })
 
 function M.page_id(plugin: string): string
@@ -81,7 +83,7 @@ local function status_of(plugin: string, id: string): Status?
 	return if type(st) == "table" then st else nil
 end
 
-local function label_of(s: Setting): string
+local function label_of(plugin: string, s: Setting): string
 	if s.kind == "wallpaper" then
 		return ui.t("plugins.settings.wallpaper.label"):get()
 	end
@@ -89,7 +91,9 @@ local function label_of(s: Setting): string
 		local p = permissions.KNOWN[s.permission or ""]
 		return if p then p.title else s.id
 	end
-	return s.label or s.id
+	local catalogs = ui.shared(`plugin.{plugin}.locales`, {} :: { [string]: { [string]: string } }):get()
+	local catalog = catalogs[shown_language:get()]
+	return (if catalog then catalog[`settings.{s.id}.label`] else nil) or s.label or s.id
 end
 
 local function description_of(plugin: string, s: Setting): () -> string
@@ -213,7 +217,7 @@ local Control = ui.component(function(props: { plugin: string, setting: Setting,
 		ui.on_mount(permissions.refresh)
 		return PermissionControl { permission = s.permission :: string }
 	end
-	local label = label_of(s)
+	local label = label_of(plugin, s)
 	if s.kind == "switch" then
 		return ds.Switch { value = bound(plugin, s), label = label }
 	elseif s.kind == "choice" then
@@ -400,7 +404,7 @@ local WallpaperRows = ui.component(function(props: { plugin: string, setting: Se
 		search.anchor(
 			s.id,
 			ds.Settings.Row {
-				label = label_of(s),
+				label = label_of(plugin, s),
 				description = function(): string
 					if appearance.plugin:get() == plugin then
 						return ui.t("plugins.settings.wallpaper.on", { name = name }):get()
@@ -413,7 +417,7 @@ local WallpaperRows = ui.component(function(props: { plugin: string, setting: Se
 				end,
 				control = ds.Switch {
 					value = on,
-					label = label_of(s),
+					label = label_of(plugin, s),
 					on_change = function(v: boolean)
 						appearance.use_plugin(plugin, v)
 					end,
@@ -486,11 +490,9 @@ local function view(plugin: string): Node
 						search.anchor(
 							s.id,
 							ds.Settings.Row {
-								label = if permission
-									then function(): string
-										return label_of(s)
-									end
-									else label_of(s),
+								label = function(): string
+									return label_of(plugin, s)
+								end,
 								description = if permission
 									then function(): string
 										return permission.description(e.name)
@@ -564,8 +566,8 @@ ui.effect(function()
 			local terms = if s.kind == "permission"
 				then ui.t("plugins.settings.permission_terms")
 				elseif s.kind == "wallpaper" then ui.t("plugins.settings.wallpaper.terms")
-				else s.description
-			table.insert(rows, { key = s.id, title = label_of(s), section = s.section, terms = terms })
+				else `{s.label or s.id} {s.description or ""}`
+			table.insert(rows, { key = s.id, title = label_of(e.plugin, s), section = s.section, terms = terms })
 		end
 		search.index(page, e.name, ui.t("plugins.settings.terms"), rows)
 	end

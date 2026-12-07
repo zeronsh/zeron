@@ -271,6 +271,7 @@ ui.command {
 	title = "Parallax scenes, which draws a new chat's background, is on",
 	run = function()
 		model.scenes = true
+		ui.shared("plugin.parallax-scenes.locales", {} :: any):set({ ko = { ["settings.parallax.label"] = "시차 효과" } })
 		publish()
 	end,
 }

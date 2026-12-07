@@ -274,5 +274,10 @@
       "failing": "Checks failing",
       "running": "Checks running"
     }
+  },
+  "settings": {
+    "open_pr_links": {
+      "label": "Open pull request links in Zeron"
+    }
   }
 }

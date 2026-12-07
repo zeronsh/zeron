@@ -18,10 +18,10 @@ M.TITLE = "Voice"
 local SHORTCUT = "shell.dictate"
 
 search.index(M.ID, ui.t("settings.voice.title"), ui.t("settings.voice.terms"), {
-	{ key = "dictation", title = ui.t("settings.voice.dictation.label") },
-	{ key = "microphone", title = ui.t("settings.voice.microphone") },
-	{ key = "shortcut", title = ui.t("settings.voice.shortcut.label") },
-	{ key = "model", title = ui.t("settings.voice.model.title") },
+	{ key = "dictation", title = ui.t("settings.voice.dictation.label"), terms = "dictation" },
+	{ key = "microphone", title = ui.t("settings.voice.microphone"), terms = "microphone" },
+	{ key = "shortcut", title = ui.t("settings.voice.shortcut.label"), terms = "shortcut" },
+	{ key = "model", title = ui.t("settings.voice.model.title"), terms = "speech models" },
 })
 
 local models = ui.state("settings_voice_models", {} :: { any })

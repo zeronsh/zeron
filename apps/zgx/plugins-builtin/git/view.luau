@@ -148,10 +148,13 @@ return function(zeron: any, Repo: any, words: any)
 				value:set(s)
 			end
 		end)
-		local items: { any } = {}
-		for _, s in SCOPES do
-			table.insert(items, { value = s, label = zeron.s(`scope.{s}`), icon = SCOPE_ICON[s], description = zeron.s(`scope.{s}_about`) })
-		end
+		local items = ui.computed(function(): { any }
+			local out: { any } = {}
+			for _, s in SCOPES do
+				table.insert(out, { value = s, label = zeron.s(`scope.{s}`), icon = SCOPE_ICON[s], description = zeron.s(`scope.{s}_about`) })
+			end
+			return out
+		end)
 		return ui.row {
 			id = "git-scope",
 			shrink = 0,
@@ -163,7 +166,7 @@ return function(zeron: any, Repo: any, words: any)
 				icon = function(): any
 					return SCOPE_ICON[m.scope:get()] or "pen"
 				end,
-				label = zeron.s("scope.label"),
+				label = zeron.t("scope.label"),
 				width = 280,
 				placement = { side = "bottom", align = "start", offset = 4 },
 				on_choose = function(chosen: string)
@@ -230,7 +233,7 @@ return function(zeron: any, Repo: any, words: any)
 				icon = "git-branch",
 				placeholder = zeron.t("scope.base_choose"),
 				search = zeron.t("branches.search"),
-				label = zeron.s("scope.base_label"),
+				label = zeron.t("scope.base_label"),
 				width = 280,
 				placement = { side = "bottom", align = "start", offset = 4 },
 				on_open = function()

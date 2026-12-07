@@ -274,5 +274,10 @@
       "failing": "检查未通过",
       "running": "检查运行中"
     }
+  },
+  "settings": {
+    "open_pr_links": {
+      "label": "Open pull request links in Zeron"
+    }
   }
 }

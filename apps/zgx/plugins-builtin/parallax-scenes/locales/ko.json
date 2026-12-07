@@ -1,0 +1,26 @@
+{
+  "scene": {
+    "violet_dusk": "해 질 녘",
+    "aurora": "오로라",
+    "blossom": "꽃망울",
+    "lighthouse": "등대",
+    "canyon": "협곡",
+    "lotus": "연꽃",
+    "icebergs": "빙산",
+    "wheat": "밀밭",
+    "volcano": "화산",
+    "terraces": "계단식 논",
+    "surf": "파도",
+    "saturnine": "토성",
+    "rooftops": "지붕 위",
+    "station": "정거장"
+  },
+  "settings": {
+    "scene": {
+      "label": "장면"
+    },
+    "parallax": {
+      "label": "시차 효과"
+    }
+  }
+}

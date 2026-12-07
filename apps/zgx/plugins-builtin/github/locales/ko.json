@@ -1,0 +1,283 @@
+{
+  "page": {
+    "pulls": "풀 리퀘스트"
+  },
+  "command": {
+    "refresh": "풀 리퀘스트 새로 고침"
+  },
+  "badge": {
+    "open": "풀 리퀘스트 {number} 열기: {title}",
+    "plain": "풀 리퀘스트"
+  },
+  "notices": {
+    "title": "풀 리퀘스트 #{number} · {said}",
+    "merged": "병합함",
+    "closed": "병합 없이 닫힘",
+    "review_wanted": "내 리뷰 대기 중",
+    "changes": "변경 요청 있음",
+    "failing": "실패한 검사 있음"
+  },
+  "time": {
+    "just_now": "방금",
+    "minutes": "{n, plural, other {#분 전}}",
+    "hours": "{n, plural, other {#시간 전}}",
+    "days": "{n, plural, other {#일 전}}"
+  },
+  "people": {
+    "someone": "누군가",
+    "you": "나"
+  },
+  "board": {
+    "title": "풀 리퀘스트",
+    "refresh": "새로 고침",
+    "project": "프로젝트",
+    "choose_project": "프로젝트 선택",
+    "search_projects": "프로젝트 검색…",
+    "hint": "프로젝트의 GitHub 저장소에 열려 있는 풀 리퀘스트입니다.",
+    "filter": "필터",
+    "filters": {
+      "authored": "내가 작성함",
+      "reviewing": "리뷰 요청받음",
+      "all": "전체"
+    },
+    "search": "풀 리퀘스트 검색",
+    "status": {
+      "draft": "초안",
+      "changes": "변경 요청됨",
+      "conflicts": "병합 충돌",
+      "approved": "승인됨",
+      "ci_failing": "CI 실패",
+      "ci_pending": "CI 대기 중",
+      "ci_passed": "CI 통과"
+    },
+    "empty": {
+      "authored_title": "내가 작성한 풀 리퀘스트가 없습니다",
+      "authored_body": "이 저장소에 내가 연 풀 리퀘스트가 여기에 표시됩니다.",
+      "reviewing_title": "요청받은 리뷰가 없습니다",
+      "reviewing_body": "내 리뷰를 기다리는 풀 리퀘스트가 여기에 표시됩니다.",
+      "all_title": "열린 풀 리퀘스트가 없습니다",
+      "all_body": "이 저장소에 새 풀 리퀘스트가 열리면 여기에 표시됩니다.",
+      "nomatch_title": "‘{q}’와 일치하는 항목이 없습니다",
+      "nomatch_body": "다른 검색어나 필터를 사용해 보세요.",
+      "choose_title": "프로젝트 선택",
+      "choose_body": "풀 리퀘스트를 보려면 프로젝트를 선택하세요.",
+      "norepo_title": "GitHub 저장소 없음",
+      "norepo_body": "이 컴퓨터의 프로젝트 폴더에서 GitHub 저장소를 찾을 수 없습니다."
+    },
+    "failed_title": "풀 리퀘스트를 불러올 수 없습니다",
+    "try_again": "다시 시도",
+    "load_more": "더 불러오기",
+    "count": "{total}개 중 {shown}개"
+  },
+  "checks": {
+    "not_reported": "보고되지 않음",
+    "passed": "통과",
+    "check": "검사",
+    "see_failed": "실패 원인 보기",
+    "details": "세부 정보",
+    "none": "보고된 검사 없음",
+    "unavailable": "CI 정보 없음",
+    "none_body": "이 풀 리퀘스트에는 검사가 없습니다.",
+    "unavailable_body": "검사 세부 정보를 볼 수 없습니다. GitHub에서 풀 리퀘스트를 여세요."
+  },
+  "viewer": {
+    "tabs": {
+      "summary": "요약",
+      "code": "코드",
+      "activity": "활동"
+    },
+    "refresh": "새로 고침",
+    "open_github": "GitHub에서 열기",
+    "more": "더 보기",
+    "menu": {
+      "reopen": "풀 리퀘스트 다시 열기",
+      "ready": "리뷰 준비 완료",
+      "draft": "초안으로 전환",
+      "close": "풀 리퀘스트 닫기"
+    },
+    "loading": "불러오는 중",
+    "loading_pr": "풀 리퀘스트 불러오는 중…",
+    "failed_title": "풀 리퀘스트를 불러올 수 없습니다",
+    "try_again": "다시 시도",
+    "no_pr": "이 탭에 풀 리퀘스트가 없습니다.",
+    "description": "설명",
+    "no_description": "등록된 설명이 없습니다.",
+    "review": "리뷰",
+    "comment": "댓글",
+    "approve": "승인",
+    "approving": "승인 중…",
+    "request_changes": "변경 요청",
+    "requesting_changes": "변경 요청 중…",
+    "leave_review": "리뷰 남기기",
+    "leave_comment": "댓글 쓰기",
+    "couldnt_send": "보내지 못했습니다: {why}",
+    "busy": "다른 요청을 GitHub에 보내는 중입니다.",
+    "edit_comment": "댓글 편집",
+    "cancel": "취소",
+    "save": "저장",
+    "delete": "삭제",
+    "delete_comment": "댓글 삭제",
+    "delete_ask": "댓글을 삭제할까요?",
+    "edit": "편집",
+    "comment_line": "이 줄에 댓글 달기",
+    "outdated": "이전 버전",
+    "verdict": {
+      "approved": "승인됨",
+      "changes": "변경 요청함",
+      "dismissed": "리뷰 기각됨",
+      "commented": "댓글 남김",
+      "when": "{verdict}, {when}"
+    },
+    "pictures": {
+      "show": "{name} 표시",
+      "hide": "{name} 숨기기",
+      "view": "{name} 보기",
+      "image": "이미지"
+    },
+    "code": {
+      "loading": "변경 내역 불러오는 중…",
+      "failed": "변경 내역을 불러올 수 없습니다.",
+      "empty": "표시할 변경 사항이 없습니다.",
+      "cut": "처음 {n}줄입니다.",
+      "open_file": "GitHub에서 {path} 열기",
+      "send_failed": "GitHub에 전송할 수 없습니다",
+      "no_files_title": "변경된 파일 없음",
+      "no_files_body": "이 풀 리퀘스트에서 변경된 파일이 없습니다."
+    },
+    "merge": {
+      "title": "병합",
+      "how": "병합 방식",
+      "draft_title": "초안",
+      "draft_body": "병합하려면 먼저 리뷰 준비 완료로 표시하세요.",
+      "ready": "리뷰 준비 완료",
+      "marking_ready": "리뷰 준비 상태로 변경 중…",
+      "conflicts_title": "{base}와 충돌",
+      "conflicts_body": "{base}에서도 같은 파일이 변경되었습니다. 이 브랜치에서 충돌을 해결한 후 병합하세요.",
+      "behind_title": "{base}보다 뒤처짐",
+      "behind_body": "{base}에 새 커밋이 있습니다. 이 저장소에서는 먼저 브랜치를 최신 상태로 업데이트해야 합니다.",
+      "update": "브랜치 업데이트",
+      "updating": "업데이트 중…",
+      "not_yet_title": "아직 병합할 수 없음",
+      "not_yet_body": "아직 병합할 수 없습니다: {said}.",
+      "why": {
+        "changes": "변경 요청 있음",
+        "review": "승인 리뷰 필요",
+        "check_failed": "검사 실패",
+        "checks_running": "검사 진행 중",
+        "rules": "저장소 규칙을 아직 충족하지 않음",
+        "join": " 및 "
+      },
+      "checking_title": "확인 중",
+      "checking_body": "GitHub에서 병합 가능 여부를 확인하고 있습니다.",
+      "ready_title": "병합 준비 완료",
+      "unstable_body": "실패한 검사가 있지만 저장소의 필수 검사는 모두 충족했습니다.",
+      "approved_by": "승인자: {names}",
+      "names_join": ", ",
+      "names_last": " 및 ",
+      "every_check": "모든 검사 통과",
+      "no_conflicts": "{base}와 충돌 없음",
+      "parts_join": ", ",
+      "couldnt": {
+        "merge": "병합할 수 없습니다",
+        "close": "닫을 수 없습니다",
+        "reopen": "다시 열 수 없습니다",
+        "draft": "초안으로 전환할 수 없습니다",
+        "ready": "리뷰 준비 상태로 변경할 수 없습니다",
+        "update": "브랜치를 업데이트할 수 없습니다",
+        "other": "GitHub가 요청을 거부했습니다"
+      },
+      "merged_title": "#{number} 풀 리퀘스트를 {base}에 병합했습니다",
+      "merged_by_when": "{by} 님이 병합 · {when}",
+      "merged_by": "{by} 님이 병합했습니다.",
+      "merged_when": "{when} 병합됨.",
+      "merged_plain": "병합되었습니다.",
+      "closed_title": "닫힘",
+      "closed_when": "{when} 병합 없이 닫혔습니다.",
+      "closed_plain": "병합 없이 닫혔습니다.",
+      "reopen": "풀 리퀘스트 다시 열기",
+      "squash": "스쿼시 병합",
+      "squash_body": "{n, plural, =0 {커밋들을} =1 {커밋을} other {커밋 #개를}} 하나로 합쳐 {base}에 병합합니다. 풀 리퀘스트 제목을 커밋 메시지로 사용합니다.",
+      "merge_commit": "병합 커밋",
+      "merge_commit_body": "각 커밋을 그대로 유지하고 병합 커밋으로 합칩니다.",
+      "rebase": "리베이스 병합",
+      "rebase_body": "각 커밋을 {base} 위에 차례대로 다시 적용합니다.",
+      "delete_branch": "병합 후 브랜치 삭제",
+      "delete_branch_body": "GitHub에서 {branch} 브랜치를 삭제합니다. 대화 기록은 유지됩니다.",
+      "merging": "병합 중…",
+      "merge_pr": "풀 리퀘스트 병합",
+      "branch_kept": "{branch} 브랜치를 삭제할 수 없습니다: {why}.",
+      "working": "작업 중",
+      "ready_end": "."
+    },
+    "activity": {
+      "resolved": "해결됨",
+      "unresolved": "미해결",
+      "outdated": "이전 버전",
+      "reply": "답글",
+      "where_join": " · ",
+      "open_where": "GitHub에서 {at} 열기",
+      "verbs": {
+        "approved": "승인함",
+        "changes": "변경 요청함",
+        "reviewed": "리뷰함",
+        "dismissed": "리뷰가 기각됨",
+        "commented": "댓글 남김"
+      },
+      "empty_title": "아직 활동이 없습니다",
+      "empty_body": "댓글과 리뷰가 여기에 표시됩니다. 아래에서 대화를 시작하세요."
+    },
+    "details": "세부 정보"
+  },
+  "gh": {
+    "no_cli": "이 컴퓨터에 GitHub CLI가 없습니다. gh를 설치한 뒤 `gh auth login`으로 로그인하세요.",
+    "sign_in": "이 컴퓨터에서 `gh auth login`으로 GitHub에 로그인하세요.",
+    "not_found": "GitHub에서 항목을 찾을 수 없거나 계정에 접근 권한이 없습니다.",
+    "rate_limit": "GitHub 요청 한도에 도달했습니다. 몇 분 후 다시 시도하세요.",
+    "rate_limit_until": "GitHub 요청 한도에 도달했습니다. Zeron이 {at}에 다시 요청합니다.",
+    "no_answer": "GitHub가 응답하지 않았습니다.",
+    "unreadable": "GitHub의 응답을 읽을 수 없습니다.",
+    "said_no": "GitHub가 요청을 거부했습니다."
+  },
+  "pulls": {
+    "not_pr": "GitHub 풀 리퀘스트가 아닙니다.",
+    "not_found": "풀 리퀘스트를 찾을 수 없거나 계정에 접근 권한이 없습니다.",
+    "not_merged": "GitHub에서 병합하지 못했습니다.",
+    "no_folder": "이 컴퓨터에 프로젝트 폴더가 없습니다.",
+    "no_repo": "이 폴더의 GitHub 저장소를 찾을 수 없습니다."
+  },
+  "git_slot": {
+    "create": "풀 리퀘스트 만들기"
+  },
+  "git_history": {
+    "open_pr": "풀 리퀘스트 #{number} 열기: {title}",
+    "view": "GitHub에서 보기",
+    "copy_link": "GitHub 링크 복사",
+    "copied": "링크를 복사했습니다",
+    "not_github": "GitHub에 있는 저장소가 아닙니다",
+    "picture": "GitHub 사용자 {login}"
+  },
+  "panel_row": {
+    "label": "풀 리퀘스트 #{number}, {state}: {title}",
+    "state": {
+      "open": "열림",
+      "draft": "초안",
+      "merged": "병합됨",
+      "closed": "닫힘"
+    },
+    "checks": {
+      "passing": "통과",
+      "failing": "실패",
+      "running": "실행 중"
+    },
+    "checks_said": {
+      "passing": "검사 통과",
+      "failing": "검사 실패",
+      "running": "검사 진행 중"
+    }
+  },
+  "settings": {
+    "open_pr_links": {
+      "label": "Zeron에서 풀 리퀘스트 링크 열기"
+    }
+  }
+}

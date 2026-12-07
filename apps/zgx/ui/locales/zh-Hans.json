@@ -2,7 +2,8 @@
   "language": {
     "system": "跟随系统",
     "en": "English",
-    "zh_hans": "简体中文"
+    "zh_hans": "简体中文",
+    "ko": "한국어"
   },
   "time": {
     "now": "现在",
@@ -1477,7 +1478,7 @@
     "shortcuts": {
       "title": "快捷键",
       "terms": "键盘 快捷键 按键 keyboard keybindings hotkeys keys",
-      "row_terms": "快捷键 按键 shortcut keybinding hotkey keys",
+      "row_terms": "快捷键 按键 shortcut keybinding hotkey keys {title}",
       "description": "常用操作的快捷键。",
       "empty_title": "暂无快捷键",
       "empty_body": "添加的 Zeron 快捷键会显示在此处。",

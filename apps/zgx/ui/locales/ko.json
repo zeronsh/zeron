@@ -1,0 +1,4202 @@
+{
+  "language": {
+    "system": "시스템 설정 따르기",
+    "en": "English",
+    "zh_hans": "简体中文",
+    "ko": "한국어"
+  },
+  "time": {
+    "now": "지금",
+    "just_now": "방금",
+    "yesterday": "어제",
+    "short": {
+      "seconds": "{n}초",
+      "minutes": "{n}분",
+      "hours": "{n}시간",
+      "days": "{n}일",
+      "weeks": "{n}주",
+      "hours_minutes": "{h}시간 {m}분",
+      "minutes_seconds": "{m}분 {s}초",
+      "hours_minutes_seconds": "{h}시간 {m}분 {s}초"
+    },
+    "ago": {
+      "minutes": "{n, plural, other {#분 전}}",
+      "hours": "{n, plural, other {#시간 전}}",
+      "days": "{n, plural, other {#일 전}}",
+      "weeks": "{n, plural, other {#주 전}}",
+      "months": "{n, plural, other {#개월 전}}",
+      "years": "{n, plural, other {#년 전}}"
+    },
+    "month_short": "{m, select, 1 {1월} 2 {2월} 3 {3월} 4 {4월} 5 {5월} 6 {6월} 7 {7월} 8 {8월} 9 {9월} 10 {10월} 11 {11월} 12 {12월} other {}}",
+    "weekday_short": "{d, select, 1 {일} 2 {월} 3 {화} 4 {수} 5 {목} 6 {금} 7 {토} other {}}",
+    "date": "{year}년 {m, select, 1 {1월} 2 {2월} 3 {3월} 4 {4월} 5 {5월} 6 {6월} 7 {7월} 8 {8월} 9 {9월} 10 {10월} 11 {11월} 12 {12월} other {}} {day}일",
+    "month_day": "{m, select, 1 {1월} 2 {2월} 3 {3월} 4 {4월} 5 {5월} 6 {6월} 7 {7월} 8 {8월} 9 {9월} 10 {10월} 11 {11월} 12 {12월} other {}} {day}일",
+    "date_time": "{date} {time}",
+    "clock_12": "{half, select, am {오전} other {오후}} {h}:{mm}"
+  },
+  "ds": {
+    "status": {
+      "working": "작업 중",
+      "connecting": "연결 중",
+      "waiting": "대기 중",
+      "input": "입력",
+      "input_long": "입력 대기 중",
+      "approval": "승인",
+      "approval_long": "승인 대기 중",
+      "plan": "계획 준비됨",
+      "plan_long": "계획 준비됨",
+      "done": "완료",
+      "done_long": "완료됨",
+      "failed": "실패",
+      "limited": "제한됨",
+      "woke": "깨어남",
+      "woke_long": "절전 모드에서 깨어남"
+    },
+    "file_tree": {
+      "status": {
+        "modified": "수정됨",
+        "added": "추가됨",
+        "untracked": "추적되지 않음",
+        "renamed": "이름 변경됨",
+        "deleted": "삭제됨",
+        "conflict": "충돌"
+      },
+      "holds": {
+        "modified": "수정된 파일 포함",
+        "added": "추가된 파일 포함",
+        "untracked": "추적되지 않는 파일 포함",
+        "renamed": "이름이 변경된 파일 포함",
+        "deleted": "삭제된 파일 포함",
+        "conflict": "충돌이 발생한 파일 포함"
+      },
+      "name_needed": "이름을 입력하세요",
+      "name_slash": "이름에는 슬래시를 사용할 수 없습니다",
+      "name_reserved": "예약된 이름입니다: {name}",
+      "name_taken_folder": "이 폴더에 ‘{name}’ 폴더가 이미 있습니다",
+      "name_taken_file": "이 폴더에 ‘{name}’ 파일이 이미 있습니다",
+      "into_itself": "폴더를 자기 자신 안으로 옮길 수 없습니다",
+      "open_new_tab": "새 탭에서 열기",
+      "reveal": "{platform, select, linux {파일 관리자} windows {파일 탐색기} other {Finder}}에서 보기",
+      "new_file": "새 파일…",
+      "new_folder": "새 폴더…",
+      "add_to_chat": "대화에 추가",
+      "copy_path": "경로 복사",
+      "copy_paths": "경로 복사",
+      "copy_relative_path": "상대 경로 복사",
+      "copy_relative_paths": "상대 경로 복사",
+      "copied": "{n, plural, =1 {경로를 복사했습니다} other {경로 #개를 복사했습니다}}",
+      "copied_relative": "{n, plural, =1 {상대 경로를 복사했습니다} other {상대 경로 #개를 복사했습니다}}",
+      "expand_all_inside": "하위 항목 모두 펼치기",
+      "collapse_all_inside": "하위 항목 모두 접기",
+      "rename": "이름 변경…",
+      "trash": "{n, plural, =1 {휴지통으로 이동} other {항목 #개를 휴지통으로 이동}}",
+      "delete": "{n, plural, =1 {삭제} other {항목 #개 삭제}}",
+      "confirm_trash_one": "‘{name}’ 항목을 휴지통으로 옮길까요?",
+      "confirm_trash_many": "항목 {n}개를 휴지통으로 옮길까요?",
+      "confirm_delete_one": "‘{name}’ 항목을 영구 삭제할까요?",
+      "confirm_delete_many": "항목 {n}개를 영구 삭제할까요?",
+      "collapse_all_folders": "모든 폴더 접기",
+      "show_ignored_files": "무시된 파일 표시",
+      "new_folder_name": "새 폴더 이름",
+      "new_file_name": "새 파일 이름",
+      "rename_named": "{name} 이름 변경",
+      "folder_name": "폴더 이름",
+      "file_name": "파일 이름",
+      "go_to": "이동: {name}",
+      "filter": "파일 필터링",
+      "clear_filter": "필터 지우기",
+      "no_match": "‘{q}’와 일치하는 파일이 없습니다",
+      "empty": "빈 폴더입니다",
+      "actions": "파일 작업"
+    },
+    "session_lanes": {
+      "open_side": "사이드 채팅 ‘{title}’ 열기",
+      "open_subagent": "하위 에이전트 ‘{title}’ 열기",
+      "show_more": "{n}개 더 보기",
+      "side_chats": "사이드 채팅",
+      "new_side": "새 사이드 채팅",
+      "fork": "대화 분기",
+      "subagents": "하위 에이전트",
+      "collapse_finished": "완료된 하위 에이전트 {n}개 접기",
+      "expand_finished": "완료된 하위 에이전트 {n}개 펼치기",
+      "finished": "{n}개 완료"
+    },
+    "session_card": {
+      "ago": "{when} 전",
+      "no_project": "프로젝트 없음"
+    },
+    "working": {
+      "label": "작업 중",
+      "sending": "보내는 중…",
+      "word": "{word}…",
+      "words": {
+        "zeroning": "Zeron이 작업하는 중",
+        "thinking": "생각하는 중",
+        "pondering": "곰곰이 생각하는 중",
+        "scheming": "작전을 짜는 중",
+        "brewing": "아이디어를 끓이는 중",
+        "weaving": "생각을 엮는 중",
+        "tinkering": "이것저것 손보는 중",
+        "musing": "궁리하는 중",
+        "composing": "글을 짓는 중",
+        "sifting": "추려내는 중",
+        "untangling": "실마리를 푸는 중",
+        "distilling": "요점을 추리는 중",
+        "sketching": "밑그림을 그리는 중",
+        "plotting": "구상하는 중",
+        "riffing": "즉흥적으로 떠올리는 중",
+        "combobulating": "이리저리 조합하는 중",
+        "percolating": "생각을 우려내는 중",
+        "marinating": "아이디어를 숙성하는 중",
+        "noodling": "이것저것 시도하는 중",
+        "puzzling": "퍼즐을 맞추는 중",
+        "conjuring": "상상력을 발휘하는 중"
+      }
+    },
+    "badge": {
+      "remove": "{name} 제거",
+      "pr": {
+        "open": "열림",
+        "merged": "병합됨",
+        "closed": "닫힘",
+        "draft": "초안",
+        "tooltip": "{state} · {title}",
+        "label": "풀 리퀘스트 {n}, {state, select, open {열림} merged {병합됨} closed {닫힘} other {초안}}"
+      },
+      "review": {
+        "approved": "승인됨",
+        "changes": "변경 요청됨",
+        "commented": "댓글 남김",
+        "pending": "리뷰 대기 중"
+      },
+      "checks": {
+        "passing": "검사 통과",
+        "failing": "검사 실패",
+        "running": "검사 진행 중"
+      },
+      "file": {
+        "added": "추가됨",
+        "modified": "수정됨",
+        "deleted": "삭제됨",
+        "renamed": "이름 변경됨",
+        "untracked": "추적되지 않음",
+        "conflict": "충돌"
+      },
+      "diff": "{added}개 추가, {removed}개 삭제"
+    },
+    "kbd": {
+      "space": "Space",
+      "spoken": {
+        "command": "Command",
+        "shift": "Shift",
+        "option": "Option",
+        "control": "Control",
+        "return": "Return",
+        "delete": "Delete",
+        "forward_delete": "Forward Delete",
+        "escape": "Escape",
+        "tab": "Tab",
+        "up": "위쪽 화살표",
+        "down": "아래쪽 화살표",
+        "left": "왼쪽 화살표",
+        "right": "오른쪽 화살표"
+      }
+    },
+    "account_row": {
+      "settings": "설정"
+    },
+    "card_actions": {
+      "share_x": "X에 공유",
+      "shared": "공유됨",
+      "copy_link": "링크 복사",
+      "copied": "복사됨",
+      "save_image": "이미지 저장",
+      "group": "내 카드 공유"
+    },
+    "file_viewer": {
+      "status": {
+        "modified": "수정됨",
+        "added": "추가됨",
+        "untracked": "추적되지 않음",
+        "renamed": "이름 변경됨",
+        "deleted": "삭제됨",
+        "conflict": "충돌",
+        "ignored": "무시됨"
+      },
+      "bytes": "{n}바이트",
+      "image_named": "이미지 {name}",
+      "show_in_tree": "파일 트리에서 ‘{name}’ 보기",
+      "unsaved": "저장하지 않은 변경 사항",
+      "zoom_in": "확대",
+      "zoom_out": "축소",
+      "fit_or_actual": "화면에 맞추기 또는 실제 크기",
+      "fit_or_actual_tip": "화면에 맞추기 {fit} · 실제 크기 {actual}",
+      "preview_or_source": "미리보기 또는 소스",
+      "show": "보기",
+      "preview": "미리보기",
+      "source": "소스",
+      "go_to_line": "줄로 이동…",
+      "wrap_lines": "자동 줄 바꿈",
+      "fold_all": "모두 접기",
+      "unfold_all": "모두 펼치기",
+      "fit": "화면에 맞추기",
+      "actual_size": "실제 크기",
+      "copy_path": "경로 복사",
+      "reveal": "{platform, select, linux {파일 관리자} windows {파일 탐색기} other {Finder}}에서 보기",
+      "open_in_editor": "편집기에서 열기",
+      "find": "찾기",
+      "deleted_on_disk": "디스크에서 삭제됨",
+      "changed_on_disk": "디스크에서 변경됨",
+      "keep_mine": "내 변경 사항 유지",
+      "choose": "여기에서 볼 파일을 선택하세요",
+      "binary": {
+        "title": "‘{name}’은 텍스트 파일이 아닙니다",
+        "body_size": "{size} 크기의 바이너리 파일이어서 내용을 텍스트로 표시할 수 없습니다.",
+        "body": "바이너리 파일이어서 내용을 텍스트로 표시할 수 없습니다.",
+        "open_default": "기본 앱에서 열기"
+      },
+      "large": {
+        "title": "‘{name}’ 파일이 너무 커서 표시할 수 없습니다",
+        "body": "파일 크기는 {size}입니다. 여기서는 {limit}까지 열 수 있습니다. 편집기에서 열어 보세요."
+      },
+      "gone": {
+        "title": "‘{name}’ 파일이 삭제되었습니다",
+        "body": "디스크에서 삭제되었지만 Git에는 남아 있습니다. 마지막 커밋에서 복원하면 다시 볼 수 있습니다."
+      },
+      "error": {
+        "title": "‘{name}’ 파일을 열 수 없습니다",
+        "body": "파일을 읽는 중 오류가 발생했습니다."
+      },
+      "empty": {
+        "title": "‘{name}’ 파일이 비어 있습니다",
+        "body": "아직 내용이 없습니다."
+      },
+      "lines": "{n, plural, other {#줄}}",
+      "toggle_fit": "두 번 클릭하여 화면 맞춤 전환"
+    },
+    "dropdown": {
+      "placeholder": "선택…",
+      "search_placeholder": "검색…",
+      "no_matches": "일치 항목 없음",
+      "nothing_matches": "‘{query}’와 일치하는 항목이 없습니다"
+    },
+    "select": {
+      "placeholder": "선택…"
+    },
+    "context_menu": {
+      "label": "상황에 맞는 메뉴"
+    },
+    "dialog": {
+      "type_confirm": {
+        "before": "확인하려면 ‘",
+        "after": "’ 입력",
+        "name": "확인하려면 ‘{word}’ 입력"
+      }
+    },
+    "settings": {
+      "nav": {
+        "pages": "설정 페이지",
+        "resize": "사이드바 크기 조절"
+      },
+      "catalog": {
+        "nothing_matches": "‘{query}’와 일치하는 항목이 없습니다",
+        "try_another": "다른 검색어를 입력하거나 다른 탭을 확인하세요.",
+        "clear_search": "검색어 지우기"
+      }
+    },
+    "appearance_picker": {
+      "color_scheme": "색상 모드",
+      "scheme": {
+        "system": "시스템 설정 따르기",
+        "light": "라이트",
+        "dark": "다크"
+      },
+      "window": "창",
+      "frosted": "반투명",
+      "opaque": "불투명",
+      "frosted_hint": "뒤쪽 바탕 화면이 은은하게 비칩니다.",
+      "opaque_hint": "모든 화면의 배경을 불투명하게 표시합니다.",
+      "accent": "강조색"
+    },
+    "look": {
+      "accent": {
+        "default": "테마 기본값",
+        "orange": "주황색",
+        "amber": "호박색",
+        "green": "초록색",
+        "cyan": "청록색",
+        "blue": "파란색",
+        "pink": "분홍색"
+      }
+    },
+    "shortcut_recorder": {
+      "none": "없음",
+      "name": "단축키",
+      "press": "단축키를 누르세요",
+      "press_waiting": "단축키를 누르세요…",
+      "change": "{name} 변경, 현재 {keys}"
+    },
+    "stepper": {
+      "decrease": "줄이기",
+      "increase": "늘리기"
+    },
+    "split_button": {
+      "more": "추가 옵션"
+    },
+    "text_field": {
+      "show_password": "비밀번호 표시"
+    },
+    "text_area": {
+      "line_over": "{line}번째 줄: {length}/{limit}"
+    },
+    "search_field": {
+      "results": "{n, plural, other {결과 {count}개}}"
+    },
+    "progress": {
+      "name": "진행률",
+      "value": "{name}, {percent}%",
+      "working": "{name}, 작업 중"
+    },
+    "slider": {
+      "name_value": "{name}, {value}"
+    },
+    "private_text": {
+      "show_email": "이메일 표시"
+    },
+    "layout": {
+      "breadcrumbs": "현재 경로"
+    },
+    "org_list": {
+      "invited": "{from} 님이 초대했습니다",
+      "decline": "거절",
+      "accept": "수락"
+    },
+    "title_bar": {
+      "toggle_sidebar": "사이드바 전환",
+      "forward": "앞으로"
+    },
+    "address_line": {
+      "checking_label": "주소 확인 중",
+      "checking": "확인 중",
+      "available": "사용 가능",
+      "taken": "이미 사용 중"
+    },
+    "files_pane": {
+      "toggle_tree": "파일 트리 전환",
+      "toggle_tree_tip": "파일 트리 전환  {keys}",
+      "close_tree": "파일 트리 닫기"
+    },
+    "code_editor": {
+      "pattern": {
+        "ends_in_backslash": "패턴이 역슬래시로 끝납니다",
+        "bracket_open": "닫히지 않은 [ 기호가 있습니다",
+        "nothing_to_repeat": "{c} 앞에 반복할 항목이 없습니다",
+        "group_repeat": "여기서는 그룹을 반복할 수 없습니다",
+        "no_alternation": "패턴에서 | 연산자(선택)를 사용할 수 없습니다"
+      },
+      "code": "코드",
+      "no_results": "결과 없음",
+      "count_of": "{total}개 중 {cur}번째",
+      "match_case": "대소문자 구분",
+      "whole_word": "단어 단위로 찾기",
+      "use_pattern": "패턴 사용",
+      "show_options": "옵션 표시",
+      "toggle_replace": "바꾸기 전환",
+      "find": "찾기",
+      "previous_match": "이전 일치 항목",
+      "next_match": "다음 일치 항목",
+      "close": "닫기",
+      "replace": "바꾸기",
+      "replace_all": "모두 바꾸기",
+      "go_to_line_label": "줄로 이동",
+      "line": "줄",
+      "line_range": "1~{n}",
+      "caret": "{line}행, {column}열",
+      "caret_selected": "{line}행, {column}열 ({n}개 선택)",
+      "go_to_line": "줄로 이동",
+      "edited": "편집됨",
+      "tabs": "탭",
+      "spaces": "공백 {n}칸",
+      "wrap": "줄 바꿈",
+      "no_wrap": "줄 바꿈 안 함",
+      "toggle_soft_wrap": "자동 줄 바꿈 전환",
+      "cut": "잘라내기",
+      "paste": "붙여넣기",
+      "select_all": "모두 선택",
+      "add_comment": "댓글 추가",
+      "go_to_line_menu": "줄로 이동…",
+      "toggle_comment": "주석 전환",
+      "move_line_up": "줄을 위로 이동",
+      "move_line_down": "줄을 아래로 이동",
+      "duplicate_line": "줄 복제",
+      "fold": "접기",
+      "unfold": "펼치기",
+      "fold_all": "모두 접기",
+      "unfold_all": "모두 펼치기",
+      "soft_wrap": "자동 줄 바꿈"
+    },
+    "sidebar": {
+      "unknown_device": "알 수 없는 기기",
+      "pr": {
+        "open": "열림",
+        "merged": "병합됨",
+        "closed": "닫힘",
+        "draft": "초안",
+        "tooltip": "{state} · {title}",
+        "tooltip_untitled": "풀 리퀘스트 · {state}",
+        "label": "풀 리퀘스트 {n}, {state, select, open {열림} merged {병합됨} closed {닫힘} other {초안}}"
+      },
+      "subagents_running": "{n, plural, other {하위 에이전트 #개 실행 중}}",
+      "session_name": "세션 이름",
+      "archive": "보관",
+      "unarchive": "보관 해제",
+      "session_actions": "세션 작업",
+      "projects": "프로젝트",
+      "devices": "기기",
+      "sessions": "세션",
+      "new_chat_in": "{name}에서 새 대화",
+      "new_chat_in_on": "{device}의 {name}에서 새 대화",
+      "new_chat": "새 대화",
+      "search": "검색",
+      "pinned": "고정됨",
+      "drop_to_pin": "여기에 놓아 고정",
+      "drop_sessions": "여기에 세션 놓기",
+      "archived": "보관됨",
+      "section_options": "섹션 옵션",
+      "rename": "이름 변경",
+      "archive_all": "모두 보관",
+      "delete": "삭제",
+      "section_name": "섹션 이름",
+      "project_actions": "프로젝트 작업",
+      "show_more": "{n}개 더 보기",
+      "new_section": "새 섹션",
+      "settings": "설정",
+      "view": {
+        "by_project": "프로젝트별",
+        "by_device": "기기별",
+        "none": "없음",
+        "last_updated": "최근 업데이트순",
+        "created": "생성순",
+        "branch": "브랜치",
+        "pr": "풀 리퀘스트",
+        "harness": "하네스",
+        "project_icon": "프로젝트 아이콘",
+        "location": "위치",
+        "project_filter": "프로젝트 필터",
+        "archived": "보관됨",
+        "options": "사이드바 보기 옵션",
+        "organize": "구성",
+        "sort": "정렬",
+        "show": "보기",
+        "compact": "간결하게",
+        "create_section": "섹션 만들기",
+        "keep_active": "접었을 때도 활성 항목 표시",
+        "devices_first": "기기 먼저",
+        "projects_first": "프로젝트 먼저",
+        "empty_projects": "빈 프로젝트",
+        "activity": "활동",
+        "activity_settings": "활동 설정…"
+      },
+      "empty": "아직 세션이 없습니다",
+      "resize": "사이드바 크기 조절",
+      "show_less": "간략히 보기",
+      "empty_projects_word": "비어 있음",
+      "empty_projects": "{n, plural, other {빈 프로젝트 #개}}",
+      "activity": "활동",
+      "working": "작업 중",
+      "asleep": "절전 중"
+    },
+    "git": {
+      "pull_request": "풀 리퀘스트",
+      "file": "파일",
+      "comment_on_line": "{n}번째 줄에 댓글 달기",
+      "comment_on_old_line": "변경 전 {n}번째 줄에 댓글 달기",
+      "running": "실행 중",
+      "see_what_failed": "실패 원인 보기",
+      "log": "로그",
+      "check_failed": "{name} 실패",
+      "check_running": "{name} 실행 중",
+      "passed_of": "{total}개 중 {passed}개 통과",
+      "checks": "검사",
+      "checks_label": "검사: {summary}",
+      "checks_label_called": "검사: {summary}, {called}",
+      "someone": "누군가",
+      "pushed": "커밋 {n}개 푸시",
+      "pushed_to": "{branch} 브랜치에 커밋 {n}개 푸시",
+      "commented_on": "댓글을 남긴 곳:",
+      "commented": "댓글 남김",
+      "checks_ran": "{sha} 검사 결과: {summary}",
+      "checks_ran_called": "{sha} 검사 결과: {summary}, {called}",
+      "approved": "승인함",
+      "asked_for_changes": "변경 요청함",
+      "merged": "병합함",
+      "merged_into": "{base} 브랜치에 병합함",
+      "split": "나란히 보기",
+      "wrap": "긴 줄 자동 줄 바꿈",
+      "check_failed_more": "{name} 외 {n}개 실패",
+      "check_running_more": "{name} 외 {n}개 실행 중"
+    },
+    "git_changes": {
+      "files": "{n, plural, other {파일 {count}개}}",
+      "files_in_folders": "폴더 {folders}개에 {n, plural, other {파일 {count}개}}",
+      "files_match": "전체 파일 {total}개 중 {n}개 일치",
+      "filter": "파일 필터링"
+    },
+    "github_block": {
+      "connecting": "GitHub 연결 중",
+      "contacting": "GitHub에 접속하는 중…",
+      "waiting": "GitHub에서 승인할 때까지 기다리는 중…",
+      "expired": "승인 전에 코드가 만료되었습니다.",
+      "not_connected": "연결되지 않음",
+      "connect": "연결",
+      "disconnect": "연결 해제",
+      "copy_code": "GitHub 코드 {code} 복사",
+      "enter_code": "GitHub에 이 코드를 입력하세요",
+      "approve": "GitHub에서 Zeron을 승인하면 이 페이지가 자동으로 넘어갑니다.",
+      "open_github": "GitHub 열기",
+      "repositories": "{n, plural, other {저장소 #개}}",
+      "no_repositories": "아직 선택한 저장소가 없습니다",
+      "and_more": "{first} 외 {n}개",
+      "choose": "GitHub에서 선택"
+    },
+    "lightbox": {
+      "image_copied": "이미지를 복사했습니다",
+      "copy_failed": "이미지를 복사할 수 없습니다",
+      "path_copied": "경로를 복사했습니다",
+      "reveal_failed": "{platform, select, linux {파일 관리자} windows {파일 탐색기} other {Finder}}에 표시할 수 없습니다",
+      "image": "이미지",
+      "image_named": "이미지 {name}",
+      "previous": "이전 이미지",
+      "next": "다음 이미지",
+      "zoom_out": "축소",
+      "zoom_in": "확대",
+      "fit_or_own": "화면에 맞추기 또는 실제 크기",
+      "fit_tip": "화면에 맞추기  {fit}  ·  실제 크기  {actual}",
+      "copy_image": "이미지 복사",
+      "copy_image_menu": "이미지 복사",
+      "copy_path": "경로 복사",
+      "show_in_finder": "{platform, select, linux {파일 관리자} windows {파일 탐색기} other {Finder}}에서 보기",
+      "not_shown_named": "‘{name}’ 이미지를 표시할 수 없습니다",
+      "not_shown": "이미지를 표시할 수 없습니다",
+      "gone": "파일이 더 이상 존재하지 않습니다.",
+      "viewer": "이미지 뷰어",
+      "open_named": "{name} 열기",
+      "open": "이미지 열기",
+      "position": "{n}개 중 {i}번째"
+    },
+    "composer": {
+      "access": {
+        "label": "접근 권한",
+        "supervised": "승인 요청",
+        "supervised_hint": "명령 실행이나 파일 변경 전에 승인을 요청합니다.",
+        "edits": "편집 자동 승인",
+        "edits_hint": "편집은 바로 적용하고 다른 작업에는 승인을 요청합니다.",
+        "auto": "자동",
+        "auto_hint": "에이전트의 검토기가 안전한 작업을 승인하고 위험한 작업은 사용자에게 묻습니다.",
+        "auto_unavailable": "자동 모드 사용 불가",
+        "auto_unavailable_hint": "이 에이전트는 자동 모드를 지원하지 않습니다. 다른 접근 모드나 에이전트를 선택하세요.",
+        "full": "전체 접근",
+        "full_hint": "승인 요청 없이 명령을 실행하고 파일을 편집합니다."
+      },
+      "plan": {
+        "mode": "계획 모드",
+        "hint": "변경하기 전에 살펴보고 계획을 제안합니다.",
+        "short": "계획"
+      },
+      "checkout": {
+        "label": "체크아웃",
+        "local": "로컬 체크아웃",
+        "local_hint": "프로젝트 폴더에서 작업합니다.",
+        "worktree": "워크트리",
+        "worktree_hint": "별도 브랜치에 격리된 복사본을 만듭니다."
+      },
+      "work_in": "작업 위치",
+      "reach": {
+        "label": "접근 범위",
+        "devices": "모든 기기",
+        "devices_hint": "다른 기기의 대화에 접근하고 그 기기에서 명령을 실행할 수 있습니다.",
+        "isolated": "격리",
+        "isolated_hint": "현재 기기와 직접 시작한 대화에만 접근합니다."
+      },
+      "project": {
+        "label": "프로젝트",
+        "search": "프로젝트 검색…",
+        "none_action": "프로젝트 없이 작업",
+        "new": "새 프로젝트",
+        "none": "프로젝트 없음"
+      },
+      "device": {
+        "label": "기기",
+        "search": "기기 검색…",
+        "you": "나"
+      },
+      "context_used": "사용한 컨텍스트",
+      "dismiss": "닫기",
+      "cancel_dictation": "받아쓰기 취소",
+      "attach": "첨부",
+      "stop_dictating": "받아쓰기 중지",
+      "dictate": "받아쓰기",
+      "queue_message": "메시지를 대기열에 추가",
+      "send_message": "메시지 보내기",
+      "send_auto_unavailable": "이 에이전트는 자동 모드를 지원하지 않습니다. 메시지를 보내려면 다른 접근 모드를 선택하세요.",
+      "stop": "중지",
+      "back": "뒤로",
+      "next": "다음",
+      "submit": "제출",
+      "deny": "거부",
+      "always_allow": "항상 허용",
+      "allow": "허용",
+      "listening": "듣는 중",
+      "placeholder": {
+        "answer_picked": "답변을 직접 입력하거나, 선택한 옵션을 사용하려면 비워 두세요",
+        "answer": "답변을 직접 입력하거나 위에서 옵션을 선택하세요",
+        "instead": "대신 어떻게 할지 알려 주세요…",
+        "default": "무엇이든 요청하세요…"
+      },
+      "message": "메시지",
+      "branch": {
+        "label": "브랜치",
+        "no_ref": "참조 없음",
+        "search": "브랜치 검색…",
+        "fixed": "브랜치 {name}"
+      },
+      "context": {
+        "heading": "컨텍스트 윈도우",
+        "percent": "{n}%",
+        "of": "토큰 {used} / {window}",
+        "left": "남은 토큰 {n}개",
+        "used_only": "토큰 {n}개 사용",
+        "no_limit": "컨텍스트 한도 정보 없음",
+        "capacity": "최대 토큰 {n}개",
+        "waiting": "컨텍스트 사용량을 기다리는 중",
+        "unreported": "아직 에이전트가 컨텍스트 사용량을 보고하지 않았습니다"
+      }
+    },
+    "markdown": {
+      "fit_content": "내용에 맞추기",
+      "copy_code": "코드 복사",
+      "copied": "복사됨",
+      "view_named": "{name} 보기",
+      "done": "완료"
+    },
+    "mermaid": {
+      "show_source": "소스 보기",
+      "show_diagram": "다이어그램 보기",
+      "failed": "다이어그램을 그릴 수 없습니다: {reason}",
+      "view": "다이어그램 보기",
+      "name": "Mermaid 다이어그램"
+    },
+    "math": {
+      "style": {
+        "fira": "산세리프",
+        "stix": "Times 계열",
+        "computer_modern": "LaTeX 기본 서체",
+        "libertinus": "책 본문용 세리프",
+        "pagella": "Palatino 계열",
+        "euler": "직립형 손글씨체"
+      }
+    },
+    "tool_detail": {
+      "more_lines": "{n, plural, other {… #줄 더}}",
+      "diff_of": "{path} 변경 내역",
+      "diff_of_file": "파일 변경 내역",
+      "show_full": "{what, select, diff {전체 변경 내역 보기} other {전체 출력 보기}}",
+      "show_full_size": "{what, select, diff {전체 변경 내역 보기 ({size})} other {전체 출력 보기 ({size})}}",
+      "loading_full": "{what, select, diff {전체 변경 내역을 불러오는 중…} other {전체 출력을 불러오는 중…}}",
+      "failed_full": "{what, select, diff {전체 변경 내역을 불러올 수 없습니다. 눌러서 다시 시도하세요.} other {전체 출력을 불러올 수 없습니다. 눌러서 다시 시도하세요.}}",
+      "earlier_trimmed": "… 이전 출력 생략",
+      "exit_code": "종료 코드 {code}",
+      "loading_all_lines": "전체 {n}줄을 불러오는 중…",
+      "whole_offline": "명령을 실행한 기기가 오프라인입니다. 다시 연결되면 시도하세요.",
+      "whole_update": "전체 출력을 보려면 명령을 실행한 기기의 Zeron을 업데이트하세요.",
+      "whole_unavailable": "나머지 출력은 저장되지 않았습니다.",
+      "whole_running": "명령이 아직 실행 중입니다.",
+      "whole_failed": "나머지 출력을 불러올 수 없습니다. 다시 시도하세요."
+    },
+    "activity": {
+      "phrase": {
+        "thought": "{n, plural, =1 {생각함} other {#번 생각함}}",
+        "search": "{n, plural, other {#번 검색함}}",
+        "glob": "{n, plural, =1 {파일 목록을 확인함} other {파일 목록을 #번 확인함}}",
+        "read": "{n, plural, other {파일 #개 읽음}}",
+        "exec": "{n, plural, other {명령 #개 실행함}}",
+        "edit": "{n, plural, other {파일 #개 편집함}}",
+        "write": "{n, plural, other {파일 #개 작성함}}",
+        "web": "{n, plural, =1 {웹을 검색함} other {웹을 #번 검색함}}",
+        "todo": "{n, plural, =1 {계획을 업데이트함} other {계획을 #번 업데이트함}}",
+        "agent": "{n, plural, other {하위 에이전트 #개 실행함}}"
+      },
+      "failed": "{n}개 실패",
+      "show_fewer_lines": "간략히 보기",
+      "show_all_lines": "전체 {n}줄 보기",
+      "open_subagent": "하위 에이전트 ‘{title}’ 열기",
+      "subagent": "하위 에이전트",
+      "worked_for": "{secs}초 동안 작업 · {summary}",
+      "review": {
+        "reviewing": "검토 중…",
+        "approved": "자동 승인됨",
+        "denied": "자동 검토로 차단됨",
+        "timed-out": "검토 시간 초과",
+        "reviewing_hint": "에이전트의 검토기가 실행 전에 작업을 확인하고 있습니다.",
+        "approved_hint": "에이전트의 검토기가 안전하다고 판단해 실행을 허용했습니다.",
+        "denied_hint": "에이전트의 검토기가 차단하여 실행되지 않았습니다.",
+        "timed-out_hint": "검토기가 제한 시간 안에 결정하지 못해 실행되지 않았습니다.",
+        "risk": "위험도: {risk}"
+      }
+    },
+    "transcript": {
+      "copy_message": "메시지 복사",
+      "switched": "{from} → {to} 전환",
+      "message_from": "보낸 사람",
+      "not_delivered": "전송 실패 · 다시 보내기",
+      "reply": "답글",
+      "you": "나",
+      "agent": "에이전트",
+      "several_messages": "여러 메시지",
+      "two_names": "{first} 및 {final}",
+      "n_messages": "메시지 {n}개",
+      "mention": "멘션",
+      "attach": "첨부",
+      "mention_hint": "선택한 내용을 작성 중인 메시지에서 언급",
+      "attach_hint": "선택한 내용을 메시지에 첨부",
+      "conversation": "대화",
+      "jump_to_latest": "최신 메시지로 이동",
+      "new_reply": "새 답글",
+      "display_failed": "내용을 표시할 수 없습니다",
+      "image_failed": "이미지를 표시할 수 없습니다",
+      "visual_failed": "시각 자료를 표시할 수 없습니다",
+      "delegated": {
+        "stopped": "중지됨",
+        "open_chat": "{title} 열기",
+        "delegating": "{n, plural, other {하위 에이전트 #개에 위임 중}}",
+        "delegated": "{n, plural, other {하위 에이전트 #개에 위임함}}",
+        "starting": "{n, plural, other {대화 #개 시작 중}}",
+        "started": "{n, plural, other {대화 #개 시작함}}",
+        "messaging": "{n, plural, other {대화 #개에 메시지 보내는 중}}",
+        "messaged": "{n, plural, other {대화 #개에 메시지 보냄}}",
+        "running": "{n, plural, other {#개 실행 중}}",
+        "need_you": "{n, plural, other {#개에서 응답 필요}}",
+        "needs_approval": "승인 필요",
+        "asks": "질문 있음",
+        "failed": "실패",
+        "untitled": "하위 에이전트"
+      }
+    },
+    "user_message": {
+      "open_named": "{name} 열기",
+      "appshot_label": "{app} Appshot: {title}",
+      "appshot": "{app} · Appshot",
+      "you": "나",
+      "collapse": "메시지 접기",
+      "expand": "메시지 펼치기",
+      "show_less": "간략히 보기",
+      "show_more": "더 보기"
+    },
+    "reply_picture": {
+      "not_a_picture": "표시할 수 없는 이미지 형식입니다",
+      "gone": "파일이 더 이상 존재하지 않습니다",
+      "not_shown": "‘{name}’ 이미지를 표시할 수 없습니다",
+      "open_named": "{name} 열기",
+      "loading_named": "{name}, 불러오는 중",
+      "unavailable": "이미지 사용 불가",
+      "copy_image": "이미지 복사",
+      "copy_image_menu": "이미지 복사",
+      "copy_path": "경로 복사",
+      "show_in_finder": "{platform, select, linux {파일 관리자} windows {파일 탐색기} other {Finder}}에서 보기",
+      "open": "열기",
+      "actions": "이미지 작업"
+    },
+    "drop_overlay": {
+      "drop": "놓아서 첨부"
+    },
+    "comment": {
+      "reply_placeholder": "답글 쓰기…",
+      "reply": "답글",
+      "send_hint": "{key} 키로 보내기",
+      "comment": "댓글",
+      "resolved": "해결됨",
+      "resolve": "해결",
+      "actions": "댓글 작업"
+    },
+    "inline_block": {
+      "add_comment": "댓글 추가",
+      "comment": "댓글",
+      "placeholder": "댓글 쓰기"
+    },
+    "selection_menu": {
+      "look_up": "‘{text}’ 찾아보기",
+      "select_all": "모두 선택",
+      "selection": "선택 영역"
+    },
+    "composer_ask": {
+      "question": "질문",
+      "approval": "승인",
+      "close": "답변하지 않고 닫기",
+      "close_esc": "답변하지 않고 닫기 · Esc",
+      "multi": "하나 이상의 옵션을 선택하세요."
+    },
+    "composer_cargo": {
+      "remove": "{name} 제거",
+      "uploading": "업로드 중 {n}%",
+      "retry_named": "{name} 다시 시도",
+      "retry": "다시 시도",
+      "annotation": "주석 {n}: {note}",
+      "show_fewer": "첨부 파일 접기",
+      "show_more": "첨부 파일 {n}개 더 보기",
+      "show_less": "간략히 보기",
+      "more": "외 {n}개",
+      "comment_from": "{plugin}에서 보냄"
+    },
+    "composer_dock": {
+      "fold": "{title} 접기",
+      "open": "{title} 열기",
+      "open_all": "대기 항목 보기",
+      "waiting": "대기 항목",
+      "subagents": "하위 에이전트",
+      "alerts": "알림",
+      "dismiss_alert": "{title} 닫기",
+      "fold_all": "대기 항목 접기",
+      "rest": "외 {n}개: {names}",
+      "send_now": "지금 보내기",
+      "steer": "방향 제시",
+      "send_next": "다음에 보내기",
+      "send_now_hint": "현재 턴을 중단하고 지금 보내기",
+      "steer_hint": "턴 도중 에이전트에 추가 지시 보내기",
+      "send_next_hint": "다음 턴에 보내기",
+      "hint_last": "{what} · {key}",
+      "save_to_queue": "대기열에 저장",
+      "cancel": "취소",
+      "edit": "편집",
+      "remove": "제거",
+      "editing": "메시지 입력창에서 편집 중",
+      "show_steps": "{later, select, true {다음} other {이전}} 단계 {n}개 보기",
+      "steps": "{later, select, true {다음} other {이전}} {n}개",
+      "stop_named": "{name} 중지",
+      "stop": "중지",
+      "all_done": "모두 완료",
+      "dismiss_todos": "할 일 목록 닫기",
+      "dismiss": "닫기",
+      "todo": "할 일",
+      "nothing_running": "실행 중인 항목 없음",
+      "more_running": "{n}개 더",
+      "stop_all": "모두 중지",
+      "running": "실행 중",
+      "finished": "완료됨",
+      "agents": "{n, plural, other {에이전트 #개}}",
+      "processes": "{n, plural, other {프로세스 #개}}",
+      "open_agent": "{name} 열기",
+      "n_finished": "{n}개 완료",
+      "show_finished": "완료된 항목 {n}개 보기",
+      "hide_finished": "완료된 항목 {n}개 숨기기",
+      "queued_messages": "대기 중인 메시지",
+      "queued": "대기 중"
+    },
+    "composer_mentions": {
+      "files": "파일",
+      "commands": "명령",
+      "skills": "스킬",
+      "what": {
+        "files": "파일",
+        "commands": "명령",
+        "skills": "스킬"
+      },
+      "none_available": "사용 가능한 {what} 없음",
+      "none_matching": "일치하는 {what} 없음"
+    },
+    "model_picker": {
+      "starred": "즐겨찾기",
+      "star": "즐겨찾기에 추가",
+      "unstar": "즐겨찾기에서 제거",
+      "fast_mode": "고속 모드",
+      "default": "기본값",
+      "reasoning": "추론",
+      "account": "계정",
+      "account_of": "{name} 계정",
+      "no_account": "없음",
+      "model": "모델",
+      "search_starred": "즐겨찾는 모델 검색…",
+      "search_agent": "{agent} 모델 검색…",
+      "search_all": "모델 검색…",
+      "no_starred": "즐겨찾는 모델 없음",
+      "no_starred_hint": "모델에 별표를 표시하면 여기에 나타납니다",
+      "no_models": "모델 없음",
+      "none_to_offer": "{agent}에서 제공하는 모델이 없습니다",
+      "not_found": "모델을 찾을 수 없습니다",
+      "not_found_hint": "{where}에서 ‘{q}’와 일치하는 항목이 없습니다",
+      "where_starred": "즐겨찾는 모델",
+      "where_models": "모델",
+      "add_key": "{name} API 키 추가"
+    },
+    "effort_slider": {
+      "reasoning": "추론"
+    },
+    "provider_card": {
+      "resets_at": "{when}에 초기화",
+      "usage": "{label} 사용량",
+      "session": "세션",
+      "week": "주간",
+      "account_actions": "계정 작업",
+      "switch": "이 계정으로 전환",
+      "use_banked": "적립된 초기화 횟수 사용…",
+      "remove": "계정 제거",
+      "reset_just_now": "{plan} · 방금 한도가 초기화됨",
+      "limit_reached_at": "{plan} · 한도 도달, {at}에 초기화",
+      "limit_reached_plan": "{plan} · 한도 도달, {words}",
+      "limit_reached": "한도 도달, {words}",
+      "window_resets": "{window}: {words}",
+      "windows": "세션 · 주간",
+      "account": "계정",
+      "in_use": "사용 중",
+      "banked": "{n, plural, =0 {적립된 초기화 횟수 없음} other {초기화 #회 적립됨}}",
+      "banked_now": "1회를 사용하면 {at}까지 기다리지 않고 지금 세션 및 주간 한도를 초기화합니다.",
+      "banked_kept": "다음에 한도에 도달할 때 사용할 수 있도록 보관합니다.",
+      "use_reset": "초기화 1회 사용",
+      "connect": "{name} 계정 연결",
+      "add_account": "계정 추가",
+      "how_it_signs_in": "Cloud에서 로그인하는 방식",
+      "signing_in_to": "{name} 로그인 중",
+      "signing_in_hint": "브라우저에서 로그인을 마칠 때까지 기다립니다. 직접 전환할 때까지 현재 계정이 유지됩니다.",
+      "signing_in": "로그인 중",
+      "cancel": "취소",
+      "paste_code": "인증 코드 붙여넣기",
+      "paste_code_hint": "로그인하면 페이지에 코드가 표시됩니다. 코드를 붙여넣어 {name} 로그인을 완료하세요.",
+      "code_name": "인증 코드",
+      "code": "코드",
+      "finish": "완료",
+      "failed": "{name} 로그인 실패",
+      "failed_hint": "브라우저에서 로그인이 완료되지 않았습니다. 변경된 내용은 없습니다.",
+      "dismiss": "닫기",
+      "try_again": "다시 시도",
+      "version_available": "v{v} · v{latest} 사용 가능",
+      "update": "업데이트",
+      "settings": "{name} 설정",
+      "enabled": "{name} 켜짐",
+      "installing_named": "{name} 설치 중",
+      "installing": "설치 중",
+      "install": "설치",
+      "manual": "사용하려면 {name}을 직접 설치하세요.",
+      "unavailable": "{where}에서 에이전트를 확인할 수 없습니다",
+      "unavailable_hint": "이미 설정한 에이전트는 계속 작동합니다. 연결할 수 있게 되면 Zeron이 다시 확인합니다.",
+      "sign_in": "{name}에 로그인",
+      "sign_in_hint": "브라우저를 열어 로그인합니다.",
+      "banked_now_soon": "1회를 사용하면 세션 및 주간 한도를 지금 초기화합니다.",
+      "reset_using": "초기화 사용 중…",
+      "reset_failed": "초기화를 사용할 수 없습니다",
+      "reset_why": {
+        "mismatch": "다른 계정으로 Codex가 응답했습니다. 초기화 횟수는 차감되지 않았습니다.",
+        "signed_out": "Codex가 로그인을 확인하지 못했습니다. 먼저 다시 로그인하세요.",
+        "missing": "이 계정은 기기에 더 이상 저장되어 있지 않습니다.",
+        "offline": "계정이 저장된 기기에 연결할 수 없습니다.",
+        "failed": "Codex에서 확인하지 못했습니다. 다시 시도해도 중복 차감되지 않습니다."
+      },
+      "reset_nothing": "초기화가 필요한 한도가 없어 적립 횟수가 유지되었습니다.",
+      "reset_gone": "해당 초기화는 더 이상 사용할 수 없습니다.",
+      "reset_last": "마지막으로 남은 초기화를 사용했습니다.",
+      "resets_title": "Codex 초기화를 사용할까요?",
+      "resets_body": "{email} 계정의 세션 및 주간 한도를 지금 초기화합니다. 초기화가 필요한 한도가 있을 때만 1회 차감합니다.",
+      "resets_body_hidden": "이 계정의 세션 및 주간 한도를 지금 초기화합니다. 초기화가 필요한 한도가 있을 때만 1회 차감합니다.",
+      "resets_label": "적립된 초기화 횟수",
+      "reset_option": "{title} · 만료 {expires}",
+      "reset_option_soonest": "{title} · 만료 {expires} (가장 먼저 만료)",
+      "resets_unlisted": "지금은 목록을 불러올 수 없습니다. 창을 닫고 잠시 후 다시 시도하세요.",
+      "use_reset_confirm": "초기화 사용",
+      "open_terminal": "터미널 열기",
+      "open_page": "페이지 다시 열기",
+      "signed_in": "{name} 로그인 완료",
+      "signed_in_as": "{who} 계정으로 로그인했습니다.",
+      "signed_in_hint": "이 에이전트의 대화에는 이 계정을 사용합니다.",
+      "sign_out": "로그아웃",
+      "code_check": "열린 페이지의 코드와 일치하는지 확인한 후 해당 페이지에서 승인하세요.",
+      "use_key": "{method} 사용",
+      "use_key_hint": "{name} 키를 붙여넣으세요. 이 기기에 {var} 변수로 저장합니다.",
+      "paste_key": "{method} 붙여넣기",
+      "paste_key_hint": "{name}에서 {var} 변수로 읽습니다. 이 기기에 저장하며 이후 다시 표시하지 않습니다.",
+      "key_name": "{var}",
+      "get_key": "키 발급",
+      "save_key": "저장",
+      "add_named_account": "{name} 계정 추가",
+      "add_api_key": "API 키 추가",
+      "key_offline": "Zeron 엔진이 응답하지 않습니다. 잠시 후 다시 시도하세요.",
+      "key_remote": "{name}을 실행하는 컴퓨터에서 API 키를 추가하세요.",
+      "key_failed": "키를 추가할 수 없습니다. 다시 시도하세요.",
+      "key_title": "API 키 추가",
+      "key_provider": "제공자",
+      "key_body": "{agent}에서 이 키로 {name} 모델을 사용합니다.",
+      "key_field": "API 키",
+      "key_base_url": "기본 URL(선택 사항)",
+      "key_kept": "이 컴퓨터의 {agent} 설정에 저장합니다.",
+      "key_name_label": "이름",
+      "key_name_placeholder": "업무용, 개인용…",
+      "rename": "이름 변경",
+      "rename_title": "API 키 이름 변경",
+      "rename_hint": "비워 두면 기본 이름을 사용합니다.",
+      "key_name_optional": "이름(선택 사항)"
+    },
+    "command_palette": {
+      "scope": {
+        "all": "전체",
+        "sessions": "세션",
+        "commands": "명령",
+        "files": "파일",
+        "settings": "설정"
+      },
+      "pr": "풀 리퀘스트 {n}, {state, select, open {열림} merged {병합됨} closed {닫힘} other {초안}}",
+      "pinned": "고정됨",
+      "recent": "최근 항목",
+      "loading": "불러오는 중…",
+      "back_from": "{title}에서 뒤로",
+      "back_tip": "뒤로  ⌫",
+      "search": "검색",
+      "placeholder": "세션, 명령 및 설정 검색…",
+      "next_scope": "다음 검색 범위",
+      "show_all_n": "{what} {n}개 모두 보기",
+      "archived": "보관됨",
+      "empty": {
+        "nothing_yet": "아직 항목이 없습니다",
+        "nothing_in_scope": "이 범위에 항목이 없습니다",
+        "elsewhere": "다른 범위에 {n}개가 있습니다. Backspace를 눌러 전체를 검색하세요.",
+        "no_matches": "일치 항목 없음",
+        "nothing_in_page": "{title}에서 ‘{q}’와 일치하는 항목이 없습니다. Backspace를 눌러 돌아가세요.",
+        "nothing_matches": "‘{q}’와 일치하는 항목이 없습니다. 제목, 프로젝트, 브랜치 또는 기기로 검색하세요."
+      },
+      "verb": {
+        "open": "열기",
+        "show_all": "모두 보기",
+        "turn_off": "끄기",
+        "turn_on": "켜기",
+        "run": "실행"
+      },
+      "clear": "지우기",
+      "back": "뒤로",
+      "close": "닫기",
+      "navigate": "이동",
+      "label": "명령 팔레트"
+    },
+    "visual": {
+      "untitled": "시각 자료",
+      "loading": "{title} 불러오는 중…",
+      "unavailable": "‘{title}’ 항목을 표시할 수 없습니다",
+      "stopped": "시각 자료가 중지되었습니다",
+      "copy_error": "오류 복사"
+    },
+    "links": {
+      "open": "열기",
+      "open_in_panel": "브라우저 패널에서 열기",
+      "open_outside": "기본 브라우저에서 열기",
+      "copy_link": "링크 복사",
+      "copy_address": "주소 복사",
+      "copy_path": "경로 복사",
+      "reveal": "{platform, select, linux {파일 관리자} windows {파일 탐색기} other {Finder}}에서 보기",
+      "copied_link": "링크를 복사했습니다",
+      "link_not_ready": "대화 링크가 아직 준비되지 않았습니다"
+    },
+    "emoji_picker": {
+      "search": "이모지 검색",
+      "results": "결과",
+      "none": "이모지를 찾을 수 없습니다",
+      "none_hint": "다른 검색어를 입력하세요",
+      "hint": "이모지 선택",
+      "kind": {
+        "recent": "최근 사용",
+        "smileys": "표정 및 감정",
+        "people": "사람 및 신체",
+        "nature": "동물 및 자연",
+        "food": "음식 및 음료",
+        "travel": "여행 및 장소",
+        "activities": "활동",
+        "objects": "사물",
+        "symbols": "기호",
+        "flags": "깃발"
+      },
+      "tone": {
+        "title": "피부색",
+        "default": "기본값",
+        "light": "밝음",
+        "medium_light": "약간 밝음",
+        "medium": "중간",
+        "medium_dark": "약간 어두움",
+        "dark": "어두움"
+      }
+    },
+    "editor_menu": {
+      "cut": "잘라내기",
+      "paste": "붙여넣기",
+      "label": "텍스트"
+    },
+    "date_picker": {
+      "label": "날짜",
+      "month_year": "{year}년 {m, select, 1 {1월} 2 {2월} 3 {3월} 4 {4월} 5 {5월} 6 {6월} 7 {7월} 8 {8월} 9 {9월} 10 {10월} 11 {11월} 12 {12월} other {}}",
+      "previous_month": "이전 달",
+      "next_month": "다음 달",
+      "time": "시간",
+      "first_weekday": "1"
+    },
+    "mention_launcher": {
+      "all": "전체",
+      "result": "결과 {n}개",
+      "results": "결과 {n}개",
+      "results_label": "결과",
+      "navigate": "이동",
+      "insert": "삽입",
+      "switch_tab": "탭 전환",
+      "loading": "찾는 중…",
+      "empty": {
+        "all": "아직 멘션할 항목이 없습니다",
+        "files": "파일 없음",
+        "chats": "다른 대화 없음",
+        "attachments": "이 메시지에 첨부된 항목이 없습니다"
+      },
+      "none": {
+        "all": "‘{q}’와 일치하는 항목이 없습니다",
+        "files": "‘{q}’와 일치하는 파일이 없습니다",
+        "chats": "‘{q}’와 일치하는 대화가 없습니다",
+        "attachments": "‘{q}’와 일치하는 첨부 파일이 없습니다"
+      },
+      "placeholder": "파일, 대화, 첨부 파일 검색"
+    }
+  },
+  "settings": {
+    "general": {
+      "language": {
+        "label": "언어",
+        "terms": "언어 한국어 한글 영어 중국어 번역 로캘 Korean language locale translation chinese english 中文 简体 语言 Language",
+        "system": "컴퓨터의 기본 언어를 따릅니다.",
+        "chosen": "메뉴 막대의 언어는 Zeron을 다시 열면 바뀝니다."
+      },
+      "title": "일반",
+      "terms": "환경 설정 메시지 입력창 대화 동작 preferences composer conversations behavior General",
+      "send_with": {
+        "label": "메시지 전송 키",
+        "terms": "엔터 리턴 보내기 전송 보조 키 키보드 메시지 입력창 enter return submit modifier keyboard composer Send messages with",
+        "enter": "Shift+Enter로 줄을 바꿉니다.",
+        "mod_enter": "Enter로 줄을 바꿉니다."
+      },
+      "compact_mode": {
+        "label": "간결 모드",
+        "description": "생각 과정과 도구 사용 내역을 접습니다.",
+        "terms": "접기 생각 추론 도구 대화 기록 밀도 간결 모드 collapse thinking tools transcript dense density Compact mode"
+      },
+      "escape_stops": {
+        "label": "Escape로 에이전트 중지",
+        "description": "열려 있는 대화 상자나 메뉴가 없을 때 적용합니다.",
+        "terms": "중단 취소 실행 정지 키보드 esc interrupt cancel halt run keyboard Stop agent with Escape"
+      },
+      "close_panel": {
+        "label": "마지막 탭을 닫으면 패널 닫기",
+        "description": "끄면 패널의 홈 화면이 열린 채로 유지됩니다.",
+        "terms": "오른쪽 패널 탭 닫기 빈 사이드 right panel tabs close empty side Close the with its last tab"
+      },
+      "privacy": "개인정보 보호",
+      "hide_emails": {
+        "label": "이메일 주소 숨기기",
+        "description": "화면 공유를 위해 모든 이메일 주소를 흐리게 표시합니다. 주소를 클릭하면 볼 수 있습니다.",
+        "terms": "화면 공유 녹화 흐림 모자이크 개인정보 가리기 screen sharing recording blur blurred mosaic private censor redact Hide email addresses"
+      },
+      "keep_chats_local": {
+        "label": "이 기기에만 대화 보관",
+        "description": "로그인은 유지하지만 이 기기의 대화, 대화 목록, 프로젝트는 Zeron 서버에 동기화하지 않습니다. 이 기기와 다른 기기는 서로의 항목을 볼 수 없습니다. 설정을 바꾸면 Zeron 엔진이 다시 시작됩니다.",
+        "terms": "동기화 로컬 오프라인 개인정보 서버 클라우드 업로드 대화 기록 기기 sync synced local only offline private privacy server cloud upload chats transcripts devices Keep on this device"
+      },
+      "links_in": {
+        "external": "기본 브라우저에서 엽니다.",
+        "tab": "대화 옆에 브라우저 탭을 엽니다."
+      },
+      "open_links": {
+        "label": "링크를 열 위치",
+        "terms": "웹 링크 주소 브라우저 탭 패널 외부 web link url browser tab panel zeron external Open links in"
+      },
+      "thread_naming": {
+        "label": "대화 이름 지정",
+        "terms": "제목 이름 변경 세션 모델 titles rename sessions model Thread naming",
+        "session_agent": "세션 에이전트",
+        "auto": "각 대화의 에이전트가 직접 이름을 정합니다.",
+        "model": "소형 모델로 제목을 빠르고 저렴하게 생성합니다."
+      },
+      "git": "Git",
+      "git_description": "이 컴퓨터에 적용합니다.",
+      "worktrees": {
+        "label": "사용자 지정 워크트리 위치",
+        "terms": "폴더 디렉터리 경로 체크아웃 브랜치 워크트리 folder directory path checkout branches Custom worktree location",
+        "env": "ZERON_WORKTREES_DIR로 설정됨: {path}",
+        "in": "새 워크트리를 {path}에 만듭니다.",
+        "in_zeron": "새 워크트리를 Zeron 폴더에 만듭니다.",
+        "folder": "폴더",
+        "folder_hint": "Enter를 눌러 적용하세요.",
+        "folder_name": "워크트리 폴더"
+      },
+      "commit_credit": {
+        "label": "커밋에 Zeron을 공동 작성자로 표시",
+        "terms": "공동 작성자 기여자 봇 커밋 메시지 co-author coauthor attribution bot commit message Credit Zeron in commits",
+        "cloud": "Cloud에서는 항상 사용",
+        "on": "에이전트가 커밋할 때 zeronsh[bot]을 공동 작성자로 추가합니다."
+      },
+      "keep_running": {
+        "label": "앱을 종료한 후에도 Zeron 실행",
+        "on": "대화가 계속 진행되며 다른 기기에서도 접근할 수 있습니다.",
+        "off": "앱을 종료하면 진행 중인 대화가 끝난 뒤 Zeron이 중지됩니다.",
+        "terms": "백그라운드 종료 닫기 엔진 에이전트 실행 중지 메모리 배터리 background quit close engine agents running stop memory battery Keep Zeron after you"
+      },
+      "async_delegation": {
+        "label": "백그라운드에서 위임",
+        "description": "에이전트가 제공자나 기기에 관계없이 하위 에이전트에게 작업을 맡기고 턴을 마칩니다. 결과가 오면 다시 작업합니다. 끄면 각 작업이 끝날 때까지 기다립니다. 각 대화의 다음 턴부터 적용됩니다.",
+        "terms": "하위 에이전트 오케스트레이션 대기 비동기 subagents, orchestration, waiting, async Delegate in the background"
+      }
+    },
+    "engine": {
+      "outdated": "이 설정을 변경하려면 이 컴퓨터의 Zeron을 업데이트하세요.",
+      "offline": "이 컴퓨터에서 Zeron이 실행되고 있지 않습니다.",
+      "couldnt_save": "저장할 수 없습니다"
+    },
+    "prefs": {
+      "milliseconds": "{n}밀리초",
+      "seconds": "{n}초",
+      "default_browser": "기본 브라우저",
+      "send_with": {
+        "enter": "Enter",
+        "mod_enter": "{key}"
+      }
+    },
+    "search": {
+      "placeholder": "설정 검색",
+      "results": "설정 검색 결과",
+      "empty": "일치하는 설정이 없습니다."
+    },
+    "appearance": {
+      "title": "모양",
+      "terms": "테마 모양 색상 theme look colors Appearance",
+      "description": "이 컴퓨터에 표시할 Zeron의 모양을 설정합니다.",
+      "motion": "동작 효과",
+      "fonts": "글꼴 및 레이아웃",
+      "new_chat": "새 대화",
+      "new_chat_description": "새 대화를 열 때 표시할 화면입니다.",
+      "pt": "{n}pt",
+      "pt_default": "{n}pt (기본값)",
+      "scheme": {
+        "label": "모드",
+        "terms": "색상 모드 시스템 라이트 다크 밝게 어둡게 color scheme system light dark mode Mode",
+        "description": "라이트, 다크 또는 시스템 설정을 선택합니다.",
+        "system": "시스템 설정 따르기",
+        "light": "라이트",
+        "dark": "다크"
+      },
+      "theme": {
+        "light": "라이트 테마",
+        "dark": "다크 테마",
+        "one": "테마",
+        "terms": "테마 색상 팔레트 theme colors colours palette vscode dracula Light Dark All themes",
+        "more": "모든 테마",
+        "more_description": "모든 테마를 살펴보거나 VS Code에서 테마를 가져오세요."
+      },
+      "accent": {
+        "label": "강조색",
+        "terms": "색조 강조 색상 견본 tint highlight swatch colour Accent color"
+      },
+      "reduce_motion": {
+        "label": "동작 줄이기",
+        "terms": "애니메이션 손쉬운 사용 접근성 모션 전환 효과 animation accessibility movement fade spring Reduce motion",
+        "system_on": "컴퓨터에서 동작 줄이기가 켜져 있어 적용 중입니다. 움직임은 즉시 끝나고 페이드 효과는 짧게 표시됩니다.",
+        "description": "움직임은 즉시 끝나고 페이드 효과는 짧게 표시됩니다. 컴퓨터에서 동작 줄이기를 켜면 항상 적용됩니다."
+      },
+      "accented": {
+        "label": "화면 전반에 강조색 사용",
+        "terms": "강조색 링크 점 강조 표시 색상 accent colour color links dots highlights colorful tint Accent throughout",
+        "description": "링크, 작업 표시점, 검색 결과 강조, @파일, 목록 기호, 인용문, 인라인 코드에 강조색을 적용합니다."
+      },
+      "glass": {
+        "label": "반투명 유리 효과",
+        "terms": "유리 반투명 불투명 투명도 흐림 효과 glass translucent opaque transparency blur vibrancy material Frosted",
+        "description": "창 너머로 바탕 화면이 비칩니다. 끄면 창이 불투명해집니다."
+      },
+      "font_default": "기본값 ({name})",
+      "font_search": "글꼴 검색",
+      "font_none": "일치하는 글꼴이 없습니다.",
+      "interface_font": {
+        "label": "인터페이스 글꼴",
+        "terms": "서체 글꼴 폰트 메뉴 대화 시스템 설치 typeface family font menus conversations geist system installed Interface",
+        "description": "메뉴와 대화에 적용합니다."
+      },
+      "code_font": {
+        "label": "코드 글꼴",
+        "terms": "고정폭 글꼴 폰트 편집기 터미널 변경 내역 도구 출력 monospace typeface family font editor terminal diffs tool output geist mono installed Code",
+        "description": "코드, 변경 내역, 터미널에 적용합니다. 고정폭 글꼴만 지원합니다."
+      },
+      "text_size": {
+        "label": "인터페이스 글자 크기",
+        "terms": "인터페이스 글꼴 폰트 글씨 크기 메뉴 대화 확대 축소 interface font typeface text size menus conversations bigger smaller Interface",
+        "description": "메뉴와 대화에 적용합니다. 코드의 글자 크기는 아래에서 따로 설정합니다."
+      },
+      "code_font_size": {
+        "label": "코드 및 변경 내역 글자 크기",
+        "terms": "고정폭 서체 글꼴 폰트 편집기 파일 크기 포인트 monospace typeface editor files size points Code & diff font",
+        "description": "코드, 변경 내역, 파일에 적용합니다."
+      },
+      "conversation_width": {
+        "label": "대화 너비",
+        "terms": "대화 기록 메시지 입력창 열 최대 너비 폭 넓게 좁게 transcript messages composer column maximum wide narrow Conversation width",
+        "description": "메시지와 메시지 입력창의 최대 너비입니다."
+      },
+      "render_math": {
+        "label": "수식 렌더링",
+        "terms": "공식 방정식 수식 마크다운 latex tex formula equation markdown katex Render math",
+        "description": "답변의 LaTeX를 수식으로 표시합니다. 끄면 코드로 표시합니다."
+      },
+      "math_font": {
+        "label": "수식 글꼴",
+        "terms": "공식 방정식 수식 서체 글꼴 폰트 latex tex formula equation typeface stix computer modern Math font"
+      },
+      "math_size": {
+        "label": "수식 크기",
+        "terms": "공식 방정식 수식 배율 백분율 latex tex formula equation scale percent Math size",
+        "description": "주변 글자 크기를 기준으로 한 수식 크기입니다."
+      },
+      "wallpaper": {
+        "label": "배경 화면",
+        "terms": "배경 이미지 사진 새 대화 플러그인 장면 background image picture new thread plugin scene Wallpaper",
+        "none": "없음",
+        "none_description": "새 대화에 창의 기본 배경을 표시합니다.",
+        "image_description": "직접 고른 이미지를 사용합니다.",
+        "choose_title": "배경 이미지 선택",
+        "images": "이미지",
+        "unsupported": "이 이미지는 표시할 수 없습니다. PNG 또는 JPEG 파일을 선택하세요.",
+        "couldnt_keep": "이미지를 저장할 수 없습니다. 다시 시도하세요.",
+        "image": {
+          "label": "이미지",
+          "terms": "배경 사진 이미지 선택 교체 제거 조정 확대 background picture photo choose replace remove adjust zoom Image",
+          "none": "선택한 이미지 없음",
+          "missing": "이미지를 사용할 수 없습니다. 다른 이미지로 교체하거나 제거하세요.",
+          "adjust": "조정",
+          "choose": "이미지 선택",
+          "replace": "바꾸기",
+          "remove": "제거"
+        },
+        "adjust": {
+          "title": "배경 조정",
+          "body": "이미지를 드래그해 위치를 맞추고 슬라이더로 확대하세요.",
+          "done": "완료",
+          "preview": "배경 미리보기",
+          "zoom": "확대/축소"
+        },
+        "from_plugin": "{name}에서 제공한 배경입니다. 직접 설정하려면 ‘없음’이나 ‘이미지’를 선택하세요.",
+        "open_plugin": "{name} 열기"
+      },
+      "effect": {
+        "label": "효과",
+        "terms": "배경 효과 디더링 아스키 하프톤 주사선 background effect dither ascii halftone scanlines Effect",
+        "none": {
+          "label": "없음",
+          "description": "원본 이미지를 표시합니다."
+        },
+        "dither": {
+          "label": "디더링",
+          "description": "디더링 색상 팔레트로 이미지를 다시 표현합니다."
+        },
+        "ascii": {
+          "label": "ASCII",
+          "description": "이미지의 밝기를 색이 있는 문자로 표현합니다."
+        },
+        "halftone": {
+          "label": "하프톤",
+          "description": "인쇄물처럼 색점으로 이미지를 표현합니다."
+        },
+        "scanlines": {
+          "label": "주사선",
+          "description": "화면에 뚜렷한 가로 주사선 효과를 더합니다."
+        }
+      }
+    },
+    "notifications": {
+      "title": "알림",
+      "terms": "알림 소리 배너 alerts sounds banners Notifications",
+      "desktop_section": "데스크톱",
+      "sounds_section": "소리",
+      "desktop": {
+        "label": "데스크톱 알림",
+        "terms": "알림 배너 시스템 alerts banners system Desktop notifications",
+        "description": "작업이 완료되거나, 에이전트가 응답을 기다리거나, 작업이 실패하면 알립니다."
+      },
+      "agent_updates": {
+        "label": "에이전트 업데이트",
+        "terms": "배너 새 버전 업데이트 cli banner new version Agent updates",
+        "description": "확인 중인 에이전트 CLI에 업데이트가 있으면 배너를 표시합니다."
+      },
+      "background_only": {
+        "label": "백그라운드에 있을 때만",
+        "terms": "포커스 창 활성 비활성 focus unfocused Only when in the background",
+        "description": "Zeron을 사용 중일 때는 알림을 표시하지 않습니다."
+      },
+      "sounds": {
+        "label": "세션 알림음",
+        "terms": "오디오 소리 알림음 음소거 audio chime mute Session sounds"
+      },
+      "sound_done": {
+        "label": "작업 완료",
+        "terms": "작업 완료 종료 오디오 소리 done finished audio sound Task completed",
+        "name": "작업 완료 알림음"
+      },
+      "sound_request": {
+        "label": "입력 필요",
+        "terms": "질문 대기 승인 오디오 소리 question waiting approval audio sound Input required",
+        "name": "입력 요청 알림음"
+      },
+      "sound_attention": {
+        "label": "오류 및 연결 끊김",
+        "terms": "실패 오프라인 오디오 소리 failure offline audio sound Errors and disconnections",
+        "name": "오류 및 연결 끊김 알림음"
+      },
+      "unread": {
+        "title": "이 컴퓨터의 알림 설정을 읽을 수 없습니다",
+        "body": "마지막으로 저장한 설정에 따라 배너를 표시합니다. 잠시 후 다시 시도하세요."
+      }
+    },
+    "files": {
+      "title": "파일",
+      "terms": "편집기 자동 저장 줄 바꿈 숨김 editor autosave wrap hidden Files",
+      "description": "세션에서 파일을 편집하고 목록에 표시하는 방식을 설정합니다.",
+      "editor": "편집기",
+      "tree": "트리",
+      "autosave": {
+        "label": "자동 저장",
+        "terms": "자동 저장 save automatically Autosave",
+        "description": "입력을 멈추면 잠시 후 파일을 저장합니다."
+      },
+      "autosave_delay": {
+        "label": "자동 저장 지연 시간",
+        "terms": "지연 대기 시간 debounce wait Autosave delay",
+        "description": "마지막 키 입력 후 저장할 때까지 기다리는 시간입니다."
+      },
+      "word_wrap": {
+        "label": "자동 줄 바꿈",
+        "terms": "자동 줄 바꿈 긴 편집기 soft wrap long lines editor Word",
+        "description": "긴 줄을 편집기 너비에 맞춰 줄 바꿈합니다. 개별 파일에서는 {key} 키로 전환할 수 있습니다."
+      },
+      "show_all": {
+        "label": "숨김 파일과 무시된 파일 표시",
+        "terms": "숨김 파일 점 무시 트리 dotfiles gitignore tree Show hidden and ignored files",
+        "description": "이름이 점으로 시작하는 파일과 프로젝트의 .gitignore에 지정된 파일을 표시합니다."
+      }
+    },
+    "shortcuts": {
+      "title": "단축키",
+      "terms": "키보드 키 바인딩 단축키 바로 가기 keyboard keybindings hotkeys keys Shortcuts",
+      "row_terms": "단축키 키 바인딩 키보드 shortcut keybinding hotkey keys Shortcuts {title}",
+      "description": "자주 쓰는 작업의 단축키를 설정합니다.",
+      "empty_title": "아직 단축키가 없습니다",
+      "empty_body": "Zeron에 단축키가 추가되면 여기에 표시됩니다.",
+      "reset": "초기화",
+      "reset_label": "{name} 단축키를 {keys}로 초기화",
+      "restore": "기본값 복원",
+      "recording": "취소하려면 Escape를 누르세요.",
+      "taken": "{keys} 단축키는 이미 {name}에 지정되어 있습니다.",
+      "appshot": {
+        "section": "Appshots",
+        "label": "Appshot 캡처",
+        "terms": "단축키 스크린샷 캡처 shortcut hotkey screenshot capture Capture Appshot",
+        "description": "다른 앱을 사용하는 중에도 작동합니다. Appshots에서 변경하세요.",
+        "change": "변경"
+      }
+    },
+    "appshots": {
+      "title": "Appshots",
+      "terms": "캡처 스크린샷 창 앱 단축키 capture screenshot window app shortcut Appshots",
+      "description": "권한을 하나씩 설정하세요. 화면 기록 권한으로 창을 캡처하고, 선택 사항인 손쉬운 사용 권한으로 화면 밖의 앱 텍스트도 가져옵니다.",
+      "capture_section": "캡처",
+      "permissions": "권한",
+      "permissions_description": "macOS는 Zeron을 연 앱에 권한을 요청합니다. 직접 열었다면 Zeron에, 터미널이나 편집기에서 실행했다면 해당 앱에 권한을 부여하세요. 시스템 설정 → 개인정보 보호 및 보안에서 허용한 뒤 해당 앱을 종료하고 다시 여세요.",
+      "ready": "준비됨",
+      "required": "필수",
+      "set_up": "설정하기",
+      "press": "단축키를 누르세요",
+      "press_now": "단축키를 누르세요…",
+      "change_shortcut": "단축키 변경, 현재 {keys}",
+      "open_system_settings": "시스템 설정 열기",
+      "changed": "권한을 변경했다면 Zeron으로 돌아와 다시 확인하세요.",
+      "check_again": "다시 확인",
+      "enabled": {
+        "label": "Appshots 캡처",
+        "terms": "스크린샷 창 캡처 screenshot window Capture Appshots",
+        "description": "캡처한 내용은 전송 전에 검토할 수 있으며 자동으로 전송되지 않습니다."
+      },
+      "sound": {
+        "label": "캡처음",
+        "terms": "알림음 효과음 chime Capture sound",
+        "description": "Appshot이 준비되면 소리를 냅니다."
+      },
+      "shortcut": {
+        "label": "전역 단축키",
+        "terms": "단축키 키보드 키 hotkey keys Global shortcut",
+        "ready": "다른 앱이 활성화된 상태에서도 단축키가 작동합니다.",
+        "unavailable": "사용할 수 없는 단축키입니다. 다른 키 조합을 선택하세요."
+      },
+      "destination": {
+        "label": "대상 위치",
+        "terms": "세션 메시지 입력창 session composer Destination",
+        "last_description": "열려 있는 세션을 사용하거나 마지막으로 Appshot에 사용한 세션으로 돌아갑니다.",
+        "new_description": "새 세션의 메시지 입력창에 캡처를 추가합니다. 기존 초안은 유지됩니다.",
+        "automatic_description": "열려 있는 세션을 사용하고, 열린 세션이 없으면 새 세션의 메시지 입력창을 사용합니다.",
+        "automatic": "자동",
+        "last": "마지막 세션",
+        "new": "새 세션"
+      },
+      "capture": {
+        "label": "창 캡처",
+        "terms": "화면 기록 권한 screen recording permission Window capture",
+        "description": "화면 기록 권한으로 맨 앞의 창을 캡처합니다. macOS에서 앱을 한 번 다시 시작하도록 요청할 수 있습니다.",
+        "allow": "창 캡처 허용"
+      },
+      "text": {
+        "label": "앱 텍스트",
+        "terms": "손쉬운 사용 접근성 권한 accessibility permission Application text",
+        "description": "손쉬운 사용 권한으로 화면 안팎의 앱 텍스트를 가져옵니다. 이 권한 없이도 스크린샷을 찍을 수 있습니다.",
+        "allow": "텍스트 캡처 켜기"
+      }
+    },
+    "providers": {
+      "title": "제공자",
+      "terms": "하네스 에이전트 설치 사용 켜기 끄기 계정 로그인 harnesses agents cli claude code codex cursor devin grok hermes pi opencode antigravity muse install enable disable accounts sign in login Providers",
+      "agent_settings": "에이전트 설정",
+      "agents": {
+        "label": "내 에이전트",
+        "terms": "계정 로그인 사용량 요금제 전환 제거 accounts sign in usage plan switch remove Your agents"
+      },
+      "native_subagents": {
+        "label": "네이티브 하위 에이전트",
+        "terms": "하위 에이전트 위임 사이드 채팅 작업 생성 subagent delegate side chats tasks spawn Native subagents",
+        "description": "끄면 사이드 채팅을 통해 작업을 위임합니다."
+      },
+      "code_mode": {
+        "label": "코드 모드",
+        "terms": "코드 모드 자바스크립트 스크립트 도구 호출 code mode javascript script tool calls programmatic Code",
+        "description": "여러 단계의 도구 호출을 한 턴에서 코드로 실행합니다."
+      },
+      "update_policy": {
+        "label": "업데이트 정책",
+        "terms": "자동 업그레이드 버전 automatic upgrade version cli Update policy"
+      },
+      "skills_dollar": {
+        "label": "스킬 선택에 $ 사용",
+        "terms": "자동 완성 메시지 입력창 스킬 달러 completion composer skill dollar Use $ for skills",
+        "description": "메시지 입력창에서 $를 입력해 스킬을 선택합니다."
+      },
+      "skills_separate": {
+        "label": "슬래시 명령 분리",
+        "terms": "자동 완성 메시지 입력창 슬래시 스킬 메뉴 completion composer slash skills menu Separate / commands",
+        "description": "/ 메뉴에서 스킬을 제외합니다."
+      },
+      "more": {
+        "label": "다른 에이전트",
+        "terms": "설치 추가 신규 install add new More agents",
+        "description": "설치한 에이전트는 위 목록에 표시되며 바로 로그인할 수 있습니다."
+      },
+      "this_mac": "이 컴퓨터",
+      "couldnt_update": "{name} 업데이트 실패",
+      "cant_reach": "{device} 기기에 연결할 수 없습니다.",
+      "try_later": "잠시 후 다시 시도하세요.",
+      "policy": {
+        "notify": "알림",
+        "auto": "유휴 시 자동",
+        "off": "끔",
+        "notify_note": "직접 ‘업데이트’를 선택할 때만 적용합니다.",
+        "auto_note": "실행 중인 대화가 없을 때 자동으로 업데이트합니다.",
+        "off_note": "새 버전을 확인하지 않습니다."
+      },
+      "dialog_body": "{device}에 적용합니다. 변경 사항은 즉시 반영됩니다.",
+      "dialog_body_cloud": "실행 기기에 관계없이 모든 Cloud 대화에 적용합니다. 변경 사항은 즉시 반영됩니다.",
+      "done": "완료",
+      "updates": "업데이트",
+      "description": "기기에서 사용하는 코딩 에이전트와 로그인 계정입니다.",
+      "device": "기기",
+      "add": {
+        "row_label": "다른 에이전트 추가",
+        "row_description": "ACP 레지스트리에 {n, plural, other {에이전트 #개가 더 있습니다}}.",
+        "row_description_none": "ACP 레지스트리의 모든 에이전트입니다.",
+        "back": "{page} 페이지로 돌아가기",
+        "title": "에이전트 추가",
+        "description": "Agent Client Protocol을 지원하는 에이전트가 현재 {n, plural, other {#개 있습니다}}.",
+        "description_none": "Agent Client Protocol을 지원하는 모든 에이전트입니다.",
+        "search": "에이전트 검색",
+        "built_in": "내장",
+        "added": "추가됨",
+        "update_badge": "업데이트",
+        "no_match_title": "‘{q}’라는 이름의 에이전트가 없습니다",
+        "no_match_body": "제작자 이름이나 기능으로 검색하세요.",
+        "clear": "검색어 지우기",
+        "offline": "레지스트리에 연결할 수 없어 이전에 가져온 목록을 표시합니다.",
+        "unavailable": "{device}에서 레지스트리 목록을 불러올 수 없습니다",
+        "unavailable_hint": "지금은 연결할 수 없습니다. 잠시 후 다시 시도하세요.",
+        "try_again": "다시 시도",
+        "gone_title": "레지스트리에 없는 에이전트입니다",
+        "gone_body": "목록에서 제거되었을 수 있습니다. 돌아가서 현재 목록을 확인하세요.",
+        "fact": {
+          "by": "제작자",
+          "version": "버전",
+          "license": "라이선스",
+          "source": "출처",
+          "runs": "실행 방식",
+          "checked": "검증 방식",
+          "models": "모델",
+          "sign_in": "로그인"
+        },
+        "runs": {
+          "binary": "{host}에서 {device}용 빌드를 다운로드합니다.",
+          "npx": "{device}에 설치된 Node.js로 실행합니다.",
+          "npx_missing": "{device}에 Node.js를 먼저 설치해야 합니다.",
+          "uvx": "{device}에 설치된 uv로 실행합니다.",
+          "uvx_missing": "{device}에 uv를 먼저 설치해야 합니다.",
+          "none": "{device}용 빌드가 없습니다."
+        },
+        "checked": {
+          "sha": "레지스트리에서 공개한 체크섬과 대조합니다.",
+          "none": "레지스트리에 이 빌드의 체크섬이 없습니다.",
+          "npm": "npm에서 정확히 {version} 버전을 받아 설치 스크립트 없이 사용합니다.",
+          "pypi": "PyPI에서 정확히 {version} 버전을 받습니다."
+        },
+        "models": "추가하면 {name}에서 제공하는 모델을 사용합니다.",
+        "sign_in": "브라우저에서 해당 서비스 계정으로 로그인합니다.",
+        "consent": "{name}은 {device}에서 사용자의 권한으로 실행됩니다. 다른 에이전트와 마찬가지로 프로젝트의 파일을 읽고 변경하거나 명령을 실행할 수 있습니다.",
+        "add": "{device}에 추가",
+        "adding_hint": "잠시 걸릴 수 있습니다.",
+        "added_title": "{name} 사용 준비 완료",
+        "added_body": "{device}의 제공자 목록에 추가하고 활성화했습니다.",
+        "open_providers": "제공자 열기",
+        "failed_title": "{name} 추가 실패",
+        "failed_offline": "{device} 기기에 연결할 수 없습니다. 변경된 내용은 없습니다.",
+        "failed_body": "{reason}. {device}에서 변경된 내용은 없습니다.",
+        "on_device": "기기: {device}",
+        "installed": "버전 {version} · 레지스트리 최신 버전",
+        "outdated": "설치된 버전은 {version}, 레지스트리 최신 버전은 {latest}입니다.",
+        "update_to": "{version} 버전으로 업데이트",
+        "remove": "제거",
+        "remove_row": "{device}에서 제거",
+        "remove_title": "{device}에서 에이전트 ‘{name}’을 제거할까요?",
+        "remove_body": "설치된 에이전트를 제거합니다. 기존 대화는 유지되며 다시 추가하면 이어서 사용할 수 있습니다.",
+        "couldnt_remove": "{name} 제거 실패",
+        "own_row": "내 에이전트 실행",
+        "own_row_description": "직접 만들었거나 아직 레지스트리에 없는 에이전트입니다.",
+        "own": {
+          "title": "내 에이전트 실행",
+          "description": "직접 만들었거나 아직 레지스트리에 없는 에이전트를 {device}에서 Agent Client Protocol로 실행합니다.",
+          "name": "이름",
+          "name_hint": "제공자 목록과 메시지 입력창에 표시할 이름입니다.",
+          "name_placeholder": "Halcyon 에이전트",
+          "command": "명령",
+          "command_hint": "터미널에서 실행할 프로그램과 인자를 입력하세요.",
+          "env": "환경 변수",
+          "env_hint": "한 줄에 하나씩 입력하세요. {device}에만 저장하며 동기화하지 않습니다.",
+          "failed": "에이전트를 추가할 수 없습니다"
+        },
+        "env": {
+          "label": "환경 변수",
+          "description": "시작할 때 사용할 환경 변수를 한 줄에 하나씩 입력하세요. {device}에만 저장하며 동기화하지 않습니다."
+        },
+        "terminal": {
+          "title": "{name}에 로그인",
+          "body": "로그인은 {device}에서 진행됩니다. 안내에 따라 입력한 후 ‘완료’를 선택하세요.",
+          "label": "{name} 로그인"
+        },
+        "remove_row_description": "이 에이전트를 사용한 대화는 유지됩니다."
+      },
+      "couldnt_switch": "계정을 전환할 수 없습니다",
+      "cloud": "Cloud",
+      "cloud_key_kept": "이 컴퓨터에는 저장하지 않고 Cloud용 Zeron 보관함에 보관합니다. 로그인 계정을 사용하지 않는 모든 Cloud 기기에서 다음 턴부터 이 키를 사용합니다.",
+      "zeron_mcp_only": {
+        "label": "Zeron의 MCP 서버만 사용",
+        "description": "{name}의 자체 MCP 서버와 커넥터를 숨기고 설정 → MCP에 있는 서버를 사용해 중복과 불필요한 토큰 사용을 줄입니다.",
+        "unavailable": "{name}의 자체 MCP 서버를 숨길 수 없어 Zeron의 서버와 함께 표시합니다.",
+        "terms": "서버 커넥터 내장 중복 토큰 앱 숨기기 mcp servers connectors built-in duplicates tokens chatgpt apps claude.ai own hide Only Zeron's MCP"
+      }
+    },
+    "devices": {
+      "title": "기기",
+      "terms": "컴퓨터 원격 이 기기 다른 이름 변경 제거 삭제 machines computers remote this device other devices rename remove delete forget Devices",
+      "yours": {
+        "label": "내 기기",
+        "terms": "온라인 마지막 접속 버전 시스템 online last seen version system Your devices"
+      },
+      "rename_one": {
+        "label": "기기 이름 변경",
+        "terms": "이름 변경 별칭 name rename call Rename a device"
+      },
+      "online": "온라인",
+      "offline": "오프라인",
+      "last_seen": "마지막 접속 {ago}",
+      "couldnt_rename": "이름을 변경할 수 없습니다",
+      "try_later": "잠시 후 다시 시도하세요.",
+      "description": "세션을 동기화하는 컴퓨터입니다.",
+      "empty_title": "아직 기기가 없습니다",
+      "empty_body": "로그인하면 여러 기기에서 세션을 동기화할 수 있습니다.",
+      "this_device": "이 기기",
+      "rename": "이름 변경",
+      "remove_one": {
+        "label": "기기 제거",
+        "terms": "이전 컴퓨터 제거 삭제 연결 해제 remove delete forget old computer Remove a device"
+      },
+      "more_for": "{name} 추가 옵션",
+      "name_of": "{name}의 이름",
+      "remove": "제거…",
+      "remove_online": "현재 온라인입니다. 먼저 해당 기기에서 Zeron을 종료하세요.",
+      "remove_title": "‘{name}’ 기기를 제거할까요?",
+      "remove_body": "모든 기기의 목록에서 사라집니다. 세션과 프로젝트는 계속 볼 수 있으며 컴퓨터의 파일은 삭제되지 않습니다. 해당 기기에서 Zeron을 다시 열면 목록에 다시 나타납니다.",
+      "remove_confirm": "기기 제거",
+      "couldnt_remove": "제거할 수 없습니다",
+      "online_now": "현재 온라인입니다. 해당 기기에서 Zeron을 종료한 뒤 다시 시도하세요.",
+      "offline_title": "기기 목록을 표시할 수 없습니다"
+    },
+    "projects": {
+      "title": "프로젝트",
+      "description": "각 기기에서 세션이 작업하는 폴더입니다.",
+      "terms": "프로젝트 폴더 저장소 이름 변경 제거 삭제 파일 관리자 탐색기 아이콘 이모지 색상 사진 projects folders repositories repos rename remove delete forget finder file manager explorer icon emoji color picture Projects",
+      "yours": {
+        "label": "내 프로젝트",
+        "terms": "폴더 경로 기기 세션 folders paths devices sessions Your projects"
+      },
+      "rename_one": {
+        "label": "프로젝트 이름 변경",
+        "terms": "이름 변경 별칭 name rename call Rename a project"
+      },
+      "remove_one": {
+        "label": "프로젝트 제거",
+        "terms": "제거 삭제 목록에서 지우기 remove delete forget Remove a project"
+      },
+      "find": "프로젝트 찾기",
+      "add": "프로젝트 추가",
+      "cloud": "Cloud",
+      "device_gone": "제거된 기기",
+      "its_device": "해당 기기",
+      "sessions": "{n, plural, other {세션 #개}}",
+      "no_sessions": "세션 없음",
+      "more_for": "{name} 추가 옵션",
+      "name_of": "{name}의 이름",
+      "rename": "이름 변경",
+      "icon_of": "{name} 아이콘 변경",
+      "change_icon": "아이콘 변경…",
+      "change_icon_tip": "아이콘 변경",
+      "show": "{platform, select, linux {파일 관리자} windows {파일 탐색기} other {Finder}}에서 보기",
+      "remove": "제거…",
+      "remove_title": "‘{name}’ 프로젝트를 제거할까요?",
+      "remove_sessions": "{n, plural, other {모든 기기에서 이 프로젝트의 세션 #개가 영구 삭제됩니다.}}",
+      "remove_none": "세션이 없습니다.",
+      "remove_running": "{n, plural, other {현재 실행 중인 세션 #개를 먼저 중지합니다.}}",
+      "remove_running_only": "현재 실행 중인 세션을 먼저 중지합니다.",
+      "remove_keeps_folder": "{path} 폴더와 그 안의 파일은 {device}에 남습니다. Zeron의 목록에서만 제거합니다.",
+      "remove_keeps_repo": "GitHub 저장소는 그대로 유지됩니다.",
+      "remove_confirm": "프로젝트 제거",
+      "couldnt_remove": "프로젝트를 제거할 수 없습니다",
+      "couldnt_rename": "이름을 변경할 수 없습니다",
+      "couldnt_show": "폴더를 표시할 수 없습니다",
+      "empty_title": "아직 프로젝트가 없습니다",
+      "empty_body": "기기에 있는 폴더를 추가하면 그곳에서 세션을 시작할 수 있습니다.",
+      "nothing_found": "일치하는 프로젝트가 없습니다",
+      "nothing_found_body": "다른 이름이나 폴더로 검색하세요.",
+      "offline_title": "프로젝트를 표시할 수 없습니다"
+    },
+    "members": {
+      "title": "구성원",
+      "terms": "조직 팀 구성원 워크스페이스 사용 인원 organization team people workspace seats Members",
+      "org_section": "조직",
+      "org_name": {
+        "label": "조직 이름",
+        "terms": "이름 변경 팀 워크스페이스 rename team workspace Organization name"
+      },
+      "people": {
+        "label": "구성원",
+        "terms": "사람 구성원 팀 역할 관리자 제거 people team roles admin remove Members"
+      },
+      "invite": {
+        "label": "초대",
+        "terms": "초대 추가 팀원 이메일 invite add teammates email Invite"
+      },
+      "invitations": {
+        "label": "초대 목록",
+        "terms": "대기 재전송 철회 초대 pending resend revoke invites Invitations",
+        "description": "각 초대는 수락되거나 만료될 때까지 유효합니다."
+      },
+      "admin": "관리자",
+      "member": "구성원",
+      "someone": "누군가",
+      "more_for": "{name} 추가 옵션",
+      "you": "나",
+      "role_of": "{name} 님의 역할",
+      "remove_from_org": "조직에서 제거",
+      "invited_on": "{day}에 초대됨 · 구성원",
+      "invited": "초대됨 · 구성원",
+      "expired": "만료됨",
+      "resend": "다시 보내기",
+      "revoke": "철회",
+      "couldnt_load": "구성원 목록을 불러올 수 없습니다",
+      "couldnt_load_body": "팀의 접근 권한은 변경되지 않았습니다.",
+      "nobody": "이름이 일치하는 구성원이 없습니다",
+      "nobody_admin": "철자를 확인하거나 새로 초대하세요.",
+      "nobody_member": "철자를 확인하세요.",
+      "invite_someone": "구성원 초대",
+      "bad_address": "올바르지 않은 이메일 주소가 있습니다.",
+      "sent": "{n, plural, other {초대 #건을 보냈습니다}}",
+      "sent_body": "Zeron에서 초대 이메일을 보냅니다.",
+      "exists_one": "이미 구성원이거나 초대된 사람입니다.",
+      "exists_many": "이미 구성원이거나 초대된 사람들입니다.",
+      "some_failed": "일부 초대를 보내지 못했습니다. 주소를 확인하고 다시 시도하세요.",
+      "remove_name": "{name} 님을 제거할까요?",
+      "remove_them": "이 구성원을 제거할까요?",
+      "remove_body": "조직에 대한 접근 권한이 즉시 사라집니다. 이 구성원이 시작한 대화는 팀에 남습니다.",
+      "remove": "제거",
+      "invite_to": "{org} 조직으로 초대",
+      "invite_teammates": "팀원 초대",
+      "invite_body": "구성원으로 참여합니다. Zeron에서 각 팀원에게 초대 이메일을 보냅니다.",
+      "send_invites": "초대 보내기",
+      "addresses": "이메일 주소",
+      "addresses_hint": "Enter나 쉼표로 주소를 추가하세요.",
+      "couldnt_load_org": "조직을 불러올 수 없습니다",
+      "couldnt_load_org_body": "연결을 확인하고 다시 시도하세요.",
+      "no_org": "아직 조직이 없습니다",
+      "no_org_body": "다시 로그인하여 조직을 만들거나 참여하세요.",
+      "name": "이름",
+      "name_admin": "모든 구성원에게 표시되는 이름입니다.",
+      "name_member": "관리자만 이름을 변경할 수 있습니다.",
+      "everyone_in": "{org} 조직의 구성원과 각자의 권한입니다.",
+      "everyone": "조직의 모든 구성원입니다.",
+      "find": "구성원 찾기"
+    },
+    "about": {
+      "title": "정보 및 업데이트",
+      "terms": "정보 버전 빌드 업데이트 업그레이드 릴리스 about version build updates upgrade release About &",
+      "updates_section": "업데이트",
+      "links_section": "링크",
+      "version": {
+        "label": "버전",
+        "terms": "엔진 버전 빌드 정보 zeron engine version build about Version",
+        "description": "이 컴퓨터에서 실행되는 엔진입니다."
+      },
+      "updates": {
+        "label": "업데이트 확인",
+        "terms": "업데이트 업그레이드 최신 릴리스 다운로드 설치 update upgrade newest release download install Check for updates"
+      },
+      "release_notes": {
+        "label": "릴리스 노트",
+        "terms": "변경 기록 새 기능 사항 changelog what's new changes Release notes",
+        "description": "버전별 변경 사항입니다."
+      },
+      "website": {
+        "label": "웹사이트",
+        "terms": "홈페이지 웹사이트 zeron.sh home page Website"
+      },
+      "copy_version": {
+        "label": "버전 정보 복사",
+        "terms": "복사 클립보드 지원 버그 신고 copy clipboard support bug report Copy version info"
+      },
+      "build": "{commit} · {day}",
+      "ago": {
+        "just_now": "방금",
+        "minutes": "{n}분 전",
+        "hours": "{n, plural, other {#시간 전}}",
+        "days": "{n, plural, =1 {어제} other {#일 전}}"
+      },
+      "state": {
+        "checking": "업데이트 확인 중…",
+        "checking_line": "최신 릴리스를 확인하고 있습니다.",
+        "updating": "엔진 업데이트 중…",
+        "updating_line": "Zeron {version} 다운로드 및 설치 중입니다.",
+        "updated": "Zeron {version} 업데이트 완료",
+        "updated_running": "엔진이 새 버전으로 실행 중입니다.",
+        "updated_starting": "새 버전으로 엔진을 다시 시작하고 있습니다.",
+        "unmanaged": "Zeron 앱에서 업데이트하세요",
+        "unmanaged_line": "이 컴퓨터의 엔진은 Zeron 앱에 포함되어 있습니다. Zeron을 열고 ‘업데이트 확인’을 선택하세요.",
+        "check_again": "다시 확인",
+        "couldnt_check": "업데이트를 확인할 수 없습니다",
+        "offline_line": "이 컴퓨터가 오프라인인 것 같습니다.",
+        "couldnt_update": "업데이트할 수 없습니다",
+        "failed_line": "문제가 발생했습니다. 잠시 후 다시 시도하세요.",
+        "not_connected": "엔진에 연결되지 않았습니다",
+        "not_connected_line": "엔진이 실행되면 Zeron 버전이 표시됩니다.",
+        "check": "업데이트 확인",
+        "available": "Zeron {version} 사용 가능",
+        "you_have": "현재 버전은 {version}입니다.",
+        "update_engine": "엔진 업데이트",
+        "unreachable_line": "엔진이 릴리스 피드에 연결하지 못했습니다.",
+        "up_to_date": "Zeron이 최신 버전입니다",
+        "newest_checked": "{version} 최신 버전 · {ago} 확인",
+        "downloading": "Zeron {version} 다운로드 중…",
+        "downloading_line": "계속 작업할 수 있습니다.",
+        "ready": "Zeron {version} 설치 준비 완료",
+        "ready_line": "다시 시작해 설치를 마치세요. 지금 다시 시작하지 않으면 Zeron을 종료할 때 설치합니다.",
+        "restart": "다시 시작하여 업데이트",
+        "download_failed": "Zeron {version} 다운로드 실패",
+        "held": "아직 Zeron {version}을 설치할 수 없습니다",
+        "available_stable": "Zeron {version} 안정 버전 사용 가능",
+        "update": "업데이트",
+        "newest": "현재 확인된 최신 버전은 {version}입니다."
+      },
+      "description": "Zeron 버전을 확인하고 최신 상태로 유지하세요.",
+      "app": {
+        "label": "이 앱",
+        "built": "패키징 전 · 빌드 {built}",
+        "not_packaged": "아직 패키징되지 않았습니다.",
+        "packaged": "빌드 {built}"
+      },
+      "beta": {
+        "label": "베타 업데이트 받기",
+        "terms": "베타 사전 테스트 채널 안정 미리보기 다음 버전 beta early test channel stable preview next Get updates",
+        "on": "베타 업데이트를 받고 있습니다. 끄면 안정 버전으로 돌아갑니다.",
+        "off": "다음 버전의 Zeron을 미리 사용하세요. macOS {version} 이상이 필요합니다.",
+        "off_any": "다음 버전의 Zeron을 미리 사용하세요."
+      },
+      "updates_self_description": "Zeron이 백그라운드에서 새 버전을 다운로드하고 다시 시작할 때 설치합니다.",
+      "version_info": {
+        "label": "버전 정보",
+        "description": "버그 신고에 사용할 버전 및 빌드 정보입니다.",
+        "copied": "버전 정보를 복사했습니다"
+      },
+      "updates_description": "이 컴퓨터의 엔진은 Zeron 앱에서와 같은 방식으로 업데이트합니다. 이 앱은 패키징 전이라 여기서 업데이트할 수 없습니다."
+    },
+    "archived": {
+      "title": "보관됨",
+      "description": "{n, plural, other {보관한 세션 #개입니다. 복원할 때까지 사이드바에 표시되지 않습니다.}}",
+      "description_none": "복원할 때까지 사이드바에 표시되지 않습니다.",
+      "empty_title": "보관된 항목 없음",
+      "empty_body": "사이드바의 세션 메뉴에서 세션을 보관하세요.",
+      "search": "보관된 세션 검색",
+      "none_match": "‘{q}’와 일치하는 보관된 세션이 없습니다",
+      "group": {
+        "today": "오늘",
+        "yesterday": "어제",
+        "week": "이번 주",
+        "earlier": "이전"
+      },
+      "untitled": "제목 없는 세션",
+      "restore": "사이드바로 복원",
+      "delete_one": "삭제…",
+      "delete_all": "모두 삭제",
+      "delete_all_title": "보관된 세션을 모두 삭제할까요?",
+      "sessions": "{n, plural, other {보관된 세션 #개}}",
+      "its_machine": " 및 해당 Cloud 머신",
+      "machines": "{n, plural, other { 및 Cloud 머신 #대}}",
+      "delete_all_body": "영구 삭제할 항목: {what}. 이 작업은 되돌릴 수 없습니다.",
+      "couldnt_delete": "{n, plural, other {보관된 세션 #개를 삭제할 수 없습니다. 다시 시도하세요.}}",
+      "show_more": "더 보기"
+    },
+    "shell": {
+      "back": "대화로 돌아가기",
+      "heading": "설정",
+      "group": {
+        "personal": "개인",
+        "devices": "기기",
+        "organization": "조직",
+        "workspace": "워크스페이스",
+        "cloud": "Cloud",
+        "customize": "사용자 지정",
+        "plugins": "플러그인",
+        "browser": "브라우저"
+      }
+    },
+    "store": {
+      "says": {
+        "refused": "조직 관리자만 이 작업을 할 수 있습니다.",
+        "self": "여기서는 자신의 멤버십을 변경할 수 없습니다.",
+        "not_found": "이미 제거된 항목입니다.",
+        "invalid": "입력 내용을 확인하세요.",
+        "too_large": "사진이 너무 큽니다. 더 작은 사진을 선택하세요.",
+        "last_admin": "조직의 유일한 관리자입니다. 먼저 다른 구성원을 관리자로 지정하세요.",
+        "busy": "다른 구성원이 역할을 변경하고 있습니다. 잠시 후 다시 시도하세요.",
+        "try_again": "계정을 삭제할 수 없습니다. 삭제된 항목은 없습니다. 잠시 후 다시 시도하세요.",
+        "timed_out": "다시 로그인하는 데 시간이 초과되어 삭제하지 않았습니다. 다시 시도하세요."
+      },
+      "couldnt_save_name": "이름을 저장할 수 없습니다",
+      "couldnt_rename_org": "조직 이름을 변경할 수 없습니다",
+      "couldnt_remove": "{name} 제거 실패",
+      "couldnt_remove_them": "구성원을 제거할 수 없습니다",
+      "couldnt_change_role": "역할을 변경할 수 없습니다",
+      "couldnt_revoke": "초대를 철회할 수 없습니다",
+      "invitation_resent": "초대를 다시 보냈습니다",
+      "couldnt_resend": "다시 보낼 수 없습니다",
+      "couldnt_save_title": "직함을 저장할 수 없습니다",
+      "couldnt_change_photo": "사진을 변경할 수 없습니다",
+      "couldnt_remove_photo": "사진을 제거할 수 없습니다"
+    },
+    "cloud": {
+      "title": "Cloud",
+      "terms": "클라우드 샌드박스 원격 머신 에이전트 실행 저장소 사용량 크레딧 cloud sandboxes remote machines run agents github repositories usage credits",
+      "description": "GitHub 저장소에서 에이전트마다 전용 머신을 사용해 작업합니다.",
+      "credit": "{number}크레딧",
+      "credits": "{number}크레딧",
+      "range": {
+        "7d": "최근 7일",
+        "30d": "최근 30일",
+        "month": "이번 달",
+        "last_month": "지난달",
+        "90d": "최근 90일"
+      },
+      "bar": {
+        "label": "{day}, {credits}",
+        "tooltip": "{day} · {credits}"
+      },
+      "usage": {
+        "title": "사용량",
+        "terms": "크레딧 사용량 소비 시간 분 차트 일수 기간 credits used spent minutes chart days range Usage",
+        "description": "Cloud 대화에서 사용한 크레딧입니다. 1크레딧은 소형 머신 1분에 해당합니다.",
+        "used": "{credits} 사용",
+        "reading": "사용량 확인 중…",
+        "failed": "사용량을 읽을 수 없습니다. Cloud에 연결되면 표시합니다.",
+        "out": "크레딧을 모두 사용했습니다. 결제에서 충전하세요.",
+        "left": "{credits} 남음",
+        "range_name": "사용량 조회 기간"
+      },
+      "github": {
+        "terms": "계정 연결 해제 복제 푸시 재연결 조직 로그인 connect disconnect account clone push another reconnect organization login",
+        "description": "Cloud 대화는 GitHub를 통해 저장소를 복제하고 브랜치를 푸시합니다.",
+        "connected": "연결됨",
+        "needs_reconnect": "재연결 필요",
+        "needs_reconnect_description": "다시 연결해야 이 계정을 사용하는 대화에서 푸시할 수 있습니다.",
+        "reconnect": "다시 연결",
+        "disconnect": "연결 해제",
+        "another": "다른 GitHub 계정",
+        "another_description": "업무용과 개인용 계정 등을 추가할 수 있습니다. 계정별로 접근 가능한 저장소를 사용합니다.",
+        "another_action": "다른 계정 연결",
+        "another_hint": "브라우저에 로그인된 GitHub 계정이 연결됩니다. 다른 계정을 연결하려면 먼저 github.com에서 계정을 전환하세요.",
+        "already_title": "{login} 계정은 이미 연결되어 있습니다",
+        "already_body": "브라우저에 로그인된 GitHub 계정이 연결되었습니다. github.com에서 계정을 바꾼 후 다시 연결하세요.",
+        "install": "다른 계정 또는 조직",
+        "install_description": "해당 계정이나 조직에 Zeron 앱을 설치하거나 접근할 저장소를 변경하세요. GitHub에는 브라우저 계정으로 설치할 수 있는 대상이 표시됩니다.",
+        "forget_title": "{login} 계정 연결을 해제할까요?",
+        "forget_body": "이 계정을 사용하는 대화는 안내 메시지와 함께 중지되며 다시 연결하면 계속할 수 있습니다. 다른 대화의 계정은 유지됩니다. 새 대화는 남은 계정을 사용합니다."
+      },
+      "repos": {
+        "title": "저장소",
+        "terms": "저장소 선택 앱 설치 비공개 repos choose github app install private Repositories",
+        "description": "이 저장소의 프로젝트는 Cloud에서 실행할 수 있습니다. GitHub에서 사용할 저장소를 선택하세요.",
+        "refresh": "저장소 다시 확인",
+        "checking": "저장소 확인 중…",
+        "none": "아직 없음",
+        "none_description": "Cloud 대화에서 열 수 있는 저장소를 선택하세요.",
+        "choose": "GitHub에서 선택",
+        "private": "비공개",
+        "more": "외 {n}개"
+      },
+      "unreachable": {
+        "title": "Cloud를 확인할 수 없습니다",
+        "outdated": "현재 Zeron 버전은 Cloud 관리를 지원하지 않습니다. ‘정보 및 업데이트’에서 업데이트하세요.",
+        "failed": "Cloud에 연결할 수 없습니다. 잠시 후 다시 시도하세요."
+      },
+      "attention": {
+        "title": "Cloud 확인 필요",
+        "failed": "Cloud에서 문제가 발생했습니다."
+      },
+      "machine": {
+        "title": "기본 머신",
+        "terms": "머신 크기 CPU 메모리 디스크 크레딧 요금 초대형 대형 소형 표준 machine size vcpu memory disk credits rate xlarge large small standard Default",
+        "description": "새 Cloud 대화에 사용할 머신 크기입니다. 큰 머신일수록 크레딧을 더 빨리 소비합니다.",
+        "failed": "기본 머신을 변경할 수 없습니다. 잠시 후 다시 시도하세요."
+      },
+      "reach": {
+        "title": "새 대화의 접근 범위",
+        "terms": "접근 권한 기기 격리 원격 명령 보안 reach access devices isolated isolate remote commands security New chats",
+        "description": "새 Cloud 대화가 다른 기기의 대화와 명령에 접근할 수 있는지, 자체 머신에서만 작업할지 설정합니다. 대화별 메시지 입력창에서도 변경할 수 있습니다.",
+        "failed": "새 Cloud 대화의 접근 범위를 변경할 수 없습니다. 잠시 후 다시 시도하세요."
+      }
+    },
+    "billing": {
+      "title": "결제",
+      "terms": "결제 크레딧 요금제 구독 구매 청구서 billing payment stripe credits plan subscription purchase invoice Billing",
+      "description": "Cloud 대화는 크레딧을 사용합니다.",
+      "hours": "소형 머신 기준 약 {n}시간",
+      "try_later": "잠시 후 다시 시도하세요.",
+      "changed": {
+        "plan": "{plan} 요금제 · 매월 {credits}",
+        "ended": "요금제가 종료되었습니다",
+        "wont_renew": "요금제가 갱신되지 않습니다",
+        "will_renew": "요금제가 갱신됩니다",
+        "added": "{credits} 추가됨"
+      },
+      "plan_line": {
+        "past_due": "최근 결제에 실패했습니다. 요금제를 유지하려면 카드 정보를 업데이트하세요.",
+        "ends": "{date} 종료 예정입니다. 그때까지 크레딧을 사용할 수 있습니다.",
+        "renews": "{date}에 갱신됩니다."
+      },
+      "stripe_failed": "Stripe 페이지를 열 수 없습니다",
+      "credits": {
+        "title": "크레딧",
+        "terms": "잔액 잔여 월간 추가 시간 balance left remaining monthly extra hours Credits",
+        "description": "Cloud 대화에서 사용할 수 있는 크레딧입니다. 1크레딧은 소형 머신 1분에 해당합니다.",
+        "none": "Cloud 대화를 실행하려면 요금제를 선택하거나 크레딧을 구매하세요.",
+        "unit": "{n, plural, other {크레딧}}",
+        "split": "요금제 {plan}크레딧, 추가 {extra}크레딧",
+        "plan_label": "요금제 크레딧",
+        "no_plan": "아직 요금제가 없습니다. 아래에서 선택하세요.",
+        "of_resets": "전체 {total} · {date}에 초기화",
+        "of": "전체 {total}",
+        "extra_label": "추가 크레딧",
+        "extra_description": "만료되지 않으며 요금제 크레딧을 모두 쓰면 사용합니다."
+      },
+      "plan": {
+        "title": "요금제",
+        "terms": "요금제 구독 월간 가격 관리 취소 갱신 plan subscription subscribe base pro max monthly price manage cancel renew",
+        "description": "요금제 크레딧은 매월 지급되며 해당 기간이 끝나면 만료됩니다.",
+        "current_plan": "현재 요금제",
+        "switch": "전환",
+        "choose": "{plan} 선택",
+        "card_name": "{plan} 요금제",
+        "current": "현재",
+        "per_month": "/월",
+        "a_month": "매월 {credits}",
+        "current_row": "{plan} · 월 {price}",
+        "manage": "구독 관리"
+      },
+      "extra": {
+        "title": "추가 크레딧",
+        "terms": "구매 충전 묶음 만료 없음 buy purchase packs top up never expire Extra credits",
+        "description": "한 번 구매하면 만료되지 않으며 요금제 크레딧을 모두 쓴 뒤 사용합니다.",
+        "packs": "{n, plural, other {#팩}} · {hours}",
+        "packs_name": "팩",
+        "buy": "{price}에 구매"
+      },
+      "load_failed": "결제 정보를 불러올 수 없습니다",
+      "unavailable": {
+        "title": "아직 여기서는 요금제와 크레딧을 구매할 수 없습니다",
+        "body": "크레딧 잔액은 여기에서 확인할 수 있습니다."
+      },
+      "pending": {
+        "title": "브라우저에서 완료하세요",
+        "body": "완료되면 이 페이지가 업데이트됩니다."
+      }
+    },
+    "profile": {
+      "title": "계정",
+      "terms": "계정 프로필 내 정보 카드 구성원 로그인 account profile you me card member sign in Account",
+      "description_org": "{org}의 구성원에게 표시되는 내 정보입니다.",
+      "description_team": "팀원에게 표시되는 내 정보입니다.",
+      "photo": {
+        "label": "사진",
+        "terms": "아바타 사진 이미지 avatar picture image Photo",
+        "own": "Zeron에서 이름 옆에 표시합니다.",
+        "from_sign_in": "로그인에 사용한 계정의 사진입니다.",
+        "avatar": "내 사진",
+        "change": "변경",
+        "choose": "사진 선택",
+        "images": "이미지",
+        "open_failed": "사진을 열 수 없습니다",
+        "open_failed_body": "PNG 또는 JPEG 이미지로 읽을 수 없습니다.",
+        "preview": "내 사진 미리보기",
+        "zoom": "확대/축소"
+      },
+      "crop": {
+        "title": "내 사진",
+        "body": "드래그해 위치를 맞추고 확대해 원을 채우세요.",
+        "confirm": "이 사진 사용"
+      },
+      "name": {
+        "label": "이름",
+        "terms": "표시 이름 성 변경 display name first last rename Name",
+        "description": "팀원에게 표시되는 이름입니다. 카드에도 표시합니다.",
+        "empty": "팀원에게 표시할 이름을 입력하세요.",
+        "too_long": "이름이 너무 깁니다."
+      },
+      "job_title": {
+        "label": "직함",
+        "terms": "직업 역할 직위 업무 job role position what you do Title",
+        "description": "이름이 표시되는 곳에서 이름 아래에 나타납니다.",
+        "placeholder": "담당 업무",
+        "too_long": "직함이 너무 깁니다."
+      },
+      "username": {
+        "label": "사용자 이름",
+        "terms": "아이디 핸들 카드 주소 등록 handle card address claim Username",
+        "not_chosen": "아직 선택하지 않았습니다. 카드에 사용할 이름을 정하세요."
+      },
+      "email": {
+        "label": "로그인 계정",
+        "terms": "이메일 주소 메일 계정 조직 동기화 email address mail account organization sync Signed in as",
+        "not_signed_in": "로그인하지 않음",
+        "local": "세션은 이 컴퓨터에 저장됩니다.",
+        "org": "{org} 소속입니다. 여러 기기에서 세션을 동기화합니다.",
+        "sync": "여러 기기에서 세션을 동기화합니다."
+      },
+      "card": {
+        "label": "멤버 카드",
+        "terms": "공유 복사 링크 트위터 share copy link x twitter Member card",
+        "share_text": "Zeron 카드를 만들었습니다",
+        "none": "아직 카드가 없습니다"
+      },
+      "devices": {
+        "label": "로그인한 기기",
+        "terms": "기기 머신 컴퓨터 devices machines computers Signed in on",
+        "this": "이 기기"
+      },
+      "sign_out": {
+        "label": "로그아웃",
+        "terms": "로그아웃 계정 세션 종료 log out logout leave account session Sign",
+        "busy": "로그아웃 중…",
+        "description": "다시 로그인할 때까지 이 컴퓨터의 동기화가 중지됩니다.",
+        "confirm_title": "Zeron에서 로그아웃할까요?",
+        "confirm_body": "세션은 계정에 남습니다. 이 컴퓨터에서는 초기 설정 화면이 열립니다."
+      },
+      "delete": {
+        "label": "계정 삭제",
+        "terms": "계정 영구 삭제 제거 탈퇴 remove close account erase forever Delete",
+        "busy": "계정 삭제 중…",
+        "description": "계정, 카드, 조직의 구성원 자격을 영구 삭제합니다.",
+        "failed": "계정을 삭제할 수 없습니다",
+        "confirm_title": "계정을 삭제할까요?",
+        "confirm_body_org": "{org}에서 탈퇴하고 모든 기기에서 로그아웃됩니다. 카드 주소도 폐기되며 되돌릴 수 없습니다. 본인 확인을 위해 다시 로그인해야 합니다.",
+        "confirm_body": "모든 기기에서 로그아웃됩니다. 카드 주소도 폐기되며 되돌릴 수 없습니다. 본인 확인을 위해 다시 로그인해야 합니다.",
+        "step_up": {
+          "title": "계정을 삭제하려면 다시 로그인하세요",
+          "body": "브라우저에서 로그인을 완료하면 즉시 계정이 삭제됩니다."
+        }
+      },
+      "claim": {
+        "open": "사용자 이름 등록",
+        "title": "사용자 이름 등록",
+        "body": "카드에 사용할 고유 주소입니다. 한 번 정하면 변경할 수 없습니다.",
+        "confirm": "등록",
+        "placeholder": "사용자이름",
+        "invalid": "영문자, 숫자, 밑줄(_) 또는 하이픈(-)으로 3~20자를 입력하세요."
+      },
+      "save": "변경 사항 저장",
+      "signed_out": {
+        "description": "로그인하면 Zeron 전반에 내 프로필이 표시됩니다.",
+        "yours": "로그인 후 사용할 수 있는 기능",
+        "name": "내 이름과 사진",
+        "name_description": "공유한 대화 옆에 팀원이 볼 이름과 사진을 표시합니다.",
+        "card": "내 멤버 카드",
+        "card_description": "가입 순서에 따른 번호와 나만의 주소가 부여됩니다.",
+        "sessions": "어디서나 내 세션 사용",
+        "sessions_description": "휴대폰이나 다른 컴퓨터에서 대화를 이어가세요.",
+        "sign_in": "로그인"
+      },
+      "keys": {
+        "label": "서명 키",
+        "terms": "키 서명 플러그인 템플릿 보안 폐기 지문 기기 keys signing plugins templates security revoke fingerprint devices Signing",
+        "description": "기기에서 만든 플러그인과 템플릿에 이 키로 서명합니다. 모르는 키가 있으면 폐기하세요.",
+        "this_mac": "이 컴퓨터",
+        "another_device": "다른 기기",
+        "new": "새 항목",
+        "added": "{date}에 추가됨",
+        "revoked": "{date}에 폐기됨",
+        "revoke": "폐기",
+        "revoke_title": "이 키를 폐기할까요?",
+        "revoke_body": "이 키로 서명한 플러그인과 템플릿은 더 이상 내가 만든 것으로 인정되지 않습니다.",
+        "revoke_failed": "키를 폐기할 수 없습니다",
+        "none": "아직 서명 키가 없습니다.",
+        "none_how": "플러그인에 서명하면 키를 생성합니다.",
+        "failed": "서명 키를 불러올 수 없습니다",
+        "retry": "다시 시도"
+      }
+    },
+    "browser": {
+      "title": "브라우저",
+      "description": "이 컴퓨터에서는 계정마다 별도로 웹사이트 로그인 상태를 유지합니다.",
+      "terms": "브라우저 웹페이지 웹사이트 링크 검색 엔진 홈페이지 확대 방문 기록 쿠키 로그인 검사기 browser web page website links search engine home zoom history cookies sign in inspector Browsing Browser",
+      "search_engine": {
+        "label": "검색 엔진",
+        "description": "주소 표시줄에 입력한 검색어를 이 엔진에서 검색합니다.",
+        "terms": "검색 주소 표시줄 검색창 구글 빙 search google duckduckgo bing brave kagi ecosia address bar omnibox Search engine",
+        "custom": "사용자 지정",
+        "custom_label": "검색 주소",
+        "custom_hint": "검색어가 들어갈 자리에 %s를 넣으세요.",
+        "custom_invalid": "https://example.com/search?q=%s처럼 사이트 주소 뒤에 %s가 있는 URL을 입력하세요. 올바른 주소를 입력할 때까지 Google을 사용합니다."
+      },
+      "home_page": {
+        "label": "새 탭에서 열 페이지",
+        "terms": "홈페이지 시작 페이지 새 탭 home page start new tab New opens",
+        "start": "프로젝트 미리보기를 보여 주는 시작 페이지입니다.",
+        "custom": "항상 이 페이지를 엽니다.",
+        "placeholder": "시작 페이지"
+      },
+      "default_zoom": {
+        "label": "페이지 확대/축소",
+        "description": "{zoom_in} 및 {zoom_out} 키로 조절하면 해당 사이트의 배율을 따로 저장합니다.",
+        "terms": "확대 축소 글자 크기 배율 zoom text size scale magnify Page"
+      },
+      "site_zoom": {
+        "label": "{n, plural, other {개별 배율을 설정한 사이트 #개}}",
+        "description": "{n, plural, other {사이트 #개에서 지정한 배율을 유지합니다.}}",
+        "reset": "모두 초기화",
+        "reset_one": "{site} 확대/축소 초기화"
+      },
+      "history": "방문 기록",
+      "history_terms": "기록 방문 페이지 최근 history visited pages recent History Search Browser",
+      "history_description": "방문한 페이지를 이 컴퓨터에 계정별로 저장합니다.",
+      "keep_history": {
+        "label": "방문 기록 저장",
+        "description": "방문한 페이지를 다시 찾을 수 있습니다. 끄면 새 기록을 저장하지 않습니다.",
+        "terms": "기록 비공개 방문 저장 기억 history private record remember Keep"
+      },
+      "clear_history": {
+        "label": "방문 기록 삭제",
+        "description": "{n, plural, =0 {저장된 기록이 없습니다.} other {페이지 #개가 저장되어 있습니다.}}",
+        "terms": "방문 기록 삭제 제거 인터넷 사용 데이터 clear delete remove history browsing data Clear",
+        "span": "기간",
+        "button": "지우기"
+      },
+      "span": {
+        "hour": "지난 1시간",
+        "day": "지난 24시간",
+        "week": "최근 7일",
+        "month": "지난 4주",
+        "all": "전체 기간"
+      },
+      "cleared": "방문 기록을 삭제했습니다",
+      "history_search": "방문 기록 검색",
+      "history_none_match": "일치하는 페이지가 없습니다.",
+      "history_more": "더 보기",
+      "forget": "기록에서 {page} 삭제",
+      "developer": "개발자",
+      "inspectable": {
+        "label": "페이지 검사 허용",
+        "description": "지금부터 여는 페이지의 브라우저 ⋯ 메뉴에 ‘페이지 검사’를 추가합니다.",
+        "terms": "개발자 도구 웹 검사기 요소 검사 콘솔 devtools developer tools web inspector inspect element console Allow inspecting pages"
+      },
+      "page_title": "브라우징",
+      "links_and_search": "링크 및 검색",
+      "zoom": "확대/축소"
+    },
+    "browser_history": {
+      "title": "방문 기록",
+      "visited": "방문한 페이지",
+      "empty": "브라우저에서 방문한 페이지가 여기에 표시됩니다.",
+      "today": "오늘",
+      "yesterday": "어제",
+      "empty_title": "아직 방문 기록이 없습니다",
+      "off": "방문 기록 저장이 꺼져 있어 방문한 페이지를 저장하지 않습니다."
+    },
+    "activity": {
+      "title": "활동",
+      "terms": "활동 받은 편지함 사이드바 작업 중 절전 나중에 알림 보관 자동 유휴 activity inbox sidebar working sleep asleep snooze archive auto-archive idle Activity",
+      "description": "응답이 필요한 대화를 최신순으로 표시합니다. 작업 중이거나 절전 또는 보관 상태인 대화는 목록 아래에 접어 둡니다.",
+      "view": {
+        "label": "활동 사이드바",
+        "description": "사이드바를 프로젝트별·기기별 목록 대신 활동 목록으로 표시합니다. 사이드바의 … 메뉴에서도 전환할 수 있습니다.",
+        "terms": "받은 편지함 보기 사이드바 모드 inbox view sidebar mode Activity"
+      },
+      "list_section": "활동",
+      "working": {
+        "label": "진행 중인 대화를 ‘작업 중’에 모으기",
+        "description": "에이전트가 실행 중이거나 맡긴 작업의 결과를 기다리면 대화를 ‘작업 중’으로 옮깁니다. 작업을 마치거나 응답이 필요하면 목록 맨 위로 돌아옵니다.",
+        "terms": "실행 중 에이전트 목록 running agent shelf Fold working chats into Working"
+      },
+      "sleep": {
+        "label": "절전",
+        "description": "대화를 오른쪽 클릭해 ‘절전’을 선택하면 지정한 시간까지 모든 기기에서 ‘절전 중’으로 옮깁니다. 질문이나 승인 요청, 오류가 발생하면 즉시 깨어나 목록 맨 위로 돌아옵니다.",
+        "terms": "나중에 알림 깨우기 다시 snooze later remind wake Sleep"
+      },
+      "archive_section": "보관 설정",
+      "archive_after": {
+        "label": "오래된 대화 자동 보관",
+        "description": "지정한 기간 동안 새 활동이 없는 대화를 보관합니다. 고정된 대화, 작업 중이거나 절전 중인 대화, 응답을 기다리는 대화는 그대로 둡니다.",
+        "terms": "자동 보관 유휴 오래된 정리 auto archive idle old clean up Archive chats",
+        "never": "사용 안 함",
+        "days": "{n, plural, other {#일 후}}"
+      }
+    },
+    "voice": {
+      "title": "음성",
+      "terms": "음성 받아쓰기 마이크 모델 speech dictation microphone model parakeet cohere Voice",
+      "description": "메시지 입력창에 받아쓰세요. 이 기기에서 음성을 텍스트로 변환하며 오디오는 저장하거나 전송하지 않습니다.",
+      "couldnt": "음성 작업을 완료할 수 없습니다",
+      "microphone": "마이크",
+      "system_default": "시스템 기본값",
+      "disconnected": "연결이 끊긴 마이크",
+      "dictation": {
+        "label": "받아쓰기",
+        "description": "마이크 버튼을 누른 채 말한 뒤 놓으세요. 보내기 전에 내용을 수정할 수 있습니다.",
+        "needs_download": "켜면 {total} 크기의 음성 모델을 다운로드합니다."
+      },
+      "shortcut": {
+        "label": "단축키",
+        "description": "누른 채로 말하고 놓으면 텍스트로 변환합니다."
+      },
+      "keep": {
+        "label": "모델을 준비 상태로 유지",
+        "description": "준비 상태에서는 {name} 모델이 메모리 {memory}를 사용합니다. 해제한 뒤에는 말하기 시작할 때 다시 불러옵니다.",
+        "instant": "즉시",
+        "s15": "15초",
+        "m1": "1분",
+        "m5": "5분",
+        "m15": "15분",
+        "h1": "1시간",
+        "always": "항상"
+      },
+      "model": {
+        "title": "음성 모델",
+        "about": "{size} · {n, plural, other {언어 #개}}",
+        "unsupported": "이 컴퓨터의 프로세서는 음성 모델에 필요한 AVX2를 지원하지 않습니다.",
+        "downloading": "다운로드 중 · {done} / {total}",
+        "about_slow": "{size} · {n, plural, other {언어 #개}} · 이 컴퓨터에서 느리게 작동",
+        "mb": "{n} MB",
+        "gb": "{n} GB",
+        "download": "다운로드",
+        "use": "사용",
+        "in_use": "사용 중",
+        "remove": "제거"
+      }
+    },
+    "mcp": {
+      "title": "MCP",
+      "terms": "서버 모델 컨텍스트 프로토콜 도구 커넥터 연동 보관함 mcp servers model context protocol tools connectors integrations oauth vault linear notion sentry stripe vercel MCP",
+      "description_synced": "모든 제공자의 대화에서 에이전트가 사용할 수 있는 도구입니다. Zeron Vault를 통해 기기와 Cloud에 로그인 정보를 동기화합니다.",
+      "description_local": "모든 제공자의 대화에서 에이전트가 사용할 수 있는 도구입니다. 이 기기에 저장하며 Zeron에 로그인하면 다른 기기에도 동기화합니다.",
+      "servers": {
+        "title": "내 서버",
+        "terms": "연결된 서버 계정 로그인 로그아웃 켜기 끄기 업무 개인 connected servers accounts sign in out enable disable work personal Your"
+      },
+      "add": {
+        "title": "서버 추가",
+        "terms": "서버 추가 연결 사용자 지정 주소 명령 인기 add connect custom server url command popular Add a",
+        "connect": "연결",
+        "custom": "사용자 지정 서버",
+        "custom_description": "URL이나 이 컴퓨터에서 실행할 명령으로 원하는 MCP 서버를 추가합니다."
+      },
+      "row": {
+        "waiting": "로그인 대기 중…",
+        "signin": "로그인하지 않음",
+        "expired": "로그아웃되었습니다. 사용하려면 다시 로그인하세요.",
+        "client": "로그인하려면 OAuth 앱이 필요합니다",
+        "this_device": "{line} · 이 기기에서만 사용",
+        "command": "실행 명령: {command}",
+        "sign_in": "로그인",
+        "needs_attention": "확인 필요",
+        "connected": "연결됨",
+        "off_short": "끔",
+        "unnamed": "이름 없는 계정",
+        "your_account": "내 계정",
+        "agent_name_tip": "에이전트가 이 계정을 부를 때 사용하는 이름",
+        "account_actions": "{name} 작업",
+        "server_actions": "{name} 작업",
+        "where_accounts": "{where} · 계정 {n}개",
+        "add_account": "계정 추가"
+      },
+      "connect": {
+        "title": "{name} 연결",
+        "waiting_title": "{name}에 로그인",
+        "waiting_body": "브라우저에서 {name} 로그인을 마치세요. 연결되면 이 창이 닫힙니다.",
+        "waiting_hint": "브라우저 응답 대기 중…",
+        "waiting_label": "로그인 대기 중",
+        "waiting_button": "기다리는 중…",
+        "error_title": "{name} 연결 실패",
+        "error_body": "이번 로그인에서 저장한 내용은 없습니다.",
+        "try_again": "다시 시도",
+        "continue": "브라우저에서 계속",
+        "connect": "연결",
+        "synced": "Zeron Vault를 통해 기기 간 동기화",
+        "local": "이 기기에 저장"
+      },
+      "client": {
+        "body": "{name}은 등록된 앱만 로그인할 수 있습니다. {name} 워크스페이스에서 앱을 만들고 이 리디렉션 URL을 허용한 다음 앱의 클라이언트 ID와 시크릿을 붙여넣으세요.",
+        "redirect": "리디렉션 URL",
+        "copy": "복사",
+        "id": "클라이언트 ID",
+        "secret": "클라이언트 시크릿",
+        "how": "앱을 만드는 방법"
+      },
+      "key": {
+        "body": "{name}에서 발급한 API 키를 붙여넣으세요. 암호화해 저장하며 다시 표시하지 않습니다.",
+        "label": "API 키"
+      },
+      "error": {
+        "generic": "로그인 중 문제가 발생했습니다.",
+        "client": "이 서버에 로그인하려면 직접 등록한 OAuth 앱이 필요합니다.",
+        "timed_out": "로그인 시간이 초과되었습니다. 준비되면 다시 시도하세요.",
+        "browser": "브라우저를 열 수 없습니다.",
+        "port": "다른 로그인이 리디렉션 포트를 사용하고 있습니다. 해당 로그인을 완료하거나 취소한 후 다시 시도하세요.",
+        "offline": "Zeron에 연결할 수 없습니다. 연결을 확인하고 다시 시도하세요.",
+        "detail": "연결할 수 없습니다: {detail}"
+      },
+      "form": {
+        "add_title": "사용자 지정 서버",
+        "add_body": "MCP 서버의 URL을 입력해 연결하거나 이 컴퓨터에서 서버를 실행하세요.",
+        "name": "이름",
+        "name_placeholder": "내 서버",
+        "kind": "서버 유형",
+        "kind_remote": "원격 URL",
+        "kind_local": "로컬 명령",
+        "url": "URL",
+        "auth": "로그인",
+        "auth_oauth": "OAuth (브라우저에서 로그인)",
+        "auth_bearer": "API 키 또는 토큰",
+        "auth_headers": "사용자 지정 헤더",
+        "auth_none": "없음",
+        "token": "API 키 또는 토큰",
+        "token_kept": "비워 두면 저장된 값을 유지합니다.",
+        "headers": "헤더",
+        "headers_hint": "한 줄에 하나씩 Name: value 형식으로 입력하세요.",
+        "headers_kept": "저장된 헤더: {keys}. 새로 입력한 헤더로 교체합니다.",
+        "own_client": "직접 등록한 OAuth 앱 사용",
+        "own_client_hint": "앱을 자동 등록하지 않는 서버용입니다. 앱 설정에서 이 리디렉션 URL을 허용하세요.",
+        "scopes": "권한 범위",
+        "scopes_placeholder": "서버 기본값",
+        "command": "명령",
+        "args": "인자",
+        "env": "환경 변수",
+        "env_kept": "저장된 변수: {keys}. 새로 입력한 변수로 교체합니다.",
+        "local_note": "로컬 명령은 이 컴퓨터에서만 실행하며 동기화하지 않습니다.",
+        "sync": "내 기기에 동기화",
+        "sync_description": "다른 기기와 Cloud에서 사용할 수 있도록 서버 및 로그인 정보를 Zeron Vault에 저장합니다.",
+        "save": "저장",
+        "add": "서버 추가",
+        "error_name": "서버 이름을 입력하세요.",
+        "error_url": "https://로 시작하는 URL을 입력하세요.",
+        "error_command": "실행할 명령을 입력하세요.",
+        "error_token": "API 키 또는 토큰을 붙여넣으세요.",
+        "error_header_line": "‘{line}’은 올바른 헤더가 아닙니다. Name: value 형식으로 입력하세요.",
+        "error_env_line": "‘{line}’은 올바른 변수가 아닙니다. NAME=value 형식으로 입력하세요."
+      },
+      "remove": {
+        "title": "‘{name}’ 서버를 제거할까요?",
+        "body": "Zeron Vault와 이 기기에서 로그인 정보를 삭제합니다. 언제든 다시 연결할 수 있습니다.",
+        "body_all": "Zeron Vault와 이 기기에서 계정 {n}개와 로그인 정보를 모두 제거합니다. 언제든 다시 연결할 수 있습니다."
+      },
+      "toast": {
+        "added": "{name} 추가됨",
+        "saved": "{name} 저장됨",
+        "connected": "{name} 연결됨",
+        "removed": "{name} 제거됨",
+        "signed_out": "{name}에서 로그아웃했습니다",
+        "couldnt_add": "{name} 추가 실패",
+        "couldnt_remove": "{name} 제거 실패",
+        "couldnt_switch": "{name} 변경 실패"
+      },
+      "account": {
+        "full_name": "{name} · {account}",
+        "title": "다른 {name} 계정 추가",
+        "body": "브라우저에서 다른 계정으로 로그인하세요. 에이전트는 계정별 이름을 사용해 모든 계정에 접근할 수 있습니다.",
+        "new_key": "새 계정의 API 키 또는 토큰",
+        "switch_hint": "다른 계정으로 로그인하세요. 브라우저가 기존 계정으로 자동 로그인하면 {name} 페이지에서 계정을 전환하세요.",
+        "error_taken": "‘{account}’라는 이름의 {name} 계정이 이미 있습니다.",
+        "add": "계정 추가",
+        "name": "계정 이름",
+        "name_placeholder": "개인용, 업무용…",
+        "name_optional": "선택 사항입니다. 언제든 이름을 바꿀 수 있습니다.",
+        "agents_see_one": "에이전트에는 {agent} 이름으로 표시됩니다."
+      },
+      "menu": {
+        "rename": "이름 변경…",
+        "sign_in_again": "다시 로그인",
+        "sign_out": "로그아웃",
+        "remove_account": "계정 제거",
+        "edit": "서버 편집…",
+        "remove_server": "{name} 제거"
+      },
+      "rename": {
+        "title": "계정 이름 변경",
+        "body": "다른 계정과 구분할 수 있도록 {name} 계정에 이름을 지정하세요.",
+        "save": "저장",
+        "unnamed_hint": "비워 두면 에이전트가 번호로 구분합니다."
+      },
+      "requests": {
+        "title": "응답 대기 중",
+        "description": "에이전트가 MCP 서버 변경을 요청했습니다. 허용해야 변경 사항이 적용됩니다.",
+        "terms": "요청 에이전트 승인 허용 거절 대기 requests agent asked approve allow decline waiting Waiting for you",
+        "add": "{name} 추가",
+        "remove": "{name} 제거",
+        "enable": "{name} 켜기",
+        "disable": "{name} 끄기",
+        "from_chat": "‘{chat}’에서 {agent}의 요청",
+        "an_agent": "에이전트",
+        "from_agent": "에이전트가 요청함",
+        "because": "{who}: “{reason}”",
+        "runs": "이 컴퓨터에서 {command} 실행",
+        "decline": "거절",
+        "allow": "허용",
+        "done": "{name} 완료",
+        "couldnt": "{name} 작업 실패",
+        "notice_body": "허용해야 변경 사항이 적용됩니다.",
+        "notice_add": "에이전트가 {name} 추가를 요청합니다",
+        "notice_remove": "에이전트가 {name} 제거를 요청합니다",
+        "notice_enable": "에이전트가 {name} 활성화를 요청합니다",
+        "notice_disable": "에이전트가 {name} 비활성화를 요청합니다"
+      }
+    }
+  },
+  "common": {
+    "loading": "불러오는 중…",
+    "something_went_wrong": "문제가 발생했습니다.",
+    "open": "열기",
+    "close": "닫기",
+    "clear": "지우기",
+    "rename": "이름 변경",
+    "delete": "삭제",
+    "remove": "제거",
+    "copy": "복사",
+    "archive": "보관",
+    "dismiss": "닫기",
+    "save": "저장",
+    "discard": "버리기",
+    "reload": "다시 불러오기",
+    "more": "더 보기",
+    "try_again": "다시 시도",
+    "continue": "계속",
+    "cancel": "취소",
+    "search": "검색",
+    "back": "뒤로",
+    "retry": "다시 시도",
+    "edit": "편집"
+  },
+  "shell": {
+    "sidebar": {
+      "unknown_device": "알 수 없는 기기",
+      "chats": "대화",
+      "local": "로컬",
+      "you": "나",
+      "filter": {
+        "a_plugin": "플러그인",
+        "state": {
+          "working": "작업 중",
+          "input": "대기 중",
+          "approval": "승인 대기",
+          "failed": "실패",
+          "done": "완료",
+          "idle": "유휴"
+        },
+        "list_sep": ", ",
+        "list_last": "{rest} 및 {last}",
+        "notice": "{by}에서 {list} 상태인 세션만 표시합니다",
+        "show_all": "모두 보기"
+      },
+      "project_filter": {
+        "search": "프로젝트 검색…",
+        "new_project": "새 프로젝트",
+        "all_projects": "모든 프로젝트"
+      },
+      "connection": {
+        "unsaved": "변경 사항을 저장할 수 없습니다",
+        "offline": "오프라인 · 전송할 메시지를 보관합니다",
+        "reconnecting": "다시 연결하는 중…"
+      },
+      "update_notice": "업데이트 안내",
+      "star": "GitHub에서 별표 주기",
+      "copied": "{what} 복사됨",
+      "menu": {
+        "sections": "섹션",
+        "new_section": "새 섹션",
+        "path": "경로",
+        "no_folder": "아직 폴더가 없습니다",
+        "zeron_link": "Zeron 대화 링크",
+        "link_not_ready": "대화 링크가 아직 준비되지 않았습니다",
+        "codex_link": "Codex 대화 링크",
+        "harness_session_id": "하네스 세션 ID",
+        "session_id": "세션 ID",
+        "pin": "고정",
+        "unpin": "고정 해제",
+        "move_to": "이동할 위치",
+        "archive_working": "에이전트가 작업 중입니다. 먼저 중지하세요",
+        "archive_working_some": "{n, plural, other {아직 #개가 작업 중입니다. 먼저 중지하세요}}",
+        "delete": "삭제…",
+        "rename": "이름 변경…",
+        "remove": "제거…",
+        "edit_project": "프로젝트 편집…"
+      },
+      "project": {
+        "rename_title": "프로젝트 이름 변경",
+        "name": "프로젝트 이름",
+        "remove_title": "프로젝트를 제거할까요?",
+        "this_project": "이 프로젝트",
+        "its_device": "해당 기기",
+        "removing_where": "‘{name}’을 제거할 위치를 선택하세요. 그 위치의 세션은 영구 삭제되며 복구할 수 없습니다.",
+        "checkout": "{n, plural, other {세션 #개}} · {path}",
+        "removing": "‘{name}’을 제거하면 {device}에서 {n, plural, other {이 프로젝트의 세션 #개}}가 영구 삭제됩니다. 되돌릴 수 없습니다.",
+        "couldnt_remove": "프로젝트를 제거할 수 없습니다",
+        "edit": {
+          "title": "프로젝트 편집",
+          "name": "이름",
+          "name_empty": "이름을 입력하세요",
+          "icon": "아이콘",
+          "preview": "프로젝트 아이콘",
+          "kind": {
+            "default": "기본값",
+            "emoji": "이모지",
+            "image": "이미지"
+          },
+          "color": "색상",
+          "hue": {
+            "violet": "보라색",
+            "indigo": "남색",
+            "blue": "파란색",
+            "sky": "하늘색",
+            "cyan": "청록색",
+            "teal": "청록색",
+            "emerald": "에메랄드색",
+            "lime": "라임색",
+            "amber": "호박색",
+            "orange": "주황색",
+            "rose": "장미색",
+            "pink": "분홍색"
+          },
+          "default_artwork": "프로젝트에서 찾은 저장소의 로고입니다.",
+          "default_initial": "선택한 색을 배경으로 이름의 첫 글자를 표시합니다.",
+          "drop": "여기에 이미지 놓기",
+          "drop_release": "놓아서 이 이미지 사용",
+          "choose": "이미지 선택",
+          "formats": "PNG 또는 JPEG, 정사각형으로 자름",
+          "replace": "바꾸기",
+          "zoom": "확대/축소",
+          "crop": "타일 안에서 이미지를 드래그해 위치를 조정하세요.",
+          "save": "저장",
+          "saving": "저장 중…",
+          "error": {
+            "upload": "이미지를 업로드할 수 없습니다. 다시 시도하세요.",
+            "offline": "오프라인이어서 이미지를 업로드할 수 없습니다.",
+            "signed_out": "이미지를 업로드하려면 로그인하세요.",
+            "too_large": "이미지가 너무 큽니다.",
+            "open": "이미지를 열 수 없습니다. PNG 또는 JPEG를 선택하세요.",
+            "save": "프로젝트를 저장할 수 없습니다. 다시 시도하세요.",
+            "save_outdated": "프로젝트 아이콘을 저장하려면 이 컴퓨터의 Zeron을 업데이트한 후 다시 저장하세요.",
+            "save_gone": "다른 기기에서 이 프로젝트를 제거했습니다.",
+            "save_offline": "이 컴퓨터의 Zeron이 응답하지 않습니다. 잠시 후 다시 시도하세요.",
+            "unavailable": "아직 이 계정에서 이미지 아이콘을 사용할 수 없습니다. 이모지나 색상을 선택하세요."
+          }
+        }
+      },
+      "session": {
+        "new_session": "새 세션",
+        "will_delete": "‘{title}’ 세션을 영구 삭제합니다. 되돌릴 수 없습니다.",
+        "will_delete_some": "{n, plural, other {세션 #개를 영구 삭제합니다.}} 되돌릴 수 없습니다.",
+        "will_delete_with": "{will} {also}",
+        "also_deletes_side": "{n, plural, other {{of, plural, =1 {이 세션의} other {이 세션들의}} 사이드 채팅 #개도 삭제합니다.}}",
+        "also_deletes_subagents": "{n, plural, other {{of, plural, =1 {이 세션의} other {이 세션들의}} 하위 에이전트 #개도 삭제합니다.}}",
+        "also_deletes_both": "{of, plural, =1 {이 세션의} other {이 세션들의}} {subagents, plural, other {하위 에이전트 #개}}와 {sides, plural, other {사이드 채팅 #개}}도 삭제합니다.",
+        "delete_title": "세션을 삭제할까요?",
+        "delete_title_some": "{n, plural, other {세션 #개를 삭제할까요?}}",
+        "couldnt_delete": "‘{title}’ 세션을 삭제할 수 없습니다",
+        "rename_title": "세션 이름 변경",
+        "name": "이름",
+        "name_placeholder": "세션 이름"
+      }
+    },
+    "boundary": {
+      "failed": {
+        "title": "{name} 불러오기 실패",
+        "body": "파일을 수정한 후 다시 저장하면 여기에 나타납니다."
+      },
+      "screen": {
+        "update_notice": "업데이트 안내",
+        "session_page": "세션 페이지",
+        "new_chat_page": "새 대화 페이지",
+        "composer": "메시지 입력창",
+        "panel": "패널",
+        "files": "파일",
+        "sidebar": "사이드바",
+        "page": "페이지",
+        "rail": "도구 모음",
+        "title_bar": "제목 표시줄",
+        "settings": "설정",
+        "update_watch": "업데이트 감시",
+        "search": "검색",
+        "new_project": "새 프로젝트"
+      }
+    },
+    "title_bar": {
+      "hide_details": "세션 세부 정보 숨기기",
+      "show_details": "세션 세부 정보 보기",
+      "panel": "패널",
+      "panel_tooltip": "패널  {key}"
+    },
+    "page": {
+      "plugin": "플러그인",
+      "plugin_off": "현재 플러그인이 꺼져 있습니다.",
+      "resize_files": "파일 영역 크기 조절"
+    },
+    "keys": {
+      "title": {
+        "shell_new_chat": "새 대화",
+        "shell_new_project": "새 프로젝트",
+        "shell_archive": "세션 보관",
+        "shell_pin": "이 세션 고정 또는 고정 해제",
+        "shell_model_picker": "모델 선택",
+        "shell_toggle_sidebar": "사이드바 전환",
+        "shell_toggle_files": "패널 전환",
+        "shell_toggle_files_tab": "파일 보기 전환",
+        "shell_toggle_terminal": "터미널 전환",
+        "panel_annotate": "요소에 주석 달기",
+        "panel_new_browser_tab": "새 브라우저 탭",
+        "panel_focus_address": "주소 열기",
+        "panel_reload_page": "페이지 새로 고침",
+        "shell_next_session": "다음 세션",
+        "shell_previous_session": "이전 세션",
+        "session_n": "세션 {i}",
+        "shell_palette": "검색",
+        "shell_check_updates": "업데이트 확인…",
+        "shell_settings": "설정",
+        "shell_find": "찾기",
+        "shell_close": "닫기",
+        "shell_reload": "Zeron 다시 불러오기",
+        "shell_reload_interface": "인터페이스 다시 불러오기",
+        "shell_dictate": "길게 눌러 받아쓰기"
+      },
+      "group": {
+        "sessions": "세션",
+        "panels": "패널",
+        "go": "이동",
+        "app": "앱"
+      }
+    },
+    "palette": {
+      "sessions": "세션",
+      "open": "열기",
+      "unarchive": "보관 해제",
+      "new_chat_in": "새 대화 위치…",
+      "search_projects": "프로젝트 검색…",
+      "projects": "프로젝트",
+      "start": "시작",
+      "no_project": "프로젝트 없음",
+      "no_projects": "아직 프로젝트가 없습니다",
+      "scheme": {
+        "system": "시스템 설정 따르기",
+        "light": "라이트",
+        "dark": "다크"
+      },
+      "theme": "모드",
+      "use_template": "템플릿 사용: {name}",
+      "templates": "템플릿",
+      "use_theme": "테마 사용: {name}",
+      "themes": "테마",
+      "use": "사용",
+      "recent_files": "최근 파일",
+      "files": "파일",
+      "in_files": "파일에서",
+      "new_chat": "새 대화",
+      "actions": "작업",
+      "new_project": "새 프로젝트",
+      "toggle_sidebar": "사이드바 전환",
+      "archive_session": "세션 보관",
+      "settings": "설정",
+      "settings_page": "설정: {title}",
+      "go_to": "이동할 위치",
+      "frosted_glass": "반투명 유리 효과",
+      "search": "세션, 명령, 파일 검색…",
+      "app": "앱",
+      "reload_zeron": "Zeron 다시 불러오기",
+      "reload_interface": "인터페이스 다시 불러오기",
+      "commands": "명령",
+      "run": "실행",
+      "default_interface": "Zeron v3 사용"
+    },
+    "add_project": {
+      "something_went_wrong": "문제가 발생했습니다",
+      "not_connected": "기기가 연결되지 않았습니다",
+      "no_folder_at": "{path}에 폴더가 없습니다",
+      "not_a_folder": "{path} 경로는 폴더가 아닙니다",
+      "couldnt_add": "프로젝트를 추가할 수 없습니다",
+      "go_to": "이동할 위치",
+      "open": "열기",
+      "add_project": "프로젝트 추가",
+      "search_folders": "폴더 검색…",
+      "loading_folders": "폴더 불러오는 중…",
+      "add_this_folder": "이 폴더 추가",
+      "add": "추가",
+      "folders": "폴더",
+      "folder_failed_hint": "← 키로 돌아가거나 다른 폴더를 선택하세요.",
+      "no_folders_match": "일치하는 폴더가 없습니다",
+      "no_folders_hint": "~/code 또는 /mnt처럼 경로를 입력해 이동하세요.",
+      "in_home": "홈 폴더에서",
+      "clone_here": "여기에 {repo} 복제",
+      "clone_section": "복제",
+      "clone": "복제",
+      "cloning": "{repo} 복제 중…",
+      "couldnt_clone": "{repo} 복제 실패",
+      "search_locations": "위치 검색…",
+      "loading_locations": "위치 불러오는 중…",
+      "no_locations": "위치를 찾을 수 없습니다",
+      "no_locations_hint": "홈 또는 드라이브 이름으로 검색하세요.",
+      "home": "홈",
+      "locations": "위치",
+      "devices": "기기",
+      "offline": "오프라인",
+      "title": "새 프로젝트",
+      "search_devices": "기기 검색…",
+      "no_devices": "기기를 찾을 수 없습니다",
+      "no_devices_hint": "다른 기기 이름으로 검색하세요.",
+      "cloud": "Cloud",
+      "cloud_hint": "내 GitHub 저장소",
+      "cloud_title": "Cloud",
+      "search_repos": "저장소 검색…",
+      "loading_repos": "저장소 불러오는 중…",
+      "no_repos": "저장소를 찾을 수 없습니다",
+      "no_repos_hint": "Cloud에는 Zeron GitHub 앱이 접근할 수 있는 저장소가 표시됩니다. 설정 → Cloud에서 더 추가하세요.",
+      "no_repos_yet": "아직 저장소가 없습니다",
+      "choose_repos": "설정 → Cloud에서 저장소 선택",
+      "github_not_connected": "GitHub가 연결되지 않았습니다",
+      "connect_github": "설정 → Cloud에서 GitHub 연결",
+      "repos_failed": "저장소를 불러올 수 없습니다",
+      "repos_failed_hint": "돌아가서 Cloud를 선택해 다시 시도하세요.",
+      "repos_offline": "지금은 Zeron에 연결할 수 없습니다",
+      "private": "비공개",
+      "on_device": "기기: {device}",
+      "from_github": "GitHub에서",
+      "add_cloud_project": "프로젝트 추가"
+    },
+    "updates": {
+      "available": "업데이트 사용 가능",
+      "button": "{n, plural, other {업데이트 #개}}",
+      "check_again": "다시 확인",
+      "copied": "복사했습니다. {device}에서 실행하세요",
+      "copy_command": "명령 복사",
+      "downloading": "다운로드 중…",
+      "failed": "업데이트 실패",
+      "failed_named": "{name} 업데이트 실패",
+      "installing": "설치 중…",
+      "manual": "수동 업데이트 필요",
+      "not_applied": "Zeron이 업데이트되지 않았습니다",
+      "not_applied_body": "이전 버전으로 다시 시작했습니다. 업데이트 버튼을 눌러 다시 시도하세요.",
+      "offline": "오프라인",
+      "on_that_device": "해당 기기에서 업데이트",
+      "plan_agents": "실행 중인 작업이 끝나면 에이전트를 업데이트합니다",
+      "plan_chats": "{n, plural, other {실행 중인 대화 #개를 중지합니다. 다시 시작하면 이어서 진행합니다}}",
+      "plan_here": "이 기기용 Zeron을 다운로드한 뒤 다시 시작할지 묻습니다",
+      "preparing": "준비 중…",
+      "ready": "{version} 설치 준비 완료. 다시 시작해 마치세요",
+      "restart": "다시 시작",
+      "retry": "업데이트 다시 시도",
+      "stops_chats": "{n, plural, other {실행 중인 대화 #개를 중지하고 업데이트 후 다시 진행합니다}}",
+      "this_device": "이 기기",
+      "title": "업데이트",
+      "update": "업데이트",
+      "update_all": "모두 업데이트",
+      "update_anyway": "그래도 업데이트",
+      "update_there": "{versions} · 해당 기기에서 업데이트",
+      "updated": "업데이트됨",
+      "updated_to": "{version} 버전으로 업데이트됨",
+      "verifying": "검증 중…",
+      "version": "버전 {version} 사용 가능",
+      "view_steps": "단계 보기",
+      "waiting": "현재 실행 중인 작업을 기다리는 중",
+      "all_title": "모두 업데이트할까요?",
+      "all_count": "{n, plural, other {업데이트 #개}}",
+      "all_count_devices": "기기 {devices}대에 {n, plural, other {업데이트 #개}}",
+      "not_included": "포함되지 않음",
+      "skip": "건너뛰기",
+      "skip_all": "모두 건너뛰기",
+      "skipped": "{n, plural, other {업데이트 #개를 건너뛰었습니다}}",
+      "skipped_body": "새 버전이 나오면 다시 표시합니다",
+      "undo": "실행 취소",
+      "skip_hint": "새 버전이 나올 때까지 숨기기"
+    },
+    "activity": {
+      "wake": "깨우기",
+      "sleep": {
+        "title": "절전",
+        "choice": "{name} · {when}",
+        "in_hour": "1시간 후",
+        "in_hours": "3시간 후",
+        "evening": "오늘 저녁",
+        "tomorrow": "내일",
+        "next_week": "다음 주",
+        "custom": "직접 지정…",
+        "custom_title": "다시 깨울 시간",
+        "failed": "이 대화를 절전 상태로 전환할 수 없습니다",
+        "needs_update": "절전을 사용하려면 대화가 실행되는 기기의 Zeron을 업데이트하세요.",
+        "until_when": "{date} ({day}) {time}"
+      },
+      "stop_waiting": "대기 중지",
+      "stop_waiting_failed": "대기를 중지할 수 없습니다",
+      "wake_failed": "이 대화를 깨울 수 없습니다",
+      "waiting_more": "{first} 외 {n}개",
+      "waiting_on_chat": "다른 대화",
+      "stop_delegated": "하위 에이전트 중지",
+      "stop_delegated_failed": "하위 에이전트를 중지할 수 없습니다"
+    }
+  },
+  "onboarding": {
+    "skip_for_now": "일단 건너뛰기",
+    "not_now": "나중에",
+    "signin": {
+      "title": "Zeron에 오신 것을\n환영합니다",
+      "lines": {
+        "phone": "휴대폰에서 대화를 이어가세요.",
+        "machines": "어느 기기에서든 에이전트를 실행하세요.",
+        "cloud": "Zeron Cloud에 대화를 맡기고 자리를 비워도 됩니다."
+      },
+      "waiting": "브라우저에서 로그인을 마치세요.",
+      "failed": "로그인할 수 없습니다. 변경된 내용은 없습니다.",
+      "have_account": "이미 계정이 있습니다",
+      "waiting_browser": "브라우저 응답 대기 중",
+      "create": "계정 만들기"
+    },
+    "appearance": {
+      "sign_out": "로그아웃",
+      "title": "내 스타일로 설정",
+      "body": "원하는 모양을 선택하세요. 언제든 설정에서 변경할 수 있습니다."
+    },
+    "done": {
+      "owner": "소유자",
+      "member": "구성원",
+      "who": {
+        "two": "{a} 및 {b}",
+        "more": "{a}, {b} 외 {n}명"
+      },
+      "invites_sent": "{n, plural, other {초대 #건을 보냈습니다}}",
+      "invites_join": "{n, plural, other {{who} 님이 초대를 수락하면 구성원으로 참여합니다.}}",
+      "synced": {
+        "label": "대화 동기화",
+        "description": "모든 기기에서 대화와 에이전트를 동기화합니다."
+      },
+      "local": {
+        "label": "이 컴퓨터에 대화 보관",
+        "description": "언제든 로그인하면 다른 기기와 동기화할 수 있습니다."
+      },
+      "open_org": "{org} 열기",
+      "open_zeron": "Zeron 열기",
+      "title_org": "{org} 준비 완료",
+      "title": "준비가 끝났습니다",
+      "body": "설정한 내용을 확인하세요.",
+      "body_owner": "조직 소유자입니다. 설정한 내용을 확인하세요.",
+      "body_member": "조직 구성원입니다. 설정한 내용을 확인하세요."
+    },
+    "github": {
+      "title": "GitHub 연결",
+      "body": "Cloud 에이전트는 전용 머신에서 내 저장소로 작업합니다. 저장소를 복제하고 변경 사항을 푸시하려면 GitHub를 연결하세요."
+    },
+    "org": {
+      "creating": "생성 중",
+      "title": "조직 이름 지정",
+      "failed": "‘{name}’ 조직을 만들 수 없습니다. 저장된 내용은 없습니다.",
+      "body": "팀원이 참여할 때 보게 될 이름입니다.",
+      "field": "조직 이름",
+      "placeholder": "회사 또는 팀 이름"
+    },
+    "invite": {
+      "one_address": "주소 하나",
+      "failed_one": "{why, select, invalid {{who} 주소로 초대를 보낼 수 없습니다.} exists {{who} 님은 이미 구성원이거나 초대되었습니다.} other {{who} 주소로 초대를 보내지 못했습니다.}}",
+      "failed_many": "{why, select, invalid {{who} 주소는 유효하지 않으며 다른 {n}건도 보내지 못했습니다.} exists {{who} 님은 이미 구성원이거나 초대되었으며 다른 {n}건도 보내지 못했습니다.} other {{who} 주소와 다른 {n}건에 초대를 보내지 못했습니다.}}",
+      "nothing_sent": "보낸 초대가 없습니다. {says}",
+      "bad_addresses": "{n, plural, other {이메일 주소 #개를 확인하세요.}}",
+      "too_many": "한 번에 최대 {max}개까지 가능합니다.",
+      "invited_teammate": "초대한 팀원",
+      "invited": "초대됨",
+      "sending": "보내는 중",
+      "send_invites": "초대 보내기",
+      "send_n": "{n, plural, other {초대 #건 보내기}}",
+      "title": "팀원 초대",
+      "sent": "{n, plural, other {초대 #건을 보냈습니다. Zeron에서 초대 이메일을 보냅니다.}}",
+      "body": "공유한 대화와 에이전트를 팀원 모두에게 동기화합니다.",
+      "field": "이메일 주소",
+      "hint": "Enter나 쉼표로 주소를 추가하세요. 초대를 수락하면 구성원으로 참여합니다."
+    },
+    "username": {
+      "checking_label": "사용자 이름 확인 중",
+      "checking": "확인 중",
+      "available": "사용 가능",
+      "taken": "이미 사용 중",
+      "reserved": "예약됨",
+      "invalid": "영문자, 숫자, _, -만 사용 가능",
+      "start": "영문자 또는 숫자로 시작하세요",
+      "short": "최소 {n}자",
+      "long": "최대 {n}자",
+      "unknown": "확인할 수 없습니다",
+      "saving": "저장 중",
+      "title": "사용자 이름 등록",
+      "failed": "@{name} 저장 실패. {says} 변경된 내용은 없습니다.",
+      "body": "내 카드에 사용할 고유 주소이며 한 번 정하면 변경할 수 없습니다.",
+      "field": "사용자 이름",
+      "placeholder": "사용자 이름"
+    },
+    "card": {
+      "draft": "Zeron 카드를 만들었습니다",
+      "failed_title": "카드를 불러올 수 없습니다",
+      "failed_body": "{says} 잠시 후 다시 시도하세요."
+    },
+    "providers": {
+      "title_install": "에이전트 설치",
+      "title": "내 에이전트",
+      "looking": "이 컴퓨터에서 코딩 에이전트를 찾는 중…",
+      "unavailable": "Zeron은 이미 사용 중인 코딩 에이전트를 실행합니다.",
+      "none": "아직 이 컴퓨터에 에이전트가 없습니다. 계속하려면 하나를 설치하세요.",
+      "found": "{n, plural, other {이 컴퓨터에서 에이전트 #개를 찾았습니다. 사용하려는 에이전트에 로그인하세요.}}",
+      "this_mac": "이 컴퓨터"
+    },
+    "try_again": "다시 시도"
+  },
+  "intro": {
+    "headline": {
+      "your": "나의",
+      "agents": "에이전트를",
+      "anywhere": "어디서나."
+    },
+    "get_started": "시작하기"
+  },
+  "chat": {
+    "init": {
+      "couldnt_show": "{what} 표시 실패",
+      "home": "새 대화 페이지",
+      "session": "이 대화",
+      "composer": "메시지 입력창"
+    },
+    "session": {
+      "missing_title": "이 대화를 찾을 수 없습니다",
+      "missing_body": "보관된 대화이거나 아직 동기화되지 않은 기기에 있을 수 있습니다.",
+      "new_chat": "새 대화",
+      "offline_title": "지금은 이 대화를 불러올 수 없습니다",
+      "offline_body": "에이전트에 다시 연결되면 대화가 표시됩니다."
+    },
+    "home": {
+      "title": "프로젝트를 추가해 시작하세요",
+      "body": "프로젝트는 내 기기에 있는 폴더입니다.",
+      "action": "프로젝트 추가"
+    },
+    "link_notice": {
+      "offline_intent": "오프라인입니다. 다시 연결되면 메시지를 보냅니다.",
+      "offline": "오프라인",
+      "reconnecting_intent": "다시 연결 중입니다. 연결이 복구되면 메시지를 보냅니다.",
+      "reconnecting": "다시 연결하는 중…",
+      "the_host": "호스트",
+      "unreachable": "{host}에 연결할 수 없습니다. 다시 연결되면 메시지를 보냅니다."
+    },
+    "lane_tab": {
+      "subagent": "하위 에이전트",
+      "side_chat": "사이드 채팅",
+      "placeholder": "사이드 채팅에 질문하기…",
+      "didnt_send": "메시지를 보내지 못했습니다",
+      "couldnt_fork": "대화를 분기할 수 없습니다",
+      "forking": "분기 중…",
+      "retry": "다시 시도"
+    },
+    "lanes": {
+      "subagent": "하위 에이전트",
+      "need_conversation": "사이드 채팅을 만들려면 먼저 대화를 시작하세요.",
+      "new_side_chat": "새 사이드 채팅",
+      "side_chat": "사이드 채팅",
+      "couldnt_create": "사이드 채팅을 만들 수 없습니다."
+    },
+    "zeron_commands": {
+      "model": "Zeron: 에이전트, 모델 및 추론 설정 선택",
+      "new": "Zeron: 새 대화 시작",
+      "resume": "Zeron: 대화 검색 및 열기",
+      "settings": "Zeron: 설정 열기",
+      "files": "Zeron: 프로젝트 파일 열기",
+      "terminal": "Zeron: 터미널 열기",
+      "rename": "Zeron: 대화 이름 변경",
+      "stop": "Zeron: 진행 중인 작업 중지"
+    },
+    "find": {
+      "no_results": "결과 없음",
+      "tally": "{n}개 중 {at}번째",
+      "toolbar": "대화에서 찾기",
+      "find": "찾기",
+      "previous": "이전 일치 항목",
+      "next": "다음 일치 항목"
+    },
+    "appshots": {
+      "limit": "Appshot을 더 추가하려면 기존 항목을 제거하세요. 전송 대기 중인 Appshot은 총 96MB까지 가능합니다.",
+      "couldnt_capture": "Appshot을 캡처할 수 없습니다"
+    },
+    "chat_links": {
+      "untitled": "제목 없는 대화"
+    },
+    "invocations": {
+      "couldnt_list": "명령 목록을 가져올 수 없습니다"
+    },
+    "reply_images": {
+      "couldnt_read": "읽을 수 없습니다"
+    },
+    "where": {
+      "ago": {
+        "just_now": "방금",
+        "minutes": "{n}분 전",
+        "hours": "{n}시간 전",
+        "days": "{n}일 전"
+      },
+      "device": {
+        "offline": "오프라인",
+        "offline_seen": "오프라인 · 마지막 접속 {ago}"
+      },
+      "project": {
+        "missing": "프로젝트 없음",
+        "elsewhere": "다른 기기에 있음",
+        "gone": "이 기기에 더 이상 없음"
+      },
+      "branch": {
+        "default": "기본값",
+        "current": "현재",
+        "worktree": "워크트리"
+      },
+      "branches_empty": {
+        "no_matches": "일치 항목 없음",
+        "no_matches_hint": "‘{query}’와 일치하는 브랜치가 없습니다",
+        "loading": "브랜치 불러오는 중…",
+        "offline": "기기 오프라인",
+        "offline_hint": "기기가 다시 연결되면 브랜치를 표시합니다.",
+        "error": "브랜치를 읽을 수 없습니다",
+        "error_cloud_hint": "GitHub가 응답하지 않아 저장소의 기본 브랜치를 사용합니다.",
+        "error_hint": "이 프로젝트에서 Git이 응답하지 않았습니다.",
+        "none": "브랜치 없음",
+        "none_hint": "프로젝트 폴더에 아직 브랜치가 없습니다."
+      },
+      "blocked": {
+        "project_gone": "프로젝트가 더 이상 없습니다. 다른 프로젝트를 선택하거나 프로젝트 없이 진행하세요.",
+        "cloud_needs_project": "Cloud 대화는 프로젝트에서 실행됩니다. Cloud가 열 수 있는 프로젝트를 선택하세요."
+      }
+    },
+    "composer": {
+      "account_not_switched": "계정을 전환할 수 없습니다",
+      "placeholder": "무엇이든 물어보세요. @로 멘션할 수 있습니다…",
+      "comments": "{n, plural, other {댓글 #개}}",
+      "edit_conflict": "대기 중인 메시지가 변경되어 편집 내용을 저장하지 못했습니다",
+      "edit_not_saved": "편집 내용을 저장하지 못했습니다",
+      "didnt_send": "메시지를 보내지 못했습니다",
+      "didnt_remove": "메시지를 제거할 수 없습니다",
+      "starting_cloud": "Cloud 머신 시작 중…",
+      "starting": "대화 시작 중…",
+      "didnt_start": "대화를 시작하지 못했습니다",
+      "attach_files": "파일 첨부",
+      "edit_locked": "다른 기기에서 이 메시지를 편집하고 있습니다",
+      "edit_unavailable": "지금은 이 메시지를 편집할 수 없습니다",
+      "couldnt_stop_task": "프로세스를 중지할 수 없습니다",
+      "commands_or_skills": "명령 또는 스킬",
+      "drop_to_mention": "놓아서 멘션",
+      "mention_sections": {
+        "files": "파일",
+        "chats": "대화",
+        "attachments": "첨부 파일"
+      },
+      "attachment_kind": {
+        "comment": "댓글",
+        "quote": "인용",
+        "annotation": "주석",
+        "chat": "대화",
+        "appshot": "Appshot",
+        "image": "이미지",
+        "file": "파일"
+      }
+    },
+    "dictation": {
+      "failed": "받아쓰기가 중지되었습니다",
+      "hold": "길게 눌러 받아쓰기",
+      "hold_hint": "마이크 버튼이나 단축키를 누른 채 말하세요.",
+      "no_speech": "인식된 음성이 없습니다. 작성 중인 내용은 그대로입니다.",
+      "late": "텍스트로 변환하는 중",
+      "late_body": "변환이 끝나면 입력창에 표시됩니다. Escape를 누르면 중지합니다.",
+      "transcribing": "텍스트로 변환 중…",
+      "starting": "시작 중…"
+    },
+    "cloud_machine": {
+      "specs": "{vcpu} vCPU · 메모리 {memory}GB · 디스크 {disk}GB",
+      "stage_clone": "저장소 복제 중",
+      "stage_branch": "브랜치 체크아웃 중",
+      "stage_start": "시작 중",
+      "asleep": "Cloud 머신 절전 중 · 메시지를 보내면 깨어납니다",
+      "wake": "깨우기",
+      "waking_stage": "Cloud 머신을 깨우는 중 · {stage}…",
+      "provisioning": "Cloud 머신 시작 중…",
+      "waking": "Cloud 머신을 깨우는 중…",
+      "updating": "Cloud 머신 업데이트 중…",
+      "slow": "Cloud 머신이 평소보다 늦게 깨어나고 있습니다…",
+      "restored_title": "서버 복사본에서 대화를 복원했습니다",
+      "restored_summary": "머신의 대화 복사본을 다시 만들었습니다",
+      "restored_body": "머신에 저장된 대화가 손상되어 서버 복사본에서 복원했습니다.",
+      "stopping": "Cloud 머신이 절전 상태로 전환되는 중…",
+      "deleting": "Cloud 머신 삭제 중…",
+      "too_small": "이 크기로는 대화의 파일을 모두 저장할 수 없습니다. 더 큰 머신을 선택하세요.",
+      "offline": "오프라인입니다. 다시 연결된 후 시도하세요.",
+      "outdated": "이 버전의 Zeron에서는 Cloud 머신을 깨울 수 없습니다. ‘정보 및 업데이트’에서 업데이트하세요.",
+      "wake_failed_title": "머신을 깨우지 못했습니다",
+      "wake_failed_body": "머신을 깨우지 못했습니다. 잠시 후 다시 시도하세요.",
+      "expired_title": "머신의 파일이 삭제되었습니다",
+      "expired_summary": "대화 내용은 보관됩니다",
+      "expired_body_on": "머신이 오랫동안 절전 상태여서 파일이 삭제되었습니다. 대화 내용은 남아 있습니다. 새 머신은 {repo}의 같은 브랜치에서 시작하며 푸시한 내용은 다시 가져옵니다.",
+      "expired_body": "머신이 오랫동안 절전 상태여서 파일이 삭제되었습니다. 대화 내용은 남아 있습니다. 새 머신은 저장소의 같은 브랜치에서 시작하며 푸시한 내용은 다시 가져옵니다.",
+      "fresh": "새 머신 시작",
+      "blocked_title": "머신을 깨울 수 없습니다",
+      "blocked_summary": "디스크 공간 {needed}GB 필요",
+      "blocked_body": "이 대화의 머신을 깨우려면 디스크 공간 {needed}GB가 필요합니다. 공간이 충분한 크기를 선택하면 해당 머신에서 다시 시작합니다.",
+      "failed_title": "머신 오류",
+      "failed_unknown": "머신에서 문제가 발생했습니다.",
+      "retry": "다시 시도",
+      "disk_title": "디스크 {percent}% 사용 중",
+      "disk_summary": "대화 머신의 디스크 {capacity}GB 중 {used}GB 사용",
+      "disk_body": "이 대화의 머신이 {capacity}GB 중 {used}GB를 사용했습니다. 공간이 부족해지기 전에 더 큰 머신을 선택할 수 있습니다.",
+      "disk_body_critical": "이 대화의 머신이 {capacity}GB 중 {used}GB를 사용했습니다. 디스크가 가득 차면 오류가 발생할 수 있습니다. 더 큰 머신을 선택해 공간을 확보하세요.",
+      "expiring_title": "머신 절전 중",
+      "expiring_summary": "{days, plural, other {#일 후}} 파일 삭제 예정",
+      "expiring_body": "이 대화의 머신이 한동안 절전 상태였습니다. 깨우지 않으면 {days, plural, other {#일 후}} 파일이 삭제됩니다. 대화 내용은 유지됩니다.",
+      "wake_now": "지금 깨우기",
+      "holds": "{gb}GB 제공",
+      "current": "현재",
+      "after_turn": "이번 턴 이후",
+      "rate": "{rate}크레딧",
+      "none_fit": "이 대화에 필요한 {needs}GB를 제공하는 머신이 없습니다. 푸시된 내용으로 새 대화를 시작할 수 있으며 기존 대화와 파일은 그대로 유지됩니다.",
+      "none_bigger": "가장 큰 머신입니다. 공간을 확보하려면 파일을 삭제하세요.",
+      "restart_note": "크기를 선택하면 파일을 유지한 채 해당 크기로 머신을 다시 시작합니다.",
+      "blocked_body_none": "이 대화의 머신을 깨우려면 디스크 공간 {needs}GB가 필요합니다.",
+      "new_chat": "새 대화 시작",
+      "wake_here": "여기서 깨우기",
+      "move_here": "여기로 이동",
+      "cell_vcpu": "{n} vCPU",
+      "cell_memory": "메모리 {n}GB",
+      "cell_disk": "디스크 {n}GB",
+      "held_size_short": "머신 크기 선택 대기 중",
+      "held_fresh_short": "새 머신 대기 중",
+      "held_size": "{n, plural, other {머신 크기를 선택하면 메시지 #개를 보냅니다}}",
+      "held_fresh": "{n, plural, other {새 머신이 시작되면 메시지 #개를 보냅니다}}",
+      "ago_minutes": "{n, plural, other {#분 전}}",
+      "ago_hours": "{n, plural, other {#시간 전}}",
+      "ago_days": "{n, plural, other {#일 전}}",
+      "queued_old_title": "{n, plural, other {머신이 깨어나면 대기 중인 메시지 #개를 보냅니다}}",
+      "queued_old_summary": "{ago}에 대기열에 추가됨",
+      "queued_old_body": "{ago}에 대기열에 추가한 메시지는 머신이 깨어나면 바로 전송됩니다. 보내지 않을 메시지는 미리 대기열에서 제거하세요.",
+      "send_failed_title": "메시지 전송 실패",
+      "store_full": "Cloud 머신이 가져가야 할 파일이 너무 많습니다. 파일을 가져간 후 다시 시도하세요.",
+      "held_sending": "보내는 중…",
+      "outbox_uploading": "업로드 중…",
+      "outbox_failed": "전송 실패"
+    },
+    "turn_state": {
+      "interrupted": "중단됨",
+      "waking": "Cloud 머신을 깨우는 중…",
+      "updating": "Cloud 머신 업데이트 중…",
+      "expired": "중단됨 · Cloud 머신의 파일이 삭제되었습니다",
+      "blocked": "중단됨 · Cloud 머신을 깨울 수 없습니다",
+      "failed": "중단됨 · Cloud 머신 오류",
+      "asleep": "중단됨 · Cloud 머신이 절전 상태로 전환되었습니다",
+      "resuming": "재개 중 · Cloud 머신을 깨우는 중…",
+      "resuming_updating": "재개 중 · Cloud 머신 업데이트 중…",
+      "slow": "Cloud 머신이 평소보다 늦게 깨어나고 있습니다…",
+      "resuming_slow": "재개 중 · Cloud 머신이 평소보다 늦게 깨어나고 있습니다…",
+      "the_host": "해당 컴퓨터",
+      "starting": "Cloud 머신 시작 중…",
+      "waking_stage": "Cloud 머신을 깨우는 중 · {stage}…",
+      "stage_clone": "저장소 복제 중",
+      "stage_branch": "브랜치 체크아웃 중",
+      "setup_summary": "Cloud 머신 설정 완료",
+      "woke_summary": "Cloud 머신을 깨웠습니다",
+      "unreachable": "중단됨 · {host}에 연결할 수 없습니다"
+    },
+    "delegates": {
+      "allow": "한 번 허용",
+      "deny": "거부",
+      "answer": "해당 대화에서 답변",
+      "other": "직접 입력",
+      "failed": "하위 에이전트에게 답변할 수 없습니다",
+      "stop_failed": "하위 에이전트를 중지할 수 없습니다"
+    }
+  },
+  "panel": {
+    "tab": {
+      "plugin": "플러그인",
+      "browser": "브라우저",
+      "files": "파일",
+      "terminal": "터미널 {n}",
+      "actions": "탭 작업",
+      "close": "탭 닫기",
+      "close_tooltip": "탭 닫기  {key}",
+      "close_others": "다른 탭 닫기",
+      "close_left": "왼쪽 탭 닫기",
+      "close_right": "오른쪽 탭 닫기",
+      "unsaved": "저장하지 않은 변경 사항"
+    },
+    "strip": {
+      "label": "패널 탭",
+      "new_tab": "새 탭",
+      "expand": "패널 펼치기",
+      "collapse": "패널 접기"
+    },
+    "empty": {
+      "browser": "브라우저",
+      "files": "파일 뷰어",
+      "terminal": "터미널",
+      "title": "탭 열기",
+      "side_chat": "사이드 채팅",
+      "fork": "대화 분기"
+    },
+    "plugin_off": "현재 플러그인이 꺼져 있습니다.",
+    "broken": {
+      "browser": {
+        "title": "브라우저를 불러오지 못했습니다",
+        "body": "파일을 수정한 후 다시 저장하면 여기에 나타납니다."
+      },
+      "terminals": {
+        "title": "터미널을 불러오지 못했습니다",
+        "body": "파일을 수정한 후 다시 저장하면 터미널이 여기에 나타납니다."
+      },
+      "tab": {
+        "title": "탭을 불러오지 못했습니다",
+        "body": "파일을 수정한 후 다시 저장하면 탭이 이전 상태로 돌아옵니다."
+      }
+    },
+    "escape_hint": "Escape를 눌러 파일 탭으로 이동하세요",
+    "nothing": {
+      "title": "열린 항목 없음",
+      "body": "패널을 사용하려면 세션을 여세요."
+    },
+    "close_question": {
+      "title": "이 탭을 닫을까요?",
+      "running": "‘{title}’에서 작업이 실행 중입니다. 탭을 닫으면 작업이 종료됩니다.",
+      "unsaved": "‘{title}’에 저장하지 않은 변경 사항이 있습니다. 탭을 닫으면 사라집니다."
+    },
+    "terminal": {
+      "no_session": "이 탭을 실행할 세션이 없습니다.",
+      "offline": "지금은 이 세션의 기기에 연결할 수 없습니다.",
+      "update": "여기에서 터미널을 사용하려면 Zeron을 업데이트하세요.",
+      "failed": "터미널을 열지 못했습니다",
+      "label": "터미널"
+    },
+    "browser": {
+      "command": {
+        "annotate": "요소에 주석 달기",
+        "new_tab": "새 브라우저 탭",
+        "open_location": "주소 열기",
+        "reload": "페이지 새로 고침",
+        "zoom_in": "확대",
+        "zoom_out": "축소",
+        "zoom_reset": "실제 크기"
+      },
+      "bar": "브라우저",
+      "history": "방문 기록",
+      "forward": "앞으로",
+      "address": "주소",
+      "address_placeholder": "웹사이트 또는 localhost:3000",
+      "page_controls": "페이지",
+      "stop": "중지",
+      "annotate": "주석 달기",
+      "annotate_tooltip": "요소에 주석 달기  {key}",
+      "open_in_browser": "브라우저에서 열기",
+      "find": {
+        "no_results": "결과 없음",
+        "tally": "{count}개 중 {current}번째",
+        "label": "페이지에서 찾기",
+        "placeholder": "찾기",
+        "previous": "이전 일치 항목",
+        "next": "다음 일치 항목"
+      },
+      "start": {
+        "open_preview": "{name} 미리보기 열기",
+        "preview_title": "작업 미리보기",
+        "browse_title": "대화 옆에서 탐색",
+        "preview_body": "프로젝트의 개발 서버를 선택하거나 위에 웹사이트 또는 localhost 주소를 입력하세요.",
+        "looking": "프로젝트에서 개발 서버를 찾는 중…",
+        "body": "웹사이트 또는 localhost 주소를 입력하세요. 페이지 요소를 지정해 메시지에 첨부할 수 있습니다."
+      },
+      "web_page": "웹페이지",
+      "offline_title": "오프라인입니다",
+      "offline_body": "연결을 확인한 뒤 다시 시도하세요.",
+      "failed_title": "페이지를 불러올 수 없습니다",
+      "note": {
+        "label": "주석 메모",
+        "field": "메모",
+        "placeholder": "메모 추가…"
+      },
+      "zoom": {
+        "reset": "확대/축소 초기화",
+        "reset_to": "배율 {level}, 기본값으로 초기화"
+      },
+      "more": "더 보기",
+      "menu": {
+        "zoom": "배율 {level}",
+        "copy_link": "링크 복사",
+        "inspect": "페이지 검사",
+        "history": "방문 기록…",
+        "settings": "브라우저 설정…"
+      },
+      "file_title": "이 파일은 여기에서 볼 수 없습니다",
+      "file_body": "다운로드하려면 기본 브라우저에서 여세요.",
+      "suggest": {
+        "label": "추천",
+        "go": "주소 열기",
+        "search": "{engine}에서 검색",
+        "dev_server": "개발 서버",
+        "remove": "기록에서 {page} 삭제"
+      },
+      "navigation": "탐색",
+      "annotate_page": {
+        "hint": "요소를 가리키거나 드래그해 영역을 지정하세요",
+        "keys": "Shift+클릭으로 추가 · Esc로 완료",
+        "selected": "{n}개 선택",
+        "region": "영역"
+      },
+      "download": {
+        "label": "다운로드",
+        "untitled": "다운로드",
+        "asking": "저장할 위치를 선택하세요…",
+        "percent": "{n}%",
+        "saved": "저장됨",
+        "failed": "다운로드할 수 없습니다",
+        "failed_why": "다운로드할 수 없습니다: {why}",
+        "show": "{platform, select, linux {파일 관리자} windows {파일 탐색기} other {Finder}}에서 보기",
+        "dismiss": "{name} 닫기",
+        "saving": "저장 중…"
+      },
+      "dismiss_error": "닫기"
+    },
+    "browser_api": {
+      "empty": "웹사이트 또는 localhost 주소를 입력하세요.",
+      "invalid_characters": "주소에 사용할 수 없는 문자가 있습니다.",
+      "local_file": "브라우저에서 로컬 파일을 열 수 없습니다. 파일 패널이나 대화의 파일 링크에서 여세요.",
+      "invalid": "올바른 웹사이트 또는 localhost 주소를 입력하세요.",
+      "scheme": "http와 https 주소만 지원합니다.",
+      "credentials": "사용자 이름이나 비밀번호가 포함되지 않은 주소를 입력하세요."
+    },
+    "home": {
+      "label": "세션 홈",
+      "open": "열기",
+      "unknown_device": "알 수 없는 기기",
+      "away": "자리 비움 · 현재 연결할 수 없습니다",
+      "no_project": "프로젝트 없음",
+      "actions": "작업",
+      "actions_loading": "작업 불러오는 중…",
+      "retry": "다시 시도",
+      "add_action": "작업 추가",
+      "setup_suffix": "{name} (초기 설정)",
+      "edit_action": "작업 편집",
+      "edit_named": "{name} 편집",
+      "run_named": "{name} 실행",
+      "import": "가져오기",
+      "import_named": "{name} 가져오기",
+      "side_chats": "사이드 채팅",
+      "subagents": "하위 에이전트",
+      "open_side": "사이드 채팅 ‘{title}’ 열기",
+      "open_subagent": "하위 에이전트 ‘{title}’ 열기",
+      "working_first": "작업 중인 항목 먼저",
+      "mark_all_read": "완료된 항목 모두 읽음으로 표시",
+      "new_side_in": "{name}에서 새 사이드 채팅",
+      "new_side_on": "{name}에서 새 사이드 채팅",
+      "editor": {
+        "add_title": "작업 추가",
+        "edit_title": "작업 편집",
+        "name": "이름",
+        "command": "명령",
+        "icon": "아이콘",
+        "setup": "워크트리를 만들 때 자동 실행",
+        "save": "작업 저장",
+        "saving": "저장 중…",
+        "delete": "작업 삭제",
+        "delete_title": "작업을 삭제할까요?",
+        "delete_body": "‘{name}’ 작업을 영구 삭제합니다.",
+        "delete_confirm": "삭제",
+        "err_name": "작업 이름을 입력하세요",
+        "err_name_long": "작업 이름은 80자를 넘을 수 없습니다",
+        "err_command": "실행할 명령을 입력하세요",
+        "err_command_long": "작업 명령은 16,384바이트를 넘을 수 없습니다",
+        "icon_play": "실행",
+        "icon_test": "테스트",
+        "icon_lint": "린트",
+        "icon_configure": "설정",
+        "icon_build": "빌드",
+        "icon_debug": "디버그"
+      },
+      "ports": "포트",
+      "port_open_external": "기본 브라우저에서 열기",
+      "port_copy": "URL 복사",
+      "port_copied": "URL을 복사했습니다",
+      "port_closed": "닫힘",
+      "previews_unavailable": "지금은 로컬 미리보기를 사용할 수 없습니다"
+    }
+  },
+  "files": {
+    "name_fallback": "파일",
+    "delete": {
+      "title": "영구 삭제할까요?",
+      "one": "‘{name}’ 항목을 휴지통을 거치지 않고 디스크에서 삭제합니다. 되돌릴 수 없습니다.",
+      "many": "항목 {n}개를 휴지통을 거치지 않고 디스크에서 삭제합니다. 되돌릴 수 없습니다."
+    },
+    "comment": {
+      "placeholder": "댓글 쓰기",
+      "submit": "댓글",
+      "you": "나"
+    },
+    "unreachable": {
+      "title": "파일에 접근할 수 없습니다",
+      "body": "세션이 실행 중인 기기가 응답하지 않습니다."
+    },
+    "unreadable": {
+      "title": "파일을 읽을 수 없습니다",
+      "body": "폴더의 파일 목록을 가져올 수 없습니다."
+    },
+    "none": {
+      "title": "파일 없음",
+      "body": "파일을 보려면 프로젝트에서 세션을 여세요."
+    },
+    "broken": {
+      "title": "파일을 불러오지 못했습니다",
+      "body": "파일을 수정한 후 다시 저장하면 이전 상태로 돌아옵니다."
+    },
+    "workspace": {
+      "offline": "지금은 이 세션의 기기에 연결할 수 없습니다.",
+      "unreadable_text": "Zeron이 읽을 수 있는 텍스트가 아닙니다.",
+      "not_remade": "‘{name}’ 파일을 다시 만들 수 없습니다",
+      "not_saved": "‘{name}’ 파일을 저장할 수 없습니다",
+      "not_read_yet": "아직 디스크에서 읽지 않았습니다.",
+      "cant_save_here": "여기에는 ‘{name}’ 파일을 저장할 수 없습니다",
+      "read_only": "이 파일은 보기만 가능하며 쓸 수 없습니다.",
+      "not_moved": "‘{name}’ 항목을 이동할 수 없습니다",
+      "changed": "작업 전에 항목이 변경되었습니다. 다시 시도하세요.",
+      "cant_rename": "여기서는 파일 이름을 변경할 수 없습니다",
+      "cant_move": "여기서는 파일을 이동할 수 없습니다",
+      "not_made": "‘{name}’ 항목을 만들 수 없습니다",
+      "cant_delete": "여기서는 파일을 삭제할 수 없습니다",
+      "not_deleted": "‘{name}’ 항목을 삭제할 수 없습니다",
+      "not_revealed": "{platform, select, linux {파일 관리자} windows {파일 탐색기} other {Finder}}에 ‘{name}’ 항목을 표시할 수 없습니다",
+      "not_opened": "‘{name}’ 항목을 열 수 없습니다"
+    }
+  },
+  "engine": {
+    "update": {
+      "restart": "다시 시작하여 업데이트",
+      "out_of_date": "Zeron 엔진 업데이트가 필요합니다",
+      "restart_tip": "Zeron이 백그라운드에서 업데이트되었습니다. 엔진을 다시 시작하면 진행 중인 작업이 종료됩니다.",
+      "theirs_tip": "엔진이 이 앱 밖에서 시작되었습니다. 업데이트하려면 실행한 곳에서 다시 시작하세요.",
+      "short": "엔진 업데이트 필요",
+      "old": "더 최신 버전의 엔진이 필요합니다",
+      "old_tip": "현재 엔진은 이 Zeron 버전에 필요한 버전보다 오래되었습니다. ‘정보 및 업데이트’에서 안정 버전으로 돌아가세요.",
+      "short_old": "새 엔진 필요"
+    },
+    "quit": {
+      "working": "{n, plural, other {아직 대화 #개에서 작업하고 있습니다.}}",
+      "detail": "작업이 끝날 때까지 백그라운드에서 실행할까요, 아니면 지금 중지할까요?",
+      "keep": "계속 실행",
+      "stop": "지금 중지"
+    }
+  },
+  "account": {
+    "api": {
+      "says": {
+        "offline": "지금은 Zeron에 연결할 수 없습니다.",
+        "signed_out": "로그아웃되었습니다.",
+        "taken": "이미 사용 중인 사용자 이름입니다.",
+        "reserved": "예약된 사용자 이름입니다.",
+        "invalid": "유효한 사용자 이름을 입력하세요.",
+        "already_claimed": "이미 사용자 이름이 있습니다.",
+        "not_ready": "계정을 설정하는 중입니다. 잠시 후 다시 시도하세요.",
+        "rate_limited": "시도 횟수가 너무 많습니다. 1분 후 다시 시도하세요.",
+        "refused": "해당 조직에 접근할 수 없습니다.",
+        "failed": "문제가 발생했습니다."
+      }
+    },
+    "auth": {
+      "says": {
+        "cancelled": "로그인이 취소되었습니다.",
+        "denied": "브라우저에서 로그인을 거부했습니다. 준비되면 다시 시도하세요.",
+        "timed_out": "브라우저에서 로그인이 완료되지 않았습니다. 다시 시도하세요.",
+        "offline": "Zeron에 연결할 수 없습니다. 연결을 확인하고 다시 시도하세요.",
+        "expired": "로그아웃되었습니다. 계속하려면 다시 로그인하세요.",
+        "failed": "로그인이 완료되지 않았습니다. 다시 시도하세요."
+      }
+    },
+    "cloud": {
+      "reach_not_changed": "이 Cloud 대화의 접근 범위를 변경할 수 없습니다."
+    }
+  },
+  "plugins": {
+    "words": {
+      "place": {
+        "window": "창",
+        "sidebar": "사이드바",
+        "sidebar_row": "사이드바의 행",
+        "title_bar": "제목 표시줄",
+        "rail": "사이드바 도구 모음",
+        "settings": "설정",
+        "new_chat": "새 대화",
+        "new_chat_background": "새 대화 배경",
+        "chat": "대화",
+        "chat_header": "대화 머리글",
+        "message": "메시지",
+        "message_box": "메시지 입력창",
+        "files_pane": "파일 패널",
+        "file_row": "파일 행",
+        "file_tab": "파일 탭",
+        "open_file": "열린 파일",
+        "side_panel": "사이드 패널",
+        "chats": "대화",
+        "main_window": "기본 창",
+        "page_area": "페이지 영역",
+        "chat_page": "대화 페이지",
+        "new_chat_page": "새 대화 페이지",
+        "zeron": "Zeron의 일부",
+        "zeron_parts": "Zeron의 여러 부분"
+      },
+      "list": "{rest} 및 {last}",
+      "list_sep": ", ",
+      "none_listed": "등록된 항목 없음",
+      "programs": "프로그램",
+      "permission": {
+        "ui_add": {
+          "title": "Zeron 인터페이스에 항목 추가"
+        },
+        "ui_change": {
+          "title": "표시 방식 변경: {places}",
+          "detail": "기존 항목을 숨기거나 순서나 이름을 바꾸거나 다시 그릴 수 있습니다."
+        },
+        "ui_replace": {
+          "title": "자체 화면으로 교체: {places}",
+          "detail": "플러그인 코드가 Zeron의 일부로 실행되어 사용자가 할 수 있는 모든 작업을 수행할 수 있습니다."
+        },
+        "profile_read": {
+          "title": "이름, 사용자 이름 및 사진 보기"
+        },
+        "sessions_read": {
+          "title": "세션 제목 및 상태 보기"
+        },
+        "messages_read": {
+          "title": "열린 대화의 메시지 읽기"
+        },
+        "account_email": {
+          "title": "이메일 주소 보기"
+        },
+        "files_read": {
+          "title": "프로젝트의 파일 이름 및 경로 보기"
+        },
+        "panel_tabs": {
+          "title": "대화 패널에서 탭 열기"
+        },
+        "pages_add": {
+          "title": "사이드바에 페이지 추가"
+        },
+        "github": {
+          "title": "GitHub의 내 풀 리퀘스트 보기",
+          "detail": "로그인된 GitHub CLI(gh)를 사용하며 플러그인에 로그인 정보는 노출되지 않습니다."
+        },
+        "github_write": {
+          "title": "내 이름으로 풀 리퀘스트에 댓글 작성"
+        },
+        "notifications": {
+          "title": "알림 보내기",
+          "detail": "다른 알림과 마찬가지로 설정 → 알림에서 조정할 수 있습니다."
+        },
+        "usage_read": {
+          "title": "에이전트 요금제 사용량 보기",
+          "detail": "각 계정의 사용량, 요금제, 한도 초기화 시점을 볼 수 있습니다. 계정의 신원 정보는 포함되지 않습니다."
+        },
+        "accounts_read": {
+          "title": "에이전트에 저장된 계정 보기",
+          "detail": "사용 중인 계정과 각 계정의 이메일 및 이름을 볼 수 있습니다. 비밀번호나 로그인 인증 정보는 볼 수 없습니다."
+        },
+        "accounts_switch": {
+          "title": "에이전트가 사용하는 계정 전환",
+          "detail": "저장된 다른 계정을 활성화할 수 있습니다. 로그인하거나 계정을 제거할 수는 없습니다."
+        },
+        "accounts_pin": {
+          "title": "저장된 다른 계정으로 대화 실행",
+          "detail": "활성 계정 외의 저장된 계정에서 대화를 실행하고 새 대화의 시작 계정을 지정할 수 있습니다. 활성 계정은 유지되며 로그인하거나 계정을 제거할 수는 없습니다."
+        },
+        "models_read": {
+          "title": "에이전트의 모델 보기",
+          "detail": "각 에이전트가 제공하는 모델, 추론 강도 및 옵션과 대화에서 사용하는 설정을 볼 수 있습니다."
+        },
+        "models_set": {
+          "title": "대화에서 사용하는 모델 변경",
+          "detail": "다음 턴의 모델, 추론 강도 및 옵션과 새 대화의 초기 설정을 변경할 수 있습니다."
+        },
+        "messages_send": {
+          "title": "내 이름으로 에이전트에 메시지 보내기",
+          "detail": "사용자가 직접 입력한 것처럼 어느 대화에나 메시지를 보내고 새 대화를 시작하거나 질문에 답할 수 있습니다. 에이전트는 해당 지시에 따라 작업합니다."
+        },
+        "links_open": {
+          "title": "링크 열기",
+          "detail": "설정 → 링크에서 지정한 위치에서 엽니다."
+        },
+        "navigate": {
+          "title": "대화 및 페이지 열기"
+        },
+        "compose": {
+          "title": "메시지 입력창에 텍스트 넣기",
+          "detail": "작성한 내용에 추가하거나 내용을 교체할 수 있습니다. 전송은 사용자가 합니다."
+        },
+        "draft": {
+          "title": "메시지 입력창에서 작성 중인 내용 읽기 및 임시 보관",
+          "detail": "어느 대화에서나 전송 전의 내용을 보고 초안을 잠시 치웠다가 복원할 수 있습니다. 초안을 전송할 수는 없습니다."
+        },
+        "network": {
+          "title": "인터넷 연결",
+          "title_any": "인터넷의 모든 사이트에 연결",
+          "title_hosts": "다음 위치에 연결",
+          "detail_named": "지정한 호스트는 이 컴퓨터나 로컬 네트워크에 있을 수 있습니다."
+        },
+        "clipboard": {
+          "title": "클립보드 읽기 및 변경"
+        },
+        "files": {
+          "title": "선택한 파일 열기 및 저장"
+        },
+        "web": {
+          "title": "웹페이지 표시"
+        },
+        "windows": {
+          "title": "별도 창 열기"
+        },
+        "scene3d": {
+          "title": "3D 장면 그리기"
+        },
+        "tools": {
+          "title": "에이전트에 도구 제공"
+        },
+        "devices": {
+          "title": "내 기기 간 데이터 전송"
+        },
+        "commands": {
+          "title": "이 컴퓨터에서 내 권한으로 {list} 실행",
+          "title_on": "{device}에서 내 권한으로 {list} 실행",
+          "detail": "사용자의 로그인 정보를 이용해 {list}에서 가능한 모든 작업을 수행할 수 있습니다.",
+          "detail_anything": "사용자의 로그인 정보로 사용자에게 허용된 모든 작업을 수행할 수 있습니다.",
+          "detail_each": "사용자의 권한과 로그인 정보로 실행합니다."
+        },
+        "native": {
+          "title": "에이전트용 자체 프로그램을 이 컴퓨터에서 실행",
+          "title_on": "에이전트용 자체 프로그램을 {device}에서 실행",
+          "detail": "사용자에게 허용된 모든 작업을 수행할 수 있습니다."
+        },
+        "service": {
+          "title": "이 기기에서 백그라운드로 실행",
+          "title_on": "{device}에서 백그라운드로 실행",
+          "detail": "모든 기기에서 플러그인 창과 에이전트가 서비스를 사용할 수 있습니다. 별도로 허용한 작업만 수행합니다."
+        }
+      },
+      "author": {
+        "zeron": "Zeron 제작",
+        "you": "내가 제작",
+        "verified": "@{username} 제작",
+        "unknown": "알 수 없는 제작자"
+      },
+      "about": {
+        "failed": "작동 중지: {reason}",
+        "broken": "불러올 수 없습니다.",
+        "tampered": "허용한 뒤 변경되었습니다.",
+        "asks_more": "이전에 허용한 범위보다 많은 권한을 요청합니다.",
+        "waiting": "사용자의 허용을 기다리고 있습니다.",
+        "no_description": "설명이 없습니다."
+      },
+      "grants": "허용된 작업: {list}.",
+      "update": {
+        "refused": "{version} 버전을 설치하지 않았습니다. 이유: {reason}.",
+        "refused_unversioned": "새 버전을 설치하지 않았습니다. 이유: {reason}.",
+        "available": "새 버전 {version}을 사용할 수 있습니다.",
+        "available_unversioned": "업데이트를 사용할 수 있습니다.",
+        "added": "추가 요청 권한: {list}. 적용 전에 허용 여부를 묻습니다.",
+        "removed": "더 이상 요청하지 않는 권한: {list}."
+      },
+      "unverified": "확인되지 않음",
+      "from": "출처: {where}",
+      "from_file": "파일에서 가져옴",
+      "more": "외 {n}개",
+      "diff": {
+        "commands": "내 권한으로 추가 프로그램 실행",
+        "mcp": "에이전트와 함께 다른 프로그램 실행",
+        "mcp_gone": "에이전트와 함께 실행하던 프로그램 중지",
+        "tools_added": "에이전트용 새 도구",
+        "tools_changed": "에이전트에게 전달하는 설명이 바뀐 도구",
+        "service": "다른 백그라운드 서비스 실행",
+        "entry": "다른 파일에서 시작",
+        "network": "추가 위치에 연결",
+        "settings": "설정이 변경되었습니다",
+        "ui_replace": "자체 화면으로 교체: {places}"
+      },
+      "can_anything": "{name}: 사용자가 할 수 있는 모든 작업 수행 가능",
+      "full_control": "{name} 실행 권한으로 컴퓨터 전체를 제어할 수 있습니다.",
+      "any_site": "인터넷의 모든 사이트",
+      "near_host": "{host}: 이 컴퓨터 또는 로컬 네트워크",
+      "details": {
+        "changes": "변경하는 Zeron 영역",
+        "replaces": "교체하는 화면",
+        "changes_since": "허용한 뒤 추가된 변경 사항"
+      }
+    },
+    "page": {
+      "title": "플러그인",
+      "description": "각 컴퓨터의 플러그인이 Zeron에 추가하는 기능과 에이전트에 제공하는 도구입니다.",
+      "search": "플러그인 검색",
+      "tabs": "플러그인",
+      "installed": "설치됨",
+      "yours": "내 플러그인",
+      "package_filter": "Zeron 플러그인",
+      "install_title": "플러그인 설치",
+      "installed_toast": "{name} 설치 완료",
+      "installed_toast_version": "{name} {version} 설치 완료",
+      "updated_toast": "{name} 업데이트 완료",
+      "updated_toast_version": "{name} {version} 업데이트 완료",
+      "couldnt_install": "플러그인을 설치할 수 없습니다",
+      "couldnt_update": "{name} 업데이트 실패",
+      "settings_of": "{name} 설정",
+      "review": "검토",
+      "show_folder": "폴더 보기",
+      "builtin": "{name}은 Zeron의 기본 구성 요소입니다",
+      "remove_named": "{name} 제거",
+      "update": "업데이트",
+      "updating": "업데이트 중…",
+      "none_yours": "아직 직접 만든 항목이 없습니다",
+      "none": "아직 플러그인이 없습니다",
+      "none_body": "에이전트에게 만들어 달라고 요청하세요.",
+      "show_plugins_folder": "플러그인 폴더 보기",
+      "remove_title": "플러그인을 제거할까요?",
+      "remove_body": "Zeron 전체에서 즉시 중지됩니다. 나중에 복원할 수 있도록 플러그인 폴더의 제거된 항목으로 옮깁니다.",
+      "new_title": "새 플러그인",
+      "new_body": "본인 이름으로 서명한 폴더를 만듭니다. 에이전트에게 구현을 요청하거나 init.luau를 직접 편집하세요.",
+      "make_it": "만들기",
+      "name": "이름",
+      "name_placeholder": "내 플러그인",
+      "install_dialog_title": "플러그인 설치",
+      "install_dialog_body": ".zeron-plugin 파일, GitHub 릴리스 또는 저장소의 링크를 붙여넣거나 파일을 선택하세요. Zeron이 서명자를 확인하고 사용자가 요청 권한을 허용하면 실행합니다.",
+      "install": "설치",
+      "link": "링크",
+      "choose_file": "파일 선택",
+      "offline_title": "지금은 플러그인을 사용할 수 없습니다",
+      "offline_body": "Zeron이 다시 실행되면 허용한 플러그인이 돌아옵니다.",
+      "cant_reach": "지금은 {device}에 연결할 수 없습니다. 기기가 온라인이 되면 다시 시도하세요.",
+      "couldnt_switch": "{name}의 사용 여부를 변경할 수 없습니다",
+      "couldnt_remove": "플러그인을 제거할 수 없습니다",
+      "none_body_device": "링크로 설치하거나 해당 컴퓨터에서 추가하세요.",
+      "install_link": "링크로 설치",
+      "install_more": "설치",
+      "device_offline_title": "{device} 오프라인",
+      "device_offline_body": "기기가 온라인이 되고 Zeron이 실행되면 플러그인을 표시합니다.",
+      "try_again": "다시 시도",
+      "remove_body_device": "{device}의 Zeron 전체에서 즉시 중지됩니다. 나중에 복원할 수 있도록 해당 컴퓨터의 플러그인 폴더에서 제거된 항목으로 옮깁니다.",
+      "install_dialog_title_device": "{device}에 플러그인 설치",
+      "install_dialog_body_device": ".zeron-plugin 파일, GitHub 릴리스 또는 저장소의 링크를 붙여넣거나 이 컴퓨터의 파일을 선택하세요. Zeron이 서명자를 확인하고 사용자가 요청 권한을 허용하면 해당 기기에서 실행합니다.",
+      "setup_title": "계정 설정 마치기",
+      "setup_body": "작업할 위치를 선택하면 플러그인을 불러옵니다."
+    },
+    "consent": {
+      "made_by_you": "내가 제작",
+      "made_by": "@{username} 제작",
+      "unknown_author": "알 수 없는 제작자",
+      "tampered_why": "허용 후 변경되어 실행하지 않습니다. 제거하거나 원래 출처에서 다시 설치하세요.",
+      "unknown_why": "제작자를 확인할 수 없습니다. 출처를 신뢰할 때만 허용하세요.",
+      "nothing": "허용할 권한 없음",
+      "asks_nothing": "자체 공간에서 실행하는 것 외에 추가 권한을 요청하지 않습니다.",
+      "allow_title": "{name} 실행을 허용할까요?",
+      "tampered": "허용 후 변경됨",
+      "asks_again": "추가로 요청하는 권한",
+      "asks": "요청하는 권한",
+      "mine": "내가 만든 플러그인…",
+      "not_now": "나중에",
+      "allow": "허용",
+      "on_device": "기기: {device}",
+      "unverified_why": "Zeron이 제작자를 확인할 수 없습니다. 출처를 신뢰할 때만 허용하세요.",
+      "unverified_why_from": "Zeron이 제작자를 확인할 수 없습니다. 출처({where})를 신뢰할 때만 허용하세요.",
+      "made_on_your_device": "내 기기에서 제작",
+      "grew": "허용한 뒤 추가된 항목",
+      "allow_there": "{device}에서만 허용됩니다. 다른 컴퓨터에서는 별도로 허용해야 합니다.",
+      "allow_on": "{device}에서 허용",
+      "mine_confirm": "{name}에 본인 이름으로 서명할까요? 직접 작성한 경우에만 서명하세요. 이후 이 컴퓨터의 Zeron은 이를 직접 만든 플러그인으로 취급합니다.",
+      "mine_cancel": "취소",
+      "mine_sign": "내 이름으로 서명",
+      "details": "세부 정보",
+      "details_hide": "세부 정보 숨기기",
+      "remove": "제거",
+      "reinstall": "다시 설치",
+      "tampered_why_no_source": "허용 후 변경되어 실행하지 않습니다. 제거한 뒤 계속 사용하려면 다시 설치하세요."
+    },
+    "permissions": {
+      "screen_recording": {
+        "title": "화면 기록",
+        "description": "{name}에서 맨 앞의 창을 캡처할 수 있습니다. macOS가 Zeron을 한 번 다시 열도록 요청할 수 있습니다.",
+        "grant": "화면 기록 허용"
+      },
+      "accessibility": {
+        "title": "손쉬운 사용",
+        "description": "{name}에서 다른 앱 창의 텍스트를 읽을 수 있습니다.",
+        "grant": "손쉬운 사용 허용"
+      },
+      "note": "macOS는 Zeron을 실행한 앱에 권한을 요청합니다. 직접 열었다면 Zeron에, 터미널이나 편집기에서 실행했다면 해당 앱에 권한을 부여하세요. 시스템 설정 → 개인정보 보호 및 보안에서 허용한 후 해당 앱을 종료하고 다시 여세요."
+    },
+    "settings": {
+      "granted": "허용됨",
+      "required": "필수",
+      "open_system_settings": "시스템 설정 열기",
+      "check_named": "{name} 다시 확인",
+      "check_again": "다시 확인",
+      "a_number": "숫자",
+      "at_least": "최소 {n}",
+      "at_most": "최대 {n}",
+      "none": "없음",
+      "choose_named": "{name} 선택",
+      "folder_title": "{plugin}: {setting}",
+      "couldnt_choose_folder": "해당 폴더를 선택할 수 없습니다",
+      "choose": "선택",
+      "description": "{name} 플러그인의 설정입니다. 변경하면 즉시 반영됩니다.",
+      "terms": "플러그인 plugin",
+      "permission_terms": "권한 개인정보 손쉬운 사용 접근성 화면 기록 화면 캡처 permission privacy macos allow Screen Recording Accessibility",
+      "wallpaper": {
+        "label": "배경 화면으로 사용",
+        "on": "새 대화에 모양 설정의 배경 화면 대신 {name}에서 그린 화면을 표시합니다.",
+        "off": "새 대화에 {name}에서 그린 화면을 표시합니다. 끄면 모양 설정의 배경 화면으로 돌아갑니다.",
+        "instead_of": "현재 배경 화면은 {other}입니다. 켜면 {name}을 사용합니다.",
+        "terms": "배경 화면 배경화면 새 대화 효과 wallpaper background new chat effect Use as wallpaper"
+      }
+    },
+    "init": {
+      "waiting": "{name} 실행에 사용자 허용이 필요합니다",
+      "review": "검토",
+      "template_waiting_body": "다른 사람이 만든 템플릿입니다.",
+      "failed": "{name} 작동 중지",
+      "failed_body": "업데이트하거나 수정할 때까지 Zeron은 이 플러그인 없이 작동합니다.",
+      "show_folder": "폴더 보기",
+      "template_failed": "템플릿의 {name}에 오류가 있습니다",
+      "template_failed_body": "수정하고 저장할 때까지 해당 영역에 기본 인터페이스를 표시합니다.",
+      "template_broken": "{name} 실행 불가",
+      "template_broken_body": "템플릿을 수정하고 저장할 때까지 기본 인터페이스를 표시합니다."
+    },
+    "failure": {
+      "not_a_package": "Zeron 플러그인 파일이 아닙니다.",
+      "unsigned": "서명이 없어 제작자를 확인할 수 없습니다.",
+      "tampered": "서명 후 파일이 변경되었습니다. 제작자에게서 다시 받으세요.",
+      "bad_signature": "서명을 검증할 수 없습니다. 제작자에게서 다시 받으세요.",
+      "too_big": "플러그인 크기 제한을 초과했습니다.",
+      "bad_file": "Zeron이 작성할 수 없는 파일이 포함되어 있습니다.",
+      "git_missing": "저장소에서 설치하려면 git이 필요합니다. git을 설치한 뒤 다시 시도하거나 .zeron-plugin 파일 또는 GitHub 릴리스에서 설치하세요.",
+      "git_timeout": "저장소 응답 시간이 초과되었습니다. 잠시 후 다시 시도하세요.",
+      "repo_unreadable": "저장소를 읽을 수 없습니다. 공개 저장소인지, 브랜치가 올바른지 확인하세요.",
+      "ref_not_found": "해당 브랜치나 태그를 찾을 수 없습니다.",
+      "no_manifest": "zeron-plugin.json 파일이 없습니다.",
+      "rate_limited": "현재 GitHub가 이 기기의 요청을 제한하고 있습니다. 나중에 다시 시도하거나 GitHub CLI에서 gh auth login으로 로그인해 사용자 계정으로 요청하세요.",
+      "github_unreachable": "GitHub에 연결할 수 없습니다. 연결을 확인하고 다시 시도하세요.",
+      "release_not_found": "릴리스를 찾을 수 없습니다.",
+      "no_package": "릴리스에 Zeron이 설치할 수 있는 파일이 없습니다.",
+      "download_failed": "다운로드할 수 없습니다. 연결을 확인하고 다시 시도하세요.",
+      "not_a_link": "플러그인 패키지나 Git 저장소 링크가 아닙니다.",
+      "https_only": "플러그인 링크는 https를 사용해야 합니다.",
+      "other_signer": "이름이 같고 서명자가 다른 플러그인이 이미 설치되어 있습니다. 기존 플러그인을 먼저 제거하세요.",
+      "new_signer": "새 버전의 서명자가 달라 설치하지 않습니다.",
+      "installed_unsigned": "같은 이름의 서명되지 않은 플러그인이 이미 설치되어 있습니다. 기존 플러그인을 먼저 제거하세요.",
+      "not_newer": "설치된 버전보다 최신이 아니어서 교체하지 않습니다.",
+      "different_plugin": "새 버전이 다른 플러그인에 해당합니다.",
+      "up_to_date": "최신 버전입니다.",
+      "no_source": "원래 출처를 알 수 없어 그곳에서 다시 설치할 수 없습니다. 제거한 뒤 다시 설치하세요."
+    }
+  },
+  "templates": {
+    "page": {
+      "title": "템플릿",
+      "description": "Zeron의 인터페이스 전체를 구성하는 템플릿입니다. 템플릿에 없는 부분은 기본 인터페이스를 사용합니다.",
+      "search": "템플릿 검색",
+      "tabs": "템플릿",
+      "installed": "설치됨",
+      "yours": "내 템플릿",
+      "author": {
+        "zeron": "Zeron 제작",
+        "you": "내가 제작",
+        "verified": "@{username} 제작",
+        "unknown": "제작자 미상",
+        "named": "제작: {name}"
+      },
+      "about": {
+        "broken": "실행할 수 없어 기본 인터페이스를 표시합니다: {error}",
+        "errors": "일부 영역에 기본 인터페이스를 표시합니다: {error}",
+        "out_of_date": "Zeron {version}용입니다. 이후 Zeron이 업데이트되었습니다.",
+        "out_of_date_unversioned": "이전 Zeron 버전용입니다. 이후 Zeron이 업데이트되었습니다.",
+        "no_description": "설명이 없습니다."
+      },
+      "package_filter": "Zeron 템플릿",
+      "export_title": "템플릿 내보내기",
+      "couldnt_export": "{name} 내보내기 실패",
+      "exported": "{name} 내보내기 완료",
+      "exported_body": "본인 이름으로 서명했습니다. 설치하는 사람에게 제작자로 표시됩니다.",
+      "import_title": "템플릿 가져오기",
+      "couldnt_import": "템플릿을 가져올 수 없습니다",
+      "installed_toast": "{name} 설치 완료",
+      "waiting": "{name} 확인 대기 중",
+      "waiting_body": "다른 사람이 만든 템플릿입니다. 설치 전에 서명자를 확인하세요.",
+      "review": "검토",
+      "more_for": "{name} 추가 옵션",
+      "show_folder": "폴더 보기",
+      "duplicate": "복제",
+      "couldnt_duplicate": "{name} 복제 실패",
+      "export": "내보내기…",
+      "use": "사용",
+      "couldnt_use": "{name} 사용 실패",
+      "in_use": "사용 중",
+      "none_yours": "아직 직접 만든 항목이 없습니다",
+      "none_body": "에이전트에게 제작을 요청하거나 기본 템플릿을 복제해 시작하세요.",
+      "show_templates_folder": "템플릿 폴더 보기",
+      "delete_title": "템플릿을 삭제할까요?",
+      "delete_body": "복원할 수 있도록 템플릿 폴더에 따로 보관합니다. 사용 중인 템플릿이면 기본 인터페이스로 전환합니다.",
+      "couldnt_delete": "템플릿을 삭제할 수 없습니다",
+      "new_title": "새 템플릿",
+      "new_body": "수정할 수 있는 기본 인터페이스 복사본입니다. 에이전트에게 변경을 요청하거나 직접 파일을 편집하세요.",
+      "make_it": "만들기",
+      "couldnt_make": "템플릿을 만들 수 없습니다",
+      "name": "이름",
+      "name_placeholder": "내 템플릿",
+      "install_more": "설치",
+      "install_title": "템플릿 설치",
+      "install_dialog_title": "템플릿 설치",
+      "install_dialog_body": ".zeron-template 파일, GitHub 릴리스 또는 저장소의 링크를 붙여넣거나 파일을 선택하세요. Zeron이 서명자를 확인하고 사용자가 허용하면 적용합니다.",
+      "link": "링크",
+      "install": "설치",
+      "choose_file": "파일 선택",
+      "couldnt_install": "템플릿을 설치할 수 없습니다",
+      "update": "업데이트",
+      "updating": "업데이트 중",
+      "updated_toast": "{name} 업데이트 완료",
+      "updated_toast_version": "{name} {version} 업데이트 완료",
+      "couldnt_update": "{name} 업데이트 실패"
+    },
+    "consent": {
+      "made_by_you": "내가 제작",
+      "made_by": "@{username} 제작",
+      "unknown_author": "알 수 없는 제작자",
+      "whom_verified": "@{username}",
+      "whom_you": "나 자신",
+      "whom_unknown": "이 템플릿을 보낸 사람",
+      "checking": "템플릿 확인 중…",
+      "nothing": "대기 중인 항목 없음",
+      "nothing_body": "이미 이 템플릿에 응답했습니다.",
+      "install_title": "{name} 설치를 진행할까요?",
+      "keep_title": "{name} 템플릿을 유지할까요?",
+      "keep_trust": "제작자를 신뢰할 때만 유지하세요",
+      "keep_body": "에이전트가 이 템플릿을 만들거나 수정하거나 이 템플릿으로 전환했거나, 변경 후 아직 유지하기를 선택하지 않았습니다. 유지하기 전까지는 미리보기이며, 유지하면 Zeron이 할 수 있는 모든 작업을 수행할 수 있습니다.",
+      "keep_files": "템플릿 자체 {n, plural, other {파일 #개}}의 현재 상태",
+      "keep_files_detail": "파일이 다시 변경되면 Zeron이 다시 확인합니다.",
+      "keep": "유지",
+      "trust": "신뢰할 수 있는 제작자인지 확인한 후 설치하세요: {whom}",
+      "trust_body": "템플릿은 Zeron의 일부로 실행되어 인터페이스를 교체합니다. 대화, 파일, 계정, 에이전트에 대해 Zeron과 동일한 권한을 가집니다.",
+      "unknown_body": "누구의 키로 서명했는지 확인할 수 없습니다. 출처를 신뢰할 때만 설치하세요.",
+      "signature": "서명 검증 완료",
+      "signature_detail": "키 {key}로 서명한 이후 변경된 내용이 없습니다.",
+      "files": "{n, plural, other {파일 #개}}",
+      "files_made_for": "{n, plural, other {파일 #개}} · Zeron {version}용",
+      "left_out": "{n, plural, other {파일 #개 제외}}",
+      "left_out_detail": "템플릿에서 교체할 수 없어 Zeron의 원본을 유지하는 파일: {files}",
+      "not_now": "나중에",
+      "install": "설치",
+      "unverified_body": "Zeron이 제작자를 확인할 수 없습니다. 출처를 신뢰할 때만 설치하세요.",
+      "unverified_body_from": "Zeron이 제작자를 확인할 수 없습니다. 출처({where})를 신뢰할 때만 설치하세요."
+    }
+  },
+  "themes": {
+    "page": {
+      "title": "테마",
+      "description": "Zeron의 색상을 설정합니다. 선택한 테마는 모든 템플릿에 적용됩니다.",
+      "search": "테마 검색",
+      "tabs": "테마",
+      "all": "전체",
+      "builtin": "내장",
+      "from_templates": "템플릿에서 가져옴",
+      "yours": "내 테마",
+      "import": "테마 가져오기",
+      "hint": "테마는 색상만 지정하므로 모든 템플릿에서 사용할 수 있으며 다른 작업을 수행할 수 없습니다.",
+      "about": {
+        "default": "기본 테마 · 라이트 및 다크",
+        "both": "라이트 및 다크",
+        "light": "라이트 전용",
+        "dark": "다크 전용"
+      },
+      "byline": {
+        "builtin": "내장",
+        "template": "{name} 제공",
+        "imported": "가져옴"
+      },
+      "needs_fixing": "테마에 수정이 필요한 부분이 있습니다.",
+      "in_use": "사용 중",
+      "for_light": "라이트",
+      "for_dark": "다크",
+      "use": "사용",
+      "couldnt_use": "테마를 사용할 수 없습니다",
+      "use_light": "라이트 모드에만 사용",
+      "use_dark": "다크 모드에만 사용",
+      "show_template": "템플릿에서 보기",
+      "more_for": "{name} 추가 옵션",
+      "rename": "이름 변경",
+      "remove": "제거",
+      "rename_title": "테마 이름 변경",
+      "couldnt_rename": "테마 이름을 변경할 수 없습니다",
+      "name": "이름",
+      "remove_title": "테마를 제거할까요?",
+      "remove_body": "내 테마에서 제거합니다. 사용 중인 곳에서는 기본 테마로 돌아갑니다.",
+      "none_yours": "아직 직접 만든 항목이 없습니다",
+      "none_yours_body": "VS Code 색상 테마의 .json 파일이나 확장 폴더를 가져오세요. 이 페이지에 끌어다 놓아도 됩니다.",
+      "none_templates": "테마를 제공하는 템플릿이 없습니다",
+      "none_templates_body": "템플릿에 자체 색상이 있으면 여기에 표시되며 다른 템플릿에도 적용할 수 있습니다.",
+      "choose_source": "테마 선택",
+      "vscode_theme": "VS Code 테마",
+      "drop": "놓아서 가져오기",
+      "import_failed": "테마를 가져올 수 없습니다",
+      "skipped": "가져오지 못한 테마: {names}",
+      "imported_toast": "{count, plural, =1 {테마를 가져왔습니다} other {테마 #개를 가져왔습니다}}",
+      "imported_body": "내 테마에 추가했습니다."
+    }
+  }
+}

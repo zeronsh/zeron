@@ -1616,6 +1616,8 @@ fn github_s_page_is_titled_in_the_language_shown() {
     app.host.set_state("settings_language", json_value(&json!("zh-Hans"))).unwrap();
     app.frames(10);
     assert_eq!(titles(&heard).last().map(String::as_str), Some("拉取请求"), "{:?}", titles(&heard));
+    choose_language(&mut app, "ko");
+    assert_eq!(titles(&heard).last().map(String::as_str), Some("풀 리퀘스트"), "{:?}", titles(&heard));
     app.host.set_state("settings_language", json_value(&json!("en"))).unwrap();
     app.frames(10);
     assert_eq!(titles(&heard).last().map(String::as_str), Some("Pull requests"), "{:?}", titles(&heard));
@@ -2607,6 +2609,16 @@ fn git_stages_and_discards_after_asking() {
     assert!(app.wait_until(|_| !asked_service(&heard, "discard").is_empty()));
     assert_eq!(asked_service(&heard, "discard")[0]["args"]["paths"], json!(["src/graph.rs"]));
     assert_eq!(app.error(), None);
+}
+
+#[test]
+fn git_scope_label_follows_the_language_in_an_open_tab() {
+    let (mut app, _, _) = git_tab(git_world(), None);
+    let locale = app.host.shared("zeron.locale", zgx_script::Value::from("en"));
+    for (tag, label) in [("en", "Working tree"), ("ko", "작업 트리"), ("en", "Working tree")] {
+        locale.set(zgx_script::Value::from(tag));
+        assert!(app.wait_until(|app| app.texts().iter().any(|t| t == label)), "{}", app.tree());
+    }
 }
 
 #[test]

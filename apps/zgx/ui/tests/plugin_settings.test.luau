@@ -369,3 +369,16 @@ test("a plugin's page says Unverified at its top right when Zeron can't vouch fo
 	app:frames(20)
 	expect(app:has(`{PAGE} >> "Unverified"`)).to_be(true)
 end)
+
+test("Korean plugin settings search also finds the English manifest label", function()
+	local app = open()
+	app:command("scenes_on")
+	app:frames(20)
+	app:set_state("settings_language", "ko")
+	app:frames(20)
+	for _, query in { "Parallax", "시차 효과" } do
+		app:set_state("settings_search_query", query)
+		app:frames(10)
+		expect(app:has('role:option "시차 효과"')).to_be(true)
+	end
+end)
