@@ -86,7 +86,14 @@ function M.queue_edits(e: Edits): { [string]: any }
 				end)
 				e.focus()
 			end, function(err: any)
-				e.say("warning", if err and err.message == "locked" then "chat.composer.edit_locked" else "chat.composer.edit_unavailable")
+				local why = err and err.message
+				e.say(
+					"warning",
+					if why == "locked"
+						then "chat.composer.edit_locked"
+						elseif why == "gone" then "chat.composer.edit_gone"
+						else "chat.composer.edit_unavailable"
+				)
 			end)
 		end,
 		on_queue_save = function()

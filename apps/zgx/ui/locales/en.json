@@ -3235,6 +3235,7 @@
       "attach_files": "Attach files",
       "edit_locked": "That message is being edited on another device",
       "edit_unavailable": "That message can't be edited now",
+      "edit_gone": "That message already left the queue",
       "couldnt_stop_task": "Couldn't stop that process",
       "commands_or_skills": "commands or skills",
       "drop_to_mention": "Drop to mention",

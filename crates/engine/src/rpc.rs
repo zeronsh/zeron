@@ -1695,6 +1695,42 @@ impl EngineRpc {
         self.forward(target, methods::APPLY_UPDATE, params).await
     }
 
+    /// A message queued here for a chat another device hosts sits in this device's copy of
+    /// the chat until sync carries it to the host, but it is already on screen. Editing it
+    /// in that window asks the host about a row it hasn't seen yet, so while the row is
+    /// still one this device queued, wait for it to arrive instead of answering `missing`.
+    async fn forward_queue_edit(
+        &self,
+        target: &str,
+        params: serde_json::Value,
+    ) -> Result<RpcReply, RpcError> {
+        let chat = params["chatId"].as_str().unwrap_or_default().to_owned();
+        let row = params["id"].as_str().unwrap_or_default().to_owned();
+        let deadline = tokio::time::Instant::now() + QUEUED_ROW_ARRIVAL;
+        loop {
+            let reply = self
+                .forward(target, methods::BEGIN_QUEUED_MESSAGE_EDIT, params.clone())
+                .await?;
+            let missing = matches!(&reply, RpcReply::Value(v) if v["outcome"] == "missing");
+            if !missing
+                || !self.queued_here_only(&chat, &row)
+                || tokio::time::Instant::now() >= deadline
+            {
+                return Ok(reply);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    fn queued_here_only(&self, chat_id: &str, row: &str) -> bool {
+        let here = self.doc_host.device_id();
+        self.doc_host
+            .open(chat_id)
+            .ok()
+            .and_then(|handle| handle.doc().read_queue().ok())
+            .is_some_and(|queue| queue.iter().any(|q| q.id == row && q.issued_by == here))
+    }
+
     async fn forward(
         &self,
         target: &str,
@@ -2390,6 +2426,9 @@ fn forward_deadline(method: &str) -> std::time::Duration {
 }
 
 const LOGIN_TUNNEL_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// How long editing a just-queued message waits for it to reach the chat's host.
+const QUEUED_ROW_ARRIVAL: Duration = Duration::from_secs(8);
 
 fn warm_signed_out(
     snapshot: Option<&zeron_proto::AgentAccountsSnapshot>,
@@ -3252,6 +3291,9 @@ impl RpcService for EngineRpc {
             }
             if method == methods::APPLY_UPDATE {
                 return self.forward_apply_update(&target, params).await;
+            }
+            if method == methods::BEGIN_QUEUED_MESSAGE_EDIT {
+                return self.forward_queue_edit(&target, params).await;
             }
             if method == methods::RUN_COMMAND && params["background"] == true {
                 let started = self.forward(&target, method, params).await?;
