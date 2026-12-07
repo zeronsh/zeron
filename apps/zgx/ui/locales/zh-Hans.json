@@ -1027,7 +1027,8 @@
       "rename": "重命名",
       "rename_title": "重命名 API 密钥",
       "rename_hint": "留空则使用默认名称。",
-      "key_name_optional": "名称（可选）"
+      "key_name_optional": "名称（可选）",
+      "key_base_url": "Base URL（可选）"
     },
     "command_palette": {
       "scope": {
