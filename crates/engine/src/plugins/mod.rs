@@ -44,6 +44,7 @@ use status::{Author, State, Status};
 pub const PLUGINS_DIR: &str = "plugins";
 pub const TEMPLATES_DIR: &str = "templates";
 pub const REMOVED_DIR: &str = ".removed";
+const BUILTIN_PLUGINS_DIR: &str = "plugins-builtin";
 
 pub(crate) fn forget_storage(plugins_dir: &Path, id: &str) {
     let storage = plugins_dir.join(".storage");
@@ -93,6 +94,55 @@ fn failed(message: impl Into<String>) -> RpcError {
 
 fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b
+        || a.canonicalize().unwrap_or_else(|_| a.to_path_buf())
+            == b.canonicalize().unwrap_or_else(|_| b.to_path_buf())
+}
+
+fn discover_builtin_dir_from_exe(exe: &Path) -> Option<PathBuf> {
+    if !exe.is_file() {
+        return None;
+    }
+
+    let mut executables = Vec::with_capacity(2);
+    if let Ok(canonical) = exe.canonicalize() {
+        executables.push(canonical);
+    }
+    if executables.first().map(PathBuf::as_path) != Some(exe) {
+        executables.push(exe.to_path_buf());
+    }
+    for executable in executables {
+        let Some(dir) = executable.parent() else { continue };
+        let mut candidates = vec![dir.join(BUILTIN_PLUGINS_DIR)];
+        if let Some(parent) = dir.parent() {
+            let name = dir.file_name().and_then(|name| name.to_str());
+            if name.is_some_and(|name| name.eq_ignore_ascii_case("macos")) {
+                candidates.push(parent.join("Resources").join(BUILTIN_PLUGINS_DIR));
+            }
+            if name.is_some_and(|name| name.eq_ignore_ascii_case("engine")) {
+                candidates.push(parent.join(BUILTIN_PLUGINS_DIR));
+            }
+        }
+        for candidate in candidates {
+            if !candidate.is_dir() {
+                continue;
+            }
+            let has_manifest = scan::plugin_dirs(&candidate).iter().any(|plugin| {
+                std::fs::symlink_metadata(plugin.join(MANIFEST_FILE))
+                    .is_ok_and(|metadata| metadata.is_file())
+            });
+            if has_manifest {
+                let resolved = candidate.canonicalize().unwrap_or(candidate);
+                if resolved.is_absolute() {
+                    return Some(resolved);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn handles(method: &str) -> bool {
@@ -401,6 +451,32 @@ impl Plugins {
     }
 
     pub fn with_services(data_dir: &Path, device_id: &str, config: service::Config) -> Self {
+        if let Ok(exe) = std::env::current_exe() {
+            return Self::with_services_at_exe(data_dir, device_id, config, &exe);
+        }
+        Self::with_services_and_builtin_dir(data_dir, device_id, config, None)
+    }
+
+    fn with_services_at_exe(
+        data_dir: &Path,
+        device_id: &str,
+        config: service::Config,
+        exe: &Path,
+    ) -> Self {
+        Self::with_services_and_builtin_dir(
+            data_dir,
+            device_id,
+            config,
+            discover_builtin_dir_from_exe(exe),
+        )
+    }
+
+    fn with_services_and_builtin_dir(
+        data_dir: &Path,
+        device_id: &str,
+        config: service::Config,
+        builtin_dir: Option<PathBuf>,
+    ) -> Self {
         let plugins_dir = data_dir.join(PLUGINS_DIR);
         let storage = plugins_dir.join(".storage");
         let state = State::load(&plugins_dir);
@@ -448,7 +524,7 @@ impl Plugins {
                 tasks: Mutex::new(Vec::new()),
                 watch: Mutex::new(None),
                 root: Mutex::new(None),
-                builtin_dir: Mutex::new(None),
+                builtin_dir: Mutex::new(builtin_dir),
                 builtin_watch: Mutex::new(None),
                 services: Services::new(&storage, config),
                 agents: agents::Agents::default(),
@@ -593,6 +669,10 @@ impl Plugins {
         }
         let (tx, rx) = mpsc::unbounded_channel();
         *lock(&self.inner.kick) = Some(tx.clone());
+        let builtin_dir = lock(&self.inner.builtin_dir).clone();
+        if let Some(dir) = builtin_dir {
+            self.watch_builtin(&dir);
+        }
         let worker = runtime.spawn(Self::worker(Arc::downgrade(&self.inner), rx));
         let this = self.clone();
         let setup = runtime.spawn(async move {
@@ -678,7 +758,10 @@ impl Plugins {
                 let _ = tx.send(Kick::Rescan);
             }
         });
-        *lock(&self.inner.builtin_watch) = Some(watch);
+        let builtin_dir = lock(&self.inner.builtin_dir);
+        if builtin_dir.as_deref().is_some_and(|current| same_dir(current, dir)) {
+            *lock(&self.inner.builtin_watch) = Some(watch);
+        }
     }
 
     pub fn shutdown(&self) {
@@ -1548,8 +1631,19 @@ impl Plugins {
                 if !dir.is_absolute() || !dir.is_dir() {
                     return Err(failed("Zeron's own plugins: that isn't a folder"));
                 }
-                *lock(&self.inner.builtin_dir) = Some(dir.clone());
-                self.watch_builtin(&dir);
+                let changed = {
+                    let mut builtin_dir = lock(&self.inner.builtin_dir);
+                    if builtin_dir.as_deref().is_some_and(|existing| same_dir(existing, &dir)) {
+                        false
+                    } else {
+                        *builtin_dir = Some(dir.clone());
+                        true
+                    }
+                };
+                let watcher_missing = lock(&self.inner.builtin_watch).is_none();
+                if changed || watcher_missing {
+                    self.watch_builtin(&dir);
+                }
                 self.rescan().await;
                 RpcReply::value(&self.list_value())
             }
