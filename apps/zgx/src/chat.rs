@@ -1824,7 +1824,19 @@ impl Chats {
         if !self.chats.borrow().contains_key(id) {
             self.made_here.borrow_mut().push(id.to_owned());
         }
-        self.chats.borrow_mut().entry(id.to_owned()).or_insert(row);
+        // A row may already be here (the composer's stub while a chat is being
+        // created): fill in what it lacks, such as the host device, so the
+        // first send's files go to the device that runs the chat.
+        if let Some(stub) = self.creating.borrow_mut().get_mut(id) {
+            fill_missing(stub, &row);
+        }
+        let mut chats = self.chats.borrow_mut();
+        match chats.get_mut(id) {
+            Some(have) => fill_missing(have, &row),
+            None => {
+                chats.insert(id.to_owned(), row);
+            }
+        }
     }
 
     fn running(&self, id: &str) -> bool {
@@ -1861,6 +1873,25 @@ impl Chats {
     fn target(&self, chat: &Json) -> Option<String> {
         let device = chat["deviceId"].as_str()?;
         (self.here.borrow().as_deref() != Some(device)).then(|| device.to_owned())
+    }
+
+    /// Where a send's files go. A chat made a moment ago may not know its
+    /// host yet; then the device the composer picked for it is the host.
+    fn send_target(&self, chat: &Json, req: &Value) -> Option<String> {
+        if chat["deviceId"].is_string() {
+            return self.target(chat);
+        }
+        let picked = req.field("device").map(text).filter(|d| !d.is_empty())?;
+        self.target(&json!({ "deviceId": picked }))
+    }
+}
+
+fn fill_missing(row: &mut Json, from: &Json) {
+    let (Some(row), Some(from)) = (row.as_object_mut(), from.as_object()) else { return };
+    for (key, value) in from {
+        if row.get(key).is_none_or(Json::is_null) {
+            row.insert(key.clone(), value.clone());
+        }
     }
 }
 
@@ -2582,7 +2613,7 @@ impl View {
             chats.starts_with(&id, merged_config(&chat["config"], &req));
             chats.publish_views();
         }
-        let target = chats.target(&chat);
+        let target = chats.send_target(&chat, &req);
         let words = req.field("text").map(text).unwrap_or_default();
         let message_id = req
             .field("message_id")
@@ -6931,6 +6962,35 @@ mod tests {
         );
         assert_eq!(agent(&chats).as_deref(), Some("codex"));
         assert!(matches!(session_value(&chats, &open, false).field("model"), None | Some(Value::Nil)));
+    }
+
+    #[test]
+    fn a_made_chat_learns_its_host_even_over_the_composers_stub() {
+        let chats = Chats::default();
+        let stub = json!({ "id": "c", "cloud": true, "spaceId": "p" });
+        chats.creating.borrow_mut().insert("c".into(), stub.clone());
+        chats.made("c", stub);
+        assert_eq!(chats.target(&chats.chat("c").unwrap()), None, "no host known yet");
+        chats.made("c", json!({ "id": "c", "deviceId": "cloud-abc", "spaceId": "other" }));
+        let row = chats.chat("c").unwrap();
+        assert_eq!(row["deviceId"], "cloud-abc");
+        assert_eq!(row["spaceId"], "p", "what the row had stays");
+        assert_eq!(chats.creating.borrow()["c"]["deviceId"], "cloud-abc", "a WatchChats refill keeps the host");
+        *chats.here.borrow_mut() = Some("laptop".into());
+        assert_eq!(chats.target(&row).as_deref(), Some("cloud-abc"));
+    }
+
+    #[test]
+    fn a_first_send_uploads_to_the_picked_device_before_the_row_knows_it() {
+        let chats = Chats::default();
+        *chats.here.borrow_mut() = Some("laptop".into());
+        let req = |device: &str| Value::record([("device", Value::from(device))]);
+        let unknown = json!({ "id": "c", "spaceId": "p" });
+        assert_eq!(chats.send_target(&unknown, &req("desktop")).as_deref(), Some("desktop"));
+        assert_eq!(chats.send_target(&unknown, &req("laptop")), None, "picked here: no target");
+        assert_eq!(chats.send_target(&unknown, &Value::Nil), None);
+        let known = json!({ "id": "c", "deviceId": "laptop" });
+        assert_eq!(chats.send_target(&known, &req("desktop")), None, "the row's host wins");
     }
 
     #[test]

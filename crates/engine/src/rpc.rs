@@ -4395,7 +4395,20 @@ impl RpcService for EngineRpc {
                     }));
                 }
                 let sidebar_pins = matches!(&p, MutateParams::ChangeSidebarPin { .. });
+                let created = match &p {
+                    MutateParams::CreateChat { chat_id, .. } => Some(chat_id.clone()),
+                    _ => None,
+                };
                 self.mutate(p)?;
+                if let Some(chat_id) = created
+                    && let Ok(Some(chat)) = self.workspace.chat(&chat_id)
+                {
+                    // The caller's first send needs the host before the chat list
+                    // catches up, or its files are uploaded to the wrong device.
+                    return RpcReply::value(&serde_json::json!({
+                        "ok": true, "deviceId": chat.device_id, "cwd": chat.cwd,
+                    }));
+                }
                 if sidebar_pins {
                     return RpcReply::value(&serde_json::json!({
                         "ok": true, "sidebarPreferences": self.workspace.sidebar_preferences_snapshot(),
