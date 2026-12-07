@@ -7,6 +7,7 @@ const DEFAULT_STATUS: Record<VaultErrorCode, number> = {
   not_found: 404,
   bad_signature: 401,
   stale: 401,
+  slot_mismatch: 409,
   device_unknown: 403,
   device_revoked: 403,
   not_authorized: 403,

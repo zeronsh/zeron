@@ -36,6 +36,7 @@ impl CatalogFailure {
         match error {
             HarnessError::Discovery(error) => return error.code,
             HarnessError::NotInstalled(_) => return CatalogFailureCode::MissingExecutable,
+            HarnessError::NotSignedIn(_) => return CatalogFailureCode::AuthRequired,
             HarnessError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return CatalogFailureCode::MissingExecutable;
             }
@@ -57,6 +58,8 @@ impl CatalogFailure {
         if auth_status
             || [
                 "not logged in",
+                "not signed in",
+                "isn't signed in",
                 "authentication",
                 "unauthenticated",
                 "not authenticated",
@@ -102,6 +105,9 @@ mod tests {
     fn discovery_errors_have_conservative_stable_codes() {
         for (message, expected) in [
             ("not logged in", CatalogFailureCode::AuthRequired),
+            ("Antigravity isn't signed in", CatalogFailureCode::AuthRequired),
+            ("not signed in", CatalogFailureCode::AuthRequired),
+            ("session/new failed (code -32000): internal", CatalogFailureCode::Failed),
             ("Authentication failed", CatalogFailureCode::AuthRequired),
             ("unauthenticated", CatalogFailureCode::AuthRequired),
             ("invalid API key", CatalogFailureCode::AuthRequired),
@@ -118,6 +124,10 @@ mod tests {
                 "{message}"
             );
         }
+        assert_eq!(
+            CatalogFailure::classify(&HarnessError::NotSignedIn("Antigravity".into())),
+            CatalogFailureCode::AuthRequired
+        );
         assert_eq!(
             CatalogFailure::classify(&HarnessError::NotInstalled("cli".into())),
             CatalogFailureCode::MissingExecutable

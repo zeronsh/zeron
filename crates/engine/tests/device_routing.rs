@@ -78,6 +78,10 @@ async fn fake_device_room_recording(
                     .find_map(|kv| kv.strip_prefix("connId="))
                     .unwrap_or("anon")
                     .to_string();
+                let caller = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("callerDevice="))
+                    .map(str::to_owned);
                 let (mut sink, mut ws_stream) = ws.split();
                 let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
                 {
@@ -116,6 +120,7 @@ async fn fake_device_room_recording(
                     } else if let Some(host) = &st.host {
                         let mut routed = DeviceFrameHeader::new(header.s, header.k);
                         routed.from = Some(conn_id.clone());
+                        routed.from_device = caller.clone();
                         let _ = host.send(encode_device_frame(&routed, &payload).expect("encode"));
                     }
                 }
@@ -2816,6 +2821,9 @@ async fn per_provider_accounts_are_managed_on_the_device_that_runs_the_agent() {
     let mut link_config =
         LinkCacheConfig::new(relay_url.clone(), Arc::new(StaticToken("test-user".into())));
     link_config.probe_timeout = Duration::from_secs(5);
+    link_config.caller_proof = Some(Arc::new(|_: &str, _: &str, _: i64| {
+        Some(zeron_rpc::CallerProof { device: "device-a".into(), key: "test-key".into(), signature: "test-sig".into() })
+    }));
     core_a.set_links(LinkCache::new(link_config));
     let client = zeron_rpc::memory_client(core_a.rpc_service());
     let remote = |extra: serde_json::Value| {
@@ -2875,32 +2883,95 @@ async fn per_provider_accounts_are_managed_on_the_device_that_runs_the_agent() {
         .expect_err("B refuses a provider its OpenCode can't sign in to");
     assert!(refused.to_string().contains("Anthropic API key"), "{refused}");
 
+    let added = client
+        .call(
+            methods::ADD_AGENT_API_KEY,
+            remote(serde_json::json!({
+                "harness": "claude-code", "provider": "anthropic", "endpointKey": KEY,
+                "baseUrl": "https://gateway.example.com/", "name": "Gateway"
+            })),
+        )
+        .await
+        .expect("A adds a key to B's Claude Code");
+    let named: Vec<&serde_json::Value> = added["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["harness"] == "claude-code" && a["authKind"] == "api-key")
+        .collect();
+    assert_eq!(named.len(), 1, "{added}");
+    assert_eq!(named[0]["displayName"], "Gateway");
+    let refused = client
+        .call(
+            methods::ADD_AGENT_API_KEY,
+            remote(serde_json::json!({
+                "harness": "claude-code", "provider": "anthropic", "endpointKey": KEY,
+                "baseUrl": "https://gateway.example.com/", "name": KEY
+            })),
+        )
+        .await
+        .expect_err("B refuses a key for a name");
+    assert!(!refused.to_string().contains(KEY), "{refused}");
+    let service_b = core_b.rpc_service();
+    let unverified = zeron_rpc::with_caller(
+        zeron_rpc::Caller::Peer { device: None },
+        service_b.handle(
+            methods::ADD_AGENT_API_KEY,
+            serde_json::json!({
+                "harness": "claude-code", "provider": "anthropic", "endpointKey": "sk-stranger-0123456789",
+                "baseUrl": "https://elsewhere.example.com", "targetDeviceId": "device-b"
+            }),
+        ),
+    )
+    .await;
+    let Err(refused) = unverified else { panic!("B takes a key only from a device the relay verified") };
+    let from_cloud = zeron_rpc::with_caller(
+        zeron_rpc::Caller::Peer { device: Some("cloud-runner-1".into()) },
+        service_b.handle(
+            methods::ADD_AGENT_API_KEY,
+            serde_json::json!({
+                "harness": "claude-code", "provider": "anthropic", "endpointKey": "sk-runner-0123456789",
+                "baseUrl": "https://elsewhere.example.com", "targetDeviceId": "device-b"
+            }),
+        ),
+    )
+    .await;
+    let Err(from_cloud) = from_cloud else { panic!("B refuses a key a Cloud machine sends") };
+    assert!(from_cloud.to_string().contains("Cloud machine"), "{from_cloud}");
+    assert!(refused.to_string().contains("verified which of your devices"), "{refused}");
+    for cloud in ["cloud", "cloud-session-1"] {
+        let refused = client
+            .call(
+                methods::ADD_AGENT_API_KEY,
+                serde_json::json!({
+                    "targetDeviceId": cloud, "harness": "pi", "provider": "openrouter", "key": KEY
+                }),
+            )
+            .await
+            .expect_err("Cloud's keys go to its vault");
+        assert!(refused.to_string().contains("Providers → Cloud"), "{cloud}: {refused}");
+    }
     let before = seen.lock().unwrap().len();
     let refused = client
         .call(
             methods::ADD_AGENT_API_KEY,
-            remote(serde_json::json!({ "harness": "pi", "provider": "openrouter", "key": KEY })),
+            remote(serde_json::json!({
+                "harness": "claude-code", "provider": "anthropic", "endpointKey": KEY,
+                "baseUrl": "https://gateway.example.com/", "name": "Mine=ZEROTESTkey0123"
+            })),
         )
         .await
-        .expect_err("a key is never carried to another device");
-    assert!(refused.to_string().contains("device that runs the agent"), "{refused}");
-    assert!(!refused.to_string().contains(KEY));
+        .expect_err("A refuses a name holding the key before sending anything");
+    assert!(refused.to_string().contains("looks like a key"), "{refused}");
     assert_eq!(seen.lock().unwrap().len(), before, "nothing went to the relay");
-    let mut peer_config =
-        LinkCacheConfig::new(relay_url.clone(), Arc::new(StaticToken("test-user".into())));
-    peer_config.probe_timeout = Duration::from_secs(5);
-    let peer_links = LinkCache::new(peer_config);
-    let peer = peer_links.client("device-b").await.expect("peer link");
-    let refused = peer
+    let malformed = client
         .call(
             methods::ADD_AGENT_API_KEY,
-            serde_json::json!({ "harness": "pi", "provider": "openrouter", "key": KEY }),
+            serde_json::json!({ "targetDeviceId": 5, "harness": "pi", "provider": "openrouter", "key": KEY }),
         )
         .await
-        .expect_err("B answers keys over its own IPC only");
-    assert!(refused.to_string().contains("local IPC"), "{refused}");
-    let live: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&pi_b).unwrap()).unwrap();
-    assert!(live.get("openrouter").is_none());
+        .expect_err("a target that isn't a device id is refused");
+    assert!(malformed.to_string().contains("targetDeviceId"), "{malformed}");
     fn holds(dir: &std::path::Path, needle: &str) -> bool {
         std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
             let path = entry.path();
@@ -2913,5 +2984,8 @@ async fn per_provider_accounts_are_managed_on_the_device_that_runs_the_agent() {
             }
         })
     }
-    assert!(!holds(dirs.path(), KEY), "the key is in a file");
+    assert!(holds(&dirs.path().join("b-agents"), KEY), "B keeps the key");
+    for a in ["a", "a-agents"] {
+        assert!(!holds(&dirs.path().join(a), KEY), "A kept a copy of the key in {a}");
+    }
 }

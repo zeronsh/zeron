@@ -501,8 +501,8 @@ local function set_login(id: string, login: string, account: any?)
 	now.list = list
 	agents.now:set(now)
 end
-agent_stub.add_key = function(id: string, provider: string, _key: string, _name: string?): any
-	log(`agents.add_key:{id}:{provider}`)
+agent_stub.add_key = function(id: string, provider: string, _key: string, name: string?): any
+	log(if name then `agents.add_key:{id}:{provider}:{name}` else `agents.add_key:{id}:{provider}`)
 	local p = {}
 	function p.after(_self: any, ok: ((any) -> ())?, _bad: ((any) -> ())?)
 		if ok then

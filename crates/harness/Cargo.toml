@@ -38,6 +38,7 @@ anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 sha2.workspace = true
+similar.workspace = true
 semver = "1"
 chrono.workspace = true
 filetime = "0.2"

@@ -7,17 +7,29 @@ import {
   MenuTrigger,
 } from "@ui-sdk/solid/menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/solid/tooltip";
+import {
+  Tree,
+  TreeGroup,
+  TreeItem,
+  TreeItemIndicator,
+  TreeItemLabel,
+} from "@ui-sdk/solid/tree";
 import type { JSX } from "@solidjs/web";
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { copyText, isStagingOrLocalHost } from "../format";
 import {
   AlertCircleIcon,
+  ChevronRightIcon,
   ChevronsUpDownIcon,
   CopyIcon,
+  FileTextIcon,
+  GitPullRequestIcon,
   KeyboardIcon,
   LogOutIcon,
   PanelLeftIcon,
   SearchIcon,
+  SettingsIcon,
+  UsersIcon,
   ZeronMark,
 } from "../icons";
 import { ADMIN_NAV_GROUPS, type AdminPageId } from "../nav";
@@ -26,18 +38,22 @@ import type { AdminUser } from "../types";
 export interface ShellSubNavItem {
   id: string;
   label: string;
+  title?: string;
   dotClass?: string;
   count?: string | null;
+  muted?: boolean;
   active: boolean;
   onSelect: () => void;
 }
 
 interface AppShellProps {
   activePage: AdminPageId;
+  activePageExact?: boolean;
   onNavigate: (page: AdminPageId) => void;
   user: AdminUser;
   pageBadges?: Partial<Record<AdminPageId, string | null>>;
-  subNav?: ShellSubNavItem[];
+  pageDots?: Partial<Record<AdminPageId, string | null>>;
+  itemSubNav?: Partial<Record<AdminPageId, ShellSubNavItem[]>>;
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onOpenCommand: () => void;
@@ -48,6 +64,8 @@ interface AppShellProps {
 }
 
 const COLLAPSE_STORAGE_KEY = "zeron-admin-sidebar-collapsed";
+const EXPANDED_STORAGE_KEY = "zeron-admin-tree-expanded-v1";
+const DEFAULT_EXPANDED: string[] = ["errors", "prs", "pages"];
 
 function readInitialCollapsed(): boolean {
   try {
@@ -57,16 +75,59 @@ function readInitialCollapsed(): boolean {
   }
 }
 
+function readInitialExpanded(): string[] {
+  try {
+    const raw = window.localStorage.getItem(EXPANDED_STORAGE_KEY);
+    if (!raw) return [...DEFAULT_EXPANDED];
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed) && parsed.every((x) => typeof x === "string")) {
+      return parsed;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return [...DEFAULT_EXPANDED];
+}
+
 function PageIcon(props: { id: AdminPageId }) {
   switch (props.id) {
     case "errors":
       return <AlertCircleIcon size={15} />;
+    case "prs":
+      return <GitPullRequestIcon size={15} />;
+    case "contributors":
+      return <UsersIcon size={15} />;
+    case "pages":
+      return <FileTextIcon size={15} />;
+    case "settings":
+      return <SettingsIcon size={15} />;
   }
 }
 
 export function AppShell(props: AppShellProps) {
   const envLabel = isStagingOrLocalHost();
   const [collapsed, setCollapsed] = createSignal(readInitialCollapsed());
+  const [expanded, setExpanded] = createSignal<string[]>(readInitialExpanded());
+
+  // Automatically expand the active section if it has sub-items
+  createEffect(
+    () => props.activePage,
+    (page) => {
+      const subs = props.itemSubNav?.[page] ?? [];
+      if (subs.length === 0) return;
+      const nodeId = `nav:${page}`;
+      setExpanded((prev) => (prev.includes(nodeId) ? prev : [...prev, nodeId]));
+    },
+  );
+
+  const persistExpanded = (next: string[]) => {
+    setExpanded(next);
+    try {
+      window.localStorage.setItem(EXPANDED_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage errors
+    }
+  };
 
   const toggleCollapsed = () => {
     setCollapsed((prev) => {
@@ -74,6 +135,7 @@ export function AppShell(props: AppShellProps) {
       try {
         window.localStorage.setItem(COLLAPSE_STORAGE_KEY, next ? "1" : "0");
       } catch {
+        // Ignore storage errors in restricted contexts
       }
       return next;
     });
@@ -87,6 +149,56 @@ export function AppShell(props: AppShellProps) {
     }
     return raw.slice(0, 1).toUpperCase();
   });
+
+  // Compute the exact `current` tree node id across all nav groups
+  const currentTreeValue = createMemo<string | null>(() => {
+    const page = props.activePage;
+    const subs = props.itemSubNav?.[page] ?? [];
+    const activeSub = subs.find((s) => s.active);
+    if (activeSub && !(props.activePageExact ?? false)) {
+      return `sub:${page}:${activeSub.id}`;
+    }
+    if (activeSub && (page === "errors" || page === "prs" || page === "settings")) {
+      return `sub:${page}:${activeSub.id}`;
+    }
+    return `nav:${page}`;
+  });
+
+  // Normalize stored expanded ids to `nav:*` format
+  const normalizedExpanded = createMemo(() => {
+    const set = new Set<string>();
+    for (const id of expanded()) {
+      set.add(id.startsWith("nav:") ? id : `nav:${id}`);
+    }
+    return [...set];
+  });
+
+  const handleGroupExpandedChange = (groupItemIds: readonly AdminPageId[], nextGroupExpanded: string[]) => {
+    const groupNodeSet = new Set(groupItemIds.map((id) => `nav:${id}`));
+    const others = normalizedExpanded().filter((id) => !groupNodeSet.has(id));
+    persistExpanded([...others, ...nextGroupExpanded]);
+  };
+
+  const handleTreeAction = (value: string) => {
+    if (value.startsWith("nav:")) {
+      const pageId = value.slice(4) as AdminPageId;
+      props.onNavigate(pageId);
+      props.onCloseMobile();
+      return;
+    }
+    if (value.startsWith("sub:")) {
+      const rest = value.slice(4);
+      const sep = rest.indexOf(":");
+      if (sep <= 0) return;
+      const pageId = rest.slice(0, sep) as AdminPageId;
+      const subId = rest.slice(sep + 1);
+      const sub = (props.itemSubNav?.[pageId] ?? []).find((s) => s.id === subId);
+      if (sub) {
+        sub.onSelect();
+        props.onCloseMobile();
+      }
+    }
+  };
 
   return (
     <div class={{ "app-shell": true, "sidebar-collapsed": collapsed() }}>
@@ -102,6 +214,7 @@ export function AppShell(props: AppShellProps) {
         class={{ "app-rail": true, "mobile-open": props.mobileOpen }}
         aria-label="Admin navigation"
       >
+        {/* Brand header */}
         <div class="rail-header">
           <button
             type="button"
@@ -144,6 +257,7 @@ export function AppShell(props: AppShellProps) {
           </Tooltip>
         </div>
 
+        {/* Command / Quick Jump trigger */}
         <div class="rail-search-wrap">
           <Show
             when={!collapsed()}
@@ -181,50 +295,19 @@ export function AppShell(props: AppShellProps) {
           </Show>
         </div>
 
+        {/* Navigation: @ui-sdk/solid/tree in expanded mode, crisp icon rail when collapsed */}
         <nav class="rail-nav" aria-label="Primary sections">
-          <For each={ADMIN_NAV_GROUPS}>
-            {(group) => (
-              <div class="rail-group">
-                <Show when={!collapsed()}>
-                  <div class="rail-group-label">{group.label}</div>
-                </Show>
-
-                <For each={group.items}>
-                  {(item) => {
-                    const isActive = () => props.activePage === item.id;
-                    const badge = () => props.pageBadges?.[item.id] ?? null;
-
-                    return (
-                      <div class="rail-item-block">
-                        <Show
-                          when={collapsed()}
-                          fallback={
-                            <button
-                              type="button"
-                              class={{ "rail-item": true, active: isActive() }}
-                              aria-current={isActive() ? "page" : undefined}
-                              onClick={() => {
-                                props.onNavigate(item.id);
-                                props.onCloseMobile();
-                              }}
-                            >
-                              <span class="rail-item-left">
-                                <span class="rail-item-icon">
-                                  <PageIcon id={item.id} />
-                                </span>
-                                <span class="rail-item-label">{item.label}</span>
-                              </span>
-                              <Show
-                                when={
-                                  badge() &&
-                                  (!isActive() || !props.subNav || props.subNav.length === 0)
-                                }
-                              >
-                                {(b) => <span class="rail-item-count">{b()}</span>}
-                              </Show>
-                            </button>
-                          }
-                        >
+          <Show
+            when={!collapsed()}
+            fallback={
+              <For each={ADMIN_NAV_GROUPS}>
+                {(group) => (
+                  <div class="rail-group">
+                    <For each={group.items}>
+                      {(item) => {
+                        const isSectionActive = () => props.activePage === item.id;
+                        const dot = () => props.pageDots?.[item.id] ?? null;
+                        return (
                           <Tooltip delay={250}>
                             <TooltipTrigger
                               render={(tProps) => (
@@ -234,65 +317,154 @@ export function AppShell(props: AppShellProps) {
                                   class={{
                                     "rail-item": true,
                                     "rail-item-collapsed": true,
-                                    active: isActive(),
+                                    active: isSectionActive(),
                                   }}
                                   aria-label={item.label}
-                                  aria-current={isActive() ? "page" : undefined}
+                                  aria-current={isSectionActive() ? "page" : undefined}
                                   onClick={() => {
                                     props.onNavigate(item.id);
                                     props.onCloseMobile();
                                   }}
                                 >
                                   <PageIcon id={item.id} />
+                                  <Show when={dot()}>
+                                    {(d) => <span class={`rail-collapsed-dot ${d()}`} />}
+                                  </Show>
                                 </button>
                               )}
                             />
                             <TooltipContent side="right">{item.label}</TooltipContent>
                           </Tooltip>
-                        </Show>
+                        );
+                      }}
+                    </For>
+                  </div>
+                )}
+              </For>
+            }
+          >
+            <For each={ADMIN_NAV_GROUPS}>
+              {(group) => {
+                const groupItemIds = group.items.map((i) => i.id);
+                const groupExpanded = createMemo(() =>
+                  normalizedExpanded().filter((id) =>
+                    groupItemIds.includes(id.slice(4) as AdminPageId),
+                  ),
+                );
+                const groupCurrent = createMemo(() => {
+                  const cur = currentTreeValue();
+                  if (!cur) return null;
+                  if (cur.startsWith("nav:")) {
+                    return groupItemIds.includes(cur.slice(4) as AdminPageId) ? cur : null;
+                  }
+                  if (cur.startsWith("sub:")) {
+                    const pageId = cur.slice(4).split(":")[0] as AdminPageId;
+                    return groupItemIds.includes(pageId) ? cur : null;
+                  }
+                  return null;
+                });
 
-                        <Show
-                          when={
-                            !collapsed() &&
-                            isActive() &&
-                            props.subNav &&
-                            props.subNav.length > 0
-                          }
-                        >
-                          <div class="rail-subnav" role="group" aria-label={`${item.label} views`}>
-                            <For each={props.subNav ?? []}>
-                              {(sub) => (
-                                <button
-                                  type="button"
-                                  class={{ "rail-subitem": true, active: sub.active }}
-                                  onClick={() => {
-                                    sub.onSelect();
-                                    props.onCloseMobile();
-                                  }}
-                                >
-                                  <span class="rail-item-left">
-                                    <Show when={sub.dotClass}>
-                                      {(dc) => <span class={`dot ${dc()}`} />}
-                                    </Show>
-                                    <span class="rail-item-label">{sub.label}</span>
-                                  </span>
-                                  <Show when={sub.count}>
-                                    {(c) => <span class="rail-item-count">{c()}</span>}
+                return (
+                  <div class="rail-group">
+                    <div class="rail-group-label">{group.label}</div>
+                    <Tree
+                      aria-label={group.label}
+                      class="rail-tree"
+                      mode="none"
+                      current={groupCurrent()}
+                      expanded={groupExpanded()}
+                      onExpandedChange={(next) => handleGroupExpandedChange(groupItemIds, next)}
+                      expandOnPress={false}
+                      keepMounted
+                      onAction={(val) => handleTreeAction(val)}
+                    >
+                      <For each={group.items}>
+                        {(item) => {
+                          const subItems = () => props.itemSubNav?.[item.id] ?? [];
+                          const hasBranch = () => subItems().length > 0;
+                          const isBranchExpanded = () =>
+                            hasBranch() && groupExpanded().includes(`nav:${item.id}`);
+                          const badge = () => props.pageBadges?.[item.id] ?? null;
+                          const dot = () => props.pageDots?.[item.id] ?? null;
+                          const isParentSection = () => props.activePage === item.id;
+
+                          return (
+                            <TreeItem
+                              value={`nav:${item.id}`}
+                              branch={hasBranch()}
+                              label={item.label}
+                              class={{ "rail-tree-item": true, "section-active": isParentSection() }}
+                            >
+                              <TreeItemLabel class="rail-tree-label rail-tree-branch-label">
+                                <span class="rail-tree-left">
+                                  <Show
+                                    when={hasBranch()}
+                                    fallback={<span class="rail-tree-spacer" aria-hidden="true" />}
+                                  >
+                                    <TreeItemIndicator class="rail-tree-indicator">
+                                      <ChevronRightIcon size={11} />
+                                    </TreeItemIndicator>
                                   </Show>
-                                </button>
-                              )}
-                            </For>
-                          </div>
-                        </Show>
-                      </div>
-                    );
-                  }}
-                </For>
-              </div>
-            )}
-          </For>
+                                  <span class="rail-item-icon">
+                                    <PageIcon id={item.id} />
+                                  </span>
+                                  <span class="rail-item-label">{item.label}</span>
+                                </span>
+                                <span class="rail-tree-right">
+                                  <Show when={dot() && !isBranchExpanded()}>
+                                    {(d) => <span class={`dot ${d()}`} />}
+                                  </Show>
+                                  <Show when={badge() && !isBranchExpanded()}>
+                                    {(b) => <span class="rail-item-count">{b()}</span>}
+                                  </Show>
+                                </span>
+                              </TreeItemLabel>
+
+                              <Show when={hasBranch()}>
+                                <TreeGroup class="rail-tree-group">
+                                  <For each={subItems()}>
+                                    {(sub) => (
+                                      <TreeItem
+                                        value={`sub:${item.id}:${sub.id}`}
+                                        label={sub.label}
+                                        class="rail-tree-subitem"
+                                      >
+                                        <TreeItemLabel
+                                          class={{
+                                            "rail-tree-label": true,
+                                            "rail-tree-leaf-label": true,
+                                            "rail-subitem-more": Boolean(sub.muted),
+                                          }}
+                                          title={sub.title ?? sub.label}
+                                        >
+                                          <span class="rail-tree-left">
+                                            <Show when={sub.dotClass}>
+                                              {(dc) => <span class={`dot ${dc()}`} />}
+                                            </Show>
+                                            <span class="rail-item-label">{sub.label}</span>
+                                          </span>
+                                          <Show when={sub.count}>
+                                            {(c) => <span class="rail-item-count">{c()}</span>}
+                                          </Show>
+                                        </TreeItemLabel>
+                                      </TreeItem>
+                                    )}
+                                  </For>
+                                </TreeGroup>
+                              </Show>
+                            </TreeItem>
+                          );
+                        }}
+                      </For>
+                    </Tree>
+                  </div>
+                );
+              }}
+            </For>
+          </Show>
         </nav>
 
+        {/* Clean anchored account footer */}
         <div class="rail-footer">
           <Menu
             onAction={(val) => {
@@ -303,6 +475,9 @@ export function AppShell(props: AppShellProps) {
                     ok ? "WorkOS user ID copied" : "Clipboard unavailable",
                   ),
                 );
+              } else if (val === "settings") {
+                props.onNavigate("settings");
+                props.onCloseMobile();
               } else if (val === "shortcuts") {
                 props.onOpenShortcuts();
               } else if (val === "logout") {
@@ -335,6 +510,12 @@ export function AppShell(props: AppShellProps) {
                 <div class="menu-account-name">{props.user.name ?? "Admin"}</div>
                 <div class="menu-account-email">{props.user.email}</div>
               </div>
+              <MenuItem value="settings">
+                <MenuItemIcon>
+                  <SettingsIcon size={13} />
+                </MenuItemIcon>
+                Admin settings
+              </MenuItem>
               <MenuItem value="copy-uid">
                 <MenuItemIcon>
                   <CopyIcon size={13} />
@@ -359,6 +540,7 @@ export function AppShell(props: AppShellProps) {
         </div>
       </aside>
 
+      {/* Main Page Frame & Lifted Window Surface */}
       <main class="page-frame">
         <div class="page-surface">
           <Show when={props.banner}>{props.banner}</Show>
