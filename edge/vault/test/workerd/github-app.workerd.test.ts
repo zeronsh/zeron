@@ -212,4 +212,98 @@ describe("github installation grants", () => {
       "https://github.com/apps/zeron-test/installations/new"
     );
   });
+
+  it("adminGithubAppInfo and adminGithubBotToken strictly restrict access to first-party zeronsh installations", async () => {
+    const upstream = mockUpstream({
+      [`${API}/app/installations?per_page=100`]: () =>
+        json([
+          installation(701, "external-customer"),
+          installation(702, "zeronsh")
+        ]),
+      [mintUrl(702)]: () => minted("ghs_zeronsh_only_token"),
+      [`${API}/installation/repositories?per_page=100`]: () =>
+        json({
+          repositories: [
+            { full_name: "zeronsh/zeron", default_branch: "main", private: true, pushed_at: "2026-12-01T00:00:00Z" }
+          ]
+        })
+    });
+
+    const info = value(await vault().adminGithubAppInfo());
+    expect(info.configured).toBe(true);
+    expect(info.installations.map((i) => i.target)).toEqual(["zeronsh"]);
+    expect(info.installations[0]?.repos.map((r) => r.fullName)).toEqual(["zeronsh/zeron"]);
+    // Never minted an installation token for the external customer installation!
+    expect(upstream.count(mintUrl(701))).toBe(0);
+    expect(upstream.count(mintUrl(702))).toBe(1);
+
+    // Rejecting external customer repo/owner in adminGithubBotToken with 403 forbidden
+    const blockedRepo = await vault().adminGithubBotToken({ repo: "external-customer/secret" });
+    expect(blockedRepo).toMatchObject({ ok: false, error: "forbidden", status: 403 });
+    const blockedOwner = await vault().adminGithubBotToken({ owner: "external-customer" });
+    expect(blockedOwner).toMatchObject({ ok: false, error: "forbidden", status: 403 });
+    expect(upstream.count(mintUrl(701))).toBe(0);
+
+    // First-party zeronsh repo succeeds
+    const allowed = value(await vault().adminGithubBotToken({ repo: "zeronsh/zeron" }));
+    expect(allowed.owner).toBe("zeronsh");
+    expect(allowed.token).toBe("ghs_zeronsh_only_token");
+  });
+
+  it("adminGithubBotToken allows an external repo only when ownerProofToken and expectedRepoId match", async () => {
+    const upstream = mockUpstream({
+      [`${API}/app/installations?per_page=100`]: () =>
+        json([
+          installation(701, "external-customer"),
+          installation(703, "alice-gh")
+        ]),
+      [`${API}/repos/external-customer/secret`]: () =>
+        json({ id: 8001, full_name: "external-customer/secret", owner: { login: "external-customer" }, permissions: { admin: false, push: false, pull: true } }),
+      [`${API}/repos/alice-gh/my-app`]: () =>
+        json({ id: 9001, full_name: "alice-gh/my-app", owner: { login: "alice-gh" }, permissions: { admin: true, push: true, pull: true } }),
+      [`${API}/user`]: () => json({ login: "alice-gh" }),
+      [mintUrl(703)]: () => minted("ghs_alice_scoped_token")
+    });
+
+    // Unowned external repo rejected even with ownerProofToken and expectedRepoId
+    const denied = await vault().adminGithubBotToken({
+      repo: "external-customer/secret",
+      ownerProofToken: "ghu_alice_token",
+      expectedRepoId: 8001
+    });
+    expect(denied).toMatchObject({ ok: false, error: "forbidden", status: 403 });
+    expect(upstream.count(mintUrl(701))).toBe(0);
+
+    // Owned external repo WITHOUT expectedRepoId is rejected (immutable ID binding required)
+    const missingId = await vault().adminGithubBotToken({
+      repo: "alice-gh/my-app",
+      ownerProofToken: "ghu_alice_token",
+      permissions: "read"
+    });
+    expect(missingId).toMatchObject({ ok: false, error: "forbidden", status: 403 });
+
+    // Owned external repo with MISMATCHED expectedRepoId (e.g. replaced repo under same name) is rejected
+    const wrongId = await vault().adminGithubBotToken({
+      repo: "alice-gh/my-app",
+      ownerProofToken: "ghu_alice_token",
+      expectedRepoId: 9999,
+      permissions: "read"
+    });
+    expect(wrongId).toMatchObject({ ok: false, error: "forbidden", status: 403 });
+    expect(upstream.count(mintUrl(703))).toBe(0);
+
+    // Owned external repo with matching expectedRepoId succeeds and scopes minted token via repository_ids
+    const allowed = value(
+      await vault().adminGithubBotToken({
+        repo: "alice-gh/my-app",
+        ownerProofToken: "ghu_alice_token",
+        expectedRepoId: 9001,
+        permissions: "read"
+      })
+    );
+    expect(allowed.owner).toBe("alice-gh");
+    expect(allowed.token).toBe("ghs_alice_scoped_token");
+    const mintCall = upstream.calls.find((c) => c.url === mintUrl(703))!;
+    expect(JSON.parse(mintCall.body)).toMatchObject({ repository_ids: [9001] });
+  });
 });

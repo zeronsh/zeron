@@ -2,19 +2,49 @@ import { generateKeyPairSync } from "node:crypto";
 import { kCurrentWorker } from "miniflare";
 import { defineConfig } from "vitest/config";
 import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
+import { createAdminReviewFake } from "./test/workerd/admin-review-fake.ts";
 import { createBoatFake } from "./test/workerd/boat-fake.ts";
 import { createStripeFake } from "./test/workerd/stripe-fake.ts";
 import { createWorkOsFake } from "./test/workerd/workos-fake.ts";
 
+// Runtime-real test tier: runs inside actual workerd via
+// @cloudflare/vitest-pool-workers, against a real SQLite-backed Durable
+// Object, so platform limits like the ~2MB SQLITE_TOOBIG row cap (the
+// 2026-08-05 whale sync freeze) are the runtime's own, not FakeSql constants.
+// `npm run test:workerd`.
+//
+// loro-wasm does NOT work in this tier: the pool's test runner evaluates
+// modules where wasm codegen is disallowed, while a real worker compiles the
+// base64-inlined module at startup (deployed edge and `wrangler dev` are
+// fine). loro-on-workerd coverage lives in the wrangler-dev scripts
+// (scripts/whale-check.mjs, scripts/fold-check.mjs).
+//
+// Cloud tier: real CloudAccount/CloudIndex DOs and real Workflows
+// (Miniflare's engine), with Boat replaced by an in-process fake reached as
+// the outbound service (every fetch to https://boat.test), the VAULT
+// binding pointed at a recording stub entrypoint in the fixture, and a
+// throwaway ES256 pair so runner JWTs are real.
 const runnerKeys = generateKeyPairSync("ec", { namedCurve: "P-256" });
 
+/** Boat, Stripe, WorkOS, and Admin PR Review (GitHub/OpenAI) fakes behind Miniflare's one outbound service. */
 const outbound = () => {
   const boat = createBoatFake();
   const stripe = createStripeFake();
   const workos = createWorkOsFake();
+  const adminReview = createAdminReviewFake();
   return (request: Parameters<typeof boat>[0]) => {
     const host = new URL(request.url).hostname;
-    return host === "stripe.test" ? stripe(request) : host === "api.workos.com" ? workos(request) : boat(request);
+    if (host === "stripe.test") return stripe(request);
+    if (host === "api.workos.com") return workos(request);
+    if (
+      host === "api.github.com" ||
+      host === "api.openai.com" ||
+      host === "chatgpt.com" ||
+      host === "auth.openai.com"
+    ) {
+      return adminReview(request);
+    }
+    return boat(request);
   };
 };
 
@@ -39,7 +69,8 @@ export default defineConfig({
           REGISTRY_ROOMS: { className: "RegistryRoom", useSQLite: true },
           CLOUD_ACCOUNTS: { className: "CloudAccount", useSQLite: true },
           CLOUD_INDEX: { className: "CloudIndex", useSQLite: true },
-          USER_DIRECTORY: { className: "UserDirectory", useSQLite: true }
+          USER_DIRECTORY: { className: "UserDirectory", useSQLite: true },
+          PR_REVIEWERS: { className: "PrReviewer", useSQLite: true }
         },
         workflows: {
           CLOUD_PROVISION: { name: "test-cloud-provision", className: "ProvisionWorkflow" },
@@ -78,10 +109,13 @@ export default defineConfig({
     })
   ],
   resolve: {
+    // Mirror wrangler.jsonc: workerd cannot fetch loro's WASM by URL; the
+    // base64 entry inlines it.
     alias: { "loro-crdt": "loro-crdt/base64" }
   },
   test: {
     include: ["test/workerd/**/*.test.ts"],
+    // Cloud lifecycle tests drive real Workflows end to end.
     testTimeout: 30_000
   }
 });

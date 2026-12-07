@@ -125,7 +125,27 @@ pub fn diff_value(diff: &Json) -> Option<Value> {
     let path = diff["path"].as_str().unwrap_or_default();
     let old = diff["oldText"].as_str().unwrap_or("");
     let new = diff["newText"].as_str()?;
-    let (mut lines, added, removed) = diff_lines(old, new);
+    let base = diff["startLine"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1);
+    let truncated = diff["truncated"].as_bool() == Some(true);
+    let (mut lines, mut added, mut removed) = diff_lines(old, new, base);
+    if let Some(a) = diff["totalAdditions"].as_u64().and_then(|n| usize::try_from(n).ok()) {
+        added = a;
+    }
+    if let Some(d) = diff["totalDeletions"].as_u64().and_then(|n| usize::try_from(n).ok()) {
+        removed = d;
+    }
+    if truncated {
+        lines.push(Line {
+            kind: "hunk",
+            old: None,
+            new: None,
+            text: "… diff truncated — later edits omitted".to_owned(),
+        });
+    }
     if lines.is_empty() {
         return None;
     }
@@ -158,7 +178,7 @@ pub fn diff_value(diff: &Json) -> Option<Value> {
     ]))
 }
 
-fn diff_lines(old: &str, new: &str) -> (Vec<Line>, usize, usize) {
+fn diff_lines(old: &str, new: &str, base: usize) -> (Vec<Line>, usize, usize) {
     let diff = similar::TextDiff::from_lines(old, new);
     let mut out = Vec::new();
     let (mut added, mut removed) = (0, 0);
@@ -168,19 +188,19 @@ fn diff_lines(old: &str, new: &str) -> (Vec<Line>, usize, usize) {
         };
         let (o, n) = (first.old_range().start, first.new_range().start);
         let (ol, nl) = (last.old_range().end - o, last.new_range().end - n);
-        out.push(Line { kind: "hunk", old: None, new: None, text: format!("@@ -{},{ol} +{},{nl} @@", o + 1, n + 1) });
+        out.push(Line { kind: "hunk", old: None, new: None, text: format!("@@ -{},{ol} +{},{nl} @@", o + base, n + base) });
         for op in &group {
             for change in diff.iter_changes(op) {
                 let text = change.value().trim_end_matches(['\n', '\r']).to_string();
                 let (kind, old, new) = match change.tag() {
-                    similar::ChangeTag::Equal => (" ", change.old_index().map(|i| i + 1), change.new_index().map(|i| i + 1)),
+                    similar::ChangeTag::Equal => (" ", change.old_index().map(|i| i + base), change.new_index().map(|i| i + base)),
                     similar::ChangeTag::Delete => {
                         removed += 1;
-                        ("-", change.old_index().map(|i| i + 1), None)
+                        ("-", change.old_index().map(|i| i + base), None)
                     }
                     similar::ChangeTag::Insert => {
                         added += 1;
-                        ("+", None, change.new_index().map(|i| i + 1))
+                        ("+", None, change.new_index().map(|i| i + base))
                     }
                 };
                 out.push(Line { kind, old, new, text });
@@ -376,7 +396,7 @@ mod tests {
     fn a_diff_is_hunks_with_three_lines_of_context_numbered_from_one() {
         let old = (1..=20).map(|i| format!("line {i}\n")).collect::<String>();
         let new = old.replace("line 10\n", "line ten\nline 10.5\n");
-        let (lines, added, removed) = diff_lines(&old, &new);
+        let (lines, added, removed) = diff_lines(&old, &new, 1);
         assert_eq!((added, removed), (2, 1));
         assert_eq!(lines[0].kind, "hunk");
         assert_eq!(lines[0].text, "@@ -7,7 +7,8 @@");
@@ -386,6 +406,14 @@ mod tests {
         let plus: Vec<_> = lines.iter().filter(|l| l.kind == "+").map(|l| (l.new, l.text.as_str())).collect();
         assert_eq!(plus, vec![(Some(10), "line ten"), (Some(11), "line 10.5")]);
         assert_eq!(lines.last().unwrap().text, "line 13");
+
+        // Trimmed excerpts carry startLine so source line numbers are preserved.
+        let (shifted, _, _) = diff_lines("ctx1\nctx2\nctx3\nbefore\ntail1\n", "ctx1\nctx2\nctx3\nafter\ntail1\n", 2498);
+        assert_eq!(shifted[0].text, "@@ -2498,5 +2498,5 @@");
+        let del = shifted.iter().find(|l| l.kind == "-").unwrap();
+        assert_eq!((del.old, del.text.as_str()), (Some(2501), "before"));
+        let add = shifted.iter().find(|l| l.kind == "+").unwrap();
+        assert_eq!((add.new, add.text.as_str()), (Some(2501), "after"));
     }
 
     #[test]
@@ -412,6 +440,31 @@ mod tests {
         assert_eq!(names, vec!["output", "output_ref", "output_bytes", "diff_ref", "stats"]);
         let old = json!({ "diff": { "path": "a.txt", "oldText": "a\n", "newText": "b\n" } });
         assert_eq!(tool_fields(&old).into_iter().map(|(k, _)| k).collect::<Vec<_>>(), vec!["diff"]);
+    }
+
+    #[test]
+    fn truncated_diff_preserves_full_totals_and_surfaces_truncation_notice() {
+        let diff = diff_value(&json!({
+            "path": "src/big.rs",
+            "oldText": "let a = 1;\n",
+            "newText": "let a = 2;\n",
+            "startLine": 10,
+            "truncated": true,
+            "totalAdditions": 5,
+            "totalDeletions": 3,
+        }))
+        .expect("truncated diff renders");
+        assert_eq!(diff.field("added"), Some(&Value::Num(5.0)));
+        assert_eq!(diff.field("removed"), Some(&Value::Num(3.0)));
+        let Some(Value::List(lines)) = diff.field("lines") else {
+            panic!("expected lines list");
+        };
+        let last = lines.last().expect("truncation notice line");
+        assert_eq!(last.field("kind"), Some(&Value::from("hunk")));
+        assert!(
+            matches!(last.field("text"), Some(Value::Str(s)) if s.contains("truncated")),
+            "expected truncation notice in last line, got {last:?}"
+        );
     }
 
     #[test]

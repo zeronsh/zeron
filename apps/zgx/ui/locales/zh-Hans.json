@@ -1016,7 +1016,6 @@
       "add_named_account": "添加 {name} 账户",
       "add_api_key": "添加 API 密钥",
       "key_offline": "Zeron 引擎没有响应——请稍后再试。",
-      "key_remote": "API 密钥需在运行 {name} 的电脑上添加。",
       "key_failed": "无法添加该密钥——请重试。",
       "key_title": "添加 API 密钥",
       "key_provider": "提供方",
@@ -1028,7 +1027,8 @@
       "rename": "重命名",
       "rename_title": "重命名 API 密钥",
       "rename_hint": "留空则使用默认名称。",
-      "key_name_optional": "名称（可选）"
+      "key_name_optional": "名称（可选）",
+      "key_base_url": "Base URL（可选）"
     },
     "command_palette": {
       "scope": {
@@ -1696,6 +1696,8 @@
       "couldnt_switch": "无法切换账户",
       "cloud": "云端",
       "cloud_key_kept": "保存在 Zeron 的保管库中供 Cloud 使用，绝不存放在此电脑上。每台 Cloud 机器从下一轮起，在未使用登录的地方使用它。",
+      "that_device": "那台设备",
+      "remote_key_kept": "保存在 {device} 上 {agent} 的设置中。它通过你的设备连接发送过去，只保存在那台电脑上。",
       "zeron_mcp_only": {
         "label": "仅使用 Zeron 的 MCP 服务器",
         "description": "隐藏 {name} 自带的 MCP 服务器和连接器，让它只使用「设置 → MCP」中的服务器，避免重复和多余的 token。",

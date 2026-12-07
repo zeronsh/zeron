@@ -30,6 +30,7 @@ describe("the landing page, built", () => {
   test("loads the tracker once, deferred, and only on the landing page", () => {
     expect(home.match(/<script defer src="\/telemetry\.js"><\/script>/g)).toHaveLength(1);
     expect(page("privacy.html")).not.toContain("telemetry.js");
+    expect(page("terms.html")).not.toContain("telemetry.js");
   });
 });
 
@@ -38,6 +39,12 @@ describe("the other pages, built", () => {
     const privacy = page("privacy.html");
     expect(privacy).toContain("Privacy Policy");
     expect(privacy).toContain('id="delete-account"');
+  });
+
+  test("the terms of service keeps its address and is linked from the footer", () => {
+    const terms = page("terms.html");
+    expect(terms).toContain("Terms of Service");
+    expect(home).toContain('href="/terms"');
   });
 
   test("there is a page for addresses that don't exist", () => {
