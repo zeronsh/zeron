@@ -1357,7 +1357,7 @@ function M.Card(c: CardProps): Node
 	}
 end
 
-function M.InstallRow(p: { name: string, mark: string, manual: boolean? }, installing: (() -> boolean)?, on_install: (() -> ())?): Node
+function M.InstallRow(p: { id: string?, name: string, mark: string?, icon: string?, manual: boolean? }, installing: (() -> boolean)?, on_install: (() -> ())?): Node
 	local function busy(): boolean
 		return installing ~= nil and installing()
 	end
@@ -1380,7 +1380,7 @@ function M.InstallRow(p: { name: string, mark: string, manual: boolean? }, insta
 	return Settings.Row {
 		label = p.name,
 		description = if p.manual then locale.t("ds.provider_card.manual", { name = p.name }) else nil,
-		lead = Mark { name = p.mark :: any, size = 32 },
+		lead = AgentMark { label = p.name, seed = p.id, mark = p.mark, icon = p.icon, size = 32 },
 		control = control,
 	}
 end
