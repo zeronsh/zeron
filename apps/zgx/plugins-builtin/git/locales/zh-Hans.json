@@ -132,7 +132,7 @@
     "body_more": "显示完整信息",
     "body_less": "收起",
     "committed_by": "由 {name} 提交",
-    "parents": "父提交",
+    "parents": "{n, plural, other {父提交}}",
     "files": "{n} 个文件",
     "menu": {
       "copy_sha": "复制提交 ID",

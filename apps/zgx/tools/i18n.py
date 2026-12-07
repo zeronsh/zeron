@@ -266,7 +266,7 @@ def scripts():
     for dirpath, dirnames, filenames in os.walk(SCRIPTS):
         dirnames[:] = [d for d in dirnames if d not in (".zgx", "locales")]
         for n in filenames:
-            if n.endswith(".luau"):
+            if n.endswith(".luau") and os.path.join(dirpath, n) != os.path.join(UI, "demos", "files_snapshot.luau"):
                 yield os.path.join(dirpath, n)
 
 
