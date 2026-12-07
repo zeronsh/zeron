@@ -19,6 +19,7 @@ jobs:
   offline-linux:
     if: ${{ !contains(fromJSON(inputs.skip), 'offline-linux') }}
     runs-on: ubuntu-24.04
+    environment: ${{ github.ref == 'refs/heads/main' && 'ci-cache' || '' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -33,6 +34,7 @@ jobs:
           apt-cache: voice
           apt-packages: >-
             libasound2-dev clang libclang-dev pkg-config meson ninja-build
+          sccache-write-token: ${{ secrets.CI_CACHE_WRITE_TOKEN }}
       - name: Native audio and WebRTC AEC3
         run: cargo nextest run --config-file scripts/ci/nextest.toml --locked --no-fail-fast -p zeron-audio --features aec --lib
       - name: Record the pass (CI skips this job while its inputs stay the same)
@@ -45,6 +47,7 @@ jobs:
   windows-runtime:
     if: ${{ !contains(fromJSON(inputs.skip), 'windows-runtime') }}
     runs-on: windows-latest
+    environment: ${{ github.ref == 'refs/heads/main' && 'ci-cache' || '' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -56,6 +59,9 @@ jobs:
       - name: Rust toolchain
         shell: bash
         run: rustup show active-toolchain || rustup toolchain install
+      - uses: ./.github/actions/setup-sccache
+        with:
+          write-token: ${{ secrets.CI_CACHE_WRITE_TOKEN }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}

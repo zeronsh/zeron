@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Restore or save ~/Library/Caches/zgx-ghostty in Cloudflare R2 (ci-cache.zeron.sh/blobs)
+# so this ~485 MB cache never counts against GitHub's 10 GB Actions cache limit.
+
+mode="${1:-}"
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+lock="$root/apps/zgx/Cargo.lock"
+if command -v sha256sum >/dev/null 2>&1; then
+  hash="$(sha256sum "$lock" | awk '{print $1}')"
+else
+  hash="$(shasum -a 256 "$lock" | awk '{print $1}')"
+fi
+
+cache_dir="$HOME/Library/Caches/zgx-ghostty"
+cache_base="${CI_CACHE_URL:-https://ci-cache.zeron.sh}"
+artifact="zgx-ghostty-${hash}.tar.gz"
+url="${cache_base}/blobs/${artifact}"
+marker="${RUNNER_TEMP:-/tmp}/zgx-ghostty-r2-hit"
+
+case "$mode" in
+  restore)
+    mkdir -p "$HOME/Library/Caches"
+    tmp="${RUNNER_TEMP:-/tmp}/${artifact}.download"
+    rm -f "$tmp"
+    if curl --proto '=https' --tlsv1.2 -fsSL --retry 2 --max-time 90 -o "$tmp" "$url" \
+      && tar -xzf "$tmp" -C "$HOME/Library/Caches" \
+      && [ -d "$cache_dir" ]; then
+      rm -f "$tmp"
+      echo "Restored zgx-ghostty cache from ${url}"
+      touch "$marker"
+      if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "hit=true" >> "$GITHUB_OUTPUT"; fi
+    else
+      rm -f "$tmp"
+      echo "No zgx-ghostty cache at ${url}; build will compile libghostty"
+      if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "hit=false" >> "$GITHUB_OUTPUT"; fi
+    fi
+    ;;
+  save)
+    if [ -f "$marker" ]; then
+      echo "zgx-ghostty cache already present in R2; skipping upload"
+      exit 0
+    fi
+    if [ -z "${CI_CACHE_WRITE_TOKEN:-}" ] || [ ! -d "$cache_dir" ]; then
+      exit 0
+    fi
+    tarball="${RUNNER_TEMP:-/tmp}/${artifact}"
+    tar -czf "$tarball" -C "$HOME/Library/Caches" zgx-ghostty
+    if curl --proto '=https' --tlsv1.2 -fsS -X PUT \
+      -H "Authorization: Bearer ${CI_CACHE_WRITE_TOKEN}" \
+      --data-binary "@${tarball}" "$url"; then
+      echo "Uploaded zgx-ghostty cache to ${url}"
+    else
+      echo "::warning::Failed to upload ${artifact} to ${url}"
+    fi
+    rm -f "$tarball"
+    ;;
+  *)
+    echo "usage: $0 restore | save" >&2
+    exit 2
+    ;;
+esac

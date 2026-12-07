@@ -73,6 +73,7 @@ jobs:
     needs: [plan, admit]
     if: fromJSON(needs.plan.outputs.suites).core
     uses: ./.github/workflows/ui-tests.yml
+    secrets: inherit
     with:
       core: true
       pass-key: ${{ fromJSON(needs.plan.outputs.keys).core || '' }}
@@ -103,6 +104,7 @@ jobs:
     needs: [plan, admit]
     if: fromJSON(needs.plan.outputs.suites).voice
     uses: ./.github/workflows/voice-tests.yml
+    secrets: inherit
     with:
       pass-key: ${{ fromJSON(needs.plan.outputs.keys).voice || '' }}
       skip: ${{ toJSON(fromJSON(needs.plan.outputs.skip).voice || fromJSON('[]')) }}
@@ -111,6 +113,7 @@ jobs:
     needs: [plan, admit]
     if: fromJSON(needs.plan.outputs.suites).windows
     uses: ./.github/workflows/windows.yml
+    secrets: inherit
     with:
       pass-key: ${{ fromJSON(needs.plan.outputs.keys).windows || '' }}
       skip: ${{ toJSON(fromJSON(needs.plan.outputs.skip).windows || fromJSON('[]')) }}
@@ -119,6 +122,7 @@ jobs:
     needs: [plan, admit]
     if: fromJSON(needs.plan.outputs.suites).macos
     uses: ./.github/workflows/macos.yml
+    secrets: inherit
     with:
       native: true
       ios: false
@@ -128,6 +132,7 @@ jobs:
     needs: [plan, admit]
     if: fromJSON(needs.plan.outputs.suites).ios
     uses: ./.github/workflows/macos.yml
+    secrets: inherit
     with:
       native: false
       ios: true
@@ -144,6 +149,7 @@ jobs:
       ANDROID_KEY_ALIAS: ${{ github.event_name == 'push' && secrets.ANDROID_KEY_ALIAS || '' }}
       ANDROID_KEY_PASSWORD: ${{ github.event_name == 'push' && secrets.ANDROID_KEY_PASSWORD || '' }}
       CLOUDFLARE_API_TOKEN: ${{ github.event_name == 'push' && secrets.CLOUDFLARE_API_TOKEN || '' }}
+      CI_CACHE_WRITE_TOKEN: ${{ github.ref == 'refs/heads/main' && secrets.CI_CACHE_WRITE_TOKEN || '' }}
     with:
       pass-key: ${{ fromJSON(needs.plan.outputs.keys).android || '' }}
 
@@ -151,6 +157,7 @@ jobs:
     needs: [plan, admit]
     if: fromJSON(needs.plan.outputs.suites).zgx
     uses: ./.github/workflows/zgx-tests.yml
+    secrets: inherit
     with:
       pass-key: ${{ fromJSON(needs.plan.outputs.keys).zgx || '' }}
 

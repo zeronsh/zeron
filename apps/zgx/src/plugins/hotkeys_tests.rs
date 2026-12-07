@@ -85,7 +85,11 @@ fn zeron_s_shortcuts_survive_plugins_coming_and_going() {
     };
     let mut steps = Steps(0x5eed_2026_1103);
     let mut log: Vec<String> = Vec::new();
-    for step in 0..150 {
+    let total_steps: usize = std::env::var("ZERON_STRESS_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(150);
+    for step in 0..total_steps {
         let what = match steps.below(7) {
             0 => {
                 let id = all[steps.below(all.len())];
