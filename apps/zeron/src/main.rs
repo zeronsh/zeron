@@ -1,6 +1,10 @@
 use zeron_cli::{Engines, Launch};
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--builtin-plugins-digest") {
+        println!("{}", zeron_engine::builtin_plugins_digest());
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("mcp-proxy") {
         return zeron_mcp::proxy::run();
     }

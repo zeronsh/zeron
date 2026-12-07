@@ -15,9 +15,20 @@ const adminEnv = {
   ZERON_SUPERADMIN: "founder@zeron.sh"
 };
 const sessionHeaders = async (email: string) => {
-  const session: AdminSession = { v: 1, userId: `user_${email.split("@")[0]}`, email, name: null, orgIds: [], exp: Date.now() + 3_600_000 };
+  const userId = `user_${email.split("@")[0]}`;
+  // Admin access is re-checked against the live WorkOS profile on every request.
+  await workosControl("__users", { id: userId, email });
+  const session: AdminSession = {
+    v: 1,
+    typ: "admin_session",
+    userId,
+    email,
+    name: null,
+    orgIds: [],
+    exp: Date.now() + 3_600_000
+  };
   return {
-    cookie: `__Host-zeron_admin=${await signCookiePayload(`explicit:${SESSION_SECRET}`, session)}`,
+    cookie: `__Host-zeron_admin=${await signCookiePayload(`explicit:${SESSION_SECRET}`, session, "admin_session")}`,
     "x-zeron-admin": "1",
     "content-type": "application/json"
   };

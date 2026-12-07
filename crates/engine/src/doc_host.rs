@@ -596,13 +596,62 @@ pub struct ChatDocHandle {
     sync_cancel: Mutex<CancellationToken>,
     writers: Arc<AtomicUsize>,
     pub(crate) persistence: Option<Arc<crate::chat_persistence::ChatPersistence>>,
-    chat2_pending_local: Mutex<Vec<(String, Vec<u8>)>>,
+    chat2_pending_local: Mutex<Vec<PendingLocalUpdate>>,
+    relay_import_publish: Mutex<RelayImportPublishState>,
     publication_failed: AtomicBool,
+    checkpoint_barrier: AtomicBool,
+    checkpoint_barrier_lock: Mutex<()>,
+    barrier_wake: Arc<tokio::sync::Notify>,
+    checkpoint_too_large_vv: Mutex<Option<loro::VersionVector>>,
     chat2_local_sub: Mutex<Option<loro::Subscription>>,
     relay: Mutex<Option<Arc<relay::ChatRelayState>>>,
     reopen: Mutex<ReopenRefresh>,
     sync_caught_up_logged: AtomicBool,
     _sub: loro::Subscription,
+}
+
+#[derive(Default)]
+struct RelayImportPublishState {
+    in_flight: usize,
+    deferred: Vec<crate::chat2_host::CappedExport>,
+}
+
+pub(crate) struct RelayImportPublishGuard {
+    handle: Arc<ChatDocHandle>,
+    store: Arc<DocsStore>,
+}
+
+impl Drop for RelayImportPublishGuard {
+    fn drop(&mut self) {
+        loop {
+            let batch = {
+                let mut state = lock(&self.handle.relay_import_publish);
+                if state.in_flight == 1 && !state.deferred.is_empty() {
+                    std::mem::take(&mut state.deferred)
+                } else {
+                    state.in_flight = state.in_flight.saturating_sub(1);
+                    return;
+                }
+            };
+            for exported in batch {
+                self.handle.publish_local_export(&self.store, exported);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingLocalKind {
+    Local,
+    Republish,
+    Checkpoint,
+}
+
+#[derive(Clone)]
+struct PendingLocalUpdate {
+    batch_id: String,
+    bytes: Vec<u8>,
+    kind: PendingLocalKind,
 }
 
 #[derive(Default)]
@@ -701,9 +750,560 @@ impl ChatDocHandle {
         lock(&self.relay).as_ref().is_some_and(|state| state.republishes_queue_rows())
     }
 
-    pub(crate) fn republish(&self, bytes: Vec<u8>) {
-        if let Some(client) = &*lock(&self.chat2) {
-            client.enqueue_batch(uuid::Uuid::new_v4().to_string(), bytes);
+    pub(crate) fn is_relay_host(&self) -> bool {
+        lock(&self.relay).as_ref().is_some_and(|state| state.is_hosting())
+    }
+
+    pub(crate) fn has_checkpoint_barrier(&self) -> bool {
+        self.checkpoint_barrier.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn checkpoint_parked_for_size(&self) -> bool {
+        let parked = lock(&self.checkpoint_too_large_vv);
+        parked
+            .as_ref()
+            .is_some_and(|vv| *vv == self.doc.doc().oplog_vv())
+    }
+
+    pub(crate) fn park_checkpoint_too_large(&self, vv: loro::VersionVector) {
+        let mut parked = lock(&self.checkpoint_too_large_vv);
+        if self.doc.doc().oplog_vv() == vv {
+            *parked = Some(vv);
+        } else {
+            *parked = None;
+            drop(parked);
+            if self.has_checkpoint_barrier() {
+                self.barrier_wake.notify_one();
+            }
+        }
+    }
+
+    pub(crate) fn clear_checkpoint_too_large(&self) {
+        *lock(&self.checkpoint_too_large_vv) = None;
+    }
+
+    pub(crate) fn wake_checkpoint_if_parked_for_size(&self) {
+        if !self.has_checkpoint_barrier() {
+            return;
+        }
+        let mut parked = lock(&self.checkpoint_too_large_vv);
+        if parked
+            .as_ref()
+            .is_some_and(|vv| *vv != self.doc.doc().oplog_vv())
+        {
+            *parked = None;
+            drop(parked);
+            self.barrier_wake.notify_one();
+        }
+    }
+
+    pub(crate) fn note_checkpoint_barrier(&self) {
+        let _barrier = lock(&self.checkpoint_barrier_lock);
+        self.checkpoint_barrier.store(true, Ordering::Release);
+        self.barrier_wake.notify_one();
+    }
+
+    pub(crate) fn record_durable_rejection(
+        &self,
+        store: &DocsStore,
+        batch_id: &str,
+    ) -> Result<(), String> {
+        let _barrier = lock(&self.checkpoint_barrier_lock);
+        store
+            .reject_chat_update(&self.chat_id, batch_id)
+            .map_err(|e| e.to_string())?;
+        self.checkpoint_barrier.store(true, Ordering::Release);
+        self.barrier_wake.notify_one();
+        Ok(())
+    }
+
+    pub(crate) fn park_undurable_updates(&self, updates: Vec<(String, Vec<u8>)>) {
+        if updates.is_empty() {
+            return;
+        }
+        let _barrier = lock(&self.checkpoint_barrier_lock);
+        let mut pending = lock(&self.chat2_pending_local);
+        let mut parked: Vec<PendingLocalUpdate> = updates
+            .into_iter()
+            .map(|(batch_id, bytes)| PendingLocalUpdate {
+                batch_id,
+                bytes,
+                kind: PendingLocalKind::Local,
+            })
+            .collect();
+        parked.append(&mut *pending);
+        *pending = parked;
+        self.publication_failed.store(true, Ordering::Release);
+        self.checkpoint_barrier.store(true, Ordering::Release);
+        drop(pending);
+        self.sync_kick.notify_one();
+        self.barrier_wake.notify_one();
+    }
+
+    fn select_uploadable_prefix_locked(
+        &self,
+        store: &DocsStore,
+        _barrier: &std::sync::MutexGuard<'_, ()>,
+    ) -> Result<(Vec<(String, Vec<u8>)>, bool), String> {
+        let (updates, promoted_oversized) =
+            crate::chat2_host::select_uploadable_prefix_in_store(store, &self.chat_id)?;
+        let still_blocked = promoted_oversized
+            || store
+                .has_rejected_chat_updates(&self.chat_id)
+                .unwrap_or(true)
+            || lock(&self.chat2_pending_local)
+                .iter()
+                .any(|entry| entry.kind == PendingLocalKind::Checkpoint);
+        self.checkpoint_barrier
+            .store(still_blocked, Ordering::Release);
+        if still_blocked {
+            self.barrier_wake.notify_one();
+        }
+        Ok((updates, promoted_oversized))
+    }
+
+    pub(crate) fn select_uploadable_prefix(
+        &self,
+        store: &DocsStore,
+    ) -> Result<(Vec<(String, Vec<u8>)>, bool), String> {
+        let barrier = lock(&self.checkpoint_barrier_lock);
+        self.select_uploadable_prefix_locked(store, &barrier)
+    }
+
+    pub(crate) fn release_checkpoint_barrier(&self, store: &DocsStore) {
+        let client_guard = lock(&self.chat2);
+        let relay_state = lock(&self.relay).clone();
+        self.release_checkpoint_barrier_with_client(
+            store,
+            client_guard.as_ref(),
+            relay_state.as_ref(),
+        );
+    }
+
+    fn release_checkpoint_barrier_with_client(
+        &self,
+        store: &DocsStore,
+        client: Option<&zeron_sync::ChatClient>,
+        relay_state: Option<&Arc<relay::ChatRelayState>>,
+    ) -> bool {
+        loop {
+            let epoch_before = client.map(|c| c.rejection_epoch());
+            let (pending, promoted_oversized) = {
+                let barrier = lock(&self.checkpoint_barrier_lock);
+                match self.select_uploadable_prefix_locked(store, &barrier) {
+                    Ok(result) => result,
+                    Err(_) => return false,
+                }
+            };
+            let Some(client) = client else {
+                if promoted_oversized
+                    && let Some(state) = relay_state
+                {
+                    state.publish_oversized_local(&[]);
+                }
+                return promoted_oversized;
+            };
+            let uploadable = match relay_state {
+                Some(state) => state.uploadable(pending),
+                None => pending,
+            };
+            match client.enqueue_replay_prefix(epoch_before.unwrap_or(0), uploadable) {
+                zeron_sync::chat_client::EnqueueReplayResult::Enqueued
+                | zeron_sync::chat_client::EnqueueReplayResult::Deferred => {
+                    if promoted_oversized {
+                        if let Some(state) = relay_state {
+                            state.publish_oversized_local(&[]);
+                        }
+                        client.notify_checkpoint_needed();
+                    }
+                    return promoted_oversized;
+                }
+                zeron_sync::chat_client::EnqueueReplayResult::StaleEpoch => continue,
+            }
+        }
+    }
+
+    pub(crate) fn retire_covered_rejections(&self, store: &DocsStore, vv: &loro::VersionVector) {
+        let mut retired = false;
+        let mut kick_pending = false;
+        {
+            let _barrier = lock(&self.checkpoint_barrier_lock);
+            let mut failed = lock(&self.chat2_pending_local);
+            let mut idx = 0;
+            while idx < failed.len() {
+                let covered = failed[idx].kind == PendingLocalKind::Checkpoint
+                    && loro::LoroDoc::decode_import_blob_meta(&failed[idx].bytes, true)
+                        .ok()
+                        .is_some_and(|meta| vv.includes_vv(&meta.partial_end_vv));
+                if covered {
+                    failed.remove(idx);
+                    retired = true;
+                } else {
+                    idx += 1;
+                }
+            }
+            if failed.is_empty() {
+                self.publication_failed.store(false, Ordering::Release);
+            } else if retired {
+                kick_pending = true;
+            }
+            drop(failed);
+            if let Ok(rejected) = store.rejected_chat_updates(&self.chat_id) {
+                for (batch_id, bytes) in rejected {
+                    let covered = loro::LoroDoc::decode_import_blob_meta(&bytes, true)
+                        .ok()
+                        .is_some_and(|meta| vv.includes_vv(&meta.partial_end_vv));
+                    if covered && store.acknowledge_chat_update(&self.chat_id, &batch_id).is_ok() {
+                        retired = true;
+                    }
+                }
+            }
+        }
+        if kick_pending {
+            self.sync_kick.notify_one();
+        }
+        if retired {
+            self.release_checkpoint_barrier(store);
+        }
+    }
+
+    pub(crate) fn retire_rejection_batch_ids(&self, store: &DocsStore, batch_ids: &[String]) {
+        if batch_ids.is_empty() {
+            return;
+        }
+        let mut retired_any = false;
+        {
+            let _barrier = lock(&self.checkpoint_barrier_lock);
+            for batch_id in batch_ids {
+                match store.acknowledge_chat_update(&self.chat_id, batch_id) {
+                    Ok(()) => retired_any = true,
+                    Err(err) => {
+                        tracing::warn!(%err, "chat2: checkpoint obligation retirement failed; will retry");
+                    }
+                }
+            }
+        }
+        if retired_any {
+            self.release_checkpoint_barrier(store);
+        }
+    }
+
+    pub(crate) fn republish_chunks(&self, store: &DocsStore, chunks: Vec<Vec<u8>>) {
+        if chunks.is_empty() {
+            return;
+        }
+        let client_guard = lock(&self.chat2);
+        let Some(client) = &*client_guard else {
+            return;
+        };
+        let relay_state = lock(&self.relay).clone();
+        if self.publication_failed.load(Ordering::Acquire) {
+            self.flush_pending_local_with_client(store, Some(client), relay_state.as_ref());
+        }
+        let batches: Vec<(String, Vec<u8>)> = chunks
+            .into_iter()
+            .map(|bytes| (uuid::Uuid::new_v4().to_string(), bytes))
+            .collect();
+        if self.publication_failed.load(Ordering::Acquire) {
+            let mut pending = lock(&self.chat2_pending_local);
+            for (batch_id, bytes) in batches {
+                pending.push(PendingLocalUpdate {
+                    batch_id,
+                    bytes,
+                    kind: PendingLocalKind::Republish,
+                });
+            }
+            self.publication_failed.store(true, Ordering::Release);
+            drop(pending);
+            self.sync_kick.notify_one();
+            return;
+        }
+        match store.enqueue_chat_updates(&self.chat_id, &batches) {
+            Ok(()) => {
+                let epoch_before = client.rejection_epoch();
+                let blocked = {
+                    let _barrier = lock(&self.checkpoint_barrier_lock);
+                    self.checkpoint_barrier.load(Ordering::Acquire)
+                };
+                if !blocked
+                    && client.enqueue_replay_prefix(epoch_before, batches)
+                        == zeron_sync::chat_client::EnqueueReplayResult::StaleEpoch
+                {
+                    self.release_checkpoint_barrier_with_client(
+                        store,
+                        Some(client),
+                        relay_state.as_ref(),
+                    );
+                }
+            }
+            Err(err) => {
+                let mut pending = lock(&self.chat2_pending_local);
+                for (batch_id, bytes) in batches {
+                    pending.push(PendingLocalUpdate {
+                        batch_id,
+                        bytes,
+                        kind: PendingLocalKind::Republish,
+                    });
+                }
+                self.publication_failed.store(true, Ordering::Release);
+                drop(pending);
+                self.sync_kick.notify_one();
+                tracing::error!(chat = %self.chat_id, %err, "chat2: durable outbox write failed");
+            }
+        }
+    }
+
+    pub(crate) fn flush_pending_local_with_client(
+        &self,
+        store: &DocsStore,
+        client: Option<&zeron_sync::ChatClient>,
+        relay_state: Option<&Arc<relay::ChatRelayState>>,
+    ) {
+        let persisted = {
+            let _barrier = lock(&self.checkpoint_barrier_lock);
+            let mut failed = lock(&self.chat2_pending_local);
+            if failed.is_empty() {
+                self.publication_failed.store(false, Ordering::Release);
+                return;
+            }
+            let entries: Vec<(&str, &[u8], bool)> = failed
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.batch_id.as_str(),
+                        entry.bytes.as_slice(),
+                        entry.kind == PendingLocalKind::Checkpoint,
+                    )
+                })
+                .collect();
+            if store
+                .enqueue_chat_outbox_entries(&self.chat_id, &entries)
+                .is_err()
+            {
+                return;
+            }
+            if failed
+                .iter()
+                .any(|entry| entry.kind == PendingLocalKind::Checkpoint)
+            {
+                self.checkpoint_barrier.store(true, Ordering::Release);
+                self.barrier_wake.notify_one();
+            }
+            self.publication_failed.store(false, Ordering::Release);
+            std::mem::take(&mut *failed)
+        };
+        let mut notify_checkpoint = false;
+        let mut needs_replay = false;
+        for entry in persisted {
+            match entry.kind {
+                PendingLocalKind::Checkpoint => {
+                    if let Some(state) = relay_state {
+                        state.publish_oversized_local(&entry.bytes);
+                    }
+                    notify_checkpoint = true;
+                }
+                PendingLocalKind::Local => {
+                    if relay_state
+                        .is_some_and(|state| state.publish_local(&entry.batch_id, &entry.bytes))
+                    {
+                        continue;
+                    }
+                    needs_replay = true;
+                }
+                PendingLocalKind::Republish => {
+                    needs_replay = true;
+                }
+            }
+        }
+        if needs_replay && client.is_some() {
+            self.release_checkpoint_barrier_with_client(store, client, relay_state);
+        }
+        if notify_checkpoint
+            && let Some(client) = client
+        {
+            client.notify_checkpoint_needed();
+        }
+    }
+
+    pub(crate) fn begin_relay_import_publish(
+        self: &Arc<Self>,
+        store: Arc<DocsStore>,
+    ) -> RelayImportPublishGuard {
+        lock(&self.relay_import_publish).in_flight += 1;
+        RelayImportPublishGuard {
+            handle: self.clone(),
+            store,
+        }
+    }
+
+    fn publish_local_export(
+        &self,
+        store: &DocsStore,
+        exported: crate::chat2_host::CappedExport,
+    ) {
+        let client_guard = lock(&self.chat2);
+        let relay_state = lock(&self.relay).clone();
+        match exported {
+            crate::chat2_host::CappedExport::Chunks(chunks) => {
+                if self.publication_failed.load(Ordering::Acquire) {
+                    self.flush_pending_local_with_client(
+                        store,
+                        client_guard.as_ref(),
+                        relay_state.as_ref(),
+                    );
+                }
+                let batches: Vec<(String, Vec<u8>)> = chunks
+                    .into_iter()
+                    .map(|bytes| (uuid::Uuid::new_v4().to_string(), bytes))
+                    .collect();
+                if self.publication_failed.load(Ordering::Acquire) {
+                    let mut pending = lock(&self.chat2_pending_local);
+                    for (batch_id, bytes) in batches {
+                        pending.push(PendingLocalUpdate {
+                            batch_id,
+                            bytes,
+                            kind: PendingLocalKind::Local,
+                        });
+                    }
+                    self.publication_failed.store(true, Ordering::Release);
+                    drop(pending);
+                    self.sync_kick.notify_one();
+                } else {
+                    match store.enqueue_chat_updates(&self.chat_id, &batches) {
+                        Ok(()) => {
+                            let epoch_before = client_guard
+                                .as_ref()
+                                .map(|client| client.rejection_epoch());
+                            let blocked = {
+                                let _barrier = lock(&self.checkpoint_barrier_lock);
+                                self.checkpoint_barrier.load(Ordering::Acquire)
+                            };
+                            let mut live_batches = Vec::new();
+                            for (batch_id, bytes) in batches {
+                                if relay_state.as_ref().is_some_and(|state| {
+                                    state.publish_local(&batch_id, &bytes)
+                                }) {
+                                    continue;
+                                }
+                                if !blocked {
+                                    live_batches.push((batch_id, bytes));
+                                }
+                            }
+                            if !live_batches.is_empty()
+                                && let Some(client) = &*client_guard
+                                && client.enqueue_replay_prefix(
+                                    epoch_before.unwrap_or(0),
+                                    live_batches,
+                                ) == zeron_sync::chat_client::EnqueueReplayResult::StaleEpoch
+                            {
+                                self.release_checkpoint_barrier_with_client(
+                                    store,
+                                    Some(client),
+                                    relay_state.as_ref(),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let mut pending = lock(&self.chat2_pending_local);
+                            for (batch_id, bytes) in batches {
+                                pending.push(PendingLocalUpdate {
+                                    batch_id,
+                                    bytes,
+                                    kind: PendingLocalKind::Local,
+                                });
+                            }
+                            self.publication_failed.store(true, Ordering::Release);
+                            drop(pending);
+                            self.sync_kick.notify_one();
+                            tracing::error!(chat = %self.chat_id, %err, "chat2: durable outbox write failed");
+                        }
+                    }
+                }
+            }
+            crate::chat2_host::CappedExport::NeedsCheckpoint { blob } => {
+                tracing::warn!(
+                    chat = %self.chat_id,
+                    bytes = blob.len(),
+                    "chat2: indivisible local update exceeds row cap; routing to checkpoint recovery"
+                );
+                self.enqueue_checkpoint_obligation_with_client(
+                    store,
+                    &client_guard,
+                    relay_state.as_ref(),
+                    blob,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn enqueue_checkpoint_obligation(&self, store: &DocsStore, blob: Vec<u8>) {
+        let client_guard = lock(&self.chat2);
+        let relay_state = lock(&self.relay).clone();
+        self.enqueue_checkpoint_obligation_with_client(
+            store,
+            &client_guard,
+            relay_state.as_ref(),
+            blob,
+        );
+    }
+
+    pub(crate) fn enqueue_checkpoint_obligation_with_client(
+        &self,
+        store: &DocsStore,
+        client_guard: &Option<zeron_sync::ChatClient>,
+        relay_state: Option<&Arc<relay::ChatRelayState>>,
+        blob: Vec<u8>,
+    ) {
+        if self.publication_failed.load(Ordering::Acquire) {
+            self.flush_pending_local_with_client(store, client_guard.as_ref(), relay_state);
+        }
+        let batch_id = uuid::Uuid::new_v4().to_string();
+        let (persisted, kick_sync) = {
+            let _barrier = lock(&self.checkpoint_barrier_lock);
+            self.checkpoint_barrier.store(true, Ordering::Release);
+            self.barrier_wake.notify_one();
+            let mut pending = lock(&self.chat2_pending_local);
+            if !pending.is_empty() {
+                pending.push(PendingLocalUpdate {
+                    batch_id,
+                    bytes: blob.clone(),
+                    kind: PendingLocalKind::Checkpoint,
+                });
+                self.publication_failed.store(true, Ordering::Release);
+                (false, true)
+            } else {
+                drop(pending);
+                match store.enqueue_rejected_chat_update(&self.chat_id, &batch_id, &blob) {
+                    Ok(()) => (true, false),
+                    Err(err) => {
+                        let mut pending = lock(&self.chat2_pending_local);
+                        pending.push(PendingLocalUpdate {
+                            batch_id,
+                            bytes: blob.clone(),
+                            kind: PendingLocalKind::Checkpoint,
+                        });
+                        self.publication_failed.store(true, Ordering::Release);
+                        drop(pending);
+                        tracing::error!(
+                            chat = %self.chat_id,
+                            %err,
+                            "chat2: durable checkpoint obligation write failed"
+                        );
+                        (false, true)
+                    }
+                }
+            }
+        };
+        if kick_sync {
+            self.sync_kick.notify_one();
+        }
+        if persisted {
+            if let Some(state) = relay_state {
+                state.publish_oversized_local(&blob);
+            }
+            if let Some(client) = client_guard {
+                client.notify_checkpoint_needed();
+            }
         }
     }
 
@@ -1880,7 +2480,20 @@ impl DocHost {
             writers: Arc::new(AtomicUsize::new(0)),
             persistence,
             chat2_pending_local: Mutex::new(Vec::new()),
+            relay_import_publish: Mutex::new(RelayImportPublishState::default()),
             publication_failed: AtomicBool::new(false),
+            checkpoint_barrier: AtomicBool::new(
+                self.inner.config.edge.is_some()
+                    && room_gen >= 2
+                    && self
+                        .inner
+                        .store
+                        .has_rejected_chat_updates(chat_id)
+                        .unwrap_or(false),
+            ),
+            checkpoint_barrier_lock: Mutex::new(()),
+            barrier_wake: Arc::new(tokio::sync::Notify::new()),
+            checkpoint_too_large_vv: Mutex::new(None),
             chat2_local_sub: Mutex::new(None),
             relay: Mutex::new(None),
             reopen: Mutex::new(ReopenRefresh::default()),
@@ -1892,36 +2505,44 @@ impl DocHost {
         if self.inner.config.edge.is_some() {
             if room_gen >= 2 {
                 if !self.inner.store.chat_outbox_initialized(chat_id)? {
-                    let updates = crate::chat2_host::publication_updates(doc.doc())
-                        .map_err(EngineError::Other)?;
-                    self.inner.store.initialize_chat_outbox(chat_id, &updates)?;
+                    match crate::chat2_host::publication_updates(doc.doc())
+                        .map_err(EngineError::Other)?
+                    {
+                        crate::chat2_host::CappedExport::Chunks(updates) => {
+                            self.inner.store.initialize_chat_outbox(chat_id, &updates)?;
+                        }
+                        crate::chat2_host::CappedExport::NeedsCheckpoint { blob } => {
+                            tracing::warn!(
+                                chat = %chat_id,
+                                bytes = blob.len(),
+                                "chat2: initial publication contains indivisible oversized op; scheduling checkpoint recovery"
+                            );
+                            self.inner
+                                .store
+                                .initialize_chat_outbox_rejected(chat_id, &blob)?;
+                            handle.note_checkpoint_barrier();
+                        }
+                    }
                 }
                 let weak_push = Arc::downgrade(&handle);
                 let publication_store = self.inner.store.clone();
-                let publication_chat = chat_id.to_string();
-                let publication_kick = self.inner.sync_kick.clone();
                 let own_order = Mutex::new(crate::chat2_host::OwnOpsOrder::new(doc.doc()));
                 let sub = doc
                     .doc()
                     .subscribe_local_update(Box::new(move |bytes: &Vec<u8>| {
                         if let Some(handle) = weak_push.upgrade() {
-                            let client_guard = lock(&handle.chat2);
-                            let relay_state = lock(&handle.relay).clone();
-                            for bytes in lock(&own_order).order(handle.doc.doc(), bytes) {
-                                let batch_id = uuid::Uuid::new_v4().to_string();
-                                if let Err(err) = publication_store.enqueue_chat_update(&publication_chat, &batch_id, &bytes) {
-                                    handle.publication_failed.store(true, Ordering::Release);
-                                    lock(&handle.chat2_pending_local).push((batch_id.clone(), bytes.clone()));
-                                    publication_kick.notify_one();
-                                    tracing::error!(chat = %publication_chat, %err, "chat2: durable outbox write failed");
+                            handle.wake_checkpoint_if_parked_for_size();
+                            let exported = {
+                                let mut order = lock(&own_order);
+                                let exported = order.order(handle.doc.doc(), bytes);
+                                let mut state = lock(&handle.relay_import_publish);
+                                if state.in_flight > 0 {
+                                    state.deferred.push(exported);
+                                    return true;
                                 }
-                                if relay_state.as_ref().is_some_and(|state| state.publish_local(&batch_id, &bytes)) {
-                                    continue;
-                                }
-                                if let Some(client) = &*client_guard {
-                                    client.enqueue_batch(batch_id, bytes);
-                                }
-                            }
+                                exported
+                            };
+                            handle.publish_local_export(&publication_store, exported);
                         }
                         true
                     }));
@@ -2136,17 +2757,13 @@ impl DocHost {
                     if !handle.publication_failed.load(Ordering::Acquire) {
                         continue;
                     }
-                    let _client = lock(&handle.chat2);
-                    let mut failed = lock(&handle.chat2_pending_local);
-                    failed.retain(|(id, bytes)| {
-                        host.inner
-                            .store
-                            .enqueue_chat_update(&handle.chat_id, id, bytes)
-                            .is_err()
-                    });
-                    if failed.is_empty() {
-                        handle.publication_failed.store(false, Ordering::Release);
-                    }
+                    let client_guard = lock(&handle.chat2);
+                    let relay_state = lock(&handle.relay).clone();
+                    handle.flush_pending_local_with_client(
+                        &host.inner.store,
+                        client_guard.as_ref(),
+                        relay_state.as_ref(),
+                    );
                 }
 
                 let durable = match host.inner.store.pending_sync_docs(&disk_cursor, 4) {
@@ -2571,20 +3188,26 @@ impl DocHost {
                         {
                             let mut client_slot = lock(&handle.chat2);
                             if host.inner.edge_disconnected.load(Ordering::Acquire) || cancel.is_cancelled() { return; }
-                            let pending = host.inner.store.pending_chat_updates(&chat).unwrap_or_default();
-                            let pending = match &relay_state {
-                                Some(state) => state.uploadable(pending),
-                                None => pending,
-                            };
-                            for (id, bytes) in pending {
-                                client.enqueue_batch(id, bytes);
-                            }
-                            let pending: Vec<(String, Vec<u8>)> =
-                                lock(&handle.chat2_pending_local).clone();
-                            for (batch_id, update) in pending {
-                                client.enqueue_batch(batch_id, update);
-                            }
                             *client_slot = Some(client);
+                            let client_ref = client_slot.as_ref().unwrap();
+                            let promoted_oversized = handle.release_checkpoint_barrier_with_client(
+                                &host.inner.store,
+                                Some(client_ref),
+                                relay_state.as_ref(),
+                            );
+                            handle.flush_pending_local_with_client(
+                                &host.inner.store,
+                                Some(client_ref),
+                                relay_state.as_ref(),
+                            );
+                            if !promoted_oversized && handle.has_checkpoint_barrier() {
+                                if let Some(state) = &relay_state {
+                                    state.publish_oversized_local(&[]);
+                                }
+                                if !handle.checkpoint_parked_for_size() {
+                                    client_ref.notify_checkpoint_needed();
+                                }
+                            }
                         }
                         tracing::info!(chat = %chat, "chat2 client admitted (catch-up pending)");
                         match relay_state.clone() {
@@ -2595,12 +3218,59 @@ impl DocHost {
                         let checkpoint_weak = weak.clone();
                         host.spawn_sync_worker(cancel.clone(), async move {
                             loop {
+                                let wake = {
+                                    let Some(handle) = checkpoint_weak.upgrade() else { return };
+                                    if checkpoint_host.inner.edge_disconnected.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    if handle.has_checkpoint_barrier()
+                                        && !handle.checkpoint_parked_for_size()
+                                    {
+                                        None
+                                    } else {
+                                        Some(handle.barrier_wake.clone())
+                                    }
+                                };
+                                if let Some(wake) = wake {
+                                    let notified = wake.notified();
+                                    tokio::pin!(notified);
+                                    notified.as_mut().enable();
+                                    let still_parked = checkpoint_weak
+                                        .upgrade()
+                                        .is_none_or(|h| {
+                                            !h.has_checkpoint_barrier()
+                                                || h.checkpoint_parked_for_size()
+                                        });
+                                    if still_parked {
+                                        notified.await;
+                                        continue;
+                                    }
+                                }
                                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                                 let Some(handle) = checkpoint_weak.upgrade() else { return };
                                 if checkpoint_host.inner.edge_disconnected.load(Ordering::Acquire) { return; }
-                                let known = lock(&handle.chat2).as_ref().is_some_and(|c|c.stats().server_known);
-                                if known && checkpoint_host.inner.store.rejected_chat_updates(&handle.chat_id).is_ok_and(|v| !v.is_empty()) {
+                                if !handle.has_checkpoint_barrier()
+                                    || handle.checkpoint_parked_for_size()
+                                {
+                                    continue;
+                                }
+                                let known = lock(&handle.chat2).as_ref().is_some_and(|c| c.stats().server_known);
+                                if !known {
+                                    continue;
+                                }
+                                if !checkpoint_host
+                                    .inner
+                                    .store
+                                    .has_rejected_chat_updates(&handle.chat_id)
+                                    .unwrap_or(false)
+                                {
+                                    handle.release_checkpoint_barrier(&checkpoint_host.inner.store);
+                                    continue;
+                                }
+                                if checkpoint_host.can_post_checkpoint(&handle, "durable-rejection") {
                                     checkpoint_host.spawn_chat2_checkpoint(&handle, "durable-rejection");
+                                } else {
+                                    checkpoint_host.poll_host_checkpoint_for_rejection(&handle).await;
                                 }
                             }
                         });
@@ -2638,23 +3308,26 @@ impl DocHost {
                                 }
                             });
                         }
-                        if host.is_host(&chat) {
+                        {
                             let host = host.clone();
                             let weak = weak.clone();
                             let chat = chat.clone();
+                            let is_host = host.is_host(&chat);
                             host.clone().spawn_sync_worker(cancel.clone(), async move {
                                 use zeron_sync::chat_client::ChatEvent;
                                 loop {
                                     match events.recv().await {
-                                        Ok(ChatEvent::ServerReset) => {
+                                        Ok(ChatEvent::ServerReset) if is_host => {
                                             let Some(handle) = weak.upgrade() else { return };
                                             tracing::warn!(chat = %chat, "chat2 room reset; posting seed checkpoint");
                                             host.spawn_chat2_checkpoint(&handle, "server-reset");
                                         }
                                         Ok(ChatEvent::PushRejected) => {
                                             let Some(handle) = weak.upgrade() else { return };
-                                            tracing::warn!(chat = %chat, "chat2 push rejected; compensating via checkpoint");
-                                            host.spawn_chat2_checkpoint(&handle, "push-rejected");
+                                            if host.can_post_checkpoint(&handle, "push-rejected") {
+                                                tracing::warn!(chat = %chat, "chat2 push rejected; compensating via checkpoint");
+                                                host.spawn_chat2_checkpoint(&handle, "push-rejected");
+                                            }
                                         }
                                         Ok(_) => {}
                                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
@@ -3099,6 +3772,53 @@ impl DocHost {
         self.spawn_chat2_checkpoint(handle, "threshold");
     }
 
+    fn can_post_checkpoint(&self, handle: &ChatDocHandle, reason: &str) -> bool {
+        if let Some(workspace) = self.workspace()
+            && let Ok(Some(chat)) = workspace.chat(&handle.chat_id)
+        {
+            return relay::posts_checkpoint(
+                reason,
+                chat.room_gen.unwrap_or(1),
+                workspace.is_host(&handle.chat_id),
+            );
+        }
+        true
+    }
+
+    async fn poll_host_checkpoint_for_rejection(&self, handle: &Arc<ChatDocHandle>) {
+        if self.inner.edge_disconnected.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(edge) = self.inner.config.edge.clone() else {
+            return;
+        };
+        if let Some(state) = lock(&handle.relay).clone() {
+            state.publish_oversized_local(&[]);
+        }
+        let after = lock(&handle.chat2)
+            .as_ref()
+            .map_or(0, |client| client.stats().head_seq);
+        let Ok(bearer) = edge.bearer().await else {
+            return;
+        };
+        let Some(frontier) = crate::chat2_checkpoint::fetch_chat2_checkpoint_frontier(
+            &self.inner.http,
+            &edge.url,
+            &handle.chat_id,
+            &bearer,
+            after,
+        )
+        .await
+        else {
+            return;
+        };
+        if let Ok(vv) = loro::VersionVector::decode(&frontier)
+            && !vv.is_empty()
+        {
+            handle.retire_covered_rejections(&self.inner.store, &vv);
+        }
+    }
+
     fn spawn_chat2_checkpoint(&self, handle: &Arc<ChatDocHandle>, reason: &'static str) {
         if self.inner.edge_disconnected.load(Ordering::Acquire) {
             return;
@@ -3106,26 +3826,32 @@ impl DocHost {
         let Some(edge) = self.inner.config.edge.clone() else {
             return;
         };
-        if let Some(workspace) = self.workspace()
-            && let Ok(Some(chat)) = workspace.chat(&handle.chat_id)
-            && !relay::posts_checkpoint(reason, chat.room_gen.unwrap_or(1), workspace.is_host(&handle.chat_id))
+        if !self.can_post_checkpoint(handle, reason) {
+            return;
+        }
+        if matches!(reason, "durable-rejection" | "threshold")
+            && handle.checkpoint_parked_for_size()
         {
             return;
         }
         let relay_state = lock(&handle.relay).clone();
         let relay_era = reason.starts_with("relay-")
             || relay_state.as_ref().is_some_and(|state| state.relaying());
-        let stats = match &*lock(&handle.chat2) {
-            Some(client) => client.stats(),
-            None if relay_era => Default::default(),
+        let (stats, client_caught_up) = match &*lock(&handle.chat2) {
+            Some(client) => (client.stats(), client.caught_up()),
+            None if relay_era => (Default::default(), false),
             None => return,
         };
         let chat_id = handle.chat_id.clone();
         if relay_era
             && let Some(state) = &relay_state
-            && (!state.checkpoint_may_run() || !state.caught_up() || state.refused_as_too_large())
         {
-            return;
+            if !state.caught_up() && client_caught_up && stats.server_known {
+                state.mark_caught_up();
+            }
+            if !state.checkpoint_may_run() || !state.caught_up() || state.refused_as_too_large() {
+                return;
+            }
         }
         if handle
             .checkpointing
@@ -3176,6 +3902,11 @@ impl DocHost {
             };
             if !checkpoint_fits(snapshot.len()) {
                 tracing::warn!(chat = %chat_id, bytes = snapshot.len(), reason, "chat2 checkpoint too big for the room; not sent");
+                if let Some(handle) = weak_note.upgrade()
+                    && let Ok(version) = loro::VersionVector::decode(&frontier)
+                {
+                    handle.park_checkpoint_too_large(version);
+                }
                 if let Some(state) = &relay_state {
                     state.checkpoint_refused(413, "", None);
                 }
@@ -3185,11 +3916,25 @@ impl DocHost {
             let Ok(bearer) = edge.bearer().await else {
                 return;
             };
-            let commit_flags = format!(
-                "{}{}",
-                if at_floor { "&atFloor=1" } else { "" },
-                if reason == relay::HEAL_REASON { "&heal=1" } else { "" }
-            );
+            let mut commit_flags = String::new();
+            if at_floor {
+                commit_flags.push_str("&atFloor=1");
+            }
+            if reason == relay::HEAL_REASON {
+                commit_flags.push_str("&heal=1");
+            }
+            if !at_floor && (reason == "durable-rejection" || !covered_rejections.is_empty()) {
+                commit_flags.push_str("&notify=1");
+                if !edge.device_id.is_empty()
+                    && let Ok(mut parsed) = reqwest::Url::parse("http://placeholder/")
+                {
+                    parsed.query_pairs_mut().append_pair("device", &edge.device_id);
+                    if let Some(q) = parsed.query() {
+                        commit_flags.push('&');
+                        commit_flags.push_str(q);
+                    }
+                }
+            }
             let Ok(_permit) = zeron_sync::budget::shared().http(zeron_sync::budget::Priority::Background).await else {
                 return;
             };
@@ -3199,6 +3944,9 @@ impl DocHost {
             match post_chat2_checkpoint(&http, &edge.url, &chat_id, &bearer, seq_covered, &frontier, &commit_flags, snapshot).await {
                 Ok(()) => {
                     tracing::info!(chat = %chat_id, seq_covered, reason, size, parts, "chat2 checkpoint posted");
+                    if let Some(handle) = weak_note.upgrade() {
+                        handle.clear_checkpoint_too_large();
+                    }
                     if let Some(state) = &relay_state
                         && let Ok(version) = loro::VersionVector::decode(&frontier_sent)
                     {
@@ -3207,9 +3955,20 @@ impl DocHost {
                     if relay_state.is_none() && reason == relay::HEAL_REASON {
                         relay_host.finish_rollback_heal(&chat_id);
                     }
-                    for batch_id in &covered_rejections {
-                        if let Err(err) = publication_store.acknowledge_chat_update(&chat_id,batch_id) {
-                            tracing::warn!(%err, "chat2: checkpoint obligation retirement failed; will retry");
+                    if !covered_rejections.is_empty() {
+                        if let Some(handle) = weak_note.upgrade() {
+                            handle.retire_rejection_batch_ids(
+                                &publication_store,
+                                &covered_rejections,
+                            );
+                        } else {
+                            for batch_id in &covered_rejections {
+                                if let Err(err) =
+                                    publication_store.acknowledge_chat_update(&chat_id, batch_id)
+                                {
+                                    tracing::warn!(%err, "chat2: checkpoint obligation retirement failed; will retry");
+                                }
+                            }
                         }
                     }
 
@@ -3222,6 +3981,19 @@ impl DocHost {
                 }
                 Err(CheckpointPost::Rejected(status, body)) => {
                     tracing::warn!(chat = %chat_id, status, %body, size, parts, "chat2 checkpoint rejected");
+                    if status == 413
+                        && let Some(handle) = weak_note.upgrade()
+                        && let Ok(version) = loro::VersionVector::decode(&frontier_sent)
+                    {
+                        handle.park_checkpoint_too_large(version);
+                    }
+                    if status == 409
+                        && relay_state.is_none()
+                        && let Some(handle) = weak_note.upgrade()
+                        && let Some(client) = &*lock(&handle.chat2)
+                    {
+                        client.refresh_checkpoint();
+                    }
                     if let Some(state) = &relay_state {
                         state.checkpoint_failed();
                         state.checkpoint_refused(status, &body, weak_note.upgrade().as_deref());
@@ -7193,6 +7965,317 @@ mod publication_eviction_tests {
         reopened.shutdown_workers().await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_checkpoint_obligation_write_is_retried_into_rejected_outbox() {
+        let _budget_guard = SYNC_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "host".into(),
+                default_harness: HarnessId::Mock,
+                edge: Some(EdgeConfig::with_static_token("http://127.0.0.1:1", "test")),
+            },
+        );
+        let handle = host.open_local("failed-big").unwrap();
+        let ordinary_before = store
+            .pending_non_rejected_chat_updates("failed-big")
+            .unwrap()
+            .len();
+        let db = rusqlite::Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+        db.execute_batch("CREATE TRIGGER injected_checkpoint_failure BEFORE INSERT ON chat_outbox WHEN NEW.doc_id='failed-big' BEGIN SELECT RAISE(FAIL,'injected checkpoint failure'); END;").unwrap();
+
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let payload: String = (0..1_500_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (33 + (seed % 90) as u8) as char
+            })
+            .collect();
+        handle
+            .doc
+            .doc()
+            .get_map("large")
+            .insert("value", payload)
+            .unwrap();
+        handle.doc.doc().commit();
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(handle.publication_failed.load(Ordering::Acquire));
+        assert!(
+            lock(&handle.chat2_pending_local)
+                .iter()
+                .any(|entry| entry.kind == PendingLocalKind::Checkpoint),
+            "failed checkpoint obligation must be retained for scheduler retry"
+        );
+        assert!(store.rejected_chat_updates("failed-big").unwrap().is_empty());
+
+        db.execute_batch("DROP TRIGGER injected_checkpoint_failure;")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while handle.publication_failed.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(lock(&handle.chat2_pending_local).is_empty());
+        assert_eq!(
+            store
+                .pending_non_rejected_chat_updates("failed-big")
+                .unwrap()
+                .len(),
+            ordinary_before,
+            "checkpoint obligation must never be retried as an ordinary row"
+        );
+        assert_eq!(store.rejected_chat_updates("failed-big").unwrap().len(), 1);
+        host.shutdown_workers().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_relay_import_checkpoint_obligation_is_retried_by_scheduler() {
+        let _budget_guard = SYNC_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "host".into(),
+                default_harness: HarnessId::Mock,
+                edge: Some(EdgeConfig::with_static_token("http://127.0.0.1:1", "test")),
+            },
+        );
+        let handle = host.open_local("failed-relay").unwrap();
+        let ordinary_before = store
+            .pending_non_rejected_chat_updates("failed-relay")
+            .unwrap()
+            .len();
+        let db = rusqlite::Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+        db.execute_batch("CREATE TRIGGER injected_relay_checkpoint_failure BEFORE INSERT ON chat_outbox WHEN NEW.doc_id='failed-relay' BEGIN SELECT RAISE(FAIL,'injected relay checkpoint failure'); END;").unwrap();
+
+        let source = loro::LoroDoc::new();
+        source.get_map("large").insert("value", "payload").unwrap();
+        source.commit();
+        let blob = source.export(loro::ExportMode::all_updates()).unwrap();
+        handle.enqueue_checkpoint_obligation(&store, blob);
+
+        assert!(handle.publication_failed.load(Ordering::Acquire));
+        assert!(
+            lock(&handle.chat2_pending_local)
+                .iter()
+                .any(|entry| entry.kind == PendingLocalKind::Checkpoint)
+        );
+        assert!(store.rejected_chat_updates("failed-relay").unwrap().is_empty());
+
+        db.execute_batch("DROP TRIGGER injected_relay_checkpoint_failure;")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while handle.publication_failed.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(lock(&handle.chat2_pending_local).is_empty());
+        assert_eq!(
+            store
+                .pending_non_rejected_chat_updates("failed-relay")
+                .unwrap()
+                .len(),
+            ordinary_before
+        );
+        assert_eq!(
+            store.rejected_chat_updates("failed-relay").unwrap().len(),
+            1
+        );
+        host.shutdown_workers().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_chunk_local_commit_persists_all_chunks_atomically_and_retries_complete_batch() {
+        let _budget_guard = SYNC_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "host".into(),
+                default_harness: HarnessId::Mock,
+                edge: Some(EdgeConfig::with_static_token("http://127.0.0.1:1", "test")),
+            },
+        );
+        let handle = host.open_local("atomic-split").unwrap();
+        let baseline = store
+            .pending_non_rejected_chat_updates("atomic-split")
+            .unwrap()
+            .len();
+
+        let db = rusqlite::Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER fail_second_chunk BEFORE INSERT ON chat_outbox \
+             WHEN NEW.doc_id='atomic-split' \
+             AND (SELECT COUNT(*) FROM chat_outbox WHERE doc_id='atomic-split') >= {} \
+             BEGIN SELECT RAISE(FAIL,'fail second chunk'); END;",
+            baseline + 1
+        ))
+        .unwrap();
+
+        let make_blob = |mut seed: u64| -> String {
+            (0..450_000)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (33 + (seed % 90) as u8) as char
+                })
+                .collect()
+        };
+        let first_val = make_blob(0x1111_2222_3333_4444);
+        let second_val = make_blob(0x5555_6666_7777_8888);
+        let third_val = make_blob(0x9999_aaaa_bbbb_cccc);
+        let map = handle.doc.doc().get_map("parts");
+        map.insert("a", first_val.as_str()).unwrap();
+        map.insert("b", second_val.as_str()).unwrap();
+        map.insert("c", third_val.as_str()).unwrap();
+        handle.doc.doc().commit();
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(handle.publication_failed.load(Ordering::Acquire));
+        assert_eq!(
+            store
+                .pending_non_rejected_chat_updates("atomic-split")
+                .unwrap()
+                .len(),
+            baseline,
+            "failed multi-chunk commit must not leave a partial subset in chat_outbox"
+        );
+        assert!(
+            lock(&handle.chat2_pending_local).len() >= 2,
+            "all chunks of the failed commit must be retained for retry"
+        );
+
+        db.execute_batch("DROP TRIGGER fail_second_chunk;").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while handle.publication_failed.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(lock(&handle.chat2_pending_local).is_empty());
+        let rows = store
+            .pending_non_rejected_chat_updates("atomic-split")
+            .unwrap();
+        assert!(rows.len() >= baseline + 2);
+        let restored = loro::LoroDoc::new();
+        for (_, bytes) in rows {
+            assert!(bytes.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES);
+            restored.import(&bytes).unwrap();
+        }
+        let restored_map = restored.get_map("parts");
+        assert_eq!(
+            restored_map
+                .get("a")
+                .unwrap()
+                .into_value()
+                .unwrap()
+                .into_string()
+                .unwrap()
+                .as_ref(),
+            first_val.as_str()
+        );
+        assert_eq!(
+            restored_map
+                .get("b")
+                .unwrap()
+                .into_value()
+                .unwrap()
+                .into_string()
+                .unwrap()
+                .as_ref(),
+            second_val.as_str()
+        );
+        assert_eq!(
+            restored_map
+                .get("c")
+                .unwrap()
+                .into_value()
+                .unwrap()
+                .into_string()
+                .unwrap()
+                .as_ref(),
+            third_val.as_str()
+        );
+        host.shutdown_workers().await;
+    }
+
+    #[tokio::test]
+    async fn publication_failed_stays_set_while_pending_local_is_nonempty_under_frontier_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "host".into(),
+                default_harness: HarnessId::Mock,
+                edge: Some(EdgeConfig::with_static_token("http://127.0.0.1:1", "test")),
+            },
+        );
+        let handle = host.open_local("flag-sync").unwrap();
+
+        let cp_doc = loro::LoroDoc::new();
+        cp_doc.get_text("t").insert(0, "covered-obligation").unwrap();
+        cp_doc.commit();
+        let cp_bytes = cp_doc.export(loro::ExportMode::all_updates()).unwrap();
+        let cp_vv = cp_doc.oplog_vv();
+
+        let db = rusqlite::Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_flag_sync BEFORE INSERT ON chat_outbox \
+             WHEN NEW.doc_id='flag-sync' \
+             BEGIN SELECT RAISE(FAIL, 'simulated disk error'); END;",
+        )
+        .unwrap();
+
+        handle.enqueue_checkpoint_obligation(&store, cp_bytes);
+        handle
+            .doc
+            .doc()
+            .get_text("body")
+            .insert(0, "failed local behind obligation")
+            .unwrap();
+        handle.doc.doc().commit();
+
+        assert!(handle.publication_failed.load(Ordering::Acquire));
+        assert_eq!(lock(&handle.chat2_pending_local).len(), 2);
+
+        handle.retire_covered_rejections(&store, &cp_vv);
+        assert!(
+            handle.publication_failed.load(Ordering::Acquire),
+            "retiring covered checkpoint must keep publication_failed set while failed local entry remains"
+        );
+        assert_eq!(lock(&handle.chat2_pending_local).len(), 1);
+
+        db.execute_batch("DROP TRIGGER fail_flag_sync;").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while handle.publication_failed.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("remaining failed local entry should flush once SQLite recovers");
+        assert!(lock(&handle.chat2_pending_local).is_empty());
+        assert!(!store.pending_non_rejected_chat_updates("flag-sync").unwrap().is_empty());
+
+        host.shutdown_workers().await;
+    }
+
     #[tokio::test]
     async fn caller_and_watch_protect_the_open_to_attach_handoff() {
         let dir = tempfile::tempdir().unwrap();
@@ -7277,6 +8360,72 @@ mod publication_eviction_tests {
         let same = host.open("local").unwrap();
         assert!(Arc::ptr_eq(&handle, &same));
         assert!(handle.sync_requested.load(Ordering::Acquire));
+        host.shutdown_workers().await;
+    }
+
+    #[tokio::test]
+    async fn local_updates_during_relay_import_wait_behind_registered_checkpoint_obligation() {
+        let _budget_guard = SYNC_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "writer".into(),
+                default_harness: HarnessId::Mock,
+                edge: Some(EdgeConfig::with_static_token("http://127.0.0.1:1", "test")),
+            },
+        );
+        let handle = host.open_local("relay-import-defer").unwrap();
+        for (id, _) in store.pending_chat_updates("relay-import-defer").unwrap() {
+            store.acknowledge_chat_update("relay-import-defer", &id).unwrap();
+        }
+        assert!(store.pending_chat_updates("relay-import-defer").unwrap().is_empty());
+
+        let guard = handle.begin_relay_import_publish(store.clone());
+
+        let remote = loro::LoroDoc::new();
+        remote.set_peer_id(777).unwrap();
+        remote.get_text("body").insert(0, "oversized-prerequisite").unwrap();
+        remote.commit();
+        let remote_bytes = remote.export(loro::ExportMode::all_updates()).unwrap();
+        handle.doc.import_with(&remote_bytes, "").unwrap();
+
+        handle
+            .doc
+            .doc()
+            .get_text("body")
+            .insert(22, "-dependent-local")
+            .unwrap();
+        handle.doc.doc().commit();
+
+        assert!(
+            store.pending_chat_updates("relay-import-defer").unwrap().is_empty(),
+            "dependent local row must wait until relay import registers recovery"
+        );
+
+        handle.enqueue_checkpoint_obligation(&store, remote_bytes);
+        drop(guard);
+
+        assert!(handle.has_checkpoint_barrier());
+        assert!(
+            store
+                .pending_uploadable_chat_updates("relay-import-defer")
+                .unwrap()
+                .is_empty(),
+            "rejected obligation must precede dependent local row in outbox"
+        );
+        assert_eq!(
+            store.rejected_chat_updates("relay-import-defer").unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store
+                .pending_non_rejected_chat_updates("relay-import-defer")
+                .unwrap()
+                .len(),
+            1
+        );
         host.shutdown_workers().await;
     }
 

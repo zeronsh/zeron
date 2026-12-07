@@ -42,6 +42,7 @@ fn spec(dir: &Path, limits: Limits) -> Spec {
     Spec {
         plugin: "svc".into(),
         dir: dir.to_path_buf(),
+        verified: None,
         entry: "service.luau".into(),
         device: json!({ "id": "dev-1", "name": "Laptop" }),
         store: Some(dir.join(".store.json")),

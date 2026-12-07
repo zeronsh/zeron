@@ -3,9 +3,11 @@ import { readJsonObject, upstream, type FetchFn, type GrantMaterial } from "./ty
 
 export const CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 export const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
-const ANTIGRAVITY_API = "https://daily-cloudcode-pa.googleapis.com";
-export const ANTIGRAVITY_TIER_URL = `${ANTIGRAVITY_API}/v1internal:loadCodeAssist`;
-export const ANTIGRAVITY_USAGE_URL = `${ANTIGRAVITY_API}/v1internal:retrieveUserQuotaSummary`;
+const ANTIGRAVITY_PROD_API = "https://cloudcode-pa.googleapis.com";
+const ANTIGRAVITY_DAILY_API = "https://daily-cloudcode-pa.googleapis.com";
+export const ANTIGRAVITY_TIER_URL = `${ANTIGRAVITY_PROD_API}/v1internal:loadCodeAssist`;
+export const ANTIGRAVITY_USAGE_URL = `${ANTIGRAVITY_DAILY_API}/v1internal:retrieveUserQuotaSummary`;
+export const ANTIGRAVITY_PROD_USAGE_URL = `${ANTIGRAVITY_PROD_API}/v1internal:retrieveUserQuotaSummary`;
 
 export type UsageOutcome =
   | { readonly kind: "ok"; readonly body: Record<string, unknown> }
@@ -55,7 +57,12 @@ const antigravityUsage = async (material: GrantMaterial, fetchFn: FetchFn): Prom
   if (!assist) return NOT_JSON;
   const project = material.settings?.project_id || assistProject(assist);
   if (!project) return { kind: "failed", reason: "Google named no project for this login" };
-  const usageResponse = await upstream(fetchFn, ANTIGRAVITY_USAGE_URL, {
+  const usesGcpTos =
+    typeof assist.paidTier === "object" &&
+    assist.paidTier !== null &&
+    (assist.paidTier as Record<string, unknown>).usesGcpTos === true;
+  const usageUrl = usesGcpTos ? ANTIGRAVITY_PROD_USAGE_URL : ANTIGRAVITY_USAGE_URL;
+  const usageResponse = await upstream(fetchFn, usageUrl, {
     method: "POST",
     headers,
     body: JSON.stringify({ project })

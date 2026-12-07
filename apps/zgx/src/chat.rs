@@ -40,6 +40,9 @@ struct Chats {
     held_watch: RefCell<Option<Watch>>,
     made_here: RefCell<Vec<String>>,
     creating: RefCell<HashMap<String, Json>>,
+    /// Hosts the engine named when it made a chat, kept until WatchChats
+    /// lists the chat with its own, so a snapshot from before it can't lose it.
+    made_hosts: RefCell<HashMap<String, String>>,
     starting: RefCell<HashMap<String, Json>>,
     after_create: RefCell<HashMap<String, Vec<Value>>>,
     rpc: RefCell<Option<Rpc>>,
@@ -1011,6 +1014,7 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
     host.action("chat.create_failed", move |id| {
         let id = text(&id);
         c.creating.borrow_mut().remove(&id);
+        c.made_hosts.borrow_mut().remove(&id);
         c.starting.borrow_mut().remove(&id);
         c.after_create.borrow_mut().remove(&id);
         c.made_here.borrow_mut().retain(|m| *m != id);
@@ -1224,6 +1228,7 @@ impl Chats {
                     }
                 }
                 me.made_here.borrow_mut().extend(kept);
+                me.forget_listed_hosts(frame.list);
                 me.starting
                     .borrow_mut()
                     .retain(|id, sent| chats.get(id).is_none_or(|c| c["config"]["harness"] != sent["harness"]));
@@ -1824,7 +1829,22 @@ impl Chats {
         if !self.chats.borrow().contains_key(id) {
             self.made_here.borrow_mut().push(id.to_owned());
         }
-        self.chats.borrow_mut().entry(id.to_owned()).or_insert(row);
+        // A row may already be here (the composer's stub while a chat is being
+        // created): fill in what it lacks, such as the host device, so the
+        // first send's files go to the device that runs the chat.
+        if let Some(device) = row["deviceId"].as_str().filter(|d| !d.is_empty()) {
+            self.made_hosts.borrow_mut().insert(id.to_owned(), device.to_owned());
+        }
+        if let Some(stub) = self.creating.borrow_mut().get_mut(id) {
+            fill_missing(stub, &row);
+        }
+        let mut chats = self.chats.borrow_mut();
+        match chats.get_mut(id) {
+            Some(have) => fill_missing(have, &row),
+            None => {
+                chats.insert(id.to_owned(), row);
+            }
+        }
     }
 
     fn running(&self, id: &str) -> bool {
@@ -1861,6 +1881,36 @@ impl Chats {
     fn target(&self, chat: &Json) -> Option<String> {
         let device = chat["deviceId"].as_str()?;
         (self.here.borrow().as_deref() != Some(device)).then(|| device.to_owned())
+    }
+
+    /// Lets go of a made chat's host once WatchChats itself lists the chat
+    /// with one; rows the client put back don't count.
+    fn forget_listed_hosts(&self, list: &Json) {
+        let Some(rows) = list.as_array() else { return };
+        self.made_hosts.borrow_mut().retain(|id, _| {
+            !rows.iter().any(|r| {
+                r["id"].as_str() == Some(id.as_str()) && r["deviceId"].as_str().is_some_and(|d| !d.is_empty())
+            })
+        });
+    }
+
+    /// Where a send's files go: the chat row's host, or for a chat made a
+    /// moment ago whose row isn't listed yet, the host the engine named.
+    fn send_target(&self, id: &str, chat: &Json) -> Option<String> {
+        if chat["deviceId"].as_str().is_some_and(|d| !d.is_empty()) {
+            return self.target(chat);
+        }
+        let made = self.made_hosts.borrow().get(id).cloned()?;
+        self.target(&json!({ "deviceId": made }))
+    }
+}
+
+fn fill_missing(row: &mut Json, from: &Json) {
+    let (Some(row), Some(from)) = (row.as_object_mut(), from.as_object()) else { return };
+    for (key, value) in from {
+        if row.get(key).is_none_or(Json::is_null) {
+            row.insert(key.clone(), value.clone());
+        }
     }
 }
 
@@ -2174,6 +2224,7 @@ impl View {
                     open.waiting = item["items"].as_array().cloned().unwrap_or_default();
                 }
                 view.publish_session();
+                view.publish_messages();
             }
         });
         if let Some(open) = self.open.borrow_mut().as_mut() {
@@ -2582,7 +2633,7 @@ impl View {
             chats.starts_with(&id, merged_config(&chat["config"], &req));
             chats.publish_views();
         }
-        let target = chats.target(&chat);
+        let target = chats.send_target(&id, &chat);
         let words = req.field("text").map(text).unwrap_or_default();
         let message_id = req
             .field("message_id")
@@ -6931,6 +6982,52 @@ mod tests {
         );
         assert_eq!(agent(&chats).as_deref(), Some("codex"));
         assert!(matches!(session_value(&chats, &open, false).field("model"), None | Some(Value::Nil)));
+    }
+
+    #[test]
+    fn a_made_chat_learns_its_host_even_over_the_composers_stub() {
+        let chats = Chats::default();
+        let stub = json!({ "id": "c", "cloud": true, "spaceId": "p" });
+        chats.creating.borrow_mut().insert("c".into(), stub.clone());
+        chats.made("c", stub);
+        assert_eq!(chats.target(&chats.chat("c").unwrap()), None, "no host known yet");
+        chats.made("c", json!({ "id": "c", "deviceId": "cloud-abc", "spaceId": "other" }));
+        let row = chats.chat("c").unwrap();
+        assert_eq!(row["deviceId"], "cloud-abc");
+        assert_eq!(row["spaceId"], "p", "what the row had stays");
+        assert_eq!(chats.creating.borrow()["c"]["deviceId"], "cloud-abc", "a WatchChats refill keeps the host");
+        *chats.here.borrow_mut() = Some("laptop".into());
+        assert_eq!(chats.target(&row).as_deref(), Some("cloud-abc"));
+    }
+
+    #[test]
+    fn a_first_send_keeps_the_made_host_when_an_older_snapshot_drops_the_row() {
+        let chats = Chats::default();
+        *chats.here.borrow_mut() = Some("laptop".into());
+        assert_eq!(chats.send_target("c", &Json::Null), None, "nothing known: here");
+        chats.made("c", json!({ "id": "c", "spaceId": "p", "deviceId": "desktop" }));
+        chats.chats.borrow_mut().remove("c");
+        assert_eq!(chats.send_target("c", &Json::Null).as_deref(), Some("desktop"));
+        let listed = json!({ "id": "c", "deviceId": "laptop" });
+        assert_eq!(chats.send_target("c", &listed), None, "the listed row's host wins");
+    }
+
+    #[test]
+    fn a_made_host_outlasts_watch_frames_until_one_lists_the_chat() {
+        let chats = Chats::default();
+        *chats.here.borrow_mut() = Some("laptop".into());
+        chats.made("c", json!({ "id": "c", "deviceId": "cloud-abc" }));
+        let before = json!([{ "id": "other", "deviceId": "laptop" }]);
+        chats.forget_listed_hosts(&before);
+        chats.chats.borrow_mut().remove("c");
+        chats.forget_listed_hosts(&before);
+        assert_eq!(chats.send_target("c", &Json::Null).as_deref(), Some("cloud-abc"), "frames before the chat keep it");
+        let hostless = json!({ "id": "c", "deviceId": "" });
+        chats.forget_listed_hosts(&json!([hostless.clone()]));
+        assert!(chats.made_hosts.borrow().contains_key("c"), "a listed row with no host doesn't count");
+        assert_eq!(chats.send_target("c", &hostless).as_deref(), Some("cloud-abc"), "nor does it override the made host");
+        chats.forget_listed_hosts(&json!([{ "id": "c", "deviceId": "cloud-abc" }]));
+        assert!(chats.made_hosts.borrow().is_empty(), "the listed host takes over");
     }
 
     #[test]

@@ -179,8 +179,7 @@ export type CardProps = {
 	on_add_to: ((provider: string) -> ())?,
 	on_add_key: ((provider: string, key: string, name: string?, base_url: string?) -> any)?,
 	on_rename: ((a: Account, name: string) -> any)?,
-	keys_here: (() -> boolean)?,
-	keys_kept: (() -> string)?,
+	keys_kept: (() -> string?)?,
 	key_request: (() -> string?)?,
 	key_request_seen: (() -> ())?,
 	note: (() -> string?)?,
@@ -729,7 +728,12 @@ local function waiting(provider: Provider, settle: (next: string) -> (), note: (
 	}
 end
 
-local function code_row(provider: Provider, settle: (next: string) -> (), on_code: ((code: string) -> ())?): Node
+local function code_row(
+	provider: Provider,
+	settle: (next: string) -> (),
+	on_code: ((code: string) -> ())?,
+	note: (() -> string?)?
+): Node
 	return ui.component(function(): Node
 		local code = ui.use_state("")
 		local function finish()
@@ -740,7 +744,13 @@ local function code_row(provider: Provider, settle: (next: string) -> (), on_cod
 		end
 		return Settings.Row {
 			label = locale.t("ds.provider_card.paste_code"),
-			description = locale.t("ds.provider_card.paste_code_hint", { name = provider.name }),
+			description = function(): string
+				local msg = if note then note() else nil
+				if msg and msg ~= "" then
+					return msg
+				end
+				return locale.s("ds.provider_card.paste_code_hint", { name = provider.name })
+			end,
 			lead = M.disc(Icon { name = "keyboard", size = 16 }),
 			stacked = true,
 			control = ui.row {
@@ -847,7 +857,7 @@ local function login_row(c: CardProps, group: State<AccountGroup>, kind: () -> s
 			if k == "waiting" then
 				return waiting(named, c.settle, c.login_note, c)
 			elseif k == "code" then
-				return code_row(named, c.settle, c.on_code)
+				return code_row(named, c.settle, c.on_code, c.login_note)
 			elseif k == "failed" then
 				return failed(named, c.settle, c.login_note, c)
 			end
@@ -925,7 +935,6 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 				local message = if type(err) == "table" then err.message else tostring(err)
 				why:set(if message == "offline"
 					then locale.s("ds.provider_card.key_offline")
-					elseif message == "remote" then locale.s("ds.provider_card.key_remote", { name = c.provider.name })
 					else message or locale.s("ds.provider_card.key_failed"))
 				focus_key()
 			end)
@@ -990,9 +999,8 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 						autofocus = true,
 						input_ref = input,
 						hint = function(): string
-							return if c.keys_kept
-								then c.keys_kept()
-								else locale.s("ds.provider_card.key_kept", { agent = c.provider.name })
+							return (if c.keys_kept then c.keys_kept() else nil)
+								or locale.s("ds.provider_card.key_kept", { agent = c.provider.name })
 						end,
 						error = function(): string?
 							local w = why:get()
@@ -1019,7 +1027,7 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 							return busy:get()
 						end,
 					} else nil,
-					if c.keys_kept then nil else TextField {
+					TextField {
 						value = name,
 						label = locale.t("ds.provider_card.key_name_optional"),
 						placeholder = locale.t("ds.provider_card.key_name_placeholder"),
@@ -1126,11 +1134,8 @@ local function rename_dialog(c: CardProps, open: State<boolean>, target: State<A
 end
 
 local function key_row_foot(c: CardProps, keyed: () -> { AccountGroup }, open_keys: (provider: string?) -> ()): Node
-	local function keys_here(): boolean
-		return c.keys_here == nil or c.keys_here()
-	end
 	return ui.show(function(): boolean
-		return keys_here() and #keyed() > 0
+		return #keyed() > 0
 	end, ui.column {
 		w_full = true,
 		id = `account-add-key-{c.provider.id}`,
@@ -1309,7 +1314,7 @@ function M.Card(c: CardProps): Node
 		if kind == "waiting" then
 			return waiting(provider, c.settle, c.login_note, c)
 		elseif kind == "code" then
-			return code_row(provider, c.settle, c.on_code)
+			return code_row(provider, c.settle, c.on_code, c.login_note)
 		elseif kind == "failed" then
 			return failed(provider, c.settle, c.login_note, c)
 		end
@@ -1352,7 +1357,7 @@ function M.Card(c: CardProps): Node
 	}
 end
 
-function M.InstallRow(p: { name: string, mark: string, manual: boolean? }, installing: (() -> boolean)?, on_install: (() -> ())?): Node
+function M.InstallRow(p: { id: string?, name: string, mark: string?, icon: string?, manual: boolean? }, installing: (() -> boolean)?, on_install: (() -> ())?): Node
 	local function busy(): boolean
 		return installing ~= nil and installing()
 	end
@@ -1375,7 +1380,7 @@ function M.InstallRow(p: { name: string, mark: string, manual: boolean? }, insta
 	return Settings.Row {
 		label = p.name,
 		description = if p.manual then locale.t("ds.provider_card.manual", { name = p.name }) else nil,
-		lead = Mark { name = p.mark :: any, size = 32 },
+		lead = AgentMark { label = p.name, seed = p.id, mark = p.mark, icon = p.icon, size = 32 },
 		control = control,
 	}
 end

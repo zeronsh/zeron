@@ -11,10 +11,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -135,11 +132,16 @@ impl ProbeMemory {
 }
 #[derive(Clone)]
 pub struct PreviewService(Arc<Inner>);
+struct TaskRegistry {
+    started: bool,
+    closed: bool,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
 struct Inner {
     catalog: Catalog,
     stop: CancellationToken,
-    started: AtomicBool,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    tasks: Mutex<TaskRegistry>,
     callback_routes: CallbackRoutes,
     callback_tunnels: CallbackTunnels,
     signaling_wake: Arc<tokio::sync::Notify>,
@@ -247,8 +249,11 @@ impl PreviewService {
             scan_wake: Arc::new(tokio::sync::Notify::new()),
             catalog: Catalog::open(file, device_id, device_name)?,
             stop: CancellationToken::new(),
-            started: AtomicBool::new(false),
-            tasks: Mutex::new(Vec::new()),
+            tasks: Mutex::new(TaskRegistry {
+                started: false,
+                closed: false,
+                handles: Vec::new(),
+            }),
             callback_routes: CallbackRoutes::notifying(signaling_wake.clone()),
             callback_tunnels: CallbackTunnels::default(),
             signaling_wake,
@@ -335,17 +340,30 @@ impl PreviewService {
         );
         Arc::new(move || routes.any_live() || tunnels.any_live())
     }
-    pub async fn start(&self, projects: Projects, signaling: Option<signaling::Config>) {
-        if self.0.started.swap(true, Ordering::SeqCst) {
-            return;
-        }
+    pub async fn start(
+        &self,
+        projects: Projects,
+        signaling: Option<signaling::Config>,
+    ) -> std::io::Result<()> {
         let connector = Arc::new(LocalConnector(
             self.0.catalog.clone(),
             self.0.callback_routes.clone(),
             self.0.streams.clone(),
             self.0.scan_wake.clone(),
         ));
-        let local = mux::local(connector.clone(), self.0.stop.child_token());
+        let mut tasks = self.0.tasks.lock().unwrap();
+        if tasks.started || tasks.closed || self.0.stop.is_cancelled() {
+            return Ok(());
+        }
+        let local = match mux::local(connector.clone(), self.0.stop.child_token()) {
+            Ok(local) => local,
+            Err(error) => {
+                if tasks.closed || self.0.stop.is_cancelled() {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
         let (peers, output) = Peers::new(
             self.0.catalog.device_id().into(),
             connector,
@@ -384,7 +402,7 @@ impl PreviewService {
                 tokio::select! { _ = proxy_stop.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(2)) => {} }
             }
         });
-        self.0.tasks.lock().unwrap().push(listener_task);
+        tasks.handles.push(listener_task);
         let catalog = self.0.catalog.clone();
         let stop = self.0.stop.clone();
         let wake = self.0.scan_wake.clone();
@@ -470,10 +488,9 @@ impl PreviewService {
                 }
             }
         });
-        let mut tasks = self.0.tasks.lock().unwrap();
-        tasks.push(scanner);
+        tasks.handles.push(scanner);
         if let Some(config) = signaling {
-            tasks.push(tokio::spawn(signaling::run_signing_in(
+            tasks.handles.push(tokio::spawn(signaling::run_signing_in(
                 config,
                 self.0.catalog.clone(),
                 peers,
@@ -483,6 +500,8 @@ impl PreviewService {
                 self.signing_in(),
             )));
         }
+        tasks.started = true;
+        Ok(())
     }
     pub fn stop(&self) {
         self.0.stop.cancel();
@@ -490,8 +509,12 @@ impl PreviewService {
     }
     pub async fn shutdown(&self) {
         self.stop();
-        let tasks = std::mem::take(&mut *self.0.tasks.lock().unwrap());
-        for task in tasks {
+        let handles = {
+            let mut tasks = self.0.tasks.lock().unwrap();
+            tasks.closed = true;
+            std::mem::take(&mut tasks.handles)
+        };
+        for task in handles {
             let _ = task.await;
         }
     }
@@ -782,5 +805,85 @@ mod tests {
         }
         let probe = memory.plan(vec![((), listener(7, 8081))], now).probe;
         assert_eq!(probe.len(), 1, "still retried once per max backoff");
+    }
+    #[tokio::test]
+    async fn start_after_stop_exits_cleanly_without_spawning_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = PreviewService::new(
+            dir.path().join("names.json"),
+            "dev".into(),
+            "Dev".into(),
+        )
+        .unwrap();
+        service.stop();
+        service
+            .start(Arc::new(Scope::default), None)
+            .await
+            .unwrap();
+        assert!(service.0.tasks.lock().unwrap().handles.is_empty());
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_start_and_shutdown_leaves_no_unjoined_tasks() {
+        for _ in 0..8 {
+            let dir = tempfile::tempdir().unwrap();
+            let service = PreviewService::new(
+                dir.path().join("names.json"),
+                "dev".into(),
+                "Dev".into(),
+            )
+            .unwrap();
+            let starter = service.clone();
+            let stopper = service.clone();
+            let start_task = tokio::spawn(async move {
+                let _ = starter.start(Arc::new(Scope::default), None).await;
+            });
+            let stop_task = tokio::spawn(async move {
+                stopper.shutdown().await;
+            });
+            start_task.await.unwrap();
+            stop_task.await.unwrap();
+            let registry = service.0.tasks.lock().unwrap();
+            assert!(registry.closed);
+            assert!(registry.handles.is_empty());
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn start_on_shutting_down_runtime_returns_error_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = PreviewService::new(
+            dir.path().join("names.json"),
+            "dev".into(),
+            "Dev".into(),
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        drop(rt);
+        let _guard = handle.enter();
+        let result = futures::executor::block_on(service.start(Arc::new(Scope::default), None));
+        assert!(result.is_err());
+        assert!(!service.0.tasks.lock().unwrap().started);
+        let barrier = std::sync::Barrier::new(2);
+        let (r1, r2) = std::thread::scope(|scope| {
+            let t1 = scope.spawn(|| {
+                let _guard = handle.enter();
+                barrier.wait();
+                futures::executor::block_on(service.start(Arc::new(Scope::default), None))
+            });
+            let t2 = scope.spawn(|| {
+                let _guard = handle.enter();
+                barrier.wait();
+                futures::executor::block_on(service.start(Arc::new(Scope::default), None))
+            });
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+        assert!(r1.is_err());
+        assert!(r2.is_err());
+        assert!(!service.0.tasks.lock().unwrap().started);
     }
 }

@@ -45,10 +45,11 @@ import {
   type FoundInstallation,
   type ListedRepo
 } from "./providers/github-repos";
-import type { FetchFn, GrantMaterial, ProviderAdapter } from "./providers/types";
+import { isObject, type FetchFn, type GrantMaterial, type ProviderAdapter } from "./providers/types";
 import { fetchUsage, hasUsage } from "./providers/usage";
 import { fail, ok, type VaultFailure } from "./result";
 
+const SINGLE_USE_REFRESH: ReadonlySet<string> = new Set(["claude", "codex"]);
 export const REFRESH_BACKOFF_MS = 60_000;
 const MAX_FLOWS = 5;
 const CANARY_KEEP = 60;
@@ -163,6 +164,39 @@ export const cleanProfile = (profile: VaultAccountProfile | undefined): VaultAcc
     if (typeof value === "string" && value.trim() && value.length <= PROFILE_FIELD_MAX) out[key] = value.trim();
   }
   return out;
+};
+
+const KEY_NAME_MAX = 48;
+const KEY_FRAGMENT = 8;
+const KEY_PREFIXES = ["sk-", "sk_", "xai-", "aiza", "ghp_", "gho_", "ghu_", "ghs_", "github_pat_"];
+
+const looksLikeAKey = (name: string): boolean =>
+  name
+    .split(/\s+/)
+    .some(
+      (word) =>
+        KEY_PREFIXES.some((prefix) => word.toLowerCase().startsWith(prefix)) ||
+        word.split(/[^A-Za-z0-9_-]/).some((run) => run.length >= 16)
+    );
+
+const holdsTheKey = (name: string, secret: unknown): boolean => {
+  const key = isObject(secret) ? secret.key : undefined;
+  if (typeof key !== "string" || key === "") return false;
+  const squashed = [...name.replace(/\s+/g, "")];
+  if (squashed.join("").includes(key)) return true;
+  for (let i = 0; i + KEY_FRAGMENT <= squashed.length; i++) {
+    if (key.includes(squashed.slice(i, i + KEY_FRAGMENT).join(""))) return true;
+  }
+  return false;
+};
+
+export const keyNameRefusal = (name: string | undefined, secret: unknown): string | undefined => {
+  if (name === undefined) return undefined;
+  if ([...name].length > KEY_NAME_MAX || /[\u0000-\u001f\u007f]/.test(name)) {
+    return `a key's name is one short line, ${KEY_NAME_MAX} characters at most`;
+  }
+  if (looksLikeAKey(name) || holdsTheKey(name, secret)) return "that name looks like a key; give it a name instead";
+  return undefined;
 };
 
 const flowAad = (userId: string, flowId: string): string => `${userId}|github|flow:${flowId}`;
@@ -408,7 +442,10 @@ export class VaultAccount extends DurableObject<Env> {
       if (!adapter.parseUpload) return fail("bad_request", `${provider} cannot be uploaded; use the device flow`);
       const parsed = adapter.parseUpload(material, Date.now());
       if (!parsed.ok) return fail("bad_request", parsed.message);
-      const stored = await this.store(parsed.secret, authorizedDevices, cleanProfile(profile));
+      const cleaned = cleanProfile(profile);
+      const refused = isKeyProvider(provider) ? keyNameRefusal(cleaned.displayName, parsed.secret) : undefined;
+      if (refused) return fail("bad_request", refused);
+      const stored = await this.store(parsed.secret, authorizedDevices, cleaned);
       return stored.ok ? ok(null) : stored;
     });
   }
@@ -431,6 +468,39 @@ export class VaultAccount extends DurableObject<Env> {
       this.setMeta("active", slot);
     }
     return ok(this.accountViews());
+  }
+
+  rename(
+    userId: string,
+    provider: VaultProviderId,
+    slot: string,
+    displayName: string | null
+  ): Promise<VaultResult<VaultAccountView[]>> {
+    const owner = this.claim(userId, provider);
+    if (owner) return Promise.resolve(owner);
+    return this.guard(async () => {
+      const row = this.row(slot);
+      if (!row) return fail("not_found", `no such ${provider} account`);
+      if (row.kind !== "api-key") return fail("bad_request", "only an API key takes a name");
+      const { displayName: _was, ...rest } = parseProfile(row.profile);
+      const profile = cleanProfile(displayName === null ? rest : { ...rest, displayName });
+      if (profile.displayName !== undefined) {
+        const refused = keyNameRefusal(profile.displayName, await this.open(row));
+        if (refused) return fail("bad_request", refused);
+      }
+      const written = this.sql.exec(
+        "UPDATE accounts SET profile = ? WHERE slot = ? AND generation = ?",
+        JSON.stringify(profile),
+        slot,
+        row.generation
+      ).rowsWritten;
+      if (written === 0) {
+        return this.row(slot)
+          ? fail("stale", `that ${provider} key changed while it was being renamed; try again`, 409)
+          : fail("not_found", `no such ${provider} account`);
+      }
+      return ok(this.accountViews());
+    });
   }
 
   async forget(
@@ -524,7 +594,9 @@ export class VaultAccount extends DurableObject<Env> {
     parentId?: string,
     repo?: string,
     inheritFrom?: string,
-    supportsClaudeBaseUrl = false
+    supportsClaudeBaseUrl = false,
+    forceRefresh?: boolean,
+    expectedSlot?: string
   ): Promise<VaultResult<Grant>> {
     const owner = this.claim(userId, provider);
     if (owner) return Promise.resolve(owner);
@@ -543,7 +615,10 @@ export class VaultAccount extends DurableObject<Env> {
       if (!active) {
         return fail("not_found", this.rows().length > 0 ? `no ${provider} account is active` : `no ${provider} credential`);
       }
-      const usable = await this.usableMaterial(active.slot, allowed);
+      if (expectedSlot !== undefined && active.slot !== expectedSlot) {
+        return fail("slot_mismatch", `active ${provider} account changed`);
+      }
+      const usable = await this.usableMaterial(active.slot, allowed, Boolean(forceRefresh), expectedSlot !== undefined);
       if (!usable.ok) return usable;
       if (provider === "anthropic-key" && usable.value.material.settings?.baseUrl && !supportsClaudeBaseUrl) {
         return fail("not_found", "This Claude API endpoint requires an updated runner");
@@ -1225,12 +1300,17 @@ export class VaultAccount extends DurableObject<Env> {
 
   private async usableMaterial(
     slot: string,
-    authorize: (row: AccountRow) => VaultFailure | undefined
+    authorize: (row: AccountRow) => VaultFailure | undefined,
+    forceRefresh = false,
+    requireActive = false
   ): Promise<VaultResult<{ readonly generation: number; readonly material: GrantMaterial }>> {
     const adapter = this.adapter();
     const { provider } = this;
     let refreshed = false;
     for (let pass = 0; pass < 4; pass++) {
+      if (requireActive && this.getMeta("active") !== slot) {
+        return fail("slot_mismatch", `active ${provider} account changed`);
+      }
       const row = this.row(slot);
       if (!row) return fail("not_found", `no such ${provider} account`);
       if (row.status !== "connected") return fail("needs_reconnect", `${provider} must be reconnected`);
@@ -1241,21 +1321,47 @@ export class VaultAccount extends DurableObject<Env> {
         return fail("needs_reconnect", `${provider} credential expired; reconnect it`);
       }
       const secret = await this.open(row);
-      if (this.row(slot)?.generation !== row.generation) continue;
+      if (requireActive && this.getMeta("active") !== slot) {
+        return fail("slot_mismatch", `active ${provider} account changed`);
+      }
+      const latest = this.row(slot);
+      if (!latest) return fail("not_found", `no such ${provider} account`);
+      if (latest.status !== "connected") return fail("needs_reconnect", `${provider} must be reconnected`);
+      const refusedNow = authorize(latest);
+      if (refusedNow) return refusedNow;
+      if (hardExpired(latest, Date.now())) {
+        this.markReconnect(slot, latest.generation, "expired");
+        return fail("needs_reconnect", `${provider} credential expired; reconnect it`);
+      }
+      if (latest.generation !== row.generation) continue;
 
       const now = Date.now();
-      const current = { generation: row.generation, material: adapter.grant(secret, now) };
-      if (refreshed || !adapter.refreshDue(secret, now)) return ok(current);
+      const current = { generation: latest.generation, material: adapter.grant(secret, now) };
+      const wantsForceRefresh =
+        forceRefresh && !SINGLE_USE_REFRESH.has(provider) && adapter.refreshable(secret) && adapter.refresh !== undefined;
+      if (refreshed || (!wantsForceRefresh && !adapter.refreshDue(secret, now))) return ok(current);
       const stillValid = current.material.expiresAt > now;
-      if (stillValid && now - (row.last_attempt_at ?? 0) < REFRESH_BACKOFF_MS) return ok(current);
+      if (stillValid && now - (latest.last_attempt_at ?? 0) < REFRESH_BACKOFF_MS) return ok(current);
 
-      const done = await this.refreshOnce(row, secret);
+      const done = await this.refreshOnce(latest, secret);
+      if (requireActive && this.getMeta("active") !== slot) {
+        return fail("slot_mismatch", `active ${provider} account changed`);
+      }
       if (done.kind === "ok") {
         refreshed = true;
         continue;
       }
       if (done.kind === "reconnect") return fail("needs_reconnect", `${provider} refresh was rejected: ${done.reason}`);
-      if (this.row(slot)?.generation !== row.generation) continue;
+      const afterRefresh = this.row(slot);
+      if (!afterRefresh) return fail("not_found", `no such ${provider} account`);
+      if (afterRefresh.status !== "connected") return fail("needs_reconnect", `${provider} must be reconnected`);
+      const refusedAfter = authorize(afterRefresh);
+      if (refusedAfter) return refusedAfter;
+      if (hardExpired(afterRefresh, Date.now())) {
+        this.markReconnect(slot, afterRefresh.generation, "expired");
+        return fail("needs_reconnect", `${provider} credential expired; reconnect it`);
+      }
+      if (afterRefresh.generation !== row.generation) continue;
       if (current.material.expiresAt > Date.now()) return ok(current);
       return fail("upstream", `${provider} refresh failed: ${done.reason}`);
     }

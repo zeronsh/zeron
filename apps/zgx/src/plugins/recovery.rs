@@ -1,12 +1,88 @@
-use std::collections::HashMap;
+//! When a plugin fails, Zeron goes on as if it weren't there, at once and
+//! with the window's state kept: no placeholder, no broken screen. (A
+//! template's files are blamed in `live`, where it's known which of the
+//! window's files are the template's.)
+//!
+//! Every script error reaches the host (`ScriptHost::on_error`), and says
+//! where it came from: a plugin's own VM's errors are named for it (`<id>:
+//! runtime error: …`: its init, a contribution's build, a filter, an
+//! effect), and a module it replaced, run as the app's, names a file in its
+//! snapshot. The plugin is withdrawn, its contributions, filters and
+//! replacements with it, until a new version or an edit of it arrives.
+//!
+//! Each failure is told once (`Failures::fail` answers whether it's new).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use zgx_script::Plugin;
 
+/// Normalize a path string for exact entry-path comparison across macOS
+/// `/private` aliases and Windows/Unix path separators.
+fn normalized_entry_key(path: &str) -> String {
+    let slashes = path.replace('\\', "/");
+    slashes.strip_prefix("/private").unwrap_or(&slashes).to_owned()
+}
+
+/// Match a direct file-open error line emitted by zgx-script's loader
+/// (`<exact plugin.entry>: <OS error>`), returning `(plugin_id, entry_path)`.
+/// Matches ONLY at column 0 against a loaded plugin's exact entry path so one
+/// plugin can never frame another by mentioning its path inside an error
+/// message (R26).
+fn direct_entry_match(line: &str, plugins: &[Plugin]) -> Option<(String, PathBuf)> {
+    let line_norm = normalized_entry_key(line);
+    for plugin in plugins {
+        let entry_norm = normalized_entry_key(&plugin.entry.to_string_lossy());
+        if !entry_norm.is_empty()
+            && line_norm
+                .strip_prefix(&entry_norm)
+                .is_some_and(|rest| rest.starts_with(": "))
+        {
+            return Some((plugin.name.clone(), plugin.entry.clone()));
+        }
+    }
+    None
+}
+
+/// All plugins blamed by a contiguous leading block of direct loader
+/// entry-open diagnostics (`<entry>: <os error>`, possibly multiline when
+/// several plugins failed to open in the same load pass, e.g. localized
+/// Windows `os error 3` after an engine restart).
+///
+/// Stops at the first non-matching line so a mixed report containing a VM or
+/// app runtime error whose body/traceback happens to mention another plugin's
+/// entry path can never withdraw an unrelated plugin (R26).
+pub fn missing_entry_failures(error: &str, plugins: &[Plugin]) -> Vec<(String, PathBuf)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for line in error.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let Some((id, entry)) = direct_entry_match(line, plugins) else {
+            break;
+        };
+        if seen.insert(id.clone()) {
+            out.push((id, entry));
+        }
+    }
+    out
+}
+
+/// The plugin `error` is on, of those loaded, if any: the VM it names
+/// first (a plugin's own), else a direct loader entry-open failure
+/// (`<plugin.entry>: <os error>`), else the file it's at, exactly (a module a
+/// plugin replaced, run as the app's), never words anywhere in it (one
+/// plugin's message naming another's snapshot once had that one withdrawn).
 pub fn blame(error: &str, plugins: &[Plugin]) -> Option<String> {
     if let Some(plugin) = plugins.iter().find(|p| error.starts_with(&format!("{}: ", p.name))) {
         return Some(plugin.name.clone());
     }
-    let at = std::path::Path::new(located(error)?);
+    // Direct entry-open error from zgx-script (no VM prefix, no `:line:`).
+    if let Some(first) = error.lines().map(str::trim).find(|l| !l.is_empty())
+        && let Some((id, _)) = direct_entry_match(first, plugins)
+    {
+        return Some(id);
+    }
+    // A file of its snapshot, run as the app's: where the error is.
+    let at = Path::new(located(error)?);
     plugins
         .iter()
         .find(|p| p.entry.parent().is_some_and(|dir| within(at, dir)))
@@ -21,6 +97,9 @@ fn located(error: &str) -> Option<&str> {
 }
 
 fn within(file: &std::path::Path, dir: &std::path::Path) -> bool {
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
     let bare = |p: &std::path::Path| p.strip_prefix("/private").map(|rest| std::path::Path::new("/").join(rest)).unwrap_or_else(|_| p.to_path_buf());
     bare(file).starts_with(bare(dir))
 }
@@ -67,6 +146,8 @@ impl Failures {
     }
 }
 
+/// Why a plugin failed, as its row in Settings → Plugins says it: zgx's rules
+/// for plugins in words its author can act on, any other error as it is.
 pub fn reason(error: &str) -> String {
     let line = first_line(error);
     rule_broken(&line).unwrap_or(line)
@@ -104,9 +185,10 @@ fn rule_broken(line: &str) -> Option<String> {
 pub fn first_line(error: &str) -> String {
     let line = error.lines().next().unwrap_or(error);
     let line = line.split(": runtime error: ").last().unwrap_or(line);
+    // A path: its file name onward (Unix `/` or Windows `\`).
     let line = match line.find(".luau:") {
         Some(at) => {
-            let start = line[..at].rfind(['/', ' ']).map(|i| i + 1).unwrap_or(0);
+            let start = line[..at].rfind(['/', '\\', ' ']).map(|i| i + 1).unwrap_or(0);
             &line[start..]
         }
         None => line,
@@ -183,5 +265,62 @@ mod tests {
         let module = reason("plug: runtime error: ui.override { module = \"@app/screens/chat\" }: plug needs OverrideModule(\"@app/screens/chat\"), a trust grant: the replacement runs as the app");
         assert!(module.contains("@app/screens/chat") && module.contains("ui.replace") && !module.contains("OverrideModule"), "{module}");
         assert_eq!(reason("plug: runtime error: init.luau:3: boom"), "init.luau:3: boom");
+    }
+
+    #[test]
+    fn windows_multiline_localized_missing_entry_errors_attribute_all_plugins_while_keeping_r26() {
+        let plugins = vec![
+            plugin("git", r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau"),
+            plugin("github", r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\github\8f26b3bf96644efb\init.luau"),
+            plugin("parallax-scenes", r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\parallax-scenes\f492f20219cdd185\init.luau"),
+            plugin("evil", r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\evil\deadbeef00000000\init.luau"),
+        ];
+        let prod = concat!(
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau: 系统找不到指定的路径。 (os error 3)",
+            "\n",
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\github\8f26b3bf96644efb\init.luau: 系统找不到指定的路径。 (os error 3)",
+            "\n",
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\parallax-scenes\f492f20219cdd185\init.luau: 系统找不到指定的路径。 (os error 3)",
+        );
+        let hits: Vec<String> = missing_entry_failures(prod, &plugins).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(hits, vec!["git", "github", "parallax-scenes"]);
+        assert_eq!(blame(prod, &plugins).as_deref(), Some("git"));
+        assert_eq!(
+            first_line(prod),
+            "init.luau: 系统找不到指定的路径。 (os error 3)"
+        );
+
+        // R26: a malicious plugin emitting another plugin's exact entry path on line 2
+        // must NOT trigger missing_entry_failures or blame the victim.
+        let framed = concat!(
+            "evil: runtime error: init.luau:1: oops\n",
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau: os error 3",
+        );
+        assert!(missing_entry_failures(framed, &plugins).is_empty());
+        assert_eq!(blame(framed, &plugins).as_deref(), Some("evil"));
+
+        // Mixed report: line 1 is a genuine missing entry for `git`, line 2 is a
+        // VM error from `evil`, and line 3 inside `evil`'s body quotes `github`'s
+        // exact entry path. Recovery MUST stop at the first non-matching line and
+        // never touch `github`.
+        let mixed = concat!(
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau: os error 3",
+            "\n",
+            "evil: runtime error: init.luau:1: oops\n",
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\github\8f26b3bf96644efb\init.luau: os error 3",
+        );
+        let mixed_hits: Vec<String> = missing_entry_failures(mixed, &plugins)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(mixed_hits, vec!["git"]);
+
+        // App error mentioning a plugin path does not trigger missing_entry_failures either.
+        let app_msg = concat!(
+            "app.luau: runtime error: screens/x.luau:3: failed\n",
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau: os error 3",
+        );
+        assert!(missing_entry_failures(app_msg, &plugins).is_empty());
+        assert_eq!(blame(app_msg, &plugins), None);
     }
 }

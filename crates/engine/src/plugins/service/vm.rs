@@ -39,6 +39,11 @@ impl Default for Limits {
 pub struct Spec {
     pub plugin: String,
     pub dir: PathBuf,
+    /// Verified handle-anchored snapshot returned by `Hooks::verify`; when
+    /// present (always in production), both entry loading and `require()` read
+    /// exclusively through this handle and re-check each file's SHA-256.
+    pub verified: Option<Arc<crate::plugins::snapshot::VerifiedSnapshot>>,
+    /// The service's file, relative to `dir` (`service.luau`).
     pub entry: String,
     pub device: Json,
     pub store: Option<PathBuf>,
@@ -338,7 +343,7 @@ fn run(
         result
     };
 
-    let source = match read_source(&spec.dir, &spec.entry) {
+    let source = match read_spec_source(&spec.dir, spec.verified.as_ref(), &spec.entry) {
         Ok(source) => source,
         Err(error) => {
             let _ = loaded.send(Err(error));
@@ -523,7 +528,7 @@ fn setup(
             .map_err(fail)?,
         )
         .map_err(fail)?;
-    install_require(&lua, &spec.dir).map_err(fail)?;
+    install_require(&lua, &spec.dir, spec.verified.clone()).map_err(fail)?;
 
     let host = natives(&lua, spec, ops, tx, state).map_err(fail)?;
     let (service, dispatch, describe, done, stopping, heard): (Function, Function, Function, Function, Function, Function) =
@@ -721,7 +726,13 @@ fn natives(
     Ok(host)
 }
 
-fn install_require(lua: &Lua, root: &Path) -> mlua::Result<()> {
+/// `require("./x")`: a `.luau` file of the plugin's own, relative to the file
+/// asking, read once. Nothing outside its folder, nothing by alias.
+fn install_require(
+    lua: &Lua,
+    root: &Path,
+    verified: Option<Arc<crate::plugins::snapshot::VerifiedSnapshot>>,
+) -> mlua::Result<()> {
     let root = root.to_path_buf();
     let loaded: Rc<RefCell<HashMap<String, Value>>> = Rc::default();
     let require = lua.create_function(move |lua, path: String| {
@@ -738,7 +749,10 @@ fn install_require(lua: &Lua, root: &Path) -> mlua::Result<()> {
         if let Some(value) = loaded.borrow().get(&rel) {
             return Ok(value.clone());
         }
-        let source = read_source(&root, &rel).map_err(mlua::Error::runtime)?;
+        let source =
+            read_spec_source(&root, verified.as_ref(), &rel).map_err(mlua::Error::runtime)?;
+        // Text only: Luau doesn't validate bytecode, so a planted binary chunk
+        // could corrupt the engine (R5).
         let value: Value = lua.load(source.as_str()).set_name(format!("@{rel}")).set_mode(ChunkMode::Text).call(())?;
         let value = if value.is_nil() { Value::Boolean(true) } else { value };
         loaded.borrow_mut().insert(rel, value.clone());
@@ -788,6 +802,26 @@ fn resolve(from: &str, path: &str) -> Option<String> {
     Some(rel)
 }
 
+fn read_spec_source(
+    root: &Path,
+    verified: Option<&Arc<crate::plugins::snapshot::VerifiedSnapshot>>,
+    rel: &str,
+) -> Result<String, String> {
+    if let Some(verified) = verified {
+        return verified.read_luau(rel, MAX_SCRIPT_BYTES);
+    }
+    #[cfg(test)]
+    {
+        read_source(root, rel)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (root, rel);
+        Err("service snapshot not verified".into())
+    }
+}
+
+#[cfg(test)]
 fn read_source(root: &Path, rel: &str) -> Result<String, String> {
     let path = root.join(rel);
     let canonical = std::fs::canonicalize(&path).map_err(|_| format!("{rel} isn't in the plugin"))?;

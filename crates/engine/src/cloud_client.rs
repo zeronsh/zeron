@@ -604,11 +604,16 @@ impl CloudClient {
         key: &str,
         authorized_devices: Vec<String>,
     ) -> Result<VaultStatus, EngineError> {
-        self.put_api_key_at(provider, key, authorized_devices, None).await
+        self.put_api_key_at(provider, key, authorized_devices, None, None).await
     }
 
     async fn put_api_key_at(
-        &self, provider: VaultProvider, key: &str, authorized_devices: Vec<String>, base_url: Option<&str>,
+        &self,
+        provider: VaultProvider,
+        key: &str,
+        authorized_devices: Vec<String>,
+        base_url: Option<&str>,
+        name: Option<&str>,
     ) -> Result<VaultStatus, EngineError> {
         let base_url = claude_base_url(provider == VaultProvider::AnthropicKey, base_url)?;
         if !provider.is_api_key() {
@@ -626,13 +631,21 @@ impl CloudClient {
                 "That doesn't look like an API key (it contains spaces).".into(),
             ));
         }
-        self.put_credential(
+        let name = name.map(crate::agent_accounts::key_name).transpose()?.flatten();
+        if name.as_deref().is_some_and(|name| crate::agent_accounts::name_holds_key(name, key)) {
+            return Err(EngineError::Other("That looks like a key — give it a name instead.".into()));
+        }
+        self.put_credential_with(
             provider,
             match base_url {
                 Some(url) => serde_json::json!({ "endpointKey": key, "baseUrl": url }),
                 None => serde_json::json!({ "key": key }),
             },
             authorized_devices,
+            name.map(|name| VaultAccountProfile {
+                display_name: Some(name),
+                ..VaultAccountProfile::default()
+            }),
         )
         .await
     }
@@ -749,6 +762,26 @@ impl CloudClient {
                 &[],
                 None,
                 "Remove the Cloud account",
+            )
+            .await
+            .map(|list| list.accounts)
+            .map_err(Failure::into_error)
+    }
+
+    pub async fn vault_rename(
+        &self,
+        provider: VaultProvider,
+        slot: &str,
+        name: &str,
+    ) -> Result<Vec<VaultAccount>, EngineError> {
+        let name = crate::agent_accounts::key_name(name)?;
+        self.target()?
+            .call::<AccountList>(
+                reqwest::Method::PATCH,
+                &["vault", "accounts", provider.as_str(), slot],
+                &[],
+                Some(serde_json::json!({ "displayName": name })),
+                "Rename the Cloud key",
             )
             .await
             .map(|list| list.accounts)
@@ -963,6 +996,8 @@ struct PutKeyParams {
     #[serde(alias = "endpointKey")]
     key: String,
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
     authorized_devices: Vec<String>,
 }
 
@@ -1140,7 +1175,7 @@ pub(crate) async fn dispatch(
                 p.authorized_devices
             };
             let status = cloud
-                .put_api_key_at(p.provider, &p.key, devices, p.base_url.as_deref())
+                .put_api_key_at(p.provider, &p.key, devices, p.base_url.as_deref(), p.name.as_deref())
                 .await
                 .map_err(failed)?;
             RpcReply::value(&status)
@@ -2033,6 +2068,110 @@ mod tests {
             "{:?}",
             requests.iter().map(|r| &r.target).collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn cloud_keys_take_a_name_when_saved_and_after() {
+        fn routes(method: &str, target: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
+            let key = |name: &serde_json::Value| {
+                serde_json::json!({"accounts": [{
+                    "slot": "s1", "status": "connected", "active": true, "kind": "api-key",
+                    "account": "…0001", "displayName": name, "authorizedDevices": ["cloud-1"],
+                    "createdAt": 1, "updatedAt": 1
+                }]})
+            };
+            match method {
+                "PUT" if target.starts_with("/vault/org_1/credentials/") => (200, vault_view()),
+                "PATCH" if target == "/vault/org_1/accounts/openrouter-key/s1" => (200, key(&body["displayName"])),
+                "GET" if target == "/vault/org_1/accounts/openrouter-key" => (200, key(&serde_json::json!("Personal"))),
+                "GET" if target.starts_with("/vault/org_1/accounts/") => (200, serde_json::json!({"accounts": []})),
+                _ => (404, serde_json::json!({"error": "not_found"})),
+            }
+        }
+        let edge = MockEdge::start(routes).await;
+        let client = edge.client("org_1");
+        let tmp = tempfile::tempdir().unwrap();
+        let accounts = AgentAccounts::new(crate::agent_accounts::AgentAccountsConfig::detect(tmp.path()));
+        let put = |name: &str| {
+            dispatch(
+                client.clone(),
+                &accounts,
+                zeron_rpc::methods::VAULT_PUT_API_KEY,
+                serde_json::json!({
+                    "provider": "openrouter-key", "key": "sk-or-v1-0001", "name": name,
+                    "authorizedDevices": ["cloud-1"]
+                }),
+            )
+        };
+        put("  Work  ").await.unwrap();
+        let sent = edge.requests().into_iter().rfind(|r| r.method == "PUT").unwrap();
+        assert_eq!(sent.body["profile"], serde_json::json!({ "displayName": "Work" }));
+        put("").await.unwrap();
+        let sent = edge.requests().into_iter().rfind(|r| r.method == "PUT").unwrap();
+        assert!(sent.body.get("profile").is_none(), "{}", sent.body);
+        let before = edge.requests().len();
+        assert!(put("sk-or-v1-0001").await.is_err(), "a key is not a name");
+        assert!(put(&"x".repeat(49)).await.is_err());
+        assert!(put("or-v1-0001").await.is_err(), "a name holding the key");
+        assert!(put("Backup or-v1-0001").await.is_err(), "a piece of the key in a name");
+        assert!(put("Backup=or-v1-0001").await.is_err(), "a piece of the key beside punctuation");
+        assert_eq!(edge.requests().len(), before, "a bad name never leaves the device");
+        put("Backup 0001").await.expect("the key's last four are a fine name");
+
+        let renamed = client.vault_rename(VaultProvider::OpenrouterKey, "s1", " Personal ").await.unwrap();
+        assert_eq!(renamed[0].display_name.as_deref(), Some("Personal"));
+        let cleared = client.vault_rename(VaultProvider::OpenrouterKey, "s1", "  ").await.unwrap();
+        assert_eq!(cleared[0].display_name, None);
+        let patches: Vec<_> = edge.requests().into_iter().filter(|r| r.method == "PATCH").map(|r| r.body).collect();
+        assert_eq!(
+            patches,
+            [serde_json::json!({ "displayName": "Personal" }), serde_json::json!({ "displayName": null })]
+        );
+
+        let snapshot = crate::cloud_accounts::dispatch(
+            client.clone(),
+            accounts.clone(),
+            zeron_rpc::methods::RENAME_AGENT_ACCOUNT,
+            serde_json::json!({ "harness": "pi", "accountId": "openrouter-key:s1", "name": "Personal" }),
+        )
+        .await
+        .unwrap();
+        let RpcReply::Value(snapshot) = snapshot else { panic!("a snapshot") };
+        let key = snapshot["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["harness"] == "pi" && a["id"] == "openrouter-key:s1")
+            .expect("the renamed key is on Pi's card");
+        assert_eq!(key["displayName"], "Personal");
+        for (harness, account) in [("pi", "codex:s1"), ("pi", "openrouter-key"), ("claude-code", "openrouter-key:s1")] {
+            let refused = crate::cloud_accounts::dispatch(
+                client.clone(),
+                accounts.clone(),
+                zeron_rpc::methods::RENAME_AGENT_ACCOUNT,
+                serde_json::json!({ "harness": harness, "accountId": account, "name": "x" }),
+            )
+            .await;
+            assert!(refused.is_err(), "{harness} {account}");
+        }
+
+        fn unlisted(method: &str, target: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
+            match method {
+                "GET" => (500, serde_json::json!({"error": "unavailable"})),
+                _ => routes(method, target, body),
+            }
+        }
+        let down = MockEdge::start(unlisted).await;
+        let renamed = crate::cloud_accounts::dispatch(
+            down.client("org_1"),
+            accounts.clone(),
+            zeron_rpc::methods::RENAME_AGENT_ACCOUNT,
+            serde_json::json!({ "harness": "pi", "accountId": "openrouter-key:s1", "name": "Personal" }),
+        )
+        .await
+        .expect("the rename stands though the list didn't refresh");
+        let RpcReply::Value(renamed) = renamed else { panic!("a reply") };
+        assert_eq!(renamed, serde_json::json!({ "renamed": true }));
     }
 
     #[tokio::test]

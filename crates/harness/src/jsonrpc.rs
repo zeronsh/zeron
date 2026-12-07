@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -19,6 +19,13 @@ pub(crate) enum Incoming {
         id: Value,
         method: String,
         params: Value,
+    },
+    /// Delivered in FIFO order on the incoming notification channel at the exact
+    /// stdout position where a tracked RPC response arrived, carrying its outcome
+    /// so superseded prompts can be finalized in wire order.
+    ResponseBarrier {
+        id: i64,
+        outcome: Result<Value, String>,
     },
     Eof,
 }
@@ -49,6 +56,7 @@ struct VoiceRouter {
 pub(crate) struct RpcClient {
     next_id: Arc<AtomicI64>,
     pending: Pending,
+    barriers: Arc<Mutex<HashSet<i64>>>,
     writer: mpsc::UnboundedSender<String>,
     closed: Arc<AtomicBool>,
     voice_router: Arc<Mutex<Option<VoiceRouter>>>,
@@ -68,6 +76,7 @@ impl RpcClient {
     ) -> (Self, mpsc::Receiver<Incoming>) {
         let (writer_tx, writer_rx) = mpsc::unbounded_channel::<String>();
         let pending: Pending = Arc::default();
+        let barriers: Arc<Mutex<HashSet<i64>>> = Arc::default();
         let (incoming_tx, incoming_rx) = mpsc::channel(256);
         let closed = Arc::new(AtomicBool::new(false));
         let close_stdin = Arc::new(tokio::sync::Notify::new());
@@ -82,6 +91,7 @@ impl RpcClient {
         tokio::spawn(read_loop(
             stdout,
             Arc::clone(&pending),
+            Arc::clone(&barriers),
             incoming_tx,
             closed.clone(),
             observer,
@@ -91,6 +101,7 @@ impl RpcClient {
             Self {
                 next_id: Arc::new(AtomicI64::new(0)),
                 pending,
+                barriers,
                 writer: writer_tx,
                 closed,
                 voice_router,
@@ -147,32 +158,64 @@ impl RpcClient {
         method: &str,
         params: Value,
     ) -> futures::future::BoxFuture<'static, Result<Value, HarnessError>> {
+        self.request_now_inner(method, params, false).1
+    }
+
+    pub fn request_now_with_barrier(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> (i64, futures::future::BoxFuture<'static, Result<Value, HarnessError>>) {
+        self.request_now_inner(method, params, true)
+    }
+
+    fn request_now_inner(
+        &self,
+        method: &str,
+        params: Value,
+        with_barrier: bool,
+    ) -> (i64, futures::future::BoxFuture<'static, Result<Value, HarnessError>>) {
         let method = method.to_owned();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = oneshot::channel();
         {
             let mut pending = self.pending.lock().expect("pending lock");
             if self.is_closed() {
-                return Box::pin(async move {
-                    Err(HarnessError::Protocol(format!("{method}: {EXITED}")))
-                });
+                return (
+                    id,
+                    Box::pin(async move {
+                        Err(HarnessError::Protocol(format!("{method}: {EXITED}")))
+                    }),
+                );
+            }
+            if with_barrier {
+                self.barriers.lock().expect("barriers lock").insert(id);
             }
             pending.insert(id, tx);
         }
         let line = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if self.writer.send(line.to_string()).is_err() {
             self.pending.lock().expect("pending lock").remove(&id);
-            return Box::pin(async move {
-                Err(HarnessError::Protocol(format!("{method}: {STDIN_CLOSED}")))
-            });
-        }
-        Box::pin(async move {
-            match rx.await {
-                Ok(Ok(result)) => Ok(result),
-                Ok(Err(message)) => Err(HarnessError::Protocol(format!("{method}: {message}"))),
-                Err(_) => Err(HarnessError::Protocol(format!("{method}: {EXITED}"))),
+            if with_barrier {
+                self.barriers.lock().expect("barriers lock").remove(&id);
             }
-        })
+            return (
+                id,
+                Box::pin(async move {
+                    Err(HarnessError::Protocol(format!("{method}: {STDIN_CLOSED}")))
+                }),
+            );
+        }
+        (
+            id,
+            Box::pin(async move {
+                match rx.await {
+                    Ok(Ok(result)) => Ok(result),
+                    Ok(Err(message)) => Err(HarnessError::Protocol(format!("{method}: {message}"))),
+                    Err(_) => Err(HarnessError::Protocol(format!("{method}: {EXITED}"))),
+                }
+            }),
+        )
     }
 
     pub fn notify(&self, method: &str, params: Option<Value>) {
@@ -267,6 +310,7 @@ fn response_error(error: &Value) -> String {
 async fn read_loop(
     stdout: ChildStdout,
     pending: Pending,
+    barriers: Arc<Mutex<HashSet<i64>>>,
     tx: mpsc::Sender<Incoming>,
     closed: Arc<AtomicBool>,
     observer: Option<StdoutObserver>,
@@ -307,6 +351,7 @@ async fn read_loop(
                 let Some(sender) = pending.lock().expect("pending lock").remove(&id) else {
                     continue;
                 };
+                let emit_barrier = barriers.lock().expect("barriers lock").remove(&id);
                 let outcome = match msg.get("error") {
                     Some(err) => Err(response_error(err)),
                     None => Ok(msg
@@ -314,6 +359,14 @@ async fn read_loop(
                         .map(Value::take)
                         .unwrap_or(Value::Null)),
                 };
+                if emit_barrier {
+                    let _ = tx
+                        .send(Incoming::ResponseBarrier {
+                            id,
+                            outcome: outcome.clone(),
+                        })
+                        .await;
+                }
                 let _ = sender.send(outcome);
             }
             (Some(method), Some(id)) => {
@@ -384,6 +437,7 @@ mod tests {
         let client = RpcClient {
             next_id: Arc::new(AtomicI64::new(0)),
             pending: Arc::default(),
+            barriers: Arc::default(),
             writer,
             closed: Arc::new(AtomicBool::new(false)),
             voice_router: Arc::default(),
@@ -404,6 +458,7 @@ mod tests {
         let client = RpcClient {
             next_id: Arc::new(AtomicI64::new(0)),
             pending: Arc::default(),
+            barriers: Arc::default(),
             writer: mpsc::unbounded_channel().0,
             closed: Arc::new(AtomicBool::new(false)),
             voice_router: Arc::default(),
@@ -423,6 +478,7 @@ mod tests {
         let client = RpcClient {
             next_id: Arc::new(AtomicI64::new(0)),
             pending: Arc::default(),
+            barriers: Arc::default(),
             writer,
             closed: Arc::new(AtomicBool::new(true)),
             voice_router: Arc::default(),

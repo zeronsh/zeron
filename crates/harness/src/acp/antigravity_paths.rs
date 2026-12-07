@@ -3,14 +3,21 @@ use std::path::{Path, PathBuf};
 use crate::HarnessError;
 
 pub(super) fn home() -> Result<PathBuf, HarnessError> {
+    resolve_override(None)
+}
+
+pub(super) fn resolve_override(
+    gemini_home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, HarnessError> {
     let cwd = std::env::current_dir()?;
-    let child_cwd = std::env::var_os("HOME")
-        .map(|home| cwd.join(home))
-        .unwrap_or(cwd);
-    let gemini_home = std::env::var_os("GEMINI_HOME");
     let home = user_home()?;
+    let child_cwd = home.as_deref().map(|h| cwd.join(h)).unwrap_or(cwd);
+    let override_or_env = match gemini_home {
+        Some(value) => Some(value.to_os_string()),
+        None => std::env::var_os("GEMINI_HOME"),
+    };
     resolve_home(
-        gemini_home.as_deref().map(Path::new),
+        override_or_env.as_deref().map(Path::new),
         home.as_deref(),
         &child_cwd,
     )
