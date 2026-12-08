@@ -92,7 +92,7 @@ export type Props = {
 	card: boolean?,
 	projects: Live<{ Project }>,
 	user: Live<User>?,
-	top: number?,
+	top: (number | () -> number)?,
 	on_new: ((project: string?, device: string?) -> ())?,
 	on_search: (() -> ())?,
 	pages: State<{ any }>?,
@@ -4434,6 +4434,14 @@ fn layer(input:LayerInput)->vec4<f32> {
 				end
 			end)
 		end
+		local function top_inset(): number
+			local t = props.top
+			if type(t) == "function" then
+				return t()
+			end
+			return t or 0
+		end
+		local top_prop: any = if type(props.top) == "function" then props.top else (props.top or 0)
 		local body: { [any]: any } = {
 			id = if is_island then nil else "sidebar-content",
 			w = function(): number
@@ -4448,7 +4456,11 @@ fn layer(input:LayerInput)->vec4<f32> {
 			h_full = true,
 			shrink = 0,
 			px = ui.raw(PAD, "its inset, counted in its rows' widths"),
-			pt = ui.raw(if props.card then PAD else (props.top or 0) + 4, "the title bar's strip over it, then its own inset"),
+			pt = if props.card
+				then ui.raw(PAD, "the card's own inset")
+				else function(): number
+					return ui.raw(top_inset() + 4, "the title bar's strip over it, then its own inset")
+				end,
 			gap = "$space.2",
 			top,
 		}
@@ -4494,7 +4506,7 @@ fn layer(input:LayerInput)->vec4<f32> {
 		if #feet > 0 then
 			table.insert(body, ui.column { w_full = true, shrink = 0, gap = "$zeron.list.gap", table.unpack(feet) })
 		end
-		local function edge_handle(gap: number, top_y: number, bottom_y: number): Node
+		local function edge_handle(gap: number, top_y: any, bottom_y: number): Node
 			return ui.div {
 				absolute = true,
 				right = ui.raw(-gap, "over the gap beside it"),
@@ -4555,7 +4567,7 @@ fn layer(input:LayerInput)->vec4<f32> {
 					absolute = true,
 					left = 0,
 					right = 0,
-					top = props.top or 0,
+					top = top_prop,
 					bottom = 5,
 					overflow = "hidden",
 					rounded = "$zeron.inset.radius",
@@ -4572,7 +4584,7 @@ fn layer(input:LayerInput)->vec4<f32> {
 					left = 0,
 					right = 0,
 					top = 0,
-					h = props.top,
+					h = top_prop,
 					window_drag = true,
 				}
 				else ui.div {},
@@ -4614,7 +4626,7 @@ fn layer(input:LayerInput)->vec4<f32> {
 			return root
 		end
 		local gap = (ui.theme.get("zeron.inset.gap") :: number?) or 4
-		local card_top = props.top or 0
+		local card_top = top_prop
 		return ui.div {
 			relative = true,
 			w = card_w,

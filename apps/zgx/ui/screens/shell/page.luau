@@ -30,7 +30,9 @@ export type Props = {
 }
 
 local TITLE_H = 38
-local TOP_BAR = 42
+local function top_bar(): number
+	return ds.TitleBar.bar_height()
+end
 local WINDOW_EDGE = 5
 local SIDEBAR_GAP = 5
 local EXPAND = 24
@@ -903,7 +905,9 @@ return function(props: Props): Node
 			right = function(): number
 				return ui.raw(WINDOW_EDGE + open_w:get() + gap_before:get() / 2 - seam.REACH, "the seam's reach past the gap's middle")
 			end,
-			top = ui.raw(TOP_BAR, "as the panel's top"),
+			top = function(): number
+				return ui.raw(top_bar(), "as the panel's top")
+			end,
 			bottom = ui.raw(WINDOW_EDGE, "the window's edge"),
 			w = function(): number
 				return if expanded() then 0 else ui.raw(2 * seam.REACH, "the seam's reach either side")
@@ -1503,7 +1507,9 @@ return function(props: Props): Node
 		min_w = 0,
 		h_full = true,
 		relative = true,
-		pt = ui.raw(TOP_BAR, "room for the top bar"),
+		pt = function(): number
+			return ui.raw(top_bar(), "room for the top bar")
+		end,
 		pb = ui.raw(WINDOW_EDGE, "the window's edge"),
 		pl = function(): number
 			local shown = math.min(shell_view.sidebar_shown:get(), WINDOW_EDGE)
