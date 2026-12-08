@@ -1300,7 +1300,34 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool, embedded: boolea
 			if type(v) ~= "table" then
 				return ui.div {}
 			end
-			return diff_view(v, embedded and same_path(v.path, now().target))
+			local view = diff_view(v, embedded and same_path(v.path, now().target))
+			if key == "diff" then
+				return ui.column {
+					w_full = true,
+					view,
+					ui.show(
+						function(): boolean
+							local r = diff_affordance()
+							return r ~= nil
+						end,
+						function(): Node
+							return ui.column {
+								w_full = true,
+								divider(),
+								ui.row {
+									w_full = true,
+									h = FOOTER_HEIGHT,
+									px = "$zeron.space.tight",
+									items = "center",
+									selectable = false,
+									affordance_button(diff_affordance),
+								},
+							}
+						end
+					),
+				}
+			end
+			return view
 		end),
 		ui.show(function(): boolean
 			return has_diff_section() and has_output_section()

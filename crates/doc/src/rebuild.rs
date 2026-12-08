@@ -130,6 +130,10 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
         *output_ref = None;
         *output_truncated = false;
         *output_lines = None;
+        *diff = None;
+        *diff_ref = None;
+        *diff_stats = None;
+        preview_paths.clear();
         if had_output {
             if let Some(full) = output.as_deref()
                 && output_bytes.is_none()
@@ -141,6 +145,7 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
             *output = None;
             *output_bytes = None;
         }
+        return None;
     }
     let mut payload = SidecarPayload {
         part_id: id.clone(),
@@ -177,16 +182,39 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
         && let Some(existing) = output.as_deref()
     {
         if let Some(ref command) = orig_exec_command {
+            let is_cli = zeron_proto::delegation::contains_zeron_cli_invocation(command);
             match crate::parts::redact_exec_output(command, existing) {
-                None => *output = None,
-                Some(redacted) if redacted.len() > COMMAND_TAIL_MAX_BYTES => {
-                    *output = summarize_tool_output(&redacted);
+                None => {
+                    *output = None;
+                    if is_cli {
+                        *output_ref = None;
+                    }
                 }
-                Some(redacted) => *output = Some(redacted),
+                Some(redacted) => {
+                    // Older CLI sidecars may predate output redaction; drop the unverified
+                    // sidecar reference whenever redaction modified the preview or the call
+                    // is a Zeron CLI command whose existing blob has not been re-redacted.
+                    if is_cli || redacted != existing {
+                        *output_ref = None;
+                    }
+                    if redacted.len() > COMMAND_TAIL_MAX_BYTES {
+                        *output = summarize_tool_output(&redacted);
+                    } else {
+                        *output = Some(redacted);
+                    }
+                }
             }
         } else if existing.len() > COMMAND_TAIL_MAX_BYTES {
             *output = summarize_tool_output(existing);
         }
+    } else if !orig_delegating
+        && !orig_prints_secrets
+        && output_ref.is_some()
+        && orig_exec_command
+            .as_deref()
+            .is_some_and(zeron_proto::delegation::contains_zeron_cli_invocation)
+    {
+        *output_ref = None;
     }
     if let Some(full) = diff.take() {
         *diff_stats = Some(vec![diff_stat(&full)]);

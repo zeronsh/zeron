@@ -5085,8 +5085,8 @@ struct ExecCliCorrelator {
     open_execs: HashMap<String, OpenExec>,
     turn_execs: Vec<TrackedExecRef>,
     suppressed_keys: std::collections::HashSet<String>,
-    pending_unmatched_delegations: usize,
-    pending_doc_delegations: std::collections::HashSet<String>,
+    suppress_until_turn_end: bool,
+    suppress_doc_until_turn_end: std::collections::HashSet<String>,
 }
 
 fn suppress_tool_part(part: &mut MessagePart) -> bool {
@@ -5255,14 +5255,10 @@ impl ExecCliCorrelator {
 
     fn mark_delegation_dispatches(&mut self, drained: &DrainedCliDispatches) {
         if drained.overflowed {
-            if self.open_execs.is_empty() {
-                self.pending_unmatched_delegations =
-                    self.pending_unmatched_delegations.saturating_add(1);
-            } else {
-                for (key, open) in self.open_execs.iter_mut() {
-                    open.suppress_output = true;
-                    self.suppressed_keys.insert(key.clone());
-                }
+            self.suppress_until_turn_end = true;
+            for (key, open) in self.open_execs.iter_mut() {
+                open.suppress_output = true;
+                self.suppressed_keys.insert(key.clone());
             }
         }
         for obs in &drained.dispatches {
@@ -5277,40 +5273,29 @@ impl ExecCliCorrelator {
                 continue;
             }
             if let Some(doc) = obs.dispatch.exec_doc_id.as_deref() {
-                let mut matched = false;
+                self.suppress_doc_until_turn_end.insert(doc.to_owned());
                 for (key, open) in self.open_execs.iter_mut() {
                     if open.doc_id == doc {
                         open.suppress_output = true;
                         self.suppressed_keys.insert(key.clone());
-                        matched = true;
                     }
-                }
-                if !matched {
-                    self.pending_doc_delegations.insert(doc.to_owned());
                 }
                 continue;
             }
-            if self.open_execs.is_empty() {
-                self.pending_unmatched_delegations =
-                    self.pending_unmatched_delegations.saturating_add(1);
-            } else {
-                for (key, open) in self.open_execs.iter_mut() {
-                    open.suppress_output = true;
-                    self.suppressed_keys.insert(key.clone());
-                }
+            // Without per-execution attribution on the run grant, an unkeyed delegation
+            // dispatch may belong to an already-open Exec OR a newly spawned Exec whose
+            // ToolCall event has not been processed yet; keep suppression sticky for the
+            // remainder of this turn.
+            self.suppress_until_turn_end = true;
+            for (key, open) in self.open_execs.iter_mut() {
+                open.suppress_output = true;
+                self.suppressed_keys.insert(key.clone());
             }
         }
     }
 
-    fn consume_pending_delegation(&mut self, doc_id: &str) -> bool {
-        if self.pending_doc_delegations.remove(doc_id) {
-            return true;
-        }
-        if self.pending_unmatched_delegations > 0 {
-            self.pending_unmatched_delegations -= 1;
-            return true;
-        }
-        false
+    fn turn_scope_suppressed(&self, doc_id: &str) -> bool {
+        self.suppress_until_turn_end || self.suppress_doc_until_turn_end.contains(doc_id)
     }
 
     fn redact_all_folded(
@@ -5358,7 +5343,7 @@ impl ExecCliCorrelator {
     ) -> DispatchObservation {
         self.mark_delegation_dispatches(&dispatches);
         let suppress_output = self.suppressed_keys.contains(execution_key)
-            || self.consume_pending_delegation(doc_id)
+            || self.turn_scope_suppressed(doc_id)
             || zeron_proto::delegation::is_delegating_command(&zeron_proto::ToolCall::Exec {
                 command: command.to_owned(),
             });
@@ -5440,7 +5425,7 @@ impl ExecCliCorrelator {
                     return false;
                 };
                 let suppress_output = self.suppressed_keys.contains(exec_key)
-                    || self.consume_pending_delegation(sub_doc_id)
+                    || self.turn_scope_suppressed(sub_doc_id)
                     || zeron_proto::delegation::is_delegating_command(call);
                 if suppress_output {
                     self.suppressed_keys.insert(exec_key.to_owned());
@@ -5512,13 +5497,15 @@ impl ExecCliCorrelator {
         });
         self.turn_execs
             .retain(|tracked| self.open_execs.contains_key(&tracked.execution_key));
+        self.suppress_until_turn_end = false;
+        self.suppress_doc_until_turn_end.clear();
     }
 
     fn finalize_run(&mut self, _journal: &RunJournal, _chat_id: &str) {
         self.open_execs.clear();
         self.turn_execs.clear();
-        self.pending_unmatched_delegations = 0;
-        self.pending_doc_delegations.clear();
+        self.suppress_until_turn_end = false;
+        self.suppress_doc_until_turn_end.clear();
     }
 }
 
@@ -11269,7 +11256,8 @@ mod tests {
             chat,
         );
 
-        // Subsequent non-delegating CLI call with no delegation dispatch stays allowed.
+        // End the delegation turn; a subsequent turn's non-delegating CLI call stays allowed.
+        correlator.finalize_turn(&journal, chat, true);
         let ev_cli = AgentEvent::ToolCall {
             id: "t-cli".into(),
             call: zeron_proto::ToolCall::Exec {
@@ -11319,7 +11307,25 @@ mod tests {
             chat,
         );
 
-        // Verify dispatch-before-ToolCall interleaving is retained until the next Exec opens.
+        // Verify dispatch-before-ToolCall interleaving even when another command is ALREADY open.
+        let ev_other = AgentEvent::ToolCall {
+            id: "t-other-open".into(),
+            call: zeron_proto::ToolCall::Exec {
+                command: "echo other".into(),
+            },
+        };
+        let k_other = correlator.key_for_event(chat, &ev_other).unwrap();
+        correlator.on_exec_open(
+            chat,
+            "t-other-open",
+            &k_other,
+            "echo other",
+            DrainedCliDispatches::default(),
+            &mut folded,
+            &mut sub_folds,
+            &journal,
+            chat,
+        );
         correlator.mark_delegation_dispatches(&del_dispatch);
         let ev_early = AgentEvent::ToolCall {
             id: "t-early".into(),
@@ -11346,7 +11352,18 @@ mod tests {
         );
         assert!(
             correlator.is_suppressed_key(Some(&k_early)),
-            "unmatched delegation dispatch must attach to the newly opened Exec"
+            "unkeyed delegation dispatch must still suppress a newly opened Exec even when another command was already open"
+        );
+        correlator.on_exec_close(
+            chat,
+            "t-other-open",
+            &k_other,
+            false,
+            DrainedCliDispatches::default(),
+            &mut folded,
+            &mut sub_folds,
+            &journal,
+            chat,
         );
         correlator.on_exec_close(
             chat,
