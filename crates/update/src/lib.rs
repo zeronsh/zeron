@@ -5251,7 +5251,8 @@ mod tests {
         assert!(windows_version_files_complete_for_release(&pkg, "0.2.139", true));
         assert!(!windows_version_files_complete(&pkg));
         assert!(!windows_version_files_complete_for_release(&pkg, current_version(), true));
-        assert!(!windows_version_files_complete_for_release(&pkg, "0.3.24", true));
+        assert!(!windows_version_files_complete_for_release(&pkg, "0.3.25", true));
+        assert!(!windows_version_files_complete_for_release_from(&pkg, "0.3.24", "0.3.24", true));
 
         // An unlisted extra plugin folder in `plugins-builtin/` is REJECTED even under AllowLegacy.
         std::fs::create_dir_all(pkg.join("plugins-builtin/unlisted")).unwrap();
