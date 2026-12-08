@@ -6753,6 +6753,12 @@ fn tool_row(part: &Json, live: bool) -> Option<Value> {
             fields.push(("call_raw", Value::from(raw)));
         }
     }
+    if part["call"]["kind"].as_str() == Some("exec")
+        && let Some(cmd) = part["call"]["command"].as_str()
+        && is_sanitized_zeron_cli_label(cmd)
+    {
+        fields.push(("label_only", Value::Bool(true)));
+    }
     if part["isError"].as_bool() == Some(true) {
         fields.push(("failed", Value::Bool(true)));
     }
@@ -6811,6 +6817,7 @@ fn call_text(part: &Json) -> Option<String> {
     };
     let text = match call["kind"].as_str().unwrap_or_default() {
         "exec" => s("command")?.to_owned(),
+        "readFile" => s("path")?.to_owned(),
         "search" => match s("path") {
             Some(path) => format!("{} in {path}", s("pattern")?),
             None => s("pattern")?.to_owned(),
@@ -6855,6 +6862,22 @@ fn call_text(part: &Json) -> Option<String> {
         lines.push(format!("… {more} more lines"));
     }
     Some(lines.join("\n"))
+}
+
+fn is_sanitized_zeron_cli_label(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed == "zeron [redacted]" || trimmed.ends_with(" [redacted]") {
+        return true;
+    }
+    match zeron_proto::delegation::parse_zeron_cli_command(trimmed) {
+        Some(zeron_proto::delegation::ZeronCliCommand::Direct(inv)) => {
+            zeron_proto::delegation::format_zeron_cli_label(&[inv]) == trimmed
+        }
+        Some(zeron_proto::delegation::ZeronCliCommand::Embedded(invs)) => {
+            zeron_proto::delegation::format_zeron_cli_label(&invs) == trimmed
+        }
+        None => false,
+    }
 }
 
 fn base(path: &str) -> String {

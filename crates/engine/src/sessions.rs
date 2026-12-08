@@ -5103,6 +5103,87 @@ struct ExecCliCorrelator {
     last_keys: HashMap<(String, String), String>,
     open_execs: HashMap<String, OpenExec>,
     turn_execs: Vec<TrackedExecRef>,
+    suppressed_keys: std::collections::HashSet<String>,
+}
+
+fn suppress_tool_part(part: &mut MessagePart) -> bool {
+    let MessagePart::Tool {
+        output,
+        diff,
+        output_ref,
+        output_bytes,
+        diff_ref,
+        diff_stats,
+        preview_paths,
+        exit_code,
+        output_truncated,
+        output_lines,
+        privacy_suppressed,
+        ..
+    } = part
+    else {
+        return false;
+    };
+    let mut changed = false;
+    if !*privacy_suppressed {
+        *privacy_suppressed = true;
+        changed = true;
+    }
+    if output.take().is_some() {
+        changed = true;
+    }
+    if diff.take().is_some() {
+        changed = true;
+    }
+    if output_ref.take().is_some() {
+        changed = true;
+    }
+    if output_bytes.take().is_some() {
+        changed = true;
+    }
+    if diff_ref.take().is_some() {
+        changed = true;
+    }
+    if diff_stats.take().is_some() {
+        changed = true;
+    }
+    if !preview_paths.is_empty() {
+        preview_paths.clear();
+        changed = true;
+    }
+    if exit_code.take().is_some() {
+        changed = true;
+    }
+    if *output_truncated {
+        *output_truncated = false;
+        changed = true;
+    }
+    if output_lines.take().is_some() {
+        changed = true;
+    }
+    changed
+}
+
+fn suppress_tool_result_event(event: &AgentEvent) -> AgentEvent {
+    match event {
+        AgentEvent::ToolResult { id, is_error, .. } => AgentEvent::ToolResult {
+            id: id.clone(),
+            is_error: *is_error,
+            output: None,
+            diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+            exit_code: None,
+        },
+        AgentEvent::Subagent {
+            parent_tool_use_id,
+            event: child,
+        } => AgentEvent::Subagent {
+            parent_tool_use_id: parent_tool_use_id.clone(),
+            event: Box::new(suppress_tool_result_event(child)),
+        },
+        other => other.clone(),
+    }
 }
 
 impl ExecCliCorrelator {
@@ -5166,15 +5247,35 @@ impl ExecCliCorrelator {
         }
     }
 
-    fn redact_suppressed_parts(&self, _doc_id: &str, _parts: &mut [MessagePart]) -> bool {
-        false
+    fn is_suppressed_key(&self, key: Option<&str>) -> bool {
+        key.is_some_and(|k| self.suppressed_keys.contains(k))
+    }
+
+    fn redact_suppressed_parts(&self, _doc_id: &str, parts: &mut [MessagePart]) -> bool {
+        if self.suppressed_keys.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for part in parts.iter_mut() {
+            if let MessagePart::Tool {
+                execution_key: Some(key),
+                ..
+            } = part
+                && self.suppressed_keys.contains(key)
+                && suppress_tool_part(part)
+            {
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn mark_delegation_dispatches(&mut self, drained: &DrainedCliDispatches) {
         if drained.overflowed {
-            for open in self.open_execs.values_mut() {
+            for (key, open) in self.open_execs.iter_mut() {
                 if !open.known_non_delegating_cli {
                     open.suppress_output = true;
+                    self.suppressed_keys.insert(key.clone());
                 }
             }
         }
@@ -5186,34 +5287,55 @@ impl ExecCliCorrelator {
                 && let Some(open) = self.open_execs.get_mut(key)
             {
                 open.suppress_output = true;
+                self.suppressed_keys.insert(key.to_owned());
                 continue;
             }
             if let Some(doc) = obs.dispatch.exec_doc_id.as_deref() {
-                for open in self.open_execs.values_mut() {
+                for (key, open) in self.open_execs.iter_mut() {
                     if open.doc_id == doc && !open.known_non_delegating_cli {
                         open.suppress_output = true;
+                        self.suppressed_keys.insert(key.clone());
                     }
                 }
                 continue;
             }
-            for open in self.open_execs.values_mut() {
+            for (key, open) in self.open_execs.iter_mut() {
                 if !open.known_non_delegating_cli {
                     open.suppress_output = true;
+                    self.suppressed_keys.insert(key.clone());
                 }
             }
         }
     }
 
+    fn redact_all_folded(
+        &self,
+        chat_id: &str,
+        folded: &mut [MessagePart],
+        subagent_folds: &mut [(&str, &mut Vec<MessagePart>, &mut bool)],
+    ) -> DispatchObservation {
+        let mut obs = DispatchObservation::default();
+        if self.redact_suppressed_parts(chat_id, folded) {
+            obs.mutated_current = true;
+        }
+        for (sub_doc_id, sub_parts, sub_dirty) in subagent_folds.iter_mut() {
+            if self.redact_suppressed_parts(sub_doc_id, sub_parts) {
+                **sub_dirty = true;
+            }
+        }
+        obs
+    }
+
     fn observe_dispatches(
         &mut self,
         drained: DrainedCliDispatches,
-        _folded: &mut [MessagePart],
-        _subagent_folds: &mut [(&str, &mut Vec<MessagePart>, &mut bool)],
+        folded: &mut [MessagePart],
+        subagent_folds: &mut [(&str, &mut Vec<MessagePart>, &mut bool)],
         _journal: &RunJournal,
-        _chat_id: &str,
+        chat_id: &str,
     ) -> DispatchObservation {
         self.mark_delegation_dispatches(&drained);
-        DispatchObservation::default()
+        self.redact_all_folded(chat_id, folded, subagent_folds)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5224,10 +5346,10 @@ impl ExecCliCorrelator {
         execution_key: &str,
         command: &str,
         dispatches: DrainedCliDispatches,
-        _folded: &mut [MessagePart],
-        _subagent_folds: &mut [(&str, &mut Vec<MessagePart>, &mut bool)],
+        folded: &mut [MessagePart],
+        subagent_folds: &mut [(&str, &mut Vec<MessagePart>, &mut bool)],
         _journal: &RunJournal,
-        _chat_id: &str,
+        chat_id: &str,
     ) -> DispatchObservation {
         self.mark_delegation_dispatches(&dispatches);
         let suppress_output = zeron_proto::delegation::is_delegating_command(
@@ -5235,6 +5357,9 @@ impl ExecCliCorrelator {
                 command: command.to_owned(),
             },
         );
+        if suppress_output {
+            self.suppressed_keys.insert(execution_key.to_owned());
+        }
         self.open_execs.insert(
             execution_key.to_owned(),
             OpenExec {
@@ -5249,7 +5374,7 @@ impl ExecCliCorrelator {
             tool_id: id.to_owned(),
             execution_key: execution_key.to_owned(),
         });
-        DispatchObservation::default()
+        self.redact_all_folded(chat_id, folded, subagent_folds)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5260,22 +5385,26 @@ impl ExecCliCorrelator {
         execution_key: &str,
         _cli_grant_active: bool,
         dispatches: DrainedCliDispatches,
-        _folded: &mut [MessagePart],
-        _subagent_folds: &mut [(&str, &mut Vec<MessagePart>, &mut bool)],
+        folded: &mut [MessagePart],
+        subagent_folds: &mut [(&str, &mut Vec<MessagePart>, &mut bool)],
         journal: &RunJournal,
         chat_id: &str,
     ) -> DispatchObservation {
         self.mark_delegation_dispatches(&dispatches);
         let Some(open) = self.open_execs.remove(execution_key) else {
-            return DispatchObservation::default();
+            return self.redact_all_folded(chat_id, folded, subagent_folds);
         };
-        let decision = if open.suppress_output {
+        let suppressed = open.suppress_output || self.suppressed_keys.contains(execution_key);
+        if suppressed {
+            self.suppressed_keys.insert(execution_key.to_owned());
+        }
+        let decision = if suppressed {
             crate::run_journal::ToolOutputDecision::Suppressed
         } else {
             crate::run_journal::ToolOutputDecision::Allowed
         };
         let _ = journal.record_tool_output_decision(chat_id, execution_key, decision);
-        DispatchObservation::default()
+        self.redact_all_folded(chat_id, folded, subagent_folds)
     }
 
     fn commit_closed_parent_exec(&mut self, doc_id: &str, execution_key: &str) {
@@ -5306,6 +5435,10 @@ impl ExecCliCorrelator {
                 let Some(exec_key) = execution_key else {
                     return false;
                 };
+                let suppress_output = zeron_proto::delegation::is_delegating_command(call);
+                if suppress_output {
+                    self.suppressed_keys.insert(exec_key.to_owned());
+                }
                 let known_non_delegating_cli = match call {
                     zeron_proto::ToolCall::Exec { command } => {
                         is_known_non_delegating_zeron_cli(command)
@@ -5317,7 +5450,7 @@ impl ExecCliCorrelator {
                     OpenExec {
                         doc_id: sub_doc_id.to_owned(),
                         tool_id: id.clone(),
-                        suppress_output: zeron_proto::delegation::is_delegating_command(call),
+                        suppress_output,
                         known_non_delegating_cli,
                     },
                 );
@@ -5341,13 +5474,18 @@ impl ExecCliCorrelator {
                 {
                     return false;
                 }
-                let decision = match self.open_execs.remove(&exec_key) {
-                    Some(open) if open.suppress_output => {
-                        crate::run_journal::ToolOutputDecision::Suppressed
-                    }
-                    _ => crate::run_journal::ToolOutputDecision::Allowed,
+                let suppressed = matches!(self.open_execs.remove(&exec_key), Some(open) if open.suppress_output)
+                    || self.suppressed_keys.contains(&exec_key);
+                if suppressed {
+                    self.suppressed_keys.insert(exec_key.clone());
+                }
+                let decision = if suppressed {
+                    crate::run_journal::ToolOutputDecision::Suppressed
+                } else {
+                    crate::run_journal::ToolOutputDecision::Allowed
                 };
                 let _ = journal.record_tool_output_decision(chat_id, &exec_key, decision);
+                return self.redact_suppressed_parts(sub_doc_id, _sub_folded);
             }
             _ => {}
         }
@@ -5466,7 +5604,7 @@ fn redact_carried_over_live_event(
     seg_folded: &[MessagePart],
     tool_id: &str,
     _withhold_unresolved_execs: bool,
-    _correlator: &ExecCliCorrelator,
+    correlator: &ExecCliCorrelator,
     event_exec_key: Option<&str>,
 ) -> AgentEvent {
     let matched = event_exec_key
@@ -5495,22 +5633,12 @@ fn redact_carried_over_live_event(
                 _ => None,
             })
         });
-    let suppressed = matched.is_some_and(|(call, privacy_suppressed)| {
-        privacy_suppressed || zeron_proto::delegation::is_delegating_command(call)
-    });
+    let suppressed = correlator.is_suppressed_key(event_exec_key)
+        || matched.is_some_and(|(call, privacy_suppressed)| {
+            privacy_suppressed || zeron_proto::delegation::is_delegating_command(call)
+        });
     if suppressed {
-        return match event {
-            AgentEvent::ToolResult { id, is_error, .. } => AgentEvent::ToolResult {
-                id: id.clone(),
-                is_error: *is_error,
-                output: None,
-                diff: None,
-                preview_paths: Vec::new(),
-                image_payloads: Vec::new(),
-                exit_code: None,
-            },
-            other => other.clone(),
-        };
+        return suppress_tool_result_event(event);
     }
     if let (
         AgentEvent::ToolResult {
@@ -6967,7 +7095,17 @@ async fn drive_run(
         } = &event
         {
             let sub_exec_key = exec_correlator.key_for_event(&chat_id, &event);
-            inner.publish_with_execution_key(&chat_id, &event, sub_exec_key.as_deref());
+            let pre_sub_dispatches = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
+            if !pre_sub_dispatches.is_empty() {
+                exec_correlator.mark_delegation_dispatches(&pre_sub_dispatches);
+            }
+            let published_sub_event = if exec_correlator.is_suppressed_key(sub_exec_key.as_deref())
+            {
+                suppress_tool_result_event(&event)
+            } else {
+                event.clone()
+            };
+            inner.publish_with_execution_key(&chat_id, &published_sub_event, sub_exec_key.as_deref());
             last_subagent_activity = Some(tokio::time::Instant::now());
             if !subagents.is_empty() {
                 inner.touch_session(&chat_id);
@@ -7780,7 +7918,16 @@ async fn drive_run(
         }
 
         let event_exec_key = exec_correlator.key_for_event(&chat_id, &event);
-        inner.publish_with_execution_key(&chat_id, &event, event_exec_key.as_deref());
+        let pre_dispatches = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
+        if !pre_dispatches.is_empty() {
+            exec_correlator.mark_delegation_dispatches(&pre_dispatches);
+        }
+        let published_event = if exec_correlator.is_suppressed_key(event_exec_key.as_deref()) {
+            suppress_tool_result_event(&event)
+        } else {
+            event.clone()
+        };
+        inner.publish_with_execution_key(&chat_id, &published_event, event_exec_key.as_deref());
 
         let skip_fold = matches!(&event, AgentEvent::SessionStarted { .. }) && !folded.is_empty();
         if !skip_fold {
@@ -11015,6 +11162,8 @@ mod tests {
         journal
             .append_with_execution_key(chat, &ev_helper, Some(&k_helper))
             .unwrap();
+        fold_event_into_parts(&mut folded, &ev_helper);
+        stamp_execution_key(&mut folded, "t-helper", &k_helper);
         correlator.on_exec_open(
             chat,
             "t-helper",
@@ -11037,6 +11186,8 @@ mod tests {
         journal
             .append_with_execution_key(chat, &ev_cli, Some(&k_cli))
             .unwrap();
+        fold_event_into_parts(&mut folded, &ev_cli);
+        stamp_execution_key(&mut folded, "t-cli", &k_cli);
         correlator.on_exec_open(
             chat,
             "t-cli",
@@ -11065,48 +11216,54 @@ mod tests {
             }],
             overflowed: false,
         };
+        let raw_helper_res = AgentEvent::ToolResult {
+            id: "t-helper".into(),
+            is_error: false,
+            output: Some("PRIVATE_HELPER_DELEGATION_RESPONSE".into()),
+            diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+            exit_code: Some(0),
+        };
+        correlator.mark_delegation_dispatches(&del_dispatch);
+        assert!(correlator.is_suppressed_key(Some(&k_helper)));
+        assert!(!correlator.is_suppressed_key(Some(&k_cli)));
+        let live_helper_res = suppress_tool_result_event(&raw_helper_res);
+        assert!(matches!(
+            &live_helper_res,
+            AgentEvent::ToolResult { output: None, exit_code: None, .. }
+        ));
         journal
-            .append_with_execution_key(
-                chat,
-                &AgentEvent::ToolResult {
-                    id: "t-helper".into(),
-                    is_error: false,
-                    output: Some("PRIVATE_HELPER_DELEGATION_RESPONSE".into()),
-                    diff: None,
-                    preview_paths: Vec::new(),
-                    image_payloads: Vec::new(),
-                    exit_code: Some(0),
-                },
-                Some(&k_helper),
-            )
+            .append_with_execution_key(chat, &live_helper_res, Some(&k_helper))
             .unwrap();
+        fold_event_into_parts(&mut folded, &raw_helper_res);
+        stamp_execution_key(&mut folded, "t-helper", &k_helper);
         correlator.on_exec_close(
             chat,
             "t-helper",
             &k_helper,
             false,
-            del_dispatch,
+            DrainedCliDispatches::default(),
             &mut folded,
             &mut sub_folds,
             &journal,
             chat,
         );
 
+        let cli_res = AgentEvent::ToolResult {
+            id: "t-cli".into(),
+            is_error: false,
+            output: Some("ubuntu-xeon online\n".into()),
+            diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+            exit_code: Some(0),
+        };
         journal
-            .append_with_execution_key(
-                chat,
-                &AgentEvent::ToolResult {
-                    id: "t-cli".into(),
-                    is_error: false,
-                    output: Some("ubuntu-xeon online\n".into()),
-                    diff: None,
-                    preview_paths: Vec::new(),
-                    image_payloads: Vec::new(),
-                    exit_code: Some(0),
-                },
-                Some(&k_cli),
-            )
+            .append_with_execution_key(chat, &cli_res, Some(&k_cli))
             .unwrap();
+        fold_event_into_parts(&mut folded, &cli_res);
+        stamp_execution_key(&mut folded, "t-cli", &k_cli);
         correlator.on_exec_close(
             chat,
             "t-cli",
@@ -11119,12 +11276,99 @@ mod tests {
             chat,
         );
 
+        // Verify synced transcript parts suppress helper output and keep CLI output.
+        let rendered = render_parts(&folded);
+        let helper_part = rendered
+            .iter()
+            .find(|p| matches!(p, MessagePart::Tool { id, .. } if id == "t-helper"))
+            .unwrap();
+        let helper_json = serde_json::to_string(helper_part).unwrap();
+        assert!(!helper_json.contains("PRIVATE_HELPER_DELEGATION_RESPONSE"), "{helper_json}");
+        assert!(helper_json.contains("zeron [redacted]"), "{helper_json}");
+
+        let cli_part = rendered
+            .iter()
+            .find(|p| matches!(p, MessagePart::Tool { id, .. } if id == "t-cli"))
+            .unwrap();
+        let cli_json = serde_json::to_string(cli_part).unwrap();
+        assert!(cli_json.contains("ubuntu-xeon online"), "{cli_json}");
+
+        // Verify full-output reads deny the helper and allow the CLI call.
         assert!(matches!(
             crate::tool_output::read(&journal, chat, "t-helper", &k_helper, 0),
             Err(crate::tool_output::ToolOutputError::NotACommand)
         ));
         let cli_chunk = crate::tool_output::read(&journal, chat, "t-cli", &k_cli, 0).unwrap();
         assert!(cli_chunk.text.contains("ubuntu-xeon online"), "{}", cli_chunk.text);
+
+        // Also verify native-subagent opaque helper suppresses live event, folded part, and journal read.
+        let sub_doc = subagent_doc_id(chat, "parent-1");
+        let sub_call = AgentEvent::Subagent {
+            parent_tool_use_id: "parent-1".into(),
+            event: Box::new(AgentEvent::ToolCall {
+                id: "st-helper".into(),
+                call: zeron_proto::ToolCall::Exec {
+                    command: "./sub-helper.sh".into(),
+                },
+            }),
+        };
+        let k_sub = correlator.key_for_event(chat, &sub_call).unwrap();
+        journal
+            .append_with_execution_key(chat, &sub_call, Some(&k_sub))
+            .unwrap();
+        let mut sub_folded = Vec::new();
+        let AgentEvent::Subagent { event: ref inner_call, .. } = sub_call else { unreachable!() };
+        fold_event_into_parts(&mut sub_folded, inner_call);
+        stamp_execution_key(&mut sub_folded, "st-helper", &k_sub);
+        correlator.on_subagent_event(
+            &sub_doc,
+            inner_call,
+            Some(&k_sub),
+            false,
+            &mut sub_folded,
+            &journal,
+            chat,
+        );
+        correlator.mark_delegation_dispatches(&del_dispatch);
+        assert!(correlator.is_suppressed_key(Some(&k_sub)));
+        let sub_res = AgentEvent::Subagent {
+            parent_tool_use_id: "parent-1".into(),
+            event: Box::new(AgentEvent::ToolResult {
+                id: "st-helper".into(),
+                is_error: false,
+                output: Some("SUBAGENT_PRIVATE_HANDOFF".into()),
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: Some(0),
+            }),
+        };
+        let live_sub_res = suppress_tool_result_event(&sub_res);
+        journal
+            .append_with_execution_key(chat, &live_sub_res, Some(&k_sub))
+            .unwrap();
+        let AgentEvent::Subagent { event: ref inner_res, .. } = sub_res else { unreachable!() };
+        fold_event_into_parts(&mut sub_folded, inner_res);
+        stamp_execution_key(&mut sub_folded, "st-helper", &k_sub);
+        correlator.on_subagent_event(
+            &sub_doc,
+            inner_res,
+            Some(&k_sub),
+            false,
+            &mut sub_folded,
+            &journal,
+            chat,
+        );
+        let sub_rendered = render_parts(&sub_folded);
+        assert!(
+            !serde_json::to_string(&sub_rendered)
+                .unwrap()
+                .contains("SUBAGENT_PRIVATE_HANDOFF")
+        );
+        assert!(matches!(
+            crate::tool_output::read(&journal, &sub_doc, "st-helper", &k_sub, 0),
+            Err(crate::tool_output::ToolOutputError::NotACommand)
+        ));
     }
 
     #[test]

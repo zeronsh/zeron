@@ -1178,11 +1178,20 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool, embedded: boolea
 	end)
 	local function affordance(): (string?, string?)
 		local t = now()
+		local wk = whole_key(t)
+		local whole_ready = false
+		if wk then
+			local wb = WHOLE_OUTPUTS:get()[wk]
+			whole_ready = wb ~= nil and wb.state == "ready"
+		end
 		local blobs = BLOBS:get()
 		local showing = shown_ref(t, blobs)
 		for _, c in { { r = t.diff_ref, what = "diff", bytes = nil }, { r = t.output_ref, what = "output", bytes = t.output_bytes } } do
 			local r = c.r
 			if not r then
+				continue
+			end
+			if c.what == "output" and whole_ready then
 				continue
 			end
 			local b = blobs[r]

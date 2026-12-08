@@ -20,6 +20,7 @@ export type Tool = {
 	target: string?,
 	call: string?,
 	call_raw: string?,
+	label_only: boolean?,
 	prose: boolean?,
 	live: boolean?,
 	added: number?,
@@ -178,7 +179,10 @@ local Opened = ui.component(function(props: { now: () -> Tool, pictures: ReplyPi
 end)
 
 local function single_line_command(t: Tool): string
-	local raw = if type(t.call) == "string" and t.call ~= "" then t.call else (t.target or "")
+	local raw = if type(t.call_raw) == "string" and t.call_raw ~= ""
+		then t.call_raw
+		elseif type(t.call) == "string" and t.call ~= "" then t.call
+		else (t.target or "")
 	local nl = string.find(raw, "\n", 1, true)
 	local first = if nl then string.sub(raw, 1, nl - 1) else raw
 	return (string.gsub(first, "%s+$", ""))
@@ -816,12 +820,19 @@ local function row(
 				gap = ui.raw(2, "tight icon pair"),
 				items = "center",
 				selectable = false,
-				ToolDetail.CopyButton {
-					text = function(): string
-						return copy_command_text(now())
+				ui.show(
+					function(): boolean
+						return now().label_only ~= true
 					end,
-					compact = true,
-				},
+					function(): Node
+						return ToolDetail.CopyButton {
+							text = function(): string
+								return copy_command_text(now())
+							end,
+							compact = true,
+						}
+					end
+				),
 				ui.button {
 					label = locale.t("common.close"),
 					w = 22,
