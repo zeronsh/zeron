@@ -609,23 +609,124 @@ export const runErrorRetentionCron = async (
   env: Pick<Env, "ERRORS_DB" | "ERROR_RETENTION_DAYS">,
   nowMs: number,
   force = false
-): Promise<{ deleted: number }> => {
-  if (!env.ERRORS_DB) return { deleted: 0 };
-  if (!force && new Date(nowMs).getUTCHours() !== 0) return { deleted: 0 };
+): Promise<{ deleted: number; deletedUsers: number; deletedIssues: number }> => {
+  if (!env.ERRORS_DB) return { deleted: 0, deletedUsers: 0, deletedIssues: 0 };
+  if (!force && new Date(nowMs).getUTCHours() !== 0) {
+    return { deleted: 0, deletedUsers: 0, deletedIssues: 0 };
+  }
   const days = Math.max(1, Number(env.ERROR_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS) || DEFAULT_RETENTION_DAYS);
   const cutoff = nowMs - days * 86_400_000;
   try {
-    const res = await env.ERRORS_DB.prepare(
+    const eventsRes = await env.ERRORS_DB.prepare(
       `DELETE FROM error_events WHERE id IN (
          SELECT id FROM error_events WHERE created_at < ? ORDER BY created_at ASC LIMIT 5000
+       ) RETURNING id, issue_id`
+    )
+      .bind(cutoff)
+      .all<{ id: string; issue_id: string }>();
+    const deletedEvents = eventsRes.results ?? [];
+
+    const usersRes = await env.ERRORS_DB.prepare(
+      `DELETE FROM error_issue_users WHERE rowid IN (
+         SELECT rowid FROM error_issue_users WHERE last_seen < ? ORDER BY last_seen ASC LIMIT 5000
+       ) RETURNING issue_id`
+    )
+      .bind(cutoff)
+      .all<{ issue_id: string }>();
+    const deletedUsers = usersRes.results ?? [];
+
+    const issuesRes = await env.ERRORS_DB.prepare(
+      `DELETE FROM error_issues WHERE id IN (
+         SELECT i.id FROM error_issues i
+         WHERE i.last_seen < ?
+           AND NOT EXISTS (SELECT 1 FROM error_events e WHERE e.issue_id = i.id)
+           AND NOT EXISTS (SELECT 1 FROM error_issue_users u WHERE u.issue_id = i.id)
+         ORDER BY i.last_seen ASC
+         LIMIT 5000
        ) RETURNING id`
     )
       .bind(cutoff)
       .all<{ id: string }>();
-    return { deleted: res.results?.length ?? 0 };
+    const deletedIssues = issuesRes.results ?? [];
+    const deletedIssueSet = new Set(deletedIssues.map((r) => r.id));
+
+    const survivingIssueIds = [
+      ...new Set([...deletedEvents.map((r) => r.issue_id), ...deletedUsers.map((r) => r.issue_id)])
+    ].filter((id) => !deletedIssueSet.has(id));
+
+    for (let i = 0; i < survivingIssueIds.length; i += 100) {
+      const chunk = survivingIssueIds.slice(i, i + 100);
+      await env.ERRORS_DB.batch(
+        chunk.map((issueId) =>
+          env.ERRORS_DB!
+            .prepare(
+              `UPDATE error_issues
+               SET affected_users = (SELECT COUNT(*) FROM error_issue_users WHERE issue_id = ?),
+                   event_count = (SELECT COUNT(*) FROM error_events WHERE issue_id = ?)
+               WHERE id = ?`
+            )
+            .bind(issueId, issueId, issueId)
+        )
+      );
+    }
+
+    return {
+      deleted: deletedEvents.length,
+      deletedUsers: deletedUsers.length,
+      deletedIssues: deletedIssues.length
+    };
   } catch (e) {
     console.error("telemetry/errors: retention prune failed", String(e));
-    return { deleted: 0 };
+    return { deleted: 0, deletedUsers: 0, deletedIssues: 0 };
+  }
+};
+
+export const purgeUserErrors = async (
+  env: Pick<Env, "ERRORS_DB">,
+  userId: string
+): Promise<void> => {
+  if (!env.ERRORS_DB || !userId) return;
+  try {
+    const eventsRes = await env.ERRORS_DB.prepare(
+      "DELETE FROM error_events WHERE user_id = ? RETURNING issue_id"
+    )
+      .bind(userId)
+      .all<{ issue_id: string }>();
+    const usersRes = await env.ERRORS_DB.prepare(
+      "DELETE FROM error_issue_users WHERE user_id = ? RETURNING issue_id"
+    )
+      .bind(userId)
+      .all<{ issue_id: string }>();
+    const touched = [
+      ...new Set([
+        ...(eventsRes.results ?? []).map((r) => r.issue_id),
+        ...(usersRes.results ?? []).map((r) => r.issue_id)
+      ])
+    ];
+    for (let i = 0; i < touched.length; i += 100) {
+      const chunk = touched.slice(i, i + 100);
+      await env.ERRORS_DB.batch(
+        chunk.flatMap((issueId) => [
+          env.ERRORS_DB!
+            .prepare(
+              `DELETE FROM error_issues
+               WHERE id = ?
+                 AND NOT EXISTS (SELECT 1 FROM error_events e WHERE e.issue_id = ?)
+                 AND NOT EXISTS (SELECT 1 FROM error_issue_users u WHERE u.issue_id = ?)`
+            )
+            .bind(issueId, issueId, issueId),
+          env.ERRORS_DB!
+            .prepare(
+              `UPDATE error_issues
+               SET affected_users = (SELECT COUNT(*) FROM error_issue_users WHERE issue_id = ?),
+                   event_count = (SELECT COUNT(*) FROM error_events WHERE issue_id = ?)
+               WHERE id = ?`
+            )
+            .bind(issueId, issueId, issueId)
+        ])
+      );
+    }
+  } catch {
   }
 };
 

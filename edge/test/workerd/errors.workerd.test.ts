@@ -3,7 +3,7 @@ import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import migrationSql from "../../migrations/0001_errors.sql?raw";
 import { handleAdminDashboard } from "../../src/admin-ui";
 import { lockOrgs } from "../../src/auth-routes";
-import { captureWorkerError, runErrorRetentionCron, TransientDurableObjectError } from "../../src/errors";
+import { captureWorkerError, purgeUserErrors, runErrorRetentionCron, TransientDurableObjectError } from "../../src/errors";
 import type { Env } from "../../src/env";
 import { handleUserDirectoryRoute } from "../../src/user-directory";
 import worker from "./fixture";
@@ -339,11 +339,14 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(revokedRes.status).toBe(403);
   });
 
-  it("prunes expired raw events via retention cron without breaking FTS5", async () => {
+  it("prunes expired raw events, affected users, and summary issues via retention cron without breaking FTS5", async () => {
     const now = Date.now();
     await SELF.fetch("https://edge.test/telemetry/errors", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer user_expired@org_acme"
+      },
       body: JSON.stringify({
         kind: "panic",
         source: "desktop",
@@ -353,7 +356,23 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     });
     await SELF.fetch("https://edge.test/telemetry/errors", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer user_old_on_active@org_acme"
+      },
+      body: JSON.stringify({
+        kind: "panic",
+        source: "desktop",
+        message: "fresh crash to keep",
+        createdAt: now - 10 * 86_400_000
+      })
+    });
+    await SELF.fetch("https://edge.test/telemetry/errors", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer user_fresh@org_acme"
+      },
       body: JSON.stringify({
         kind: "panic",
         source: "desktop",
@@ -367,22 +386,71 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       now,
       true
     );
-    expect(pruned.deleted).toBe(1);
+    expect(pruned.deleted).toBe(2);
+    expect(pruned.deletedUsers).toBe(2);
+    expect(pruned.deletedIssues).toBe(1);
 
     const searchOld = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?q=old+crash+prune", {
       headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
     });
+    const oldData = (await searchOld.json()) as { total: number; issues: { id: string }[] };
+    expect(oldData.total).toBe(0);
+    expect(oldData.issues).toHaveLength(0);
+
     const searchFresh = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?q=fresh+crash+keep", {
       headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
     });
-    expect(((await searchFresh.json()) as { total: number }).total).toBe(1);
-    const oldData = (await searchOld.json()) as { issues: { id: string }[] };
-    const oldDetail = (await (
-      await SELF.fetch(`https://admin.zeron.sh/api/errors/issues/${oldData.issues[0]!.id}`, {
+    const freshData = (await searchFresh.json()) as {
+      total: number;
+      issues: { id: string; eventCount: number; affectedUsers: number }[];
+    };
+    expect(freshData.total).toBe(1);
+    expect(freshData.issues[0]!.eventCount).toBe(1);
+    expect(freshData.issues[0]!.affectedUsers).toBe(1);
+
+    const freshDetail = (await (
+      await SELF.fetch(`https://admin.zeron.sh/api/errors/issues/${freshData.issues[0]!.id}`, {
         headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
       })
-    ).json()) as { events: unknown[] };
-    expect(oldDetail.events).toHaveLength(0);
+    ).json()) as { events: unknown[]; affectedUsers: { userId: string | null }[] };
+    expect(freshDetail.events).toHaveLength(1);
+    expect(freshDetail.affectedUsers.map((u) => u.userId)).toEqual(["user_fresh"]);
+
+    const remainingUsers = await env.ERRORS_DB.prepare("SELECT user_id FROM error_issue_users").all<{ user_id: string }>();
+    expect((remainingUsers.results ?? []).map((r) => r.user_id)).toEqual(["user_fresh"]);
+    const remainingIssues = await env.ERRORS_DB.prepare("SELECT title FROM error_issues").all<{ title: string }>();
+    expect((remainingIssues.results ?? []).map((r) => r.title)).toEqual(["fresh crash to keep"]);
+  });
+
+  it("purges a deleted user's error events, issue-user records, and orphaned issues", async () => {
+    await SELF.fetch("https://edge.test/telemetry/errors", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer user_gone@org_acme" },
+      body: JSON.stringify({ kind: "panic", source: "desktop", message: "only gone user crash" })
+    });
+    await SELF.fetch("https://edge.test/telemetry/errors", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer user_gone@org_acme" },
+      body: JSON.stringify({ kind: "panic", source: "desktop", message: "shared crash" })
+    });
+    await SELF.fetch("https://edge.test/telemetry/errors", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer user_stay@org_acme" },
+      body: JSON.stringify({ kind: "panic", source: "desktop", message: "shared crash" })
+    });
+
+    await purgeUserErrors({ ERRORS_DB: env.ERRORS_DB }, "user_gone");
+
+    const issues = await env.ERRORS_DB.prepare("SELECT title, event_count, affected_users FROM error_issues").all<{
+      title: string;
+      event_count: number;
+      affected_users: number;
+    }>();
+    expect(issues.results).toEqual([{ title: "shared crash", event_count: 1, affected_users: 1 }]);
+    const users = await env.ERRORS_DB.prepare("SELECT user_id FROM error_issue_users").all<{ user_id: string }>();
+    expect(users.results).toEqual([{ user_id: "user_stay" }]);
+    const events = await env.ERRORS_DB.prepare("SELECT user_id FROM error_events").all<{ user_id: string }>();
+    expect(events.results).toEqual([{ user_id: "user_stay" }]);
   });
 
   it("captures unhandled Worker exceptions via captureWorkerError and defaults native_crash to fatal", async () => {
