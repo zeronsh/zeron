@@ -45,7 +45,11 @@ export async function connect(onFailure: (error: Error) => void): Promise<Space>
   if (device.space === undefined) {
     const admitted = await fetch("/admit", { method: "POST", body: device.key })
     if (!admitted.ok) throw new Error(await admitted.text())
-    await device.join(info.space, info.relay)
+    // Two tabs opened together both find the device of no space, and one joins first: the other hears it has, a moment on.
+    await device.join(info.space, info.relay).catch(async (error) => {
+      for (let i = 0; i < 50 && device.space === undefined; i++) await new Promise((r) => setTimeout(r, 100))
+      if (device.space !== info.space) throw error
+    })
   }
   const client = device.client()
   const name = nameOf(device.id)
@@ -66,7 +70,7 @@ export function watchStatus(client: Client, f: (status: Status) => void): () => 
   return () => window.stop()
 }
 
-// ---- presence: what each device's pointer is doing, said to every other as it happens and kept nowhere
+// ---- presence: what each tab's pointer is doing, said to every other device as it happens and kept nowhere
 
 export type Pointer = {
   x?: number // a fraction of the board's width
@@ -74,44 +78,63 @@ export type Pointer = {
   drag?: { key: string; to: string; index: number; gx?: number; gy?: number; w?: number; h?: number }
   focus?: { key: string; field: "title" | "body" }
 }
-export type Peer = Pointer & { id: string; name: string; color: string; at: number }
+type Said = Pointer & { tab: string; hidden?: boolean }
+export type Peer = Pointer & { key: string; id: string; name: string; color: string; at: number }
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
+const BEAT = 2000 // each tab says where it is at least this often,
+const GONE = 6000 // and one not heard of for this long is gone, as is a tab closed or a device away
 
-// Each device calls every other it can reach, once, and says where its pointer is down that call as it moves, at the
-// urgency keystrokes go at; what others say comes in on the calls they make here. A device gone ends both.
+// Each tab calls every other device it can reach, once, and says where its pointer is down that call as it moves, at the
+// urgency keystrokes go at. A call to a device reaches one of its tabs, which are all the one device and share its node:
+// that tab tells the others, over the origin's BroadcastChannel. So every tab hears every other device's tabs, each by
+// its own key: a device in two tabs is two pointers, and one hidden is none.
 export function presence(client: Client, me: string, onPeers: (peers: Peer[]) => void) {
+  const tab = crypto.randomUUID().slice(0, 8)
   const peers = new Map<string, Peer>()
   const calls = new Map<string, Call>()
   const retry = new Map<string, ReturnType<typeof setTimeout>>()
+  const channel = new BroadcastChannel(`zsp-board-presence/${me}`)
   let online = new Set<string>()
-  let said = "{}"
+  let pointer: Pointer = {}
+  let said = ""
   let frame = 0
   const tell = () => onPeers([...peers.values()])
 
-  const hear = (id: string, data: Uint8Array) => {
+  const hear = (id: string, text: string) => {
+    let s: Said
     try {
-      const pointer = JSON.parse(decoder.decode(data)) as Pointer
-      const name = nameOf(id)
-      peers.set(id, { ...pointer, id, name, color: colorOf(name), at: Date.now() })
-      tell()
-    } catch {}
+      s = JSON.parse(text)
+    } catch {
+      return
+    }
+    if (typeof s?.tab !== "string") return
+    const key = `${id}/${s.tab}`
+    if (s.hidden) {
+      if (peers.delete(key)) tell()
+      return
+    }
+    const name = nameOf(id)
+    peers.set(key, { x: s.x, y: s.y, drag: s.drag, focus: s.focus, key, id, name, color: colorOf(name), at: Date.now() })
+    tell()
   }
-  const forget = (id: string) => {
-    if (peers.delete(id)) tell()
-  }
+  channel.onmessage = (e: MessageEvent<{ id: string; text: string }>) => hear(e.data.id, e.data.text)
   const stopServing = client.serve(SCOPE, "presence", (call, data) => {
     const id = call.device
-    hear(id, data)
-    call.ondata = (d) => void hear(id, d)
-    call.onend = () => (forget(id), call.finish())
-    call.onfault = () => forget(id)
+    const take = (d: Uint8Array) => {
+      const text = decoder.decode(d)
+      hear(id, text)
+      channel.postMessage({ id, text })
+    }
+    take(data)
+    call.ondata = (d) => void take(d)
+    call.onend = () => call.finish()
   })
 
   const dial = (id: string) => {
     if (calls.has(id) || !online.has(id)) return
-    const call = client.call(id, SCOPE, "presence", said, { urgency: 1 })
+    const call = client.call(id, SCOPE, "presence", said || "{}", { urgency: 1 })
     calls.set(id, call)
     const again = () => {
       if (calls.get(id) !== call) return
@@ -122,38 +145,54 @@ export function presence(client: Client, me: string, onPeers: (peers: Peer[]) =>
     }
     call.onfault = again
     call.onend = again
-    call.onroom = () => flush()
+    call.onroom = () => send()
   }
   const stopDevices = client.on("devices", (devices) => {
     online = new Set(devices.map((d) => d.id).filter((id) => id !== me))
     for (const id of online) dial(id)
     for (const [id, call] of calls) if (!online.has(id)) (calls.delete(id), call.cancel())
-    for (const id of peers.keys()) if (!online.has(id)) forget(id)
+    let changed = false
+    for (const [key, p] of peers) if (!online.has(p.id)) changed = peers.delete(key) || changed
+    if (changed) tell()
   })
 
-  const flush = () => {
+  const send = () => {
+    said = JSON.stringify({ ...pointer, tab, hidden: document.visibilityState === "hidden" || undefined } satisfies Said)
     const bytes = encoder.encode(said)
     for (const call of calls.values()) if (call.room >= bytes.length) call.send(bytes)
   }
-  const say = (pointer: Pointer) => {
-    const next = JSON.stringify(pointer)
-    if (next === said) return
-    said = next
-    if (!frame) frame = requestAnimationFrame(() => ((frame = 0), flush()))
+  const say = (next: Pointer) => {
+    if (JSON.stringify(next) === JSON.stringify(pointer)) return
+    pointer = next
+    if (!frame) frame = requestAnimationFrame(() => ((frame = 0), send()))
   }
-  // Peers that went quiet, their pointer off the board a while: still there, but not pointing.
-  const sweep = setInterval(() => {
+  // Hidden, a tab says so at once: its animation frames stop with it.
+  const visibility = () => send()
+  document.addEventListener("visibilitychange", visibility)
+  const beat = setInterval(() => {
+    if (document.visibilityState === "visible") send()
     let changed = false
-    for (const p of peers.values()) if (p.x !== undefined && Date.now() - p.at > 30_000) (p.x = p.y = undefined), (changed = true)
+    for (const [key, p] of peers) if (Date.now() - p.at > GONE) changed = peers.delete(key) || changed
     if (changed) tell()
-  }, 5000)
+  }, BEAT)
+  const leave = () => {
+    pointer = {}
+    said = JSON.stringify({ tab, hidden: true } satisfies Said)
+    const bytes = encoder.encode(said)
+    for (const call of calls.values()) if (call.room >= bytes.length) call.send(bytes)
+  }
+  window.addEventListener("pagehide", leave)
 
   return {
     say,
     stop() {
+      leave()
       stopServing()
       stopDevices()
-      clearInterval(sweep)
+      clearInterval(beat)
+      channel.close()
+      document.removeEventListener("visibilitychange", visibility)
+      window.removeEventListener("pagehide", leave)
       for (const t of retry.values()) clearTimeout(t)
       for (const call of calls.values()) call.cancel()
     },

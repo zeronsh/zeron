@@ -173,7 +173,6 @@ body {
 .cursor {
   position: absolute; left: 0; top: 0;
   display: flex; align-items: flex-start; gap: 2px;
-  transition: transform 80ms linear;
   will-change: transform;
 }
 .cursor svg { width: 16px; height: 16px; fill: var(--who); stroke: #fff; stroke-width: 1.2; }
@@ -191,7 +190,9 @@ body {
   background: var(--card);
   rotate: 1.5deg;
   box-shadow: 0 12px 32px light-dark(oklch(0 0 0 / 0.16), oklch(0 0 0 / 0.6));
-  transition: left 80ms linear, top 80ms linear;
+  left: 0;
+  top: 0;
+  will-change: transform;
 }
 .ghost::before {
   content: ""; position: absolute; left: -1px; top: -1px; bottom: -1px; width: 4px;
@@ -200,7 +201,7 @@ body {
 .ghost { overflow: hidden; }
 .ghost-title { font-weight: 550; }
 .ghost-body { color: var(--ui-muted-foreground); font-size: 13px; }
-.drop-line { position: absolute; height: 2px; border-radius: 1px; transition: top 80ms linear; }
+.drop-line { position: absolute; height: 2px; border-radius: 1px; transition: top 120ms ease-out; }
 
 .about { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 28px; }
 @media (max-width: 760px) { .about { grid-template-columns: 1fr; } }

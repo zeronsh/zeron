@@ -3,7 +3,8 @@ import { Button } from "@ui-sdk/solid/button"
 import { Switch, SwitchThumb } from "@ui-sdk/solid/switch"
 import { Textarea } from "@ui-sdk/solid/textarea"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/solid/tooltip"
-import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js"
+import { mover } from "./smooth.ts"
 import { Board, BoardCard, BoardHandle, BoardList, type TransferDraft, type TransferLists } from "./board-parts.ts"
 import {
   type BoardState,
@@ -198,6 +199,8 @@ function BoardView(props: { space: Space; error?: string }) {
 
   const shownStatus = () => (props.error ? "failed" : status())
   const others = createMemo(() => peers().filter((p) => p.id !== me.id))
+  // One face a device, however many of its tabs are open.
+  const faces = createMemo(() => [...new Map(others().map((p) => [p.id, p])).values()])
 
   return (
     <main class="page">
@@ -205,7 +208,7 @@ function BoardView(props: { space: Space; error?: string }) {
         <TitleField value={doc().title} onInput={(v) => board.update((d) => void (d.title = v))} />
         <div class="presence" aria-label="Who is here">
           <Face name={`${me.name} (you)`} color={me.color} />
-          <For each={others()} keyed={(p: Peer) => p.id}>
+          <For each={faces()} keyed={(p: Peer) => p.id}>
             {(p) => <Face name={p().name} color={p().color} />}
           </For>
         </div>
@@ -552,13 +555,27 @@ function Overlay(props: { peers: Peer[]; width: number; cards: Map<string, CardS
   }
   return (
     <div class="overlay" aria-hidden="true">
-      <For each={props.peers} keyed={(p: Peer) => p.id}>
+      <For each={props.peers} keyed={(p: Peer) => p.key}>
         {(p) => {
           // Each peer's pointer and what it carries are made once, as it comes, and moved as it says where it is:
           // what it says comes as a new object each time, which must not make them anew.
           const drag = () => p().drag
           const at = createMemo(() => line(p()))
           const card = () => props.cards.get(drag()?.key ?? "")
+          const cursor = mover()
+          const ghost = mover()
+          createEffect(
+            () => [p().x, p().y, props.width] as const,
+            ([x, y, w]) => (x === undefined ? cursor.reset() : cursor.to(x * w, y ?? 0)),
+          )
+          createEffect(
+            () => [drag()?.gx, drag()?.gy, props.width] as const,
+            ([gx, gy, w]) => (gx === undefined ? ghost.reset() : ghost.to(gx * w, gy ?? 0)),
+          )
+          onCleanup(() => {
+            cursor.stop()
+            ghost.stop()
+          })
           return (
             <>
               <Show when={at() !== undefined}>
@@ -570,9 +587,8 @@ function Overlay(props: { peers: Peer[]; width: number; cards: Map<string, CardS
               <Show when={drag()?.gx !== undefined}>
                 <div
                   class="ghost"
+                  ref={ghost.bind}
                   style={{
-                    left: `${(drag()?.gx ?? 0) * props.width}px`,
-                    top: `${drag()?.gy ?? 0}px`,
                     width: `${(drag()?.w ?? 0.3) * props.width}px`,
                     height: drag()?.h ? `${drag()?.h}px` : undefined,
                     "--who": p().color,
@@ -586,7 +602,7 @@ function Overlay(props: { peers: Peer[]; width: number; cards: Map<string, CardS
                 </div>
               </Show>
               <Show when={p().x !== undefined}>
-                <div class="cursor" style={{ transform: `translate(${(p().x ?? 0) * props.width}px, ${p().y ?? 0}px)`, "--who": p().color }}>
+                <div class="cursor" ref={cursor.bind} style={{ "--who": p().color }}>
                   <svg viewBox="0 0 16 16" aria-hidden="true">
                     <path d="M1 1l5.5 13 1.9-5.6L14 6.5z" />
                   </svg>
