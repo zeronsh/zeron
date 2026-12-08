@@ -143,6 +143,22 @@ function M.load()
 	end)
 end
 
+local function word_of(e: any): string
+	local kind = type(e)
+	if kind == "string" and e ~= "" then
+		return e
+	end
+	if kind == "table" or kind == "userdata" then
+		local ok, msg = pcall(function()
+			return e.message
+		end)
+		if ok and type(msg) == "string" and msg ~= "" then
+			return msg
+		end
+	end
+	return "failed"
+end
+
 function M.load_repos(done: (() -> ())?)
 	patch { repos_loading = true }
 	ui.call("cloud.repos", nil):after(function(list: any)
@@ -151,7 +167,7 @@ function M.load_repos(done: (() -> ())?)
 			done()
 		end
 	end, function(e: any)
-		local word = if type(e) == "table" and type(e.message) == "string" then e.message else "failed"
+		local word = word_of(e)
 		if word == "github_not_connected" then
 			patch { repos = {}, repos_loading = false, repos_failure = word }
 		else
@@ -352,9 +368,6 @@ function M.clear_failure(chat: string)
 	end
 end
 
-local function word_of(e: any): string
-	return if type(e) == "table" and type(e.message) == "string" then e.message else "failed"
-end
 
 local function act(chat: string, ask: () -> any)
 	set_wake(chat, { busy = true })

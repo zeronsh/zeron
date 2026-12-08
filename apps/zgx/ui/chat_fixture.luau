@@ -1158,11 +1158,44 @@ ui.command { id = "cloud_create_lands", title = "Cloud has made the new chat", r
 		h.ok(h.value)
 	end
 end }
+local function ui_error(message: string): any
+	local u = newproxy(true)
+	local mt = getmetatable(u)
+	mt.__index = function(_self: any, k: string)
+		if k == "message" then
+			return message
+		end
+		return nil
+	end
+	mt.__tostring = function()
+		return message
+	end
+	return u
+end
+ui.command {
+	id = "fixture.stale_renamed_cloud_project",
+	title = "Fixture: stale Cloud project pointing at a renamed GitHub repository",
+	run = function()
+		local now = table.clone(sessions.now:peek() :: any)
+		now.devices = table.clone(now.devices)
+		now.projects = table.clone(now.projects)
+		for i, p in now.projects do
+			if p.id == "atlas" then
+				local copy = table.clone(p)
+				copy.repository = "commit:atlas-root"
+				now.projects[i] = copy
+			end
+		end
+		table.insert(now.devices, { id = "cloud-stale", name = "Cloud session", platform = "cloud", here = false, online = false, cloud = true })
+		table.insert(now.projects, 1, { id = "atlas-stale", name = "Atlas", device = "cloud-stale", path = "/home/user/old-atlas", git = true, github = "acme/old-atlas", repository = "commit:atlas-root", created = 50 })
+		sessions.now:set(now)
+	end,
+}
 ui.command { id = "cloud_create_refused", title = "Cloud refuses the new chat being made", run = function()
 	local h = held_create
 	held_create = nil
 	if h then
-		h.bad({ message = "Cloud is out of credits for new machines." })
+		h.bad(ui_error("Cloud is out of credits for new machines."))
 	end
 end }
 stub.creating = function(req: any)
@@ -1210,7 +1243,7 @@ sessions_stub.create = function(req: any)
 			CLOUD_CREATE_FAILS:set(false)
 			META[id] = nil
 			return { after = function(_self: any, _ok: any, bad: (any) -> ())
-				bad({ message = "Cloud is out of credits for new machines." })
+				bad(ui_error("Cloud is out of credits for new machines."))
 			end }
 		end
 		if SLOW_CLOUD_CREATE:peek() then

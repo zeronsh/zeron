@@ -608,7 +608,7 @@ local function save()
 				end
 				refused = true
 				busy:set(false)
-				local word = if type(err) == "table" then err.message elseif type(err) == "string" then err else nil
+				local word = if type(err) == "table" or type(err) == "userdata" then err.message elseif type(err) == "string" then err else nil
 				failed:set(if word == "outdated" or word == "gone" or word == "offline" then `save_{word}` else "save")
 			end)
 		end
@@ -622,7 +622,7 @@ local function save()
 			apply()
 		end, function(err: any)
 			busy:set(false)
-			local word = if type(err) == "table" then err.message elseif type(err) == "string" then err else nil
+			local word = if type(err) == "table" or type(err) == "userdata" then err.message elseif type(err) == "string" then err else nil
 			failed:set(if word == "offline" or word == "signed_out" or word == "too_large" or word == "unavailable" then word else "upload")
 		end)
 		return

@@ -104,7 +104,7 @@ function M.bind(c: Choices)
 			return nil
 		end
 		local found = cloud.reaches(p.github)
-		if not found and lives_on_cloud(p) and p.github and cloud.on() then
+		if not found and lives_on_cloud(p) and p.github and cloud.on() and cloud.now:get().repos == nil then
 			return { name = p.github :: string, private = false, pushed = 0 }
 		end
 		return found
@@ -208,13 +208,25 @@ function M.bind(c: Choices)
 		return out
 	end)
 
+	local function cloud_sibling(stale_id: string?, here: { sessions.Project }): sessions.Project?
+		local stale = project_row(stale_id)
+		if not stale or not stale.repository then
+			return nil
+		end
+		for _, q in here do
+			if q.repository == stale.repository then
+				return q
+			end
+		end
+		return nil
+	end
 	ui.effect(function()
 		if not c.active() then
 			return
 		end
 		local p = project_row(c.project:get())
 		if lives_on_cloud(p) then
-			if cloud_repo(p) and c.device:peek() ~= M.CLOUD then
+			if (cloud_repo(p) or cloud_offered()) and c.device:peek() ~= M.CLOUD then
 				c.device:set(M.CLOUD)
 			end
 			return
@@ -274,7 +286,8 @@ function M.bind(c: Choices)
 			return
 		end
 		local last = if d then M.remembered:peek().projects[d] else nil
-		local pick = if last and there(last) then last elseif here[1] then here[1].id else M.NO_PROJECT
+		local sibling = if d == M.CLOUD and last and not there(last) then cloud_sibling(last, here) else nil
+		local pick = if last and there(last) then last elseif sibling then sibling.id elseif here[1] then here[1].id else M.NO_PROJECT
 		c.project:set(pick)
 	end)
 	ui.effect(function()
@@ -293,11 +306,45 @@ function M.bind(c: Choices)
 					pick = last
 				end
 			end
+			if pick == M.NO_PROJECT and d == M.CLOUD then
+				local sibling = cloud_sibling(last, here)
+				if sibling then
+					pick = sibling.id
+				end
+			end
 		end
 		if pick == M.NO_PROJECT and last ~= M.NO_PROJECT and here[1] then
 			pick = here[1].id
 		end
 		c.project:set(pick)
+	end)
+	ui.effect(function()
+		if not c.active() or not on_cloud() or cloud.now:get().phase ~= "ready" or cloud.now:get().repos == nil or sessions.state:get() ~= "ready" then
+			return
+		end
+		local chosen = c.project:get()
+		if chosen == nil or chosen == M.NO_PROJECT then
+			return
+		end
+		local p = project_row(chosen)
+		if not p or cloud_repo(p) ~= nil then
+			return
+		end
+		local here = on_device(M.CLOUD)
+		local pick = cloud_sibling(chosen, here)
+		if not pick then
+			local last = M.remembered:peek().projects[M.CLOUD]
+			for _, q in here do
+				if q.id == last then
+					pick = q
+					break
+				end
+			end
+		end
+		pick = pick or here[1]
+		if pick and pick.id ~= chosen then
+			c.project:set(pick.id)
+		end
 	end)
 	ui.effect(function()
 		if not c.active() or c.remember == false then
@@ -309,7 +356,8 @@ function M.bind(c: Choices)
 		end
 		local r = M.remembered:peek()
 		if d == M.CLOUD then
-			if p and p ~= M.NO_PROJECT and project_row(p) and r.projects[M.CLOUD] ~= p then
+			local row = project_row(p)
+			if p and p ~= M.NO_PROJECT and row and cloud_repo(row) ~= nil and r.projects[M.CLOUD] ~= p then
 				local next = table.clone(r.projects)
 				next[M.CLOUD] = p
 				M.remembered:set { device = r.device, projects = next }
@@ -481,7 +529,7 @@ function M.bind(c: Choices)
 			return { project = nil, device = c.device:peek(), branch = nil, cwd = nil, worktree = false }
 		end
 		local name = c.branch:peek()
-		if c.device:peek() == M.CLOUD and cloud_repo(p) then
+		if c.device:peek() == M.CLOUD and (cloud_repo(p) or lives_on_cloud(p)) then
 			return { project = p.id, device = nil, branch = name, cwd = nil, worktree = false, cloud = true }
 		end
 		if c.checkout:peek() == "worktree" and p.git then

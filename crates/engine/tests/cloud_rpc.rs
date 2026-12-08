@@ -402,6 +402,13 @@ fn cloud_edge(request: &str, body: &str) -> (u16, String) {
         return (200, r#"{"accounts":[]}"#.into());
     }
     if request.starts_with("GET ") && request.contains("/github/repos") {
+        if request.contains("q=acme%2Fold-app") {
+            return (
+                200,
+                r#"{"repos":[{"fullName":"acme/app","cloneUrl":"https://github.com/acme/app.git","defaultBranch":"main","private":true,"pushedAt":1,"renamedFrom":"acme/old-app"}]}"#
+                    .into(),
+            );
+        }
         return (
             200,
             r#"{"repos":[{"fullName":"acme/app","cloneUrl":"https://github.com/acme/app.git","defaultBranch":"main","private":true,"pushedAt":1}]}"#
@@ -1308,4 +1315,56 @@ async fn a_message_that_waited_days_for_its_machine_goes_once_when_woken() {
         .count();
     assert_eq!(wakes, 2, "both wakes reached the edge");
     core.shutdown().await;
+}
+
+#[tokio::test]
+async fn cloud_chat_resolves_renamed_github_repo_and_heals_cloud_space() {
+    let (edge_url, seen) = scripted_edge(cloud_edge).await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = EngineCore::assemble(
+        dir.path(),
+        Arc::new(default_registry()),
+        HarnessId::Mock,
+        Some(EdgeConfig::with_static_token(edge_url, "dev-user")),
+    )
+    .unwrap();
+    let client = memory_client(core.rpc_service());
+    core.workspace
+        .create_cloud_space(
+            "sp-cloud-old",
+            "cloud-old-dev",
+            "/home/user/old-app",
+            Some("app".into()),
+            "acme/old-app",
+        )
+        .unwrap();
+    local_project(&core, &client, dir.path(), "sp-local-old", Some("acme/old-app")).await;
+
+    let created = create(
+        &client,
+        serde_json::json!({
+            "chatId": "chat-renamed",
+            "spaceId": "sp-cloud-old",
+            "cloud": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created["deviceId"], "cloud-s-chat-renamed");
+    assert_eq!(created["cwd"], "/home/user/app");
+
+    let session_body: serde_json::Value = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(req, _)| req.starts_with("POST ") && req.ends_with("/sessions"))
+        .map(|(_, body)| serde_json::from_str(body).unwrap())
+        .expect("session creation request");
+    assert_eq!(session_body["repo"]["fullName"], "acme/app");
+    assert_eq!(session_body["repo"]["cloneUrl"], "https://github.com/acme/app.git");
+
+    let healed_cloud = core.workspace.space("sp-cloud-old").unwrap().unwrap();
+    assert_eq!(healed_cloud.github_repo.as_deref(), Some("acme/app"));
+    let local = core.workspace.space("sp-local-old").unwrap().unwrap();
+    assert_eq!(local.github_repo.as_deref(), Some("acme/old-app"));
 }

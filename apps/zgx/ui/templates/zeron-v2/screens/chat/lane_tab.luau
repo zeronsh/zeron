@@ -603,7 +603,7 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 					quotes:set(said_quotes)
 				end)
 				Shared.restore_cargo_of(chat, chips)
-				local why = if type(err) == "table" and err.message then tostring(err.message) else nil
+				local why = if (type(err) == "table" or type(err) == "userdata") and err.message then tostring(err.message) else nil
 				notice:set({
 					tone = "danger",
 					text = if is_unsent and why then why else locale.s("chat.lane_tab.didnt_send"),

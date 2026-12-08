@@ -1128,6 +1128,46 @@ impl WorkspaceHost {
         Ok(stale.len())
     }
 
+    pub fn repoint_cloud_spaces_repo(
+        &self,
+        old_repo: &str,
+        new_repo: &str,
+    ) -> Result<usize, EngineError> {
+        if old_repo.eq_ignore_ascii_case(new_repo) {
+            return Ok(0);
+        }
+        let mut updated = 0usize;
+        let now = Utc::now();
+        self.mutate(|doc| {
+            let stale: Vec<Space> = doc
+                .read_spaces()?
+                .into_iter()
+                .filter(|s| s.device_id.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX))
+                .filter(|s| {
+                    s.github_repo
+                        .as_deref()
+                        .is_some_and(|repo| repo.eq_ignore_ascii_case(old_repo))
+                })
+                .collect();
+            if stale.is_empty() {
+                return Ok::<_, zeron_doc::DocError>(false);
+            }
+            for space in &stale {
+                doc.set_space_git(
+                    &space.id,
+                    space.git_detected,
+                    space.checkout_id.as_deref(),
+                    space.repository_id.as_deref(),
+                    Some(new_repo),
+                    now,
+                )?;
+            }
+            updated = stale.len();
+            Ok::<_, zeron_doc::DocError>(true)
+        })?;
+        Ok(updated)
+    }
+
     pub fn read_spaces(&self) -> Result<Vec<Space>, EngineError> {
         Ok(self.read(|doc| doc.read_spaces())?)
     }

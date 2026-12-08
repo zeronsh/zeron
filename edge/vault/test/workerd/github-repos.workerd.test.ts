@@ -169,6 +169,46 @@ describe("githubRepos", () => {
     });
     expect(await vault().githubRepos(caller)).toMatchObject({ ok: false, error: "not_found", status: 404 });
   });
+
+  it("resolves a renamed repo queried by its old owner/name when the new name is installed", async () => {
+    const { caller, device } = await setup();
+    mockUpstream({
+      ...connectRoutes(),
+      [INSTALLATIONS]: () => json({ installations: [{ id: 11 }] }),
+      [installationRepos(11)]: () =>
+        paged({
+          repositories: [
+            repo("zeronsh/zgx", "2026-12-08T00:00:00Z"),
+            repo("zeronsh/zgui-docs", "2026-12-01T00:00:00Z")
+          ]
+        }),
+      [`${API}/repos/zeronsh/zgui`]: () =>
+        new Response(null, { status: 301, headers: { location: `${API}/repositories/1389703491` } }),
+      [`${API}/repositories/1389703491`]: () => json(repo("zeronsh/zgx", "2026-12-08T00:00:00Z"))
+    });
+    await connect(caller, device.deviceId);
+
+    const found = value(await vault().githubRepos(caller, "zeronsh/zgui"));
+    expect(found[0]).toMatchObject({
+      fullName: "zeronsh/zgx",
+      cloneUrl: "https://github.com/zeronsh/zgx.git",
+      renamedFrom: "zeronsh/zgui"
+    });
+    expect(found.map((r) => r.fullName)).toEqual(["zeronsh/zgx", "zeronsh/zgui-docs"]);
+  });
+
+  it("never returns a renamed repo that is not installed on the GitHub App", async () => {
+    const { caller, device } = await setup();
+    mockUpstream({
+      ...connectRoutes(),
+      [INSTALLATIONS]: () => json({ installations: [{ id: 11 }] }),
+      [installationRepos(11)]: () => paged({ repositories: [repo("zeronsh/other", "2026-12-08T00:00:00Z")] }),
+      [`${API}/repos/zeronsh/zgui`]: () => json(repo("zeronsh/zgx", "2026-12-08T00:00:00Z"))
+    });
+    await connect(caller, device.deviceId);
+
+    expect(value(await vault().githubRepos(caller, "zeronsh/zgui"))).toEqual([]);
+  });
 });
 
 describe("githubBranches", () => {

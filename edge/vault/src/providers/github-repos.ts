@@ -66,6 +66,86 @@ export const toRepoView = (value: unknown): GithubRepoView | undefined => {
   };
 };
 
+const REPO_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+
+export const isExactRepoQuery = (query?: string): string | undefined => {
+  const trimmed = query?.trim();
+  if (!trimmed) return undefined;
+  const slash = trimmed.indexOf("/");
+  if (slash <= 0 || slash !== trimmed.lastIndexOf("/") || slash === trimmed.length - 1) return undefined;
+  const owner = trimmed.slice(0, slash);
+  const name = trimmed.slice(slash + 1);
+  if (
+    owner === "." ||
+    owner === ".." ||
+    name === "." ||
+    name === ".." ||
+    !REPO_SEGMENT_RE.test(owner) ||
+    !REPO_SEGMENT_RE.test(name)
+  ) {
+    return undefined;
+  }
+  return trimmed;
+};
+
+export type RepoResolution =
+  | { readonly kind: "ok"; readonly fullName: string }
+  | { readonly kind: "unauthorized" }
+  | { readonly kind: "not_found" }
+  | { readonly kind: "failed"; readonly reason: string };
+
+export const resolveGithubRepoName = async (
+  accessToken: string,
+  repo: string,
+  fetchFn: FetchFn
+): Promise<RepoResolution> => {
+  const exact = isExactRepoQuery(repo);
+  if (!exact) return { kind: "not_found" };
+  const headers = {
+    accept: "application/vnd.github+json",
+    authorization: `Bearer ${accessToken}`,
+    "user-agent": "zeron-vault",
+    "x-github-api-version": "2022-11-28"
+  };
+  let url = `${GITHUB_API}/repos/${exact}`;
+  for (let hop = 0; hop < 3; hop++) {
+    const response = await upstream(fetchFn, url, { headers, redirect: "manual" });
+    if (!response) return { kind: "failed", reason: "timeout or network error" };
+    if (response.status === 401) {
+      await response.body?.cancel().catch(() => undefined);
+      return { kind: "unauthorized" };
+    }
+    if (response.status === 404 || response.status === 410) {
+      await response.body?.cancel().catch(() => undefined);
+      return { kind: "not_found" };
+    }
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      await response.body?.cancel().catch(() => undefined);
+      if (!location) return { kind: "failed", reason: `GitHub redirect missing Location (${response.status})` };
+      let next: string;
+      try {
+        next = new URL(location, url).toString();
+      } catch {
+        return { kind: "failed", reason: "invalid GitHub redirect URL" };
+      }
+      if (!isGithubApi(next)) return { kind: "failed", reason: "unexpected redirect host" };
+      url = next;
+      continue;
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return { kind: "failed", reason: `GitHub HTTP ${response.status}` };
+    }
+    const body: unknown = await response.json().catch(() => undefined);
+    if (!isObject(body) || !nonEmptyString(body.full_name)) {
+      return { kind: "failed", reason: "unexpected GitHub response" };
+    }
+    return { kind: "ok", fullName: body.full_name };
+  }
+  return { kind: "failed", reason: "too many GitHub redirects" };
+};
+
 export const filterRepos = (repos: readonly GithubRepoView[], query?: string): GithubRepoView[] => {
   const needle = query?.trim().toLowerCase() ?? "";
   return repos

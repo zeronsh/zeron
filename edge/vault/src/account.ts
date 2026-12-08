@@ -39,9 +39,11 @@ import {
 } from "./providers/github-app";
 import {
   filterRepos,
+  isExactRepoQuery,
   listGithubBranches,
   listGithubRepos,
   mergeListings,
+  resolveGithubRepoName,
   type FoundInstallation,
   type ListedRepo
 } from "./providers/github-repos";
@@ -674,12 +676,47 @@ export class VaultAccount extends DurableObject<Env> {
           }
         ];
       });
+      const merged = mergeListings(answered);
+      let repos = filterRepos(merged, query);
+      const exact = isExactRepoQuery(query);
+      if (exact && !repos.some((repo) => repo.fullName.toLowerCase() === exact.toLowerCase())) {
+        const answeredRows = rows.filter((_, i) => listings[i]!.ok);
+        const resolved = await this.resolveRenamedRepo(answeredRows, exact, merged);
+        if (resolved) {
+          const key = resolved.fullName.toLowerCase();
+          repos = [resolved, ...repos.filter((repo) => repo.fullName.toLowerCase() !== key)];
+        }
+      }
       return ok({
-        repos: filterRepos(mergeListings(answered), query).slice(0, MAX_LISTED_REPOS),
+        repos: repos.slice(0, MAX_LISTED_REPOS),
         installations: this.installationViews(),
         ...(unavailable.length > 0 ? { unavailable } : {})
       });
     });
+  }
+
+  private async resolveRenamedRepo(
+    rows: readonly AccountRow[],
+    exact: string,
+    merged: readonly GithubRepoView[]
+  ): Promise<GithubRepoView | undefined> {
+    const needle = exact.toLowerCase();
+    for (const row of rows) {
+      const usable = await this.githubUsable(row.slot, () => undefined);
+      if (!usable.ok) continue;
+      const resolved = await resolveGithubRepoName(usable.value.material.accessToken, exact, this.fetchFn);
+      if (resolved.kind === "unauthorized") {
+        this.markReconnect(row.slot, usable.value.generation, "GitHub answered 401");
+        continue;
+      }
+      if (resolved.kind !== "ok") continue;
+      const target = resolved.fullName.toLowerCase();
+      if (target === needle) return undefined;
+      const matched = merged.find((repo) => repo.fullName.toLowerCase() === target);
+      if (matched) return { ...matched, renamedFrom: exact };
+      return undefined;
+    }
+    return undefined;
   }
 
   githubBranches(userId: string, repo: string): Promise<VaultResult<string[]>> {

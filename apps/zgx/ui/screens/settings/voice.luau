@@ -58,7 +58,7 @@ end
 local function refused(err: any)
 	toast.show {
 		title = ui.t("settings.voice.couldnt"):get(),
-		body = if type(err) == "table" and err.message then tostring(err.message) else nil,
+		body = if (type(err) == "table" or type(err) == "userdata") and err.message then tostring(err.message) else nil,
 		tone = "warning",
 	}
 end

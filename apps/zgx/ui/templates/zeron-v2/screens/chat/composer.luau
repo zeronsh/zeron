@@ -873,6 +873,20 @@ local function Composer(): Node
 			return
 		end
 		local plan = where.plan()
+		local function error_message(e: any): string?
+			local kind = type(e)
+			if kind == "table" or kind == "userdata" then
+				local ok, msg = pcall(function()
+					return e.message
+				end)
+				if ok and type(msg) == "string" and msg ~= "" then
+					return msg
+				end
+			elseif kind == "string" and e ~= "" then
+				return e
+			end
+			return nil
+		end
 		local failed = function(why: string?)
 			own_notice:set { tone = "danger", text = why, key = if why then nil else "chat.composer.didnt_start", dismissable = true }
 			if shared.text:peek() == "" then
@@ -904,15 +918,20 @@ local function Composer(): Node
 					store.created(chat_id)
 					store.send(req):after(function() end, function(_e: any) end)
 				end, function(e: any)
-					local why = if type(e) == "table" and type(e.message) == "string" and string.find(e.message, " ", 1, true)
-						then e.message
-						else nil
+					local msg = error_message(e)
+					local why = if msg and string.find(msg, " ", 1, true) then msg else nil
 					store.create_failed(chat_id)
 					if route.current:peek().name == "session" and route.current:peek().session == chat_id then
 						route.new_chat(plan.project)
 						ui.after(0, function()
 							failed(why)
 						end)
+					else
+						ds.toast.show {
+							title = ui.t("chat.composer.didnt_start"):get(),
+							body = why,
+							tone = "danger",
+						}
 					end
 				end)
 			return
@@ -958,9 +977,8 @@ local function Composer(): Node
 				if warmed then
 					store.unwarm(warmed)
 				end
-				local why = if plan.cloud and type(e) == "table" and type(e.message) == "string" and string.find(e.message, " ", 1, true)
-					then e.message
-					else nil
+				local msg = if plan.cloud then error_message(e) else nil
+				local why = if msg and string.find(msg, " ", 1, true) then msg else nil
 				failed(why)
 			end)
 	end

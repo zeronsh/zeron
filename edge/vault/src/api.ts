@@ -154,6 +154,7 @@ export interface GithubRepoView {
   readonly installationId?: number;
   readonly account?: string;
   readonly accounts?: readonly string[];
+  readonly renamedFrom?: string;
 }
 
 export interface GithubInstallationView {
