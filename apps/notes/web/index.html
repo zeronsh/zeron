@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZSP notes</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f7f7f5;
+    --fg: #1b1b1a;
+    --muted: #6d6d69;
+    --card: #ffffff;
+    --line: #e3e3df;
+    --accent: #2f6fde;
+    --ok: #2f9e5b;
+    --warn: #c58a12;
+    --bad: #d0453a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141414;
+      --fg: #ececea;
+      --muted: #9a9a95;
+      --card: #1d1d1c;
+      --line: #2e2e2c;
+      --accent: #6d9cf0;
+      --ok: #4cc27a;
+      --warn: #e0a83a;
+      --bad: #ef6b60;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: grid;
+    place-items: start center;
+    padding: 48px 16px;
+    background: var(--bg);
+    color: var(--fg);
+    font: 15px/1.5 system-ui, -apple-system, sans-serif;
+  }
+  main {
+    width: min(480px, 100%);
+    padding: 24px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--card);
+  }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  h1 { margin: 0; font-size: 17px; font-weight: 600; }
+  #status { font-size: 13px; color: var(--muted); white-space: nowrap; }
+  #status::before {
+    content: "";
+    display: inline-block;
+    width: 8px; height: 8px;
+    margin-right: 6px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  #status[data-is="ready"]::before { background: var(--ok); }
+  #status[data-is="stale"]::before { background: var(--warn); }
+  #status[data-is="denied"]::before, #status[data-is="failed"]::before { background: var(--bad); }
+  p { margin: 4px 0 20px; color: var(--muted); font-size: 13px; }
+  form { display: flex; gap: 8px; }
+  input {
+    flex: 1;
+    min-width: 0;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+  }
+  button {
+    padding: 8px 14px;
+    border: 0;
+    border-radius: 8px;
+    background: var(--accent);
+    color: #fff;
+    font: inherit;
+    cursor: pointer;
+  }
+  button:disabled { opacity: .5; cursor: default; }
+  ul { list-style: none; margin: 20px 0 0; padding: 0; }
+  li {
+    display: flex;
+    align-items: start;
+    gap: 12px;
+    padding: 10px 0;
+    border-top: 1px solid var(--line);
+  }
+  li span { flex: 1; overflow-wrap: anywhere; }
+  li time { color: var(--muted); font-size: 12px; white-space: nowrap; padding-top: 2px; }
+  li button {
+    padding: 0 4px;
+    background: none;
+    color: var(--muted);
+    font-size: 18px;
+    line-height: 1.2;
+  }
+  li button:hover { color: var(--bad); }
+  #empty { margin: 20px 0 0; text-align: center; }
+  #error { color: var(--bad); }
+  footer { margin-top: 20px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Notes</h1>
+    <span id="status" data-is="loading">starting</span>
+  </header>
+  <p>Kept on this device, and shared through the ZSP relay on our Rivet actors. Open it in another browser, or a private
+  window, to watch a second device sync: tabs of one browser are one device.</p>
+  <form id="add">
+    <input id="body" placeholder="A note" autocomplete="off" maxlength="2000" disabled>
+    <button disabled>Add</button>
+  </form>
+  <ul id="notes"></ul>
+  <p id="empty" hidden>No notes yet.</p>
+  <p id="error" hidden></p>
+  <footer id="device"></footer>
+</main>
+<script type="module">
+import { open, columns } from "/zsp.js";
+
+const SCOPE = 1;
+const LIST = "notes";
+const Note = { body: columns.string(16) }; // as the notes command's: client.string_column("body", 16)
+
+const $ = (id) => document.getElementById(id);
+const status = (is, text) => { $("status").dataset.is = is; $("status").textContent = text; };
+const fail = (error) => {
+  console.error(error);
+  status("failed", "failed");
+  $("error").hidden = false;
+  $("error").textContent = String(error?.message ?? error);
+};
+
+try {
+  // The space, and the relay to meet its devices at; a store of this browser's for it, as a space made anew is another.
+  const info = await (await fetch("/space")).json();
+  const device = await open({ name: `notes/${info.space}`, onFailure: fail });
+  if (device.space === undefined) {
+    status("loading", "joining");
+    const admitted = await fetch("/admit", { method: "POST", body: device.key });
+    if (!admitted.ok) throw new Error(await admitted.text());
+    await device.join(info.space, info.relay);
+  }
+  $("device").textContent = `device ${device.id.slice(0, 16)}… of space ${info.space.slice(0, 16)}…`;
+
+  const client = device.client();
+  client.window({ scope: SCOPE, list: LIST, table: Note, size: 0 }, (state) => {
+    const label = { loading: "loading", stale: "offline: what this device has", ready: "in sync", denied: "not admitted" };
+    status(state.status, label[state.status] ?? state.status);
+    render(state.rows);
+  });
+
+  function render(rows) {
+    const list = $("notes");
+    list.replaceChildren(...[...rows].reverse().map((row) => {
+      const li = document.createElement("li");
+      const body = document.createElement("span");
+      body.textContent = row.body ?? "";
+      const when = document.createElement("time");
+      when.textContent = new Date(row.order).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const remove = document.createElement("button");
+      remove.title = "Delete";
+      remove.textContent = "×";
+      remove.onclick = () => client.write(SCOPE, (ch) => ch.delete(row.id)).catch(fail);
+      li.append(body, when, remove);
+      return li;
+    }));
+    $("empty").hidden = rows.length > 0;
+  }
+
+  for (const el of $("add").elements) el.disabled = false;
+  $("body").focus();
+  $("add").onsubmit = async (event) => {
+    event.preventDefault();
+    const body = $("body").value.trim();
+    if (body === "") return;
+    $("body").value = "";
+    // Ordered by when, in milliseconds: an order is a whole number below 2^53.
+    await client.write(SCOPE, (ch) => ch.insert(Note, LIST, Date.now(), { body })).catch((error) => {
+      $("body").value = body;
+      fail(error);
+    });
+  };
+} catch (error) {
+  fail(error);
+}
+</script>
+</body>
+</html>

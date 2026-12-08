@@ -11,3 +11,5 @@ target/
 .DS_Store
 .claude
 CLAUDE.md
+apps/notes/web/zsp/
+apps/notes/web/.build/
