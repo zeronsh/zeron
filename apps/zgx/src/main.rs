@@ -314,6 +314,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn resolve_main_entry(live: PathBuf, ui: &std::path::Path) -> PathBuf {
+    if std::fs::symlink_metadata(&live).is_ok_and(|m| m.is_file()) {
+        live
+    } else {
+        ui.join("app.luau")
+    }
+}
+
+/// Only watch script/theme files from `ScriptHost::watch` in development builds.
+/// Packaged (`--features beta`) builds load immutable bundled `ui/` and
+/// `.loaded/` plugin snapshots, and already trigger explicit `host.reload()`
+/// calls for template changes (`plugins::Bridge::looked`) and plugin updates
+/// (`plugins::Bridge::apply`). Running `ScriptHost::watch` in packaged builds
+/// keeps an idle file-watcher thread on read-only paths and fires spurious
+/// ENOENT reloads whenever old `.loaded/<plugin>/<hash>` snapshots or temp
+/// install directories are cleaned up.
+const fn should_watch_script_files() -> bool {
+    !cfg!(feature = "beta")
+}
+
 fn dev_launch(args: &[String]) -> bool {
     args.iter().all(|arg| {
         matches!(arg.as_str(), "intro" | "onboarding" | "main" | "gallery" | "--inspect" | "--zeron-template" | "--safe-mode")
@@ -441,8 +461,9 @@ fn open_main(cx: &mut WindowContext, inspect: bool) {
         carried_settings::carry(from.as_deref(), state.as_deref());
     }
     let live = plugins::prepare_live();
+    let entry = resolve_main_entry(live, &ui_dir());
     zgx::profile::mark("templates laid");
-    let host = script_host_at(cx, live, "app.luau");
+    let host = script_host_at(cx, entry, "app.luau");
     host.shared("window", "main");
     plugins::install(cx, &host);
     let chrome = plugins::host_bar::view(cx, host.shared("zeron.locale", "en").signal());
@@ -781,7 +802,9 @@ fn serve_with(
     role: menu_bar::Role,
 ) -> zgx::compose::ViewHandle {
     let _ = host.reload();
-    cx.tasks.spawn(host.watch(Duration::from_millis(250)));
+    if should_watch_script_files() {
+        cx.tasks.spawn(host.watch(Duration::from_millis(250)));
+    }
     if inspect {
         zgx_script::inspect::prepare();
     }
@@ -827,10 +850,13 @@ fn serve_with(
     };
     let commands = serve_commands(cx, &host, role);
     let reloading: Rc<RefCell<Option<ScriptHost>>> = Rc::new(RefCell::new(Some(host.clone())));
-    let (slot, tasks) = (reloading.clone(), cx.tasks.clone());
+    let (slot, tasks, is_main_app) = (reloading.clone(), cx.tasks.clone(), entry == "app.luau");
     host.action("app.reload_interface", move |_| {
         let slot = slot.clone();
         tasks.spawn(async move {
+            if is_main_app && plugins::prune_missing_entries() {
+                return;
+            }
             let host = slot.borrow().clone();
             if let Some(host) = host
                 && let Err(error) = host.reload()
@@ -2720,5 +2746,32 @@ mod bundled_ui_tests {
             zeron_update::strip_verbatim_prefix(PathBuf::from("/Applications/Zeron.app")),
             PathBuf::from("/Applications/Zeron.app")
         );
+    }
+
+    #[test]
+    fn resolve_main_entry_falls_back_to_ui_dir_when_live_entry_is_missing() {
+        let root = std::env::temp_dir().join(format!("zgx-main-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ui = root.join("ui");
+        let live_dir = root.join("templates/.live");
+        std::fs::create_dir_all(&ui).unwrap();
+        std::fs::write(ui.join("app.luau"), "return ui.column {}").unwrap();
+
+        let missing_live = live_dir.join("app.luau");
+        assert_eq!(
+            resolve_main_entry(missing_live.clone(), &ui),
+            ui.join("app.luau"),
+            "missing .live/app.luau must fall back to bundled ui/app.luau"
+        );
+
+        std::fs::create_dir_all(&live_dir).unwrap();
+        std::fs::write(&missing_live, "return ui.column {}").unwrap();
+        assert_eq!(
+            resolve_main_entry(missing_live.clone(), &ui),
+            missing_live,
+            "existing .live/app.luau is kept"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

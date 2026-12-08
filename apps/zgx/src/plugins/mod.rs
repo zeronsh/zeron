@@ -187,6 +187,7 @@ pub struct Bridge {
     fallbacks: RefCell<HashMap<String, usize>>,
     templates_page: Shared,
     failed_plugins: RefCell<recovery::Failures>,
+    missing_entries: RefCell<MissingEntryRecovery>,
     list_version: RefCell<Option<(String, u64)>>,
     connection_gen: Cell<u64>,
     plugins_watch_gen: Cell<u64>,
@@ -312,6 +313,7 @@ fn start_plugins_watch(b: &Rc<Bridge>, rpc: &Rpc, mark_builtin_registered: bool)
 fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
     let next_gen = b.connection_gen.get().wrapping_add(1);
     b.connection_gen.set(next_gen);
+    b.missing_entries.borrow_mut().clear();
     b.user_root_confirmed.set(false);
     b.saw_explicit_builtin_readiness.set(false);
     if withhold_unconfirmed_user_items(&mut b.items.borrow_mut()) {
@@ -409,6 +411,208 @@ struct KnownOrigin {
 struct ReconcileState {
     known_origins: HashMap<String, KnownOrigin>,
     confirmed_user_root: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MissingEntry {
+    id: String,
+    hash: String,
+    entry: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MissingEntryState {
+    /// Failed while an earlier `ListPlugins` rescan was already in flight;
+    /// withheld until a rescan started *after* this failure completes.
+    Pending { conn_gen: u64, hash: String, entry: PathBuf },
+    /// A `ListPlugins` rescan started after this entry was seen missing is in flight.
+    Rescanning { conn_gen: u64, hash: String, entry: PathBuf },
+    /// A `ListPlugins` rescan started after this entry was seen missing has
+    /// already completed; allow one reload if the file is now on disk, and
+    /// never spin on further rescans for the same `(conn_gen, hash, entry)`.
+    Exhausted { conn_gen: u64, hash: String, entry: PathBuf },
+}
+
+impl MissingEntryState {
+    fn matches(&self, conn_gen: u64, hash: &str, entry: &Path) -> bool {
+        match self {
+            Self::Pending { conn_gen: g, hash: h, entry: e }
+            | Self::Rescanning { conn_gen: g, hash: h, entry: e }
+            | Self::Exhausted { conn_gen: g, hash: h, entry: e } => {
+                *g == conn_gen && h == hash && recovery::same_entry_path(e, entry)
+            }
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+struct MissingEntryRecovery {
+    by_id: HashMap<String, MissingEntryState>,
+    rescan_inflight_gen: Option<u64>,
+}
+
+impl MissingEntryRecovery {
+    fn clear(&mut self) {
+        self.by_id.clear();
+        self.rescan_inflight_gen = None;
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.by_id.remove(id);
+    }
+
+    fn retain_active(&mut self, items: &[Item]) {
+        self.by_id.retain(|id, state| {
+            items.iter().any(|i| {
+                i.id() == id
+                    && i.status() == "on"
+                    && i.plugin().is_some_and(|p| match state {
+                        MissingEntryState::Pending { hash, entry, .. }
+                        | MissingEntryState::Rescanning { hash, entry, .. }
+                        | MissingEntryState::Exhausted { hash, entry, .. } => {
+                            i.hash() == hash && recovery::same_entry_path(&p.entry, entry)
+                        }
+                    })
+            })
+        });
+    }
+
+    fn is_withheld(&self, id: &str, conn_gen: u64, hash: &str, entry: &Path) -> bool {
+        matches!(
+            self.by_id.get(id),
+            Some(state @ (MissingEntryState::Pending { .. } | MissingEntryState::Rescanning { .. }))
+                if state.matches(conn_gen, hash, entry)
+        )
+    }
+
+    fn is_exhausted(&self, id: &str, conn_gen: u64, hash: &str, entry: &Path) -> bool {
+        matches!(
+            self.by_id.get(id),
+            Some(state @ MissingEntryState::Exhausted { .. }) if state.matches(conn_gen, hash, entry)
+        )
+    }
+
+    fn begin_rescan_if_needed(&mut self, missing: &[MissingEntry], conn_gen: u64) -> bool {
+        if conn_gen == 0 || missing.is_empty() || self.rescan_inflight_gen == Some(conn_gen) {
+            return false;
+        }
+        let mut any_new = false;
+        for m in missing {
+            let skip = matches!(
+                self.by_id.get(&m.id),
+                Some(state @ (MissingEntryState::Rescanning { .. } | MissingEntryState::Exhausted { .. }))
+                    if state.matches(conn_gen, &m.hash, &m.entry)
+            );
+            if !skip {
+                any_new = true;
+                self.by_id.insert(
+                    m.id.clone(),
+                    MissingEntryState::Rescanning {
+                        conn_gen,
+                        hash: m.hash.clone(),
+                        entry: m.entry.clone(),
+                    },
+                );
+            }
+        }
+        if any_new {
+            self.rescan_inflight_gen = Some(conn_gen);
+        }
+        any_new
+    }
+
+    fn withhold_preload(&mut self, failed: &[MissingEntry]) {
+        for m in failed {
+            self.by_id.insert(
+                m.id.clone(),
+                MissingEntryState::Pending {
+                    conn_gen: 0,
+                    hash: m.hash.clone(),
+                    entry: m.entry.clone(),
+                },
+            );
+        }
+    }
+
+    fn queue_from_failure(&mut self, failed: &[MissingEntry], conn_gen: u64) -> bool {
+        if conn_gen == 0 || failed.is_empty() {
+            return false;
+        }
+        if self.rescan_inflight_gen == Some(conn_gen) {
+            for m in failed {
+                if !self.is_exhausted(&m.id, conn_gen, &m.hash, &m.entry) {
+                    self.by_id.insert(
+                        m.id.clone(),
+                        MissingEntryState::Pending {
+                            conn_gen,
+                            hash: m.hash.clone(),
+                            entry: m.entry.clone(),
+                        },
+                    );
+                }
+            }
+            return false;
+        }
+        self.begin_rescan_if_needed(failed, conn_gen)
+    }
+
+    fn finish_rescan(&mut self, conn_gen: u64) {
+        if self.rescan_inflight_gen == Some(conn_gen) {
+            self.rescan_inflight_gen = None;
+        }
+        for state in self.by_id.values_mut() {
+            if let MissingEntryState::Rescanning { conn_gen: g, hash, entry } = state
+                && *g == conn_gen
+            {
+                *state = MissingEntryState::Exhausted {
+                    conn_gen: *g,
+                    hash: hash.clone(),
+                    entry: entry.clone(),
+                };
+            }
+        }
+    }
+}
+
+fn entry_is_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+fn partition_ready_plugins(
+    items: &[Item],
+    failed_plugins: &mut recovery::Failures,
+    missing_recovery: &MissingEntryRecovery,
+    conn_gen: u64,
+    entry_exists: impl Fn(&Path) -> bool,
+) -> (Vec<Plugin>, Vec<MissingEntry>) {
+    let mut want = Vec::new();
+    let mut missing = Vec::new();
+    for item in items {
+        if failed_plugins.holds(item.id(), item.hash()) {
+            continue;
+        }
+        let Some(plugin) = item.plugin() else {
+            continue;
+        };
+        if missing_recovery.is_withheld(item.id(), conn_gen, item.hash(), &plugin.entry) {
+            missing.push(MissingEntry {
+                id: item.id().to_string(),
+                hash: item.hash().to_string(),
+                entry: plugin.entry,
+            });
+            continue;
+        }
+        if entry_exists(&plugin.entry) {
+            want.push(plugin);
+        } else {
+            missing.push(MissingEntry {
+                id: item.id().to_string(),
+                hash: item.hash().to_string(),
+                entry: plugin.entry,
+            });
+        }
+    }
+    (want, missing)
 }
 
 fn normalize_root_key(raw: &str) -> Option<String> {
@@ -1034,6 +1238,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         fallbacks: RefCell::default(),
         templates_page: host.shared("templates", Value::record([("state", Value::from("loading"))])),
         failed_plugins: RefCell::default(),
+        missing_entries: RefCell::default(),
         list_version: RefCell::default(),
         connection_gen: Cell::new(0),
         plugins_watch_gen: Cell::new(0),
@@ -1225,51 +1430,82 @@ pub(crate) async fn lay_down(
     }
 }
 
+fn live_ready(live_dir: &Path, ui: &Path) -> bool {
+    if !std::fs::symlink_metadata(live_dir.join("app.luau")).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    for theme in ["ds/themes/zeron-dark.json", "ds/themes/zeron-light.json"] {
+        if ui.join(theme).is_file()
+            && !std::fs::symlink_metadata(live_dir.join(theme)).is_ok_and(|m| m.is_file())
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn prepare_live() -> PathBuf {
-    let fallback = crate::ui_dir().join("app.luau");
+    let ui = crate::ui_dir();
+    let fallback = ui.join("app.luau");
     let Some(root) = templates_root() else { return fallback };
+    prepare_live_in(&ui, &root, crate::engine::data_dir().as_deref())
+}
+
+fn prepare_live_in(ui: &Path, root: &Path, data: Option<&Path>) -> PathBuf {
+    let fallback = ui.join("app.luau");
+    let live_dir = root.join(live::LIVE);
+    let reset_fallback = || {
+        preview::set(None);
+        preview::set_template_running(false);
+        LIVE_JUDGED.with(|j| *j.borrow_mut() = None);
+        LIVE_OVERLAY.with(|o| *o.borrow_mut() = live::Overlay::default());
+        LIVE_LAID.with(|l| *l.borrow_mut() = live::Laid::default());
+    };
     let _ = std::fs::remove_dir_all(root.join(".loaded"));
-    live::clear_snapshots(&root);
+    live::clear_snapshots(root);
     preview::read_at_launch();
     if ZERON_TEMPLATE.swap(false, std::sync::atomic::Ordering::Relaxed) {
         preview::enter_safe();
     }
-    if let Some(data) = crate::engine::data_dir() {
-        retired_themes::retire(&root, &data);
+    if let Some(data) = data {
+        retired_themes::retire(root, data);
     }
-    let ui = crate::ui_dir();
-    let id = live::active(&root);
+    let id = live::active(root);
     preview::launch_started(id != live::BUILTIN);
     preview::set_template_running(id != live::BUILTIN);
     let gate = |judged: Option<&live::Judged>| {
         let trusted = id == live::BUILTIN || judged.is_some_and(|j| j.id == id && (j.official || preview::kept(&j.id, &j.digest)));
-        preview::set((!trusted).then(|| preview::Preview { name: template_name(&root, &id), id: id.clone() }));
+        preview::set((!trusted).then(|| preview::Preview { name: template_name(root, &id), id: id.clone() }));
     };
-    let stamp = live::LaunchStamp::now(&ui, &root, &id);
+    let stamp = live::LaunchStamp::now(ui, root, &id);
     let record = preview::judged_record();
-    let recorded = record.as_ref().and_then(|at| live::Judged::read(at, &root)).filter(|j| j.id == id);
-    if stamp.still_laid(&ui, &root) && (id == live::BUILTIN || recorded.is_some()) {
+    let recorded = record.as_ref().and_then(|at| live::Judged::read(at, root)).filter(|j| j.id == id);
+    if stamp.still_laid(ui, root)
+        && live_ready(&live_dir, ui)
+        && (id == live::BUILTIN || recorded.is_some())
+    {
         gate(recorded.as_ref());
         LIVE_JUDGED.with(|j| *j.borrow_mut() = recorded);
-        let (_, overlay) = live::plan(&root, &id, &Default::default(), false);
+        let (_, overlay) = live::plan(root, &id, &Default::default(), false);
         LIVE_OVERLAY.with(|o| *o.borrow_mut() = overlay);
         let laid = live::Laid { ui_stamp: stamp.ui, id, template_stamp: stamp.template, ..Default::default() };
         LIVE_LAID.with(|l| *l.borrow_mut() = laid);
-        return root.join(live::LIVE).join("app.luau");
+        return live_dir.join("app.luau");
     }
-    if let Err(error) = live::sync_zeron(&ui, &root) {
+    if let Err(error) = live::sync_zeron(ui, root) {
+        reset_fallback();
         eprintln!("zeron-zgx: Zeron's own interface wasn't copied ({error}); running it from ui/");
         return fallback;
     }
     zgx::profile::mark("Zeron's own interface copied");
-    let template_before = live::LaunchStamp::now(&ui, &root, &id).template;
+    let template_before = live::LaunchStamp::now(ui, root, &id).template;
     let copy = if id == live::BUILTIN {
         None
     } else {
-        match live::snapshot(&root, &id) {
+        match live::snapshot(root, &id) {
             Ok(copy) => Some(copy),
             Err(error) => {
-                gate(None);
+                reset_fallback();
                 eprintln!("zeron-zgx: the template wasn't copied ({error}); running Zeron's own from ui/");
                 return fallback;
             }
@@ -1287,25 +1523,34 @@ pub fn prepare_live() -> PathBuf {
         live::Judged::forget(at);
     }
     let source = copy.map_or_else(|| root.join(&id), |(at, _)| at);
-    match live::compose_from(&root, &id, &source, &Default::default(), false) {
-        Ok((_, overlay)) => {
+    match live::compose_from(root, &id, &source, &Default::default(), false) {
+        Ok((_, overlay)) if live_ready(&live_dir, ui) => {
             if let (Some(judged), Some(at)) = (&judged, &record) {
-                let _ = judged.write(at, &root);
+                let _ = judged.write(at, root);
             }
             LIVE_JUDGED.with(|j| *j.borrow_mut() = judged);
             LIVE_OVERLAY.with(|o| *o.borrow_mut() = overlay);
             let _ = std::fs::remove_dir_all(root.join(".previews"));
-            let _ = std::fs::remove_dir_all(root.join(live::LIVE).join("previews"));
-            let mut laid_now = live::LaunchStamp::now(&ui, &root, &id);
+            let _ = std::fs::remove_dir_all(live_dir.join("previews"));
+            let mut laid_now = live::LaunchStamp::now(ui, root, &id);
             laid_now.template = template_before;
-            if let Err(error) = laid_now.write(&root) {
+            if let Err(error) = laid_now.write(root) {
                 eprintln!("zeron-zgx: the launch stamp wasn't kept ({error})");
             }
             let laid = live::Laid { ui_stamp: laid_now.ui, id, template_stamp: laid_now.template, ..Default::default() };
             LIVE_LAID.with(|l| *l.borrow_mut() = laid);
-            root.join(live::LIVE).join("app.luau")
+            live_dir.join("app.luau")
+        }
+        Ok(_) => {
+            reset_fallback();
+            eprintln!(
+                "zeron-zgx: {} wasn't created; running Zeron's own from ui/",
+                live_dir.join("app.luau").display()
+            );
+            fallback
         }
         Err(error) => {
+            reset_fallback();
             eprintln!("zeron-zgx: the template wasn't laid down ({error}); running Zeron's own from ui/");
             fallback
         }
@@ -1413,7 +1658,7 @@ pub(crate) fn shortcut_words(key: &str) -> String {
 
 pub fn lend_design_system(host: ScriptHost, entry: &Path) -> ScriptHost {
     let ui = entry.parent().map(Path::to_path_buf).unwrap_or_else(crate::ui_dir);
-    let ds = ui.join("ds");
+    let ds = if ui.join("ds").is_dir() { ui.join("ds") } else { crate::ui_dir().join("ds") };
     let host = host.package("ds", ds).grant_all_plugins(Capability::Package("ds".into()));
     with_catalog(host, &ui)
 }
@@ -1555,6 +1800,22 @@ pub fn set_view(handle: zgx::compose::ViewHandle) {
         *b.view.borrow_mut() = Some(handle);
         b.publish_page();
     }
+}
+
+/// Remove any loaded plugins whose `.loaded/<id>/<hash>/init.luau` disappeared
+/// on disk before an explicit interface reload. Returns `true` if pruning
+/// already triggered a reload via `Bridge::apply`.
+pub(crate) fn prune_missing_entries() -> bool {
+    let Some(b) = BRIDGE.with(|b| b.borrow().upgrade()) else {
+        return false;
+    };
+    let any_missing = b.loaded.borrow().iter().any(|p| !entry_is_file(&p.entry));
+    if !any_missing {
+        return false;
+    }
+    let before = b.loaded.borrow().clone();
+    b.apply();
+    *b.loaded.borrow() != before && !b.first_load.get()
 }
 
 pub fn use_zeron_template() {
@@ -1813,6 +2074,7 @@ impl Bridge {
         self.problems.borrow_mut().remove(id);
         self.costs.borrow_mut().remove(id);
         self.failed_plugins.borrow_mut().forget(id);
+        self.missing_entries.borrow_mut().forget(id);
         for s in shared {
             s.set(vlist(Vec::new()));
         }
@@ -1828,11 +2090,20 @@ impl Bridge {
 
     fn apply(&self) {
         let items = authoritative_items(&self.items.borrow());
-        let want: Vec<Plugin> = items
-            .iter()
-            .filter(|i| !self.failed_plugins.borrow_mut().holds(i.id(), i.hash()))
-            .filter_map(Item::plugin)
-            .collect();
+        let conn_gen = self.connection_gen.get();
+        let (want, missing) = {
+            let mut failed = self.failed_plugins.borrow_mut();
+            let mut recovery = self.missing_entries.borrow_mut();
+            recovery.retain_active(&items);
+            partition_ready_plugins(&items, &mut failed, &recovery, conn_gen, entry_is_file)
+        };
+        let should_rescan = self
+            .missing_entries
+            .borrow_mut()
+            .begin_rescan_if_needed(&missing, conn_gen);
+        if should_rescan {
+            self.spawn_missing_entry_rescan(conn_gen);
+        }
         for plugin in &want {
             self.expose(&plugin.name);
         }
@@ -1876,6 +2147,28 @@ impl Bridge {
         if !self.first_load.get() {
             self.reload();
         }
+    }
+
+    fn spawn_missing_entry_rescan(&self, conn_gen: u64) {
+        let me = Rc::downgrade(&self.me());
+        self.tasks.spawn(async move {
+            let result = call("ListPlugins", json!({})).await;
+            let Some(b) = me.upgrade() else { return };
+            if b.connection_gen.get() != conn_gen {
+                return;
+            }
+            b.missing_entries.borrow_mut().finish_rescan(conn_gen);
+            match result {
+                Ok(reply) if reply.get("plugins").is_some_and(Json::is_array) => {
+                    b.heard(&reply);
+                }
+                Ok(_) => b.apply(),
+                Err(error) => {
+                    eprintln!("zeron-zgx: plugins: rescan after missing snapshot failed: {error}");
+                    b.apply();
+                }
+            }
+        });
     }
 
     fn reload(&self) {
@@ -1923,13 +2216,60 @@ impl Bridge {
         let loaded = self.loaded.borrow().clone();
         let entry_failures = recovery::missing_entry_failures(error, &loaded);
         if !entry_failures.is_empty() {
+            let conn_gen = self.connection_gen.get();
+            let mut recover: Vec<MissingEntry> = Vec::new();
+            let mut withdraw_only: Vec<MissingEntry> = Vec::new();
             let mut failed_any = false;
-            for (id, _) in entry_failures {
-                if self.record_plugin_failed(&id, error) {
-                    failed_any = true;
+            for (id, failed_entry) in entry_failures {
+                let Some(item) = self.item(&id) else {
+                    continue;
+                };
+                let Some(current) = item.plugin() else {
+                    continue;
+                };
+                if !recovery::same_entry_path(&current.entry, &failed_entry) {
+                    // A newer WatchPlugins frame already moved this plugin to a fresh snapshot.
+                    continue;
+                }
+                if conn_gen == 0 {
+                    // Still in preload() before connect() subscribed WatchPlugins:
+                    // withdraw without poisoning `failed_plugins`; connect() clears this state.
+                    withdraw_only.push(MissingEntry {
+                        id,
+                        hash: item.hash().to_string(),
+                        entry: current.entry,
+                    });
+                } else if self
+                    .missing_entries
+                    .borrow()
+                    .is_exhausted(&id, conn_gen, item.hash(), &current.entry)
+                {
+                    if self.record_plugin_failed(&id, error) {
+                        failed_any = true;
+                    }
+                } else {
+                    recover.push(MissingEntry {
+                        id,
+                        hash: item.hash().to_string(),
+                        entry: current.entry,
+                    });
                 }
             }
-            if failed_any {
+            if !recover.is_empty() {
+                let should_rescan = self
+                    .missing_entries
+                    .borrow_mut()
+                    .queue_from_failure(&recover, conn_gen);
+                if should_rescan {
+                    self.spawn_missing_entry_rescan(conn_gen);
+                }
+            }
+            if !withdraw_only.is_empty() {
+                self.missing_entries
+                    .borrow_mut()
+                    .withhold_preload(&withdraw_only);
+            }
+            if failed_any || !recover.is_empty() || !withdraw_only.is_empty() {
                 self.apply();
             }
             return;
@@ -2084,6 +2424,10 @@ impl Bridge {
                 host.drop_held_state();
             }
         };
+        let any_loaded_missing = self.loaded.borrow().iter().any(|p| !entry_is_file(&p.entry));
+        if any_loaded_missing {
+            self.apply();
+        }
         let switch = preview::Switch::begin((!trusted).then(|| preview::Preview { id: id.clone(), name: name.clone() }), id != live::BUILTIN);
         let retry = kept && {
             let files = self.failed_files.borrow_mut().forget_under(&format!("{id}:"));
@@ -4913,6 +5257,122 @@ mod tests {
                 "shadowed user plugin ({user_name}) must NEVER allow loopback access for built-in"
             );
         }
+    }
+
+    #[test]
+    fn missing_plugin_entry_is_withheld_and_recovers_bounded_once_per_hash() {
+        let root = std::env::temp_dir().join(format!("zgx-missing-plugin-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let snap_ok = root.join(".loaded/ok-plug/1111111111111111");
+        let snap_vanished = root.join(".loaded/greenlight/9c46d4d7adcf05ba");
+        std::fs::create_dir_all(&snap_ok).unwrap();
+        std::fs::write(snap_ok.join("init.luau"), "-- ok").unwrap();
+
+        let items = vec![
+            Item {
+                json: json!({
+                    "id": "ok-plug", "name": "Ok", "status": "on", "hash": "1111111111111111",
+                    "snapshot": snap_ok, "entry": "init.luau", "permissions": ["ui.add"],
+                }),
+            },
+            Item {
+                json: json!({
+                    "id": "greenlight", "name": "Greenlight", "status": "on", "hash": "9c46d4d7adcf05ba",
+                    "snapshot": snap_vanished, "entry": "init.luau", "permissions": ["ui.add"],
+                }),
+            },
+        ];
+
+        let mut failed = recovery::Failures::default();
+        let mut rec = MissingEntryRecovery::default();
+
+        // conn_gen = 0 (preload): missing entry is withheld without starting an RPC rescan,
+        // and preload TOCTOU withholding clears once connect() bumps conn_gen.
+        let (want, missing) = partition_ready_plugins(&items, &mut failed, &rec, 0, entry_is_file);
+        assert_eq!(want.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["ok-plug"]);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].id, "greenlight");
+        assert!(!rec.begin_rescan_if_needed(&missing, 0));
+        rec.withhold_preload(&missing);
+        assert!(rec.is_withheld("greenlight", 0, "9c46d4d7adcf05ba", &snap_vanished.join("init.luau")));
+        assert!(!rec.is_withheld("greenlight", 1, "9c46d4d7adcf05ba", &snap_vanished.join("init.luau")));
+        rec.clear();
+
+        // conn_gen = 1: first observation schedules exactly one rescan and withholds greenlight.
+        assert!(rec.begin_rescan_if_needed(&missing, 1));
+        assert!(!rec.begin_rescan_if_needed(&missing, 1), "duplicate rescan while inflight must coalesce");
+        assert!(rec.is_withheld("greenlight", 1, "9c46d4d7adcf05ba", &snap_vanished.join("init.luau")));
+
+        // Rescan completes while snapshot is STILL absent -> transitions to Exhausted and never spins.
+        rec.finish_rescan(1);
+        assert!(rec.is_exhausted("greenlight", 1, "9c46d4d7adcf05ba", &snap_vanished.join("init.luau")));
+        let (want2, missing2) = partition_ready_plugins(&items, &mut failed, &rec, 1, entry_is_file);
+        assert_eq!(want2.len(), 1);
+        assert_eq!(missing2.len(), 1);
+        assert!(!rec.begin_rescan_if_needed(&missing2, 1), "exhausted entry must not spin rescans");
+
+        // Snapshot reappears on disk -> Exhausted is NOT withheld, so greenlight loads cleanly.
+        std::fs::create_dir_all(&snap_vanished).unwrap();
+        std::fs::write(snap_vanished.join("init.luau"), "-- restored").unwrap();
+        let (want3, missing3) = partition_ready_plugins(&items, &mut failed, &rec, 1, entry_is_file);
+        assert_eq!(want3.len(), 2);
+        assert!(missing3.is_empty());
+
+        // A TOCTOU failure while another rescan is in flight queues as Pending so the
+        // earlier rescan does not falsely exhaust it.
+        let other = MissingEntry {
+            id: "other".into(),
+            hash: "aaaa".into(),
+            entry: root.join(".loaded/other/aaaa/init.luau"),
+        };
+        let toctou = MissingEntry {
+            id: "greenlight".into(),
+            hash: "new_hash".into(),
+            entry: root.join(".loaded/greenlight/new_hash/init.luau"),
+        };
+        assert!(rec.begin_rescan_if_needed(&[other], 2));
+        assert!(!rec.queue_from_failure(&[toctou.clone()], 2));
+        assert!(rec.is_withheld("greenlight", 2, "new_hash", &toctou.entry));
+        rec.finish_rescan(2);
+        assert!(!rec.is_exhausted("greenlight", 2, "new_hash", &toctou.entry));
+        assert!(rec.begin_rescan_if_needed(&[toctou.clone()], 2));
+        rec.finish_rescan(2);
+        assert!(rec.is_exhausted("greenlight", 2, "new_hash", &toctou.entry));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_live_in_falls_back_when_live_app_or_themes_missing() {
+        let root = std::env::temp_dir().join(format!("zgx-prepare-live-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ui = root.join("ui");
+        let templates = root.join("templates");
+        std::fs::create_dir_all(ui.join("ds/themes")).unwrap();
+        std::fs::create_dir_all(&templates).unwrap();
+
+        // Missing app.luau in ui/ -> sync_zeron copies nothing -> must fall back to ui/app.luau
+        // rather than returning a nonexistent templates/.live/app.luau.
+        let entry = prepare_live_in(&ui, &templates, None);
+        assert_eq!(entry, ui.join("app.luau"));
+        assert!(!templates.join(live::LIVE).join("app.luau").exists());
+
+        // Populate valid ui/ including theme files -> prepare_live_in returns .live/app.luau.
+        std::fs::write(ui.join("app.luau"), "return ui.column {}").unwrap();
+        std::fs::write(ui.join("ds/themes/zeron-dark.json"), "{}").unwrap();
+        std::fs::write(ui.join("ds/themes/zeron-light.json"), "{}").unwrap();
+        let entry = prepare_live_in(&ui, &templates, None);
+        assert_eq!(entry, templates.join(live::LIVE).join("app.luau"));
+        assert!(live_ready(&templates.join(live::LIVE), &ui));
+
+        // Removing a bundled theme file from .live/ fails live_ready until re-synced.
+        std::fs::remove_file(templates.join(live::LIVE).join("ds/themes/zeron-light.json")).unwrap();
+        assert!(!live_ready(&templates.join(live::LIVE), &ui));
+        let entry = prepare_live_in(&ui, &templates, None);
+        assert_eq!(entry, templates.join(live::LIVE).join("app.luau"));
+        assert!(templates.join(live::LIVE).join("ds/themes/zeron-light.json").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
