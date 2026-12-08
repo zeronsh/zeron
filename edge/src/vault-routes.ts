@@ -18,7 +18,7 @@ import {
 } from "../vault/src/api";
 import type { Verified } from "./auth";
 import type { Env } from "./env";
-import { isOverloadedDurableObjectError } from "./errors";
+import { isOverloadedDurableObjectError, OverloadedDurableObjectError } from "./errors";
 import { callDurableObjectRpc } from "./forward";
 import { json, readJsonBody } from "./http";
 import { cloudAccountName } from "./cloud/policy";
@@ -144,17 +144,7 @@ export const handleVaultRoute = async (
       return vaultResponse(forClient(await run(), understood));
     } catch (e) {
       if (isOverloadedDurableObjectError(e)) {
-        console.warn("vault rpc overloaded", String(e));
-        return new Response(
-          JSON.stringify({
-            error: "overloaded",
-            message: "The credential vault is temporarily overloaded; back off and try again."
-          }),
-          {
-            status: 503,
-            headers: { "content-type": "application/json", "retry-after": "5" }
-          }
-        );
+        throw new OverloadedDurableObjectError(e);
       }
       console.error("vault rpc failed", String(e));
       return json({ error: "unavailable", message: "The credential vault is unavailable." }, 503);

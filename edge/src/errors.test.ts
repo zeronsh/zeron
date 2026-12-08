@@ -83,6 +83,13 @@ describe("error scrubbing & fingerprinting", () => {
     );
     expect(layoutOther).not.toBe(layoutA);
 
+    // Malformed unterminated "(still moving: ..." diagnostic stays bounded in linear time (no ReDoS backtracking):
+    const malformedStillMoving = `layout allocation did not settle after 64 passes (still moving:${" ".repeat(3500)}@123 @456`;
+    const started = performance.now();
+    const malformedNorm = normalizeMessageForFingerprint(malformedStillMoving);
+    expect(performance.now() - started).toBeLessThan(100);
+    expect(malformedNorm).toContain("(still moving:");
+
     // Plugin .loaded/<plugin>/<hex-hash>/ paths normalize across Unix and Windows (including all-digit hex hashes):
     const pluginUnixA = normalizeMessageForFingerprint(
       "/home/<redacted>/.zeron/plugins/.loaded/greenlight/9c46d4d7adcf05ba/init.luau: No such file or directory (os error 2)"
@@ -678,6 +685,79 @@ describe("error scrubbing & fingerprinting", () => {
     expect(cfExhaustedErr).toBeInstanceOf(CloudflareInternalDurableObjectError);
     expect((cfExhaustedErr as CloudflareInternalDurableObjectError).safeToRetry).toBe(true);
     expect((cfExhaustedErr as CloudflareInternalDurableObjectError).afterRetry).toBe(true);
+
+    // Explicitly non-retryable (retryable: false) known transient DO error is NOT retried and carries safeToRetry=false
+    let transientNonRetryRpcCalls = 0;
+    let transientNonRetryRpcErr: unknown;
+    try {
+      await callDurableObjectRpc(
+        () => ({
+          read: async () => {
+            transientNonRetryRpcCalls += 1;
+            throw Object.assign(new Error("Network connection lost."), { retryable: false });
+          }
+        }),
+        (stub) => stub.read(),
+        { safeToRetry: true }
+      );
+    } catch (e) {
+      transientNonRetryRpcErr = e;
+    }
+    expect(transientNonRetryRpcCalls).toBe(1);
+    expect(transientNonRetryRpcErr).toBeInstanceOf(TransientDurableObjectError);
+    expect((transientNonRetryRpcErr as TransientDurableObjectError).safeToRetry).toBe(false);
+    expect((transientNonRetryRpcErr as TransientDurableObjectError).afterRetry).toBe(false);
+
+    let transientNonRetryForwardCalls = 0;
+    let transientNonRetryForwardErr: unknown;
+    try {
+      await forward(
+        {
+          idFromName: (name: string) => name as unknown as DurableObjectId,
+          get: () =>
+            ({
+              fetch: async () => {
+                transientNonRetryForwardCalls += 1;
+                throw Object.assign(new Error("Network connection lost."), { retryable: false });
+              }
+            }) as unknown as DurableObjectStub
+        } as unknown as DurableObjectNamespace,
+        "d2/cloud-1",
+        new Request("https://edge.zeron.sh/device/cloud-1/status", { method: "GET" }),
+        { userId: "user_1", orgId: "org_1", kind: "user" as const },
+        "/status",
+        ""
+      );
+    } catch (e) {
+      transientNonRetryForwardErr = e;
+    }
+    expect(transientNonRetryForwardCalls).toBe(1);
+    expect(transientNonRetryForwardErr).toBeInstanceOf(TransientDurableObjectError);
+    expect((transientNonRetryForwardErr as TransientDurableObjectError).safeToRetry).toBe(false);
+    expect((transientNonRetryForwardErr as TransientDurableObjectError).afterRetry).toBe(false);
+
+    // Retry attempt failing with transient retryable: false suppresses client retry advice (safeToRetry=false, afterRetry=true)
+    let transientRetryOptOutCalls = 0;
+    let transientRetryOptOutErr: unknown;
+    try {
+      await callDurableObjectRpc(
+        () => ({
+          read: async () => {
+            transientRetryOptOutCalls += 1;
+            if (transientRetryOptOutCalls === 1) throw new Error("Network connection lost.");
+            throw Object.assign(new Error("Network connection lost."), { retryable: false });
+          }
+        }),
+        (stub) => stub.read(),
+        { safeToRetry: true }
+      );
+    } catch (e) {
+      transientRetryOptOutErr = e;
+    }
+    expect(transientRetryOptOutCalls).toBe(2);
+    expect(transientRetryOptOutErr).toBeInstanceOf(TransientDurableObjectError);
+    expect((transientRetryOptOutErr as TransientDurableObjectError).safeToRetry).toBe(false);
+    expect((transientRetryOptOutErr as TransientDurableObjectError).afterRetry).toBe(true);
 
     // Explicitly non-retryable (retryable: false) Cloudflare internal DO error is NOT retried
     let cfNonRetryCalls = 0;

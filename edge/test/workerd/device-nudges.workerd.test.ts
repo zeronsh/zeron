@@ -180,3 +180,85 @@ it("drains active nudge alarm ops and clears alarms on purge", async () => {
   expect(afterPurge.status).toBe(410);
   ws.close();
 });
+
+it("isolates inflight nudge windows across host replacement reusing the same connId", async () => {
+  const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+  const headers = { "x-zeron-auth-user": "owner", upgrade: "websocket" };
+
+  // Host #1 connects with connId=shared-host and receives nudge #1 (unacked).
+  const res1 = await room.fetch("https://test/ws?role=host&connId=shared-host&nudgeAck=1", { headers });
+  expect(res1.status).toBe(101);
+  const ws1 = res1.webSocket!;
+  ws1.accept();
+  ws1.binaryType = "arraybuffer";
+  const seen1: string[] = [];
+  ws1.addEventListener("message", (e) => {
+    const frame = decodeDeviceFrame(new Uint8Array(e.data as ArrayBuffer));
+    seen1.push(JSON.parse(new TextDecoder().decode(frame.payload)).chatId);
+  });
+  const post1 = await room.fetch("https://test/nudge", {
+    method: "POST",
+    headers: { "x-zeron-auth-user": "owner" },
+    body: JSON.stringify({ chatId: "chat-1" })
+  });
+  expect(post1.status).toBe(200);
+  await post1.arrayBuffer();
+  await expect.poll(() => seen1).toEqual(["chat-1"]);
+
+  const ws1Closed = new Promise<void>((resolve) => {
+    ws1.addEventListener("close", () => resolve(), { once: true });
+  });
+
+  // Replacement host #2 reconnects with the SAME connId=shared-host; host #1 is superseded & closed.
+  const res2 = await room.fetch("https://test/ws?role=host&connId=shared-host&nudgeAck=1", { headers });
+  expect(res2.status).toBe(101);
+  const ws2 = res2.webSocket!;
+  ws2.accept();
+  ws2.binaryType = "arraybuffer";
+  const seen2: string[] = [];
+  ws2.addEventListener("message", (e) => {
+    const frame = decodeDeviceFrame(new Uint8Array(e.data as ArrayBuffer));
+    seen2.push(JSON.parse(new TextDecoder().decode(frame.payload)).chatId);
+  });
+  await expect.poll(() => seen2).toEqual(["chat-1"]);
+
+  // Wait for superseded ws1 close event to complete on the DO.
+  await ws1Closed;
+  await expect
+    .poll(() => runInDurableObject(room, (_i, state) => state.getWebSockets("host").length))
+    .toBe(1);
+
+  // Enqueuing chat-2 must deliver ONLY chat-2 to host #2 (never re-send inflight chat-1).
+  const post2 = await room.fetch("https://test/nudge", {
+    method: "POST",
+    headers: { "x-zeron-auth-user": "owner" },
+    body: JSON.stringify({ chatId: "chat-2" })
+  });
+  expect(post2.status).toBe(200);
+  await post2.arrayBuffer();
+  await expect.poll(() => seen2).toEqual(["chat-1", "chat-2"]);
+  ws2.close();
+});
+
+it("cancels persisted retry alarms on last-host disconnect even when cached alarmAt is cold/unknown", async () => {
+  const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+  const res = await room.fetch("https://test/ws?role=host&nudgeAck=1", {
+    headers: { "x-zeron-auth-user": "owner", upgrade: "websocket" }
+  });
+  expect(res.status).toBe(101);
+  const ws = res.webSocket!;
+  ws.accept();
+
+  // Persist a retry alarm directly in storage while the room's in-memory `alarmAt` remains undefined
+  // (modeling a cold instance after hibernation/deploy with a surviving WebSocket).
+  await runInDurableObject(room, async (_i, state) => {
+    enqueueNudge(state.storage.sql, "cold-chat");
+    await state.storage.setAlarm(Date.now() + 5000);
+    expect(await state.storage.getAlarm()).not.toBeNull();
+  });
+
+  ws.close();
+  await expect
+    .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()), { timeout: 5000 })
+    .toBeNull();
+});

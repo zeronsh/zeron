@@ -27,12 +27,16 @@ const classifyDurableObjectError = (
   if (isOverloadedDurableObjectError(err)) {
     return new OverloadedDurableObjectError(err);
   }
+  const allowRetryAdvice = opts.safeToRetry && !isExplicitlyNonRetryableDurableObjectError(err);
   if (isTransientDurableObjectError(err)) {
-    return new TransientDurableObjectError(err, opts);
+    return new TransientDurableObjectError(err, {
+      safeToRetry: allowRetryAdvice,
+      afterRetry: opts.afterRetry
+    });
   }
   if (isCloudflareInternalDurableObjectError(err)) {
     return new CloudflareInternalDurableObjectError(err, {
-      safeToRetry: opts.safeToRetry && !isExplicitlyNonRetryableDurableObjectError(err),
+      safeToRetry: allowRetryAdvice,
       afterRetry: opts.afterRetry
     });
   }
@@ -45,7 +49,7 @@ const classifyDurableObjectError = (
  * - Safe idempotent reads (`safeToRetry: true`) retry once with a fresh stub
  *   on known transient Cloudflare DO disconnects/resets (immediately) or
  *   opaque Cloudflare internal DO errors (`internal error; reference = ...`,
- *   after a short bounded backoff, unless explicitly flagged `retryable: false`).
+ *   after a short bounded backoff), unless explicitly flagged `retryable: false`.
  * - Non-idempotent writes (`safeToRetry: false`) run once and never advertise
  *   client-side replay.
  * - Genuine non-DO / application errors are rethrown untouched. */
@@ -70,8 +74,8 @@ export const callDurableObjectRpc = async <Stub, R>(
     const isTransient = isTransientDurableObjectError(err);
     const isCfInternal = !isTransient && isCloudflareInternalDurableObjectError(err);
     if (!isTransient && !isCfInternal) throw err;
-    if (isCfInternal && isExplicitlyNonRetryableDurableObjectError(err)) {
-      throw new CloudflareInternalDurableObjectError(err, { safeToRetry: false, afterRetry: false });
+    if (isExplicitlyNonRetryableDurableObjectError(err)) {
+      throw classifyDurableObjectError(err, { safeToRetry: false, afterRetry: false });
     }
     if (isCfInternal) {
       await waitRetryDelay(options.internalRetryDelayMs ?? CLOUDFLARE_INTERNAL_RETRY_DELAY_MS);
@@ -88,8 +92,8 @@ export const callDurableObjectRpc = async <Stub, R>(
  * - Overloaded DO errors are NEVER retried and throw `OverloadedDurableObjectError`.
  * - Safe idempotent non-WebSocket reads (`GET`/`HEAD`) retry once with a fresh
  *   stub on known transient Cloudflare DO disconnects/resets or opaque
- *   Cloudflare internal DO errors (with short bounded backoff, unless flagged
- *   `retryable: false`).
+ *   Cloudflare internal DO errors (with short bounded backoff), unless flagged
+ *   `retryable: false`.
  * - Non-idempotent writes (`POST`/`PUT`/`DELETE`), WebSocket upgrades, and
  *   explicitly non-retryable reads run once and never advertise replay.
  * - Genuine non-DO / application errors are rethrown untouched. */
@@ -118,8 +122,8 @@ export const fetchDurableObject = async (
     const isTransient = isTransientDurableObjectError(err);
     const isCfInternal = !isTransient && isCloudflareInternalDurableObjectError(err);
     if (!isTransient && !isCfInternal) throw err;
-    if (isCfInternal && isExplicitlyNonRetryableDurableObjectError(err)) {
-      throw new CloudflareInternalDurableObjectError(err, { safeToRetry: false, afterRetry: false });
+    if (isExplicitlyNonRetryableDurableObjectError(err)) {
+      throw classifyDurableObjectError(err, { safeToRetry: false, afterRetry: false });
     }
     if (isCfInternal) {
       await waitRetryDelay(options?.internalRetryDelayMs ?? CLOUDFLARE_INTERNAL_RETRY_DELAY_MS);

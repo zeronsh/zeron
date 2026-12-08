@@ -1,6 +1,6 @@
 import type { Verified } from "../auth";
 import type { Env } from "../env";
-import { isOverloadedDurableObjectError } from "../errors";
+import { isOverloadedDurableObjectError, OverloadedDurableObjectError } from "../errors";
 import { callDurableObjectRpc } from "../forward";
 import { json, jsonError, readJsonBody } from "../http";
 import { isRunnerReach } from "../registry-runner";
@@ -100,17 +100,7 @@ const rpc = async <T>(run: () => Promise<CloudResult<T>>): Promise<Response> => 
     return reply(await run());
   } catch (e) {
     if (isOverloadedDurableObjectError(e)) {
-      console.warn("cloud rpc overloaded", String(e));
-      return new Response(
-        JSON.stringify({
-          error: "overloaded",
-          message: "Cloud is temporarily overloaded; back off and try again."
-        }),
-        {
-          status: 503,
-          headers: { "content-type": "application/json", "retry-after": "5" }
-        }
-      );
+      throw new OverloadedDurableObjectError(e);
     }
     console.error("cloud rpc failed", String(e));
     return jsonError(503, "unavailable", "Cloud is temporarily unavailable; try again.");
@@ -149,11 +139,7 @@ export const handleBillingPublicRoute = async (
     return json({ received: true, applied: result.applied });
   } catch (e) {
     if (isOverloadedDurableObjectError(e)) {
-      console.warn("billing: webhook overloaded", event.eventId, String(e));
-      return new Response(JSON.stringify({ error: "overloaded", message: "Try again." }), {
-        status: 503,
-        headers: { "content-type": "application/json", "retry-after": "5" }
-      });
+      throw new OverloadedDurableObjectError(e);
     }
     console.error("billing: applying a webhook failed", event.eventId, String(e));
     return jsonError(503, "unavailable", "Try again.");

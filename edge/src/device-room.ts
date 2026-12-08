@@ -33,11 +33,14 @@ interface SocketState {
   userId: string;
   role: "host" | "client";
   connId: string;
+  socketId?: string;
   callerDevice?: string;
   runner?: RunnerDrop;
   joinedAt?: number;
   nudgeAck?: boolean;
 }
+
+const socketKey = (state: SocketState): string => state.socketId ?? state.connId;
 
 const HOST_TAG = "host";
 const clientTag = (connId: string) => `client:${connId}`;
@@ -213,6 +216,7 @@ export class DeviceRoom implements DurableObject {
         userId,
         role,
         connId,
+        socketId: crypto.randomUUID(),
         ...(callerDevice ? { callerDevice } : {}),
         ...(runner ? { runner } : {}),
         joinedAt: Date.now(),
@@ -288,7 +292,8 @@ export class DeviceRoom implements DurableObject {
     clearAlarmIfEmpty = false
   ): void {
     const state = preloadedState ?? (host.deserializeAttachment() as SocketState);
-    const inflight = this.nudgeInflight.get(state.connId) ?? new Set<string>();
+    const key = socketKey(state);
+    const inflight = this.nudgeInflight.get(key) ?? new Set<string>();
     let sent = 0;
     let moreLegacyPending = false;
     for (const row of pendingNudges(this.ctx.storage.sql)) {
@@ -311,9 +316,9 @@ export class DeviceRoom implements DurableObject {
       sent++;
     }
     if (state.nudgeAck && inflight.size > 0) {
-      this.nudgeInflight.set(state.connId, inflight);
+      this.nudgeInflight.set(key, inflight);
     } else {
-      this.nudgeInflight.delete(state.connId);
+      this.nudgeInflight.delete(key);
     }
     const needAlarm = state.nudgeAck ? inflight.size > 0 : moreLegacyPending;
     if (needAlarm) {
@@ -365,8 +370,10 @@ export class DeviceRoom implements DurableObject {
         const ack = JSON.parse(new TextDecoder().decode(frame.payload)) as { chatId?: string; token?: string };
         if (typeof ack.chatId === "string" && typeof ack.token === "string") {
           acknowledgeNudge(this.ctx.storage.sql, ack.chatId, ack.token);
-          this.nudgeInflight.get(state.connId)?.delete(ack.token);
-          this.replayNudges(ws, state, true);
+          this.nudgeInflight.get(socketKey(state))?.delete(ack.token);
+          if (this.liveHost() === ws) {
+            this.replayNudges(ws, state, true);
+          }
         }
       } catch { }
       return;
@@ -385,7 +392,7 @@ export class DeviceRoom implements DurableObject {
     const state = ws.deserializeAttachment() as SocketState | null;
     if (!state) return;
     if (state.role === "host") {
-      this.nudgeInflight.delete(state.connId);
+      this.nudgeInflight.delete(socketKey(state));
     }
     if (state.role === "client") {
       const host = this.liveHost();
@@ -395,9 +402,7 @@ export class DeviceRoom implements DurableObject {
       return;
     }
     if (this.liveHost(ws)) return;
-    if (this.alarmAt !== undefined && this.alarmAt !== null) {
-      this.clearNudgeAlarm();
-    }
+    this.clearNudgeAlarm();
     for (const client of this.ctx.getWebSockets()) {
       const cs = client.deserializeAttachment() as SocketState | null;
       if (cs?.role !== "client") continue;

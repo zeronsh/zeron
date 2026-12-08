@@ -1,6 +1,7 @@
 import { env, SELF } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import migrationSql from "../../migrations/0001_errors.sql?raw";
+import reclassifyMigrationSql from "../../migrations/0011_reclassify_cf_do_internal_warnings.sql?raw";
 import { handleAdminDashboard } from "../../src/admin-ui";
 import { lockOrgs } from "../../src/auth-routes";
 import { captureWorkerError, purgeUserErrors, runErrorRetentionCron, TransientDurableObjectError } from "../../src/errors";
@@ -8,11 +9,11 @@ import type { Env } from "../../src/env";
 import { handleUserDirectoryRoute } from "../../src/user-directory";
 import worker from "./fixture";
 
-const applyMigration = async (db: D1Database) => {
+const applySqlScript = async (db: D1Database, sql: string) => {
   const statements: string[] = [];
   let buf = "";
   let inTrigger = false;
-  for (const rawLine of migrationSql.split(/\r?\n/)) {
+  for (const rawLine of sql.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("--")) continue;
     buf += `${rawLine}\n`;
@@ -33,6 +34,8 @@ const applyMigration = async (db: D1Database) => {
     await db.prepare(stmt).run();
   }
 };
+
+const applyMigration = (db: D1Database) => applySqlScript(db, migrationSql);
 
 const clearTables = async (db: D1Database) => {
   await db.batch([
@@ -1955,7 +1958,7 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       expect(await res.json()).toEqual({ error: "overloaded" });
     }
 
-    // 6. Runner admission gate hitting RegistryRoom overload returns 503 with Retry-After: 5.
+    // 6. Runner admission gate hitting RegistryRoom overload returns 503 with Retry-After: 5 AND records grouped warning.
     {
       const { ctx, flush } = makeCtx();
       const testEnv = {
@@ -1980,7 +1983,88 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       await flush();
       expect(res.status).toBe(503);
       expect(res.headers.get("retry-after")).toBe("5");
-      expect(await res.json()).toMatchObject({ error: "overloaded" });
+      expect(await res.json()).toEqual({ error: "overloaded" });
+    }
+
+    // 7. Cloud status RPC and Vault status RPC hitting DO overload return 503 + Retry-After: 5 AND record grouped warnings.
+    {
+      const { ctx, flush } = makeCtx();
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        CLOUD_ACCOUNTS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            status: async () => {
+              throw new Error(
+                "Your account is generating too much load on Durable Objects. Please back off and try again later."
+              );
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/cloud/org_1", { headers: devAuthHeader }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBe("5");
+      expect(await res.json()).toEqual({ error: "overloaded" });
+    }
+
+    {
+      const { ctx, flush } = makeCtx();
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        VAULT: {
+          status: async () => {
+            throw new Error("Durable Object is overloaded. Requests queued for too long.");
+          }
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/vault/org_1", { headers: devAuthHeader }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBe("5");
+      expect(await res.json()).toEqual({ error: "overloaded" });
+    }
+
+    // 8. Known transient DO disconnect with explicit retryable: false is NOT retried and omits Retry-After.
+    {
+      const { ctx, flush } = makeCtx();
+      let statusCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        DEVICE_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              statusCalls += 1;
+              throw Object.assign(new Error("Network connection lost."), { retryable: false });
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/device/534b3804-6ba1-4696-8421-5259f6b8b215/status", {
+          headers: devAuthHeader
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(statusCalls).toBe(1);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBeNull();
+      expect(await res.json()).toEqual({ error: "unavailable" });
     }
 
     const listRes = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=all", {
@@ -1996,6 +2080,9 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
         "worker_error|edge|GET /device/:id/ws|Error: Your account is generating too much load on Durable Objects. Please back off and try again later."
       )
     ).toMatchObject({ severity: "warning", eventCount: 1 });
+    expect(
+      byFp.get("worker_error|edge|GET /device/:id/ws|Error: Durable Object is overloaded. Requests queued for too long.")
+    ).toMatchObject({ severity: "warning", eventCount: 1 });
     expect(byFp.get("worker_error|edge|GET /device/:id/ws|Error: internal error; reference = <ref>")).toMatchObject({
       severity: "warning",
       eventCount: 2
@@ -2009,8 +2096,107 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
         "worker_error|edge|GET /cloud/:orgId/plan-usage|Error: Your account is generating too much load on Durable Objects. Please back off and try again later."
       )
     ).toMatchObject({ severity: "warning", eventCount: 1 });
+    expect(
+      byFp.get(
+        "worker_error|edge|GET /cloud/:orgId|Error: Your account is generating too much load on Durable Objects. Please back off and try again later."
+      )
+    ).toMatchObject({ severity: "warning", eventCount: 1 });
+    expect(
+      byFp.get("worker_error|edge|GET /vault/:orgId|Error: Durable Object is overloaded. Requests queued for too long.")
+    ).toMatchObject({ severity: "warning", eventCount: 1 });
+    expect(byFp.get("worker_error|edge|GET /device/:id/status|Error: Network connection lost.")).toMatchObject({
+      severity: "warning",
+      eventCount: 1
+    });
     // Recovered GET /device/:id/status recorded zero issues:
     expect(byFp.has("worker_error|edge|GET /device/:id/status|Error: internal error; reference = <ref>")).toBe(false);
-    expect(list.total).toBe(4);
+    expect(list.total).toBe(8);
+  });
+
+  it("reclassifies pre-deploy opaque DO internal error issues to warning via migration 0011 without touching events or non-DO issues", async () => {
+    const devAuthHeader = { authorization: "Bearer user_1@org_1" };
+    // Seed pre-deploy error issues (as recorded before this change) for DO routes and a non-DO route:
+    await captureWorkerError(env, new Error("internal error; reference = 5gv4ugs0g21fothdr04lt3ll"), {
+      handler: "fetch",
+      method: "GET",
+      path: "/chat2/4d5f03a9-e6db-411e-93d0-0e631c6f2810/rows",
+      host: "edge.zeron.sh",
+      severity: "error"
+    });
+    await captureWorkerError(env, new Error("internal error; reference = fsm4902qo7ine53f5pq3kg4t"), {
+      handler: "fetch",
+      method: "GET",
+      path: "/device/c1bbb02f-3730-4c4a-86c6-76a6d82b46c1/ws",
+      host: "edge.zeron.sh",
+      severity: "error"
+    });
+    await captureWorkerError(env, new Error("internal error; reference = non1234567890abcdef12345"), {
+      handler: "fetch",
+      method: "GET",
+      path: "/releases/manifest.json",
+      host: "edge.zeron.sh",
+      severity: "error"
+    });
+
+    await applySqlScript(env.ERRORS_DB, reclassifyMigrationSql);
+
+    // Record a post-deploy warning event on the migrated GET /chat2/:id/rows issue:
+    const pending: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil: (p: Promise<unknown>) => {
+        pending.push(p);
+      },
+      passThroughOnException: () => {}
+    } as unknown as ExecutionContext;
+    const testEnv = {
+      ...env,
+      AUTH_MODE: "dev",
+      CHAT_ROOMS: {
+        idFromName: (n: string) => n,
+        get: () => ({
+          fetch: async () => {
+            throw new Error("internal error; reference = lur0uquc26t47jp96fnqec4j");
+          }
+        })
+      }
+    } as unknown as Env;
+    const res = await worker.fetch(
+      new Request("https://edge.zeron.sh/chat2/c0efd061-f914-4c73-a10d-fcdda477f1d5--sub--toolu_01Wq/rows", {
+        headers: devAuthHeader
+      }),
+      testEnv,
+      ctx
+    );
+    await Promise.all(pending);
+    expect(res.status).toBe(503);
+
+    const issuesRes = await env.ERRORS_DB.prepare(
+      "SELECT fingerprint, severity, event_count FROM error_issues"
+    ).all<{ fingerprint: string; severity: string; event_count: number }>();
+    const byFp = new Map((issuesRes.results ?? []).map((r) => [r.fingerprint, r]));
+    expect(byFp.get("worker_error|edge|GET /chat2/:id/rows|Error: internal error; reference = <ref>")).toEqual({
+      fingerprint: "worker_error|edge|GET /chat2/:id/rows|Error: internal error; reference = <ref>",
+      severity: "warning",
+      event_count: 2
+    });
+    expect(byFp.get("worker_error|edge|GET /device/:id/ws|Error: internal error; reference = <ref>")).toEqual({
+      fingerprint: "worker_error|edge|GET /device/:id/ws|Error: internal error; reference = <ref>",
+      severity: "warning",
+      event_count: 1
+    });
+    expect(byFp.get("worker_error|edge|GET /releases/manifest.json|Error: internal error; reference = <ref>")).toEqual({
+      fingerprint: "worker_error|edge|GET /releases/manifest.json|Error: internal error; reference = <ref>",
+      severity: "error",
+      event_count: 1
+    });
+
+    // Historical event rows keep their original severities while new post-deploy events store warning:
+    const eventsRes = await env.ERRORS_DB.prepare(
+      "SELECT message, severity FROM error_events ORDER BY created_at ASC"
+    ).all<{ message: string; severity: string }>();
+    const byMsg = new Map((eventsRes.results ?? []).map((r) => [r.message, r.severity]));
+    expect(byMsg.get("Error: internal error; reference = 5gv4ugs0g21fothdr04lt3ll")).toBe("error");
+    expect(byMsg.get("Error: internal error; reference = fsm4902qo7ine53f5pq3kg4t")).toBe("error");
+    expect(byMsg.get("Error: internal error; reference = lur0uquc26t47jp96fnqec4j")).toBe("warning");
   });
 });
