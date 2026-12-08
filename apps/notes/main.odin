@@ -8,8 +8,6 @@ others at the ZSP relay the actor node hosts, where each space is a Rivet actor 
 	notes <dir> admit <key>                           let that device read and write the notes (with notes stopped here)
 	notes <dir> join <space> <relay key> <relay url>  be a device of a space another created and admitted this one to
 	notes <dir>                                       the notes, as they change anywhere; each line typed is a new one
-	notes <dir> web [port]                            the notes in a browser (port 3001): each browser a device of the
-	                                                  space, which this one, its owner, admits as it asks (see web.odin)
 
 The relay's key and url are what the actor node says as it starts: "zsp relay <key> at ws://<host:port>". A device that has
 just joined may write once it has the space's roster from the relay, which says it may. It reads what is typed on the
@@ -22,7 +20,6 @@ import "core:fmt"
 import "core:log"
 import "core:net"
 import "core:os"
-import "core:strconv"
 import "core:strings"
 import "core:time"
 import "libs:zsp/client"
@@ -35,7 +32,7 @@ LIST :: "notes"
 SCOPE :: 1 // the one a space is created with
 CREDENTIAL :: "notes" // what this program presents to the node it runs
 
-USAGE :: `usage: notes <dir> [create <relay key> <relay url> | key | admit <key> | join <space> <relay key> <relay url> | web [port]]
+USAGE :: `usage: notes <dir> [create <relay key> <relay url> | key | admit <key> | join <space> <relay key> <relay url>]
 `
 
 main :: proc() {
@@ -79,19 +76,6 @@ main :: proc() {
 			fail(USAGE)
 		}
 		check(host.dir_join(dir, key32(rest[1], "space"), key32(rest[2], "relay key"), rest[3]), "join")
-	case "web":
-		if len(rest) > 2 {
-			fail(USAGE)
-		}
-		port := 3001
-		if len(rest) == 2 {
-			n, parsed := strconv.parse_int(rest[1])
-			if !parsed || n <= 0 || n > 65535 {
-				fail(USAGE)
-			}
-			port = n
-		}
-		web(dir, port)
 	case:
 		fail(USAGE)
 	}
@@ -100,8 +84,21 @@ main :: proc() {
 // The node, until the input ends: the notes printed whenever they change, here or anywhere, and each line typed a note.
 run :: proc(dir: string) {
 	h: host.Host
-	start(&h, dir)
+	if !host.host_init(&h, {dir = dir, authenticate = authenticate}) {
+		fail("cannot start the node in ", dir, "\n")
+	}
 	defer host.host_destroy(&h)
+	space, _, err := host.dir_space(dir)
+	if err != .None {
+		fail(dir, " is of no space: create one, or join one\n")
+	}
+	opened := host.space_open(&h, space)
+	if opened == nil {
+		fail("cannot open the space in ", dir, "\n")
+	}
+	if relay, url, have, _ := host.dir_relay(dir); have {
+		host.dial(&h, opened, relay, url) // and again whenever the connection is lost
+	}
 	c := client.open_in_process(&h, CREDENTIAL)
 	defer client.destroy(c)
 	client.window(c, {scope = SCOPE, list = LIST, table = Note, size = -1, from_start = true}, show)
@@ -113,25 +110,6 @@ run :: proc(dir: string) {
 	if durable, why := client.flushed(c, 10 * time.Second); !durable {
 		fail("what was written is not all durable: ", why, "\n")
 	}
-}
-
-// The node of the directory's device, its space open, and dialling the space's relay: the space, as open.
-start :: proc(h: ^host.Host, dir: string) -> ^host.Space {
-	if !host.host_init(h, {dir = dir, authenticate = authenticate}) {
-		fail("cannot start the node in ", dir, "\n")
-	}
-	space, _, err := host.dir_space(dir)
-	if err != .None {
-		fail(dir, " is of no space: create one, or join one\n")
-	}
-	opened := host.space_open(h, space)
-	if opened == nil {
-		fail("cannot open the space in ", dir, "\n")
-	}
-	if relay, url, have, _ := host.dir_relay(dir); have {
-		host.dial(h, opened, relay, url) // and again whenever the connection is lost
-	}
-	return opened
 }
 
 STDIN :: net.TCP_Socket(0)
