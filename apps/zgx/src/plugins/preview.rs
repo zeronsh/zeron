@@ -205,7 +205,32 @@ impl Switch {
         }
     }
 
-    pub async fn finish<F, Fut>(self, laid: bool, asked: bool, own_app: bool, host: &zgx_script::ScriptHost, held: impl FnOnce(&zgx_script::ScriptHost), mut lay: F) -> Finished
+    pub async fn finish<F, Fut>(
+        self,
+        laid: bool,
+        asked: bool,
+        own_app: bool,
+        host: &zgx_script::ScriptHost,
+        held: impl FnOnce(&zgx_script::ScriptHost),
+        lay: F,
+    ) -> Finished
+    where
+        F: FnMut(Lay) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        self.finish_with(laid, asked, own_app, host, held, lay, || {}).await
+    }
+
+    pub async fn finish_with<F, Fut>(
+        self,
+        laid: bool,
+        asked: bool,
+        own_app: bool,
+        host: &zgx_script::ScriptHost,
+        held: impl FnOnce(&zgx_script::ScriptHost),
+        mut lay: F,
+        mut before_reload: impl FnMut(),
+    ) -> Finished
     where
         F: FnMut(Lay) -> Fut,
         Fut: std::future::Future<Output = bool>,
@@ -219,6 +244,7 @@ impl Switch {
                 set(self.going.clone());
             }
             if asked || reload_owed() {
+                before_reload();
                 if let Err(error) = host.reload() {
                     return Finished::Failed { error, lifted: false };
                 }
@@ -232,6 +258,7 @@ impl Switch {
         if own_app && !lay(Lay::ZeronsOwn).await {
             return Finished::NotLaid;
         }
+        before_reload();
         let first = host.reload();
         let relaid = first.is_err() || !own_app || lay(Lay::Next).await;
         drop(switching);
@@ -242,6 +269,7 @@ impl Switch {
         set(self.going.clone());
         host.drop_held_state();
         self.settled();
+        before_reload();
         let finished = match host.reload() {
             Ok(()) if relaid => Finished::Settled,
             Ok(()) => Finished::Failed { error: "the template's files weren't laid again: Zeron's own loaded".into(), lifted: true },
@@ -1949,5 +1977,42 @@ return ui.column { ui.text { id = "first", function() return first:get() end } }
         assert!(!approved_at(&approvals, "t", &digest(&t)));
         forget_at(&approvals, "t");
         assert!(!approved_at(&approvals, "t", &d));
+    }
+
+    #[test]
+    fn finish_with_runs_before_reload_only_when_reloading() {
+        set(None);
+        owe(false);
+        let root = dir("before_reload");
+        write(&root, "app.luau", "return ui.text(\"ok\")");
+        let app = TestApp::new(|rt| ScriptHost::new(rt, root.join("app.luau")));
+        app.host.reload().unwrap();
+
+        let calls = std::cell::Cell::new(0usize);
+        // Idle no-op survey: laid = true, asked = false, not holding, not owed -> 0 calls.
+        let f = now(Switch::begin(None, false).finish_with(
+            true,
+            false,
+            false,
+            &app.host,
+            DROP,
+            |_| std::future::ready(true),
+            || calls.set(calls.get() + 1),
+        ));
+        assert_eq!(f, Finished::Settled);
+        assert_eq!(calls.get(), 0, "idle survey must not run before_reload");
+
+        // Actual reload requested: asked = true -> exactly 1 call before host.reload().
+        let f = now(Switch::begin(None, false).finish_with(
+            true,
+            true,
+            false,
+            &app.host,
+            DROP,
+            |_| std::future::ready(true),
+            || calls.set(calls.get() + 1),
+        ));
+        assert_eq!(f, Finished::Settled);
+        assert_eq!(calls.get(), 1, "actual reload must run before_reload once");
     }
 }

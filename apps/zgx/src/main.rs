@@ -314,11 +314,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn resolve_main_entry(live: PathBuf, ui: &std::path::Path) -> PathBuf {
-    if std::fs::symlink_metadata(&live).is_ok_and(|m| m.is_file()) {
-        live
+fn resolve_main_entry(prepared: plugins::PreparedLive, ui: &std::path::Path) -> plugins::PreparedLive {
+    if prepared.uses_live && std::fs::symlink_metadata(&prepared.entry).is_ok_and(|m| m.is_file()) {
+        prepared
     } else {
-        ui.join("app.luau")
+        if prepared.uses_live {
+            plugins::reset_live_fallback();
+        }
+        plugins::PreparedLive {
+            entry: ui.join("app.luau"),
+            uses_live: false,
+        }
     }
 }
 
@@ -461,11 +467,11 @@ fn open_main(cx: &mut WindowContext, inspect: bool) {
         carried_settings::carry(from.as_deref(), state.as_deref());
     }
     let live = plugins::prepare_live();
-    let entry = resolve_main_entry(live, &ui_dir());
+    let prepared = resolve_main_entry(live, &ui_dir());
     zgx::profile::mark("templates laid");
-    let host = script_host_at(cx, entry, "app.luau");
+    let host = script_host_at(cx, prepared.entry, "app.luau");
     host.shared("window", "main");
-    plugins::install(cx, &host);
+    plugins::install(cx, &host, prepared.uses_live);
     let chrome = plugins::host_bar::view(cx, host.shared("zeron.locale", "en").signal());
     let floor = host.shared("toast_floor", 16.);
     let view = serve_with(cx, host, "app.luau", inspect, Some(chrome), menu_bar::Role::Bar);
@@ -854,8 +860,8 @@ fn serve_with(
     host.action("app.reload_interface", move |_| {
         let slot = slot.clone();
         tasks.spawn(async move {
-            if is_main_app && plugins::prune_missing_entries() {
-                return;
+            if is_main_app {
+                plugins::prune_missing_entries();
             }
             let host = slot.borrow().clone();
             if let Some(host) = host
@@ -2759,17 +2765,31 @@ mod bundled_ui_tests {
 
         let missing_live = live_dir.join("app.luau");
         assert_eq!(
-            resolve_main_entry(missing_live.clone(), &ui),
-            ui.join("app.luau"),
-            "missing .live/app.luau must fall back to bundled ui/app.luau"
+            resolve_main_entry(
+                plugins::PreparedLive { entry: missing_live.clone(), uses_live: true },
+                &ui,
+            ),
+            plugins::PreparedLive { entry: ui.join("app.luau"), uses_live: false },
+            "missing .live/app.luau must fall back to bundled ui/app.luau and mark uses_live = false"
         );
 
         std::fs::create_dir_all(&live_dir).unwrap();
         std::fs::write(&missing_live, "return ui.column {}").unwrap();
         assert_eq!(
-            resolve_main_entry(missing_live.clone(), &ui),
-            missing_live,
-            "existing .live/app.luau is kept"
+            resolve_main_entry(
+                plugins::PreparedLive { entry: missing_live.clone(), uses_live: true },
+                &ui,
+            ),
+            plugins::PreparedLive { entry: missing_live.clone(), uses_live: true },
+            "existing .live/app.luau is kept with uses_live = true"
+        );
+        assert_eq!(
+            resolve_main_entry(
+                plugins::PreparedLive { entry: ui.join("app.luau"), uses_live: false },
+                &ui,
+            ),
+            plugins::PreparedLive { entry: ui.join("app.luau"), uses_live: false },
+            "fallback entry from prepare_live stays uses_live = false"
         );
 
         let _ = std::fs::remove_dir_all(&root);
