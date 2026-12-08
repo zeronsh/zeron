@@ -40,14 +40,16 @@ export type Use = {
 }
 
 local ALL_EACH = 6
+local EMPTY_ITEMS: { Item } = {}
+local EMPTY_MAP: { [any]: any } = {}
 
 function M.use(opts: Use)
 	local function sources(): any
 		local given: any = opts.sources
 		if type(given) == "userdata" then
-			return given:get()
+			return given:get() or EMPTY_MAP
 		end
-		return given
+		return given or EMPTY_MAP
 	end
 	local caret = ui.use_state(0)
 	local focused = ui.use_state(false)
@@ -57,10 +59,10 @@ function M.use(opts: Use)
 		return if opts.key then opts.key() else ""
 	end
 	local function away_from(): number
-		return dismissed:get()[key_now()] or -1
+		return (dismissed:get() or EMPTY_MAP)[key_now()] or -1
 	end
 	local function dismiss(key: any, from: number?)
-		local all = dismissed:peek()
+		local all = dismissed:peek() or EMPTY_MAP
 		if from ~= nil then
 			was_text = opts.value:peek()
 		end
@@ -175,12 +177,13 @@ function M.use(opts: Use)
 	local offset = ui.use_state(0)
 	local function reveal(i: number)
 		local t = token:peek()
+		local list = shown:peek() or EMPTY_ITEMS
 		if sections_of(t) then
-			Launcher.reveal(offset, shown:peek(), scope:peek() == "all", i)
+			Launcher.reveal(offset, list, scope:peek() == "all", i)
 			return
 		end
 		local lines = {}
-		for _ = 1, #shown:peek() do
+		for _ = 1, #list do
 			table.insert(lines, "row")
 		end
 		Menu.reveal(offset, lines, i, ROWS, ROW)
@@ -197,7 +200,7 @@ function M.use(opts: Use)
 		local key = key_now()
 		local moved = key ~= was_key
 		was_key = key
-		local gone = dismissed:peek()[key]
+		local gone = (dismissed:peek() or EMPTY_MAP)[key]
 		if gone == nil then
 			was_text = nil
 			return
@@ -273,7 +276,7 @@ function M.use(opts: Use)
 		if not open() then
 			return false
 		end
-		local list = shown:peek()
+		local list = shown:peek() or EMPTY_ITEMS
 		local secs = sections_of(token:peek())
 		if secs and e.key == "Tab" then
 			local order = { "all" }
@@ -320,7 +323,8 @@ function M.use(opts: Use)
 		end
 	end
 	local function descendant(): string?
-		return if open() and shown:get()[active:get()] then `mention-{active:get()}` else nil
+		local list = shown:get()
+		return if open() and list and list[active:get()] then `mention-{active:get()}` else nil
 	end
 	local function row(item: Item, i: number): Node
 		local lead: Node
@@ -390,7 +394,7 @@ function M.use(opts: Use)
 		end
 		local placed = ui.computed(function(): { { item: Item, i: number } }
 			local out = {}
-			for i, item in shown:get() do
+			for i, item in shown:get() or EMPTY_ITEMS do
 				table.insert(out, { item = item, i = i })
 			end
 			return out
@@ -459,7 +463,7 @@ function M.use(opts: Use)
 						Menu.Heading { title, first = true },
 						ui.show(loading, ui.column { gap = "$zeron.list.gap", table.unpack(skeleton) }),
 						ui.show(function()
-							return not loading() and #shown:get() == 0
+							return not loading() and #(shown:get() or EMPTY_ITEMS) == 0
 						end, ui.row {
 							id = "mention-empty",
 							h = ROW,
@@ -471,7 +475,7 @@ function M.use(opts: Use)
 					lines = rows,
 					h = function(): number
 						local lines = {}
-						for _ = 1, #shown:get() do
+						for _ = 1, #(shown:get() or EMPTY_ITEMS) do
 							table.insert(lines, "row")
 						end
 						return Menu.list_height(lines, ROWS, ROW)

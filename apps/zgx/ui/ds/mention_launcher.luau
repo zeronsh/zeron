@@ -8,6 +8,36 @@ local locale = require("@self/locale")
 local M = {}
 
 local ROWS, PLACE = 8, 34
+local EMPTY_LIST: { any } = {}
+local EMPTY_MAP: { [string]: number } = {}
+
+local function utf8_floor(s: string, k: number): number
+	local len = #s
+	if k <= 0 then
+		return 0
+	end
+	if k >= len then
+		return len
+	end
+	while k > 0 and bit32.band(string.byte(s, k + 1), 0xC0) == 0x80 do
+		k -= 1
+	end
+	return k
+end
+
+local function utf8_ceil(s: string, k: number): number
+	local len = #s
+	if k <= 0 then
+		return 0
+	end
+	if k >= len then
+		return len
+	end
+	while k < len and bit32.band(string.byte(s, k + 1), 0xC0) == 0x80 do
+		k += 1
+	end
+	return k
+end
 local function row_h(): number
 	return (ui.theme.get("zeron.menu.row") :: number?) or 28
 end
@@ -52,6 +82,9 @@ local function shape(entries: { any }): { string }
 end
 
 function M.reveal(offset: State<number>, items: { any }, all: boolean, i: number)
+	if type(items) ~= "table" then
+		return
+	end
 	local entries = arrange(items, all)
 	for n, entry in entries do
 		if entry.i == i then
@@ -76,23 +109,34 @@ export type Props = {
 
 local function spans(label: string, from: number, to: number, s: number?, e: number?): { Node }
 	local out: { Node } = {}
+	local b_from = utf8_floor(label, from - 1)
+	local b_to = utf8_ceil(label, to)
+	if b_from >= b_to then
+		return out
+	end
 	local function add(a: number, b: number, bold: boolean)
-		if a > b then
+		if a >= b then
 			return
 		end
 		table.insert(out, ui.span {
-			string.sub(label, a, b),
+			string.sub(label, a + 1, b),
 			literal = true,
 			weight = if bold then "$font.weight.semibold" :: any else nil,
 		})
 	end
 	if not s or not e or e < from or s > to then
-		add(from, to, false)
+		add(b_from, b_to, false)
 		return out
 	end
-	add(from, math.max(from, s) - 1, false)
-	add(math.max(from, s), math.min(to, e), true)
-	add(math.min(to, e) + 1, to, false)
+	local ms = math.max(b_from, utf8_floor(label, s - 1))
+	local me = math.min(b_to, utf8_ceil(label, e))
+	if ms >= me then
+		add(b_from, b_to, false)
+		return out
+	end
+	add(b_from, ms, false)
+	add(ms, me, true)
+	add(me, b_to, false)
 	return out
 end
 
@@ -105,12 +149,13 @@ local function extension(label: string): number?
 end
 
 local function title(label: string, query: string, keep_ext: boolean): Node
+	local text = if type(label) == "string" then label else ""
 	local s, e = nil, nil
 	if query ~= "" then
-		s, e = string.find(string.lower(label), string.lower(query), 1, true)
+		s, e = string.find(string.lower(text), string.lower(query), 1, true)
 	end
 	local look = { text_size = "$font.size.md", color = "$text.primary" }
-	local at = if keep_ext then extension(label) else nil
+	local at = if keep_ext then extension(text) else nil
 	local function rich(from: number, to: number, cut: boolean): Node
 		local r: { [any]: any } = { text_size = look.text_size, color = look.color }
 		if cut then
@@ -120,20 +165,20 @@ local function title(label: string, query: string, keep_ext: boolean): Node
 		else
 			r.shrink = 0
 		end
-		for _, n in spans(label, from, to, s, e) do
+		for _, n in spans(text, from, to, s, e) do
 			table.insert(r, n)
 		end
 		return ui.rich(r)
 	end
 	if not at then
-		return rich(1, #label, true)
+		return rich(1, #text, true)
 	end
 	return ui.row {
 		shrink = 1,
 		min_w = 0,
 		items = "baseline",
 		rich(1, at - 1, true),
-		rich(at, #label, false),
+		rich(at, #text, false),
 	}
 end
 
@@ -226,7 +271,8 @@ function M.Panel(props: Props): Node
 			},
 			ui.text {
 				function(): string
-					return count_text(props.counts()[props.scope:get()] or 0)
+					local counts = props.counts() or EMPTY_MAP
+					return count_text(counts[props.scope:get()] or 0)
 				end,
 				shrink = 0,
 				tabular = true,
@@ -285,7 +331,8 @@ function M.Panel(props: Props): Node
 					},
 					ui.text {
 						function(): string
-							return tostring(props.counts()[s.id] or 0)
+							local counts = props.counts() or EMPTY_MAP
+							return tostring(counts[s.id] or 0)
 						end,
 						tabular = true,
 						text_size = "$font.size.xs",
@@ -301,7 +348,7 @@ function M.Panel(props: Props): Node
 		labels[s.id] = s.label
 	end
 	local placed = ui.computed(function(): { any }
-		return arrange(props.shown:get(), props.scope:get() == "all")
+		return arrange(props.shown:get() or EMPTY_LIST, props.scope:get() == "all")
 	end)
 	local function row(item: any, i: number): Node
 		local function lit(): boolean
@@ -318,7 +365,7 @@ function M.Panel(props: Props): Node
 			return if w and w > 0 then w else nil
 		end
 		local meta: { [any]: any } = { shrink = 100, min_w = 0, gap = "$space.2", items = "baseline", justify = "end" }
-		if item.detail then
+		if type(item.detail) == "string" and item.detail ~= "" then
 			table.insert(meta, ui.text {
 				place(item.detail),
 				literal = true,
@@ -389,8 +436,8 @@ function M.Panel(props: Props): Node
 							min_w = 0,
 							gap = "$space.2",
 							items = "baseline",
-							ui.row { grow = 1, min_w = 0, title(item.label, query(), item.section ~= "chats") },
-							if item.detail or item.side then ui.row(meta) else nil,
+							ui.row { grow = 1, min_w = 0, title(item.label or "", query(), item.section ~= "chats") },
+							if (type(item.detail) == "string" and item.detail ~= "") or item.side then ui.row(meta) else nil,
 						},
 					},
 				},
@@ -418,7 +465,7 @@ function M.Panel(props: Props): Node
 		gap = "$zeron.list.gap",
 	})
 	local function list_cap(): number
-		return Menu.list_height(shape(placed:get()), ROWS, row_h())
+		return Menu.list_height(shape(placed:get() or EMPTY_LIST), ROWS, row_h())
 	end
 	local function legend(keys: Node, what: string): Node
 		return ui.row {
@@ -462,7 +509,7 @@ function M.Panel(props: Props): Node
 			before = {
 				ui.show(props.loading, note(locale.t("ds.mention_launcher.loading"))),
 				ui.show(function(): boolean
-					return not props.loading() and #props.shown:get() == 0
+					return not props.loading() and #(props.shown:get() or EMPTY_LIST) == 0
 				end, note(function(): string
 					return props.empty(props.scope:get(), query())
 				end, "mention-empty")),

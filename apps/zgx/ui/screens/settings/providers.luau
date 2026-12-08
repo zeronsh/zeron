@@ -16,6 +16,24 @@ local cloud = require("@account/cloud")
 
 local M = {}
 
+local function settings_rule(): Node
+	if ds.Settings.Rule then
+		return ds.Settings.Rule()
+	end
+	return ui.div {
+		class = "settings-rule",
+		h = 1,
+		w_full = true,
+		shrink = 0,
+		bg = "$zeron.settings.rule",
+		aria_hidden = true,
+	}
+end
+
+local later = ds.Settings.Later or function(on: () -> boolean, row: Node): Node
+	return ui.show(on, ui.column { w_full = true, settings_rule(), row })
+end
+
 M.ID = "providers"
 M.TITLE = "Providers"
 
@@ -523,7 +541,7 @@ local function more(): Node
 							w_full = true,
 							ui.show(function()
 								return top() ~= a.id
-							end, ds.Settings.Rule()),
+							end, settings_rule()),
 							ds.ProviderCard.InstallRow({ id = a.id, name = a.name, mark = a.mark, icon = a.icon, manual = not a.can_install }, function()
 								return row:get().installing
 							end, function()
@@ -533,7 +551,7 @@ local function more(): Node
 					end, { key = by_id }),
 					ui.show(function()
 						return #list:get() > 0
-					end, ds.Settings.Rule()),
+					end, settings_rule()),
 					ds.Settings.Row {
 						label = ui.t("settings.providers.add.row_label"),
 						description = function(): string
@@ -764,7 +782,7 @@ local function settings_dialog(): Node
 						},
 					},
 				},
-				ds.Settings.Later(supports_code_mode, ds.Settings.Row {
+				later(supports_code_mode, ds.Settings.Row {
 					label = ui.t("settings.providers.code_mode.label"),
 					description = ui.t("settings.providers.code_mode.description"),
 					control = ds.Switch {
@@ -836,7 +854,7 @@ local function settings_dialog(): Node
 					description = ui.t("settings.providers.skills_separate.description"),
 					control = ds.Switch { value = separate, label = ui.t("settings.providers.skills_separate.label"), on_change = completion("separate") },
 				},
-				ds.Settings.Later(function()
+				later(function()
 					return not own() and not on_cloud()
 				end, ds.Settings.Row {
 					label = ui.t("settings.providers.updates"),
@@ -860,7 +878,7 @@ local function settings_dialog(): Node
 						end,
 					},
 				}),
-				ds.Settings.Later(from_registry, ds.Settings.Row {
+				later(from_registry, ds.Settings.Row {
 					label = ui.t("settings.providers.add.env.label"),
 					description = function(): string
 						return ui.t("settings.providers.add.env.description", { device = device_name() }):get()
@@ -880,7 +898,7 @@ local function settings_dialog(): Node
 						end,
 					},
 				}),
-				ds.Settings.Later(from_registry, ds.Settings.Row {
+				later(from_registry, ds.Settings.Row {
 					label = function(): string
 						return ui.t("settings.providers.add.remove_row", { device = device_name() }):get()
 					end,

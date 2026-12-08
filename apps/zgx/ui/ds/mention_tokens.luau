@@ -47,6 +47,10 @@ local function fenced(text: string, upto: number): boolean
 end
 
 function M.token(text: string, caret: number): Token?
+	if type(text) ~= "string" then
+		return nil
+	end
+	caret = math.clamp(caret or 0, 0, #text)
 	local lo = math.max(1, caret - REACH + 1)
 	local near = string.sub(text, lo, caret)
 	local line = string.match(near, "^.*\n()")
@@ -95,7 +99,8 @@ function M.pick(text: string, caret: number, item: Item, sources: Sources): (num
 	if (item :: any).consume then
 		return t.from, t.to, "", ""
 	end
-	local word = if item.file then M.short(sources[t.trigger] or {}, item) else item.value
+	local list = if sources then sources[t.trigger] else nil
+	local word = if item.file then M.short(list or {}, item) else item.value
 	local token = `{t.trigger}{word}`
 	local after = string.sub(text, t.to + 1, t.to + 1)
 	local replacement = if after == " " then token else `{token} `
@@ -105,7 +110,10 @@ end
 local lower_cache: { [Item]: { label: string, value: string } } = setmetatable({}, { __mode = "k" }) :: any
 
 function M.filter(items: { Item }, query: string): { Item }
-	local q = string.lower(query)
+	if type(items) ~= "table" then
+		return {}
+	end
+	local q = string.lower(query or "")
 	if q == "" then
 		return items
 	end
@@ -115,8 +123,10 @@ function M.filter(items: { Item }, query: string): { Item }
 	for _, it in items do
 		local cached = lower_cache[it]
 		if not cached then
-			local label = string.lower(it.label)
-			local value = if it.value == it.label then label else string.lower(it.value)
+			local raw_label = if type(it.label) == "string" then it.label else ""
+			local raw_value = if type(it.value) == "string" then it.value else ""
+			local label = string.lower(raw_label)
+			local value = if raw_value == raw_label then label else string.lower(raw_value)
 			cached = { label = label, value = value }
 			lower_cache[it] = cached
 		end
@@ -172,12 +182,15 @@ local function path_tail(path: string, parts: number): string
 end
 
 function M.short(items: { Item }, item: Item): string
+	if type(item.value) ~= "string" then
+		return ""
+	end
 	local parts = 1
 	while parts < 8 do
 		local mine = path_tail(item.value, parts)
 		local clash = false
 		for _, other in items do
-			if other.value ~= item.value and path_tail(other.value, parts) == mine then
+			if type(other.value) == "string" and other.value ~= item.value and path_tail(other.value, parts) == mine then
 				clash = true
 				break
 			end
