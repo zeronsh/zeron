@@ -126,14 +126,23 @@ export const scrubText = (input: string): string =>
     .replace(/\b(sk_(?:live|test)_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{10,})\b/g, "<redacted>");
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+const SUBAGENT_UUID_RE =
+  /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:--sub--[A-Za-z0-9_-]+)+/gi;
+const STILL_MOVING_NODES_RE = /\(still moving:\s*[^)]*@\d+[^)]*\)/gi;
+const LOADED_PLUGIN_HASH_RE =
+  /((?:^|[/\\])\.loaded[/\\][^/\\\s:"'`<>]+[/\\])[0-9a-f]{8,64}(?=[/\\:\s"'`<>)]|$)/gi;
 
-/** Normalize volatile tokens (UUIDs, hex pointers, timestamps, Cloudflare
- * reference ids, large ints, temp paths) so recurring instances of the same
- * crash group into one issue. */
+/** Normalize volatile tokens (UUIDs, subagent chat IDs, hex pointers,
+ * timestamps, Cloudflare reference ids, plugin snapshot hashes, layout node
+ * lists, large ints, temp paths) so recurring instances of the same crash
+ * group into one issue. */
 export const normalizeMessageForFingerprint = (message: string): string => {
   const firstLine = message.split(/\r?\n/, 1)[0] ?? "";
   return firstLine
     .replace(/;\s*reference\s*=\s*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/gi, "; reference = <ref>")
+    .replace(STILL_MOVING_NODES_RE, "(still moving: <nodes>)")
+    .replace(LOADED_PLUGIN_HASH_RE, "$1<hash>")
+    .replace(SUBAGENT_UUID_RE, "<uuid>")
     .replace(UUID_RE, "<uuid>")
     .replace(/\b0x[0-9a-f]+\b/gi, "<hex>")
     .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<ts>")
@@ -176,14 +185,15 @@ const ROUTE_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
  * errors on `/device/cloud-<uuid>/status`, `/preview/<orgId>/ws`, etc. group
  * into a single issue per route template. */
 export const normalizeRoutePathForFingerprint = (path: string): string => {
-  const segments = path.split("/").filter(Boolean);
+  const clean = path.split(/[?#]/, 1)[0] ?? "";
+  const segments = clean.split("/").filter(Boolean);
   const canonical = segments.length === 0 ? "/" : `/${segments.join("/")}`;
   for (const [pattern, replacement] of ROUTE_PATTERNS) {
     if (pattern.test(canonical)) {
-      return canonical.replace(pattern, replacement).replace(UUID_RE, "<uuid>");
+      return canonical.replace(pattern, replacement).replace(SUBAGENT_UUID_RE, "<uuid>").replace(UUID_RE, "<uuid>");
     }
   }
-  return canonical.replace(UUID_RE, "<uuid>");
+  return canonical.replace(SUBAGENT_UUID_RE, "<uuid>").replace(UUID_RE, "<uuid>");
 };
 
 /** Normalize a source frame or HTTP route location for issue fingerprinting. */
@@ -195,13 +205,17 @@ export const normalizeLocationForFingerprint = (location: string): string => {
     return `${methodPath[1]!.toUpperCase()} ${normalizeRoutePathForFingerprint(methodPath[2]!)}`;
   }
   const looksLikeSourceFrame =
-    /^.*\/(apps|crates|ui|edge)\//.test(trimmed) || /\.(?:rs|luau|[cm]?[jt]sx?):\d+(?::\d+)?$/.test(trimmed);
+    /^.*\/(apps|crates|ui|edge)\//.test(trimmed) ||
+    /[/\\]\.loaded[/\\]/i.test(trimmed) ||
+    /\.(?:rs|luau|[cm]?[jt]sx?)(?::\d+(?::\d+)?)?$/.test(trimmed);
   if (!looksLikeSourceFrame && /^\/\S*$/.test(trimmed)) {
     return normalizeRoutePathForFingerprint(trimmed);
   }
   return trimmed
     .replace(/^.*\/(apps|crates|ui|edge)\//, "$1/")
+    .replace(LOADED_PLUGIN_HASH_RE, "$1<hash>")
     .replace(/:\d+:\d+$/, (m) => m.replace(/:\d+$/, ""))
+    .replace(SUBAGENT_UUID_RE, "<uuid>")
     .replace(UUID_RE, "<uuid>")
     .trim();
 };
@@ -212,7 +226,7 @@ export const normalizeLocationForFingerprint = (location: string): string => {
  * only be consulted at a Durable Object call boundary (never as a blanket
  * top-level router catch). */
 export const isTransientDurableObjectError = (err: unknown): boolean => {
-  if (err && typeof err === "object" && (err as { overloaded?: unknown }).overloaded === true) {
+  if (isOverloadedDurableObjectError(err)) {
     return false;
   }
   const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
@@ -229,17 +243,31 @@ export const isTransientDurableObjectError = (err: unknown): boolean => {
 };
 
 /** Tagged error thrown strictly at a Durable Object call boundary when a
- * Cloudflare DO disconnect / deploy reset occurs. `safeToRetry` is true ONLY
- * for operations with defined idempotent replay semantics (e.g. GET/HEAD),
- * never for writes whose commit state is unknown. `afterRetry` is true when
- * our own fresh-stub retry also failed (indicating a prolonged outage). */
+ * Cloudflare DO overload error occurs (either per-DO or account-level DO load
+ * shedding). Never retried; always returns 503 with `Retry-After`. */
 export const isOverloadedDurableObjectError = (err: unknown): boolean => {
   if (err && typeof err === "object" && (err as { overloaded?: unknown }).overloaded === true) {
     return true;
   }
   const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
-  return /Durable Object is overloaded/i.test(raw);
+  return /Durable Object is overloaded/i.test(raw) || /too much load on Durable Objects/i.test(raw);
 };
+
+const CLOUDFLARE_INTERNAL_DO_ERROR_RE = /^internal error;\s*reference\s*=\s*[a-z0-9]{12,64}$/i;
+
+/** True ONLY for Cloudflare's opaque platform internal error
+ * (`internal error; reference = <alnum>`) observed at a Durable Object call
+ * boundary when NOT flagged as overloaded. Never matches generic JS `Error`s. */
+export const isCloudflareInternalDurableObjectError = (err: unknown): boolean => {
+  if (isOverloadedDurableObjectError(err)) {
+    return false;
+  }
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  return CLOUDFLARE_INTERNAL_DO_ERROR_RE.test(raw.trim());
+};
+
+export const isExplicitlyNonRetryableDurableObjectError = (err: unknown): boolean =>
+  Boolean(err && typeof err === "object" && (err as { retryable?: unknown }).retryable === false);
 
 export class OverloadedDurableObjectError extends Error {
   override readonly cause: unknown;
@@ -248,6 +276,24 @@ export class OverloadedDurableObjectError extends Error {
     const msg = cause instanceof Error ? cause.message : String(cause);
     super(msg);
     this.name = "OverloadedDurableObjectError";
+    this.cause = cause;
+    if (cause instanceof Error && cause.stack) {
+      this.stack = cause.stack;
+    }
+  }
+}
+
+export class CloudflareInternalDurableObjectError extends Error {
+  readonly safeToRetry: boolean;
+  readonly afterRetry: boolean;
+  override readonly cause: unknown;
+
+  constructor(cause: unknown, opts: { safeToRetry: boolean; afterRetry: boolean }) {
+    const msg = cause instanceof Error ? cause.message : String(cause);
+    super(msg);
+    this.name = "CloudflareInternalDurableObjectError";
+    this.safeToRetry = opts.safeToRetry;
+    this.afterRetry = opts.afterRetry;
     this.cause = cause;
     if (cause instanceof Error && cause.stack) {
       this.stack = cause.stack;
@@ -762,14 +808,19 @@ export interface WorkerErrorContext {
 
 /** Production fetch error boundary shared by `index.ts` and the workerd
  * routing fixture:
- * - Only `TransientDurableObjectError` (thrown strictly at a DO call boundary)
- *   gets `503 unavailable`. Retry advice (`retryable: true`, `Retry-After: 1`)
- *   is emitted ONLY when `err.safeToRetry` is true (never for unknown-outcome
- *   writes). Exhausted safe-read retries and failed writes still record a
- *   grouped `warning` so prolonged outages remain visible.
- * - All other errors (R2, auth, billing, admin, D1, non-transient DO logic
- *   errors, generic `{ retryable: true }` throws) return `500 internal_error`
- *   and are captured as `severity: "error"`. */
+ * - `OverloadedDurableObjectError` (thrown strictly at a DO call boundary)
+ *   gets `503 overloaded` with `Retry-After: 5` and a grouped `warning`.
+ * - `TransientDurableObjectError` and `CloudflareInternalDurableObjectError`
+ *   (thrown strictly at a DO call boundary) get `503 unavailable`. Retry
+ *   advice (`retryable: true`, `Retry-After: 1`) is emitted ONLY when
+ *   `err.safeToRetry` is true on a non-WebSocket `GET`/`HEAD` request (never
+ *   for unknown-outcome writes, WebSocket upgrades, or `retryable: false`).
+ *   Exhausted safe-read retries, opaque Cloudflare DO internal errors, and
+ *   failed writes still record a grouped `warning` so prolonged outages remain
+ *   visible.
+ * - All other errors (R2, auth, billing, admin, D1, genuine DO logic errors,
+ *   generic `{ retryable: true }` throws) return `500 internal_error` and are
+ *   captured as `severity: "error"`. */
 export const withEdgeFetchErrorHandling = async (
   request: Request,
   env: Pick<Env, "ERRORS_DB">,
@@ -794,6 +845,31 @@ export const withEdgeFetchErrorHandling = async (
       return new Response(JSON.stringify({ error: "overloaded" }), {
         status: 503,
         headers: { "content-type": "application/json", "retry-after": "5" }
+      });
+    }
+    if (err instanceof CloudflareInternalDurableObjectError) {
+      console.warn("edge: Cloudflare internal Durable Object error", request.method, url.pathname, String(err));
+      const isWebSocketUpgrade = request.headers.get("upgrade")?.toLowerCase() === "websocket";
+      const clientSafeToRetry =
+        err.safeToRetry && (request.method === "GET" || request.method === "HEAD") && !isWebSocketUpgrade;
+      ctx.waitUntil(
+        captureWorkerError(env, err, {
+          handler: "fetch",
+          method: request.method,
+          path: url.pathname,
+          host: url.hostname,
+          severity: "warning"
+        })
+      );
+      if (clientSafeToRetry) {
+        return new Response(JSON.stringify({ error: "unavailable", retryable: true }), {
+          status: 503,
+          headers: { "content-type": "application/json", "retry-after": "1" }
+        });
+      }
+      return new Response(JSON.stringify({ error: "unavailable" }), {
+        status: 503,
+        headers: { "content-type": "application/json" }
       });
     }
     if (err instanceof TransientDurableObjectError) {
@@ -854,13 +930,23 @@ export const captureWorkerError = async (
   if (!env.ERRORS_DB) return;
   try {
     const root =
-      err instanceof TransientDurableObjectError || err instanceof OverloadedDurableObjectError
+      err instanceof TransientDurableObjectError ||
+      err instanceof OverloadedDurableObjectError ||
+      err instanceof CloudflareInternalDurableObjectError
         ? err.cause
         : err;
     const name = root instanceof Error && root.name ? root.name : "Error";
     const rawMsg = root instanceof Error ? root.message : String(root);
     const message = rawMsg ? `${name}: ${rawMsg}` : name;
     const stack = root instanceof Error ? (root.stack ?? null) : null;
+    const retryableFlag =
+      root && typeof root === "object" && typeof (root as { retryable?: unknown }).retryable === "boolean"
+        ? (root as { retryable: boolean }).retryable
+        : undefined;
+    const overloadedFlag =
+      root && typeof root === "object" && typeof (root as { overloaded?: unknown }).overloaded === "boolean"
+        ? (root as { overloaded: boolean }).overloaded
+        : undefined;
     const cleanPath = context.path ? context.path.split("?", 1)[0] : undefined;
     const location = cleanPath
       ? `${context.method ? `${context.method.toUpperCase()} ` : ""}${cleanPath}`
@@ -878,7 +964,9 @@ export const captureWorkerError = async (
           handler: context.handler,
           ...(context.method ? { method: context.method } : {}),
           ...(cleanPath ? { path: cleanPath } : {}),
-          ...(context.host ? { host: context.host } : {})
+          ...(context.host ? { host: context.host } : {}),
+          ...(retryableFlag !== undefined ? { retryable: retryableFlag } : {}),
+          ...(overloadedFlag !== undefined ? { overloaded: overloadedFlag } : {})
         }
       },
       { userId: null, userEmail: null, orgId: null, runnerDeviceId: null },

@@ -64,12 +64,17 @@ it("drains 300 queued wakes through a bounded acknowledgment window", async () =
     await state.storage.setAlarm(Date.now()+5000);
   });
   await runDurableObjectAlarm(room);
-  await expect.poll(() => seen.size, {timeout:5000}).toBe(300);
-  await expect.poll(() => runInDurableObject(room, (_i, state) => pendingNudges(state.storage.sql).length)).toBe(0);
+  await expect.poll(() => seen.size, { timeout: 25000 }).toBe(300);
+  await expect
+    .poll(() => runInDurableObject(room, (_i, state) => pendingNudges(state.storage.sql).length), { timeout: 25000 })
+    .toBe(0);
+  await expect
+    .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()), { timeout: 25000 })
+    .toBeNull();
   ws.close();
 });
 
-it("keeps legacy hosts usable without acknowledgment support", async () => {
+it("keeps legacy hosts usable without acknowledgment support and avoids spurious alarms", async () => {
   const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
   const response = await room.fetch("https://test/ws?role=host", { headers: { "x-zeron-auth-user": "owner", upgrade: "websocket" } });
   const ws = response.webSocket!; ws.accept(); ws.binaryType = "arraybuffer";
@@ -82,7 +87,96 @@ it("keeps legacy hosts usable without acknowledgment support", async () => {
   await expect.poll(() => messages).toEqual(["legacy"]);
   await runInDurableObject(room, async (_i, state) => {
     expect(pendingNudges(state.storage.sql)).toEqual([]);
-    await state.storage.deleteAlarm();
+    expect(await state.storage.getAlarm()).toBeNull();
   });
+  ws.close();
+});
+
+it("coalesces nudge setAlarm calls across bursts, avoids duplicate redeliveries, and cancels alarms once drained", async () => {
+  const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+  const response = await room.fetch("https://test/ws?role=host&nudgeAck=1", {
+    headers: { "x-zeron-auth-user": "owner", upgrade: "websocket" }
+  });
+  const ws = response.webSocket!;
+  ws.accept();
+  ws.binaryType = "arraybuffer";
+  const receipts: Array<{ chatId: string; token: string }> = [];
+  ws.addEventListener("message", (e) => {
+    const frame = decodeDeviceFrame(new Uint8Array(e.data as ArrayBuffer));
+    receipts.push(JSON.parse(new TextDecoder().decode(frame.payload)));
+  });
+
+  // Connect with empty queue should not schedule an alarm.
+  await runInDurableObject(room, async (_i, state) => {
+    expect(await state.storage.getAlarm()).toBeNull();
+  });
+
+  // Burst of 10 nudges should set only one alarm timestamp and keep it stable across the burst.
+  for (let i = 0; i < 10; i++) {
+    const res = await room.fetch("https://test/nudge", {
+      method: "POST",
+      headers: { "x-zeron-auth-user": "owner" },
+      body: JSON.stringify({ chatId: `burst-${i}` })
+    });
+    expect(res.status).toBe(200);
+    await res.arrayBuffer();
+  }
+  await expect.poll(() => receipts.length).toBe(10);
+  const firstAlarm = await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm());
+  expect(firstAlarm).not.toBeNull();
+
+  // Acking 9 of 10 nudges should NOT rewrite the alarm timestamp or re-deliver inflight frames.
+  for (const r of receipts.slice(0, 9)) {
+    ws.send(encodeDeviceFrame({ s: r.chatId, k: "nudgeAck" }, new TextEncoder().encode(JSON.stringify(r))));
+  }
+  await expect
+    .poll(() => runInDurableObject(room, (_i, state) => pendingNudges(state.storage.sql).length))
+    .toBe(1);
+  const midAlarm = await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm());
+  expect(midAlarm).toBe(firstAlarm);
+  expect(receipts.length).toBe(10);
+
+  // Acking the final nudge deletes the alarm so the room stays idle with zero wakeups.
+  const last = receipts[9]!;
+  ws.send(encodeDeviceFrame({ s: last.chatId, k: "nudgeAck" }, new TextEncoder().encode(JSON.stringify(last))));
+  await expect
+    .poll(() => runInDurableObject(room, (_i, state) => pendingNudges(state.storage.sql).length))
+    .toBe(0);
+  await expect
+    .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()))
+    .toBeNull();
+  expect(receipts.length).toBe(10);
+  ws.close();
+});
+
+it("drains active nudge alarm ops and clears alarms on purge", async () => {
+  const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+  const response = await room.fetch("https://test/ws?role=host&nudgeAck=1", {
+    headers: { "x-zeron-auth-user": "owner", upgrade: "websocket" }
+  });
+  const ws = response.webSocket!;
+  ws.accept();
+  const nudgeRes = await room.fetch("https://test/nudge", {
+    method: "POST",
+    headers: { "x-zeron-auth-user": "owner" },
+    body: JSON.stringify({ chatId: "chat-purge" })
+  });
+  expect(nudgeRes.status).toBe(200);
+  await nudgeRes.arrayBuffer();
+
+  const purgeRes = await room.fetch("https://test/purge", {
+    method: "POST",
+    headers: { "x-zeron-auth-user": "owner" }
+  });
+  expect(purgeRes.status).toBe(200);
+  await purgeRes.arrayBuffer();
+
+  await runInDurableObject(room, async (_i, state) => {
+    expect(await state.storage.getAlarm()).toBeNull();
+  });
+  const afterPurge = await room.fetch("https://test/status", {
+    headers: { "x-zeron-auth-user": "owner" }
+  });
+  expect(afterPurge.status).toBe(410);
   ws.close();
 });

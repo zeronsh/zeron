@@ -1039,11 +1039,15 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       expect(await res.json()).toEqual({ rowCount: 0 });
     }
 
-    // 14. Plain Cloudflare "internal error; reference = <id>" is NOT retried as transient, returns 500,
-    //     and collapses across distinct chat UUIDs + reference ids into ONE grouped error issue.
+    // 14. Cloudflare opaque DO "internal error; reference = <id>" on GET /chat2/:id/rows
+    //     is NOT retried (mutating read), returns 503 unavailable without Retry-After,
+    //     and collapses across root + subagent chat IDs and base36 reference ids into ONE grouped warning.
     for (const [chatId, ref] of [
       ["4d5f03a9-e6db-411e-93d0-0e631c6f2810", "kkq31m69kpt8cqtu254t4qv7"],
-      ["6820c08d-6362-4f45-8c0b-cd8624801a8f", "3h2amft9tofnags37mm7lnkg"]
+      [
+        "c0efd061-f914-4c73-a10d-fcdda477f1d5--sub--toolu_01WqKXj6NKLMR5twWDMqBbEH",
+        "lur0uquc26t47jp96fnqec4j"
+      ]
     ] as const) {
       const { ctx, flush } = makeCtx();
       let fetchCalls = 0;
@@ -1067,8 +1071,41 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       );
       await flush();
       expect(fetchCalls).toBe(1);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBeNull();
+      expect(await res.json()).toEqual({ error: "unavailable" });
+    }
+
+    // 14b. Genuine Zeron application Error inside a DO (not Cloudflare's opaque reference format)
+    //      is NOT retried, returns 500 internal_error, and is captured as severity=error.
+    {
+      const { ctx, flush } = makeCtx();
+      let fetchCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        CHAT_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              fetchCalls += 1;
+              throw new Error("unexpected chat room bug");
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/chat2/4d5f03a9-e6db-411e-93d0-0e631c6f2810/stats", {
+          headers: devAuthHeader
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(fetchCalls).toBe(1);
       expect(res.status).toBe(500);
       expect(res.headers.get("retry-after")).toBeNull();
+      expect(await res.json()).toEqual({ error: "internal_error" });
     }
 
     // 15. PUT /auth/me/images: if R2 put fails AND the compensating dropImage rollback
@@ -1313,10 +1350,14 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     );
     expect(chatRowsReset?.severity).toBe("warning");
     expect(chatRowsReset?.eventCount).toBe(2);
-    // Plain Cloudflare internal error on GET /chat2/:id/rows grouped across chat UUIDs + reference ids into ONE error (eventCount 2):
+    // Cloudflare opaque DO internal error on GET /chat2/:id/rows grouped across root + subagent IDs + refs into ONE warning (eventCount 2):
     const chatRowsInternal = byFp.get("worker_error|edge|GET /chat2/:id/rows|Error: internal error; reference = <ref>");
-    expect(chatRowsInternal?.severity).toBe("error");
+    expect(chatRowsInternal?.severity).toBe("warning");
     expect(chatRowsInternal?.eventCount).toBe(2);
+    // Genuine Zeron DO application bug on GET /chat2/:id/stats stays severity=error (eventCount 1):
+    const chatStatsBug = byFp.get("worker_error|edge|GET /chat2/:id/stats|Error: unexpected chat room bug");
+    expect(chatStatsBug?.severity).toBe("error");
+    expect(chatStatsBug?.eventCount).toBe(1);
     // PUT /auth/me/images preserves primary R2 upload failure as error and records rollback DO disconnect separately as warning:
     const imagePutErr = byFp.get("worker_error|edge|PUT /auth/me/images|Error: R2 image upload failed");
     expect(imagePutErr?.severity).toBe("error");
@@ -1336,7 +1377,7 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     const registryBeatWarn = byFp.get("worker_error|edge|GET /registry/:orgId/rows|Error: Network connection lost.");
     expect(registryBeatWarn?.severity).toBe("warning");
     expect(registryBeatWarn?.eventCount).toBe(1);
-    expect(list.total).toBe(18);
+    expect(list.total).toBe(19);
   });
 
   it("reconciles stranded image quota on repeated DELETE after R2 deletion disconnects before dropImage", async () => {
@@ -1730,5 +1771,246 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(statusOverload?.severity).toBe("warning");
     expect(statusOverload?.eventCount).toBe(1);
     expect(list.total).toBe(2);
+  });
+
+  it("handles account-level DO overload and Cloudflare internal DO errors across device WS, safe reads, cloud, vault, and runner gate", async () => {
+    const makeCtx = () => {
+      const pending: Promise<unknown>[] = [];
+      const ctx = {
+        waitUntil: (p: Promise<unknown>) => {
+          pending.push(p);
+        },
+        passThroughOnException: () => {}
+      } as unknown as ExecutionContext;
+      return { ctx, flush: () => Promise.all(pending) };
+    };
+    const devAuthHeader = { authorization: "Bearer user_1@org_1" };
+
+    // 1. Account-level DO overload on GET /device/:id/ws (even without `.overloaded = true`):
+    //    NOT retried, returns 503 with Retry-After: 5, grouped as warning.
+    {
+      const { ctx, flush } = makeCtx();
+      let wsCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        DEVICE_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              wsCalls += 1;
+              throw new Error(
+                "Your account is generating too much load on Durable Objects. Please back off and try again later."
+              );
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/device/f5526b98-97a7-48d0-9324-d85df66aa381/ws?role=host", {
+          headers: { ...devAuthHeader, upgrade: "websocket" }
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(wsCalls).toBe(1);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBe("5");
+      expect(await res.json()).toEqual({ error: "overloaded" });
+    }
+
+    // 2. Cloudflare internal error on GET /device/:id/ws:
+    //    NOT retried (WebSocket upgrade), returns 503 without Retry-After, grouped as warning.
+    for (const [deviceId, ref] of [
+      ["c1bbb02f-3730-4c4a-86c6-76a6d82b46c1", "fsm4902qo7ine53f5pq3kg4t"],
+      ["1b86b9aa-e6ae-492b-b0b1-ecad7360e6fe", "9lj9ub26pnc0viqh7a8vda8c"]
+    ] as const) {
+      const { ctx, flush } = makeCtx();
+      let wsCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        DEVICE_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              wsCalls += 1;
+              throw new Error(`internal error; reference = ${ref}`);
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request(`https://edge.zeron.sh/device/${deviceId}/ws?role=host`, {
+          headers: { ...devAuthHeader, upgrade: "websocket" }
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(wsCalls).toBe(1);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBeNull();
+      expect(await res.json()).toEqual({ error: "unavailable" });
+    }
+
+    // 3. Safe idempotent GET /device/:id/status recovers on fresh-stub retry after CF internal error (no issue recorded).
+    {
+      const { ctx, flush } = makeCtx();
+      let statusCalls = 0;
+      let statusStubs = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        DEVICE_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => {
+            statusStubs += 1;
+            return {
+              fetch: async () => {
+                statusCalls += 1;
+                if (statusCalls === 1) throw new Error("internal error; reference = jr68rgm1l138qfu7mj0m745q");
+                return new Response(JSON.stringify({ hostConnected: true, hostSockets: 1 }), {
+                  headers: { "content-type": "application/json" }
+                });
+              }
+            };
+          }
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/device/534b3804-6ba1-4696-8421-5259f6b8b215/status", {
+          headers: devAuthHeader
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(statusCalls).toBe(2);
+      expect(statusStubs).toBe(2);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ hostConnected: true, hostSockets: 1 });
+    }
+
+    // 4. Exhausted safe-read CF internal error on GET /chat2/:id/stats returns 503 retryable + Retry-After: 1 + warning.
+    {
+      const { ctx, flush } = makeCtx();
+      let statsCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        CHAT_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              statsCalls += 1;
+              throw new Error("internal error; reference = lur0uquc26t47jp96fnqec4j");
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/chat2/4d5f03a9-e6db-411e-93d0-0e631c6f2810/stats", {
+          headers: devAuthHeader
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(statsCalls).toBe(2);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBe("1");
+      expect(await res.json()).toEqual({ error: "unavailable", retryable: true });
+    }
+
+    // 5. GET /cloud/:orgId/plan-usage overload returns 503 with Retry-After: 5 and grouped warning (not 500).
+    {
+      const { ctx, flush } = makeCtx();
+      let usageCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        CLOUD_ACCOUNTS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            reportedUsage: async () => {
+              usageCalls += 1;
+              throw new Error(
+                "Your account is generating too much load on Durable Objects. Please back off and try again later."
+              );
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/cloud/org_1/plan-usage", { headers: devAuthHeader }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(usageCalls).toBe(1);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBe("5");
+      expect(await res.json()).toEqual({ error: "overloaded" });
+    }
+
+    // 6. Runner admission gate hitting RegistryRoom overload returns 503 with Retry-After: 5.
+    {
+      const { ctx, flush } = makeCtx();
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        REGISTRY_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              throw new Error("Durable Object is overloaded. Requests queued for too long.");
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/device/other-device/ws?role=client", {
+          headers: { authorization: "Bearer runner:user_1@org_1:cloud-1", upgrade: "websocket" }
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBe("5");
+      expect(await res.json()).toMatchObject({ error: "overloaded" });
+    }
+
+    const listRes = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=all", {
+      headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
+    });
+    const list = (await listRes.json()) as {
+      total: number;
+      issues: { eventCount: number; severity: string; fingerprint: string }[];
+    };
+    const byFp = new Map(list.issues.map((i) => [i.fingerprint, i]));
+    expect(
+      byFp.get(
+        "worker_error|edge|GET /device/:id/ws|Error: Your account is generating too much load on Durable Objects. Please back off and try again later."
+      )
+    ).toMatchObject({ severity: "warning", eventCount: 1 });
+    expect(byFp.get("worker_error|edge|GET /device/:id/ws|Error: internal error; reference = <ref>")).toMatchObject({
+      severity: "warning",
+      eventCount: 2
+    });
+    expect(byFp.get("worker_error|edge|GET /chat2/:id/stats|Error: internal error; reference = <ref>")).toMatchObject({
+      severity: "warning",
+      eventCount: 1
+    });
+    expect(
+      byFp.get(
+        "worker_error|edge|GET /cloud/:orgId/plan-usage|Error: Your account is generating too much load on Durable Objects. Please back off and try again later."
+      )
+    ).toMatchObject({ severity: "warning", eventCount: 1 });
+    // Recovered GET /device/:id/status recorded zero issues:
+    expect(byFp.has("worker_error|edge|GET /device/:id/status|Error: internal error; reference = <ref>")).toBe(false);
+    expect(list.total).toBe(4);
   });
 });

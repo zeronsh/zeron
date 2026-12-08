@@ -3,21 +3,26 @@ export const NUDGE_CAP = 4096;
 export type PendingNudge = { chat_id: string; token: string };
 
 export function ensureNudges(sql: SqlStorage): void {
-  sql.exec("CREATE TABLE IF NOT EXISTS pending_nudges (chat_id TEXT PRIMARY KEY, queued_at INTEGER NOT NULL)");
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS pending_nudges (chat_id TEXT PRIMARY KEY, queued_at INTEGER NOT NULL, token TEXT NOT NULL DEFAULT '')"
+  );
   const columns = [...sql.exec("PRAGMA table_info(pending_nudges)")];
   if (!columns.some((c) => c.name === "token")) {
     sql.exec("ALTER TABLE pending_nudges ADD COLUMN token TEXT NOT NULL DEFAULT ''");
+    sql.exec("UPDATE pending_nudges SET token=lower(hex(randomblob(16))) WHERE token=''");
   }
-  sql.exec("UPDATE pending_nudges SET token=lower(hex(randomblob(16))) WHERE token=''");
+  sql.exec("CREATE INDEX IF NOT EXISTS pending_nudges_order ON pending_nudges (queued_at, chat_id)");
   sql.exec("CREATE TABLE IF NOT EXISTS nudge_reconcile (id INTEGER PRIMARY KEY CHECK(id=1), token TEXT NOT NULL)");
 }
 
 export function enqueueNudge(sql: SqlStorage, chatId: string): boolean {
   const exists = [...sql.exec("SELECT 1 FROM pending_nudges WHERE chat_id=?", chatId)].length > 0;
-  const count = [...sql.exec("SELECT count(*) AS n FROM pending_nudges")][0].n as number;
-  if (!exists && count >= NUDGE_CAP) {
-    sql.exec("INSERT INTO nudge_reconcile VALUES (1,?) ON CONFLICT(id) DO UPDATE SET token=excluded.token", crypto.randomUUID());
-    return false;
+  if (!exists) {
+    const count = [...sql.exec("SELECT count(*) AS n FROM pending_nudges")][0].n as number;
+    if (count >= NUDGE_CAP) {
+      sql.exec("INSERT INTO nudge_reconcile VALUES (1,?) ON CONFLICT(id) DO UPDATE SET token=excluded.token", crypto.randomUUID());
+      return false;
+    }
   }
   sql.exec("INSERT INTO pending_nudges(chat_id,queued_at,token) VALUES (?,?,?) ON CONFLICT(chat_id) DO UPDATE SET queued_at=excluded.queued_at,token=excluded.token",
     chatId, Date.now(), crypto.randomUUID());

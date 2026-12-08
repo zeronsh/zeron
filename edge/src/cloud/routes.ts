@@ -1,5 +1,7 @@
 import type { Verified } from "../auth";
 import type { Env } from "../env";
+import { isOverloadedDurableObjectError } from "../errors";
+import { callDurableObjectRpc } from "../forward";
 import { json, jsonError, readJsonBody } from "../http";
 import { isRunnerReach } from "../registry-runner";
 import type { CloudResult, RepoInput } from "./cloud-account";
@@ -97,6 +99,19 @@ const rpc = async <T>(run: () => Promise<CloudResult<T>>): Promise<Response> => 
   try {
     return reply(await run());
   } catch (e) {
+    if (isOverloadedDurableObjectError(e)) {
+      console.warn("cloud rpc overloaded", String(e));
+      return new Response(
+        JSON.stringify({
+          error: "overloaded",
+          message: "Cloud is temporarily overloaded; back off and try again."
+        }),
+        {
+          status: 503,
+          headers: { "content-type": "application/json", "retry-after": "5" }
+        }
+      );
+    }
     console.error("cloud rpc failed", String(e));
     return jsonError(503, "unavailable", "Cloud is temporarily unavailable; try again.");
   }
@@ -133,6 +148,13 @@ export const handleBillingPublicRoute = async (
     const result = await accountStub(env.CLOUD_ACCOUNTS, event.account.orgId, event.account.userId).applyBillingEvent(event);
     return json({ received: true, applied: result.applied });
   } catch (e) {
+    if (isOverloadedDurableObjectError(e)) {
+      console.warn("billing: webhook overloaded", event.eventId, String(e));
+      return new Response(JSON.stringify({ error: "overloaded", message: "Try again." }), {
+        status: 503,
+        headers: { "content-type": "application/json", "retry-after": "5" }
+      });
+    }
     console.error("billing: applying a webhook failed", event.eventId, String(e));
     return jsonError(503, "unavailable", "Try again.");
   }
@@ -375,7 +397,12 @@ export const handleCloudRoute = async (
   }
   if (rest.length === 1 && rest[0] === "plan-usage" && request.method === "GET") {
     if (!ns) return json({ usage: {} });
-    return json({ usage: await accountStub(ns, orgId, auth.userId).reportedUsage(caller) });
+    const usage = await callDurableObjectRpc(
+      () => accountStub(ns, orgId, auth.userId),
+      (s) => s.reportedUsage(caller),
+      { safeToRetry: true }
+    );
+    return json({ usage });
   }
   if (rest.length === 1 && rest[0] === "models" && request.method === "POST") {
     if (!ns) return unavailable();

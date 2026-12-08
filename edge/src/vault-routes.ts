@@ -18,6 +18,8 @@ import {
 } from "../vault/src/api";
 import type { Verified } from "./auth";
 import type { Env } from "./env";
+import { isOverloadedDurableObjectError } from "./errors";
+import { callDurableObjectRpc } from "./forward";
 import { json, readJsonBody } from "./http";
 import { cloudAccountName } from "./cloud/policy";
 
@@ -141,6 +143,19 @@ export const handleVaultRoute = async (
     try {
       return vaultResponse(forClient(await run(), understood));
     } catch (e) {
+      if (isOverloadedDurableObjectError(e)) {
+        console.warn("vault rpc overloaded", String(e));
+        return new Response(
+          JSON.stringify({
+            error: "overloaded",
+            message: "The credential vault is temporarily overloaded; back off and try again."
+          }),
+          {
+            status: 503,
+            headers: { "content-type": "application/json", "retry-after": "5" }
+          }
+        );
+      }
       console.error("vault rpc failed", String(e));
       return json({ error: "unavailable", message: "The credential vault is unavailable." }, 503);
     }
@@ -253,16 +268,22 @@ export const handleVaultRoute = async (
     }
     let inheritFrom: string | undefined;
     if (auth.kind === "runner" && provider === "github") {
-      const cloud =
-        env.CLOUD_ACCOUNTS && auth.orgId
-          ? env.CLOUD_ACCOUNTS.get(env.CLOUD_ACCOUNTS.idFromName(cloudAccountName(auth.orgId, auth.userId)))
+      const cloudAccounts = env.CLOUD_ACCOUNTS;
+      const cloudOrgId = auth.orgId;
+      const owner = { orgId: cloudOrgId ?? "", userId: auth.userId };
+      const getCloudStub = () =>
+        cloudAccounts!.get(cloudAccounts!.idFromName(cloudAccountName(cloudOrgId!, auth.userId)));
+      const own =
+        cloudAccounts && cloudOrgId
+          ? await callDurableObjectRpc(getCloudStub, (s) => s.repoOfDevice(owner, deviceId), { safeToRetry: true })
           : undefined;
-      const owner = { orgId: auth.orgId ?? "", userId: auth.userId };
-      const own = cloud ? await cloud.repoOfDevice(owner, deviceId) : undefined;
       if (!own || typeof repo !== "string" || repo.toLowerCase() !== own.toLowerCase()) {
         return json({ error: "forbidden", message: "A Cloud machine may only get GitHub access to its own chat's repository." }, 403);
       }
-      inheritFrom = await cloud?.parentDeviceOf(owner, deviceId);
+      inheritFrom =
+        cloudAccounts && cloudOrgId
+          ? await callDurableObjectRpc(getCloudStub, (s) => s.parentDeviceOf(owner, deviceId), { safeToRetry: true })
+          : undefined;
     }
     const req: GrantRequest = {
       ...(b.supportsClaudeBaseUrl === true ? { supportsClaudeBaseUrl: true } : {}),

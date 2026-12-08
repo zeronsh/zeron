@@ -1,5 +1,6 @@
 import type { Verified } from "./auth";
 import { AUTH_USER_HEADER, type Env } from "./env";
+import { isOverloadedDurableObjectError } from "./errors";
 import { json } from "./http";
 
 const OWN_TTL_MS = 5 * 60_000;
@@ -37,6 +38,20 @@ const admit = async (
     answer = (await reply.json()) as typeof answer;
   } catch (e) {
     console.warn("runner gate: registry unavailable", String(e));
+    if (isOverloadedDurableObjectError(e)) {
+      return {
+        refused: new Response(
+          JSON.stringify({
+            error: "overloaded",
+            message: "Couldn't check what this Cloud chat reaches; back off and retry."
+          }),
+          {
+            status: 503,
+            headers: { "content-type": "application/json", "retry-after": "5" }
+          }
+        )
+      };
+    }
     return {
       refused: json(
         {
