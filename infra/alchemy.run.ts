@@ -5,7 +5,7 @@ import * as Rivet from "@alchemy.run/rivet";
 import * as Alchemy from "alchemy";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { Demo } from "./src/demo.ts";
+import { Actors } from "./src/actors.ts";
 
 export default Alchemy.Stack(
   "Zeron",
@@ -19,7 +19,7 @@ export default Alchemy.Stack(
     state: Alchemy.localState(),
   },
   Effect.gen(function* () {
-    const demo = yield* Demo;
-    return { demo: demo.url };
+    const actors = yield* Actors;
+    return { actors: actors.endpoint };
   }),
 );
