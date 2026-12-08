@@ -344,7 +344,9 @@ local ScrollStep = ui.component(function(props: ScrollStepProps): Node
 		id = "scroll_step",
 		on_mount = mounted("scroll"),
 		on_resize = function(size: { w: number, h: number })
-			room:set(size.h)
+			if math.abs(room:peek() - size.h) >= 0.5 then
+				room:set(size.h)
+			end
 			at_top()
 		end,
 		w_full = true,
@@ -365,7 +367,9 @@ local ScrollStep = ui.component(function(props: ScrollStepProps): Node
 				w_full = true,
 				items = "center",
 				on_resize = function(size: { w: number, h: number })
-					tall:set(size.h)
+					if math.abs(tall:peek() - size.h) >= 0.5 then
+						tall:set(size.h)
+					end
 				end,
 				ui.div { on_mount = mounted("out"), absolute = true, top = 0, left = 0, w = 1, h = TITLE_OUT, aria_hidden = true },
 				ui.div { on_mount = mounted("in"), absolute = true, top = SMALL_FROM, left = 0, w = 1, h = SMALL_IN, aria_hidden = true },
@@ -442,7 +446,7 @@ function M.Forward(props: Forward): Node
 				aria_hidden = true,
 				FadeText {
 					function(): string
-						return choices()[i] or ""
+						return control.text(choices()[i]) or ""
 					end,
 					text_size = "$font.size.md",
 					line_height = "$font.line.md",
@@ -461,7 +465,7 @@ function M.Forward(props: Forward): Node
 		})
 		return Button {
 			label = function()
-				return choices()[choice()] or ""
+				return control.text(choices()[choice()]) or ""
 			end,
 			tone = "secondary",
 			shape = "pill",

@@ -412,7 +412,24 @@ return ui.component(function(props: Props): Node
 				local k = key_of(item)
 				if not seen[k] then
 					seen[k] = true
-					table.insert(out, item)
+					if control.is_message(item.label) or control.is_message(item.description) or control.is_message(item.hint) or control.is_message(item.tag) then
+						local copy = table.clone(item) :: any
+						if control.is_message(copy.label) then
+							copy.label = control.text(copy.label) or ""
+						end
+						if control.is_message(copy.description) then
+							copy.description = control.text(copy.description)
+						end
+						if control.is_message(copy.hint) then
+							copy.hint = control.text(copy.hint)
+						end
+						if control.is_message(copy.tag) then
+							copy.tag = control.text(copy.tag)
+						end
+						table.insert(out, copy)
+					else
+						table.insert(out, item)
+					end
 				end
 			end
 		end
@@ -1272,6 +1289,7 @@ return ui.component(function(props: Props): Node
 									local s = said()
 									return string.upper(control.text(if s then s.title else nil) or "")
 								end,
+								literal = true,
 								font = "$font.mono",
 								text_size = "$font.size.xs",
 								letter_spacing = 1,

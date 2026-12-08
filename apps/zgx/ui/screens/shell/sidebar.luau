@@ -650,7 +650,7 @@ local function foot_notes(): Node
 		ui.div {
 			w_full = true,
 			on_resize = function(size)
-				if notice_h:peek() ~= size.h then
+				if math.abs(notice_h:peek() - size.h) >= 0.5 then
 					notice_h:set(size.h)
 				end
 			end,

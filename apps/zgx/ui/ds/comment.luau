@@ -115,6 +115,7 @@ M.CommentCard = ui.component(function(props: Comment & { on_edit: (() -> ())?, o
 			},
 			props.content or SelectionMenu { w_full = true, ui.text {
 				props.body,
+				literal = true,
 				wrap = true,
 				text_size = "$font.size.md",
 				line_height = 20,

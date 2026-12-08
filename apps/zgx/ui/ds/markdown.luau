@@ -1786,6 +1786,8 @@ return function(props: Props): Node
 		local r = ui.ref()
 		local returning = false
 		local seen: boolean? = nil
+		local flips = 0
+		local flip_reset = false
 		local function judge(): boolean
 			if seen == nil then
 				return near:peek()
@@ -1794,6 +1796,19 @@ return function(props: Props): Node
 			local c = if find then find.current() else nil
 			local holds = c ~= nil and find ~= nil and c.key == w.key and (c.block - 1) // CHUNK + 1 == at
 			local shows = (live ~= nil and live() and last()) or holds or seen :: boolean
+			if near:peek() ~= shows then
+				flips += 1
+				if not flip_reset then
+					flip_reset = true
+					ui.after(0, function()
+						flips = 0
+						flip_reset = false
+					end)
+				end
+				if flips >= 6 then
+					shows = true
+				end
+			end
 			if NEAR.get(k) ~= shows then
 				NEAR.set(k, shows)
 			end

@@ -905,6 +905,8 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 		local r = ui.ref()
 		local returning = false
 		local seen: boolean? = nil
+		local flips = 0
+		local flip_reset = false
 		local function judge()
 			if seen == nil then
 				return
@@ -925,6 +927,19 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 				end
 			end
 			local shows = live or holds or seen :: boolean
+			if near:peek() ~= shows then
+				flips += 1
+				if not flip_reset then
+					flip_reset = true
+					ui.after(0, function()
+						flips = 0
+						flip_reset = false
+					end)
+				end
+				if flips >= 6 then
+					shows = true
+				end
+			end
 			if RUN_NEAR.get(k) ~= shows then
 				RUN_NEAR.set(k, shows)
 			end
@@ -1214,7 +1229,7 @@ local function Transcript(props: Props): Node
 	local sized = ui.state(`transcript_sized{kept}`, 0)
 	local function size_row(id: string, h: number)
 		local was = sizes[id]
-		if was == h then
+		if was ~= nil and math.abs(was - h) < 0.5 then
 			return
 		end
 		if was then
@@ -2123,7 +2138,10 @@ local function Transcript(props: Props): Node
 				on_resize = if mine
 					then function(size: { w: number, h: number })
 						if index:peek() >= count:peek() - 1 then
-							pin:set { id = m.id, h = size.h }
+							local prev = pin:peek()
+							if prev.id ~= m.id or math.abs(prev.h - size.h) >= 0.5 then
+								pin:set { id = m.id, h = size.h }
+							end
 						end
 					end
 					else nil,

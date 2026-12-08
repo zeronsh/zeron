@@ -61,7 +61,7 @@ function M.Dock(props: DockProps): Node
 					return prefs.conversation_width:get()
 				end,
 				on_resize = function(size: { w: number, h: number })
-					if math.abs(props.height:peek() - size.h) > 0.01 then
+					if math.abs(props.height:peek() - size.h) >= 0.5 then
 						props.height:set(size.h)
 					end
 				end,
