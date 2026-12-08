@@ -1629,4 +1629,106 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       expect(await res.json()).toEqual({ rows: [] });
     }
   });
+
+  it("returns 503 with Retry-After and grouped warning without retrying when a Durable Object is overloaded", async () => {
+    const makeCtx = () => {
+      const pending: Promise<unknown>[] = [];
+      const ctx = {
+        waitUntil: (p: Promise<unknown>) => {
+          pending.push(p);
+        },
+        passThroughOnException: () => {}
+      } as unknown as ExecutionContext;
+      return { ctx, flush: () => Promise.all(pending) };
+    };
+    const devAuthHeader = { authorization: "Bearer user_1@org_1" };
+
+    for (const chatId of [
+      "4d5f03a9-e6db-411e-93d0-0e631c6f2810",
+      "6820c08d-6362-4f45-8c0b-cd8624801a8f"
+    ]) {
+      const { ctx, flush } = makeCtx();
+      let fetchCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        CHAT_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              fetchCalls += 1;
+              throw Object.assign(new Error("Durable Object is overloaded. Requests queued for too long."), {
+                retryable: true,
+                overloaded: true
+              });
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request(`https://edge.zeron.sh/chat2/${chatId}/rows?device=phone&batchId=b1`, {
+          method: "POST",
+          headers: devAuthHeader,
+          body: new Uint8Array([1, 2, 3])
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(fetchCalls).toBe(1);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBe("5");
+      expect(await res.json()).toEqual({ error: "overloaded" });
+    }
+
+    {
+      const { ctx, flush } = makeCtx();
+      let statusCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        DEVICE_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              statusCalls += 1;
+              throw new Error("Durable Object is overloaded. Requests queued for too long.");
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/device/cloud-550e8400-e29b-41d4-a716-446655440000/status", {
+          headers: devAuthHeader
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(statusCalls).toBe(1);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBe("5");
+      expect(await res.json()).toEqual({ error: "overloaded" });
+    }
+
+    const listRes = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=all", {
+      headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
+    });
+    const list = (await listRes.json()) as {
+      total: number;
+      issues: { eventCount: number; severity: string; fingerprint: string }[];
+    };
+    const byFp = new Map(list.issues.map((i) => [i.fingerprint, i]));
+    const chatOverload = byFp.get(
+      "worker_error|edge|POST /chat2/:id/rows|Error: Durable Object is overloaded. Requests queued for too long."
+    );
+    expect(chatOverload?.severity).toBe("warning");
+    expect(chatOverload?.eventCount).toBe(2);
+    const statusOverload = byFp.get(
+      "worker_error|edge|GET /device/cloud-:id/status|Error: Durable Object is overloaded. Requests queued for too long."
+    );
+    expect(statusOverload?.severity).toBe("warning");
+    expect(statusOverload?.eventCount).toBe(1);
+    expect(list.total).toBe(2);
+  });
 });

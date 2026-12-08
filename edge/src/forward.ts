@@ -1,6 +1,11 @@
 import type { Verified } from "./auth";
 import { AUTH_USER_HEADER, CALLER_DEVICE_HEADER, ROOM_KIND_HEADER, RUNNER_ACCOUNT_HEADER, RUNNER_DEVICE_HEADER, RUNNER_EPOCH_HEADER } from "./env";
-import { isTransientDurableObjectError, TransientDurableObjectError } from "./errors";
+import {
+  isOverloadedDurableObjectError,
+  isTransientDurableObjectError,
+  OverloadedDurableObjectError,
+  TransientDurableObjectError
+} from "./errors";
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -26,6 +31,9 @@ export const callDurableObjectRpc = async <Stub, R>(
     try {
       return await call(getStub());
     } catch (err) {
+      if (isOverloadedDurableObjectError(err)) {
+        throw new OverloadedDurableObjectError(err);
+      }
       if (isTransientDurableObjectError(err)) {
         throw new TransientDurableObjectError(err, { safeToRetry: false, afterRetry: false });
       }
@@ -35,10 +43,16 @@ export const callDurableObjectRpc = async <Stub, R>(
   try {
     return await call(getStub());
   } catch (err) {
+    if (isOverloadedDurableObjectError(err)) {
+      throw new OverloadedDurableObjectError(err);
+    }
     if (!isTransientDurableObjectError(err)) throw err;
     try {
       return await call(getStub());
     } catch (retryErr) {
+      if (isOverloadedDurableObjectError(retryErr)) {
+        throw new OverloadedDurableObjectError(retryErr);
+      }
       if (isTransientDurableObjectError(retryErr)) {
         throw new TransientDurableObjectError(retryErr, { safeToRetry: true, afterRetry: true });
       }
@@ -70,6 +84,9 @@ export const fetchDurableObject = async (
     try {
       return await stub.fetch(makeRequest());
     } catch (err) {
+      if (isOverloadedDurableObjectError(err)) {
+        throw new OverloadedDurableObjectError(err);
+      }
       if (isTransientDurableObjectError(err)) {
         throw new TransientDurableObjectError(err, { safeToRetry: false, afterRetry: false });
       }
@@ -79,10 +96,16 @@ export const fetchDurableObject = async (
   try {
     return await stub.fetch(makeRequest());
   } catch (err) {
+    if (isOverloadedDurableObjectError(err)) {
+      throw new OverloadedDurableObjectError(err);
+    }
     if (!isTransientDurableObjectError(err)) throw err;
     try {
       return await ns.get(ns.idFromName(name)).fetch(makeRequest());
     } catch (retryErr) {
+      if (isOverloadedDurableObjectError(retryErr)) {
+        throw new OverloadedDurableObjectError(retryErr);
+      }
       if (isTransientDurableObjectError(retryErr)) {
         throw new TransientDurableObjectError(retryErr, { safeToRetry: true, afterRetry: true });
       }

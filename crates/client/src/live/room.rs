@@ -1316,14 +1316,41 @@ impl ChatHttp {
                 .await
                 .map_err(http_err)?;
             if !response.status().is_success() {
-                return Err(SyncError::Protocol(format!(
-                    "chat pull http {}",
-                    response.status()
-                )));
+                return Err(zeron_sync::http_status_error(
+                    "chat pull",
+                    response.status(),
+                    response.headers(),
+                ));
             }
             Ok(response.bytes().await.map_err(http_err)?.to_vec())
         })
     }
+}
+
+async fn push_row_http<F, Fut>(url: &str, bytes: Vec<u8>, get_token: F) -> Result<String, SyncError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<String, SyncError>>,
+{
+    let _permit = zeron_sync::budget::shared()
+        .http(zeron_sync::budget::Priority::Interactive)
+        .await?;
+    let token = get_token().await?;
+    let response = crate::auth::http()
+        .post(url)
+        .bearer_auth(token)
+        .body(bytes)
+        .send()
+        .await
+        .map_err(http_err)?;
+    if !response.status().is_success() {
+        return Err(zeron_sync::http_status_error(
+            "chat push",
+            response.status(),
+            response.headers(),
+        ));
+    }
+    response.text().await.map_err(http_err)
 }
 
 impl ChatTransport for ChatHttp {
@@ -1348,26 +1375,9 @@ impl ChatTransport for ChatHttp {
             urls::chat_push(&self.edge, &self.chat_id, &batch_id, &self.device_id),
             urls::encode(&lock(&self.host))
         );
-        Box::pin(async move {
-            let _permit = zeron_sync::budget::shared()
-                .http(zeron_sync::budget::Priority::Interactive)
-                .await?;
-            let token = bearer.get().await?;
-            let response = crate::auth::http()
-                .post(url)
-                .bearer_auth(token)
-                .body(bytes)
-                .send()
-                .await
-                .map_err(http_err)?;
-            if !response.status().is_success() {
-                return Err(SyncError::Protocol(format!(
-                    "chat push http {}",
-                    response.status()
-                )));
-            }
-            response.text().await.map_err(http_err)
-        })
+        Box::pin(
+            async move { push_row_http(&url, bytes, || async move { bearer.get().await }).await },
+        )
     }
 }
 
@@ -3837,5 +3847,55 @@ mod tests {
         server.await.unwrap();
         assert_eq!(fetched, replacement);
         assert_eq!(seen_ranges.lock().unwrap().as_slice(), &[None, None]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_http_push_maps_overloaded_503_and_429_retry_after_to_throttled() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let replies = [
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\nretry-after: 5\r\ncontent-length: 22\r\nconnection: close\r\n\r\n{\"error\":\"overloaded\"}",
+                "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\nretry-after: 7\r\ncontent-length: 17\r\nconnection: close\r\n\r\n{\"error\":\"quota\"}",
+            ];
+            for reply in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let url = format!("http://{addr}/chat2/chat-overload/rows?batchId=b1&device=dev-1");
+        let err503 = push_row_http(&url, vec![1, 2, 3], || async {
+            Ok("test-token".to_owned())
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err503,
+            SyncError::Throttled {
+                retry_after: Some(d),
+                ..
+            } if d == Duration::from_secs(5)
+        ));
+
+        let err429 = push_row_http(&url, vec![4, 5, 6], || async {
+            Ok("test-token".to_owned())
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err429,
+            SyncError::Throttled {
+                retry_after: Some(d),
+                ..
+            } if d == Duration::from_secs(7)
+        ));
+
+        server.await.unwrap();
     }
 }
