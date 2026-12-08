@@ -774,7 +774,8 @@ local function row(
 					rounded = "$radius.sm",
 					bg = "#00000000",
 					color = "$text.secondary",
-					hover = { color = "$text.primary" },
+					hover = { bg = "#00000000", color = "$text.primary" },
+					active = { bg = "#00000000", color = "$text.primary" },
 					focus = control.ring,
 					selectable = false,
 					label = label,
@@ -787,7 +788,6 @@ local function row(
 						literal = true,
 						shrink = 0,
 						text_size = "$font.size.sm",
-						color = "$text.secondary",
 					},
 				},
 				ui.scroll_x {
