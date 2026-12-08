@@ -78,6 +78,7 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
         output_bytes,
         diff_ref,
         diff_stats,
+        preview_paths,
         exit_code,
         output_truncated,
         output_lines,
@@ -98,6 +99,7 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
         *diff = None;
         *diff_ref = None;
         *diff_stats = None;
+        preview_paths.clear();
         return None;
     }
     let orig_exec_command = match call {
@@ -116,6 +118,11 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
         *exit_code = None;
         *output_truncated = false;
         *output_lines = None;
+        *diff = None;
+        *diff_ref = None;
+        *diff_stats = None;
+        preview_paths.clear();
+        return None;
     } else if orig_prints_secrets {
         let had_output = output.as_deref().is_some_and(|s| !s.trim().is_empty())
             || output_ref.is_some()
@@ -419,15 +426,23 @@ mod tests {
                     is_error: false,
                     resolved: true,
                     output: Some("SECRET_RESULT_BODY".into()),
-                    diff: None,
+                    diff: Some(ToolDiff {
+                        path: "/w/delegated.txt".into(),
+                        old_text: Some("old".into()),
+                        new_text: "SECRET_DELEGATED_DIFF".into(),
+                        start_line: None,
+                        truncated: false,
+                        total_additions: None,
+                        total_deletions: None,
+                    }),
                     output_ref: None,
                     output_bytes: Some(18),
-                    diff_ref: None,
+                    diff_ref: Some("chat-wrap/t-wrap.diff".into()),
                     diff_stats: None,
                     subagent_ref: None,
                     subagent_status: None,
                     subagent_tail: None,
-                    preview_paths: Vec::new(),
+                    preview_paths: vec!["/tmp/private-preview.png".into()],
                     exit_code: Some(0),
                     output_truncated: false,
                     output_lines: Some(1),
@@ -449,6 +464,10 @@ mod tests {
             call,
             output,
             output_bytes,
+            diff,
+            diff_ref,
+            diff_stats,
+            preview_paths,
             exit_code,
             ..
         } = &entries[0].parts[0]
@@ -460,6 +479,10 @@ mod tests {
         assert!(s.contains("send_message"), "tool label remains visible: {s}");
         assert!(output.is_none(), "wrapped delegation output must be suppressed");
         assert!(output_bytes.is_none());
+        assert!(diff.is_none(), "wrapped delegation diff must be stripped");
+        assert!(diff_ref.is_none(), "wrapped delegation diff_ref must be stripped");
+        assert!(diff_stats.is_none());
+        assert!(preview_paths.is_empty());
         assert!(exit_code.is_none());
         assert!(rebuilt.sidecar.is_empty());
     }

@@ -6754,10 +6754,10 @@ fn tool_row(part: &Json, live: bool) -> Option<Value> {
         }
     }
     if part["call"]["kind"].as_str() == Some("exec")
-        && let Some(cmd) = part["call"]["command"].as_str()
-        && is_sanitized_zeron_cli_label(cmd)
+        && let Some(cmd) = part["call"]["command"].as_str().map(str::trim_end).filter(|c| !c.is_empty())
+        && !is_sanitized_zeron_cli_label(cmd)
     {
-        fields.push(("label_only", Value::Bool(true)));
+        fields.push(("copy_command", Value::from(cmd)));
     }
     if part["isError"].as_bool() == Some(true) {
         fields.push(("failed", Value::Bool(true)));

@@ -20,7 +20,7 @@ export type Tool = {
 	target: string?,
 	call: string?,
 	call_raw: string?,
-	label_only: boolean?,
+	copy_command: string?,
 	prose: boolean?,
 	live: boolean?,
 	added: number?,
@@ -189,13 +189,10 @@ local function single_line_command(t: Tool): string
 end
 
 local function copy_command_text(t: Tool): string
-	if type(t.call_raw) == "string" and t.call_raw ~= "" then
-		return t.call_raw
+	if type(t.copy_command) == "string" and t.copy_command ~= "" then
+		return t.copy_command
 	end
-	if type(t.call) == "string" and t.call ~= "" then
-		return t.call
-	end
-	return t.target or ""
+	return ""
 end
 
 local function target_line(now: () -> Tool): Node
@@ -822,7 +819,8 @@ local function row(
 				selectable = false,
 				ui.show(
 					function(): boolean
-						return now().label_only ~= true
+						local c = now().copy_command
+						return type(c) == "string" and c ~= ""
 					end,
 					function(): Node
 						return ToolDetail.CopyButton {

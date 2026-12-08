@@ -15,6 +15,7 @@ export type Tool = {
 	kind: string?,
 	target: string?,
 	call: string?,
+	call_raw: string?,
 	prose: boolean?,
 	output: string?,
 	exit_code: number?,
@@ -547,8 +548,16 @@ local function same_path(diff_path: string?, target: string?): boolean
 	return #diff_path > #target and string.sub(diff_path, -(#target + 1)) == "/" .. target
 end
 
+local function exec_call_text(t: Tool): string?
+	if t.kind == "exec" and not t.prose and type(t.call_raw) == "string" and t.call_raw ~= "" then
+		return t.call_raw
+	end
+	return t.call
+end
+
 local function call_needs_block(t: Tool, embedded: boolean): boolean
-	if type(t.call) ~= "string" or t.call == "" then
+	local call = exec_call_text(t)
+	if type(call) ~= "string" or call == "" then
 		return false
 	end
 	if not embedded then
@@ -556,11 +565,11 @@ local function call_needs_block(t: Tool, embedded: boolean): boolean
 	end
 	if t.kind == "exec" then
 		if t.prose then
-			return t.call ~= t.target or #t.call > 56
+			return call ~= t.target or #call > 56
 		end
-		return string.find(t.call, "\n", 1, true) ~= nil
+		return string.find(call, "\n", 1, true) ~= nil
 	end
-	return t.call ~= t.target or #t.call > 56
+	return call ~= t.target or #call > 56
 end
 
 local function call_header(now: () -> Tool, embedded: boolean): Node
@@ -615,7 +624,7 @@ local function call_header(now: () -> Tool, embedded: boolean): Node
 					fade_x = { 12, 24 },
 					fade_overflow = true,
 					ui.presence(function(): string
-						local c = now().call
+						local c = exec_call_text(now())
 						return if type(c) == "string" then c else ""
 					end, function(cmd: string): Node
 						return highlighted_node(cmd, if now().kind == "exec" then "shell" else nil, {
@@ -635,7 +644,7 @@ local function call_header(now: () -> Tool, embedded: boolean): Node
 			function(): Node
 				return CopyButton {
 					text = function(): string
-						local c = now().call
+						local c = exec_call_text(now())
 						return if type(c) == "string" then c else ""
 					end,
 					compact = true,
@@ -1139,26 +1148,38 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool, embedded: boolea
 	local function now(): Tool
 		return props.tool()
 	end
-	local shown = ui.computed(function(): any
+	local diff_shown = ui.computed(function(): any
 		local t = now()
-		local wk = whole_key(t)
-		local whole_blob = if wk then WHOLE_OUTPUTS:get()[wk] else nil
 		local blobs = BLOBS:get()
-		local r = shown_ref(t, blobs)
-		if r and r == t.diff_ref then
-			return { key = `blob:{r}`, value = blobs[r].value }
-		end
-		if whole_blob and whole_blob.state == "ready" then
-			return { key = "output" }
-		end
-		if r then
-			return { key = `blob:{r}`, value = blobs[r].value }
+		local dr = t.diff_ref
+		if dr then
+			local db = blobs[dr]
+			if db and db.state == "ready" then
+				return { key = `blob:{dr}`, value = db.value }
+			end
 		end
 		if type(t.diff) == "table" then
 			return { key = "diff", value = t.diff }
 		end
 		if type(t.stats) == "table" and #t.stats > 0 then
 			return { key = "stats", value = t.stats }
+		end
+		return { key = "none" }
+	end)
+	local output_shown = ui.computed(function(): any
+		local t = now()
+		local wk = whole_key(t)
+		local whole_blob = if wk then WHOLE_OUTPUTS:get()[wk] else nil
+		if whole_blob and whole_blob.state == "ready" then
+			return { key = "output" }
+		end
+		local blobs = BLOBS:get()
+		local or_ref = t.output_ref
+		if or_ref then
+			local ob = blobs[or_ref]
+			if ob and ob.state == "ready" then
+				return { key = `blob:{or_ref}`, value = ob.value }
+			end
 		end
 		if has_output(t) then
 			return { key = "output" }
@@ -1176,53 +1197,65 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool, embedded: boolea
 			request_whole(t.chat, t.id, t.execution_key)
 		end
 	end)
-	local function affordance(): (string?, string?)
+	local function ref_affordance(r: string?, what: string, bytes: number?): (string?, string?)
+		if not r then
+			return nil, nil
+		end
 		local t = now()
-		local wk = whole_key(t)
-		local whole_ready = false
-		if wk then
-			local wb = WHOLE_OUTPUTS:get()[wk]
-			whole_ready = wb ~= nil and wb.state == "ready"
+		if what == "output" then
+			local wk = whole_key(t)
+			if wk then
+				local wb = WHOLE_OUTPUTS:get()[wk]
+				if wb and wb.state == "ready" then
+					return nil, nil
+				end
+			end
 		end
 		local blobs = BLOBS:get()
-		local showing = shown_ref(t, blobs)
-		for _, c in { { r = t.diff_ref, what = "diff", bytes = nil }, { r = t.output_ref, what = "output", bytes = t.output_bytes } } do
-			local r = c.r
-			if not r then
-				continue
-			end
-			if c.what == "output" and whole_ready then
-				continue
-			end
-			local b = blobs[r]
-			if not b and c.what == "output" and fetches_output(t) then
-				continue
-			end
-			if b and b.state == "ready" then
-				if showing == r then
-					continue
-				end
-				return r, locale.s("ds.tool_detail.show_full", { what = c.what })
-			elseif b and b.state == "loading" then
-				return r, locale.s("ds.tool_detail.loading_full", { what = c.what })
-			elseif b and b.state == "failed" then
-				return r, locale.s("ds.tool_detail.failed_full", { what = c.what })
-			end
-			return r,
-				if c.bytes
-					then locale.s("ds.tool_detail.show_full_size", { what = c.what, size = kb(c.bytes) })
-					else locale.s("ds.tool_detail.show_full", { what = c.what })
+		local b = blobs[r]
+		if not b and what == "output" and fetches_output(t) then
+			return nil, nil
 		end
-		return nil, nil
+		if b and b.state == "ready" then
+			return nil, nil
+		elseif b and b.state == "loading" then
+			return r, locale.s("ds.tool_detail.loading_full", { what = what })
+		elseif b and b.state == "failed" then
+			return r, locale.s("ds.tool_detail.failed_full", { what = what })
+		end
+		return r,
+			if bytes
+				then locale.s("ds.tool_detail.show_full_size", { what = what, size = kb(bytes) })
+				else locale.s("ds.tool_detail.show_full", { what = what })
+	end
+	local function diff_affordance(): (string?, string?)
+		return ref_affordance(now().diff_ref, "diff", nil)
+	end
+	local function output_affordance(): (string?, string?)
+		local t = now()
+		return ref_affordance(t.output_ref, "output", t.output_bytes)
+	end
+	local function combined_affordance(): (string?, string?)
+		local dr, dl = diff_affordance()
+		if dr then
+			return dr, dl
+		end
+		return output_affordance()
 	end
 	local function has_call_block(): boolean
 		return call_needs_block(now(), embedded)
 	end
+	local function has_diff_section(): boolean
+		return diff_shown:get().key ~= "none"
+	end
+	local function has_output_section(): boolean
+		return output_shown:get().key ~= "none"
+	end
 	local function has_body(): boolean
-		if shown:get().key ~= "none" then
+		if has_diff_section() or has_output_section() then
 			return true
 		end
-		local r = affordance()
+		local r = combined_affordance()
 		return r ~= nil
 	end
 	local container_props: { [any]: any } = {
@@ -1239,13 +1272,46 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool, embedded: boolea
 			return has_call_block() and has_body()
 		end, divider),
 		ui.presence(function(): string
-			return shown:get().key
+			return diff_shown:get().key
 		end, function(key: string): Node
-			local s = shown:peek()
 			if key == "none" then
 				return ui.show(
 					function(): boolean
-						local r = affordance()
+						local r = diff_affordance()
+						return r ~= nil and not has_output_section()
+					end,
+					function(): Node
+						return ui.row {
+							w_full = true,
+							h = FOOTER_HEIGHT,
+							px = "$zeron.space.tight",
+							items = "center",
+							selectable = false,
+							affordance_button(diff_affordance),
+						}
+					end
+				)
+			end
+			local s = diff_shown:peek()
+			if key == "stats" then
+				return stats_view(s.value, diff_affordance)
+			end
+			local v = s.value
+			if type(v) ~= "table" then
+				return ui.div {}
+			end
+			return diff_view(v, embedded and same_path(v.path, now().target))
+		end),
+		ui.show(function(): boolean
+			return has_diff_section() and has_output_section()
+		end, divider),
+		ui.presence(function(): string
+			return output_shown:get().key
+		end, function(key: string): Node
+			if key == "none" then
+				return ui.show(
+					function(): boolean
+						local r = output_affordance()
 						return r ~= nil
 					end,
 					function(): Node
@@ -1255,12 +1321,10 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool, embedded: boolea
 							px = "$zeron.space.tight",
 							items = "center",
 							selectable = false,
-							affordance_button(affordance),
+							affordance_button(output_affordance),
 						}
 					end
 				)
-			elseif key == "stats" then
-				return stats_view(s.value, affordance)
 			elseif key == "output" then
 				return output_view(function(): Source
 					local t = now()
@@ -1270,14 +1334,20 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool, embedded: boolea
 						return { text = b.value.text, more = 0, earlier = b.value.trimmed == true }
 					end
 					return { text = if type(t.output) == "string" then t.output else "", more = 0 }
-				end, now, affordance)
+				end, now, function(): (string?, string?)
+					if not has_diff_section() then
+						local dr, dl = diff_affordance()
+						if dr then
+							return dr, dl
+						end
+					end
+					return output_affordance()
+				end)
 			end
+			local s = output_shown:peek()
 			local v = s.value
 			if type(v) ~= "table" then
 				return ui.div {}
-			end
-			if v.kind == "diff" then
-				return diff_view(v, embedded and same_path(v.path, now().target))
 			end
 			local fetched: Source = {
 				text = if is_dense_strings(v.lines) then table.concat(v.lines, "\n") else table.concat(normalize_lines(v.lines), "\n"),
@@ -1285,7 +1355,15 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool, embedded: boolea
 			}
 			return output_view(function(): Source
 				return fetched
-			end, now, affordance)
+			end, now, function(): (string?, string?)
+				if not has_diff_section() then
+					local dr, dl = diff_affordance()
+					if dr then
+						return dr, dl
+					end
+				end
+				return output_affordance()
+			end)
 		end),
 	}
 	if not embedded then

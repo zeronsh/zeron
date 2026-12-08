@@ -4404,7 +4404,7 @@ fn history_used_legacy_zeron_mcp(
     entries: &[zeron_doc::SessionMessageEntry],
     journal: Option<(&RunJournal, &str)>,
 ) -> bool {
-    let mut saw_ambiguous_zeron_mcp = false;
+    let mut saw_legacy_mcp = false;
     for entry in entries.iter().rev() {
         for part in entry.parts.iter().rev() {
             let zeron_doc::MessagePart::Tool {
@@ -4441,30 +4441,27 @@ fn history_used_legacy_zeron_mcp(
                             {
                                 return false;
                             }
-                            zeron_proto::ToolCall::Mcp { .. } => return true,
+                            zeron_proto::ToolCall::Mcp { .. } => {
+                                saw_legacy_mcp = true;
+                                continue;
+                            }
                             _ => {}
                         }
                     }
-                    if zeron_proto::delegation::is_delegation_tool_name(tool.as_str())
-                        || zeron_proto::delegation::is_display_tool_name(tool.as_str())
-                    {
-                        saw_ambiguous_zeron_mcp = true;
-                        continue;
-                    }
-                    return true;
+                    saw_legacy_mcp = true;
                 }
                 zeron_proto::ToolCall::Unknown { name, .. }
                     if ["mcp__zeron__", "zeron__", "zeron.", "zeron/"]
                         .iter()
                         .any(|prefix| name.starts_with(prefix)) =>
                 {
-                    return true;
+                    saw_legacy_mcp = true;
                 }
                 _ => {}
             }
         }
     }
-    saw_ambiguous_zeron_mcp
+    saw_legacy_mcp
 }
 
 fn format_history_prompt(
@@ -5068,27 +5065,11 @@ struct OpenExec {
     doc_id: String,
     tool_id: String,
     suppress_output: bool,
-    known_non_delegating_cli: bool,
 }
 
 fn is_delegation_dispatch(d: &zeron_mcp::AuthenticatedToolDispatch) -> bool {
     d.server.eq_ignore_ascii_case("zeron")
         && zeron_proto::delegation::is_delegation_tool_name(&d.tool)
-}
-
-fn is_known_non_delegating_zeron_cli(command: &str) -> bool {
-    match zeron_proto::delegation::parse_zeron_cli_command(command) {
-        Some(zeron_proto::delegation::ZeronCliCommand::Direct(inv)) => match inv {
-            zeron_proto::delegation::ZeronCliInvocation::ToolCall { tool, .. } => {
-                !zeron_proto::delegation::is_delegation_tool_name(&tool)
-            }
-            zeron_proto::delegation::ZeronCliInvocation::ToolOther { .. }
-            | zeron_proto::delegation::ZeronCliInvocation::McpCall { .. }
-            | zeron_proto::delegation::ZeronCliInvocation::McpOther { .. } => true,
-            zeron_proto::delegation::ZeronCliInvocation::Ambiguous => false,
-        },
-        _ => false,
-    }
 }
 
 #[derive(Debug, Default)]
@@ -5104,6 +5085,8 @@ struct ExecCliCorrelator {
     open_execs: HashMap<String, OpenExec>,
     turn_execs: Vec<TrackedExecRef>,
     suppressed_keys: std::collections::HashSet<String>,
+    pending_unmatched_delegations: usize,
+    pending_doc_delegations: std::collections::HashSet<String>,
 }
 
 fn suppress_tool_part(part: &mut MessagePart) -> bool {
@@ -5272,8 +5255,11 @@ impl ExecCliCorrelator {
 
     fn mark_delegation_dispatches(&mut self, drained: &DrainedCliDispatches) {
         if drained.overflowed {
-            for (key, open) in self.open_execs.iter_mut() {
-                if !open.known_non_delegating_cli {
+            if self.open_execs.is_empty() {
+                self.pending_unmatched_delegations =
+                    self.pending_unmatched_delegations.saturating_add(1);
+            } else {
+                for (key, open) in self.open_execs.iter_mut() {
                     open.suppress_output = true;
                     self.suppressed_keys.insert(key.clone());
                 }
@@ -5283,29 +5269,48 @@ impl ExecCliCorrelator {
             if !is_delegation_dispatch(&obs.dispatch) {
                 continue;
             }
-            if let Some(key) = obs.dispatch.execution_key.as_deref()
-                && let Some(open) = self.open_execs.get_mut(key)
-            {
-                open.suppress_output = true;
+            if let Some(key) = obs.dispatch.execution_key.as_deref() {
                 self.suppressed_keys.insert(key.to_owned());
-                continue;
-            }
-            if let Some(doc) = obs.dispatch.exec_doc_id.as_deref() {
-                for (key, open) in self.open_execs.iter_mut() {
-                    if open.doc_id == doc && !open.known_non_delegating_cli {
-                        open.suppress_output = true;
-                        self.suppressed_keys.insert(key.clone());
-                    }
+                if let Some(open) = self.open_execs.get_mut(key) {
+                    open.suppress_output = true;
                 }
                 continue;
             }
-            for (key, open) in self.open_execs.iter_mut() {
-                if !open.known_non_delegating_cli {
+            if let Some(doc) = obs.dispatch.exec_doc_id.as_deref() {
+                let mut matched = false;
+                for (key, open) in self.open_execs.iter_mut() {
+                    if open.doc_id == doc {
+                        open.suppress_output = true;
+                        self.suppressed_keys.insert(key.clone());
+                        matched = true;
+                    }
+                }
+                if !matched {
+                    self.pending_doc_delegations.insert(doc.to_owned());
+                }
+                continue;
+            }
+            if self.open_execs.is_empty() {
+                self.pending_unmatched_delegations =
+                    self.pending_unmatched_delegations.saturating_add(1);
+            } else {
+                for (key, open) in self.open_execs.iter_mut() {
                     open.suppress_output = true;
                     self.suppressed_keys.insert(key.clone());
                 }
             }
         }
+    }
+
+    fn consume_pending_delegation(&mut self, doc_id: &str) -> bool {
+        if self.pending_doc_delegations.remove(doc_id) {
+            return true;
+        }
+        if self.pending_unmatched_delegations > 0 {
+            self.pending_unmatched_delegations -= 1;
+            return true;
+        }
+        false
     }
 
     fn redact_all_folded(
@@ -5352,11 +5357,11 @@ impl ExecCliCorrelator {
         chat_id: &str,
     ) -> DispatchObservation {
         self.mark_delegation_dispatches(&dispatches);
-        let suppress_output = zeron_proto::delegation::is_delegating_command(
-            &zeron_proto::ToolCall::Exec {
+        let suppress_output = self.suppressed_keys.contains(execution_key)
+            || self.consume_pending_delegation(doc_id)
+            || zeron_proto::delegation::is_delegating_command(&zeron_proto::ToolCall::Exec {
                 command: command.to_owned(),
-            },
-        );
+            });
         if suppress_output {
             self.suppressed_keys.insert(execution_key.to_owned());
         }
@@ -5366,7 +5371,6 @@ impl ExecCliCorrelator {
                 doc_id: doc_id.to_owned(),
                 tool_id: id.to_owned(),
                 suppress_output,
-                known_non_delegating_cli: is_known_non_delegating_zeron_cli(command),
             },
         );
         self.record_turn_exec(TrackedExecRef {
@@ -5435,23 +5439,18 @@ impl ExecCliCorrelator {
                 let Some(exec_key) = execution_key else {
                     return false;
                 };
-                let suppress_output = zeron_proto::delegation::is_delegating_command(call);
+                let suppress_output = self.suppressed_keys.contains(exec_key)
+                    || self.consume_pending_delegation(sub_doc_id)
+                    || zeron_proto::delegation::is_delegating_command(call);
                 if suppress_output {
                     self.suppressed_keys.insert(exec_key.to_owned());
                 }
-                let known_non_delegating_cli = match call {
-                    zeron_proto::ToolCall::Exec { command } => {
-                        is_known_non_delegating_zeron_cli(command)
-                    }
-                    _ => false,
-                };
                 self.open_execs.insert(
                     exec_key.to_owned(),
                     OpenExec {
                         doc_id: sub_doc_id.to_owned(),
                         tool_id: id.clone(),
                         suppress_output,
-                        known_non_delegating_cli,
                     },
                 );
                 self.record_turn_exec(TrackedExecRef {
@@ -5518,6 +5517,8 @@ impl ExecCliCorrelator {
     fn finalize_run(&mut self, _journal: &RunJournal, _chat_id: &str) {
         self.open_execs.clear();
         self.turn_execs.clear();
+        self.pending_unmatched_delegations = 0;
+        self.pending_doc_delegations.clear();
     }
 }
 
@@ -10860,14 +10861,19 @@ mod tests {
         );
         assert!(history_used_legacy_zeron_mcp(&[legacy_entry.clone()], None));
 
-        // Once the chat has executed a zeron CLI command, no migration notice is needed.
+        // Once the chat has executed a zeron CLI command anywhere in its history
+        // (even before a newer legacy MCP call), no migration notice is needed.
         let cli_entry = tool_entry(
             "m2",
             zeron_proto::ToolCall::Exec {
                 command: "zeron tool call whoami".into(),
             },
         );
-        assert!(!history_used_legacy_zeron_mcp(&[legacy_entry, cli_entry], None));
+        assert!(!history_used_legacy_zeron_mcp(
+            &[legacy_entry.clone(), cli_entry.clone()],
+            None
+        ));
+        assert!(!history_used_legacy_zeron_mcp(&[cli_entry, legacy_entry], None));
 
         // Ambiguous delegation/display-only history without journal provenance falls back to
         // guiding the resumed chat once, while journal provenance distinguishes CLI from native MCP.
@@ -11151,7 +11157,8 @@ mod tests {
         let mut folded = Vec::new();
         let mut sub_folds: Vec<(&str, &mut Vec<MessagePart>, &mut bool)> = Vec::new();
 
-        // Open both an opaque helper and a known non-delegating CLI call concurrently.
+        // Open an opaque helper and verify an authenticated delegation dispatch suppresses
+        // live event, synced transcript part, and full-output read.
         let ev_helper = AgentEvent::ToolCall {
             id: "t-helper".into(),
             call: zeron_proto::ToolCall::Exec {
@@ -11176,23 +11183,24 @@ mod tests {
             chat,
         );
 
-        let ev_cli = AgentEvent::ToolCall {
-            id: "t-cli".into(),
+        // Concurrent CLI exec open during an unkeyed delegation dispatch is also suppressed.
+        let ev_concurrent_cli = AgentEvent::ToolCall {
+            id: "t-cli-concurrent".into(),
             call: zeron_proto::ToolCall::Exec {
-                command: "zeron tool call list_devices".into(),
+                command: "zeron mcp call linear list_issues".into(),
             },
         };
-        let k_cli = correlator.key_for_event(chat, &ev_cli).unwrap();
+        let k_concurrent = correlator.key_for_event(chat, &ev_concurrent_cli).unwrap();
         journal
-            .append_with_execution_key(chat, &ev_cli, Some(&k_cli))
+            .append_with_execution_key(chat, &ev_concurrent_cli, Some(&k_concurrent))
             .unwrap();
-        fold_event_into_parts(&mut folded, &ev_cli);
-        stamp_execution_key(&mut folded, "t-cli", &k_cli);
+        fold_event_into_parts(&mut folded, &ev_concurrent_cli);
+        stamp_execution_key(&mut folded, "t-cli-concurrent", &k_concurrent);
         correlator.on_exec_open(
             chat,
-            "t-cli",
-            &k_cli,
-            "zeron tool call list_devices",
+            "t-cli-concurrent",
+            &k_concurrent,
+            "zeron mcp call linear list_issues",
             DrainedCliDispatches::default(),
             &mut folded,
             &mut sub_folds,
@@ -11200,7 +11208,7 @@ mod tests {
             chat,
         );
 
-        // Authenticated delegation dispatch fires while the helper is open.
+        // Authenticated delegation dispatch fires while both are open.
         let del_dispatch = DrainedCliDispatches {
             dispatches: vec![ObservedCliDispatch {
                 dispatch: zeron_mcp::AuthenticatedToolDispatch {
@@ -11227,7 +11235,7 @@ mod tests {
         };
         correlator.mark_delegation_dispatches(&del_dispatch);
         assert!(correlator.is_suppressed_key(Some(&k_helper)));
-        assert!(!correlator.is_suppressed_key(Some(&k_cli)));
+        assert!(correlator.is_suppressed_key(Some(&k_concurrent)));
         let live_helper_res = suppress_tool_result_event(&raw_helper_res);
         assert!(matches!(
             &live_helper_res,
@@ -11249,7 +11257,42 @@ mod tests {
             &journal,
             chat,
         );
+        correlator.on_exec_close(
+            chat,
+            "t-cli-concurrent",
+            &k_concurrent,
+            false,
+            DrainedCliDispatches::default(),
+            &mut folded,
+            &mut sub_folds,
+            &journal,
+            chat,
+        );
 
+        // Subsequent non-delegating CLI call with no delegation dispatch stays allowed.
+        let ev_cli = AgentEvent::ToolCall {
+            id: "t-cli".into(),
+            call: zeron_proto::ToolCall::Exec {
+                command: "zeron tool call list_devices".into(),
+            },
+        };
+        let k_cli = correlator.key_for_event(chat, &ev_cli).unwrap();
+        journal
+            .append_with_execution_key(chat, &ev_cli, Some(&k_cli))
+            .unwrap();
+        fold_event_into_parts(&mut folded, &ev_cli);
+        stamp_execution_key(&mut folded, "t-cli", &k_cli);
+        correlator.on_exec_open(
+            chat,
+            "t-cli",
+            &k_cli,
+            "zeron tool call list_devices",
+            DrainedCliDispatches::default(),
+            &mut folded,
+            &mut sub_folds,
+            &journal,
+            chat,
+        );
         let cli_res = AgentEvent::ToolResult {
             id: "t-cli".into(),
             is_error: false,
@@ -11268,6 +11311,47 @@ mod tests {
             chat,
             "t-cli",
             &k_cli,
+            false,
+            DrainedCliDispatches::default(),
+            &mut folded,
+            &mut sub_folds,
+            &journal,
+            chat,
+        );
+
+        // Verify dispatch-before-ToolCall interleaving is retained until the next Exec opens.
+        correlator.mark_delegation_dispatches(&del_dispatch);
+        let ev_early = AgentEvent::ToolCall {
+            id: "t-early".into(),
+            call: zeron_proto::ToolCall::Exec {
+                command: "./early-wrapper.sh".into(),
+            },
+        };
+        let k_early = correlator.key_for_event(chat, &ev_early).unwrap();
+        journal
+            .append_with_execution_key(chat, &ev_early, Some(&k_early))
+            .unwrap();
+        fold_event_into_parts(&mut folded, &ev_early);
+        stamp_execution_key(&mut folded, "t-early", &k_early);
+        correlator.on_exec_open(
+            chat,
+            "t-early",
+            &k_early,
+            "./early-wrapper.sh",
+            DrainedCliDispatches::default(),
+            &mut folded,
+            &mut sub_folds,
+            &journal,
+            chat,
+        );
+        assert!(
+            correlator.is_suppressed_key(Some(&k_early)),
+            "unmatched delegation dispatch must attach to the newly opened Exec"
+        );
+        correlator.on_exec_close(
+            chat,
+            "t-early",
+            &k_early,
             false,
             DrainedCliDispatches::default(),
             &mut folded,
