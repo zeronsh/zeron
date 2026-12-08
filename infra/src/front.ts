@@ -7,7 +7,7 @@ import type * as Redacted from "effect/Redacted";
 import { Cluster } from "./cluster.ts";
 import { fromRoot, REPO_ROOT } from "./paths.ts";
 import { Relay } from "./relay.ts";
-import { CurrentTarget, HETZNER_LOCATION } from "./stage.ts";
+import { CurrentTarget, HETZNER_LOCATION, HETZNER_PROXY_SERVER_TYPE } from "./stage.ts";
 
 const PORT = 8787;
 const DOCKERFILE = fromRoot("actors", "front.Dockerfile");
@@ -25,7 +25,7 @@ export const Front = Effect.gen(function* () {
 
   if ((yield* CurrentTarget) === "hetzner") {
     const server = yield* Hetzner.Server("FrontServer", {
-      serverType: "cx23",
+      serverType: HETZNER_PROXY_SERVER_TYPE,
       image: "ubuntu-24.04",
       location: HETZNER_LOCATION,
     });

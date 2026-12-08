@@ -19,4 +19,8 @@ export const byTarget = <A, E1, R1, E2, R2>(layers: {
     Effect.map(CurrentTarget, (target): Layer.Layer<A, E1 | E2, R1 | R2> => layers[target]),
   );
 
-export const HETZNER_LOCATION = "nbg1";
+export const HETZNER_LOCATION = "hil";
+
+export const HETZNER_SERVER_TYPE = "cpx21";
+
+export const HETZNER_PROXY_SERVER_TYPE = "cpx11";

@@ -6,7 +6,7 @@ import * as Output from "alchemy/Output";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import { byTarget, HETZNER_LOCATION } from "./stage.ts";
+import { byTarget, HETZNER_LOCATION, HETZNER_PROXY_SERVER_TYPE, HETZNER_SERVER_TYPE } from "./stage.ts";
 
 const ENGINE_IMAGE = "rivetdev/engine:3.1.2";
 
@@ -21,7 +21,7 @@ const sha256 = (text: string) =>
 const R2Storage = Effect.gen(function* () {
   const { accountId } = yield* Cloudflare.CloudflareEnvironment.current;
   const bucket = yield* Cloudflare.R2.Bucket("RivetBucket", {
-    locationHint: "weur",
+    locationHint: "wnam",
   });
   const token = yield* Cloudflare.ApiToken.AccountApiToken("RivetBucketToken", {
     accountId,
@@ -49,7 +49,12 @@ const R2Storage = Effect.gen(function* () {
 
 const HetznerControlPlane = Layer.unwrap(
   Effect.gen(function* () {
-    const props = { location: HETZNER_LOCATION, image: ENGINE_IMAGE };
+    const props = {
+      location: HETZNER_LOCATION,
+      serverType: HETZNER_SERVER_TYPE,
+      edgeServerType: HETZNER_PROXY_SERVER_TYPE,
+      image: ENGINE_IMAGE,
+    };
     if ((yield* Stage) !== R2_STAGE) {
       return RivetHetzner.ServerControlPlane("Rivet", props);
     }
@@ -64,5 +69,5 @@ export const Cluster = byTarget({
 
 export const Default = byTarget({
   docker: RivetDocker.SwarmPool("Default"),
-  hetzner: RivetHetzner.ServerPool("Default", { location: HETZNER_LOCATION }),
+  hetzner: RivetHetzner.ServerPool("Default", { location: HETZNER_LOCATION, serverType: HETZNER_SERVER_TYPE }),
 }).pipe(Layer.provide(Cluster));
