@@ -116,3 +116,21 @@ test("the draft's highlight styles a token in type alone", function()
 	expect(glyphs).to_be(2)
 	expect(names).to_be(2)
 end)
+
+test("mention token helpers handle nil sources, clamped carets, and UTF-8 labels", function()
+	expect(mentions.token("hello @abc", 999)).to_be_truthy()
+	expect(mentions.token("hello @abc", -5)).to_be_nil()
+	local from, to, rep, tok = mentions.pick("see @que", 8, MESSAGE_QUEUE, nil :: any)
+	expect(from).to_be(4)
+	expect(to).to_be(8)
+	expect(rep).to_be("@message_queue.rs ")
+	expect(tok).to_be("@message_queue.rs")
+	local utf8_items: { mentions.Item } = {
+		{ value = "docs/résumé—日本語.md", label = "résumé—日本語.md", file = true },
+		{ value = "docs/🔥notes.txt", label = "🔥notes.txt", file = true },
+	}
+	expect(#mentions.filter(utf8_items, "日本語")).to_be(1)
+	expect(#mentions.filter(utf8_items, "🔥")).to_be(1)
+	expect(#mentions.filter(nil :: any, "q")).to_be(0)
+	expect(mentions.short(utf8_items, utf8_items[1])).to_be("résumé—日本語.md")
+end)

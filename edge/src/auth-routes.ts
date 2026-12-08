@@ -1,7 +1,7 @@
 import { bearerFromRequest, verifyToken } from "./auth";
 import { forgetCard } from "./card-cache";
 import type { Env } from "./env";
-import { captureWorkerError, OverloadedDurableObjectError, TransientDurableObjectError } from "./errors";
+import { captureWorkerError, OverloadedDurableObjectError, purgeUserErrors, TransientDurableObjectError } from "./errors";
 import { cleanImage } from "./image-check";
 import { nameProblem, orgNameProblem } from "./names";
 import { MAX_LIVE_STEP_UPS, STEP_UP_TTL_MS, newStepUpToken, stepUpHash, stepUpRequired } from "./step-up";
@@ -593,6 +593,7 @@ const tombstone = async (env: Env, user: WireProfile, photoKey: string | null): 
     }
   }
   await deleteUserBlobs(env, user.id, photoKey, images);
+  await purgeUserErrors(env, user.id);
 };
 
 const finishDeleted = async (env: Env, userId: string, confirm: string): Promise<Response> => {
@@ -622,6 +623,7 @@ const finishDeleted = async (env: Env, userId: string, confirm: string): Promise
     } catch {
     }
     await deleteUserBlobs(env, userId, photoKey, images);
+    await purgeUserErrors(env, userId);
   }
   await ensureAccountPurge(env, { userId, orgIds: [], source: "self", requestedBy: "self" }).catch((e) =>
     console.warn("auth/me: starting the account purge failed", e instanceof Error ? e.message : "error")

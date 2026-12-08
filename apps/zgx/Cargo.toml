@@ -17,12 +17,12 @@ layout_probe = []
 
 [dependencies]
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
-zgx = { git = "https://github.com/zeronsh/zgx", rev = "95e8d09ea1d50ac2e2a59e2384d5360168998659" }
-zgx-desktop = { git = "https://github.com/zeronsh/zgx", rev = "95e8d09ea1d50ac2e2a59e2384d5360168998659", features = ["mimalloc", "terminal", "webkitgtk"] }
-zgx-script = { git = "https://github.com/zeronsh/zgx", rev = "95e8d09ea1d50ac2e2a59e2384d5360168998659", features = ["inspect", "i18n", "scene3d"] }
-zgx-gpu = { git = "https://github.com/zeronsh/zgx", rev = "95e8d09ea1d50ac2e2a59e2384d5360168998659", default-features = false }
+zgx = { git = "https://github.com/zeronsh/zgx", rev = "d6b5f17587b8d79f06329c4356c7a923ac06fd8f" }
+zgx-desktop = { git = "https://github.com/zeronsh/zgx", rev = "d6b5f17587b8d79f06329c4356c7a923ac06fd8f", features = ["mimalloc", "terminal", "webkitgtk"] }
+zgx-script = { git = "https://github.com/zeronsh/zgx", rev = "d6b5f17587b8d79f06329c4356c7a923ac06fd8f", features = ["inspect", "i18n", "scene3d"] }
+zgx-gpu = { git = "https://github.com/zeronsh/zgx", rev = "d6b5f17587b8d79f06329c4356c7a923ac06fd8f", default-features = false }
 rusqlite = { version = "0.32", features = ["bundled", "limits", "hooks"] }
-zgx-run = { git = "https://github.com/zeronsh/zgx", rev = "95e8d09ea1d50ac2e2a59e2384d5360168998659", default-features = false, features = ["fetch"] }
+zgx-run = { git = "https://github.com/zeronsh/zgx", rev = "d6b5f17587b8d79f06329c4356c7a923ac06fd8f", default-features = false, features = ["fetch"] }
 image = { version = "0.25.10", default-features = false, features = ["webp", "ico"] }
 ureq = { version = "2", features = ["json"] }
 png = "0.18"
@@ -67,23 +67,23 @@ block = "0.1"
 core-foundation = "0.10"
 core-graphics = { version = "0.24", features = ["elcapitan", "highsierra", "link"] }
 foreign-types = "0.5"
-zgx-desktop = { git = "https://github.com/zeronsh/zgx", rev = "95e8d09ea1d50ac2e2a59e2384d5360168998659", features = ["ghostty"] }
+zgx-desktop = { git = "https://github.com/zeronsh/zgx", rev = "d6b5f17587b8d79f06329c4356c7a923ac06fd8f", features = ["ghostty"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Console", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_WindowsAndMessaging"] }
-zgx-desktop = { git = "https://github.com/zeronsh/zgx", rev = "95e8d09ea1d50ac2e2a59e2384d5360168998659", features = ["webview2"] }
+zgx-desktop = { git = "https://github.com/zeronsh/zgx", rev = "d6b5f17587b8d79f06329c4356c7a923ac06fd8f", features = ["webview2"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libdbus-sys = { version = "0.2.7", features = ["vendored"] }
 
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/zeronsh/zgx", rev = "95e8d09ea1d50ac2e2a59e2384d5360168998659" }
-winit = { git = "https://github.com/zeronsh/zgx", rev = "95e8d09ea1d50ac2e2a59e2384d5360168998659" }
-accesskit_macos = { git = "https://github.com/zeronsh/zgx", rev = "95e8d09ea1d50ac2e2a59e2384d5360168998659" }
-accesskit_consumer = { git = "https://github.com/zeronsh/zgx", rev = "95e8d09ea1d50ac2e2a59e2384d5360168998659" }
-accesskit_atspi_common = { git = "https://github.com/zeronsh/zgx", rev = "95e8d09ea1d50ac2e2a59e2384d5360168998659" }
-accesskit_unix = { git = "https://github.com/zeronsh/zgx", rev = "95e8d09ea1d50ac2e2a59e2384d5360168998659" }
-accesskit_windows = { git = "https://github.com/zeronsh/zgx", rev = "95e8d09ea1d50ac2e2a59e2384d5360168998659" }
+wgpu-hal = { git = "https://github.com/zeronsh/zgx", rev = "d6b5f17587b8d79f06329c4356c7a923ac06fd8f" }
+winit = { git = "https://github.com/zeronsh/zgx", rev = "d6b5f17587b8d79f06329c4356c7a923ac06fd8f" }
+accesskit_macos = { git = "https://github.com/zeronsh/zgx", rev = "d6b5f17587b8d79f06329c4356c7a923ac06fd8f" }
+accesskit_consumer = { git = "https://github.com/zeronsh/zgx", rev = "d6b5f17587b8d79f06329c4356c7a923ac06fd8f" }
+accesskit_atspi_common = { git = "https://github.com/zeronsh/zgx", rev = "d6b5f17587b8d79f06329c4356c7a923ac06fd8f" }
+accesskit_unix = { git = "https://github.com/zeronsh/zgx", rev = "d6b5f17587b8d79f06329c4356c7a923ac06fd8f" }
+accesskit_windows = { git = "https://github.com/zeronsh/zgx", rev = "d6b5f17587b8d79f06329c4356c7a923ac06fd8f" }
 
 [profile.dev.package."*"]
 opt-level = 3

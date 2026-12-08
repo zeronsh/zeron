@@ -17,7 +17,8 @@ local M = {}
 
 function M.agent_of(chosen: string?, session: any): string?
 	if chosen then
-		for _, m in store.catalog:get().models do
+		local cat = store.catalog:get()
+		for _, m in (if cat then cat.models else nil) or {} do
 			if m.value == chosen then
 				return m.harness
 			end
@@ -61,13 +62,18 @@ function M.bind(b: Bind): { [string]: any }
 	local function chats(): { any }
 		local here = if b.chat then b.chat() else nil
 		local now = sessions.now:get()
+		if type(now) ~= "table" then
+			return {}
+		end
 		local names: { [string]: string } = {}
 		for _, p in now.projects or {} do
-			names[p.id] = p.name
+			if type(p) == "table" and type(p.id) == "string" and type(p.name) == "string" then
+				names[p.id] = p.name
+			end
 		end
 		local out = {}
 		for _, c in now.chats or {} do
-			if c.id ~= here and ChatLinks.valid(c.id) then
+			if type(c) == "table" and c.id ~= here and ChatLinks.valid(c.id) then
 				local title = ChatLinks.title(c.title)
 				table.insert(out, {
 					section = "chats",
@@ -90,7 +96,7 @@ function M.bind(b: Bind): { [string]: any }
 	end
 	local function attachments(): { any }
 		local out = {}
-		local carried: { any } = if b.cargo then b.cargo() else {}
+		local carried: { any } = (if b.cargo then b.cargo() else nil) or {}
 		for _, item in carried do
 			local name = Carried.label(item)
 			local link = Carried.mention(item)
@@ -118,7 +124,8 @@ function M.bind(b: Bind): { [string]: any }
 		return Draft.holds(b.text, "@")
 	end)
 	local lists = ui.computed(function(): any
-		local given = table.clone(sources:get())
+		local base = sources:get()
+		local given = if type(base) == "table" then table.clone(base) else { ["/"] = {}, ["$"] = {} }
 		local at = {}
 		for _, f in given["@"] or {} do
 			local item = table.clone(f)
@@ -173,40 +180,70 @@ function M.bind(b: Bind): { [string]: any }
 		end
 	end)
 	local searched = ui.state(`{b.key}_mention_searched`, nil :: string?)
+	local search_gen = 0
+	local pending_key: string? = nil
 	ui.effect(function()
 		local t = Draft.end_token(b.text)
 		if not t or t.trigger ~= "@" then
+			search_gen += 1
+			pending_key = nil
 			return
 		end
 		local target: any = b.files()
-		if not target then
+		if type(target) ~= "table" then
+			search_gen += 1
+			pending_key = nil
 			return
 		end
 		local key = `{target.device or ""}:{target.chat or target.space or ""}:{t.query}`
 		if key == searched:peek() then
+			search_gen += 1
+			pending_key = nil
 			return
 		end
+		if key == pending_key then
+			return
+		end
+		search_gen += 1
+		local gen = search_gen
+		pending_key = key
 		ui.after(120, function()
-			searched:set(key)
-			files.search(target, t.query):after(function(found: any)
-				if searched:peek() ~= key then
+			if gen ~= search_gen then
+				return
+			end
+			local req = files.search(target, t.query)
+			if not req then
+				pending_key = nil
+				return
+			end
+			req:after(function(found: any)
+				if gen ~= search_gen then
 					return
 				end
+				pending_key = nil
+				searched:set(key)
 				local items = {}
-				for _, f in found or {} do
-					local name = string.match(f.path, "([^/]+)/?$") or f.path
-					local folder = string.match(f.path, "^(.*)/[^/]+/?$")
-					table.insert(items, {
-						value = f.path,
-						label = name,
-						detail = folder,
-						file = not f.dir,
-						dir = f.dir,
-						link = require("@app/screens/chat/shared").file_link(f.path, f.dir),
-					})
+				for _, f in if type(found) == "table" then found else {} do
+					if type(f) == "table" and type(f.path) == "string" and f.path ~= "" then
+						local name = string.match(f.path, "([^/]+)/?$") or f.path
+						local folder = string.match(f.path, "^(.*)/[^/]+/?$")
+						table.insert(items, {
+							value = f.path,
+							label = name,
+							detail = folder,
+							file = not f.dir,
+							dir = f.dir,
+							link = require("@app/screens/chat/shared").file_link(f.path, f.dir),
+						})
+					end
 				end
 				sources:set { ["@"] = items, ["/"] = {}, ["$"] = {} }
 			end, function()
+				if gen ~= search_gen then
+					return
+				end
+				pending_key = nil
+				searched:set(nil)
 				sources:set { ["@"] = {}, ["/"] = {}, ["$"] = {} }
 			end)
 		end)

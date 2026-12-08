@@ -35,16 +35,28 @@ describe("the landing page, built", () => {
 });
 
 describe("the other pages, built", () => {
-  test("the privacy policy keeps its address and its anchor", () => {
+  test("the privacy policy keeps its address, anchor, and crash reporting disclosure", () => {
     const privacy = page("privacy.html");
     expect(privacy).toContain("Privacy Policy");
     expect(privacy).toContain('id="delete-account"');
+    expect(privacy).toContain("Crash and error reports");
+    expect(privacy).toContain("ZERON_DISABLE_ERROR_REPORTING=1");
+    expect(privacy).toContain("90 days");
   });
 
   test("the terms of service keeps its address and is linked from the footer", () => {
     const terms = page("terms.html");
     expect(terms).toContain("Terms of Service");
     expect(home).toContain('href="/terms"');
+  });
+
+  test("prose pages keep spaces around inline links, code, and emphasis after HTML compression", () => {
+    const glued = /[A-Za-z0-9,.)]<(?:a|code|strong)\b|<\/(?:a|code|strong)>[A-Za-z0-9]/;
+    for (const file of ["terms.html", "privacy.html"]) {
+      const html = page(file);
+      const article = html.slice(html.indexOf("<article"), html.indexOf("</article>"));
+      expect(article, file).not.toMatch(glued);
+    }
   });
 
   test("there is a page for addresses that don't exist", () => {

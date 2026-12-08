@@ -5,7 +5,7 @@ import Base from "../layouts/Base.astro";
 <Base title="Privacy Policy — Zeron" description="What Zeron collects, why, who it is shared with, and how to delete it." downloads="/#downloads">
   <article class="wrap prose">
     <h1>Privacy Policy</h1>
-    <p class="updated">Effective October 26, 2026</p>
+    <p class="updated">Effective December 6, 2026</p>
 
     <p class="lede">
       This policy covers the Zeron website (zeron.sh), the Zeron desktop app,
@@ -17,7 +17,7 @@ import Base from "../layouts/Base.astro";
     <ul>
       <li>We collect what we need to sign you in and to sync your chats and workspace between your devices.</li>
       <li>Your chats are stored on our servers so they can sync between your devices. They are encrypted in transit and at rest, but <strong>not end-to-end encrypted</strong>, so our systems can technically read them.</li>
-      <li>Our apps contain no advertising, analytics or crash-reporting SDKs. We don’t sell your data or use it for advertising, and we don’t train AI models on it.</li>
+      <li>Our apps contain no advertising or analytics SDKs, and no third-party crash-reporting SDKs. By default, they send first-party crash and error reports directly to our servers so we can fix bugs, and you can turn this off in Settings at any time. We don’t sell your data or use it for advertising, and we don’t train AI models on it.</li>
       <li>The coding agents you run (Claude Code, Codex and others) send your prompts and code to their own providers under your own accounts. Those providers’ privacy policies apply to that data.</li>
     </ul>
 
@@ -69,6 +69,27 @@ import Base from "../layouts/Base.astro";
       token. A notification contains the chat title and a short status such as
       “Run finished”, and is delivered through Apple Push Notification service.
       The Android app shows only notifications generated on the device.
+    </p>
+
+    <h3>Crash and error reports</h3>
+    <p>
+      By default, our desktop, CLI/engine, and mobile apps send first-party
+      crash and error reports to our servers (<code>edge.zeron.sh/telemetry/errors</code>),
+      including when you are signed out. Each report may include the error or
+      panic message, source location and stack trace, app and engine version,
+      operating system and architecture (including OS version from macOS crash
+      reports), active screen, up to 20 recent UI or auth breadcrumbs, and basic
+      runtime context such as thread name or crash signal. We scrub
+      home-directory usernames, Bearer tokens, JWTs, and common API token
+      prefixes on your device and again on our servers before storage.
+    </p>
+    <p>
+      Desktop reports include a random per-install ID and mobile reports include
+      a device ID. When you are signed in, our servers attach your user ID,
+      organization ID, and email address so we can investigate account-specific
+      issues; when you are signed out, those account fields are not included.
+      Your IP address is used only for rate limiting and is not stored with
+      error reports. You can turn crash and error reporting off at any time in <strong>Settings → General → Privacy</strong>, or by setting <code>ZERON_DISABLE_ERROR_REPORTING=1</code>.
     </p>
 
     <h3>Website</h3>
@@ -140,13 +161,17 @@ import Base from "../layouts/Base.astro";
       We keep your account and workspace data while your account is active.
       Chats and projects you delete are removed from the live service within 30
       days. When you <a href="#delete-account">ask us to delete your account</a>, we delete your account data,
-      chats and backups within 30 days. The exception is billing records, which
-      we keep as long as tax and accounting law requires.
+      chats and backups within 30 days. Crash and error reports, along with
+      their grouped issue summaries and affected-user records, are deleted
+      automatically after 90 days (un-uploaded reports spooled on your device
+      expire after 7 days). The exception is billing records, which we keep as
+      long as tax and accounting law requires.
     </p>
 
     <h2>Your choices and rights</h2>
     <ul>
       <li>Delete individual chats and projects in the app.</li>
+      <li>Turn off crash and error reporting in <strong>Settings → General → Privacy</strong> (or by setting <code>ZERON_DISABLE_ERROR_REPORTING=1</code>).</li>
       <li>Disconnect agent accounts and GitHub, or turn off Zeron Cloud, in Settings.</li>
       <li>Turn off microphone and notification access in your device settings at any time.</li>
       <li>Ask us for a copy of your data, or to correct it. Email <a href="mailto:sina@zeron.sh">sina@zeron.sh</a> from the address you sign in with.</li>
@@ -160,9 +185,7 @@ import Base from "../layouts/Base.astro";
 
     <h2 id="delete-account">Deleting your account</h2>
     <p>
-      To delete your Zeron account and its data, email
-      <a href="mailto:sina@zeron.sh?subject=Delete%20my%20Zeron%20account">sina@zeron.sh</a>
-      from the address you sign in with, with the subject “Delete my Zeron
+      To delete your Zeron account and its data, email <a href="mailto:sina@zeron.sh?subject=Delete%20my%20Zeron%20account">sina@zeron.sh</a> from the address you sign in with, with the subject “Delete my Zeron
       account”. We will confirm the request and, within 30 days, delete:
     </p>
     <ul>
