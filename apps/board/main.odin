@@ -39,7 +39,7 @@ import "libs:odinlibs/async"
 import "libs:odinlibs/http"
 import "libs:zsp/host"
 import "libs:zsp/zsp"
-import "pkg:github.com/zeronsh/odinlibs/nbio"
+import "libs:odinlibs/nbio"
 
 SCOPE :: 1 // the one a space is made with
 

@@ -8,7 +8,7 @@ import "core:net"
 import "core:os"
 import "libs:odinlibs/async"
 import "libs:rivet"
-import zr "pkg:github.com/zeronsh/zeron-state-protocol/relay/rivet/relay"
+import zr "libs:zsp/relay/rivet/relay"
 
 // The counter's actors, and with RELAY_SECRET set (64 hex digits: openssl rand -hex 32) a ZSP relay's: one actor for
 // each space, which keeps the space in its SQLite. Devices reach a space at ws://<FRONT>/<space>, where the front passes

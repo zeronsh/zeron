@@ -4,7 +4,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
-zsp="$root/.opm/pkg/github.com/zeronsh/zeron-state-protocol"
+zsp="$root/.opm/libs/zsp"
 [ -d "$zsp/web" ] || { echo "no zsp in $zsp: run opm sync" >&2; exit 1; }
 odin=$(cd "$root" && opm toolchain which)
 work="$here/.build"

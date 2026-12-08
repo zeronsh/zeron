@@ -25,7 +25,7 @@ import "core:time"
 import "libs:zsp/client"
 import "libs:zsp/host"
 import "libs:zsp/zsp"
-import "pkg:github.com/zeronsh/odinlibs/nbio"
+import "libs:odinlibs/nbio"
 
 Note := client.Table{client.string_column("body", 16)}
 LIST :: "notes"

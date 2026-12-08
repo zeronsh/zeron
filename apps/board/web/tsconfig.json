@@ -11,7 +11,7 @@
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,
     "types": ["vite/client"],
-    "paths": { "zsp": ["../../../.opm/pkg/github.com/zeronsh/zeron-state-protocol/web/src/browser.ts"] }
+    "paths": { "zsp": ["../../../.opm/libs/zsp/web/src/browser.ts"] }
   },
   "include": ["src", "vite.config.ts"]
 }
