@@ -396,7 +396,7 @@ impl Layout {
             }
             let place = place_of(c);
             if let Place::Child(parent) = &place {
-                child_row(rows, c, id, parent, live(id), at);
+                child_row(rows, c, id, parent, known, live(id), at);
                 let i = *layout.parent_at.entry(parent.clone()).or_insert_with(|| {
                     layout.parents.push(parent.clone());
                     layout.kids.push(Kids { ids: Vec::new(), value: Value::Nil, working: 0 });
@@ -447,7 +447,16 @@ impl Layout {
     }
 }
 
-fn child_row(rows: &mut HashMap<String, Row>, c: &Json, id: &str, parent: &str, session: Option<&Session>, at: chrono::DateTime<chrono::Utc>) {
+fn child_row(
+    rows: &mut HashMap<String, Row>,
+    c: &Json,
+    id: &str,
+    parent: &str,
+    known: &HashSet<&str>,
+    session: Option<&Session>,
+    at: chrono::DateTime<chrono::Utc>,
+) {
+    let project = c["spaceId"].as_str().filter(|s| known.contains(s));
     let status = status_of(rows.get(id).map_or_else(|| seen_marks(c), |row| row.marks), session, at);
     let harness = c["config"]["harness"].as_str();
     let with = RowWith {
@@ -461,7 +470,7 @@ fn child_row(rows: &mut HashMap<String, Row>, c: &Json, id: &str, parent: &str, 
         running_subagents: 0,
         side_chats: 0,
         working_side_chats: 0,
-        known_project: false,
+        known_project: project.is_some(),
         agent_icon: harness.and_then(crate::agents::registry_icon),
         turn: None,
     };
@@ -480,7 +489,7 @@ fn child_row(rows: &mut HashMap<String, Row>, c: &Json, id: &str, parent: &str, 
         ("id", Value::from(id)),
         ("parent", Value::from(parent)),
         ("title", Value::from(title)),
-        ("project", opt(c["spaceId"].as_str())),
+        ("project", opt(project)),
         ("device", Value::from(c["deviceId"].as_str().unwrap_or_default())),
         ("branch", opt(c["branch"].as_str())),
         ("cwd", opt(c["cwd"].as_str())),
@@ -1178,7 +1187,7 @@ impl Sessions {
         for id in &dirty {
             let Some(Place::Child(parent)) = layout.place.get(id) else { continue };
             let Some(c) = entry(id, &mut index) else { continue };
-            child_row(&mut rows, c, id, parent, live(id), at);
+            child_row(&mut rows, c, id, parent, known, live(id), at);
             if !parents.contains(parent) {
                 parents.push(parent.clone());
             }
@@ -2129,6 +2138,7 @@ mod tests {
     #[test]
     fn a_child_carries_where_it_works() {
         let s = super::Sessions::default();
+        s.heard(Slot::Spaces, json!([{ "id": "proj", "path": "/p" }]));
         s.set_chats(json!([
             { "id": "p", "title": "Parent", "deviceId": "d", "createdAt": "2026-11-01T10:00:00Z", "checkoutId": "top-checkout" },
             { "id": "full", "parentChatId": "p", "title": "Full", "deviceId": "d", "createdAt": "2026-11-01T10:05:00Z",
@@ -2136,6 +2146,7 @@ mod tests {
             { "id": "empty", "parentChatId": "p", "title": "Empty", "deviceId": "d", "createdAt": "2026-11-01T10:06:00Z",
               "spaceId": "", "branch": "", "cwd": "", "checkoutId": "" },
             { "id": "missing", "parentChatId": "p", "title": "Missing", "deviceId": "d", "createdAt": "2026-11-01T10:07:00Z" },
+            { "id": "old", "title": "Old", "deviceId": "d", "createdAt": "2026-11-01T09:00:00Z", "archived": true, "checkoutId": "old-checkout" },
         ]));
         let v = s.value();
         let kids = v.field("children").unwrap().field("p").unwrap().list();
@@ -2150,6 +2161,27 @@ mod tests {
             }
         }
         assert_eq!(chat(&v, "p").field("checkout").map(crate::auth::text).as_deref(), Some("top-checkout"));
+        let archived = v.field("archived").unwrap().list();
+        assert_eq!(archived[0].field("checkout").map(crate::auth::text).as_deref(), Some("old-checkout"));
+    }
+
+    #[test]
+    fn a_child_names_its_project_only_once_the_project_is_known() {
+        let s = super::Sessions::default();
+        s.set_chats(json!([
+            { "id": "p", "title": "Parent", "deviceId": "d", "createdAt": "2026-11-01T10:00:00Z", "spaceId": "proj" },
+            { "id": "kid", "parentChatId": "p", "title": "Kid", "deviceId": "d", "createdAt": "2026-11-01T10:05:00Z", "spaceId": "proj" },
+        ]));
+        let project = |v: &zgx_script::Value| {
+            let kid = v.field("children").unwrap().field("p").unwrap().list()[0].clone();
+            (chat(v, "p").field("project").map(crate::auth::text), kid.field("project").map(crate::auth::text))
+        };
+        let nil = Some(String::new());
+        assert_eq!(project(&s.value()), (nil.clone(), nil.clone()));
+        s.heard(Slot::Spaces, json!([{ "id": "proj", "path": "/p" }]));
+        assert_eq!(project(&s.value()), (Some("proj".into()), Some("proj".into())));
+        s.heard(Slot::Spaces, json!([]));
+        assert_eq!(project(&s.value()), (nil.clone(), nil));
     }
 
     #[test]
