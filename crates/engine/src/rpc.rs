@@ -332,6 +332,11 @@ struct NoteHandedParams {
 }
 
 #[derive(Debug, Deserialize)]
+struct AsyncDelegationParams {
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RunProjectActionParams {
     space_id: String,
@@ -2509,6 +2514,8 @@ fn forwardable(method: &str) -> bool {
             | methods::SET_TITLE_SETTINGS
             | methods::GET_COMMIT_CREDIT
             | methods::SET_COMMIT_CREDIT
+            | methods::GET_ASYNC_DELEGATION
+            | methods::SET_ASYNC_DELEGATION
             | methods::GET_NATIVE_SUBAGENTS
             | methods::SET_NATIVE_SUBAGENTS
             | methods::GET_CODE_MODE
@@ -3230,6 +3237,24 @@ impl EngineRpc {
                 let p: StopWaitingParams = parse_params(params)?;
                 let sessions = self.workspace.merged_sessions(&self.sessions.watch_sessions());
                 RpcReply::value(&self.sessions.delegations().views(&p.chat_id, &sessions))
+            }
+            methods::GET_ASYNC_DELEGATION => RpcReply::value(&serde_json::json!({
+                "enabled": true,
+                "chosen": true,
+            })),
+            methods::SET_ASYNC_DELEGATION => {
+                let p: AsyncDelegationParams = parse_params(params)?;
+                if p.enabled {
+                    RpcReply::value(&serde_json::json!({
+                        "enabled": true,
+                        "chosen": true,
+                    }))
+                } else {
+                    Err(RpcError::BadParams(
+                        "Background delegation is always enabled and can no longer be disabled."
+                            .into(),
+                    ))
+                }
             }
             _ => Err(RpcError::UnknownMethod(method.to_owned())),
         }
@@ -4068,7 +4093,9 @@ impl RpcService for EngineRpc {
             methods::REGISTER_DELEGATED_TASK
             | methods::UPDATE_DELEGATED_TASK
             | methods::NOTE_HANDED
-            | methods::LIST_DELEGATED_TASKS => self.delegation(method, params),
+            | methods::LIST_DELEGATED_TASKS
+            | methods::GET_ASYNC_DELEGATION
+            | methods::SET_ASYNC_DELEGATION => self.delegation(method, params),
             methods::STOP_WAITING => {
                 let p: StopWaitingParams = parse_params(params)?;
                 let stopped = self.sessions.stop_waiting(&p.chat_id);

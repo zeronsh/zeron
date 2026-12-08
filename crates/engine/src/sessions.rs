@@ -4400,10 +4400,20 @@ fn legacy_mcp_migration_notice(mode: ZeronToolsMode) -> Option<&'static str> {
     }
 }
 
-fn history_used_legacy_zeron_mcp(entries: &[zeron_doc::SessionMessageEntry]) -> bool {
+fn history_used_legacy_zeron_mcp(
+    entries: &[zeron_doc::SessionMessageEntry],
+    journal: Option<(&RunJournal, &str)>,
+) -> bool {
+    let mut saw_ambiguous_zeron_mcp = false;
     for entry in entries.iter().rev() {
         for part in entry.parts.iter().rev() {
-            let zeron_doc::MessagePart::Tool { call, .. } = part else {
+            let zeron_doc::MessagePart::Tool {
+                id,
+                call,
+                execution_key,
+                ..
+            } = part
+            else {
                 continue;
             };
             match call {
@@ -4413,19 +4423,34 @@ fn history_used_legacy_zeron_mcp(entries: &[zeron_doc::SessionMessageEntry]) -> 
                     return false;
                 }
                 zeron_proto::ToolCall::Mcp { server, tool, .. }
-                    if server.eq_ignore_ascii_case("zeron")
-                        && !matches!(
-                            tool.as_str(),
-                            "create_chat"
-                                | "create_chats"
-                                | "send_message"
-                                | "send_messages"
-                                | "show_visual"
-                                | "show_image"
-                                | "zeron_discover"
-                                | "zeron_call"
-                        ) =>
+                    if server.eq_ignore_ascii_case("zeron") =>
                 {
+                    if matches!(tool.as_str(), "zeron_discover" | "zeron_call") {
+                        continue;
+                    }
+                    if zeron_proto::delegation::is_delegation_tool_name(tool.as_str())
+                        || zeron_proto::delegation::is_display_tool_name(tool.as_str())
+                    {
+                        if let (Some((journal, chat_id)), Some(exec_key)) =
+                            (journal, execution_key.as_deref())
+                            && let Ok(Some(exchange)) =
+                                journal.tool_exchange_for_key(chat_id, id, exec_key)
+                        {
+                            match &exchange.call {
+                                zeron_proto::ToolCall::Exec { command }
+                                    if zeron_proto::delegation::contains_zeron_cli_invocation(
+                                        command,
+                                    ) =>
+                                {
+                                    return false;
+                                }
+                                zeron_proto::ToolCall::Mcp { .. } => return true,
+                                _ => {}
+                            }
+                        }
+                        saw_ambiguous_zeron_mcp = true;
+                        continue;
+                    }
                     return true;
                 }
                 zeron_proto::ToolCall::Unknown { name, .. }
@@ -4439,7 +4464,7 @@ fn history_used_legacy_zeron_mcp(entries: &[zeron_doc::SessionMessageEntry]) -> 
             }
         }
     }
-    false
+    saw_ambiguous_zeron_mcp
 }
 
 fn format_history_prompt(
@@ -4462,9 +4487,14 @@ fn format_history_prompt(
                         ..
                     } => {
                         let suppress = *privacy_suppressed;
-                        let sanitized = sanitize_tool_call(call);
-                        let suppress_output =
-                            suppress || !matches!(sanitized, zeron_proto::ToolCall::Exec { .. });
+                        let sanitized = if suppress {
+                            zeron_doc::sanitize_suppressed_tool_call(call)
+                        } else {
+                            sanitize_tool_call(call)
+                        };
+                        let suppress_output = suppress
+                            || zeron_proto::delegation::is_delegating_command(call)
+                            || !matches!(sanitized, zeron_proto::ToolCall::Exec { .. });
                         let shown_output = if suppress_output {
                             ""
                         } else {
@@ -5037,6 +5067,7 @@ struct TrackedExecRef {
 struct OpenExec {
     doc_id: String,
     tool_id: String,
+    suppress_output: bool,
 }
 
 #[derive(Debug, Default)]
@@ -5135,18 +5166,24 @@ impl ExecCliCorrelator {
         doc_id: &str,
         id: &str,
         execution_key: &str,
-        _command: &str,
+        command: &str,
         _dispatches: DrainedCliDispatches,
         _folded: &mut [MessagePart],
         _subagent_folds: &mut [(&str, &mut Vec<MessagePart>, &mut bool)],
         _journal: &RunJournal,
         _chat_id: &str,
     ) -> DispatchObservation {
+        let suppress_output = zeron_proto::delegation::is_delegating_command(
+            &zeron_proto::ToolCall::Exec {
+                command: command.to_owned(),
+            },
+        );
         self.open_execs.insert(
             execution_key.to_owned(),
             OpenExec {
                 doc_id: doc_id.to_owned(),
                 tool_id: id.to_owned(),
+                suppress_output,
             },
         );
         self.record_turn_exec(TrackedExecRef {
@@ -5170,14 +5207,15 @@ impl ExecCliCorrelator {
         journal: &RunJournal,
         chat_id: &str,
     ) -> DispatchObservation {
-        if self.open_execs.remove(execution_key).is_none() {
+        let Some(open) = self.open_execs.remove(execution_key) else {
             return DispatchObservation::default();
-        }
-        let _ = journal.record_tool_output_decision(
-            chat_id,
-            execution_key,
-            crate::run_journal::ToolOutputDecision::Allowed,
-        );
+        };
+        let decision = if open.suppress_output {
+            crate::run_journal::ToolOutputDecision::Suppressed
+        } else {
+            crate::run_journal::ToolOutputDecision::Allowed
+        };
+        let _ = journal.record_tool_output_decision(chat_id, execution_key, decision);
         DispatchObservation::default()
     }
 
@@ -5214,6 +5252,7 @@ impl ExecCliCorrelator {
                     OpenExec {
                         doc_id: sub_doc_id.to_owned(),
                         tool_id: id.clone(),
+                        suppress_output: zeron_proto::delegation::is_delegating_command(call),
                     },
                 );
                 self.record_turn_exec(TrackedExecRef {
@@ -5236,12 +5275,13 @@ impl ExecCliCorrelator {
                 {
                     return false;
                 }
-                self.open_execs.remove(&exec_key);
-                let _ = journal.record_tool_output_decision(
-                    chat_id,
-                    &exec_key,
-                    crate::run_journal::ToolOutputDecision::Allowed,
-                );
+                let decision = match self.open_execs.remove(&exec_key) {
+                    Some(open) if open.suppress_output => {
+                        crate::run_journal::ToolOutputDecision::Suppressed
+                    }
+                    _ => crate::run_journal::ToolOutputDecision::Allowed,
+                };
+                let _ = journal.record_tool_output_decision(chat_id, &exec_key, decision);
             }
             _ => {}
         }
@@ -5363,31 +5403,58 @@ fn redact_carried_over_live_event(
     _correlator: &ExecCliCorrelator,
     _event_exec_key: Option<&str>,
 ) -> AgentEvent {
-    let suppressed = seg_folded.iter().any(|part| {
-        matches!(
-            part,
-            MessagePart::Tool {
-                id,
-                privacy_suppressed: true,
-                ..
-            } if id == tool_id
-        )
+    let matched = seg_folded.iter().find_map(|part| match part {
+        MessagePart::Tool {
+            id,
+            call,
+            privacy_suppressed,
+            ..
+        } if id == tool_id => Some((call, *privacy_suppressed)),
+        _ => None,
     });
-    if !suppressed {
-        return event.clone();
+    let suppressed = matched.is_some_and(|(call, privacy_suppressed)| {
+        privacy_suppressed || zeron_proto::delegation::is_delegating_command(call)
+    });
+    if suppressed {
+        return match event {
+            AgentEvent::ToolResult { id, is_error, .. } => AgentEvent::ToolResult {
+                id: id.clone(),
+                is_error: *is_error,
+                output: None,
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: None,
+            },
+            other => other.clone(),
+        };
     }
-    match event {
-        AgentEvent::ToolResult { id, is_error, .. } => AgentEvent::ToolResult {
+    if let (
+        AgentEvent::ToolResult {
+            id,
+            is_error,
+            output,
+            diff,
+            preview_paths,
+            image_payloads,
+            exit_code,
+        },
+        Some((zeron_proto::ToolCall::Exec { command }, _)),
+    ) = (event, matched)
+    {
+        return AgentEvent::ToolResult {
             id: id.clone(),
             is_error: *is_error,
-            output: None,
-            diff: None,
-            preview_paths: Vec::new(),
-            image_payloads: Vec::new(),
-            exit_code: None,
-        },
-        other => other.clone(),
+            output: output
+                .as_deref()
+                .and_then(|raw| zeron_doc::redact_exec_output(command, raw)),
+            diff: diff.clone(),
+            preview_paths: preview_paths.clone(),
+            image_payloads: image_payloads.clone(),
+            exit_code: *exit_code,
+        };
     }
+    event.clone()
 }
 
 fn render_parts(parts: &[MessagePart]) -> Vec<MessagePart> {
@@ -5425,7 +5492,11 @@ fn render_parts_with_policy(
                 execution_key,
             } => {
                 let suppress = *privacy_suppressed;
-                let sanitized = sanitize_tool_call(call);
+                let sanitized = if suppress {
+                    zeron_doc::sanitize_suppressed_tool_call(call)
+                } else {
+                    sanitize_tool_call(call)
+                };
                 let is_display_error = *is_error
                     && matches!(
                         &sanitized,
@@ -5433,6 +5504,7 @@ fn render_parts_with_policy(
                             if server == "zeron" && matches!(tool.as_str(), "show_visual" | "show_image")
                     );
                 let suppress_exec_tail = suppress
+                    || zeron_proto::delegation::is_delegating_command(call)
                     || (!matches!(sanitized, zeron_proto::ToolCall::Exec { .. }) && !is_display_error);
                 MessagePart::Tool {
                     id: id.clone(),
@@ -5860,7 +5932,10 @@ async fn drive_run(
         let notice_key = format!("{chat_id}:{resumed}");
         let already_sent = lock(&inner.legacy_mcp_notice_sent).contains(&notice_key);
         if !already_sent
-            && history_used_legacy_zeron_mcp(&doc.read_entries().unwrap_or_default())
+            && history_used_legacy_zeron_mcp(
+                &doc.read_entries().unwrap_or_default(),
+                Some((&inner.journal, &chat_id)),
+            )
         {
             lock(&inner.legacy_mcp_notice_sent).insert(notice_key);
             request.prompt = format!("<zeron_notice>\n{notice}\n</zeron_notice>\n\n{}", request.prompt);
@@ -10546,7 +10621,7 @@ mod tests {
                 input: None,
             },
         );
-        assert!(history_used_legacy_zeron_mcp(&[legacy_entry.clone()]));
+        assert!(history_used_legacy_zeron_mcp(&[legacy_entry.clone()], None));
 
         // Once the chat has executed a zeron CLI command, no migration notice is needed.
         let cli_entry = tool_entry(
@@ -10555,9 +10630,10 @@ mod tests {
                 command: "zeron tool call whoami".into(),
             },
         );
-        assert!(!history_used_legacy_zeron_mcp(&[legacy_entry, cli_entry]));
+        assert!(!history_used_legacy_zeron_mcp(&[legacy_entry, cli_entry], None));
 
-        // CLI-normalized delegation/display tools alone do not indicate a legacy MCP chat.
+        // Ambiguous delegation/display-only history without journal provenance falls back to
+        // guiding the resumed chat once, while journal provenance distinguishes CLI from native MCP.
         let delegation_only = tool_entry(
             "m3",
             zeron_proto::ToolCall::Mcp {
@@ -10566,12 +10642,202 @@ mod tests {
                 input: None,
             },
         );
-        assert!(!history_used_legacy_zeron_mcp(&[delegation_only]));
+        assert!(history_used_legacy_zeron_mcp(&[delegation_only], None));
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = RunJournal::open(&dir.path().join("journal.sqlite3")).unwrap();
+        let make_keyed_entry = |id: &str, key: &str, tool: &str| zeron_doc::SessionMessageEntry {
+            id: id.into(),
+            role: zeron_doc::MessageRole::Assistant,
+            parts: vec![zeron_doc::MessagePart::Tool {
+                id: format!("{id}-tool"),
+                call: zeron_proto::ToolCall::Mcp {
+                    server: "zeron".into(),
+                    tool: tool.into(),
+                    input: None,
+                },
+                is_error: false,
+                resolved: true,
+                output: None,
+                diff: None,
+                output_ref: None,
+                output_bytes: None,
+                diff_ref: None,
+                diff_stats: None,
+                subagent_ref: None,
+                subagent_status: None,
+                subagent_tail: None,
+                preview_paths: Vec::new(),
+                exit_code: None,
+                output_truncated: false,
+                output_lines: None,
+                review: None,
+                chats: Vec::new(),
+                privacy_suppressed: false,
+                execution_key: Some(key.into()),
+            }],
+            created_at: 1,
+            device_id: "dev".into(),
+            status: Some(zeron_doc::MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        };
+        journal
+            .append_with_execution_key(
+                "chat-cli",
+                &AgentEvent::ToolCall {
+                    id: "m4-tool".into(),
+                    call: zeron_proto::ToolCall::Exec {
+                        command: r#"zeron tool call create_chat '{"prompt":"hi"}'"#.into(),
+                    },
+                },
+                Some("ek-cli"),
+            )
+            .unwrap();
+        assert!(!history_used_legacy_zeron_mcp(
+            &[make_keyed_entry("m4", "ek-cli", "create_chat")],
+            Some((&journal, "chat-cli")),
+        ));
+
+        journal
+            .append_with_execution_key(
+                "chat-legacy",
+                &AgentEvent::ToolCall {
+                    id: "m5-tool".into(),
+                    call: zeron_proto::ToolCall::Mcp {
+                        server: "zeron".into(),
+                        tool: "show_image".into(),
+                        input: None,
+                    },
+                },
+                Some("ek-legacy"),
+            )
+            .unwrap();
+        assert!(history_used_legacy_zeron_mcp(
+            &[make_keyed_entry("m5", "ek-legacy", "show_image")],
+            Some((&journal, "chat-legacy")),
+        ));
+
         assert!(
             legacy_mcp_migration_notice(ZeronToolsMode::CliOnly)
                 .unwrap()
                 .contains("zeron tool call")
         );
         assert!(legacy_mcp_migration_notice(ZeronToolsMode::LegacyMcp).is_none());
+    }
+
+    #[test]
+    fn carried_over_live_event_redacts_secrets_and_suppresses_delegation() {
+        let mut folded = Vec::new();
+        let exec_call = AgentEvent::ToolCall {
+            id: "t-cli".into(),
+            call: zeron_proto::ToolCall::Exec {
+                command: "zeron tool call list_devices".into(),
+            },
+        };
+        fold_event_into_parts(&mut folded, &exec_call);
+        let raw_result = AgentEvent::ToolResult {
+            id: "t-cli".into(),
+            is_error: false,
+            output: Some("ubuntu-xeon online\nAuthorization: Bearer sk-secret-777777\n".into()),
+            diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+            exit_code: Some(0),
+        };
+        fold_event_into_parts(&mut folded, &raw_result);
+        let correlator = ExecCliCorrelator::default();
+        let published = redact_carried_over_live_event(
+            &raw_result,
+            &folded,
+            "t-cli",
+            false,
+            &correlator,
+            None,
+        );
+        let AgentEvent::ToolResult { output, .. } = published else {
+            panic!("expected ToolResult");
+        };
+        let text = output.as_deref().unwrap();
+        assert!(text.contains("ubuntu-xeon online"), "{text}");
+        assert!(!text.contains("sk-secret-777777"), "{text}");
+
+        let mut del_folded = Vec::new();
+        fold_event_into_parts(
+            &mut del_folded,
+            &AgentEvent::ToolCall {
+                id: "t-del".into(),
+                call: zeron_proto::ToolCall::Exec {
+                    command: r#"bash -c 'zeron tool call send_message "{\"chat\":\"c1\",\"message\":\"secret\"}"'"#.into(),
+                },
+            },
+        );
+        let del_result = AgentEvent::ToolResult {
+            id: "t-del".into(),
+            is_error: false,
+            output: Some("PRIVATE_DELEGATION_OUTPUT".into()),
+            diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+            exit_code: Some(0),
+        };
+        let published_del = redact_carried_over_live_event(
+            &del_result,
+            &del_folded,
+            "t-del",
+            false,
+            &correlator,
+            None,
+        );
+        let AgentEvent::ToolResult {
+            output, exit_code, ..
+        } = published_del
+        else {
+            panic!("expected ToolResult");
+        };
+        assert!(output.is_none());
+        assert!(exit_code.is_none());
+    }
+
+    #[test]
+    fn history_replay_keeps_privacy_suppressed_exec_commands_masked() {
+        let entry = zeron_doc::SessionMessageEntry {
+            id: "m1".into(),
+            role: zeron_doc::MessageRole::Assistant,
+            parts: vec![zeron_doc::MessagePart::Tool {
+                id: "t1".into(),
+                call: zeron_proto::ToolCall::Exec {
+                    command: "./wrapper.sh --secret PRIVATE_ARG".into(),
+                },
+                is_error: false,
+                resolved: true,
+                output: Some("PRIVATE_OUTPUT".into()),
+                diff: None,
+                output_ref: None,
+                output_bytes: None,
+                diff_ref: None,
+                diff_stats: None,
+                subagent_ref: None,
+                subagent_status: None,
+                subagent_tail: None,
+                preview_paths: Vec::new(),
+                exit_code: Some(0),
+                output_truncated: false,
+                output_lines: None,
+                review: None,
+                chats: Vec::new(),
+                privacy_suppressed: true,
+                execution_key: None,
+            }],
+            created_at: 1,
+            device_id: "dev".into(),
+            status: Some(zeron_doc::MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        };
+        let prompt = format_history_prompt(&[entry], "next", "intro").unwrap();
+        assert!(!prompt.contains("PRIVATE_ARG"), "{prompt}");
+        assert!(!prompt.contains("PRIVATE_OUTPUT"), "{prompt}");
+        assert!(prompt.contains("zeron [redacted]"), "{prompt}");
     }
 }

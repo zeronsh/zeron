@@ -39,6 +39,9 @@ pub fn read(
     let ToolCall::Exec { command } = &exchange.call else {
         return Err(ToolOutputError::NotACommand);
     };
+    if zeron_proto::delegation::is_delegating_command(&exchange.call) {
+        return Err(ToolOutputError::NotACommand);
+    }
     let result = exchange.result.ok_or(ToolOutputError::NotFinished)?;
     match journal.tool_output_decision(chat, execution_key)? {
         Some(ToolOutputDecision::Allowed) => {}
@@ -335,6 +338,30 @@ mod tests {
         assert!(chunk.text.contains("ubuntu-xeon online"), "{}", chunk.text);
         assert!(!chunk.text.contains("sk-secret-123456"), "{}", chunk.text);
         assert_eq!(chunk.exit_code, Some(0));
+    }
+
+    #[test]
+    fn zeron_delegation_exec_stays_suppressed_even_when_journal_allowed() {
+        let (_dir, journal) = journal(&[
+            exec(
+                "t1",
+                r#"zeron tool call send_message '{"chat":"c1","message":"private body"}'"#,
+            ),
+            result("t1", "PRIVATE_DELEGATION_RESULT", Some(0)),
+            exec(
+                "t2",
+                r#"bash -c 'zeron tool call create_chat "{\"prompt\":\"secret task\"}"'"#,
+            ),
+            result("t2", "PRIVATE_WRAPPED_RESULT", Some(0)),
+        ]);
+        assert!(matches!(
+            read(&journal, "chat-1", "t1", &key_for("t1"), 0),
+            Err(ToolOutputError::NotACommand)
+        ));
+        assert!(matches!(
+            read(&journal, "chat-1", "t2", &key_for("t2"), 0),
+            Err(ToolOutputError::NotACommand)
+        ));
     }
 
     #[test]

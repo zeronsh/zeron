@@ -88,7 +88,7 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
         return None;
     };
     if *privacy_suppressed {
-        *call = sanitize_tool_call(call);
+        *call = crate::parts::sanitize_suppressed_tool_call(call);
         *output = None;
         *output_ref = None;
         *output_bytes = None;
@@ -100,16 +100,48 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
         *diff_stats = None;
         return None;
     }
+    let orig_exec_command = match call {
+        zeron_proto::ToolCall::Exec { command } => Some(command.clone()),
+        _ => None,
+    };
+    let orig_delegating = zeron_proto::delegation::is_delegating_command(call);
     *call = sanitize_tool_call(call);
+    if orig_delegating {
+        *output = None;
+        *output_ref = None;
+        *output_bytes = None;
+        *exit_code = None;
+        *output_truncated = false;
+        *output_lines = None;
+    }
     let mut payload = SidecarPayload {
         part_id: id.clone(),
         output: None,
         diff: None,
     };
-    if output_ref.is_none()
+    if !orig_delegating
+        && output_ref.is_none()
         && let Some(full) = output.take()
     {
-        if full.trim().is_empty() {
+        if let Some(ref command) = orig_exec_command {
+            let prints_secrets = zeron_proto::redact::command_prints_secrets(command);
+            match crate::parts::redact_exec_output(command, &full) {
+                None => {
+                    *output = None;
+                }
+                Some(redacted) if prints_secrets => {
+                    *output = Some(redacted);
+                    *output_bytes = Some(full.len() as u64);
+                    *output_ref = None;
+                }
+                Some(redacted) => {
+                    *output = summarize_tool_output(&redacted);
+                    *output_bytes = Some(redacted.len() as u64);
+                    *output_ref = Some(format!("{chat_id}/{id}"));
+                    payload.output = Some(redacted);
+                }
+            }
+        } else if full.trim().is_empty() {
             *output = None;
         } else {
             *output = summarize_tool_output(&full);
@@ -117,10 +149,20 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
             *output_ref = Some(format!("{chat_id}/{id}"));
             payload.output = Some(full);
         }
-    } else if let Some(existing) = output.as_deref()
-        && existing.len() > COMMAND_TAIL_MAX_BYTES
+    } else if !orig_delegating
+        && let Some(existing) = output.as_deref()
     {
-        *output = summarize_tool_output(existing);
+        if let Some(ref command) = orig_exec_command {
+            match crate::parts::redact_exec_output(command, existing) {
+                None => *output = None,
+                Some(redacted) if redacted.len() > COMMAND_TAIL_MAX_BYTES => {
+                    *output = summarize_tool_output(&redacted);
+                }
+                Some(redacted) => *output = Some(redacted),
+            }
+        } else if existing.len() > COMMAND_TAIL_MAX_BYTES {
+            *output = summarize_tool_output(existing);
+        }
     }
     if let Some(full) = diff.take() {
         *diff_stats = Some(vec![diff_stat(&full)]);
@@ -397,10 +439,12 @@ mod tests {
             panic!("expected tool part");
         };
         let s = serde_json::to_string(call).unwrap();
-        assert!(!s.contains("[redacted]"), "command must not be replaced with [redacted]: {s}");
-        assert_eq!(output.as_deref(), Some("SECRET_RESULT_BODY"));
-        assert_eq!(*output_bytes, Some(18));
-        assert_eq!(*exit_code, Some(0));
+        assert!(!s.contains("SECRET_MSG"), "wrapped delegation payload must be redacted: {s}");
+        assert!(s.contains("send_message"), "tool label remains visible: {s}");
+        assert!(output.is_none(), "wrapped delegation output must be suppressed");
+        assert!(output_bytes.is_none());
+        assert!(exit_code.is_none());
+        assert!(rebuilt.sidecar.is_empty());
     }
 
     #[test]
@@ -485,7 +529,7 @@ mod tests {
         assert_eq!(
             call,
             &ToolCall::Exec {
-                command: "./opaque-wrapper.sh --secret SUPER_PRIVATE_ARG".into(),
+                command: "zeron [redacted]".into(),
             }
         );
         assert!(output.is_none());
@@ -495,5 +539,119 @@ mod tests {
         assert!(diff_ref.is_none());
         assert!(diff_stats.is_none());
         assert!(exit_code.is_none());
+    }
+
+    #[test]
+    fn rebuild_redacts_cli_output_in_preview_and_sidecar_and_withholds_secret_commands() {
+        let source = SessionDoc::init("c-cli-redact").unwrap();
+        source
+            .push_message(&SessionMessageEntry {
+                id: "m1".into(),
+                role: MessageRole::Assistant,
+                parts: vec![
+                    MessagePart::Tool {
+                        id: "t-cli".into(),
+                        call: ToolCall::Exec {
+                            command: "zeron tool call list_devices".into(),
+                        },
+                        is_error: false,
+                        resolved: true,
+                        output: Some(
+                            "ubuntu-xeon online\nAuthorization: Bearer sk-secret-999999\n".into(),
+                        ),
+                        diff: None,
+                        output_ref: None,
+                        output_bytes: None,
+                        diff_ref: None,
+                        diff_stats: None,
+                        subagent_ref: None,
+                        subagent_status: None,
+                        subagent_tail: None,
+                        preview_paths: Vec::new(),
+                        exit_code: Some(0),
+                        output_truncated: false,
+                        output_lines: Some(2),
+                        review: None,
+                        chats: Vec::new(),
+                        privacy_suppressed: false,
+                        execution_key: None,
+                    },
+                    MessagePart::Tool {
+                        id: "t-secret-cmd".into(),
+                        call: ToolCall::Exec {
+                            command: "cat .env".into(),
+                        },
+                        is_error: false,
+                        resolved: true,
+                        output: Some("DB_PASSWORD=super-secret-value\n".into()),
+                        diff: None,
+                        output_ref: None,
+                        output_bytes: None,
+                        diff_ref: None,
+                        diff_stats: None,
+                        subagent_ref: None,
+                        subagent_status: None,
+                        subagent_tail: None,
+                        preview_paths: Vec::new(),
+                        exit_code: Some(0),
+                        output_truncated: false,
+                        output_lines: Some(1),
+                        review: None,
+                        chats: Vec::new(),
+                        privacy_suppressed: false,
+                        execution_key: None,
+                    },
+                ],
+                created_at: 1_700_000_000_000,
+                device_id: "dev-1".into(),
+                status: Some(MessageStatus::Complete),
+                duration_ms: None,
+                continuation_of: None,
+            })
+            .unwrap();
+
+        let rebuilt = rebuild_thin_doc(&source).unwrap();
+        let entries = rebuilt.doc.read_entries().unwrap();
+        let MessagePart::Tool {
+            output: cli_out, ..
+        } = &entries[0].parts[0]
+        else {
+            panic!("expected cli tool part");
+        };
+        let cli_preview = cli_out.as_deref().unwrap();
+        assert!(cli_preview.contains("ubuntu-xeon online"), "{cli_preview}");
+        assert!(
+            !cli_preview.contains("sk-secret-999999"),
+            "preview must redact credentials: {cli_preview}"
+        );
+        let cli_sidecar = rebuilt
+            .sidecar
+            .iter()
+            .find(|p| p.part_id == "t-cli")
+            .and_then(|p| p.output.as_deref())
+            .expect("expected sidecar for t-cli");
+        assert!(cli_sidecar.contains("ubuntu-xeon online"), "{cli_sidecar}");
+        assert!(
+            !cli_sidecar.contains("sk-secret-999999"),
+            "sidecar must redact credentials: {cli_sidecar}"
+        );
+
+        let MessagePart::Tool {
+            output: secret_out,
+            output_ref: secret_ref,
+            ..
+        } = &entries[0].parts[1]
+        else {
+            panic!("expected secret command part");
+        };
+        assert_eq!(
+            secret_out.as_deref(),
+            Some(zeron_proto::redact::SECRET_OUTPUT_WITHHELD)
+        );
+        assert!(secret_ref.is_none());
+        assert!(
+            rebuilt.sidecar.iter().all(|p| p.part_id != "t-secret-cmd"),
+            "secret-printing commands must not emit sidecar output"
+        );
     }
 }

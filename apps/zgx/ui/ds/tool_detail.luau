@@ -554,10 +554,13 @@ local function call_needs_block(t: Tool, embedded: boolean): boolean
 	if not embedded then
 		return true
 	end
-	if t.prose then
-		return t.call ~= t.target
+	if t.kind == "exec" then
+		if t.prose then
+			return t.call ~= t.target
+		end
+		return string.find(t.call, "\n", 1, true) ~= nil
 	end
-	return string.find(t.call, "\n", 1, true) ~= nil
+	return t.call ~= t.target
 end
 
 local function call_header(now: () -> Tool, embedded: boolean): Node
