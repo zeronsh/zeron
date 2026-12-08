@@ -9,6 +9,7 @@ local locale = require("@self/locale")
 local ReplyPicture = require("@self/reply_picture")
 local FoldButton = require("@self/fold_button")
 local Tooltip = require("@self/tooltip")
+local motion = require("@self/motion")
 
 export type Kind = "exec" | "read" | "edit" | "write" | "search" | "glob" | "web" | "todo" | "agent" | "thought" | "cloud" | "git"
 export type Tool = {
@@ -18,6 +19,8 @@ export type Tool = {
 	subagent: { ref: string, title: string?, status: string? }?,
 	target: string?,
 	call: string?,
+	call_raw: string?,
+	copy_command: string?,
 	prose: boolean?,
 	live: boolean?,
 	added: number?,
@@ -130,28 +133,6 @@ local function line_of(t: Tool): string
 	return (string.gsub(t.target or "", "%s+", " "))
 end
 
-local function call_block(now: () -> Tool): Node
-	return ui.div {
-		ml = ui.raw(GUTTER, "under the line's words, past the tree's gutter"),
-		mb = "$space.1",
-		px = "$space.3",
-		py = "$space.2",
-		rounded = "$radius.md",
-		bg = "$zeron.code.wash",
-		ui.text {
-			function(): string
-				return now().call or ""
-			end,
-			literal = true,
-			wrap = true,
-			font = if now().prose then nil else "$font.mono",
-			text_size = if now().prose then "$font.size.sm" else "$font.size.xs",
-			line_height = if now().prose then "$font.line.sm" else "$font.line.xs",
-			color = "$text.secondary",
-		},
-	}
-end
-
 local function tool_pictures(now: () -> Tool, shown: ReplyPicture.Pictures): Node
 	local function entries(): { ReplyPicture.Entry }
 		local out = {}
@@ -170,35 +151,49 @@ local Opened = ui.component(function(props: { now: () -> Tool, pictures: ReplyPi
 	local pictures = props.pictures
 	return ui.column {
 		w_full = true,
-		ui.show(function(): boolean
-			return now().call ~= nil
-		end, call_block(now)),
+		min_w = 0,
 		if pictures
 			then ui.show(
 				function(): boolean
 					local list = now().pictures
 					return list ~= nil and #list > 0
 				end,
-				ui.div {
-					ml = ui.raw(GUTTER, "under the line's words, past the tree's gutter"),
-					mt = "$space.1",
-					mb = "$space.1",
-					tool_pictures(now, pictures),
-				}
+				function(): Node
+					return ui.div {
+						px = "$space.3",
+						py = "$space.2",
+						tool_pictures(now, pictures),
+					}
+				end
 			)
 			else nil,
 		ui.show(
 			function(): boolean
 				return ToolDetail.has(now() :: any)
 			end,
-			ui.div {
-				ml = ui.raw(GUTTER, "under the line's words, past the tree's gutter"),
-				mb = "$space.1",
-				ToolDetail.ToolDetail { tool = now :: any },
-			}
+			function(): Node
+				return ToolDetail.ToolDetail { tool = now :: any, embedded = true }
+			end
 		),
 	}
 end)
+
+local function single_line_command(t: Tool): string
+	local raw = if type(t.call_raw) == "string" and t.call_raw ~= ""
+		then t.call_raw
+		elseif type(t.call) == "string" and t.call ~= "" then t.call
+		else (t.target or "")
+	local nl = string.find(raw, "\n", 1, true)
+	local first = if nl then string.sub(raw, 1, nl - 1) else raw
+	return (string.gsub(first, "%s+$", ""))
+end
+
+local function copy_command_text(t: Tool): string
+	if type(t.copy_command) == "string" and t.copy_command ~= "" then
+		return t.copy_command
+	end
+	return ""
+end
 
 local function target_line(now: () -> Tool): Node
 	local clip, text = ui.ref(), ui.ref()
@@ -548,8 +543,11 @@ local function row(
 		local list = now().pictures
 		return pictures ~= nil and list ~= nil and #list > 0
 	end
+	local function has_expandable(): boolean
+		return has_call() or has_detail() or has_pictures()
+	end
 	local function showing(): boolean
-		if not (has_call() or has_detail() or has_pictures()) then
+		if not has_expandable() then
 			return false
 		end
 		return CALLS_OPEN:get()[id] == true
@@ -578,72 +576,74 @@ local function row(
 			return if n.target then `{v} {line_of(n)}` else v
 		end
 	end
-	return ui.column {
-		w_full = true,
-		relative = true,
-		on_resize = resized,
-		ui.canvas {
-			absolute = true,
-			left = 0,
-			top = 0,
-			bottom = 0,
-			w = BRANCH_END + 1,
-			pointer_events = "none",
-			draw = function(c, _, h)
-				local mid = ROW / 2
-				c:fill(branch_of(h, below()), "$zeron.tree")
-			end,
-		},
-		ui.button {
-			w_full = true,
-			h = ROW,
-			p = 0,
+	local function toggle()
+		local sub = lane()
+		if sub and open_subagent then
+			open_subagent(sub)
+			return
+		end
+		if has_expandable() then
+			CALLS_OPEN:set_key(id, if showing() then nil else true)
+		end
+	end
+	local function glyph_node(): Node
+		return ui.div {
+			w = GLYPH_SIZE,
+			h = GLYPH_SIZE,
+			shrink = 0,
 			items = "center",
-			relative = true,
+			justify = "center",
+			ui.show(
+				reviewed(now),
+				function(): Node
+					return review_glyph(now, GLYPH_SIZE)
+				end,
+				function(): Node
+					return ui.div {
+						color = tint,
+						if settled
+							then Icon { name = GLYPH[t.kind], size = GLYPH_SIZE }
+							else ui.show(
+								running,
+								function(): Node
+									return status.StatusIcon { kind = "working", size = GLYPH_SIZE }
+								end,
+								function(): Node
+									return Icon {
+										name = GLYPH[t.kind],
+										size = GLYPH_SIZE,
+									}
+								end
+							),
+					}
+				end
+			),
+		}
+	end
+	local function standard_header(): Node
+		return ui.button {
+			w_full = true,
+			min_w = 0,
+			h = ROW - 2,
+			pl = "$zeron.space.snug",
+			pr = "$space.2",
+			gap = "$space.2",
+			items = "center",
 			overflow = "hidden",
-			bg = "#00000000",
-			hover = { bg = "#00000000" },
-			active = { bg = "#00000000" },
+			bg = function(): string
+				return if showing() then "$surface.base" else "#00000000"
+			end,
+			hover = if opens then { bg = "$hover" } else { bg = "#00000000" },
+			active = if opens then { bg = "$pressed" } else { bg = "#00000000" },
 			focusable = opens,
 			focus = if opens then control.ring else { border = 0 },
 			selectable = false,
 			label = label,
 			expanded = if opens then showing else nil,
 			cursor = if opens then "pointer" else nil,
-			on_click = function()
-				local sub = lane()
-				if sub and open_subagent then
-					open_subagent(sub)
-					return
-				end
-				if has_call() or has_detail() or has_pictures() then
-					local all = table.clone(CALLS_OPEN:peek())
-					all[id] = not showing()
-					CALLS_OPEN:set(all)
-				end
-			end,
-			ui.div {
-				absolute = true,
-				left = GLYPH_LEFT,
-				top = (ROW - GLYPH_SIZE) / 2,
-				w = GLYPH_SIZE,
-				h = GLYPH_SIZE,
-				ui.show(
-					reviewed(now),
-					review_glyph(now, GLYPH_SIZE),
-					ui.div {
-						color = tint,
-						if settled
-							then Icon { name = GLYPH[t.kind], size = GLYPH_SIZE }
-							else ui.show(running, status.StatusIcon { kind = "working", size = GLYPH_SIZE }, Icon {
-								name = GLYPH[t.kind],
-								size = GLYPH_SIZE,
-							}),
-					}
-				),
-			},
+			on_click = toggle,
+			glyph_node(),
 			ui.row {
-				pl = ui.raw(GUTTER, "past the tree's gutter"),
 				grow = 1,
 				min_w = 0,
 				gap = "$space.1",
@@ -661,32 +661,36 @@ local function row(
 					function(): boolean
 						return now().target ~= nil
 					end,
-					FadeText {
-						function(): string
-							return line_of(now())
-						end,
-						literal = true,
-						shrink = 1,
-						font = "$font.mono",
-						text_size = "$font.size.sm",
-						color = "$text.primary",
-					}
+					function(): Node
+						return FadeText {
+							function(): string
+								return line_of(now())
+							end,
+							literal = true,
+							shrink = 1,
+							font = "$font.mono",
+							text_size = "$font.size.sm",
+							color = "$text.primary",
+						}
+					end
 				),
 				if COUNTS[t.kind] or t.added ~= nil
 					then ui.show(
 					function(): boolean
 						return now().added ~= nil
 					end,
-					ui.text {
-						function(): string
-							return `+{now().added or 0}`
-						end,
-						shrink = 0,
-						tabular = true,
-						font = "$font.mono",
-						text_size = "$font.size.xs",
-						color = "$success",
-					}
+					function(): Node
+						return ui.text {
+							function(): string
+								return `+{now().added or 0}`
+							end,
+							shrink = 0,
+							tabular = true,
+							font = "$font.mono",
+							text_size = "$font.size.xs",
+							color = "$success",
+						}
+					end
 				)
 					else nil,
 				if COUNTS[t.kind] or t.removed ~= nil
@@ -695,21 +699,201 @@ local function row(
 						local r = now().removed
 						return r ~= nil and r > 0
 					end,
-					ui.text {
-						function(): string
-							return `−{now().removed or 0}`
-						end,
-						shrink = 0,
-						tabular = true,
-						font = "$font.mono",
-						text_size = "$font.size.xs",
-						color = "$danger",
-					}
+					function(): Node
+						return ui.text {
+							function(): string
+								return `−{now().removed or 0}`
+							end,
+							shrink = 0,
+							tabular = true,
+							font = "$font.mono",
+							text_size = "$font.size.xs",
+							color = "$danger",
+						}
+					end
 				)
 					else nil,
 			},
+			ui.show(
+				function(): boolean
+					return lane() == nil and has_expandable()
+				end,
+				function(): Node
+					return ui.div {
+						w = 14,
+						h = 14,
+						shrink = 0,
+						items = "center",
+						justify = "center",
+						color = function(): string
+							return if showing() then "$text.secondary" else "$text.tertiary"
+						end,
+						Icon {
+							name = function()
+								return if showing() then "alt-arrow-down" else "alt-arrow-right"
+							end,
+							size = 12,
+						},
+					}
+				end
+			),
+			ui.show(
+				function(): boolean
+					return lane() ~= nil
+				end,
+				function(): Node
+					return ui.div {
+						w = 14,
+						h = 14,
+						shrink = 0,
+						items = "center",
+						justify = "center",
+						color = "$text.tertiary",
+						Icon { name = "arrow-up-right", size = 12 },
+					}
+				end
+			),
+		}
+	end
+	local function expanded_exec_header(): Node
+		return ui.row {
+			w_full = true,
+			min_w = 0,
+			h = ROW - 2,
+			pl = "$zeron.space.snug",
+			pr = "$space.1",
+			gap = "$space.2",
+			items = "center",
+			bg = "$surface.base",
+			ui.row {
+				grow = 1,
+				min_w = 0,
+				gap = "$space.1",
+				items = "center",
+				ui.button {
+					h = 24,
+					p = 0,
+					gap = "$space.2",
+					shrink = 0,
+					items = "center",
+					rounded = "$radius.sm",
+					bg = "#00000000",
+					color = "$text.secondary",
+					hover = { bg = "#00000000", color = "$text.primary" },
+					active = { bg = "#00000000", color = "$text.primary" },
+					focus = control.ring,
+					selectable = false,
+					label = label,
+					expanded = true,
+					cursor = "pointer",
+					on_click = toggle,
+					glyph_node(),
+					ui.text {
+						verb,
+						literal = true,
+						shrink = 0,
+						text_size = "$font.size.sm",
+					},
+				},
+				ui.scroll_x {
+					grow = 1,
+					min_w = 0,
+					fade_x = { 12, 24 },
+					fade_overflow = true,
+					class = "tool-command-scroll",
+					ui.presence(function(): string
+						return single_line_command(now())
+					end, function(cmd: string): Node
+						return ToolDetail.highlighted_node(cmd, "shell", {
+							shrink = 0,
+							pr = "$space.2",
+							color = "$text.primary",
+						})
+					end),
+				},
+			},
+			ui.row {
+				shrink = 0,
+				gap = ui.raw(2, "tight icon pair"),
+				items = "center",
+				selectable = false,
+				ui.show(
+					function(): boolean
+						local c = now().copy_command
+						return type(c) == "string" and c ~= ""
+					end,
+					function(): Node
+						return ToolDetail.CopyButton {
+							text = function(): string
+								return copy_command_text(now())
+							end,
+							compact = true,
+						}
+					end
+				),
+				ui.button {
+					label = locale.t("common.close"),
+					w = 22,
+					h = 22,
+					p = 0,
+					shrink = 0,
+					items = "center",
+					justify = "center",
+					rounded = "$radius.sm",
+					bg = "#00000000",
+					color = "$text.tertiary",
+					hover = { bg = "$hover", color = "$text.primary" },
+					active = { bg = "$pressed" },
+					focus = control.ring,
+					cursor = "pointer",
+					selectable = false,
+					on_click = toggle,
+					Icon { name = "alt-arrow-down", size = 12 },
+				},
+			},
+		}
+	end
+	return ui.column {
+		w_full = true,
+		relative = true,
+		on_resize = resized,
+		ui.canvas {
+			absolute = true,
+			left = 0,
+			top = 0,
+			bottom = 0,
+			w = BRANCH_END + 1,
+			pointer_events = "none",
+			draw = function(c, _, h)
+				c:fill(branch_of(h, below()), "$zeron.tree")
+			end,
 		},
-		ui.show(showing, Opened { now = now, pictures = pictures }),
+		ui.column {
+			w_full = true,
+			pl = ui.raw(BRANCH_END, "past the tree's branch"),
+			pb = function(): string | number
+				return if showing() then "$zeron.space.tight" else 0
+			end,
+			ui.column {
+				w_full = true,
+				min_w = 0,
+				rounded = "$radius.lg",
+				overflow = "hidden",
+				border = 1,
+				border_color = function(): string
+					return if showing() then "$zeron.prose.code.edge" else "#00000000"
+				end,
+				bg = function(): string
+					return if showing() then "$zeron.prose.code.bg" else "#00000000"
+				end,
+				if t.kind == "exec"
+					then ui.show(showing, expanded_exec_header, standard_header)
+					else standard_header(),
+				ui.show(showing, function(): Node
+					return Opened { now = now, pictures = pictures }
+				end),
+			},
+		},
 	}
 end
 
@@ -913,11 +1097,13 @@ return ui.component(function(props: Props): Node
 		return s
 	end)
 	local mounted = ui.use_state(opened:peek())
+	local chevron_open = ui.use_state(opened:peek())
 	local tree_made = ui.use_state(opened:peek())
 	local unfolded = ui.use_state(opened:peek())
 	local folding: (() -> ())? = nil
 	ui.effect(function()
 		local on = opened:get()
+		chevron_open:set(on)
 		if folding then
 			folding()
 			folding = nil
@@ -1083,7 +1269,36 @@ return ui.component(function(props: Props): Node
 				end,
 				on_press = function() end,
 				on_release = function() end,
-				if working then ui.show(live, status.StatusIcon { kind = "working", size = LOADER }) else nil,
+				ui.div {
+					w = LOADER,
+					h = LOADER,
+					shrink = 0,
+					items = "center",
+					justify = "center",
+					if working
+						then ui.show(
+							live,
+							status.StatusIcon { kind = "working", size = LOADER },
+							ui.div {
+								w = 12,
+								h = 12,
+								items = "center",
+								justify = "center",
+								color = "$text.tertiary",
+								rotate = motion.spring(chevron_open, { from = 0, to = 90, stiffness = 380, damping = 30 }),
+								Icon { name = "alt-arrow-right", size = 12 },
+							}
+						)
+						else ui.div {
+							w = 12,
+							h = 12,
+							items = "center",
+							justify = "center",
+							color = "$text.tertiary",
+							rotate = motion.spring(chevron_open, { from = 0, to = 90, stiffness = 380, damping = 30 }),
+							Icon { name = "alt-arrow-right", size = 12 },
+						},
+				},
 				FadeText { title, roll = working, glide = false, grow = 1, text_size = "$font.size.sm" },
 			}
 		),

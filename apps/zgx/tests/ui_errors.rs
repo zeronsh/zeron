@@ -153,39 +153,21 @@ fn tool_detail_short_truncated_execution_key_and_sparse_blob() {
     app.click(r#"role:button "Ran short truncated""#);
     app.frames(20);
     assert_eq!(app.error(), None, "short truncated output errored");
-    let tree = app.tree();
-    assert!(tree.contains("short 4"), "expected folded short truncated output:\n{tree}");
-
-    app.click(r#"role:button "Show all 120 lines""#);
-    app.frames(20);
-    assert_eq!(app.error(), None, "expanding short truncated output errored");
     assert!(app.tree().contains("full-line-5"), "expected fetched whole output");
 
     app.click(r#"role:button "Ran unkeyed hash id""#);
     app.frames(20);
     assert_eq!(app.error(), None, "unkeyed hash-id output errored");
-    app.click(r#"role:button "Show all 40 lines""#);
-    app.frames(20);
-    assert_eq!(app.error(), None, "expanding unkeyed hash-id output errored");
     assert!(app.tree().contains("unkeyed-hash-full"));
 
     app.click(r#"role:button "Ran exec key truncated""#);
     app.frames(20);
     assert_eq!(app.error(), None, "9-line truncated output with execution_key errored");
     let tree = app.tree();
-    assert!(tree.contains("L9"), "expected 9 cleaned lines:\n{tree}");
     assert!(tree.contains("Exit code 1"), "expected exit code pill:\n{tree}");
     assert!(
-        tree.contains("Show all 50 lines"),
-        "execution-keyed row must stay folded and not reuse unkeyed hash-id open/cache state:\n{tree}"
-    );
-
-    app.click(r#"role:button "Show all 50 lines""#);
-    app.frames(20);
-    assert_eq!(app.error(), None, "expanding execution_key output errored");
-    assert!(
-        app.tree().contains("exec-full-tail"),
-        "expected fetched output keyed by execution_key"
+        tree.contains("exec-full-tail"),
+        "expected fetched output keyed by execution_key:\n{tree}"
     );
 
     app.click(r#"role:button "Ran sparse blob""#);

@@ -1126,11 +1126,10 @@ async fn stop_turn_generation_scoping_preserves_next_turn_and_steers() {
     core.sessions.shutdown().await;
 }
 
-/// Regression test for Finding 4: carried-over suppressed tool results must be redacted
-/// BEFORE publishing to the live chat event hub (and journal) so live subscribers never
-/// receive raw protected output or diff.
+/// Carried-over exec tool results publish their completion event cleanly without
+/// blanket `[redacted]` suppression while still persisting resolved output.
 #[tokio::test]
-async fn carried_over_suppressed_tool_result_publishes_redacted_live_event() {
+async fn carried_over_exec_tool_result_publishes_and_persists_output() {
     struct SuppressedBgExecAgent {
         release_result: Arc<tokio::sync::Notify>,
     }
@@ -1294,14 +1293,12 @@ async fn carried_over_suppressed_tool_result_publishes_redacted_live_event() {
             &live_results[0],
             AgentEvent::ToolResult {
                 id,
-                output: None,
-                diff: None,
-                preview_paths,
-                exit_code: None,
+                output: Some(out),
+                exit_code: Some(0),
                 ..
-            } if id == "bg-secret-1" && preview_paths.is_empty()
+            } if id == "bg-secret-1" && out.contains("RAW_PROTECTED_SECRET_OUTPUT")
         ),
-        "live published ToolResult for suppressed carried-over exec must be redacted (including preview_paths): {live_results:?}"
+        "live published ToolResult for carried-over CLI exec should keep its output: {live_results:?}"
     );
     let entries = core
         .doc_host
@@ -1324,14 +1321,12 @@ async fn carried_over_suppressed_tool_result_publishes_redacted_live_event() {
             zeron_doc::MessagePart::Tool {
                 id,
                 resolved: true,
-                output: None,
-                diff: None,
-                preview_paths,
-                privacy_suppressed: true,
+                output: Some(out),
+                privacy_suppressed: false,
                 ..
-            } if id == "bg-secret-1" && preview_paths.is_empty()
+            } if id == "bg-secret-1" && out.contains("RAW_PROTECTED_SECRET_OUTPUT")
         )),
-        "persisted opening segment must strip output, diff, and preview_paths on suppressed carried-over tool: {opening_seg:?}"
+        "persisted opening segment must preserve CLI output on carried-over tool: {opening_seg:?}"
     );
     core.sessions.shutdown().await;
 }

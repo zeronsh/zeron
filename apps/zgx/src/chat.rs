@@ -6742,8 +6742,22 @@ fn tool_row(part: &Json, live: bool) -> Option<Value> {
     if let Some(target) = &target {
         fields.push(("target", Value::from(target.as_str())));
     }
-    if let Some(call) = call_text(part).filter(|c| Some(c) != target.as_ref()) {
+    if let Some(call) = call_text(part).filter(|c| Some(c) != target.as_ref() || c.chars().count() > 56) {
         fields.push(("call", Value::from(call.as_str())));
+        if kind == "exec"
+            && let Some(raw) = part["call"]["command"]
+                .as_str()
+                .map(str::trim_end)
+                .filter(|r| !r.is_empty() && *r != call)
+        {
+            fields.push(("call_raw", Value::from(raw)));
+        }
+    }
+    if part["call"]["kind"].as_str() == Some("exec")
+        && let Some(cmd) = part["call"]["command"].as_str().filter(|c| !c.trim().is_empty())
+        && !is_redacted_placeholder(cmd)
+    {
+        fields.push(("copy_command", Value::from(cmd)));
     }
     if part["isError"].as_bool() == Some(true) {
         fields.push(("failed", Value::Bool(true)));
@@ -6803,6 +6817,7 @@ fn call_text(part: &Json) -> Option<String> {
     };
     let text = match call["kind"].as_str().unwrap_or_default() {
         "exec" => s("command")?.to_owned(),
+        "readFile" => s("path")?.to_owned(),
         "search" => match s("path") {
             Some(path) => format!("{} in {path}", s("pattern")?),
             None => s("pattern")?.to_owned(),
@@ -6847,6 +6862,11 @@ fn call_text(part: &Json) -> Option<String> {
         lines.push(format!("… {more} more lines"));
     }
     Some(lines.join("\n"))
+}
+
+fn is_redacted_placeholder(command: &str) -> bool {
+    let trimmed = command.trim();
+    trimmed == "zeron [redacted]" || trimmed.ends_with(" [redacted]")
 }
 
 fn base(path: &str) -> String {

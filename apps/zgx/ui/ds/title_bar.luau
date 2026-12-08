@@ -173,6 +173,10 @@ local function middle(tracked: boolean?): number
 	return MIDDLE
 end
 
+local function bar_height(tracked: boolean?): number
+	return math.floor(middle(tracked) * 2 + 0.5)
+end
+
 local ARROW = 21
 local function control(label: Label, glyph: Node, enabled: (() -> boolean)?, on_click: (() -> ())?): Node
 	local function able(): boolean
@@ -404,6 +408,7 @@ local M = setmetatable({
 	window_buttons_right = window_buttons_right,
 	actions_right = actions_right,
 	middle = middle,
+	bar_height = bar_height,
 	follow = follow,
 	full_screen_now = full_screen_now,
 }, {

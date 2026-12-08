@@ -207,6 +207,8 @@ function M.View(props: { inset: boolean?, collapsed: State<boolean>? }?): Node
 			relative = true,
 			rounded = if inset then "$zeron.inset.radius" else nil,
 			bg = if inset then "$zeron.inset.bg" else nil,
+			border = if inset then 1 else nil,
+			border_color = if inset then "$zeron.inset.edge" else nil,
 			overflow = if inset then "hidden" else nil,
 			w = if inset
 				then function(): number

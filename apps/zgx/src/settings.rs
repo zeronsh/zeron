@@ -21,8 +21,6 @@ const ENGINE_METHODS: &[&str] = &[
     "SetCodeMode",
     "GetZeronMcpOnly",
     "SetZeronMcpOnly",
-    "GetAsyncDelegation",
-    "SetAsyncDelegation",
     "GetBackgroundSettings",
     "SetBackgroundSettings",
     "SetViewportFocus",

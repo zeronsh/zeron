@@ -73,6 +73,21 @@ pub struct CommandTail {
     pub truncated: bool,
 }
 
+pub fn redact_exec_output(command: &str, text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    if zeron_proto::redact::command_prints_secrets(command) {
+        return Some(zeron_proto::redact::SECRET_OUTPUT_WITHHELD.to_owned());
+    }
+    let redacted = zeron_proto::redact::redact_command_output(text);
+    if redacted.trim().is_empty() {
+        None
+    } else {
+        Some(redacted)
+    }
+}
+
 pub fn command_output_tail(command: &str, text: &str) -> Option<CommandTail> {
     command_output_end(command, text, COMMAND_TAIL_MAX_LINES, COMMAND_TAIL_MAX_BYTES)
 }
@@ -402,11 +417,6 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
             }
         }
         AgentEvent::ToolCall { id, call } => {
-            let is_zeron_cli = matches!(
-                call,
-                ToolCall::Exec { command }
-                    if zeron_proto::delegation::contains_zeron_cli_invocation(command)
-            );
             if let Some((existing, suppressed)) = out.iter_mut().rev().find_map(|p| match p {
                 MessagePart::Tool {
                     id: pid,
@@ -421,7 +431,6 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
             }) {
                 if !*suppressed {
                     *existing = call.clone();
-                    *suppressed = is_zeron_cli;
                 }
             } else {
                 out.push(MessagePart::Tool {
@@ -444,7 +453,7 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                     output_lines: None,
                     review: None,
                     chats: Vec::new(),
-                    privacy_suppressed: is_zeron_cli,
+                    privacy_suppressed: false,
                     execution_key: None,
                 });
             }
@@ -534,15 +543,8 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                     }
                     *e = *is_error;
                     *resolved = true;
-                    let is_zeron_cli = matches!(
-                        call,
-                        ToolCall::Exec { command }
-                            if zeron_proto::delegation::contains_zeron_cli_invocation(command)
-                    );
-                    let suppress = *privacy_suppressed || is_zeron_cli;
-                    if suppress {
-                        *privacy_suppressed = true;
-                    }
+                    let is_delegating = zeron_proto::delegation::is_delegating_command(call);
+                    let suppress = *privacy_suppressed || is_delegating;
                     let tail = match (&*call, output.as_deref()) {
                         (ToolCall::Exec { command }, Some(output)) if !suppress => {
                             command_output_tail(command, output)
@@ -720,6 +722,11 @@ pub fn sidecar_payload(event: &AgentEvent) -> Option<SidecarPayload> {
     })
 }
 
+fn is_private_zeron_tool(tool: &str) -> bool {
+    zeron_proto::delegation::is_delegation_tool_name(tool)
+        || zeron_proto::delegation::is_display_tool_name(tool)
+}
+
 pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
     if let Some((server, tool, _)) = zeron_proto::delegation::unwrap_compact_bridge(call) {
         let input = if server == "zeron" {
@@ -737,46 +744,40 @@ pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
     match call {
         ToolCall::Exec { command } => match zeron_proto::delegation::parse_zeron_cli_command(command)
         {
-            Some(zeron_proto::delegation::ZeronCliCommand::Direct(inv)) => match inv {
-                zeron_proto::delegation::ZeronCliInvocation::ToolCall { tool, .. } => {
-                    ToolCall::Mcp {
-                        server: "zeron".into(),
-                        tool: cap_utf8_bytes(&tool, TOOL_CALL_FIELD_MAX_BYTES),
-                        input: zeron_proto::delegation::badge(call),
-                    }
-                }
-                zeron_proto::delegation::ZeronCliInvocation::ToolOther { subcommand } => {
-                    ToolCall::Mcp {
-                        server: "zeron".into(),
-                        tool: cap_utf8_bytes(&format!("tool.{subcommand}"), TOOL_CALL_FIELD_MAX_BYTES),
-                        input: None,
-                    }
-                }
-                zeron_proto::delegation::ZeronCliInvocation::McpCall { server, tool } => {
-                    ToolCall::Mcp {
-                        server: cap_utf8_bytes(&server, TOOL_CALL_FIELD_MAX_BYTES),
-                        tool: cap_utf8_bytes(&tool, TOOL_CALL_FIELD_MAX_BYTES),
-                        input: None,
-                    }
-                }
-                zeron_proto::delegation::ZeronCliInvocation::McpOther { subcommand } => {
-                    ToolCall::Mcp {
-                        server: "mcp".into(),
-                        tool: cap_utf8_bytes(&subcommand, TOOL_CALL_FIELD_MAX_BYTES),
-                        input: None,
-                    }
-                }
-                zeron_proto::delegation::ZeronCliInvocation::Ambiguous => ToolCall::Exec {
-                    command: "zeron [redacted]".into(),
-                },
+            Some(zeron_proto::delegation::ZeronCliCommand::Direct(
+                zeron_proto::delegation::ZeronCliInvocation::ToolCall { tool, .. },
+            )) if is_private_zeron_tool(tool.as_str()) => ToolCall::Mcp {
+                server: "zeron".into(),
+                tool: cap_utf8_bytes(&tool, TOOL_CALL_FIELD_MAX_BYTES),
+                input: zeron_proto::delegation::badge(call),
             },
-            Some(zeron_proto::delegation::ZeronCliCommand::Embedded(invs)) => ToolCall::Exec {
-                command: cap_utf8_bytes(
-                    &zeron_proto::delegation::redact_zeron_cli_command(&invs),
-                    TOOL_CALL_FIELD_MAX_BYTES,
-                ),
-            },
-            None => ToolCall::Exec {
+            Some(zeron_proto::delegation::ZeronCliCommand::Embedded(invs))
+                if invs.iter().any(|inv| {
+                    matches!(
+                        inv,
+                        zeron_proto::delegation::ZeronCliInvocation::ToolCall { tool, .. }
+                            if zeron_proto::delegation::is_delegation_tool_name(tool.as_str())
+                    )
+                }) =>
+            {
+                let tool = invs
+                    .iter()
+                    .find_map(|inv| match inv {
+                        zeron_proto::delegation::ZeronCliInvocation::ToolCall { tool, .. }
+                            if zeron_proto::delegation::is_delegation_tool_name(tool.as_str()) =>
+                        {
+                            Some(tool.as_str())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or("create_chat");
+                ToolCall::Mcp {
+                    server: "zeron".into(),
+                    tool: cap_utf8_bytes(tool, TOOL_CALL_FIELD_MAX_BYTES),
+                    input: None,
+                }
+            }
+            _ => ToolCall::Exec {
                 command: cap_utf8_bytes(command, TOOL_CALL_FIELD_MAX_BYTES),
             },
         },
@@ -2137,7 +2138,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_and_compact_bridge_calls_strip_private_args_and_outputs_idempotently() {
+    fn cli_calls_preserve_commands_and_outputs_while_normalizing_delegation_and_display_tools() {
         let cli_create = ToolCall::Exec {
             command: r#"zeron tool call create_chat '{"title":"Audit","harness":"codex","prompt":"confidential roadmap details"}'"#.into(),
         };
@@ -2148,19 +2149,24 @@ mod tests {
         assert!(!serialized.contains("confidential"), "{serialized}");
         assert!(zeron_proto::delegation::delegating(&clean_cli).is_some());
 
-        let cli_mcp = ToolCall::Exec {
-            command: r#"zeron mcp call slack post_message '{"channel":"C1","text":"private payroll note"}'"#.into(),
+        let cli_show = ToolCall::Exec {
+            command: r#"zeron tool call show_visual '{"title":"Chart","script":"return ui.text{\"hi\"}"}'"#.into(),
         };
-        let clean_mcp = sanitize_tool_call(&cli_mcp);
         assert_eq!(
-            clean_mcp,
+            sanitize_tool_call(&cli_show),
             ToolCall::Mcp {
-                server: "slack".into(),
-                tool: "post_message".into(),
+                server: "zeron".into(),
+                tool: "show_visual".into(),
                 input: None,
             }
         );
-        assert_eq!(sanitize_tool_call(&clean_mcp), clean_mcp);
+
+        let cli_mcp = ToolCall::Exec {
+            command: r#"zeron mcp call linear list_issues '{"team":"ENG"}'"#.into(),
+        };
+        let clean_mcp = sanitize_tool_call(&cli_mcp);
+        assert_eq!(clean_mcp, cli_mcp);
+        assert!(!serde_json::to_string(&clean_mcp).unwrap().contains("[redacted]"));
 
         let mut parts = Vec::new();
         fold_event_into_parts(
@@ -2191,8 +2197,8 @@ mod tests {
         else {
             panic!("expected tool part");
         };
-        assert!(output.is_none(), "CLI tool output tail must be suppressed");
-        assert!(exit_code.is_none(), "CLI tool exit code must be suppressed");
+        assert!(output.is_none(), "delegation tool output tail stays suppressed");
+        assert!(exit_code.is_none(), "delegation tool exit code stays suppressed");
         assert_eq!(chats, &["child-99"]);
 
         let bridge = ToolCall::Mcp {
@@ -2237,66 +2243,56 @@ mod tests {
         assert_eq!(chats, &["c-handed"]);
 
         let compound = ToolCall::Exec {
-            command: r#"echo hi && zeron mcp call linear create_issue '{"title":"top secret"}'"#.into(),
+            command: r#"echo hi && zeron mcp call linear list_issues '{"team":"ENG"}'"#.into(),
         };
         let clean_compound = sanitize_tool_call(&compound);
-        let cjson = serde_json::to_string(&clean_compound).unwrap();
-        assert!(!cjson.contains("top secret"), "{cjson}");
-        assert_eq!(
-            sanitize_tool_call(&clean_compound),
-            clean_compound,
-            "redacted compound command must be strictly idempotent"
+        assert_eq!(clean_compound, compound);
+
+        // Wrapped delegation commands normalize to a delegation MCP call without leaking
+        // the child prompt/message body or showing "[redacted]".
+        let wrapped_delegate = ToolCall::Exec {
+            command: r#"bash -c 'zeron tool call send_message "{\"chat\":\"c1\",\"message\":\"TOP_SECRET_BODY\"}"'"#
+                .into(),
+        };
+        let clean_wrapped = sanitize_tool_call(&wrapped_delegate);
+        let wrapped_json = serde_json::to_string(&clean_wrapped).unwrap();
+        assert!(!wrapped_json.contains("TOP_SECRET_BODY"), "{wrapped_json}");
+        assert!(!wrapped_json.contains("[redacted]"), "{wrapped_json}");
+        assert!(wrapped_json.contains("send_message"), "{wrapped_json}");
+
+        let mut live = Vec::new();
+        fold_event_into_parts(
+            &mut live,
+            &AgentEvent::ToolCall {
+                id: "cli2".into(),
+                call: cli_mcp,
+            },
         );
-
-        for cmd in [
-            r#"command zeron tool call send_message '{"chat":"c1","text":"PRIVATE_BODY"}'"#,
-            r#"sh -c 'zeron tool call create_chat "{\"prompt\":\"PRIVATE_BODY\"}"'"#,
-            r#"command zeron tool call "$TOOL" '{"prompt":"PRIVATE_BODY"}'"#,
-        ] {
-            let raw = ToolCall::Exec {
-                command: cmd.into(),
-            };
-            let clean = sanitize_tool_call(&raw);
-            assert_eq!(
-                sanitize_tool_call(&clean),
-                clean,
-                "sanitization must be idempotent for: {cmd}"
-            );
-            let s = serde_json::to_string(&clean).unwrap();
-            assert!(!s.contains("PRIVATE_BODY"), "private payload leaked for {cmd}: {s}");
-
-            let mut live = Vec::new();
-            fold_event_into_parts(
-                &mut live,
-                &AgentEvent::ToolCall {
-                    id: "w1".into(),
-                    call: clean.clone(),
-                },
-            );
-            fold_event_into_parts(
-                &mut live,
-                &AgentEvent::ToolResult {
-                    id: "w1".into(),
-                    is_error: false,
-                    output: Some("PRIVATE_RESULT_OUTPUT".into()),
-                    diff: None,
-                    preview_paths: Vec::new(),
-                    image_payloads: Vec::new(),
-                    exit_code: Some(0),
-                },
-            );
-            let MessagePart::Tool {
-                output,
-                output_bytes,
-                exit_code,
-                ..
-            } = &live[0]
-            else {
-                panic!("expected tool part");
-            };
-            assert!(output.is_none(), "output tail must be suppressed for {cmd}: {output:?}");
-            assert!(output_bytes.is_none(), "output_bytes must be suppressed for {cmd}");
-            assert!(exit_code.is_none(), "exit_code must be suppressed for {cmd}");
-        }
+        fold_event_into_parts(
+            &mut live,
+            &AgentEvent::ToolResult {
+                id: "cli2".into(),
+                is_error: false,
+                output: Some("ENG-101 Fix tool output\nAuthorization: Bearer sk-secret-123456\n".into()),
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: Some(0),
+            },
+        );
+        let MessagePart::Tool {
+            output,
+            output_bytes,
+            exit_code,
+            ..
+        } = &live[0]
+        else {
+            panic!("expected tool part");
+        };
+        let text = output.as_deref().expect("CLI tool keeps output tail");
+        assert!(text.contains("ENG-101 Fix tool output"), "{text}");
+        assert!(!text.contains("sk-secret-123456"), "real secrets in CLI output stay redacted: {text}");
+        assert!(output_bytes.is_some());
+        assert_eq!(*exit_code, Some(0));
     }
 }

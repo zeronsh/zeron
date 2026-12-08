@@ -665,7 +665,8 @@ function M.Nav(props: NavProps): Node
 	return ui.column {
 		w = if width
 			then function(): number
-				return math.clamp(width:get(), lo, hi)
+				local w = math.clamp(width:get(), lo, hi)
+				return if props.card then ui.raw(math.max(w - 2, 0), "inside the settings card's 1-point edge") else w
 			end
 			else props.w or 200,
 		h_full = true,

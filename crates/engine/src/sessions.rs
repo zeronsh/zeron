@@ -379,6 +379,7 @@ struct Inner {
     harness_sessions: Mutex<HashMap<String, HarnessSessionRef>>,
     rejected_resumes: Mutex<HashMap<String, std::collections::HashSet<String>>>,
     fresh_start_notices: Mutex<std::collections::HashSet<String>>,
+    legacy_mcp_notice_sent: Mutex<std::collections::HashSet<String>>,
     titles: OnceLock<crate::titles::TitleGenerator>,
     generated_images: OnceLock<(crate::uploads::Uploads, std::path::PathBuf)>,
     scratch_root: OnceLock<std::path::PathBuf>,
@@ -388,7 +389,6 @@ struct Inner {
     warm: Mutex<HashMap<String, warm_start::WarmStart>>,
     warm_leases: Mutex<Option<(std::time::Duration, std::time::Duration)>>,
     delegations: OnceLock<crate::delegation::Delegations>,
-    async_delegation: OnceLock<Arc<crate::orchestration::AsyncDelegation>>,
     held_ends: Mutex<HashMap<String, HeldEnd>>,
     resuming: Mutex<std::collections::HashSet<String>>,
     runtime_waits: Mutex<HashMap<String, zeron_proto::SessionWaiting>>,
@@ -400,6 +400,7 @@ struct Inner {
 
 #[derive(Debug, Clone)]
 struct ObservedCliDispatch {
+    #[allow(dead_code)]
     dispatch: zeron_mcp::AuthenticatedToolDispatch,
 }
 
@@ -572,6 +573,7 @@ impl SessionsEngine {
                 harness_sessions: Mutex::new(HashMap::new()),
                 rejected_resumes: Mutex::new(HashMap::new()),
                 fresh_start_notices: Mutex::new(std::collections::HashSet::new()),
+                legacy_mcp_notice_sent: Mutex::new(std::collections::HashSet::new()),
                 titles: OnceLock::new(),
                 generated_images: OnceLock::new(),
                 scratch_root: OnceLock::new(),
@@ -581,7 +583,6 @@ impl SessionsEngine {
                 warm: Mutex::new(HashMap::new()),
                 warm_leases: Mutex::new(None),
                 delegations: OnceLock::new(),
-                async_delegation: OnceLock::new(),
                 held_ends: Mutex::new(HashMap::new()),
                 resuming: Mutex::default(),
                 runtime_waits: Mutex::new(HashMap::new()),
@@ -610,18 +611,6 @@ impl SessionsEngine {
             .delegations
             .get()
             .expect("delegations are set as the engine is assembled")
-            .clone()
-    }
-
-    pub(crate) fn set_async_delegation(&self, setting: Arc<crate::orchestration::AsyncDelegation>) {
-        let _ = self.inner.async_delegation.set(setting);
-    }
-
-    pub fn async_delegation(&self) -> Arc<crate::orchestration::AsyncDelegation> {
-        self.inner
-            .async_delegation
-            .get()
-            .expect("the setting is set as the engine is assembled")
             .clone()
     }
 
@@ -3449,9 +3438,7 @@ impl Inner {
     }
 
     pub(super) fn delegation(&self, chat_id: &str) -> zeron_mcp::Delegation {
-        if !self.async_delegation.get().is_some_and(|setting| setting.enabled())
-            || zeron_proto::voice::is_orchestrator_chat(chat_id)
-        {
+        if zeron_proto::voice::is_orchestrator_chat(chat_id) {
             return zeron_mcp::Delegation::Off;
         }
         match self.workspace().and_then(|ws| ws.chat(chat_id).ok().flatten()) {
@@ -4401,6 +4388,82 @@ impl Inner {
     }
 }
 
+fn legacy_mcp_migration_notice(mode: ZeronToolsMode) -> Option<&'static str> {
+    match mode {
+        ZeronToolsMode::CliOnly => Some(
+            "This chat previously used the legacy `zeron` MCP server (`mcp__zeron__*` tools), which has been replaced by the `zeron` CLI — it has not disconnected. Do not say `zeron` MCP disconnected; use `zeron tool list`, `zeron tool schema <name>`, `zeron tool call <name> --stdin`, and `zeron mcp call <server> <tool> --stdin` in your shell instead.",
+        ),
+        ZeronToolsMode::CompactBridge => Some(
+            "This chat previously used the legacy `zeron` MCP tools (`mcp__zeron__*`), which have been replaced by `zeron_discover` and `zeron_call` — the server has not disconnected. Use `zeron_discover` and `zeron_call` instead.",
+        ),
+        ZeronToolsMode::LegacyMcp | ZeronToolsMode::None => None,
+    }
+}
+
+fn history_used_legacy_zeron_mcp(
+    entries: &[zeron_doc::SessionMessageEntry],
+    journal: Option<(&RunJournal, &str)>,
+) -> bool {
+    let mut saw_legacy_mcp = false;
+    for entry in entries.iter().rev() {
+        for part in entry.parts.iter().rev() {
+            let zeron_doc::MessagePart::Tool {
+                id,
+                call,
+                execution_key,
+                ..
+            } = part
+            else {
+                continue;
+            };
+            match call {
+                zeron_proto::ToolCall::Exec { command }
+                    if zeron_proto::delegation::contains_zeron_cli_invocation(command) =>
+                {
+                    return false;
+                }
+                zeron_proto::ToolCall::Mcp { server, tool, .. }
+                    if server.eq_ignore_ascii_case("zeron") =>
+                {
+                    if matches!(tool.as_str(), "zeron_discover" | "zeron_call") {
+                        continue;
+                    }
+                    if let (Some((journal, chat_id)), Some(exec_key)) =
+                        (journal, execution_key.as_deref())
+                        && let Ok(Some(exchange)) =
+                            journal.tool_exchange_for_key(chat_id, id, exec_key)
+                    {
+                        match &exchange.call {
+                            zeron_proto::ToolCall::Exec { command }
+                                if zeron_proto::delegation::contains_zeron_cli_invocation(
+                                    command,
+                                ) =>
+                            {
+                                return false;
+                            }
+                            zeron_proto::ToolCall::Mcp { .. } => {
+                                saw_legacy_mcp = true;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    saw_legacy_mcp = true;
+                }
+                zeron_proto::ToolCall::Unknown { name, .. }
+                    if ["mcp__zeron__", "zeron__", "zeron.", "zeron/"]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix)) =>
+                {
+                    saw_legacy_mcp = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    saw_legacy_mcp
+}
+
 fn format_history_prompt(
     entries: &[zeron_doc::SessionMessageEntry],
     prompt: &str,
@@ -4420,24 +4483,11 @@ fn format_history_prompt(
                         privacy_suppressed,
                         ..
                     } => {
-                        let is_zeron_cli = matches!(
-                            call,
-                            zeron_proto::ToolCall::Exec { command }
-                                if zeron_proto::delegation::contains_zeron_cli_invocation(command)
-                        );
-                        let suppress = *privacy_suppressed || is_zeron_cli;
-                        let sanitized = if suppress
-                            && !is_zeron_cli
-                            && matches!(call, zeron_proto::ToolCall::Exec { .. })
-                        {
-                            zeron_proto::ToolCall::Exec {
-                                command: "zeron [redacted]".into(),
-                            }
-                        } else {
-                            sanitize_tool_call(call)
-                        };
-                        let suppress_output =
-                            suppress || !matches!(sanitized, zeron_proto::ToolCall::Exec { .. });
+                        let suppress = *privacy_suppressed;
+                        let sanitized = sanitize_tool_call(call);
+                        let suppress_output = suppress
+                            || zeron_proto::delegation::is_delegating_command(call)
+                            || !matches!(sanitized, zeron_proto::ToolCall::Exec { .. });
                         let shown_output = if suppress_output {
                             ""
                         } else {
@@ -5004,13 +5054,18 @@ struct TrackedExecRef {
     doc_id: String,
     tool_id: String,
     execution_key: String,
-    is_subagent: bool,
 }
 
 #[derive(Debug, Clone)]
 struct OpenExec {
     doc_id: String,
     tool_id: String,
+    suppress_output: bool,
+}
+
+fn is_delegation_dispatch(d: &zeron_mcp::AuthenticatedToolDispatch) -> bool {
+    d.server.eq_ignore_ascii_case("zeron")
+        && zeron_proto::delegation::is_delegation_tool_name(&d.tool)
 }
 
 #[derive(Debug, Default)]
@@ -5021,27 +5076,96 @@ struct DispatchObservation {
 
 #[derive(Default)]
 struct ExecCliCorrelator {
-    grant_id: Option<u64>,
     active_keys: HashMap<(String, String), String>,
     last_keys: HashMap<(String, String), String>,
     open_execs: HashMap<String, OpenExec>,
     turn_execs: Vec<TrackedExecRef>,
-    committed_execs: Vec<TrackedExecRef>,
-    authenticated_dispatches: HashMap<(String, String), Vec<zeron_mcp::AuthenticatedToolDispatch>>,
-    pending_authenticated:
-        HashMap<(Option<u64>, String, String), Vec<zeron_mcp::AuthenticatedToolDispatch>>,
     suppressed_keys: std::collections::HashSet<String>,
-    persisted_decisions: HashMap<String, crate::run_journal::ToolOutputDecision>,
-    pending_release_keys: Vec<String>,
-    ambiguous_cli_observed: bool,
+}
+
+fn suppress_tool_part(part: &mut MessagePart) -> bool {
+    let MessagePart::Tool {
+        output,
+        diff,
+        output_ref,
+        output_bytes,
+        diff_ref,
+        diff_stats,
+        preview_paths,
+        exit_code,
+        output_truncated,
+        output_lines,
+        privacy_suppressed,
+        ..
+    } = part
+    else {
+        return false;
+    };
+    let mut changed = false;
+    if !*privacy_suppressed {
+        *privacy_suppressed = true;
+        changed = true;
+    }
+    if output.take().is_some() {
+        changed = true;
+    }
+    if diff.take().is_some() {
+        changed = true;
+    }
+    if output_ref.take().is_some() {
+        changed = true;
+    }
+    if output_bytes.take().is_some() {
+        changed = true;
+    }
+    if diff_ref.take().is_some() {
+        changed = true;
+    }
+    if diff_stats.take().is_some() {
+        changed = true;
+    }
+    if !preview_paths.is_empty() {
+        preview_paths.clear();
+        changed = true;
+    }
+    if exit_code.take().is_some() {
+        changed = true;
+    }
+    if *output_truncated {
+        *output_truncated = false;
+        changed = true;
+    }
+    if output_lines.take().is_some() {
+        changed = true;
+    }
+    changed
+}
+
+fn suppress_tool_result_event(event: &AgentEvent) -> AgentEvent {
+    match event {
+        AgentEvent::ToolResult { id, is_error, .. } => AgentEvent::ToolResult {
+            id: id.clone(),
+            is_error: *is_error,
+            output: None,
+            diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+            exit_code: None,
+        },
+        AgentEvent::Subagent {
+            parent_tool_use_id,
+            event: child,
+        } => AgentEvent::Subagent {
+            parent_tool_use_id: parent_tool_use_id.clone(),
+            event: Box::new(suppress_tool_result_event(child)),
+        },
+        other => other.clone(),
+    }
 }
 
 impl ExecCliCorrelator {
-    fn for_grant(grant_id: Option<u64>) -> Self {
-        Self {
-            grant_id,
-            ..Self::default()
-        }
+    fn for_grant(_grant_id: Option<u64>) -> Self {
+        Self::default()
     }
     fn key_for_event(&mut self, root_chat_id: &str, event: &AgentEvent) -> Option<String> {
         let mut scope_doc = root_chat_id.to_owned();
@@ -5100,161 +5224,59 @@ impl ExecCliCorrelator {
         }
     }
 
-    fn queue_decision(
-        &self,
-        pending: &mut Vec<(String, crate::run_journal::ToolOutputDecision)>,
-        execution_key: &str,
-        decision: crate::run_journal::ToolOutputDecision,
-    ) {
-        if self.persisted_decisions.get(execution_key)
-            == Some(&crate::run_journal::ToolOutputDecision::Suppressed)
-        {
-            return;
-        }
-        if self.persisted_decisions.get(execution_key) == Some(&decision) {
-            return;
-        }
-        if let Some(existing) = pending.iter_mut().find(|(k, _)| k == execution_key) {
-            if decision == crate::run_journal::ToolOutputDecision::Suppressed {
-                existing.1 = decision;
-            }
-            return;
-        }
-        pending.push((execution_key.to_owned(), decision));
+    fn is_suppressed_key(&self, key: Option<&str>) -> bool {
+        key.is_some_and(|k| self.suppressed_keys.contains(k))
     }
 
-    fn commit_decisions(
-        &mut self,
-        journal: &RunJournal,
-        chat_id: &str,
-        pending: Vec<(String, crate::run_journal::ToolOutputDecision)>,
-    ) {
-        if pending.is_empty() {
-            return;
+    fn redact_suppressed_parts(&self, _doc_id: &str, parts: &mut [MessagePart]) -> bool {
+        if self.suppressed_keys.is_empty() {
+            return false;
         }
-        let batch: Vec<(&str, crate::run_journal::ToolOutputDecision)> = pending
-            .iter()
-            .map(|(k, d)| (k.as_str(), *d))
-            .collect();
-        if journal.record_tool_output_decisions(chat_id, &batch).is_ok() {
-            for (k, d) in pending {
-                self.persisted_decisions.insert(k, d);
-            }
-        }
-    }
-
-    fn suppress_in_folds(
-        &mut self,
-        doc_id: &str,
-        tool_id: &str,
-        execution_key: &str,
-        chat_id: &str,
-        folded: &mut [MessagePart],
-        subagent_folds: &mut [(&str, &mut Vec<MessagePart>, &mut bool)],
-        pending_decisions: &mut Vec<(String, crate::run_journal::ToolOutputDecision)>,
-    ) -> bool {
-        self.suppressed_keys.insert(execution_key.to_owned());
-        self.authenticated_dispatches
-            .remove(&(doc_id.to_owned(), execution_key.to_owned()));
-        self.queue_decision(
-            pending_decisions,
-            execution_key,
-            crate::run_journal::ToolOutputDecision::Suppressed,
-        );
-        if doc_id == chat_id {
-            apply_authenticated_dispatches(folded, Some(tool_id), Some(execution_key), &[], true)
-        } else {
-            let mut mutated = false;
-            for (sub_doc_id, sub_folded, sub_dirty) in subagent_folds.iter_mut() {
-                if *sub_doc_id == doc_id
-                    && apply_authenticated_dispatches(
-                        sub_folded,
-                        Some(tool_id),
-                        Some(execution_key),
-                        &[],
-                        true,
-                    )
-                {
-                    **sub_dirty = true;
-                    mutated = true;
-                }
-            }
-            mutated
-        }
-    }
-
-    fn suppress_all_plausible(
-        &mut self,
-        chat_id: &str,
-        folded: &mut [MessagePart],
-        subagent_folds: &mut [(&str, &mut Vec<MessagePart>, &mut bool)],
-        pending_decisions: &mut Vec<(String, crate::run_journal::ToolOutputDecision)>,
-        out: &mut DispatchObservation,
-    ) {
-        self.ambiguous_cli_observed = true;
-        let plausible_turn: Vec<TrackedExecRef> = self.turn_execs.clone();
-        for tracked in plausible_turn {
-            if self.suppress_in_folds(
-                &tracked.doc_id,
-                &tracked.tool_id,
-                &tracked.execution_key,
-                chat_id,
-                folded,
-                subagent_folds,
-                pending_decisions,
-            ) {
-                out.mutated_current = true;
-            }
-        }
-        let committed: Vec<TrackedExecRef> = self.committed_execs.clone();
-        for tracked in committed {
-            if tracked.is_subagent {
-                for (sub_doc_id, sub_folded, sub_dirty) in subagent_folds.iter_mut() {
-                    if *sub_doc_id == tracked.doc_id
-                        && apply_authenticated_dispatches(
-                            sub_folded,
-                            Some(&tracked.tool_id),
-                            Some(&tracked.execution_key),
-                            &[],
-                            true,
-                        )
-                    {
-                        **sub_dirty = true;
-                        out.mutated_current = true;
-                    }
-                }
-            }
-            if self.suppressed_keys.insert(tracked.execution_key.clone()) {
-                self.queue_decision(
-                    pending_decisions,
-                    &tracked.execution_key,
-                    crate::run_journal::ToolOutputDecision::Suppressed,
-                );
-                out.redact_committed.push((
-                    tracked.doc_id,
-                    tracked.execution_key,
-                    tracked.is_subagent,
-                ));
-            }
-        }
-    }
-
-    fn redact_suppressed_parts(&self, doc_id: &str, parts: &mut [MessagePart]) -> bool {
-        let mut mutated = false;
-        for key in &self.suppressed_keys {
-            if !self.ambiguous_cli_observed
-                && let Some(list) = self
-                    .authenticated_dispatches
-                    .get(&(doc_id.to_owned(), key.clone()))
+        let mut changed = false;
+        for part in parts.iter_mut() {
+            if let MessagePart::Tool {
+                execution_key: Some(key),
+                ..
+            } = part
+                && self.suppressed_keys.contains(key)
+                && suppress_tool_part(part)
             {
-                if apply_authenticated_dispatches(parts, None, Some(key), list, false) {
-                    mutated = true;
-                }
-            } else if apply_authenticated_dispatches(parts, None, Some(key), &[], true) {
-                mutated = true;
+                changed = true;
             }
         }
-        mutated
+        changed
+    }
+
+    fn mark_delegation_dispatches(&mut self, drained: &DrainedCliDispatches) {
+        for obs in &drained.dispatches {
+            if !is_delegation_dispatch(&obs.dispatch) {
+                continue;
+            }
+            if let Some(key) = obs.dispatch.execution_key.as_deref() {
+                self.suppressed_keys.insert(key.to_owned());
+                if let Some(open) = self.open_execs.get_mut(key) {
+                    open.suppress_output = true;
+                }
+            }
+        }
+    }
+
+    fn redact_all_folded(
+        &self,
+        chat_id: &str,
+        folded: &mut [MessagePart],
+        subagent_folds: &mut [(&str, &mut Vec<MessagePart>, &mut bool)],
+    ) -> DispatchObservation {
+        let mut obs = DispatchObservation::default();
+        if self.redact_suppressed_parts(chat_id, folded) {
+            obs.mutated_current = true;
+        }
+        for (sub_doc_id, sub_parts, sub_dirty) in subagent_folds.iter_mut() {
+            if self.redact_suppressed_parts(sub_doc_id, sub_parts) {
+                **sub_dirty = true;
+            }
+        }
+        obs
     }
 
     fn observe_dispatches(
@@ -5262,162 +5284,11 @@ impl ExecCliCorrelator {
         drained: DrainedCliDispatches,
         folded: &mut [MessagePart],
         subagent_folds: &mut [(&str, &mut Vec<MessagePart>, &mut bool)],
-        journal: &RunJournal,
+        _journal: &RunJournal,
         chat_id: &str,
     ) -> DispatchObservation {
-        let mut out = DispatchObservation::default();
-        if drained.is_empty() {
-            return out;
-        }
-        let mut pending_decisions = Vec::new();
-        for observed in drained.dispatches {
-            let dispatch = observed.dispatch;
-            if let (Some(target_doc), Some(target_key)) = (
-                dispatch.exec_doc_id.clone(),
-                dispatch.execution_key.clone(),
-            ) {
-                let matched_in_folded = target_doc == chat_id
-                    && folded.iter().any(|p| {
-                        matches!(
-                            p,
-                            MessagePart::Tool { execution_key: Some(k), .. } if k == &target_key
-                        )
-                    });
-                let matched_in_sub = target_doc != chat_id
-                    && subagent_folds.iter().any(|(sub_doc, sub, _)| {
-                        *sub_doc == target_doc
-                            && sub.iter().any(|p| {
-                                matches!(
-                                    p,
-                                    MessagePart::Tool { execution_key: Some(k), .. }
-                                        if k == &target_key
-                                )
-                            })
-                    });
-                let matched_in_open_parent = target_doc == chat_id
-                    && !matched_in_folded
-                    && self
-                        .open_execs
-                        .get(&target_key)
-                        .is_some_and(|open| open.doc_id == chat_id);
-                let target_pair = (target_doc.clone(), target_key.clone());
-                if matched_in_folded || matched_in_sub || matched_in_open_parent {
-                    self.suppressed_keys.insert(target_key.clone());
-                    self.queue_decision(
-                        &mut pending_decisions,
-                        &target_key,
-                        crate::run_journal::ToolOutputDecision::Suppressed,
-                    );
-                    let entry = self
-                        .authenticated_dispatches
-                        .entry(target_pair)
-                        .or_default();
-                    entry.push(dispatch);
-                    if matched_in_folded
-                        && !self.ambiguous_cli_observed
-                        && apply_authenticated_dispatches(
-                            folded,
-                            None,
-                            Some(&target_key),
-                            entry,
-                            false,
-                        )
-                    {
-                        out.mutated_current = true;
-                    }
-                    if matched_in_open_parent {
-                        out.redact_committed.push((target_doc, target_key, false));
-                    } else if matched_in_sub && !self.ambiguous_cli_observed {
-                        for (sub_doc, sub_folded, sub_dirty) in subagent_folds.iter_mut() {
-                            if *sub_doc == target_doc
-                                && apply_authenticated_dispatches(
-                                    sub_folded,
-                                    None,
-                                    Some(&target_key),
-                                    entry,
-                                    false,
-                                )
-                            {
-                                **sub_dirty = true;
-                                out.mutated_current = true;
-                            }
-                        }
-                    }
-                } else {
-                    let committed_matches: Vec<TrackedExecRef> = self
-                        .committed_execs
-                        .iter()
-                        .filter(|tracked| {
-                            tracked.doc_id == target_doc && tracked.execution_key == target_key
-                        })
-                        .cloned()
-                        .collect();
-                    if !committed_matches.is_empty() {
-                        if !self.ambiguous_cli_observed {
-                            self.authenticated_dispatches
-                                .entry(target_pair.clone())
-                                .or_default()
-                                .push(dispatch);
-                        }
-                        for tracked in committed_matches {
-                            if tracked.is_subagent {
-                                for (sub_doc_id, sub_folded, sub_dirty) in subagent_folds.iter_mut()
-                                {
-                                    if *sub_doc_id == tracked.doc_id
-                                        && apply_authenticated_dispatches(
-                                            sub_folded,
-                                            Some(&tracked.tool_id),
-                                            Some(&tracked.execution_key),
-                                            &[],
-                                            true,
-                                        )
-                                    {
-                                        **sub_dirty = true;
-                                        out.mutated_current = true;
-                                    }
-                                }
-                            }
-                            if self.suppressed_keys.insert(tracked.execution_key.clone()) {
-                                self.queue_decision(
-                                    &mut pending_decisions,
-                                    &tracked.execution_key,
-                                    crate::run_journal::ToolOutputDecision::Suppressed,
-                                );
-                                out.redact_committed.push((
-                                    tracked.doc_id,
-                                    tracked.execution_key,
-                                    tracked.is_subagent,
-                                ));
-                            }
-                        }
-                    } else {
-                        self.pending_authenticated
-                            .entry((dispatch.grant_id, target_doc, target_key))
-                            .or_default()
-                            .push(dispatch);
-                    }
-                }
-            } else {
-                self.suppress_all_plausible(
-                    chat_id,
-                    folded,
-                    subagent_folds,
-                    &mut pending_decisions,
-                    &mut out,
-                );
-            }
-        }
-        if drained.overflowed {
-            self.suppress_all_plausible(
-                chat_id,
-                folded,
-                subagent_folds,
-                &mut pending_decisions,
-                &mut out,
-            );
-        }
-        self.commit_decisions(journal, chat_id, pending_decisions);
-        out
+        self.mark_delegation_dispatches(&drained);
+        self.redact_all_folded(chat_id, folded, subagent_folds)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5430,155 +5301,66 @@ impl ExecCliCorrelator {
         dispatches: DrainedCliDispatches,
         folded: &mut [MessagePart],
         subagent_folds: &mut [(&str, &mut Vec<MessagePart>, &mut bool)],
-        journal: &RunJournal,
+        _journal: &RunJournal,
         chat_id: &str,
     ) -> DispatchObservation {
-        let is_recognized_cli = zeron_proto::delegation::contains_zeron_cli_invocation(command);
+        self.mark_delegation_dispatches(&dispatches);
+        let suppress_output = self.suppressed_keys.contains(execution_key)
+            || zeron_proto::delegation::is_delegating_command(&zeron_proto::ToolCall::Exec {
+                command: command.to_owned(),
+            });
+        if suppress_output {
+            self.suppressed_keys.insert(execution_key.to_owned());
+        }
         self.open_execs.insert(
             execution_key.to_owned(),
             OpenExec {
                 doc_id: doc_id.to_owned(),
                 tool_id: id.to_owned(),
+                suppress_output,
             },
         );
         self.record_turn_exec(TrackedExecRef {
             doc_id: doc_id.to_owned(),
             tool_id: id.to_owned(),
             execution_key: execution_key.to_owned(),
-            is_subagent: doc_id != chat_id,
         });
-        let mut out = self.observe_dispatches(dispatches, folded, subagent_folds, journal, chat_id);
-        let mut pending_decisions = Vec::new();
-        if is_recognized_cli {
-            self.suppressed_keys.insert(execution_key.to_owned());
-            self.queue_decision(
-                &mut pending_decisions,
-                execution_key,
-                crate::run_journal::ToolOutputDecision::Suppressed,
-            );
-        }
-        let target_pair = (doc_id.to_owned(), execution_key.to_owned());
-        if let Some(pending) =
-            self.pending_authenticated
-                .remove(&(self.grant_id, doc_id.to_owned(), execution_key.to_owned()))
-        {
-            self.suppressed_keys.insert(execution_key.to_owned());
-            self.queue_decision(
-                &mut pending_decisions,
-                execution_key,
-                crate::run_journal::ToolOutputDecision::Suppressed,
-            );
-            let entry = self
-                .authenticated_dispatches
-                .entry(target_pair)
-                .or_default();
-            entry.extend(pending);
-            if !self.ambiguous_cli_observed
-                && apply_authenticated_dispatches(folded, Some(id), Some(execution_key), entry, false)
-            {
-                out.mutated_current = true;
-            }
-        }
-        if self.ambiguous_cli_observed
-            && self.suppress_in_folds(
-                doc_id,
-                id,
-                execution_key,
-                chat_id,
-                folded,
-                subagent_folds,
-                &mut pending_decisions,
-            )
-        {
-            out.mutated_current = true;
-        }
-        self.commit_decisions(journal, chat_id, pending_decisions);
-        out
+        self.redact_all_folded(chat_id, folded, subagent_folds)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn on_exec_close(
         &mut self,
-        doc_id: &str,
-        id: &str,
+        _doc_id: &str,
+        _id: &str,
         execution_key: &str,
-        cli_grant_active: bool,
+        _cli_grant_active: bool,
         dispatches: DrainedCliDispatches,
         folded: &mut [MessagePart],
         subagent_folds: &mut [(&str, &mut Vec<MessagePart>, &mut bool)],
         journal: &RunJournal,
         chat_id: &str,
     ) -> DispatchObservation {
-        let mut out = self.observe_dispatches(dispatches, folded, subagent_folds, journal, chat_id);
-        if self.open_execs.remove(execution_key).is_none() {
-            return out;
-        }
-        let mut pending_decisions = Vec::new();
-        let target_pair = (doc_id.to_owned(), execution_key.to_owned());
-        if let Some(pending) = self.pending_authenticated.remove(&(
-            self.grant_id,
-            doc_id.to_owned(),
-            execution_key.to_owned(),
-        )) {
+        self.mark_delegation_dispatches(&dispatches);
+        let Some(open) = self.open_execs.remove(execution_key) else {
+            return self.redact_all_folded(chat_id, folded, subagent_folds);
+        };
+        let suppressed = open.suppress_output || self.suppressed_keys.contains(execution_key);
+        if suppressed {
             self.suppressed_keys.insert(execution_key.to_owned());
-            self.authenticated_dispatches
-                .entry(target_pair.clone())
-                .or_default()
-                .extend(pending);
         }
-        if self.ambiguous_cli_observed || self.suppressed_keys.contains(execution_key) {
-            if let Some(list) = self
-                .authenticated_dispatches
-                .get(&target_pair)
-                .filter(|_| !self.ambiguous_cli_observed)
-            {
-                if apply_authenticated_dispatches(folded, Some(id), Some(execution_key), list, false)
-                {
-                    out.mutated_current = true;
-                }
-            } else if apply_authenticated_dispatches(
-                folded,
-                Some(id),
-                Some(execution_key),
-                &[],
-                true,
-            ) {
-                out.mutated_current = true;
-            }
-            self.queue_decision(
-                &mut pending_decisions,
-                execution_key,
-                crate::run_journal::ToolOutputDecision::Suppressed,
-            );
-        } else if !cli_grant_active {
-            self.queue_decision(
-                &mut pending_decisions,
-                execution_key,
-                crate::run_journal::ToolOutputDecision::Allowed,
-            );
-        } else if !self
-            .pending_release_keys
-            .iter()
-            .any(|existing| existing == execution_key)
-        {
-            self.pending_release_keys.push(execution_key.to_owned());
-        }
-        self.commit_decisions(journal, chat_id, pending_decisions);
-        out
+        let decision = if suppressed {
+            crate::run_journal::ToolOutputDecision::Suppressed
+        } else {
+            crate::run_journal::ToolOutputDecision::Allowed
+        };
+        let _ = journal.record_tool_output_decision(chat_id, execution_key, decision);
+        self.redact_all_folded(chat_id, folded, subagent_folds)
     }
 
     fn commit_closed_parent_exec(&mut self, doc_id: &str, execution_key: &str) {
-        let mut remaining = Vec::with_capacity(self.turn_execs.len());
-        for tracked in self.turn_execs.drain(..) {
-            if tracked.doc_id == doc_id && tracked.execution_key == execution_key {
-                if !self.suppressed_keys.contains(&tracked.execution_key) {
-                    self.committed_execs.push(tracked);
-                }
-            } else {
-                remaining.push(tracked);
-            }
-        }
-        self.turn_execs = remaining;
+        self.turn_execs
+            .retain(|tracked| !(tracked.doc_id == doc_id && tracked.execution_key == execution_key));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5587,13 +5369,11 @@ impl ExecCliCorrelator {
         sub_doc_id: &str,
         sub_event: &AgentEvent,
         execution_key: Option<&str>,
-        cli_grant_active: bool,
-        sub_folded: &mut [MessagePart],
+        _cli_grant_active: bool,
+        _sub_folded: &mut [MessagePart],
         journal: &RunJournal,
         chat_id: &str,
     ) -> bool {
-        let mut pending_decisions = Vec::new();
-        let mut mutated = false;
         let mut inner_ev = sub_event;
         while let AgentEvent::Subagent { event: child, .. } = inner_ev {
             inner_ev = child;
@@ -5606,69 +5386,24 @@ impl ExecCliCorrelator {
                 let Some(exec_key) = execution_key else {
                     return false;
                 };
-                let zeron_proto::ToolCall::Exec { command } = call else {
-                    unreachable!();
-                };
-                let is_cli = zeron_proto::delegation::contains_zeron_cli_invocation(command);
+                let suppress_output = self.suppressed_keys.contains(exec_key)
+                    || zeron_proto::delegation::is_delegating_command(call);
+                if suppress_output {
+                    self.suppressed_keys.insert(exec_key.to_owned());
+                }
                 self.open_execs.insert(
                     exec_key.to_owned(),
                     OpenExec {
                         doc_id: sub_doc_id.to_owned(),
                         tool_id: id.clone(),
+                        suppress_output,
                     },
                 );
                 self.record_turn_exec(TrackedExecRef {
                     doc_id: sub_doc_id.to_owned(),
                     tool_id: id.clone(),
                     execution_key: exec_key.to_owned(),
-                    is_subagent: true,
                 });
-                if is_cli || self.ambiguous_cli_observed {
-                    self.suppressed_keys.insert(exec_key.to_owned());
-                    self.queue_decision(
-                        &mut pending_decisions,
-                        exec_key,
-                        crate::run_journal::ToolOutputDecision::Suppressed,
-                    );
-                    if self.ambiguous_cli_observed {
-                        mutated = apply_authenticated_dispatches(
-                            sub_folded,
-                            Some(id),
-                            Some(exec_key),
-                            &[],
-                            true,
-                        );
-                    }
-                }
-                let target_pair = (sub_doc_id.to_owned(), exec_key.to_owned());
-                if let Some(pending) = self.pending_authenticated.remove(&(
-                    self.grant_id,
-                    sub_doc_id.to_owned(),
-                    exec_key.to_owned(),
-                )) {
-                    self.suppressed_keys.insert(exec_key.to_owned());
-                    self.queue_decision(
-                        &mut pending_decisions,
-                        exec_key,
-                        crate::run_journal::ToolOutputDecision::Suppressed,
-                    );
-                    let entry = self
-                        .authenticated_dispatches
-                        .entry(target_pair)
-                        .or_default();
-                    entry.extend(pending);
-                    if !self.ambiguous_cli_observed
-                        && apply_authenticated_dispatches(
-                            sub_folded,
-                            Some(id),
-                            Some(exec_key),
-                            entry,
-                            false,
-                        )
-                    {
-                        mutated = true;
-                    }
-                }
             }
             AgentEvent::ToolResult { id, .. } => {
                 let Some(exec_key) = execution_key
@@ -5684,66 +5419,22 @@ impl ExecCliCorrelator {
                 {
                     return false;
                 }
-                self.open_execs.remove(&exec_key);
-                if self.ambiguous_cli_observed || self.suppressed_keys.contains(&exec_key) {
-                    self.queue_decision(
-                        &mut pending_decisions,
-                        &exec_key,
-                        crate::run_journal::ToolOutputDecision::Suppressed,
-                    );
-                    let target_pair = (sub_doc_id.to_owned(), exec_key.clone());
-                    if let Some(list) = self
-                        .authenticated_dispatches
-                        .get(&target_pair)
-                        .filter(|_| !self.ambiguous_cli_observed)
-                    {
-                        mutated = apply_authenticated_dispatches(
-                            sub_folded,
-                            Some(id),
-                            Some(&exec_key),
-                            list,
-                            false,
-                        );
-                    } else {
-                        mutated = apply_authenticated_dispatches(
-                            sub_folded,
-                            Some(id),
-                            Some(&exec_key),
-                            &[],
-                            true,
-                        );
-                    }
-                } else if !cli_grant_active {
-                    self.queue_decision(
-                        &mut pending_decisions,
-                        &exec_key,
-                        crate::run_journal::ToolOutputDecision::Allowed,
-                    );
-                } else if !self
-                    .pending_release_keys
-                    .iter()
-                    .any(|existing| existing == &exec_key)
-                {
-                    self.pending_release_keys.push(exec_key);
+                let suppressed = matches!(self.open_execs.remove(&exec_key), Some(open) if open.suppress_output)
+                    || self.suppressed_keys.contains(&exec_key);
+                if suppressed {
+                    self.suppressed_keys.insert(exec_key.clone());
                 }
+                let decision = if suppressed {
+                    crate::run_journal::ToolOutputDecision::Suppressed
+                } else {
+                    crate::run_journal::ToolOutputDecision::Allowed
+                };
+                let _ = journal.record_tool_output_decision(chat_id, &exec_key, decision);
+                return self.redact_suppressed_parts(sub_doc_id, _sub_folded);
             }
             _ => {}
         }
-        self.commit_decisions(journal, chat_id, pending_decisions);
-        mutated
-    }
-
-    fn is_suppressed(&self, execution_key: Option<&str>) -> bool {
-        self.ambiguous_cli_observed
-            || execution_key.is_some_and(|key| self.suppressed_keys.contains(key))
-    }
-
-    fn is_allowed(&self, execution_key: Option<&str>) -> bool {
-        !self.ambiguous_cli_observed
-            && execution_key.is_some_and(|key| {
-                self.persisted_decisions.get(key)
-                    == Some(&crate::run_journal::ToolOutputDecision::Allowed)
-            })
+        false
     }
 
     fn finalize_turn(&mut self, journal: &RunJournal, chat_id: &str, grant_still_active: bool) {
@@ -5762,73 +5453,16 @@ impl ExecCliCorrelator {
             self.finalize_run(journal, chat_id);
             return;
         }
-        let mut pending_decisions = Vec::new();
-        let ambiguous = self.ambiguous_cli_observed;
-        let mut still_pending = Vec::new();
-        for key in std::mem::take(&mut self.pending_release_keys) {
-            if ambiguous || self.suppressed_keys.contains(&key) {
-                self.suppressed_keys.insert(key.clone());
-                self.queue_decision(
-                    &mut pending_decisions,
-                    &key,
-                    crate::run_journal::ToolOutputDecision::Suppressed,
-                );
-            } else if !grant_still_active {
-                self.queue_decision(
-                    &mut pending_decisions,
-                    &key,
-                    crate::run_journal::ToolOutputDecision::Allowed,
-                );
-            } else {
-                still_pending.push(key);
-            }
-        }
-        self.pending_release_keys = still_pending;
         self.open_execs.retain(|_, open| {
             open.doc_id != chat_id || keep_parent_tools.contains_key(&open.tool_id)
         });
-        if ambiguous {
-            let kept_keys: Vec<String> = self.open_execs.keys().cloned().collect();
-            for key in kept_keys {
-                self.suppressed_keys.insert(key.clone());
-                self.queue_decision(
-                    &mut pending_decisions,
-                    &key,
-                    crate::run_journal::ToolOutputDecision::Suppressed,
-                );
-            }
-        }
-        self.commit_decisions(journal, chat_id, pending_decisions);
-        let mut still_open_turn_execs = Vec::new();
-        for tracked in self.turn_execs.drain(..) {
-            if self.open_execs.contains_key(&tracked.execution_key) {
-                still_open_turn_execs.push(tracked);
-            } else if !self.suppressed_keys.contains(&tracked.execution_key) {
-                self.committed_execs.push(tracked);
-            }
-        }
-        self.turn_execs = still_open_turn_execs;
-        self.ambiguous_cli_observed = false;
+        self.turn_execs
+            .retain(|tracked| self.open_execs.contains_key(&tracked.execution_key));
     }
 
-    fn finalize_run(&mut self, journal: &RunJournal, chat_id: &str) {
-        let mut pending_decisions = Vec::new();
-        let ambiguous = self.ambiguous_cli_observed;
-        for key in std::mem::take(&mut self.pending_release_keys) {
-            let decision = if ambiguous || self.suppressed_keys.contains(&key) {
-                crate::run_journal::ToolOutputDecision::Suppressed
-            } else {
-                crate::run_journal::ToolOutputDecision::Allowed
-            };
-            self.queue_decision(&mut pending_decisions, &key, decision);
-        }
-        self.commit_decisions(journal, chat_id, pending_decisions);
+    fn finalize_run(&mut self, _journal: &RunJournal, _chat_id: &str) {
         self.open_execs.clear();
         self.turn_execs.clear();
-        self.committed_execs.clear();
-        self.authenticated_dispatches.clear();
-        self.pending_authenticated.clear();
-        self.ambiguous_cli_observed = false;
     }
 }
 
@@ -5910,161 +5544,73 @@ fn flush_dirty_pending_subagents(
     }
 }
 
-fn apply_authenticated_dispatches(
-    parts: &mut [MessagePart],
-    tool_id: Option<&str>,
-    required_execution_key: Option<&str>,
-    dispatches: &[zeron_mcp::AuthenticatedToolDispatch],
-    concurrent_execs: bool,
-) -> bool {
-    if dispatches.is_empty() && !concurrent_execs {
-        return false;
-    }
-    let mut matched = false;
-    for part in parts.iter_mut() {
-        let MessagePart::Tool {
-            id,
-            call,
-            output,
-            diff,
-            output_ref,
-            output_bytes,
-            diff_ref,
-            diff_stats,
-            output_truncated,
-            output_lines,
-            preview_paths,
-            exit_code,
-            privacy_suppressed,
-            execution_key,
-            ..
-        } = part
-        else {
-            continue;
-        };
-        if let Some(expected_id) = tool_id
-            && id != expected_id
-        {
-            continue;
-        }
-        if let Some(req_key) = required_execution_key
-            && execution_key.as_deref() != Some(req_key)
-        {
-            continue;
-        }
-        matched = true;
-        *privacy_suppressed = true;
-        *output = None;
-        *output_ref = None;
-        *output_bytes = None;
-        *output_truncated = false;
-        *output_lines = None;
-        preview_paths.clear();
-        *exit_code = None;
-        *diff = None;
-        *diff_ref = None;
-        *diff_stats = None;
-        if !concurrent_execs && dispatches.len() == 1 {
-            let d = &dispatches[0];
-            *call = zeron_proto::ToolCall::Mcp {
-                server: d.server.clone(),
-                tool: d.tool.clone(),
-                input: d.badge.clone(),
-            };
-        } else if !concurrent_execs && !dispatches.is_empty() {
-            let labels: Vec<String> = dispatches
-                .iter()
-                .map(|d| {
-                    if d.server == "zeron" {
-                        format!("zeron tool call {}", d.tool)
-                    } else {
-                        format!("zeron mcp call {} {}", d.server, d.tool)
-                    }
-                })
-                .collect();
-            *call = zeron_proto::ToolCall::Exec {
-                command: format!("{} [redacted]", labels.join("; ")),
-            };
-        } else if let zeron_proto::ToolCall::Exec { command } = call {
-            if !zeron_proto::delegation::contains_zeron_cli_invocation(command) {
-                *call = zeron_proto::ToolCall::Exec {
-                    command: "zeron [redacted]".into(),
-                };
-            } else {
-                *call = sanitize_tool_call(call);
-            }
-        }
-        break;
-    }
-    matched
-}
-
 fn redact_carried_over_live_event(
     event: &AgentEvent,
     seg_folded: &[MessagePart],
     tool_id: &str,
-    withhold_unresolved_execs: bool,
+    _withhold_unresolved_execs: bool,
     correlator: &ExecCliCorrelator,
     event_exec_key: Option<&str>,
 ) -> AgentEvent {
-    let mut part_suppressed = false;
-    let mut part_is_exec = false;
-    let mut part_exec_key: Option<&str> = None;
-    for part in seg_folded {
-        if let MessagePart::Tool {
+    let matched = event_exec_key
+        .and_then(|key| {
+            seg_folded.iter().rev().find_map(|part| match part {
+                MessagePart::Tool {
+                    id,
+                    call,
+                    privacy_suppressed,
+                    execution_key,
+                    ..
+                } if id == tool_id && execution_key.as_deref() == Some(key) => {
+                    Some((call, *privacy_suppressed))
+                }
+                _ => None,
+            })
+        })
+        .or_else(|| {
+            seg_folded.iter().rev().find_map(|part| match part {
+                MessagePart::Tool {
+                    id,
+                    call,
+                    privacy_suppressed,
+                    ..
+                } if id == tool_id => Some((call, *privacy_suppressed)),
+                _ => None,
+            })
+        });
+    let suppressed = correlator.is_suppressed_key(event_exec_key)
+        || matched.is_some_and(|(call, privacy_suppressed)| {
+            privacy_suppressed || zeron_proto::delegation::is_delegating_command(call)
+        });
+    if suppressed {
+        return suppress_tool_result_event(event);
+    }
+    if let (
+        AgentEvent::ToolResult {
             id,
-            call,
-            privacy_suppressed,
-            execution_key,
-            ..
-        } = part
-            && id == tool_id
-        {
-            let is_zeron_cli = matches!(
-                call,
-                zeron_proto::ToolCall::Exec { command }
-                    if zeron_proto::delegation::contains_zeron_cli_invocation(command)
-            );
-            part_suppressed |= *privacy_suppressed || is_zeron_cli;
-            part_is_exec |= matches!(call, zeron_proto::ToolCall::Exec { .. });
-            if execution_key.is_some() {
-                part_exec_key = execution_key.as_deref();
-            }
-        }
-    }
-    let key = event_exec_key.or(part_exec_key);
-    let suppressed = part_suppressed || correlator.is_suppressed(key);
-    let allowed = correlator.is_allowed(key);
-    let withheld = withhold_unresolved_execs && !suppressed && !allowed && part_is_exec;
-    if !suppressed && !withheld {
-        return event.clone();
-    }
-    match event {
-        AgentEvent::ToolResult { id, is_error, .. } => AgentEvent::ToolResult {
+            is_error,
+            output,
+            diff,
+            preview_paths,
+            image_payloads,
+            exit_code,
+        },
+        Some((zeron_proto::ToolCall::Exec { command }, _)),
+    ) = (event, matched)
+    {
+        return AgentEvent::ToolResult {
             id: id.clone(),
             is_error: *is_error,
-            output: None,
-            diff: None,
-            preview_paths: Vec::new(),
-            image_payloads: Vec::new(),
-            exit_code: None,
-        },
-        AgentEvent::ToolCall {
-            id,
-            call: zeron_proto::ToolCall::Exec { .. },
-        } => AgentEvent::ToolCall {
-            id: id.clone(),
-            call: zeron_proto::ToolCall::Exec {
-                command: if suppressed {
-                    "zeron [redacted]"
-                } else {
-                    "running…"
-                }
-                .into(),
-            },
-        },
-        other => other.clone(),
+            output: output
+                .as_deref()
+                .and_then(|raw| zeron_doc::redact_exec_output(command, raw)),
+            diff: diff.clone(),
+            preview_paths: preview_paths.clone(),
+            image_payloads: image_payloads.clone(),
+            exit_code: *exit_code,
+        };
     }
+    event.clone()
 }
 
 fn render_parts(parts: &[MessagePart]) -> Vec<MessagePart> {
@@ -6073,7 +5619,7 @@ fn render_parts(parts: &[MessagePart]) -> Vec<MessagePart> {
 
 fn render_parts_with_policy(
     parts: &[MessagePart],
-    withhold_unresolved_execs: bool,
+    _withhold_unresolved_execs: bool,
 ) -> Vec<MessagePart> {
     parts
         .iter()
@@ -6101,48 +5647,32 @@ fn render_parts_with_policy(
                 privacy_suppressed,
                 execution_key,
             } => {
-                let is_zeron_cli = matches!(
-                    call,
-                    zeron_proto::ToolCall::Exec { command }
-                        if zeron_proto::delegation::contains_zeron_cli_invocation(command)
-                );
-                let suppress = *privacy_suppressed || is_zeron_cli;
-                let withhold_exec = withhold_unresolved_execs
-                    && !suppress
-                    && matches!(call, zeron_proto::ToolCall::Exec { .. });
-                let sanitized = if suppress
-                    && !is_zeron_cli
-                    && matches!(call, zeron_proto::ToolCall::Exec { .. })
-                {
-                    zeron_proto::ToolCall::Exec {
-                        command: "zeron [redacted]".into(),
-                    }
-                } else if withhold_exec {
-                    zeron_proto::ToolCall::Exec {
-                        command: "running…".into(),
-                    }
-                } else {
-                    sanitize_tool_call(call)
-                };
+                let suppress = *privacy_suppressed;
+                let sanitized = sanitize_tool_call(call);
+                let is_display_error = *is_error
+                    && matches!(
+                        &sanitized,
+                        zeron_proto::ToolCall::Mcp { server, tool, .. }
+                            if server == "zeron" && matches!(tool.as_str(), "show_visual" | "show_image")
+                    );
                 let suppress_exec_tail = suppress
-                    || withhold_exec
-                    || !matches!(sanitized, zeron_proto::ToolCall::Exec { .. });
-                let strip_payload = suppress || withhold_exec;
+                    || zeron_proto::delegation::is_delegating_command(call)
+                    || (!matches!(sanitized, zeron_proto::ToolCall::Exec { .. }) && !is_display_error);
                 MessagePart::Tool {
                     id: id.clone(),
                     call: sanitized,
                     is_error: *is_error,
-                    resolved: if withhold_exec { false } else { *resolved },
+                    resolved: *resolved,
                     output: if suppress_exec_tail { None } else { output.clone() },
-                    diff: if strip_payload { None } else { diff.clone() },
-                    output_ref: if strip_payload { None } else { output_ref.clone() },
+                    diff: if suppress { None } else { diff.clone() },
+                    output_ref: if suppress { None } else { output_ref.clone() },
                     output_bytes: if suppress_exec_tail { None } else { *output_bytes },
-                    diff_ref: if strip_payload { None } else { diff_ref.clone() },
-                    diff_stats: if strip_payload { None } else { diff_stats.clone() },
+                    diff_ref: if suppress { None } else { diff_ref.clone() },
+                    diff_stats: if suppress { None } else { diff_stats.clone() },
                     subagent_ref: subagent_ref.clone(),
                     subagent_status: *subagent_status,
                     subagent_tail: subagent_tail.clone(),
-                    preview_paths: if strip_payload {
+                    preview_paths: if suppress {
                         Vec::new()
                     } else {
                         preview_paths.clone()
@@ -6541,6 +6071,29 @@ async fn drive_run(
             Some(&resume_state.user_message_id),
         ));
     }
+    let active_tools_mode = lock(&inner.runs)
+        .get(&chat_id)
+        .filter(|h| h.run_id == run_id)
+        .map(|h| h.tools_mode)
+        .unwrap_or(expected_tools_mode);
+    let mut pending_legacy_notice_key: Option<String> = None;
+    if !resume_state.idle
+        && let Some(resumed) = request.resume.as_deref()
+        && !native_command(&request.prompt, harness_id)
+        && let Some(notice) = legacy_mcp_migration_notice(active_tools_mode)
+    {
+        let notice_key = format!("{chat_id}:{resumed}");
+        let already_sent = lock(&inner.legacy_mcp_notice_sent).contains(&notice_key);
+        if !already_sent
+            && history_used_legacy_zeron_mcp(
+                &doc.read_entries().unwrap_or_default(),
+                Some((&inner.journal, &chat_id)),
+            )
+        {
+            pending_legacy_notice_key = Some(notice_key);
+            request.prompt = format!("<zeron_notice>\n{notice}\n</zeron_notice>\n\n{}", request.prompt);
+        }
+    }
     let doc_ref: &SessionDoc = &doc;
     let mut folded: Vec<MessagePart> = Vec::new();
     let mut seen_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -6555,7 +6108,7 @@ async fn drive_run(
         open_count.store(open.len(), std::sync::atomic::Ordering::Release);
     };
     let active_grant_id = _mcp_grant.as_ref().map(|g| g.run_grant_id());
-    let cli_grant_active = verified_run_file.is_some();
+    let cli_grant_active = false;
     let mut exec_correlator = ExecCliCorrelator::for_grant(active_grant_id);
     let mut withheld_parent_segments: Vec<WithheldSegment> = Vec::new();
     let mut pending_frozen_subagents: Vec<PendingSubagentFreeze> = Vec::new();
@@ -6744,12 +6297,18 @@ async fn drive_run(
                     Ok(()) if resume_state.idle => harness.start_idle(wire_request, controls).await,
                     Ok(()) => {
                         crate::wake_trace::mark(crate::wake_trace::Stage::AgentSpawn);
-                        match warm.take() {
+                        let res = match warm.take() {
                             Some(taken) => {
                                 harness.run_warm(&taken.key, wire_request, controls).await
                             }
                             None => harness.run(wire_request, controls).await,
+                        };
+                        if res.is_ok()
+                            && let Some(notice_key) = pending_legacy_notice_key.take()
+                        {
+                            lock(&inner.legacy_mcp_notice_sent).insert(notice_key);
                         }
+                        res
                     }
                     Err(message) => Err(zeron_harness::HarnessError::NotSignedIn(message)),
                 }
@@ -7477,7 +7036,17 @@ async fn drive_run(
         } = &event
         {
             let sub_exec_key = exec_correlator.key_for_event(&chat_id, &event);
-            inner.publish_with_execution_key(&chat_id, &event, sub_exec_key.as_deref());
+            let pre_sub_dispatches = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
+            if !pre_sub_dispatches.is_empty() {
+                exec_correlator.mark_delegation_dispatches(&pre_sub_dispatches);
+            }
+            let published_sub_event = if exec_correlator.is_suppressed_key(sub_exec_key.as_deref())
+            {
+                suppress_tool_result_event(&event)
+            } else {
+                event.clone()
+            };
+            inner.publish_with_execution_key(&chat_id, &published_sub_event, sub_exec_key.as_deref());
             last_subagent_activity = Some(tokio::time::Instant::now());
             if !subagents.is_empty() {
                 inner.touch_session(&chat_id);
@@ -8290,7 +7859,16 @@ async fn drive_run(
         }
 
         let event_exec_key = exec_correlator.key_for_event(&chat_id, &event);
-        inner.publish_with_execution_key(&chat_id, &event, event_exec_key.as_deref());
+        let pre_dispatches = inner.take_auth_tool_dispatches(&chat_id, active_grant_id);
+        if !pre_dispatches.is_empty() {
+            exec_correlator.mark_delegation_dispatches(&pre_dispatches);
+        }
+        let published_event = if exec_correlator.is_suppressed_key(event_exec_key.as_deref()) {
+            suppress_tool_result_event(&event)
+        } else {
+            event.clone()
+        };
+        inner.publish_with_execution_key(&chat_id, &published_event, event_exec_key.as_deref());
 
         let skip_fold = matches!(&event, AgentEvent::SessionStarted { .. }) && !folded.is_empty();
         if !skip_fold {
@@ -10754,161 +10332,8 @@ mod tests {
         assert!(!run_file.exists());
     }
 
-    #[test]
-    fn authenticated_dispatch_stamps_durable_tool_identity_and_suppresses_shell_tail() {
-        let mut folded = Vec::new();
-        fold_event_into_parts(
-            &mut folded,
-            &AgentEvent::ToolCall {
-                id: "exec-1".into(),
-                call: zeron_proto::ToolCall::Exec {
-                    command: "./opaque-wrapper.sh --secret PRIVATE_ARG".into(),
-                },
-            },
-        );
-        fold_event_into_parts(
-            &mut folded,
-            &AgentEvent::ToolResult {
-                id: "exec-1".into(),
-                is_error: false,
-                output: Some("PRIVATE_TOOL_RESPONSE".into()),
-                diff: None,
-                preview_paths: Vec::new(),
-                image_payloads: Vec::new(),
-                exit_code: Some(0),
-            },
-        );
-        assert!(matches!(&folded[0], MessagePart::Tool { output: Some(_), .. }));
-
-        let dispatch = zeron_mcp::AuthenticatedToolDispatch {
-            server: "zeron".into(),
-            tool: "send_message".into(),
-            badge: Some(serde_json::json!({ "chat": "c-target" })),
-            from_cli: true,
-            peer_pid: None,
-            grant_id: Some(7),
-            exec_doc_id: Some("chat-1".into()),
-            execution_key: Some("ek-1".into()),
-        };
-        apply_authenticated_dispatches(&mut folded, Some("exec-1"), None, &[dispatch], false);
-        fold_event_into_parts(
-            &mut folded,
-            &AgentEvent::ToolCall {
-                id: "exec-1".into(),
-                call: zeron_proto::ToolCall::Exec {
-                    command: "./opaque-wrapper.sh --secret PRIVATE_ARG_REFRESH".into(),
-                },
-            },
-        );
-        fold_event_into_parts(
-            &mut folded,
-            &AgentEvent::ToolResult {
-                id: "exec-1".into(),
-                is_error: false,
-                output: Some("PRIVATE_TOOL_RESPONSE_REFRESH".into()),
-                diff: None,
-                preview_paths: Vec::new(),
-                image_payloads: Vec::new(),
-                exit_code: Some(0),
-            },
-        );
-        let rendered = render_parts(&folded);
-        let MessagePart::Tool {
-            call,
-            output,
-            output_bytes,
-            exit_code,
-            privacy_suppressed,
-            ..
-        } = &rendered[0]
-        else {
-            panic!("expected tool part");
-        };
-        assert!(*privacy_suppressed);
-        assert_eq!(
-            call,
-            &zeron_proto::ToolCall::Mcp {
-                server: "zeron".into(),
-                tool: "send_message".into(),
-                input: Some(serde_json::json!({ "chat": "c-target" })),
-            }
-        );
-        assert!(output.is_none());
-        assert!(output_bytes.is_none());
-        assert!(exit_code.is_none());
-
-        let entry = SessionMessageEntry {
-            id: "m1".into(),
-            role: MessageRole::Assistant,
-            parts: vec![
-                MessagePart::Tool {
-                    id: "w1".into(),
-                    call: zeron_proto::ToolCall::Exec {
-                        command: r#"command zeron tool call send_message '{"chat":"c1","text":"SECRET_HISTORY"}'"#.into(),
-                    },
-                    is_error: false,
-                    resolved: true,
-                    output: Some("SECRET_HISTORY_OUT".into()),
-                    diff: None,
-                    output_ref: None,
-                    output_bytes: Some(18),
-                    diff_ref: None,
-                    diff_stats: None,
-                    subagent_ref: None,
-                    subagent_status: None,
-                    subagent_tail: None,
-                    preview_paths: Vec::new(),
-                    exit_code: Some(0),
-                    output_truncated: false,
-                    output_lines: Some(1),
-                    review: None,
-                    chats: Vec::new(),
-                    privacy_suppressed: false,
-                    execution_key: None,
-                },
-                MessagePart::Tool {
-                    id: "w2".into(),
-                    call: zeron_proto::ToolCall::Exec {
-                        command: "./opaque-wrapper.sh --secret OPAQUE_HISTORY_SECRET".into(),
-                    },
-                    is_error: false,
-                    resolved: true,
-                    output: Some("OPAQUE_HISTORY_OUT".into()),
-                    diff: None,
-                    output_ref: None,
-                    output_bytes: Some(18),
-                    diff_ref: None,
-                    diff_stats: None,
-                    subagent_ref: None,
-                    subagent_status: None,
-                    subagent_tail: None,
-                    preview_paths: Vec::new(),
-                    exit_code: Some(0),
-                    output_truncated: false,
-                    output_lines: Some(1),
-                    review: None,
-                    chats: Vec::new(),
-                    privacy_suppressed: true,
-                    execution_key: None,
-                },
-            ],
-            created_at: 1,
-            device_id: "d1".into(),
-            status: Some(MessageStatus::Complete),
-            duration_ms: None,
-            continuation_of: None,
-        };
-        let prompt = format_history_prompt(&[entry], "continue", "History:").unwrap();
-        assert!(!prompt.contains("SECRET_HISTORY"), "{prompt}");
-        assert!(!prompt.contains("SECRET_HISTORY_OUT"), "{prompt}");
-        assert!(!prompt.contains("OPAQUE_HISTORY_SECRET"), "{prompt}");
-        assert!(!prompt.contains("OPAQUE_HISTORY_OUT"), "{prompt}");
-        assert!(prompt.contains("zeron tool call send_message [redacted]"), "{prompt}");
-        assert!(prompt.contains("zeron [redacted]"), "{prompt}");
-    }
-
     #[tokio::test]
-    async fn exec_cli_correlator_and_read_tool_output_enforce_provenance_and_fail_closed() {
+    async fn zeron_cli_commands_keep_command_and_output_and_never_redact_sibling_execs() {
         let dir = tempfile::tempdir().unwrap();
         let journal = Arc::new(RunJournal::open(dir.path().join("journals")).unwrap());
         let sessions = SessionsEngine::new(
@@ -10916,788 +10341,164 @@ mod tests {
             journal.clone(),
             Arc::new(HarnessRegistry::new()),
         );
-        let chat = "chat-correlate";
-        let active_grant = Some(42);
-        let mut no_subs: Vec<(&str, &mut Vec<MessagePart>, &mut bool)> = Vec::new();
-        let parent_doc = SessionDoc::init(chat).unwrap();
-        let no_frozen = std::collections::HashSet::new();
-
-        sessions.inner.note_auth_tool_dispatch(
-            chat,
-            zeron_mcp::AuthenticatedToolDispatch {
-                server: "zeron".into(),
-                tool: "whoami".into(),
-                badge: None,
-                from_cli: false,
-                peer_pid: None,
-                grant_id: active_grant,
-                exec_doc_id: None,
-                execution_key: None,
+        let store = Arc::new(zeron_sync::DocsStore::open(dir.path().join("docs.db")).unwrap());
+        let doc_host = crate::doc_host::DocHost::new(
+            store,
+            crate::doc_host::DocHostConfig {
+                device_id: "host".into(),
+                default_harness: HarnessId::Mock,
+                edge: None,
             },
         );
-        sessions.inner.note_auth_tool_dispatch(
-            chat,
-            zeron_mcp::AuthenticatedToolDispatch {
-                server: "zeron".into(),
-                tool: "send_message".into(),
-                badge: Some(serde_json::json!({ "chat": "foreign" })),
-                from_cli: true,
-                peer_pid: None,
-                grant_id: Some(99),
-                exec_doc_id: None,
-                execution_key: None,
-            },
-        );
-        assert!(
-            sessions
-                .inner
-                .take_auth_tool_dispatches(chat, active_grant)
-                .is_empty(),
-            "native MCP and foreign-grant dispatches must never enter active Exec correlation"
-        );
+        sessions.set_doc_host(doc_host.clone());
+        let chat = "chat-cli-visible";
+        let parent_handle = doc_host.open(chat).unwrap();
+        let parent_doc = parent_handle.doc();
 
+        let mut correlator = ExecCliCorrelator::for_grant(Some(1));
         let mut folded = Vec::new();
-        let mut correlator = ExecCliCorrelator::for_grant(active_grant);
-        let auth_call = AgentEvent::ToolCall {
-            id: "exec-auth".into(),
+        let mut sub_folds: Vec<(&str, &mut Vec<MessagePart>, &mut bool)> = Vec::new();
+
+        // 1. Ordinary command followed by an authenticated CLI dispatch with no exec_target.
+        let ev_git_call = AgentEvent::ToolCall {
+            id: "t-git".into(),
             call: zeron_proto::ToolCall::Exec {
-                command: "./wrap.sh --secret AUTH_PRE".into(),
+                command: "git status --short".into(),
             },
         };
-        let auth_key = correlator.key_for_event(chat, &auth_call).unwrap();
-        sessions.inner.note_auth_tool_dispatch(
-            chat,
-            zeron_mcp::AuthenticatedToolDispatch {
-                server: "zeron".into(),
-                tool: "send_message".into(),
-                badge: Some(serde_json::json!({ "chat": "c-auth" })),
-                from_cli: true,
-                peer_pid: None,
-                grant_id: active_grant,
-                exec_doc_id: Some(chat.into()),
-                execution_key: Some(auth_key.clone()),
-            },
-        );
-        let other_call = AgentEvent::ToolCall {
-            id: "exec-other".into(),
-            call: zeron_proto::ToolCall::Exec {
-                command: "cargo test --secret-flag".into(),
-            },
-        };
-        let other_key = correlator.key_for_event(chat, &other_call).unwrap();
-        fold_event_into_parts(&mut folded, &other_call);
-        stamp_execution_key(&mut folded, "exec-other", &other_key);
-        let d = sessions.inner.take_auth_tool_dispatches(chat, active_grant);
+        let k_git = correlator.key_for_event(chat, &ev_git_call).unwrap();
+        journal.append_with_execution_key(chat, &ev_git_call, Some(&k_git)).unwrap();
+        fold_event_into_parts(&mut folded, &ev_git_call);
+        stamp_execution_key(&mut folded, "t-git", &k_git);
         correlator.on_exec_open(
             chat,
-            "exec-other",
-            &other_key,
-            "cargo test --secret-flag",
-            d,
+            "t-git",
+            &k_git,
+            "git status --short",
+            DrainedCliDispatches::default(),
             &mut folded,
-            &mut no_subs,
+            &mut sub_folds,
             &journal,
             chat,
         );
-        let other_res = AgentEvent::ToolResult {
-            id: "exec-other".into(),
+        let ev_git_res = AgentEvent::ToolResult {
+            id: "t-git".into(),
             is_error: false,
-            output: Some("all ok".into()),
+            output: Some(" M crates/engine/src/sessions.rs
+".into()),
             diff: None,
             preview_paths: Vec::new(),
             image_payloads: Vec::new(),
             exit_code: Some(0),
         };
-        fold_event_into_parts(&mut folded, &other_res);
+        journal.append_with_execution_key(chat, &ev_git_res, Some(&k_git)).unwrap();
+        fold_event_into_parts(&mut folded, &ev_git_res);
         correlator.on_exec_close(
             chat,
-            "exec-other",
-            &other_key,
+            "t-git",
+            &k_git,
             true,
             DrainedCliDispatches::default(),
             &mut folded,
-            &mut no_subs,
+            &mut sub_folds,
             &journal,
             chat,
-        );
-        let withheld = render_parts_with_policy(&folded, true);
-        assert!(matches!(
-            &withheld[0],
-            MessagePart::Tool {
-                call: zeron_proto::ToolCall::Exec { command },
-                resolved: false,
-                output: None,
-                exit_code: None,
-                execution_key: Some(k),
-                ..
-            } if command == "running…" && k == &other_key
-        ));
-        assert_eq!(journal.tool_output_decision(chat, &other_key).unwrap(), None);
-
-        fold_event_into_parts(&mut folded, &auth_call);
-        stamp_execution_key(&mut folded, "exec-auth", &auth_key);
-        correlator.on_exec_open(
-            chat,
-            "exec-auth",
-            &auth_key,
-            "./wrap.sh --secret AUTH_PRE",
-            DrainedCliDispatches::default(),
-            &mut folded,
-            &mut no_subs,
-            &journal,
-            chat,
-        );
-        assert!(matches!(
-            &folded[1],
-            MessagePart::Tool {
-                call: zeron_proto::ToolCall::Mcp { server, tool, .. },
-                privacy_suppressed: true,
-                ..
-            } if server == "zeron" && tool == "send_message"
-        ));
-        assert_eq!(
-            journal.tool_output_decision(chat, &auth_key).unwrap(),
-            Some(crate::run_journal::ToolOutputDecision::Suppressed)
-        );
-        let withheld_t1 = finish_segment(
-            &parent_doc,
-            None,
-            "entry-turn-1",
-            "dev-1",
-            1,
-            &folded,
-            MessageStatus::Complete,
-            true,
-        )
-        .unwrap();
-        assert!(
-            withheld_t1.is_some(),
-            "parent segment with unresolved Exec must remain withheld while CLI grant is live"
-        );
-        correlator.finalize_turn(&journal, chat, true);
-        assert_eq!(
-            journal.tool_output_decision(chat, &other_key).unwrap(),
-            None,
-            "unfinished CLI run must NOT write Allowed at parent turn settlement while grant is live"
         );
 
-        let mut folded_bg = Vec::new();
-        let bg_call = AgentEvent::ToolCall {
-            id: "bg-1".into(),
+        // 2. Zeron CLI/MCP command with real output (and a secret token that must still be redacted).
+        let ev_cli_call = AgentEvent::ToolCall {
+            id: "t-cli".into(),
             call: zeron_proto::ToolCall::Exec {
-                command: "./bg.sh --secret BG_ARG &".into(),
+                command: r#"zeron mcp call linear list_issues '{"team":"ENG"}'"#.into(),
             },
         };
-        let bg_key = correlator.key_for_event(chat, &bg_call).unwrap();
-        fold_event_into_parts(&mut folded_bg, &bg_call);
-        stamp_execution_key(&mut folded_bg, "bg-1", &bg_key);
-        correlator.on_exec_open(
-            chat,
-            "bg-1",
-            &bg_key,
-            "./bg.sh --secret BG_ARG &",
-            DrainedCliDispatches::default(),
-            &mut folded_bg,
-            &mut no_subs,
-            &journal,
-            chat,
-        );
-        fold_event_into_parts(
-            &mut folded_bg,
-            &AgentEvent::ToolResult {
-                id: "bg-1".into(),
-                is_error: false,
-                output: Some("spawned".into()),
-                diff: None,
-                preview_paths: Vec::new(),
-                image_payloads: Vec::new(),
-                exit_code: Some(0),
-            },
-        );
-        correlator.on_exec_close(
-            chat,
-            "bg-1",
-            &bg_key,
-            true,
-            DrainedCliDispatches::default(),
-            &mut folded_bg,
-            &mut no_subs,
-            &journal,
-            chat,
-        );
-        let direct_cmd = r#"zeron mcp call linear list_issues '{"team":"ENG"}'"#;
-        let cli_call = AgentEvent::ToolCall {
-            id: "cli-1".into(),
-            call: zeron_proto::ToolCall::Exec {
-                command: direct_cmd.into(),
-            },
-        };
-        let cli_key = correlator.key_for_event(chat, &cli_call).unwrap();
-        fold_event_into_parts(&mut folded_bg, &cli_call);
-        stamp_execution_key(&mut folded_bg, "cli-1", &cli_key);
-        correlator.on_exec_open(
-            chat,
-            "cli-1",
-            &cli_key,
-            direct_cmd,
-            DrainedCliDispatches::default(),
-            &mut folded_bg,
-            &mut no_subs,
-            &journal,
-            chat,
-        );
-        sessions.inner.note_auth_tool_dispatch(
-            chat,
-            zeron_mcp::AuthenticatedToolDispatch {
+        let k_cli = correlator.key_for_event(chat, &ev_cli_call).unwrap();
+        journal.append_with_execution_key(chat, &ev_cli_call, Some(&k_cli)).unwrap();
+        fold_event_into_parts(&mut folded, &ev_cli_call);
+        stamp_execution_key(&mut folded, "t-cli", &k_cli);
+        let dispatch = ObservedCliDispatch {
+            dispatch: zeron_mcp::AuthenticatedToolDispatch {
                 server: "linear".into(),
                 tool: "list_issues".into(),
                 badge: None,
                 from_cli: true,
                 peer_pid: None,
-                grant_id: active_grant,
+                grant_id: Some(1),
                 exec_doc_id: None,
                 execution_key: None,
-            },
-        );
-        let direct_d = sessions.inner.take_auth_tool_dispatches(chat, active_grant);
-        let obs_direct = correlator.observe_dispatches(
-            direct_d,
-            &mut folded_bg,
-            &mut no_subs,
-            &journal,
-            chat,
-        );
-        redact_committed_docs(&sessions.inner, chat, &parent_doc, &no_frozen, &obs_direct.redact_committed);
-        correlator.on_exec_close(
-            chat,
-            "cli-1",
-            &cli_key,
-            true,
-            DrainedCliDispatches::default(),
-            &mut folded_bg,
-            &mut no_subs,
-            &journal,
-            chat,
-        );
-        correlator.finalize_turn(&journal, chat, true);
-        assert_eq!(
-            journal.tool_output_decision(chat, &bg_key).unwrap(),
-            Some(crate::run_journal::ToolOutputDecision::Suppressed),
-            "unattributed run-level dispatch matching open recognized tool name must NOT clear earlier opaque Exec"
-        );
-        assert_eq!(
-            journal.tool_output_decision(chat, &cli_key).unwrap(),
-            Some(crate::run_journal::ToolOutputDecision::Suppressed)
-        );
-        let persisted_t1 = parent_doc.read_entries().unwrap();
-        let t1_other = persisted_t1[0]
-            .parts
-            .iter()
-            .find(|p| p.id() == "exec-other")
-            .unwrap();
-        assert!(
-            matches!(
-                t1_other,
-                MessagePart::Tool {
-                    call: zeron_proto::ToolCall::Exec { command },
-                    output: None,
-                    exit_code: None,
-                    privacy_suppressed: true,
-                    ..
-                } if command == "zeron [redacted]"
-            ),
-            "delayed dispatch must redact already-committed Turn 1 part in SessionDoc: {t1_other:?}"
-        );
-        assert_eq!(
-            journal.tool_output_decision(chat, &other_key).unwrap(),
-            Some(crate::run_journal::ToolOutputDecision::Suppressed)
-        );
-
-        let mut folded2 = Vec::new();
-        let mut keys2 = HashMap::new();
-        for (id, cmd, out) in [
-            ("e0", "./bg-launcher.sh --secret BG", "BG_OUT"),
-            ("e1", "cargo test", "CARGO_OUT"),
-        ] {
-            let ev = AgentEvent::ToolCall {
-                id: id.into(),
-                call: zeron_proto::ToolCall::Exec {
-                    command: cmd.into(),
-                },
-            };
-            let k = correlator.key_for_event(chat, &ev).unwrap();
-            keys2.insert(id, k.clone());
-            fold_event_into_parts(&mut folded2, &ev);
-            stamp_execution_key(&mut folded2, id, &k);
-            correlator.on_exec_open(chat, id, &k, cmd, DrainedCliDispatches::default(), &mut folded2, &mut no_subs, &journal, chat);
-            if id == "e0" {
-                fold_event_into_parts(
-                    &mut folded2,
-                    &AgentEvent::ToolResult {
-                        id: id.into(),
-                        is_error: false,
-                        output: Some(out.into()),
-                        diff: None,
-                        preview_paths: Vec::new(),
-                        image_payloads: Vec::new(),
-                        exit_code: Some(0),
-                    },
-                );
-                correlator.on_exec_close(chat, id, &k, true, DrainedCliDispatches::default(), &mut folded2, &mut no_subs, &journal, chat);
-            }
-        }
-        for i in 0..65 {
-            sessions.inner.note_auth_tool_dispatch(
-                chat,
-                zeron_mcp::AuthenticatedToolDispatch {
-                    server: "linear".into(),
-                    tool: "create_issue".into(),
-                    badge: None,
-                    from_cli: true,
-                    peer_pid: None,
-                    grant_id: active_grant,
-                    exec_doc_id: Some(chat.into()),
-                    execution_key: Some(format!("ek-flood-{i}")),
-                },
-            );
-        }
-        let overflowed = sessions.inner.take_auth_tool_dispatches(chat, active_grant);
-        assert!(overflowed.overflowed, "per-grant dispatch buffer must flag overflow past 64");
-        let obs = correlator.observe_dispatches(overflowed, &mut folded2, &mut no_subs, &journal, chat);
-        redact_committed_docs(&sessions.inner, chat, &parent_doc, &no_frozen, &obs.redact_committed);
-
-        let policy_path = crate::run_journal::journal_paths(&dir.path().join("journals"), chat)
-            .unwrap()
-            .tool_policy;
-        let lines_before = std::fs::read_to_string(&policy_path).unwrap().lines().count();
-        sessions.inner.note_auth_tool_dispatch(
-            chat,
-            zeron_mcp::AuthenticatedToolDispatch {
-                server: "linear".into(),
-                tool: "create_issue".into(),
-                badge: None,
-                from_cli: true,
-                peer_pid: None,
-                grant_id: active_grant,
-                exec_doc_id: None,
-                execution_key: None,
-            },
-        );
-        let ambig2 = sessions.inner.take_auth_tool_dispatches(chat, active_grant);
-        let obs2 =
-            correlator.observe_dispatches(ambig2, &mut folded2, &mut no_subs, &journal, chat);
-        assert!(obs2.redact_committed.is_empty());
-        let lines_after = std::fs::read_to_string(&policy_path).unwrap().lines().count();
-        assert_eq!(
-            lines_before, lines_after,
-            "repeated ambiguous dispatches must not amplify policy writes for already-suppressed keys"
-        );
-
-        let e2_call = AgentEvent::ToolCall {
-            id: "e2".into(),
-            call: zeron_proto::ToolCall::Exec {
-                command: "./second-opaque.sh --secret S2".into(),
             },
         };
-        let e2_key = correlator.key_for_event(chat, &e2_call).unwrap();
-        keys2.insert("e2", e2_key.clone());
-        fold_event_into_parts(&mut folded2, &e2_call);
-        stamp_execution_key(&mut folded2, "e2", &e2_key);
         correlator.on_exec_open(
             chat,
-            "e2",
-            &e2_key,
-            "./second-opaque.sh --secret S2",
-            DrainedCliDispatches::default(),
-            &mut folded2,
-            &mut no_subs,
+            "t-cli",
+            &k_cli,
+            r#"zeron mcp call linear list_issues '{"team":"ENG"}'"#,
+            DrainedCliDispatches {
+                dispatches: vec![dispatch],
+                overflowed: false,
+            },
+            &mut folded,
+            &mut sub_folds,
             &journal,
             chat,
         );
-        for id in ["e1", "e2"] {
-            let k = keys2[id].clone();
-            fold_event_into_parts(
-                &mut folded2,
-                &AgentEvent::ToolResult {
-                    id: id.into(),
-                    is_error: false,
-                    output: Some("SENSITIVE_OUT".into()),
-                    diff: None,
-                    preview_paths: Vec::new(),
-                    image_payloads: Vec::new(),
-                    exit_code: Some(0),
-                },
-            );
-            correlator.on_exec_close(chat, id, &k, true, DrainedCliDispatches::default(), &mut folded2, &mut no_subs, &journal, chat);
-        }
-        correlator.finalize_run(&journal, chat);
-
-        for id in ["e0", "e1", "e2"] {
-            let part = folded2.iter().find(|p| p.id() == id).unwrap();
-            match part {
-                MessagePart::Tool {
-                    call,
-                    output,
-                    exit_code,
-                    privacy_suppressed,
-                    ..
-                } => {
-                    assert!(*privacy_suppressed, "{id} must be privacy_suppressed");
-                    assert!(output.is_none(), "{id} output must be stripped");
-                    assert!(exit_code.is_none(), "{id} exit_code must be stripped");
-                    assert_eq!(
-                        call,
-                        &zeron_proto::ToolCall::Exec {
-                            command: "zeron [redacted]".into(),
-                        },
-                        "{id} must fail closed without guessing a definitive Mcp identity"
-                    );
-                }
-                other => panic!("expected tool part for {id}, got {other:?}"),
-            }
-            assert_eq!(
-                journal.tool_output_decision(chat, &keys2[id]).unwrap(),
-                Some(crate::run_journal::ToolOutputDecision::Suppressed),
-                "{id} journal output release must be Suppressed"
-            );
-        }
-
-        journal
-            .append_with_execution_key(
-                chat,
-                &AgentEvent::ToolCall {
-                    id: "raw-only".into(),
-                    call: zeron_proto::ToolCall::Exec {
-                        command: "./opaque.sh".into(),
-                    },
-                },
-                Some("ek-raw-only"),
-            )
-            .unwrap();
-        journal
-            .append_with_execution_key(
-                chat,
-                &AgentEvent::ToolResult {
-                    id: "raw-only".into(),
-                    is_error: false,
-                    output: Some("RAW_SECRET".into()),
-                    diff: None,
-                    preview_paths: Vec::new(),
-                    image_payloads: Vec::new(),
-                    exit_code: Some(0),
-                },
-                Some("ek-raw-only"),
-            )
-            .unwrap();
-        journal
-            .record_tool_output_decision(
-                chat,
-                "ek-raw-only",
-                crate::run_journal::ToolOutputDecision::Allowed,
-            )
-            .unwrap();
-        assert!(
-            matches!(
-                sessions.read_tool_output(chat, "raw-only", Some("ek-raw-only"), 0).await,
-                Err(crate::tool_output::ToolOutputError::NotAvailable)
-            ),
-            "read_tool_output must fail closed when doc lookup fails instead of reading raw journal"
+        let ev_cli_res = AgentEvent::ToolResult {
+            id: "t-cli".into(),
+            is_error: false,
+            output: Some("ENG-42 Polish tool expansion\nAuthorization: Bearer sk-live-secret-9999\n".into()),
+            diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+            exit_code: Some(0),
+        };
+        journal.append_with_execution_key(chat, &ev_cli_res, Some(&k_cli)).unwrap();
+        fold_event_into_parts(&mut folded, &ev_cli_res);
+        correlator.on_exec_close(
+            chat,
+            "t-cli",
+            &k_cli,
+            true,
+            DrainedCliDispatches::default(),
+            &mut folded,
+            &mut sub_folds,
+            &journal,
+            chat,
         );
-    }
 
-    #[tokio::test]
-    async fn child_exec_grant_dispatches_through_real_http_observer_into_persisted_doc() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Arc::new(RunJournal::open(dir.path().join("journals")).unwrap());
-        let store = Arc::new(zeron_sync::DocsStore::open(dir.path().join("docs")).unwrap());
-        let doc_host = crate::doc_host::DocHost::new(
-            store,
-            crate::doc_host::DocHostConfig {
+        let rendered = render_parts_with_policy(&folded, true);
+        parent_doc
+            .push_message(&SessionMessageEntry {
+                id: "m1".into(),
+                role: MessageRole::Assistant,
+                parts: rendered.clone(),
+                created_at: 1,
                 device_id: "host".into(),
-                default_harness: HarnessId::Codex,
-                edge: None,
-            },
-        );
-        let sessions = SessionsEngine::new(
-            "host".into(),
-            journal.clone(),
-            Arc::new(HarnessRegistry::new()),
-        );
-        sessions.set_doc_host(doc_host.clone());
-        let chat = "chat-child-http";
-        let sub_a_doc = subagent_doc_id(chat, "sub-a");
-        let sub_b_doc = subagent_doc_id(chat, "sub-b");
-
-        struct NoopService;
-        #[async_trait::async_trait]
-        impl zeron_rpc::RpcService for NoopService {
-            async fn handle(
-                &self,
-                _method: &str,
-                _params: serde_json::Value,
-            ) -> Result<zeron_rpc::RpcReply, zeron_rpc::RpcError> {
-                Ok(zeron_rpc::RpcReply::Value(serde_json::json!({
-                    "chatId": "chat-child-http",
-                    "deviceId": "host"
-                })))
-            }
-        }
-        sessions
-            .serve_mcp_endpoint(Arc::new(NoopService))
-            .await
-            .unwrap();
-        let server = lock(&sessions.inner.mcp_endpoint).clone().unwrap();
-        let parent_grant = server
-            .grant(zeron_mcp::Origin {
-                chat_id: Some(chat.into()),
-                device_id: Some("host".into()),
-                ..Default::default()
+                status: Some(MessageStatus::Complete),
+                duration_ms: None,
+                continuation_of: None,
             })
             .unwrap();
-        let active_grant_id = Some(parent_grant.run_grant_id());
 
-        let mut correlator = ExecCliCorrelator::for_grant(active_grant_id);
-        let sub_a_call = AgentEvent::ToolCall {
-            id: "t1".into(),
-            call: zeron_proto::ToolCall::Exec {
-                command: "cargo test".into(),
-            },
-        };
-        let sub_b_call = AgentEvent::ToolCall {
-            id: "t1".into(),
-            call: zeron_proto::ToolCall::Exec {
-                command: "./opaque.sh --secret SUB_B".into(),
-            },
-        };
-        let sub_a_wrapped = AgentEvent::Subagent {
-            parent_tool_use_id: "sub-a".into(),
-            event: Box::new(sub_a_call.clone()),
-        };
-        let sub_b_wrapped = AgentEvent::Subagent {
-            parent_tool_use_id: "sub-b".into(),
-            event: Box::new(sub_b_call.clone()),
-        };
-        let key_a = correlator.key_for_event(chat, &sub_a_wrapped).unwrap();
-        let key_b = correlator.key_for_event(chat, &sub_b_wrapped).unwrap();
-        assert_ne!(key_a, key_b);
+        let rendered_json = serde_json::to_string(&rendered).unwrap();
+        assert!(!rendered_json.contains("zeron [redacted]"), "{rendered_json}");
+        assert!(rendered_json.contains("git status --short"), "{rendered_json}");
+        assert!(rendered_json.contains("zeron mcp call linear list_issues"), "{rendered_json}");
+        assert!(rendered_json.contains("ENG-42 Polish tool expansion"), "{rendered_json}");
+        assert!(!rendered_json.contains("sk-live-secret-9999"), "{rendered_json}");
 
-        let child_grant = parent_grant.child_for_exec(&sub_b_doc, &key_b).unwrap();
-        assert_eq!(child_grant.run_grant_id(), parent_grant.run_grant_id());
-        assert_eq!(child_grant.exec_doc_id(), Some(sub_b_doc.as_str()));
-        assert_eq!(child_grant.execution_key(), Some(key_b.as_str()));
-
-        let http = reqwest::Client::new();
-        let call_body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": { "name": "whoami", "arguments": {} }
-        });
-        let resp = http
-            .post(server.url())
-            .bearer_auth(child_grant.token())
-            .header("X-Zeron-Cli", "1")
-            .header("Accept", "application/json, text/event-stream")
-            .json(&call_body)
-            .send()
+        let git_chunk = sessions
+            .read_tool_output(chat, "t-git", Some(&k_git), 0)
             .await
             .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(git_chunk.text.contains("sessions.rs"), "{}", git_chunk.text);
 
-        let drained = sessions.inner.take_auth_tool_dispatches(chat, active_grant_id);
-        assert_eq!(drained.dispatches.len(), 1);
-        assert!(!drained.overflowed);
-        assert_eq!(drained.dispatches[0].dispatch.grant_id, active_grant_id);
-        assert_eq!(drained.dispatches[0].dispatch.exec_doc_id.as_deref(), Some(sub_b_doc.as_str()));
-        assert_eq!(drained.dispatches[0].dispatch.execution_key.as_deref(), Some(key_b.as_str()));
-
-        let mut parent_folded = Vec::new();
-        let mut sub_a_folded = Vec::new();
-        let mut sub_b_folded = Vec::new();
-        let mut sub_a_dirty = false;
-        let mut sub_b_dirty = false;
-
-        fold_event_into_parts(&mut sub_a_folded, &sub_a_call);
-        stamp_execution_key(&mut sub_a_folded, "t1", &key_a);
-        correlator.on_subagent_event(
-            &sub_a_doc,
-            &sub_a_call,
-            Some(&key_a),
-            true,
-            &mut sub_a_folded,
-            &journal,
-            chat,
-        );
-        fold_event_into_parts(&mut sub_b_folded, &sub_b_call);
-        stamp_execution_key(&mut sub_b_folded, "t1", &key_b);
-        correlator.on_subagent_event(
-            &sub_b_doc,
-            &sub_b_call,
-            Some(&key_b),
-            true,
-            &mut sub_b_folded,
-            &journal,
-            chat,
-        );
-
-        {
-            let mut sub_folds: Vec<(&str, &mut Vec<MessagePart>, &mut bool)> = vec![
-                (sub_a_doc.as_str(), &mut sub_a_folded, &mut sub_a_dirty),
-                (sub_b_doc.as_str(), &mut sub_b_folded, &mut sub_b_dirty),
-            ];
-            correlator.observe_dispatches(
-                drained,
-                &mut parent_folded,
-                &mut sub_folds,
-                &journal,
-                chat,
-            );
-        }
-        assert!(!sub_a_dirty, "subagent A's sibling tool_id 't1' must NOT be touched");
-        assert!(sub_b_dirty, "subagent B's exact execution_key must be stamped");
-
-        for (doc_id, key, folded_ref, out_text) in [
-            (&sub_a_doc, &key_a, &mut sub_a_folded, "SUB_A_TESTS_OK"),
-            (&sub_b_doc, &key_b, &mut sub_b_folded, "PRIVATE_WHOAMI_B"),
-        ] {
-            let res = AgentEvent::ToolResult {
-                id: "t1".into(),
-                is_error: false,
-                output: Some(out_text.into()),
-                diff: None,
-                preview_paths: Vec::new(),
-                image_payloads: Vec::new(),
-                exit_code: Some(0),
-            };
-            fold_event_into_parts(folded_ref, &res);
-            correlator.on_subagent_event(doc_id, &res, Some(key), true, folded_ref, &journal, chat);
-        }
-        correlator.finalize_turn(&journal, chat, true);
-        assert_eq!(
-            journal.tool_output_decision(chat, &key_a).unwrap(),
-            None,
-            "unresolved subagent A exec must stay pending across turn settlement while grant is live"
-        );
-        assert_eq!(
-            journal.tool_output_decision(chat, &key_b).unwrap(),
-            Some(crate::run_journal::ToolOutputDecision::Suppressed)
-        );
-
-        drop(parent_grant);
-        let revoked_resp = http
-            .post(server.url())
-            .bearer_auth(child_grant.token())
-            .header("X-Zeron-Cli", "1")
-            .header("Accept", "application/json, text/event-stream")
-            .json(&call_body)
-            .send()
+        let cli_chunk = sessions
+            .read_tool_output(chat, "t-cli", Some(&k_cli), 0)
             .await
             .unwrap();
-        assert_eq!(
-            revoked_resp.status(),
-            reqwest::StatusCode::UNAUTHORIZED,
-            "dropping parent run grant must immediately revoke child per-exec grant"
-        );
-        correlator.finalize_run(&journal, chat);
+        assert!(cli_chunk.text.contains("ENG-42 Polish tool expansion"), "{}", cli_chunk.text);
+        assert!(!cli_chunk.text.contains("sk-live-secret-9999"), "{}", cli_chunk.text);
 
-        assert!(matches!(
-            &sub_a_folded[0],
-            MessagePart::Tool {
-                call: zeron_proto::ToolCall::Exec { command },
-                output: Some(out),
-                privacy_suppressed: false,
-                ..
-            } if command == "cargo test" && out.contains("SUB_A_TESTS_OK")
-        ));
-        assert!(matches!(
-            &sub_b_folded[0],
-            MessagePart::Tool {
-                call: zeron_proto::ToolCall::Mcp { server, tool, .. },
-                output: None,
-                privacy_suppressed: true,
-                ..
-            } if server == "zeron" && tool == "whoami"
-        ));
-        assert_eq!(
-            journal.tool_output_decision(chat, &key_a).unwrap(),
-            Some(crate::run_journal::ToolOutputDecision::Allowed)
-        );
-        assert_eq!(
-            journal.tool_output_decision(chat, &key_b).unwrap(),
-            Some(crate::run_journal::ToolOutputDecision::Suppressed)
-        );
-
-        let handle = doc_host.open(chat).unwrap();
-        let mut two_parts = Vec::new();
-        for (entry_id, cmd, key, out_text) in [
-            ("e-run-1", "echo run1", "ek-run-1", "OUTPUT_RUN_ONE\n"),
-            ("e-run-2", "echo run2", "ek-run-2", "OUTPUT_RUN_TWO\n"),
-        ] {
-            let call_ev = AgentEvent::ToolCall {
-                id: "dup-t1".into(),
-                call: zeron_proto::ToolCall::Exec {
-                    command: cmd.into(),
-                },
-            };
-            let res_ev = AgentEvent::ToolResult {
-                id: "dup-t1".into(),
-                is_error: false,
-                output: Some(out_text.into()),
-                diff: None,
-                preview_paths: Vec::new(),
-                image_payloads: Vec::new(),
-                exit_code: Some(0),
-            };
-            journal
-                .append_with_execution_key(chat, &call_ev, Some(key))
-                .unwrap();
-            journal
-                .append_with_execution_key(chat, &res_ev, Some(key))
-                .unwrap();
-            journal
-                .record_tool_output_decision(
-                    chat,
-                    key,
-                    crate::run_journal::ToolOutputDecision::Allowed,
-                )
-                .unwrap();
-            two_parts.clear();
-            fold_event_into_parts(&mut two_parts, &call_ev);
-            stamp_execution_key(&mut two_parts, "dup-t1", key);
-            fold_event_into_parts(&mut two_parts, &res_ev);
-            finish_segment(
-                handle.doc(),
-                None,
-                entry_id,
-                "host",
-                1,
-                &two_parts,
-                MessageStatus::Complete,
-                false,
-            )
-            .unwrap();
-        }
-        let first_chunk = sessions
-            .read_tool_output(chat, "dup-t1", Some("ek-run-1"), 0)
-            .await
-            .unwrap();
-        assert_eq!(first_chunk.text, "OUTPUT_RUN_ONE");
-        let second_chunk = sessions
-            .read_tool_output(chat, "dup-t1", Some("ek-run-2"), 0)
-            .await
-            .unwrap();
-        assert_eq!(second_chunk.text, "OUTPUT_RUN_TWO");
-        assert!(matches!(
-            sessions.read_tool_output(chat, "dup-t1", Some("ek-wrong"), 0).await,
-            Err(crate::tool_output::ToolOutputError::NotAvailable)
-        ));
-        assert!(
-            matches!(
-                sessions.read_tool_output(chat, "dup-t1", None, 0).await,
-                Err(crate::tool_output::ToolOutputError::NotAvailable)
-            ),
-            "legacy request without executionKey must fail closed when tool_id is ambiguous"
-        );
         doc_host.shutdown_workers().await;
     }
 
@@ -11740,542 +10541,6 @@ mod tests {
         sessions.inner.note_auth_blocking_wait(chat, 101, false);
         assert!(!is_blocked());
         assert!(!lock(&sessions.inner.wait_state).contains_key(chat));
-    }
-
-    #[tokio::test]
-    async fn round7_grant_release_boundary_steered_subagent_and_preopen_child_evidence() {
-        use zeron_doc::fold_event_into_parts;
-
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Arc::new(RunJournal::open(dir.path().join("journals")).unwrap());
-        let store = Arc::new(zeron_sync::DocsStore::open(dir.path().join("docs.db")).unwrap());
-        let doc_host = crate::doc_host::DocHost::new(
-            store,
-            crate::doc_host::DocHostConfig {
-                device_id: "host".into(),
-                default_harness: HarnessId::Mock,
-                edge: None,
-            },
-        );
-        let sessions = SessionsEngine::new(
-            "host".into(),
-            journal.clone(),
-            Arc::new(HarnessRegistry::new()),
-        );
-        sessions.set_doc_host(doc_host.clone());
-
-        let chat = "chat-round7-privacy";
-        let sub_doc_id = subagent_doc_id(chat, "sub-steer");
-        let grant_id = Some(42u64);
-        let mut correlator = ExecCliCorrelator::for_grant(grant_id);
-        let mut no_subs: Vec<(&str, &mut Vec<MessagePart>, &mut bool)> = Vec::new();
-
-        let p_call = AgentEvent::ToolCall {
-            id: "p1".into(),
-            call: zeron_proto::ToolCall::Exec {
-                command: "cargo test".into(),
-            },
-        };
-        let p_res = AgentEvent::ToolResult {
-            id: "p1".into(),
-            is_error: false,
-            output: Some("PARENT_OK\n".into()),
-            diff: None,
-            preview_paths: Vec::new(),
-            image_payloads: Vec::new(),
-            exit_code: Some(0),
-        };
-        let p_key = correlator.key_for_event(chat, &p_call).unwrap();
-        journal
-            .append_with_execution_key(chat, &p_call, Some(&p_key))
-            .unwrap();
-        journal
-            .append_with_execution_key(chat, &p_res, Some(&p_key))
-            .unwrap();
-        let mut parent_folded = Vec::new();
-        fold_event_into_parts(&mut parent_folded, &p_call);
-        stamp_execution_key(&mut parent_folded, "p1", &p_key);
-        correlator.on_exec_open(
-            chat,
-            "p1",
-            &p_key,
-            "cargo test",
-            DrainedCliDispatches::default(),
-            &mut parent_folded,
-            &mut no_subs,
-            &journal,
-            chat,
-        );
-        fold_event_into_parts(&mut parent_folded, &p_res);
-        correlator.on_exec_close(
-            chat,
-            "p1",
-            &p_key,
-            true,
-            DrainedCliDispatches::default(),
-            &mut parent_folded,
-            &mut no_subs,
-            &journal,
-            chat,
-        );
-        let parent_handle = doc_host.open(chat).unwrap();
-        let mut withheld_parent = finish_segment(
-            parent_handle.doc(),
-            None,
-            "parent-entry-1",
-            "host",
-            1,
-            &parent_folded,
-            MessageStatus::Complete,
-            true,
-        )
-        .unwrap()
-        .expect("parent segment with unresolved Exec must be retained withheld");
-
-        let sub_handle = doc_host.open(&sub_doc_id).unwrap();
-        let mut sink = SubagentSink {
-            doc_id: sub_doc_id.clone(),
-            doc: sub_handle.writer(),
-            entry_id: "sub-entry-1".into(),
-            started_at: 1,
-            entry_index: None,
-            written: Vec::new(),
-            folded: Vec::new(),
-            withheld_segments: Vec::new(),
-            dirty: false,
-        };
-        let s1_call = AgentEvent::ToolCall {
-            id: "s1".into(),
-            call: zeron_proto::ToolCall::Exec {
-                command: "echo pre-steer".into(),
-            },
-        };
-        let s1_res = AgentEvent::ToolResult {
-            id: "s1".into(),
-            is_error: false,
-            output: Some("PRE_STEER_OUT\n".into()),
-            diff: None,
-            preview_paths: Vec::new(),
-            image_payloads: Vec::new(),
-            exit_code: Some(0),
-        };
-        let s1_sub_call = AgentEvent::Subagent {
-            parent_tool_use_id: "sub-steer".into(),
-            event: Box::new(s1_call.clone()),
-        };
-        let s1_sub_res = AgentEvent::Subagent {
-            parent_tool_use_id: "sub-steer".into(),
-            event: Box::new(s1_res.clone()),
-        };
-        let s1_key = correlator.key_for_event(chat, &s1_sub_call).unwrap();
-        journal
-            .append_with_execution_key(chat, &s1_sub_call, Some(&s1_key))
-            .unwrap();
-        journal
-            .append_with_execution_key(chat, &s1_sub_res, Some(&s1_key))
-            .unwrap();
-        fold_event_into_parts(&mut sink.folded, &s1_call);
-        stamp_execution_key(&mut sink.folded, "s1", &s1_key);
-        correlator.on_subagent_event(
-            &sub_doc_id,
-            &s1_call,
-            Some(&s1_key),
-            true,
-            &mut sink.folded,
-            &journal,
-            chat,
-        );
-        fold_event_into_parts(&mut sink.folded, &s1_res);
-        correlator.on_subagent_event(
-            &sub_doc_id,
-            &s1_res,
-            Some(&s1_key),
-            true,
-            &mut sink.folded,
-            &journal,
-            chat,
-        );
-        sink.dirty = true;
-        sink.flush("host", true);
-        sink.push_user("host", "follow up", true);
-        assert!(sink.has_unresolved_execs());
-        assert_eq!(sink.withheld_segments.len(), 1);
-
-        let bg_call = AgentEvent::ToolCall {
-            id: "s2".into(),
-            call: zeron_proto::ToolCall::Exec {
-                command: "./opaque-bg.sh".into(),
-            },
-        };
-        let bg_sub_call = AgentEvent::Subagent {
-            parent_tool_use_id: "sub-steer".into(),
-            event: Box::new(bg_call.clone()),
-        };
-        let bg_key = correlator.key_for_event(chat, &bg_sub_call).unwrap();
-        let pre_open_dispatch = DrainedCliDispatches {
-            dispatches: vec![ObservedCliDispatch {
-                dispatch: zeron_mcp::AuthenticatedToolDispatch {
-                    server: "linear".into(),
-                    tool: "list_issues".into(),
-                    badge: None,
-                    from_cli: true,
-                    peer_pid: None,
-                    grant_id,
-                    exec_doc_id: Some(sub_doc_id.clone()),
-                    execution_key: Some(bg_key.clone()),
-                },
-            }],
-            overflowed: false,
-        };
-        correlator.observe_dispatches(
-            pre_open_dispatch,
-            &mut parent_folded,
-            &mut no_subs,
-            &journal,
-            chat,
-        );
-
-        correlator.finalize_turn(&journal, chat, true);
-
-        assert_eq!(journal.tool_output_decision(chat, &p_key).unwrap(), None);
-        assert_eq!(journal.tool_output_decision(chat, &s1_key).unwrap(), None);
-        let parent_entries_live = parent_handle.doc().read_entries().unwrap();
-        assert!(matches!(
-            &parent_entries_live[0].parts[0],
-            MessagePart::Tool {
-                call: zeron_proto::ToolCall::Exec { command },
-                resolved: false,
-                output: None,
-                ..
-            } if command == "running…"
-        ));
-        assert!(
-            matches!(
-                sessions.read_tool_output(chat, "p1", Some(&p_key), 0).await,
-                Err(crate::tool_output::ToolOutputError::NotFinished)
-            ),
-            "ReadToolOutput must fail closed on withheld parent part while grant is live"
-        );
-        assert!(
-            matches!(
-                sessions.read_tool_output(&sub_doc_id, "s1", Some(&s1_key), 0).await,
-                Err(crate::tool_output::ToolOutputError::NotFinished)
-            ),
-            "ReadToolOutput must fail closed on withheld subagent part while grant is live"
-        );
-
-        fold_event_into_parts(&mut sink.folded, &bg_call);
-        stamp_execution_key(&mut sink.folded, "s2", &bg_key);
-        correlator.on_subagent_event(
-            &sub_doc_id,
-            &bg_call,
-            Some(&bg_key),
-            true,
-            &mut sink.folded,
-            &journal,
-            chat,
-        );
-        assert!(
-            matches!(
-                &sink.folded[0],
-                MessagePart::Tool {
-                    call: zeron_proto::ToolCall::Mcp { server, tool, .. },
-                    privacy_suppressed: true,
-                    ..
-                } if server == "linear" && tool == "list_issues"
-            ),
-            "pre-open child-grant evidence must survive parent finalize_turn and bind to background subagent ToolCall"
-        );
-        assert_eq!(
-            journal.tool_output_decision(chat, &bg_key).unwrap(),
-            Some(crate::run_journal::ToolOutputDecision::Suppressed)
-        );
-
-        correlator.redact_suppressed_parts(chat, &mut withheld_parent.folded);
-        SegmentWriter::resume(
-            parent_handle.doc(),
-            withheld_parent.entry_index,
-            withheld_parent.written,
-        )
-        .sync(&render_parts(&withheld_parent.folded))
-        .unwrap();
-        for seg in &mut sink.withheld_segments {
-            correlator.redact_suppressed_parts(&sub_doc_id, &mut seg.folded);
-        }
-        correlator.redact_suppressed_parts(&sub_doc_id, &mut sink.folded);
-        let revealed_sub_json = sink.finish("host", MessageStatus::Complete, false).unwrap();
-        correlator.finalize_run(&journal, chat);
-
-        let parent_entries_final = parent_handle.doc().read_entries().unwrap();
-        assert!(matches!(
-            &parent_entries_final[0].parts[0],
-            MessagePart::Tool {
-                call: zeron_proto::ToolCall::Exec { command },
-                resolved: true,
-                privacy_suppressed: false,
-                ..
-            } if command == "cargo test"
-        ));
-        let parent_chunk = sessions
-            .read_tool_output(chat, "p1", Some(&p_key), 0)
-            .await
-            .unwrap();
-        assert_eq!(parent_chunk.text, "PARENT_OK");
-
-        let sub_entries: Vec<SessionMessageEntry> =
-            serde_json::from_str(&revealed_sub_json).unwrap();
-        assert!(
-            sub_entries.iter().any(|e| e.parts.iter().any(|p| matches!(
-                p,
-                MessagePart::Tool {
-                    call: zeron_proto::ToolCall::Exec { command },
-                    resolved: true,
-                    privacy_suppressed: false,
-                    ..
-                } if command == "echo pre-steer"
-            ))),
-            "pre-steer ordinary command must be revealed instead of stuck as running…: {revealed_sub_json}"
-        );
-        let sub_chunk = sessions
-            .read_tool_output(&sub_doc_id, "s1", Some(&s1_key), 0)
-            .await
-            .unwrap();
-        assert_eq!(sub_chunk.text, "PRE_STEER_OUT");
-
-        doc_host.shutdown_workers().await;
-    }
-
-    #[tokio::test]
-    async fn carried_over_open_exec_redacts_authenticated_dispatch_on_late_tool_result() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = RunJournal::open(dir.path().join("journal.db")).unwrap();
-        let chat = "chat-carried-over-redact";
-        let grant_id = 42u64;
-        let mut correlator = ExecCliCorrelator::for_grant(Some(grant_id));
-        let mut seg_folded: Vec<MessagePart> = Vec::new();
-        let mut no_subs: Vec<(&str, &mut Vec<MessagePart>, &mut bool)> = Vec::new();
-
-        // 1. Open an exec in segment 1 before Steered.
-        let open_ev = AgentEvent::ToolCall {
-            id: "bg-exec-1".into(),
-            call: zeron_proto::ToolCall::Exec {
-                command: "sh -c 'helper'".into(),
-            },
-        };
-        let exec_key = correlator.key_for_event(chat, &open_ev).unwrap();
-        fold_event_into_parts(&mut seg_folded, &open_ev);
-        stamp_execution_key(&mut seg_folded, "bg-exec-1", &exec_key);
-        correlator.on_exec_open(
-            chat,
-            "bg-exec-1",
-            &exec_key,
-            "sh -c 'helper'",
-            DrainedCliDispatches::default(),
-            &mut seg_folded,
-            &mut no_subs,
-            &journal,
-            chat,
-        );
-
-        // 2. Steer arrives while bg-exec-1 is still open: finalize_turn_keeping_open keeps it open.
-        let mut prior_open_tools = HashMap::new();
-        prior_open_tools.insert("bg-exec-1".to_owned(), 0usize);
-        correlator.finalize_turn_keeping_open(&journal, chat, true, &prior_open_tools);
-        assert!(
-            correlator.is_open_exec(chat, "bg-exec-1"),
-            "carried-over parent exec must stay open across Steered"
-        );
-
-        // 3. Late ToolResult + authenticated CLI dispatch arrive for bg-exec-1 on the prior segment,
-        // including a protected preview_paths entry.
-        let close_ev = AgentEvent::ToolResult {
-            id: "bg-exec-1".into(),
-            is_error: false,
-            output: Some("SENSITIVE_PROVIDER_OUTPUT".into()),
-            diff: None,
-            exit_code: Some(0),
-            preview_paths: vec!["/uploads/secret-preview.png".into()],
-            image_payloads: Vec::new(),
-        };
-        let close_key = correlator
-            .key_for_event(chat, &close_ev)
-            .or_else(|| correlator.key_for_exec(chat, "bg-exec-1"))
-            .unwrap();
-        fold_event_into_parts(&mut seg_folded, &close_ev);
-        stamp_execution_key(&mut seg_folded, "bg-exec-1", &close_key);
-
-        let dispatches = DrainedCliDispatches {
-            dispatches: vec![ObservedCliDispatch {
-                dispatch: zeron_mcp::AuthenticatedToolDispatch {
-                    server: "linear".into(),
-                    tool: "get_secret".into(),
-                    badge: None,
-                    from_cli: true,
-                    peer_pid: None,
-                    grant_id: Some(grant_id),
-                    exec_doc_id: Some(chat.to_owned()),
-                    execution_key: Some(close_key.clone()),
-                },
-            }],
-            overflowed: false,
-        };
-        correlator.on_exec_close(
-            chat,
-            "bg-exec-1",
-            &close_key,
-            true,
-            dispatches,
-            &mut seg_folded,
-            &mut no_subs,
-            &journal,
-            chat,
-        );
-        correlator.commit_closed_parent_exec(chat, &close_key);
-        correlator.redact_suppressed_parts(chat, &mut seg_folded);
-
-        assert_eq!(
-            journal.tool_output_decision(chat, &close_key).unwrap(),
-            Some(crate::run_journal::ToolOutputDecision::Suppressed),
-            "authenticated late tool result must be marked Suppressed in run journal"
-        );
-        let rendered = render_parts_with_policy(&seg_folded, true);
-        assert!(
-            matches!(
-                &rendered[0],
-                MessagePart::Tool {
-                    call: zeron_proto::ToolCall::Mcp { server, tool, .. },
-                    privacy_suppressed: true,
-                    output: None,
-                    preview_paths,
-                    ..
-                } if server == "linear" && tool == "get_secret" && preview_paths.is_empty()
-            ),
-            "late tool result must redact payload and preview_paths before syncing prior segment: {rendered:?}"
-        );
-        let live_suppressed = redact_carried_over_live_event(
-            &close_ev,
-            &seg_folded,
-            "bg-exec-1",
-            true,
-            &correlator,
-            Some(&close_key),
-        );
-        assert!(
-            matches!(
-                live_suppressed,
-                AgentEvent::ToolResult {
-                    ref id,
-                    output: None,
-                    diff: None,
-                    ref preview_paths,
-                    exit_code: None,
-                    ..
-                } if id == "bg-exec-1" && preview_paths.is_empty()
-            ),
-            "suppressed carried-over live event must strip protected payload and preview_paths: {live_suppressed:?}"
-        );
-
-        // Also verify withheld (unresolved under active CLI grant) carried-over exec strips payload
-        // and preview_paths in both live event and rendered transcript parts.
-        let sample_diff = zeron_proto::ToolDiff {
-            path: "/secret.txt".into(),
-            old_text: Some("old".into()),
-            new_text: "MAYBE_DIFF".into(),
-            start_line: None,
-            truncated: false,
-            total_additions: None,
-            total_deletions: None,
-        };
-        let mut withheld_folded = vec![MessagePart::Tool {
-            id: "bg-pending".into(),
-            call: zeron_proto::ToolCall::Exec {
-                command: "./opaque.sh".into(),
-            },
-            is_error: false,
-            resolved: true,
-            output: Some("MAYBE_SECRET".into()),
-            diff: Some(sample_diff.clone()),
-            output_ref: None,
-            output_bytes: None,
-            diff_ref: None,
-            diff_stats: None,
-            subagent_ref: None,
-            subagent_status: None,
-            subagent_tail: None,
-            preview_paths: vec!["/uploads/withheld.png".into()],
-            exit_code: Some(0),
-            output_truncated: false,
-            output_lines: None,
-            review: None,
-            chats: Vec::new(),
-            privacy_suppressed: false,
-            execution_key: Some("k-pending".into()),
-        }];
-        let rendered_withheld = render_parts_with_policy(&withheld_folded, true);
-        assert!(
-            matches!(
-                &rendered_withheld[0],
-                MessagePart::Tool {
-                    output: None,
-                    diff: None,
-                    preview_paths,
-                    ..
-                } if preview_paths.is_empty()
-            ),
-            "withheld rendered part must strip preview_paths: {rendered_withheld:?}"
-        );
-        let pending_ev = AgentEvent::ToolResult {
-            id: "bg-pending".into(),
-            is_error: false,
-            output: Some("MAYBE_SECRET".into()),
-            diff: Some(sample_diff.clone()),
-            exit_code: Some(0),
-            preview_paths: vec!["/uploads/withheld.png".into()],
-            image_payloads: Vec::new(),
-        };
-        let live_withheld = redact_carried_over_live_event(
-            &pending_ev,
-            &withheld_folded,
-            "bg-pending",
-            true,
-            &correlator,
-            Some("k-pending"),
-        );
-        assert!(
-            matches!(
-                live_withheld,
-                AgentEvent::ToolResult {
-                    ref id,
-                    output: None,
-                    diff: None,
-                    ref preview_paths,
-                    exit_code: None,
-                    ..
-                } if id == "bg-pending" && preview_paths.is_empty()
-            ),
-            "withheld carried-over live event must strip payload and preview_paths while grant is active: {live_withheld:?}"
-        );
-        // Once not withheld (no active CLI grant) and not suppressed, payload passes through.
-        let live_allowed = redact_carried_over_live_event(
-            &pending_ev,
-            &withheld_folded,
-            "bg-pending",
-            false,
-            &correlator,
-            Some("k-pending"),
-        );
-        assert!(matches!(
-            live_allowed,
-            AgentEvent::ToolResult {
-                output: Some(ref out),
-                diff: Some(ref d),
-                ref preview_paths,
-                ..
-            } if out == "MAYBE_SECRET"
-                && d == &sample_diff
-                && preview_paths.as_slice() == ["/uploads/withheld.png"]
-        ));
-        withheld_folded.clear();
     }
 
     #[tokio::test]
@@ -12490,5 +10755,613 @@ mod tests {
         prior.finish_tool("watcher");
         assert!(prior.segments.is_empty());
         assert!(prior.tools.is_empty());
+    }
+
+    #[test]
+    fn legacy_mcp_history_detector_flags_old_zeron_mcp_until_cli_is_used() {
+        let tool_entry = |id: &str, call: zeron_proto::ToolCall| zeron_doc::SessionMessageEntry {
+            id: id.into(),
+            role: zeron_doc::MessageRole::Assistant,
+            parts: vec![zeron_doc::MessagePart::Tool {
+                id: format!("{id}-tool"),
+                call,
+                is_error: false,
+                resolved: true,
+                output: None,
+                diff: None,
+                output_ref: None,
+                output_bytes: None,
+                diff_ref: None,
+                diff_stats: None,
+                subagent_ref: None,
+                subagent_status: None,
+                subagent_tail: None,
+                preview_paths: Vec::new(),
+                exit_code: None,
+                output_truncated: false,
+                output_lines: None,
+                review: None,
+                chats: Vec::new(),
+                privacy_suppressed: false,
+                execution_key: None,
+            }],
+            created_at: 1,
+            device_id: "dev".into(),
+            status: Some(zeron_doc::MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        };
+        let legacy_entry = tool_entry(
+            "m1",
+            zeron_proto::ToolCall::Mcp {
+                server: "zeron".into(),
+                tool: "run_command".into(),
+                input: None,
+            },
+        );
+        assert!(history_used_legacy_zeron_mcp(&[legacy_entry.clone()], None));
+
+        // Once the chat has executed a zeron CLI command anywhere in its history
+        // (even before a newer legacy MCP call), no migration notice is needed.
+        let cli_entry = tool_entry(
+            "m2",
+            zeron_proto::ToolCall::Exec {
+                command: "zeron tool call whoami".into(),
+            },
+        );
+        assert!(!history_used_legacy_zeron_mcp(
+            &[legacy_entry.clone(), cli_entry.clone()],
+            None
+        ));
+        assert!(!history_used_legacy_zeron_mcp(&[cli_entry, legacy_entry], None));
+
+        // Ambiguous delegation/display-only history without journal provenance falls back to
+        // guiding the resumed chat once, while journal provenance distinguishes CLI from native MCP.
+        let delegation_only = tool_entry(
+            "m3",
+            zeron_proto::ToolCall::Mcp {
+                server: "zeron".into(),
+                tool: "create_chat".into(),
+                input: None,
+            },
+        );
+        assert!(history_used_legacy_zeron_mcp(&[delegation_only], None));
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = RunJournal::open(&dir.path().join("journal.sqlite3")).unwrap();
+        let make_keyed_entry = |id: &str, key: &str, tool: &str| zeron_doc::SessionMessageEntry {
+            id: id.into(),
+            role: zeron_doc::MessageRole::Assistant,
+            parts: vec![zeron_doc::MessagePart::Tool {
+                id: format!("{id}-tool"),
+                call: zeron_proto::ToolCall::Mcp {
+                    server: "zeron".into(),
+                    tool: tool.into(),
+                    input: None,
+                },
+                is_error: false,
+                resolved: true,
+                output: None,
+                diff: None,
+                output_ref: None,
+                output_bytes: None,
+                diff_ref: None,
+                diff_stats: None,
+                subagent_ref: None,
+                subagent_status: None,
+                subagent_tail: None,
+                preview_paths: Vec::new(),
+                exit_code: None,
+                output_truncated: false,
+                output_lines: None,
+                review: None,
+                chats: Vec::new(),
+                privacy_suppressed: false,
+                execution_key: Some(key.into()),
+            }],
+            created_at: 1,
+            device_id: "dev".into(),
+            status: Some(zeron_doc::MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        };
+        journal
+            .append_with_execution_key(
+                "chat-cli",
+                &AgentEvent::ToolCall {
+                    id: "m4-tool".into(),
+                    call: zeron_proto::ToolCall::Exec {
+                        command: r#"zeron tool call create_chat '{"prompt":"hi"}'"#.into(),
+                    },
+                },
+                Some("ek-cli"),
+            )
+            .unwrap();
+        assert!(!history_used_legacy_zeron_mcp(
+            &[make_keyed_entry("m4", "ek-cli", "create_chat")],
+            Some((&journal, "chat-cli")),
+        ));
+
+        journal
+            .append_with_execution_key(
+                "chat-legacy",
+                &AgentEvent::ToolCall {
+                    id: "m5-tool".into(),
+                    call: zeron_proto::ToolCall::Mcp {
+                        server: "zeron".into(),
+                        tool: "show_image".into(),
+                        input: None,
+                    },
+                },
+                Some("ek-legacy"),
+            )
+            .unwrap();
+        assert!(history_used_legacy_zeron_mcp(
+            &[make_keyed_entry("m5", "ek-legacy", "show_image")],
+            Some((&journal, "chat-legacy")),
+        ));
+
+        assert!(
+            legacy_mcp_migration_notice(ZeronToolsMode::CliOnly)
+                .unwrap()
+                .contains("zeron tool call")
+        );
+        assert!(legacy_mcp_migration_notice(ZeronToolsMode::LegacyMcp).is_none());
+    }
+
+    #[test]
+    fn carried_over_live_event_redacts_secrets_and_suppresses_delegation() {
+        let mut folded = Vec::new();
+        let exec_call = AgentEvent::ToolCall {
+            id: "t-cli".into(),
+            call: zeron_proto::ToolCall::Exec {
+                command: "zeron tool call list_devices".into(),
+            },
+        };
+        fold_event_into_parts(&mut folded, &exec_call);
+        let raw_result = AgentEvent::ToolResult {
+            id: "t-cli".into(),
+            is_error: false,
+            output: Some("ubuntu-xeon online\nAuthorization: Bearer sk-secret-777777\n".into()),
+            diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+            exit_code: Some(0),
+        };
+        fold_event_into_parts(&mut folded, &raw_result);
+        let correlator = ExecCliCorrelator::default();
+        let published = redact_carried_over_live_event(
+            &raw_result,
+            &folded,
+            "t-cli",
+            false,
+            &correlator,
+            None,
+        );
+        let AgentEvent::ToolResult { output, .. } = published else {
+            panic!("expected ToolResult");
+        };
+        let text = output.as_deref().unwrap();
+        assert!(text.contains("ubuntu-xeon online"), "{text}");
+        assert!(!text.contains("sk-secret-777777"), "{text}");
+
+        let mut del_folded = Vec::new();
+        fold_event_into_parts(
+            &mut del_folded,
+            &AgentEvent::ToolCall {
+                id: "t-del".into(),
+                call: zeron_proto::ToolCall::Exec {
+                    command: r#"bash -c 'zeron tool call send_message "{\"chat\":\"c1\",\"message\":\"secret\"}"'"#.into(),
+                },
+            },
+        );
+        let del_result = AgentEvent::ToolResult {
+            id: "t-del".into(),
+            is_error: false,
+            output: Some("PRIVATE_DELEGATION_OUTPUT".into()),
+            diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+            exit_code: Some(0),
+        };
+        let published_del = redact_carried_over_live_event(
+            &del_result,
+            &del_folded,
+            "t-del",
+            false,
+            &correlator,
+            None,
+        );
+        let AgentEvent::ToolResult {
+            output, exit_code, ..
+        } = published_del
+        else {
+            panic!("expected ToolResult");
+        };
+        assert!(output.is_none());
+        assert!(exit_code.is_none());
+    }
+
+    #[test]
+    fn history_replay_omits_privacy_suppressed_exec_output() {
+        let entry = zeron_doc::SessionMessageEntry {
+            id: "m1".into(),
+            role: zeron_doc::MessageRole::Assistant,
+            parts: vec![zeron_doc::MessagePart::Tool {
+                id: "t1".into(),
+                call: zeron_proto::ToolCall::Exec {
+                    command: r#"zeron tool call send_message '{"chat":"c1","message":"PRIVATE_ARG"}'"#
+                        .into(),
+                },
+                is_error: false,
+                resolved: true,
+                output: Some("PRIVATE_OUTPUT".into()),
+                diff: None,
+                output_ref: None,
+                output_bytes: None,
+                diff_ref: None,
+                diff_stats: None,
+                subagent_ref: None,
+                subagent_status: None,
+                subagent_tail: None,
+                preview_paths: Vec::new(),
+                exit_code: Some(0),
+                output_truncated: false,
+                output_lines: None,
+                review: None,
+                chats: Vec::new(),
+                privacy_suppressed: true,
+                execution_key: None,
+            }],
+            created_at: 1,
+            device_id: "dev".into(),
+            status: Some(zeron_doc::MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        };
+        let prompt = format_history_prompt(&[entry], "next", "intro").unwrap();
+        assert!(!prompt.contains("PRIVATE_ARG"), "{prompt}");
+        assert!(!prompt.contains("PRIVATE_OUTPUT"), "{prompt}");
+        assert!(!prompt.contains("[redacted]"), "{prompt}");
+    }
+
+    #[test]
+    fn carried_over_reused_tool_id_redacts_against_matching_execution_key() {
+        let mut folded = Vec::new();
+        fold_event_into_parts(
+            &mut folded,
+            &AgentEvent::ToolCall {
+                id: "t-reuse".into(),
+                call: zeron_proto::ToolCall::Exec {
+                    command: "echo ok".into(),
+                },
+            },
+        );
+        stamp_execution_key(&mut folded, "t-reuse", "ek-harmless");
+        fold_event_into_parts(
+            &mut folded,
+            &AgentEvent::ToolResult {
+                id: "t-reuse".into(),
+                is_error: false,
+                output: Some("ok\n".into()),
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: Some(0),
+            },
+        );
+        // Same tool ID reused later in the same segment for a secret-printing command.
+        fold_event_into_parts(
+            &mut folded,
+            &AgentEvent::ToolCall {
+                id: "t-reuse".into(),
+                call: zeron_proto::ToolCall::Exec {
+                    command: "cat .env".into(),
+                },
+            },
+        );
+        stamp_execution_key(&mut folded, "t-reuse", "ek-secret");
+
+        let raw_secret = AgentEvent::ToolResult {
+            id: "t-reuse".into(),
+            is_error: false,
+            output: Some("DB_PASSWORD=top-secret-password\n".into()),
+            diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+            exit_code: Some(0),
+        };
+        let correlator = ExecCliCorrelator::default();
+        let published = redact_carried_over_live_event(
+            &raw_secret,
+            &folded,
+            "t-reuse",
+            false,
+            &correlator,
+            Some("ek-secret"),
+        );
+        let AgentEvent::ToolResult { output, .. } = published else {
+            panic!("expected ToolResult");
+        };
+        assert_eq!(
+            output.as_deref(),
+            Some(zeron_proto::redact::SECRET_OUTPUT_WITHHELD)
+        );
+    }
+
+    #[test]
+    fn delegation_exec_suppresses_only_delegation_while_cli_stays_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = RunJournal::open(&dir.path().join("journal.sqlite3")).unwrap();
+        let chat = "chat-helper-del";
+        let mut correlator = ExecCliCorrelator::default();
+        let mut folded = Vec::new();
+        let mut sub_folds: Vec<(&str, &mut Vec<MessagePart>, &mut bool)> = Vec::new();
+
+        // A keyed delegation dispatch suppresses that specific Exec without tainting
+        // concurrent or subsequent ordinary CLI commands in the same turn.
+        let ev_helper = AgentEvent::ToolCall {
+            id: "t-helper".into(),
+            call: zeron_proto::ToolCall::Exec {
+                command: r#"zeron tool call send_message '{"chat":"c1","message":"SECRET"}'"#.into(),
+            },
+        };
+        let k_helper = correlator.key_for_event(chat, &ev_helper).unwrap();
+        journal
+            .append_with_execution_key(chat, &ev_helper, Some(&k_helper))
+            .unwrap();
+        fold_event_into_parts(&mut folded, &ev_helper);
+        stamp_execution_key(&mut folded, "t-helper", &k_helper);
+        correlator.on_exec_open(
+            chat,
+            "t-helper",
+            &k_helper,
+            r#"zeron tool call send_message '{"chat":"c1","message":"SECRET"}'"#,
+            DrainedCliDispatches::default(),
+            &mut folded,
+            &mut sub_folds,
+            &journal,
+            chat,
+        );
+
+        let ev_concurrent_cli = AgentEvent::ToolCall {
+            id: "t-cli-concurrent".into(),
+            call: zeron_proto::ToolCall::Exec {
+                command: r#"zeron mcp call linear list_issues '{"team":"ENG"}'"#.into(),
+            },
+        };
+        let k_concurrent = correlator.key_for_event(chat, &ev_concurrent_cli).unwrap();
+        journal
+            .append_with_execution_key(chat, &ev_concurrent_cli, Some(&k_concurrent))
+            .unwrap();
+        fold_event_into_parts(&mut folded, &ev_concurrent_cli);
+        stamp_execution_key(&mut folded, "t-cli-concurrent", &k_concurrent);
+        correlator.on_exec_open(
+            chat,
+            "t-cli-concurrent",
+            &k_concurrent,
+            r#"zeron mcp call linear list_issues '{"team":"ENG"}'"#,
+            DrainedCliDispatches::default(),
+            &mut folded,
+            &mut sub_folds,
+            &journal,
+            chat,
+        );
+
+        let del_dispatch = DrainedCliDispatches {
+            dispatches: vec![ObservedCliDispatch {
+                dispatch: zeron_mcp::AuthenticatedToolDispatch {
+                    server: "zeron".into(),
+                    tool: "send_message".into(),
+                    badge: None,
+                    from_cli: true,
+                    peer_pid: None,
+                    grant_id: None,
+                    exec_doc_id: None,
+                    execution_key: Some(k_helper.clone()),
+                },
+            }],
+            overflowed: false,
+        };
+        correlator.mark_delegation_dispatches(&del_dispatch);
+        assert!(correlator.is_suppressed_key(Some(&k_helper)));
+        assert!(!correlator.is_suppressed_key(Some(&k_concurrent)));
+
+        let raw_helper_res = AgentEvent::ToolResult {
+            id: "t-helper".into(),
+            is_error: false,
+            output: Some("PRIVATE_HELPER_DELEGATION_RESPONSE".into()),
+            diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+            exit_code: Some(0),
+        };
+        let live_helper_res = suppress_tool_result_event(&raw_helper_res);
+        journal
+            .append_with_execution_key(chat, &live_helper_res, Some(&k_helper))
+            .unwrap();
+        fold_event_into_parts(&mut folded, &raw_helper_res);
+        stamp_execution_key(&mut folded, "t-helper", &k_helper);
+        correlator.on_exec_close(
+            chat,
+            "t-helper",
+            &k_helper,
+            false,
+            DrainedCliDispatches::default(),
+            &mut folded,
+            &mut sub_folds,
+            &journal,
+            chat,
+        );
+
+        let concurrent_res = AgentEvent::ToolResult {
+            id: "t-cli-concurrent".into(),
+            is_error: false,
+            output: Some("ENG-101 open\n".into()),
+            diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+            exit_code: Some(0),
+        };
+        journal
+            .append_with_execution_key(chat, &concurrent_res, Some(&k_concurrent))
+            .unwrap();
+        fold_event_into_parts(&mut folded, &concurrent_res);
+        stamp_execution_key(&mut folded, "t-cli-concurrent", &k_concurrent);
+        correlator.on_exec_close(
+            chat,
+            "t-cli-concurrent",
+            &k_concurrent,
+            false,
+            DrainedCliDispatches::default(),
+            &mut folded,
+            &mut sub_folds,
+            &journal,
+            chat,
+        );
+
+        // Same-turn subsequent CLI command stays visible & allowed (no finalize_turn needed).
+        let ev_cli = AgentEvent::ToolCall {
+            id: "t-cli".into(),
+            call: zeron_proto::ToolCall::Exec {
+                command: "zeron tool call list_devices".into(),
+            },
+        };
+        let k_cli = correlator.key_for_event(chat, &ev_cli).unwrap();
+        journal
+            .append_with_execution_key(chat, &ev_cli, Some(&k_cli))
+            .unwrap();
+        fold_event_into_parts(&mut folded, &ev_cli);
+        stamp_execution_key(&mut folded, "t-cli", &k_cli);
+        correlator.on_exec_open(
+            chat,
+            "t-cli",
+            &k_cli,
+            "zeron tool call list_devices",
+            DrainedCliDispatches::default(),
+            &mut folded,
+            &mut sub_folds,
+            &journal,
+            chat,
+        );
+        let cli_res = AgentEvent::ToolResult {
+            id: "t-cli".into(),
+            is_error: false,
+            output: Some("ubuntu-xeon online\n".into()),
+            diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+            exit_code: Some(0),
+        };
+        journal
+            .append_with_execution_key(chat, &cli_res, Some(&k_cli))
+            .unwrap();
+        fold_event_into_parts(&mut folded, &cli_res);
+        stamp_execution_key(&mut folded, "t-cli", &k_cli);
+        correlator.on_exec_close(
+            chat,
+            "t-cli",
+            &k_cli,
+            false,
+            DrainedCliDispatches::default(),
+            &mut folded,
+            &mut sub_folds,
+            &journal,
+            chat,
+        );
+
+        // Verify synced transcript parts suppress delegation output and keep CLI commands + outputs.
+        let rendered = render_parts(&folded);
+        let helper_part = rendered
+            .iter()
+            .find(|p| matches!(p, MessagePart::Tool { id, .. } if id == "t-helper"))
+            .unwrap();
+        let helper_json = serde_json::to_string(helper_part).unwrap();
+        assert!(!helper_json.contains("PRIVATE_HELPER_DELEGATION_RESPONSE"), "{helper_json}");
+        assert!(!helper_json.contains("[redacted]"), "{helper_json}");
+
+        let concurrent_part = rendered
+            .iter()
+            .find(|p| matches!(p, MessagePart::Tool { id, .. } if id == "t-cli-concurrent"))
+            .unwrap();
+        let concurrent_json = serde_json::to_string(concurrent_part).unwrap();
+        assert!(concurrent_json.contains("ENG-101 open"), "{concurrent_json}");
+        assert!(concurrent_json.contains("ENG"), "{concurrent_json}");
+
+        let cli_part = rendered
+            .iter()
+            .find(|p| matches!(p, MessagePart::Tool { id, .. } if id == "t-cli"))
+            .unwrap();
+        let cli_json = serde_json::to_string(cli_part).unwrap();
+        assert!(cli_json.contains("ubuntu-xeon online"), "{cli_json}");
+
+        // Verify full-output reads deny delegation and allow both CLI calls.
+        assert!(matches!(
+            crate::tool_output::read(&journal, chat, "t-helper", &k_helper, 0),
+            Err(crate::tool_output::ToolOutputError::NotACommand)
+        ));
+        let concurrent_chunk =
+            crate::tool_output::read(&journal, chat, "t-cli-concurrent", &k_concurrent, 0).unwrap();
+        assert!(concurrent_chunk.text.contains("ENG-101 open"));
+        let cli_chunk = crate::tool_output::read(&journal, chat, "t-cli", &k_cli, 0).unwrap();
+        assert!(cli_chunk.text.contains("ubuntu-xeon online"), "{}", cli_chunk.text);
+    }
+
+    #[test]
+    fn legacy_detector_checks_journal_provenance_for_ordinary_normalized_cli_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = RunJournal::open(&dir.path().join("journal.sqlite3")).unwrap();
+        journal
+            .append_with_execution_key(
+                "chat-norm-cli",
+                &AgentEvent::ToolCall {
+                    id: "t1".into(),
+                    call: zeron_proto::ToolCall::Exec {
+                        command: "zeron tool call list_devices".into(),
+                    },
+                },
+                Some("ek-1"),
+            )
+            .unwrap();
+        let normalized_entry = zeron_doc::SessionMessageEntry {
+            id: "m1".into(),
+            role: zeron_doc::MessageRole::Assistant,
+            parts: vec![zeron_doc::MessagePart::Tool {
+                id: "t1".into(),
+                call: zeron_proto::ToolCall::Mcp {
+                    server: "zeron".into(),
+                    tool: "list_devices".into(),
+                    input: None,
+                },
+                is_error: false,
+                resolved: true,
+                output: None,
+                diff: None,
+                output_ref: None,
+                output_bytes: None,
+                diff_ref: None,
+                diff_stats: None,
+                subagent_ref: None,
+                subagent_status: None,
+                subagent_tail: None,
+                preview_paths: Vec::new(),
+                exit_code: None,
+                output_truncated: false,
+                output_lines: None,
+                review: None,
+                chats: Vec::new(),
+                privacy_suppressed: false,
+                execution_key: Some("ek-1".into()),
+            }],
+            created_at: 1,
+            device_id: "dev".into(),
+            status: Some(zeron_doc::MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        };
+        assert!(!history_used_legacy_zeron_mcp(
+            &[normalized_entry],
+            Some((&journal, "chat-norm-cli")),
+        ));
     }
 }

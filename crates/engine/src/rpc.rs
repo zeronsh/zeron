@@ -3238,12 +3238,23 @@ impl EngineRpc {
                 let sessions = self.workspace.merged_sessions(&self.sessions.watch_sessions());
                 RpcReply::value(&self.sessions.delegations().views(&p.chat_id, &sessions))
             }
-            methods::GET_ASYNC_DELEGATION => RpcReply::value(&self.sessions.async_delegation().status()),
+            methods::GET_ASYNC_DELEGATION => RpcReply::value(&serde_json::json!({
+                "enabled": true,
+                "chosen": true,
+            })),
             methods::SET_ASYNC_DELEGATION => {
                 let p: AsyncDelegationParams = parse_params(params)?;
-                let setting = self.sessions.async_delegation();
-                setting.set(p.enabled);
-                RpcReply::value(&setting.status())
+                if p.enabled {
+                    RpcReply::value(&serde_json::json!({
+                        "enabled": true,
+                        "chosen": true,
+                    }))
+                } else {
+                    Err(RpcError::BadParams(
+                        "Background delegation is always enabled and can no longer be disabled."
+                            .into(),
+                    ))
+                }
             }
             _ => Err(RpcError::UnknownMethod(method.to_owned())),
         }
