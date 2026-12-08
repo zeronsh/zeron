@@ -109,12 +109,14 @@ function BoardView(props: { space: Space; error?: string }) {
 
   // Where this pointer is, on the board, and what it carries: said to every other device.
   let last: PointerEvent | undefined
+  let held: { gx: number; gy: number; w: number; h: number } | undefined
   function sayPointer(e?: PointerEvent) {
     if (e) last = e
     const r = boardEl.getBoundingClientRect()
     const p: Pointer = { focus: focused() }
     if (last) Object.assign(p, { x: (last.clientX - r.left) / r.width, y: last.clientY - r.top })
     const draft = moving()
+    if (!draft) held = undefined
     if (draft) {
       const to = Object.keys(draft.lists).find((k) => draft.lists[k].includes(draft.key))
       if (to) {
@@ -122,8 +124,10 @@ function BoardView(props: { space: Space; error?: string }) {
         const preview = document.querySelector<HTMLElement>("[data-drag-preview]")
         if (preview && draft.pointer) {
           const q = preview.getBoundingClientRect()
-          Object.assign(p.drag, { gx: (q.left - r.left) / r.width, gy: q.top - r.top, w: q.width / r.width, h: q.height })
+          held = { gx: (q.left - r.left) / r.width, gy: q.top - r.top, w: q.width / r.width, h: q.height }
         }
+        // Where the copy was last seen, should it be gone a moment, as it is while the card changes lanes.
+        if (draft.pointer && held) Object.assign(p.drag, held)
       }
     }
     live.say(p)
@@ -201,7 +205,9 @@ function BoardView(props: { space: Space; error?: string }) {
         <TitleField value={doc().title} onInput={(v) => board.update((d) => void (d.title = v))} />
         <div class="presence" aria-label="Who is here">
           <Face name={`${me.name} (you)`} color={me.color} />
-          <For each={others()}>{(p) => <Face name={p.name} color={p.color} />}</For>
+          <For each={others()} keyed={(p: Peer) => p.id}>
+            {(p) => <Face name={p().name} color={p().color} />}
+          </For>
         </div>
         <span class="status" data-is={shownStatus()}>
           <span class="dot" />
@@ -435,7 +441,9 @@ function CardView(props: {
             <circle cx="8" cy="9" r="1" />
           </svg>
         </BoardHandle>
-        <Show when={carried()}>{(p) => <span class="by">{p().name} is moving it</span>}</Show>
+        <Show when={carried() !== undefined}>
+          <span class="by">{carried()?.name} is moving it</span>
+        </Show>
         <Show when={!carried() && by()}>
           {(name) => (
             <span class="by">
@@ -518,7 +526,9 @@ function Field(props: {
           }
         }}
       />
-      <Show when={props.peer}>{(p) => <span class="tag">{p().name}</span>}</Show>
+      <Show when={props.peer !== undefined}>
+        <span class="tag">{props.peer?.name}</span>
+      </Show>
     </div>
   )
 }
@@ -542,44 +552,50 @@ function Overlay(props: { peers: Peer[]; width: number; cards: Map<string, CardS
   }
   return (
     <div class="overlay" aria-hidden="true">
-      <For each={props.peers}>
-        {(p) => (
-          <>
-            <Show when={p.drag}>
-              {(drag) => (
-                <>
-                  <Show when={line(p)}>
-                    {(l) => <div class="drop-line" style={{ left: `${l().left}px`, top: `${l().top}px`, width: `${l().width}px`, background: p.color }} />}
+      <For each={props.peers} keyed={(p: Peer) => p.id}>
+        {(p) => {
+          // Each peer's pointer and what it carries are made once, as it comes, and moved as it says where it is:
+          // what it says comes as a new object each time, which must not make them anew.
+          const drag = () => p().drag
+          const at = createMemo(() => line(p()))
+          const card = () => props.cards.get(drag()?.key ?? "")
+          return (
+            <>
+              <Show when={at() !== undefined}>
+                <div
+                  class="drop-line"
+                  style={{ left: `${at()?.left ?? 0}px`, top: `${at()?.top ?? 0}px`, width: `${at()?.width ?? 0}px`, background: p().color }}
+                />
+              </Show>
+              <Show when={drag()?.gx !== undefined}>
+                <div
+                  class="ghost"
+                  style={{
+                    left: `${(drag()?.gx ?? 0) * props.width}px`,
+                    top: `${drag()?.gy ?? 0}px`,
+                    width: `${(drag()?.w ?? 0.3) * props.width}px`,
+                    height: drag()?.h ? `${drag()?.h}px` : undefined,
+                    "--who": p().color,
+                    "--stripe": COLORS[card()?.color as keyof typeof COLORS] ?? "transparent",
+                  }}
+                >
+                  <div class="ghost-title">{card()?.title || "Untitled card"}</div>
+                  <Show when={!!card()?.body}>
+                    <div class="ghost-body">{card()?.body}</div>
                   </Show>
-                  <Show when={drag().gx !== undefined}>
-                    <div
-                      class="ghost"
-                      style={{
-                        left: `${(drag().gx ?? 0) * props.width}px`,
-                        top: `${drag().gy ?? 0}px`,
-                        width: `${(drag().w ?? 0.3) * props.width}px`,
-                        height: drag().h ? `${drag().h}px` : undefined,
-                        "--who": p.color,
-                        "--stripe": COLORS[props.cards.get(drag().key)?.color as keyof typeof COLORS] ?? "transparent",
-                      }}
-                    >
-                      <div class="ghost-title">{props.cards.get(drag().key)?.title || "Untitled card"}</div>
-                      <Show when={props.cards.get(drag().key)?.body}>{(b) => <div class="ghost-body">{b()}</div>}</Show>
-                    </div>
-                  </Show>
-                </>
-              )}
-            </Show>
-            <Show when={p.x !== undefined}>
-              <div class="cursor" style={{ transform: `translate(${(p.x ?? 0) * props.width}px, ${p.y ?? 0}px)`, "--who": p.color }}>
-                <svg viewBox="0 0 16 16" aria-hidden="true">
-                  <path d="M1 1l5.5 13 1.9-5.6L14 6.5z" />
-                </svg>
-                <span>{p.name}</span>
-              </div>
-            </Show>
-          </>
-        )}
+                </div>
+              </Show>
+              <Show when={p().x !== undefined}>
+                <div class="cursor" style={{ transform: `translate(${(p().x ?? 0) * props.width}px, ${p().y ?? 0}px)`, "--who": p().color }}>
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M1 1l5.5 13 1.9-5.6L14 6.5z" />
+                  </svg>
+                  <span>{p().name}</span>
+                </div>
+              </Show>
+            </>
+          )
+        }}
       </For>
     </div>
   )
