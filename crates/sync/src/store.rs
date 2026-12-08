@@ -136,6 +136,7 @@ const VACUUM_MIN_FREE_DENOMINATOR: i64 = 4;
 
 const MAINTENANCE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 const MAINTENANCE_YIELD_BUSY_TIMEOUT: Duration = Duration::from_millis(50);
+const SLEEP_FLUSH_MAINTENANCE_WAIT: Duration = Duration::from_secs(5);
 const INCREMENTAL_VACUUM_PAGES: i64 = 256;
 
 fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
@@ -332,6 +333,7 @@ impl Drop for BusyTimeoutRestore<'_> {
 
 struct OutboxGate {
     waiters: usize,
+    sleep_flushes: usize,
     maintenance: Option<rusqlite::InterruptHandle>,
 }
 
@@ -363,7 +365,7 @@ struct MaintenanceGuard<'a>(&'a (Mutex<OutboxGate>, Condvar));
 impl<'a> MaintenanceGuard<'a> {
     fn try_enter(gate: &'a (Mutex<OutboxGate>, Condvar), conn: &Connection) -> Option<Self> {
         let mut state = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.waiters > 0 || state.maintenance.is_some() {
+        if state.waiters > 0 || state.sleep_flushes > 0 || state.maintenance.is_some() {
             return None;
         }
         state.maintenance = Some(conn.get_interrupt_handle());
@@ -375,6 +377,42 @@ impl Drop for MaintenanceGuard<'_> {
     fn drop(&mut self) {
         let mut state = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.maintenance = None;
+        self.0.1.notify_all();
+    }
+}
+
+struct SleepFlushGuard<'a>(&'a (Mutex<OutboxGate>, Condvar));
+
+impl<'a> SleepFlushGuard<'a> {
+    fn enter(gate: &'a (Mutex<OutboxGate>, Condvar)) -> Self {
+        let mut state = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.sleep_flushes += 1;
+        let deadline = Instant::now() + SLEEP_FLUSH_MAINTENANCE_WAIT;
+        while let Some(handle) = &state.maintenance {
+            handle.interrupt();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let slice = remaining.min(MAINTENANCE_YIELD_BUSY_TIMEOUT);
+            let (next_state, _) = gate
+                .1
+                .wait_timeout_while(state, slice, |s| s.maintenance.is_some())
+                .unwrap_or_else(PoisonError::into_inner);
+            state = next_state;
+        }
+        drop(state);
+        Self(gate)
+    }
+}
+
+impl Drop for SleepFlushGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.sleep_flushes = state.sleep_flushes.saturating_sub(1);
+        if state.sleep_flushes == 0 {
+            self.0.1.notify_all();
+        }
     }
 }
 
@@ -443,6 +481,7 @@ impl DocsStore {
             outbox_gate: (
                 Mutex::new(OutboxGate {
                     waiters: 0,
+                    sleep_flushes: 0,
                     maintenance: None,
                 }),
                 Condvar::new(),
@@ -469,6 +508,15 @@ impl DocsStore {
             .unwrap_or_else(PoisonError::into_inner)
             .waiters
             > 0
+    }
+
+    fn maintenance_should_yield(&self) -> bool {
+        let state = self
+            .outbox_gate
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.waiters > 0 || state.sleep_flushes > 0
     }
 
     fn interrupt_maintenance(&self) -> bool {
@@ -540,8 +588,13 @@ impl DocsStore {
     }
 
     pub fn flush_for_sleep(&self) -> bool {
+        self.flush_for_sleep_inner(|| {})
+    }
+
+    fn flush_for_sleep_inner(&self, on_ready: impl FnOnce()) -> bool {
         store_blocking(|| {
-            let _ = self.interrupt_maintenance();
+            let _sleep = SleepFlushGuard::enter(&self.outbox_gate);
+            on_ready();
             let _snapshots = self.snap_conn();
             let conn = self.conn();
             checkpoint_truncate(&conn, &self.path, "sleep")
@@ -1660,8 +1713,12 @@ impl DocsStore {
     }
 
     pub fn reclaim_free_space(&self) {
+        self.reclaim_free_space_inner(|| {});
+    }
+
+    fn reclaim_free_space_inner(&self, on_enter: impl FnOnce()) {
         store_blocking(|| {
-            if self.has_outbox_waiters() {
+            if self.maintenance_should_yield() {
                 return;
             }
             let conn = match Connection::open(&self.path) {
@@ -1677,10 +1734,13 @@ impl DocsStore {
             }
             let _ = conn.pragma_update(None, "synchronous", "NORMAL");
             let _ = conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES);
-            let Some(_guard) = MaintenanceGuard::try_enter(&self.outbox_gate, &conn) else {
+            let Some(guard) = MaintenanceGuard::try_enter(&self.outbox_gate, &conn) else {
                 return;
             };
-            maintain_with(&conn, &self.path, || self.has_outbox_waiters());
+            on_enter();
+            maintain_with(&conn, &self.path, || self.maintenance_should_yield());
+            drop(conn);
+            drop(guard);
         });
     }
 
@@ -3471,5 +3531,79 @@ mod maintenance_tests {
                 .len(),
             10
         );
+    }
+
+    #[test]
+    fn flush_for_sleep_and_reclaim_free_space_never_overlap() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+        let dir = tempfile::tempdir().unwrap();
+        fragmented_store(dir.path());
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        store
+            .enqueue_chat_update("sleep-chat", "b-before", b"hello")
+            .unwrap();
+
+        let (reclaim_entered_tx, reclaim_entered_rx) = std::sync::mpsc::channel();
+        let reclaim_exited = Arc::new(AtomicBool::new(false));
+        let reclaim_store = store.clone();
+        let reclaim_exited_bg = reclaim_exited.clone();
+        let reclaim_thread = std::thread::spawn(move || {
+            reclaim_store.reclaim_free_space_inner(|| {
+                reclaim_entered_tx.send(()).unwrap();
+                let wait_until = Instant::now() + Duration::from_secs(2);
+                while !reclaim_store.maintenance_should_yield() && Instant::now() < wait_until {
+                    std::thread::yield_now();
+                }
+            });
+            reclaim_exited_bg.store(true, SeqCst);
+        });
+
+        reclaim_entered_rx.recv().unwrap();
+        let maintenance_clear_at_checkpoint = Arc::new(AtomicBool::new(false));
+        let check_flag = maintenance_clear_at_checkpoint.clone();
+        let flushed = store.flush_for_sleep_inner(|| {
+            let state = store
+                .outbox_gate
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            check_flag.store(
+                state.maintenance.is_none() && state.sleep_flushes == 1,
+                SeqCst,
+            );
+        });
+        reclaim_thread.join().unwrap();
+        assert!(flushed);
+        assert!(maintenance_clear_at_checkpoint.load(SeqCst));
+        assert!(reclaim_exited.load(SeqCst));
+
+        let (sleep_entered_tx, sleep_entered_rx) = std::sync::mpsc::channel();
+        let (sleep_release_tx, sleep_release_rx) = std::sync::mpsc::channel();
+        let sleep_store = store.clone();
+        let sleep_thread = std::thread::spawn(move || {
+            sleep_store.flush_for_sleep_inner(|| {
+                sleep_entered_tx.send(()).unwrap();
+                sleep_release_rx.recv().unwrap();
+            })
+        });
+
+        sleep_entered_rx.recv().unwrap();
+        let reclaim_during_sleep = AtomicBool::new(false);
+        store.reclaim_free_space_inner(|| {
+            reclaim_during_sleep.store(true, SeqCst);
+        });
+        assert!(!reclaim_during_sleep.load(SeqCst));
+
+        sleep_release_tx.send(()).unwrap();
+        assert!(sleep_thread.join().unwrap());
+
+        let reclaim_after_sleep = AtomicBool::new(false);
+        store.reclaim_free_space_inner(|| {
+            reclaim_after_sleep.store(true, SeqCst);
+        });
+        assert!(reclaim_after_sleep.load(SeqCst));
+        assert_eq!(pragma(&store.conn(), "freelist_count"), 0);
     }
 }

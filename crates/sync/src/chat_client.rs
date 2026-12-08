@@ -498,9 +498,17 @@ pub struct ChatClient {
 }
 
 #[derive(Default)]
-struct HttpBackoff {
+struct ThrottleBackoff {
     until: Option<tokio::time::Instant>,
     streak: u32,
+}
+
+struct SyncBusyGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for SyncBusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -513,14 +521,15 @@ struct Flags {
     dial_seq: std::sync::atomic::AtomicU64,
     failed_dials: std::sync::atomic::AtomicU64,
     failing_since: Mutex<Option<tokio::time::Instant>>,
-    http_backoff: Mutex<HttpBackoff>,
+    ws_backoff: Mutex<ThrottleBackoff>,
+    http_backoff: Mutex<ThrottleBackoff>,
     room_answer: std::sync::atomic::AtomicU8,
     socketless: std::sync::atomic::AtomicBool,
     room_relay_dirty: std::sync::atomic::AtomicBool,
 }
 
-fn note_http_throttle(flags: &Flags, retry_after: Option<Duration>) -> Duration {
-    let mut state = lock(&flags.http_backoff);
+fn note_throttle(backoff: &Mutex<ThrottleBackoff>, retry_after: Option<Duration>) -> Duration {
+    let mut state = lock(backoff);
     let base = retry_after
         .map(|d| d.clamp(HTTP_THROTTLE_MIN, HTTP_THROTTLE_CAP))
         .unwrap_or(HTTP_THROTTLE_BASE);
@@ -534,17 +543,32 @@ fn note_http_throttle(flags: &Flags, retry_after: Option<Duration>) -> Duration 
     wait
 }
 
-fn clear_http_throttle(flags: &Flags) {
-    let mut state = lock(&flags.http_backoff);
+fn clear_throttle(backoff: &Mutex<ThrottleBackoff>) {
+    let mut state = lock(backoff);
     state.streak = 0;
     state.until = None;
 }
 
-fn http_throttle_remaining(flags: &Flags) -> Duration {
-    lock(&flags.http_backoff)
+fn throttle_remaining(backoff: &Mutex<ThrottleBackoff>) -> Duration {
+    lock(backoff)
         .until
         .map(|until| until.saturating_duration_since(tokio::time::Instant::now()))
         .unwrap_or(Duration::ZERO)
+}
+
+fn try_claim_offline_sync(
+    sync_busy: &Arc<std::sync::atomic::AtomicBool>,
+    flags: &Flags,
+) -> Option<SyncBusyGuard> {
+    use std::sync::atomic::Ordering::AcqRel;
+    if sync_busy.swap(true, AcqRel) {
+        return None;
+    }
+    let guard = SyncBusyGuard(sync_busy.clone());
+    if throttle_remaining(&flags.http_backoff) > Duration::ZERO {
+        return None;
+    }
+    Some(guard)
 }
 
 const FALLBACK_AFTER_FAILED_DIALS: u64 = 3;
@@ -1191,7 +1215,7 @@ impl Actor {
                         return;
                     }
                     if let SyncError::Throttled { retry_after, .. } = &err {
-                        let wait = note_http_throttle(&self.flags, *retry_after);
+                        let wait = note_throttle(&self.flags.ws_backoff, *retry_after);
                         tracing::warn!(
                             error = %err,
                             wait_ms = wait.as_millis() as u64,
@@ -1276,6 +1300,16 @@ impl Actor {
         }
     }
 
+    async fn wait_after_wake(&mut self) -> Waited {
+        let remaining = throttle_remaining(&self.flags.ws_backoff);
+        let delay = remaining.max(retry_jitter(BACKOFF_BASE));
+        tokio::select! {
+            biased;
+            _ = self.shutdown.wait_for(|stop| *stop) => Waited::Shutdown,
+            _ = tokio::time::sleep(delay) => Waited::Woke,
+        }
+    }
+
     async fn wait_backoff(
         &mut self,
         wake: &mut tokio::sync::broadcast::Receiver<()>,
@@ -1284,7 +1318,7 @@ impl Actor {
     ) -> Waited {
         while wake.try_recv().is_ok() {}
         while online.try_recv().is_ok() {}
-        let wait = wait.max(http_throttle_remaining(&self.flags));
+        let wait = wait.max(throttle_remaining(&self.flags.ws_backoff));
         let offline = crate::wake::path_is_offline();
         let wait = if offline {
             wait.max(OFFLINE_PARK_RECHECK)
@@ -1294,15 +1328,13 @@ impl Actor {
         tracing::debug!(wait_ms = wait.as_millis() as u64, offline, "chat2 backing off");
         let waited = tokio::select! {
             _ = tokio::time::sleep(wait + retry_jitter(wait / 4)) => Waited::Elapsed,
-            _ = wake.recv() => { tokio::time::sleep(retry_jitter(BACKOFF_BASE)).await; Waited::Woke },
-            _ = online.recv() => { tokio::time::sleep(retry_jitter(BACKOFF_BASE)).await; Waited::Woke },
-            _ = self.shutdown.changed() => {
-                if *self.shutdown.borrow() {
-                    Waited::Shutdown
-                } else {
-                    Waited::Elapsed
-                }
-            }
+            _ = wake.recv() => Waited::Woke,
+            _ = online.recv() => Waited::Woke,
+            _ = self.shutdown.wait_for(|stop| *stop) => Waited::Shutdown,
+        };
+        let waited = match waited {
+            Waited::Woke => self.wait_after_wake().await,
+            other => other,
         };
         tracing::debug!(woke = matches!(waited, Waited::Woke), stopped = matches!(waited, Waited::Shutdown), "chat2 backoff over");
         waited
@@ -1366,7 +1398,7 @@ impl Actor {
         }
         self.flags.failed_dials.store(0, Relaxed);
         self.flags.socketless.store(false, Relaxed);
-        clear_http_throttle(&self.flags);
+        clear_throttle(&self.flags.ws_backoff);
         {
             let mut shared = lock(&self.shared);
             if shared.room_frontier != state_frame.payload {
@@ -1857,19 +1889,15 @@ impl Actor {
         let Some(transport) = self.transport.clone() else {
             return;
         };
-        if http_throttle_remaining(&self.flags) > Duration::ZERO {
+        let Some(busy_guard) = try_claim_offline_sync(&self.sync_busy, &self.flags) else {
             return;
-        }
-        if self.sync_busy.swap(true, Relaxed) {
-            return;
-        }
+        };
         let shared = self.shared.clone();
         let sink = self.sink.clone();
         let fetcher = self.fetcher.clone();
         let checkpoint_gate = self.checkpoint_gate.clone();
         let relay_client = self.relay.is_some();
         let events = self.events.clone();
-        let busy = self.sync_busy.clone();
         let amnesty = self.cursor_amnesty_done.clone();
         let failed_dials = self.flags.failed_dials.load(Relaxed);
         let failing_for = {
@@ -1890,6 +1918,7 @@ impl Actor {
             && self.relay.as_ref().is_some_and(|relay| relay.queue_pushes());
         let flags = self.flags.clone();
         let task = tokio::spawn(async move {
+            let _busy_guard = busy_guard;
             let batches: Vec<PendingPush> = if hold_for_queue {
                 Vec::new()
             } else {
@@ -1907,7 +1936,7 @@ impl Actor {
                 }
                 match transport.push(push.batch_id, push.bytes).await {
                     Ok(ack) => {
-                        clear_http_throttle(&flags);
+                        clear_throttle(&flags.http_backoff);
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ack) {
                             if let (Some(b), Some(seq)) = (v["batchId"].as_str(), v["seq"].as_u64())
                             {
@@ -1929,13 +1958,12 @@ impl Actor {
                         message,
                         retry_after,
                     }) => {
-                        let wait = note_http_throttle(&flags, retry_after);
+                        let wait = note_throttle(&flags.http_backoff, retry_after);
                         tracing::warn!(
                             error = %message,
                             wait_ms = wait.as_millis() as u64,
                             "chat2: http push throttled; backing off"
                         );
-                        busy.store(false, Relaxed);
                         return;
                     }
                     Err(err) => {
@@ -1962,7 +1990,7 @@ impl Actor {
             };
             let body = match pull.await {
                 Ok(body) => {
-                    clear_http_throttle(&flags);
+                    clear_throttle(&flags.http_backoff);
                     if dials_failing && !flags.connected.load(Relaxed) {
                         flags.socketless.store(true, Relaxed);
                     }
@@ -1972,7 +2000,7 @@ impl Actor {
                     message,
                     retry_after,
                 }) => {
-                    let wait = note_http_throttle(&flags, retry_after);
+                    let wait = note_throttle(&flags.http_backoff, retry_after);
                     tracing::warn!(
                         error = %message,
                         wait_ms = wait.as_millis() as u64,
@@ -1980,14 +2008,12 @@ impl Actor {
                     );
                     let mut sh = lock(&shared);
                     sh.http_replay_epoch = sh.http_replay_epoch.wrapping_add(1);
-                    busy.store(false, Relaxed);
                     return;
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "chat2: http pull failed; will retry");
                     let mut sh = lock(&shared);
                     sh.http_replay_epoch = sh.http_replay_epoch.wrapping_add(1);
-                    busy.store(false, Relaxed);
                     return;
                 }
             };
@@ -2008,7 +2034,6 @@ impl Actor {
             }
             let mut iter = frames.into_iter();
             let Some(state_frame) = iter.next() else {
-                busy.store(false, Relaxed);
                 return;
             };
             if state_frame.kind == frame_type::STATE {
@@ -2031,7 +2056,6 @@ impl Actor {
                     apply_cursor_amnesty(&shared, sink.as_ref(), &state, &amnesty);
                     let repaired_cursor = lock(&shared).cursor;
                     if repaired_cursor < cursor && cursor <= state.head_seq {
-                        busy.store(false, Relaxed);
                         return;
                     }
                     let (repair_causal_history, repair_generation) = {
@@ -2076,7 +2100,6 @@ impl Actor {
                                 if let Some(bytes) = bytes
                                     && sink.apply_checkpoint(&bytes, state.checkpoint_seq).is_err()
                                 {
-                                    busy.store(false, Relaxed);
                                     return;
                                 }
                                 if relay_client {
@@ -2087,7 +2110,6 @@ impl Actor {
                                 let _ = events.send(ChatEvent::Applied);
                             }
                             _ => {
-                                busy.store(false, Relaxed);
                                 return;
                             }
                         }
@@ -2154,7 +2176,6 @@ impl Actor {
             if applied {
                 let _ = events.send(ChatEvent::Applied);
             }
-            busy.store(false, Relaxed);
         });
         *lock(&self.offline_task) = Some(task);
     }

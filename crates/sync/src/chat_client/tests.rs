@@ -3907,14 +3907,279 @@ async fn throttled_http_push_backs_off_exponentially_respecting_retry_after_and_
     assert_eq!(pushes.load(SeqCst), 1);
     assert_eq!(pulls.load(SeqCst), 0);
 
-    tokio::time::sleep(Duration::from_secs(8)).await;
+    tokio::time::sleep(Duration::from_secs(12)).await;
     assert_eq!(pushes.load(SeqCst), 2);
     assert_eq!(pulls.load(SeqCst), 0);
 
-    tokio::time::sleep(Duration::from_secs(15)).await;
+    tokio::time::sleep(Duration::from_secs(24)).await;
     assert_eq!(pushes.load(SeqCst), 3);
     assert!(pulls.load(SeqCst) >= 1);
     assert_eq!(client.stats().pending_pushes, 0);
 
     client.shutdown().await;
+}
+
+struct ThrottledConnector {
+    dials: Arc<std::sync::atomic::AtomicUsize>,
+    retry_after: Option<Duration>,
+}
+
+impl BinConnector for ThrottledConnector {
+    fn connect(&self) -> BoxFuture<'static, Result<BinPipe, SyncError>> {
+        self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let retry_after = self.retry_after;
+        Box::pin(async move {
+            Err(SyncError::Throttled {
+                message: "ws http 503".into(),
+                retry_after,
+            })
+        })
+    }
+}
+
+fn test_actor(
+    sink: Arc<dyn ChatDocSink>,
+    transport: Option<Arc<dyn ChatTransport>>,
+) -> (Actor, watch::Sender<bool>) {
+    let (events, _) = broadcast::channel(16);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (_nudge_tx, nudge_rx) = mpsc::channel(1);
+    let (_probe_tx, probe_rx) = mpsc::channel(1);
+    let (_redial_tx, redial_rx) = mpsc::channel(1);
+    let (_presence_tx, presence_rx) = mpsc::channel(4);
+    let (fetch, _) = fetcher(b"");
+    let pending = sink
+        .pending_updates()
+        .unwrap()
+        .into_iter()
+        .map(|(batch_id, bytes)| PendingPush {
+            batch_id,
+            bytes,
+            durable: true,
+        })
+        .collect();
+    let shared = Arc::new(Mutex::new(Shared {
+        pending,
+        ..Shared::default()
+    }));
+    let actor = Actor {
+        shared,
+        rejection_done: Arc::new(Condvar::new()),
+        sink,
+        fetcher: fetch,
+        device_id: "dev-a".to_string(),
+        connector: connector(Vec::new()),
+        tuning: ChatTuning::default(),
+        events,
+        shutdown: shutdown_rx,
+        nudge_rx,
+        probe_rx,
+        redial_rx,
+        presence_rx,
+        flags: Arc::new(Flags::default()),
+        cursor_amnesty_done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        transport,
+        offline_task: Arc::new(Mutex::new(None)),
+        sync_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        checkpoint_gate: Arc::new(tokio::sync::Mutex::new(())),
+        relay: None,
+        resumed: false,
+    };
+    (actor, shutdown_tx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn ws_throttle_does_not_block_http_fallback_drain() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ws = Arc::new(ThrottledConnector {
+        dials: dials.clone(),
+        retry_after: Some(Duration::from_secs(10)),
+    });
+    let transport = Arc::new(ThrottledPushTransport {
+        pushes: pushes.clone(),
+        pulls: pulls.clone(),
+        fail_times: 0,
+        retry_after: None,
+    });
+    let sink = Arc::new(SeededPushSink(Vec::new()));
+    let (fetch, _) = fetcher(b"");
+    let client = ChatClient::connect_full(
+        ws,
+        sink,
+        fetch,
+        "dev-a",
+        0,
+        ChatTuning::default(),
+        Some(transport),
+        None,
+    )
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(dials.load(SeqCst), 1);
+    assert_eq!(pushes.load(SeqCst), 0);
+
+    client.enqueue_batch("b-after-ws-throttle".into(), vec![7, 8, 9]);
+    assert_eq!(client.stats().pending_pushes, 1);
+
+    tokio::time::sleep(Duration::from_secs(14)).await;
+    assert!(dials.load(SeqCst) >= 2);
+    assert_eq!(pushes.load(SeqCst), 1);
+    assert!(pulls.load(SeqCst) >= 2);
+    assert_eq!(client.stats().pending_pushes, 0);
+
+    client.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_backoff_preserves_ws_retry_after_across_wake_and_online() {
+    let sink = Arc::new(SeededPushSink(Vec::new()));
+    let (mut actor, shutdown_tx) = test_actor(sink, None);
+    let (wake_tx, mut wake_rx) = broadcast::channel(4);
+    let (online_tx, mut online_rx) = broadcast::channel(4);
+
+    note_throttle(&actor.flags.ws_backoff, Some(Duration::from_secs(10)));
+    let started = tokio::time::Instant::now();
+    let online_signal = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let _ = online_tx.send(());
+    });
+    let waited = actor
+        .wait_backoff(&mut wake_rx, &mut online_rx, Duration::from_secs(30))
+        .await;
+    online_signal.await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(matches!(waited, Waited::Woke));
+    assert!(
+        elapsed >= Duration::from_secs(10),
+        "expected online wake to preserve 10s ws Retry-After, got {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "expected online wake to beat 30s ordinary backoff, got {elapsed:?}"
+    );
+
+    clear_throttle(&actor.flags.ws_backoff);
+    note_throttle(&actor.flags.ws_backoff, Some(Duration::from_secs(8)));
+    let started = tokio::time::Instant::now();
+    let wake_signal = tokio::spawn({
+        let wake_tx = wake_tx.clone();
+        async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let _ = wake_tx.send(());
+        }
+    });
+    let waited = actor
+        .wait_backoff(&mut wake_rx, &mut online_rx, Duration::from_secs(30))
+        .await;
+    wake_signal.await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(matches!(waited, Waited::Woke));
+    assert!(
+        elapsed >= Duration::from_secs(8),
+        "expected wake to preserve 8s ws Retry-After, got {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "expected wake to beat 30s ordinary backoff, got {elapsed:?}"
+    );
+
+    clear_throttle(&actor.flags.ws_backoff);
+    note_throttle(&actor.flags.ws_backoff, Some(Duration::from_secs(20)));
+    let started = tokio::time::Instant::now();
+    let stop_signal = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let _ = wake_tx.send(());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let _ = shutdown_tx.send(true);
+    });
+    let waited = actor
+        .wait_backoff(&mut wake_rx, &mut online_rx, Duration::from_secs(30))
+        .await;
+    stop_signal.await.unwrap();
+    assert!(matches!(waited, Waited::Shutdown));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+struct GatedThrottledTransport {
+    pushes: Arc<std::sync::atomic::AtomicUsize>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    retry_after: Option<Duration>,
+}
+
+impl ChatTransport for GatedThrottledTransport {
+    fn fetch_rows(&self, _after: u64) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn push(
+        &self,
+        _batch_id: String,
+        _bytes: Vec<u8>,
+    ) -> BoxFuture<'static, Result<String, SyncError>> {
+        self.pushes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let entered = self.entered.clone();
+        let release = self.release.clone();
+        let retry_after = self.retry_after;
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+            Err(SyncError::Throttled {
+                message: "chat push http 503 Service Unavailable".into(),
+                retry_after,
+            })
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn spawn_offline_sync_checks_cooldown_after_claiming_sync_slot() {
+    use std::sync::atomic::Ordering::{Acquire, SeqCst};
+
+    let pushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let transport = Arc::new(GatedThrottledTransport {
+        pushes: pushes.clone(),
+        entered: entered.clone(),
+        release: release.clone(),
+        retry_after: Some(Duration::from_secs(5)),
+    });
+    let sink = Arc::new(SeededPushSink(vec![("b1".into(), vec![1, 2, 3])]));
+    let (actor, _shutdown_tx) = test_actor(sink, Some(transport));
+
+    actor.spawn_offline_sync();
+    entered.notified().await;
+    assert_eq!(pushes.load(SeqCst), 1);
+    assert!(actor.sync_busy.load(Acquire));
+
+    actor.spawn_offline_sync();
+    tokio::task::yield_now().await;
+    assert_eq!(pushes.load(SeqCst), 1);
+
+    let first_task = lock(&actor.offline_task).take().expect("offline task");
+    release.notify_one();
+    first_task.await.unwrap();
+
+    actor.spawn_offline_sync();
+    assert!(!actor.sync_busy.load(Acquire));
+    assert!(lock(&actor.offline_task).is_none());
+    assert_eq!(pushes.load(SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    actor.spawn_offline_sync();
+    entered.notified().await;
+    assert_eq!(pushes.load(SeqCst), 2);
+    release.notify_one();
+    let second_task = lock(&actor.offline_task).take();
+    if let Some(task) = second_task {
+        task.await.unwrap();
+    }
 }
