@@ -1777,6 +1777,273 @@ return ui.text { "file_tree_ok" }
             assert_eq!(report.failed(), 0, "{filter}: {report:?}");
         }
     }
+
+    #[test]
+    fn luau_stability_batch2_regression_tests_pass() {
+        let ui = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui");
+        for filter in [
+            "streaming markdown with multi-byte UTF-8 and shifting syntax never splits a character",
+            "a streaming reply's links and inline code fade in and settle without an error",
+            "mention token helpers handle nil sources, clamped carets, and UTF-8 labels",
+            "`@` opens the launcher: what's typed and how many match, the scopes, the sections in order, the keys",
+            "pictures together share one tray: one row, as tall, ending on its edge",
+            "the rail's tiles and an open flyout stay as sessions are pinned and sections renamed",
+            "the open list's headers stay as their sessions come and go",
+            "the view menu: both levels on at once, None off; their handles reorder the tree, dragged or with ⌥↑ ⌥↓",
+            "a group folds and opens in one motion: the rows under it never pass their place and don't move once there",
+            "Activity: the view menu opens its settings, and holds what it stands aside from out of reach",
+            "on the shelf it has its project's icon, and keeps it brought back",
+            "Appearance: an interface font picked from this computer's is the window's at once, and kept",
+            "Your agents changes in place, the page holding its scroll",
+        ] {
+            let report = zgx_script::test_runner::run(&ui, Some(filter), |outcome| {
+                if let Some(failure) = &outcome.failure {
+                    eprintln!("{}: {failure}", outcome.name);
+                }
+            })
+            .expect("luau tests load");
+            assert!(report.outcomes.len() >= 1, "no tests matched {filter}");
+            assert_eq!(report.failed(), 0, "{filter}: {report:?}");
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "zeron-zgx-stability-b2-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let templates = dir.join("templates");
+        super::plugins::live::sync_zeron(&ui, &templates).unwrap();
+        super::plugins::live::compose(&templates, super::plugins::live::BUILTIN, &Default::default(), false).unwrap();
+        let live_dir = templates.join(super::plugins::live::LIVE);
+        let entry = live_dir.join("batch2_check.luau");
+        std::fs::write(
+            &entry,
+            r#"
+local ds = require("@ds")
+ds.setup()
+local ReplyPicture = require("@ds/reply_picture")
+local Launcher = require("@ds/mention_launcher")
+local Mentions = require("@ds/composer_mentions")
+local SidebarV3 = require("@ds/sidebar")
+
+local empty_places, ew, eh = ReplyPicture.layout({}, 600)
+assert(next(empty_places) == nil and ew == 0 and eh == 0)
+local empty_places0, ew0, eh0 = ReplyPicture.layout({}, 0)
+assert(next(empty_places0) == nil and ew0 == 0 and eh0 == 0)
+local bad_places, bw, bh = ReplyPicture.layout({
+	{ src = "a.png", w = 0, h = 0 },
+	{ src = "b.png", w = 0 / 0, h = 10 },
+	{ src = "c.png", w = math.huge, h = 10 },
+}, 0)
+assert(bw > 0 and bw == bw and bw ~= math.huge)
+assert(bh > 0 and bh == bh and bh ~= math.huge)
+assert(bad_places["a.png"].w >= 1 and bad_places["a.png"].h >= 1)
+assert(bad_places["b.png"].w >= 1 and bad_places["b.png"].h >= 1)
+assert(bad_places["c.png"].w >= 1 and bad_places["c.png"].h >= 1)
+local truncated = ReplyPicture.plain(string.rep("日本語—🚀", 40))
+assert(truncated ~= nil and utf8.len(truncated :: string) ~= nil)
+
+local failed = ui.state("b2_failed", false)
+local pictures = {
+	resolve = function(src: string)
+		if failed:get() then
+			return { state = "failed", error = "gone" }
+		end
+		return { state = "loading", src = src }
+	end,
+	fetch = function(_src: string) end,
+}
+local items = { { src = "a.png", alt = "A" }, { src = "b.png", alt = "B" } }
+
+local Root = ui.component(function()
+	local run_node = ReplyPicture.Run {
+		pictures = pictures,
+		items = function()
+			return items
+		end,
+		group = "b2",
+		set = function()
+			return items
+		end,
+	}
+	local thumbs_node = ReplyPicture.Thumbs {
+		pictures = pictures,
+		items = function()
+			return items
+		end,
+		group = "b2t",
+		set = function()
+			return items
+		end,
+	}
+
+	local nil_sources = ui.computed(function()
+		return nil
+	end)
+	local draft = ui.use_state("@café")
+	local m = Mentions.use {
+		field = ui.ref(),
+		value = draft,
+		sources = nil_sources,
+	}
+	local nil_shown = ui.computed(function()
+		return nil
+	end)
+	local utf8_shown = ui.use_state({
+		{ section = "files", value = "docs/résumé—日本語.md", label = "résumé—日本語.md", detail = "docs/日本語", file = true },
+		{ section = "files", value = "🔥notes.txt", label = "🔥notes.txt", file = true },
+	})
+	local scope = ui.use_state("all")
+	local active = ui.use_state(1)
+	local tok = ui.use_state({ trigger = "@", query = "日本語", from = 0, to = 10 })
+	local launcher_utf8 = Launcher.Panel {
+		token = tok,
+		shown = utf8_shown,
+		active = active,
+		scope = scope,
+		sections = { { id = "files", label = "Files" } },
+		counts = function()
+			return { all = 2, files = 2 }
+		end,
+		loading = function()
+			return false
+		end,
+		empty = function()
+			return "none"
+		end,
+		choose = function() end,
+	}
+	local launcher_nil = Launcher.Panel {
+		token = tok,
+		shown = nil_shown,
+		active = active,
+		scope = scope,
+		sections = { { id = "files", label = "Files" } },
+		counts = function()
+			return nil :: any
+		end,
+		loading = function()
+			return false
+		end,
+		empty = function()
+			return "none"
+		end,
+		choose = function() end,
+	}
+
+	local compact = ui.use_state(false)
+	local collapsed = ui.use_state(false)
+	local selected = ui.use_state(nil :: string?)
+	local sb_v3 = SidebarV3 { compact = compact, collapsed = collapsed, selected = selected, projects = {} }
+
+	ui.after(0, function()
+		failed:set(true)
+	end)
+
+	assert(m.shown:get() ~= nil)
+	return ui.column {
+		run_node,
+		thumbs_node,
+		launcher_utf8,
+		launcher_nil,
+		sb_v3,
+		ui.text { "batch2_ok" },
+	}
+end)
+return Root {}
+"#,
+        )
+        .unwrap();
+        let mut app = TestApp::new(move |runtime| {
+            let host = ScriptHost::new(runtime, &entry).limits(super::script_limits());
+            host.action("appearance", |_| {});
+            host.async_action("appearance", |_| async { Ok(zgx_script::Value::Nil) });
+            host
+        });
+        app.frames(10);
+        assert_eq!(app.error(), None);
+        assert!(app.tree().contains("batch2_ok"), "{}", app.tree());
+
+        super::plugins::live::compose(&templates, "zeron-v2", &Default::default(), false).unwrap();
+        let v2_entry = live_dir.join("v2_sidebar_check.luau");
+        std::fs::write(
+            &v2_entry,
+            r#"
+local ds = require("@ds")
+ds.setup()
+local SidebarV2 = require("@ds/sidebar")
+local compact = ui.state("v2_compact", false)
+local collapsed = ui.state("v2_collapsed", false)
+local selected = ui.state("v2_selected", nil :: string?)
+return ui.column {
+	SidebarV2 { compact = compact, collapsed = collapsed, selected = selected, projects = {} },
+	ui.text { "v2_sidebar_ok" },
+}
+"#,
+        )
+        .unwrap();
+        let mut v2_app = TestApp::new(move |runtime| {
+            let host = ScriptHost::new(runtime, &v2_entry).limits(super::script_limits());
+            host.action("appearance", |_| {});
+            host.async_action("appearance", |_| async { Ok(zgx_script::Value::Nil) });
+            host
+        });
+        v2_app.frames(6);
+        assert_eq!(v2_app.error(), None);
+        assert!(v2_app.tree().contains("v2_sidebar_ok"), "{}", v2_app.tree());
+
+        let legacy = templates.join("legacy");
+        std::fs::create_dir_all(legacy.join("ds")).unwrap();
+        std::fs::write(legacy.join("zeron-template.json"), r#"{"name":"Legacy"}"#).unwrap();
+        let settings_src = std::fs::read_to_string(ui.join("ds/settings.luau")).unwrap();
+        let legacy_settings = settings_src.replace("function M.Later(", "local function _legacy_later(");
+        assert!(!legacy_settings.contains("function M.Later("));
+        std::fs::write(legacy.join("ds/settings.luau"), legacy_settings).unwrap();
+        super::plugins::live::compose(&templates, "legacy", &Default::default(), false).unwrap();
+        let settings_entry = live_dir.join("legacy_settings_check.luau");
+        std::fs::write(
+            &settings_entry,
+            r#"
+local ds = require("@ds")
+ds.setup()
+assert(ds.Settings.Later == nil)
+local Appearance = require("@app/screens/settings/appearance")
+local Providers = require("@app/screens/settings/providers")
+return ui.column {
+	Appearance.view(),
+	Providers.view(),
+	ui.text { "legacy_later_ok" },
+}
+"#,
+        )
+        .unwrap();
+        let mut legacy_app = TestApp::new(move |runtime| {
+            let host = ScriptHost::new(runtime, &settings_entry).limits(super::script_limits());
+            for name in [
+                "appearance",
+                "fonts.list",
+                "settings.engine",
+                "agents.list",
+                "agents.load",
+                "acp_registry.load",
+                "account.orgs",
+                "providers.list",
+                "registry.list",
+                "cloud.status",
+            ] {
+                host.action(name, |_| {});
+                host.async_action(name, |_| async { Ok(zgx_script::Value::Nil) });
+            }
+            host
+        });
+        legacy_app.frames(10);
+        assert_eq!(legacy_app.error(), None);
+        assert!(legacy_app.tree().contains("legacy_later_ok"), "{}", legacy_app.tree());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
