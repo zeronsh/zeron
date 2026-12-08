@@ -3,9 +3,11 @@ import { isAdminAllowed, isSuperadmin, signCookiePayload, verifyCookiePayload } 
 import {
   buildFtsQuery,
   computeFingerprint,
+  isOverloadedDurableObjectError,
   isTransientDurableObjectError,
   normalizeLocationForFingerprint,
   normalizeMessageForFingerprint,
+  OverloadedDurableObjectError,
   primaryLocationFromStack,
   scrubText,
   TransientDurableObjectError
@@ -271,6 +273,16 @@ describe("error scrubbing & fingerprinting", () => {
     ).toBe(false);
     expect(isTransientDurableObjectError(new TypeError("Cannot read properties of undefined"))).toBe(false);
     expect(isTransientDurableObjectError(new Error("D1_ERROR: no such table"))).toBe(false);
+    expect(
+      isOverloadedDurableObjectError(new Error("Durable Object is overloaded. Requests queued for too long."))
+    ).toBe(true);
+    expect(
+      isOverloadedDurableObjectError(Object.assign(new Error("Network connection lost."), { overloaded: true }))
+    ).toBe(true);
+    expect(isOverloadedDurableObjectError(new Error("Network connection lost."))).toBe(false);
+    expect(isOverloadedDurableObjectError(new Error("internal error; reference = kkq31m69kpt8cqtu254t4qv7"))).toBe(
+      false
+    );
   });
 
   it("retries safe idempotent GET DO forwards once, tags exhausted retries, and marks failed POST non-retryable", async () => {
@@ -409,8 +421,9 @@ describe("error scrubbing & fingerprinting", () => {
 
     // Overloaded DO RPC is NOT retried and NOT tagged transient
     let overloadedCalls = 0;
-    await expect(
-      callDurableObjectRpc(
+    let overloadedErr: unknown;
+    try {
+      await callDurableObjectRpc(
         () => ({
           read: async () => {
             overloadedCalls += 1;
@@ -419,9 +432,41 @@ describe("error scrubbing & fingerprinting", () => {
         }),
         (stub) => stub.read(),
         { safeToRetry: true }
-      )
-    ).rejects.toThrow("Durable Object is overloaded.");
+      );
+    } catch (e) {
+      overloadedErr = e;
+    }
     expect(overloadedCalls).toBe(1);
+    expect(overloadedErr).toBeInstanceOf(OverloadedDurableObjectError);
+    expect(overloadedErr).not.toBeInstanceOf(TransientDurableObjectError);
+    expect((overloadedErr as Error).message).toBe("Durable Object is overloaded.");
+
+    let overloadedForwardCalls = 0;
+    const overloadedNs = {
+      idFromName: (name: string) => name as unknown as DurableObjectId,
+      get: () =>
+        ({
+          fetch: async () => {
+            overloadedForwardCalls += 1;
+            throw new Error("Durable Object is overloaded. Requests queued for too long.");
+          }
+        }) as unknown as DurableObjectStub
+    } as unknown as DurableObjectNamespace;
+    let overloadedForwardErr: unknown;
+    try {
+      await forward(
+        overloadedNs,
+        "d2/cloud-1",
+        new Request("https://edge.zeron.sh/device/cloud-1/status", { method: "GET" }),
+        { userId: "user_1", orgId: "org_1", kind: "user" as const },
+        "/status",
+        ""
+      );
+    } catch (e) {
+      overloadedForwardErr = e;
+    }
+    expect(overloadedForwardCalls).toBe(1);
+    expect(overloadedForwardErr).toBeInstanceOf(OverloadedDurableObjectError);
   });
 
   it("builds safe FTS5 queries from punctuation-heavy input", () => {

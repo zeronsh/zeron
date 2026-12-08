@@ -3768,3 +3768,153 @@ async fn take_undurable_on_teardown_waits_for_in_flight_rejection_handoff() {
         client.shutdown().await;
     }
 }
+
+#[test]
+fn http_status_error_classifies_overload_and_rate_limit_with_retry_after() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::RETRY_AFTER, "5".parse().unwrap());
+    let err = crate::http_status_error(
+        "chat push",
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        &headers,
+    );
+    assert!(matches!(
+        err,
+        SyncError::Throttled {
+            retry_after: Some(d),
+            ..
+        } if d == Duration::from_secs(5)
+    ));
+
+    headers.insert(reqwest::header::RETRY_AFTER, " 12 ".parse().unwrap());
+    let rate = crate::http_status_error(
+        "chat push",
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        &headers,
+    );
+    assert!(matches!(
+        rate,
+        SyncError::Throttled {
+            retry_after: Some(d),
+            ..
+        } if d == Duration::from_secs(12)
+    ));
+
+    let empty = reqwest::header::HeaderMap::new();
+    let no_header = crate::http_status_error(
+        "chat push",
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        &empty,
+    );
+    assert!(matches!(
+        no_header,
+        SyncError::Throttled {
+            retry_after: None,
+            ..
+        }
+    ));
+
+    let internal = crate::http_status_error(
+        "chat push",
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        &headers,
+    );
+    assert!(matches!(internal, SyncError::Protocol(_)));
+}
+
+struct ThrottledPushTransport {
+    pushes: Arc<std::sync::atomic::AtomicUsize>,
+    pulls: Arc<std::sync::atomic::AtomicUsize>,
+    fail_times: usize,
+    retry_after: Option<Duration>,
+}
+
+impl ChatTransport for ThrottledPushTransport {
+    fn fetch_rows(&self, _after: u64) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
+        self.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn push(
+        &self,
+        batch_id: String,
+        _bytes: Vec<u8>,
+    ) -> BoxFuture<'static, Result<String, SyncError>> {
+        let attempt = self
+            .pushes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let fail = attempt < self.fail_times;
+        let retry_after = self.retry_after;
+        Box::pin(async move {
+            if fail {
+                Err(SyncError::Throttled {
+                    message: "chat push http 503 Service Unavailable".into(),
+                    retry_after,
+                })
+            } else {
+                Ok(serde_json::json!({ "batchId": batch_id, "seq": 1, "dup": false }).to_string())
+            }
+        })
+    }
+}
+
+struct SeededPushSink(Vec<(String, Vec<u8>)>);
+
+impl ChatDocSink for SeededPushSink {
+    fn pending_updates(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
+        Ok(self.0.clone())
+    }
+    fn apply_row(&self, _bytes: &[u8], _cursor: u64) -> RowImportOutcome {
+        RowImportOutcome::Applied
+    }
+    fn apply_checkpoint(&self, _bytes: &[u8], _cursor: u64) -> Result<(), String> {
+        Ok(())
+    }
+    fn contains_frontier(&self, _frontier: &[u8]) -> bool {
+        true
+    }
+    fn advance_cursor(&self, _cursor: u64) {}
+}
+
+#[tokio::test(start_paused = true)]
+async fn throttled_http_push_backs_off_exponentially_respecting_retry_after_and_skips_pull() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let sink = Arc::new(SeededPushSink(vec![("b1".into(), vec![1, 2, 3])]));
+    let (fetch, _) = fetcher(b"");
+    let pushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transport = Arc::new(ThrottledPushTransport {
+        pushes: pushes.clone(),
+        pulls: pulls.clone(),
+        fail_times: 2,
+        retry_after: Some(Duration::from_secs(5)),
+    });
+    let client = ChatClient::connect_full(
+        connector(Vec::new()),
+        sink,
+        fetch,
+        "dev-a",
+        0,
+        ChatTuning::default(),
+        Some(transport),
+        None,
+    )
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(pushes.load(SeqCst), 1);
+    assert_eq!(pulls.load(SeqCst), 0);
+
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(pushes.load(SeqCst), 2);
+    assert_eq!(pulls.load(SeqCst), 0);
+
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert_eq!(pushes.load(SeqCst), 3);
+    assert!(pulls.load(SeqCst) >= 1);
+    assert_eq!(client.stats().pending_pushes, 0);
+
+    client.shutdown().await;
+}

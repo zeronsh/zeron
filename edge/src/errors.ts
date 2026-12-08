@@ -233,6 +233,28 @@ export const isTransientDurableObjectError = (err: unknown): boolean => {
  * for operations with defined idempotent replay semantics (e.g. GET/HEAD),
  * never for writes whose commit state is unknown. `afterRetry` is true when
  * our own fresh-stub retry also failed (indicating a prolonged outage). */
+export const isOverloadedDurableObjectError = (err: unknown): boolean => {
+  if (err && typeof err === "object" && (err as { overloaded?: unknown }).overloaded === true) {
+    return true;
+  }
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  return /Durable Object is overloaded/i.test(raw);
+};
+
+export class OverloadedDurableObjectError extends Error {
+  override readonly cause: unknown;
+
+  constructor(cause: unknown) {
+    const msg = cause instanceof Error ? cause.message : String(cause);
+    super(msg);
+    this.name = "OverloadedDurableObjectError";
+    this.cause = cause;
+    if (cause instanceof Error && cause.stack) {
+      this.stack = cause.stack;
+    }
+  }
+}
+
 export class TransientDurableObjectError extends Error {
   readonly safeToRetry: boolean;
   readonly afterRetry: boolean;
@@ -657,6 +679,22 @@ export const withEdgeFetchErrorHandling = async (
   try {
     return await run();
   } catch (err) {
+    if (err instanceof OverloadedDurableObjectError) {
+      console.warn("edge: Durable Object overloaded", request.method, url.pathname, String(err));
+      ctx.waitUntil(
+        captureWorkerError(env, err, {
+          handler: "fetch",
+          method: request.method,
+          path: url.pathname,
+          host: url.hostname,
+          severity: "warning"
+        })
+      );
+      return new Response(JSON.stringify({ error: "overloaded" }), {
+        status: 503,
+        headers: { "content-type": "application/json", "retry-after": "5" }
+      });
+    }
     if (err instanceof TransientDurableObjectError) {
       console.warn("edge: transient Durable Object disconnect", request.method, url.pathname, String(err));
       // Only advertise client-side HTTP replay for safe idempotent non-WebSocket
@@ -714,7 +752,10 @@ export const captureWorkerError = async (
 ): Promise<void> => {
   if (!env.ERRORS_DB) return;
   try {
-    const root = err instanceof TransientDurableObjectError ? err.cause : err;
+    const root =
+      err instanceof TransientDurableObjectError || err instanceof OverloadedDurableObjectError
+        ? err.cause
+        : err;
     const name = root instanceof Error && root.name ? root.name : "Error";
     const rawMsg = root instanceof Error ? root.message : String(root);
     const message = rawMsg ? `${name}: ${rawMsg}` : name;

@@ -377,3 +377,110 @@ describe("rolling back past this release", () => {
     });
   });
 });
+
+describe("synchronous row acceptance and cached alarm scheduling", () => {
+  it("avoids async storage transactions and repeated getAlarm/setAlarm on rapid POST /rows while preserving wake, post-alarm, and reset scheduling", async () => {
+    const name = crypto.randomUUID();
+    const stub = room(name);
+    const counters = {
+      getAlarm: 0,
+      setAlarm: 0,
+      asyncTx: 0,
+      syncTx: 0,
+      lastAlarm: null as number | null
+    };
+    await runInDurableObject(stub, (_instance, state) => {
+      const getAlarm = state.storage.getAlarm.bind(state.storage);
+      state.storage.getAlarm = ((...args: Parameters<typeof getAlarm>) => {
+        counters.getAlarm += 1;
+        return getAlarm(...args);
+      }) as typeof state.storage.getAlarm;
+      const setAlarm = state.storage.setAlarm.bind(state.storage);
+      state.storage.setAlarm = ((...args: Parameters<typeof setAlarm>) => {
+        counters.setAlarm += 1;
+        const when = args[0];
+        counters.lastAlarm = typeof when === "number" ? when : when.getTime();
+        return setAlarm(...args);
+      }) as typeof state.storage.setAlarm;
+      const tx = state.storage.transaction.bind(state.storage);
+      state.storage.transaction = ((...args: Parameters<typeof tx>) => {
+        counters.asyncTx += 1;
+        return tx(...args);
+      }) as typeof state.storage.transaction;
+      const txSync = state.storage.transactionSync.bind(state.storage);
+      state.storage.transactionSync = ((...args: Parameters<typeof txSync>) => {
+        counters.syncTx += 1;
+        return txSync(...args);
+      }) as typeof state.storage.transactionSync;
+    });
+
+    const postRow = async (batchId: string, extra = "") => {
+      const res = await stub.fetch(
+        `https://chat/rows?device=viewer&batchId=${batchId}&chatId=${name}${extra}`,
+        { method: "POST", headers: { [AUTH_USER_HEADER]: user }, body: new Uint8Array([1, 2, 3]) }
+      );
+      expect(res.status).toBe(200);
+      return (await res.json()) as { seq: number; dup: boolean };
+    };
+
+    expect((await postRow("row-0")).seq).toBe(1);
+    expect(counters.asyncTx).toBe(0);
+    expect(counters.syncTx).toBe(1);
+    expect(counters.setAlarm).toBe(1);
+    const initialAlarm = counters.lastAlarm!;
+    expect(initialAlarm).toBeGreaterThan(Date.now() + 60_000);
+
+    counters.getAlarm = 0;
+    counters.setAlarm = 0;
+    counters.asyncTx = 0;
+    counters.syncTx = 0;
+    for (let i = 1; i <= 25; i++) {
+      expect((await postRow(`row-${i}`)).seq).toBe(i + 1);
+    }
+    expect(counters.asyncTx).toBe(0);
+    expect(counters.syncTx).toBe(25);
+    expect(counters.getAlarm).toBe(0);
+    expect(counters.setAlarm).toBe(0);
+
+    counters.getAlarm = 0;
+    counters.setAlarm = 0;
+    counters.asyncTx = 0;
+    counters.lastAlarm = null;
+    expect((await postRow("wake-row", "&hostDevice=host-1")).seq).toBe(27);
+    expect(counters.asyncTx).toBe(0);
+    expect(counters.getAlarm).toBe(0);
+    expect(counters.setAlarm).toBe(1);
+    expect(counters.lastAlarm).not.toBeNull();
+    expect(counters.lastAlarm!).toBeLessThan(initialAlarm);
+    expect(counters.lastAlarm!).toBeLessThanOrEqual(Date.now() + 2000);
+
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM chat_wake");
+    });
+    await runDurableObjectAlarm(stub);
+    const backupAlarm = await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+    expect(backupAlarm).not.toBeNull();
+    expect(backupAlarm!).toBeGreaterThan(Date.now() + 60_000);
+
+    counters.setAlarm = 0;
+    counters.asyncTx = 0;
+    expect((await postRow("after-alarm")).seq).toBe(28);
+    expect(counters.asyncTx).toBe(0);
+    expect(counters.setAlarm).toBe(1);
+
+    const reset = await stub.fetch("https://chat/reset", {
+      method: "POST",
+      headers: { [AUTH_USER_HEADER]: user }
+    });
+    expect(reset.status).toBe(200);
+    await reset.arrayBuffer();
+    expect(await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm())).toBeNull();
+
+    counters.setAlarm = 0;
+    counters.asyncTx = 0;
+    expect((await postRow("after-reset")).seq).toBe(1);
+    expect(counters.asyncTx).toBe(0);
+    expect(counters.setAlarm).toBe(1);
+    expect(await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm())).not.toBeNull();
+  });
+});

@@ -542,10 +542,11 @@ impl EdgeChatTransport {
                 .await
                 .map_err(|e| SyncError::WebSocket(describe_http_error(e)))?;
             if !res.status().is_success() {
-                return Err(SyncError::Protocol(format!(
-                    "chat pull http {}",
-                    res.status()
-                )));
+                return Err(zeron_sync::http_status_error(
+                    "chat pull",
+                    res.status(),
+                    res.headers(),
+                ));
             }
             let bytes = res
                 .bytes()
@@ -592,10 +593,11 @@ impl zeron_sync::chat_client::ChatTransport for EdgeChatTransport {
                 .await
                 .map_err(|e| SyncError::WebSocket(describe_http_error(e)))?;
             if !res.status().is_success() {
-                return Err(SyncError::Protocol(format!(
-                    "chat push http {}",
-                    res.status()
-                )));
+                return Err(zeron_sync::http_status_error(
+                    "chat push",
+                    res.status(),
+                    res.headers(),
+                ));
             }
             res.text()
                 .await

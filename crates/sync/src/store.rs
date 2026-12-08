@@ -135,6 +135,8 @@ const VACUUM_MIN_FREE_BYTES: i64 = 32 * 1024 * 1024;
 const VACUUM_MIN_FREE_DENOMINATOR: i64 = 4;
 
 const MAINTENANCE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+const MAINTENANCE_YIELD_BUSY_TIMEOUT: Duration = Duration::from_millis(50);
+const INCREMENTAL_VACUUM_PAGES: i64 = 256;
 
 fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
     matches!(
@@ -238,25 +240,38 @@ fn sqlite_busy_err() -> rusqlite::Error {
 fn retry_locked_conn<T>(
     mutex: &TimedMutex<Connection>,
     deadline: Duration,
+    before_lock: impl Fn(),
+    after_lock_yield: impl Fn() -> bool,
+    busy_cap: impl Fn() -> Option<Duration>,
+    on_busy: impl Fn(),
     op: &mut impl FnMut(&mut Connection) -> rusqlite::Result<T>,
 ) -> Result<T, StoreError> {
     let deadline_at = Instant::now() + deadline;
     let mut backoff = BUSY_RETRY_INITIAL_BACKOFF;
     let mut last_busy: Option<rusqlite::Error> = None;
+    let mut yielded = false;
     loop {
+        before_lock();
         let Some(mut conn) = mutex.try_lock_until(deadline_at) else {
             return Err(last_busy.unwrap_or_else(sqlite_busy_err).into());
         };
+        if !yielded && after_lock_yield() {
+            yielded = true;
+            drop(conn);
+            continue;
+        }
         let remaining = deadline_at.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(last_busy.unwrap_or_else(sqlite_busy_err).into());
         }
-        let guard = BusyTimeoutRestore::bounded(&mut conn, remaining);
+        let attempt_cap = busy_cap().map_or(remaining, |cap| remaining.min(cap));
+        let guard = BusyTimeoutRestore::bounded(&mut conn, attempt_cap);
         match op(guard.conn) {
             Ok(value) => return Ok(value),
             Err(err) if is_sqlite_busy(&err) => {
                 drop(guard);
                 drop(conn);
+                on_busy();
                 let left = deadline_at.saturating_duration_since(Instant::now());
                 if left <= backoff {
                     return Err(err.into());
@@ -279,13 +294,6 @@ struct BusyTimeoutRestore<'a> {
 }
 
 impl<'a> BusyTimeoutRestore<'a> {
-    fn always(conn: &'a mut Connection) -> Self {
-        Self {
-            conn,
-            restore_to: Some(STORE_BUSY_TIMEOUT),
-        }
-    }
-
     fn bounded(conn: &'a mut Connection, remaining: Duration) -> Self {
         if remaining >= STORE_BUSY_TIMEOUT {
             return Self {
@@ -322,30 +330,58 @@ impl Drop for BusyTimeoutRestore<'_> {
     }
 }
 
-struct OutboxWaiterGuard<'a>(&'a (Mutex<usize>, Condvar));
+struct OutboxGate {
+    waiters: usize,
+    maintenance: Option<rusqlite::InterruptHandle>,
+}
+
+struct OutboxWaiterGuard<'a>(&'a (Mutex<OutboxGate>, Condvar));
 
 impl<'a> OutboxWaiterGuard<'a> {
-    fn enter(gate: &'a (Mutex<usize>, Condvar)) -> Self {
-        let mut count = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
-        *count += 1;
+    fn enter(gate: &'a (Mutex<OutboxGate>, Condvar)) -> Self {
+        let mut state = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.waiters += 1;
+        if let Some(handle) = &state.maintenance {
+            handle.interrupt();
+        }
         Self(gate)
     }
 }
 
 impl Drop for OutboxWaiterGuard<'_> {
     fn drop(&mut self) {
-        let mut count = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
-        *count = count.saturating_sub(1);
-        if *count == 0 {
+        let mut state = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.waiters = state.waiters.saturating_sub(1);
+        if state.waiters == 0 {
             self.0.1.notify_all();
         }
+    }
+}
+
+struct MaintenanceGuard<'a>(&'a (Mutex<OutboxGate>, Condvar));
+
+impl<'a> MaintenanceGuard<'a> {
+    fn try_enter(gate: &'a (Mutex<OutboxGate>, Condvar), conn: &Connection) -> Option<Self> {
+        let mut state = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.waiters > 0 || state.maintenance.is_some() {
+            return None;
+        }
+        state.maintenance = Some(conn.get_interrupt_handle());
+        Some(Self(gate))
+    }
+}
+
+impl Drop for MaintenanceGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.maintenance = None;
     }
 }
 
 pub struct DocsStore {
     conn: TimedMutex<Connection>,
     snap_conn: TimedMutex<Connection>,
-    outbox_gate: (Mutex<usize>, Condvar),
+    outbox_gate: (Mutex<OutboxGate>, Condvar),
     failed_publications: Mutex<HashSet<String>>,
     pub snapshot_writer: std::sync::Arc<tokio::sync::Mutex<()>>,
     bases: Mutex<std::collections::HashMap<String, (u64, i64)>>,
@@ -376,6 +412,10 @@ impl DocsStore {
             .transpose()?;
         let mut conn = Connection::open(&path)?;
         conn.busy_timeout(STORE_BUSY_TIMEOUT)?;
+        let page_count: i64 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
+        if page_count == 0 {
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
@@ -400,7 +440,13 @@ impl DocsStore {
         Ok(Self {
             conn: TimedMutex::new(conn),
             snap_conn: TimedMutex::new(snap_conn),
-            outbox_gate: (Mutex::new(0), Condvar::new()),
+            outbox_gate: (
+                Mutex::new(OutboxGate {
+                    waiters: 0,
+                    maintenance: None,
+                }),
+                Condvar::new(),
+            ),
             failed_publications: Mutex::new(HashSet::new()),
             snapshot_writer: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             bases: Mutex::new(std::collections::HashMap::new()),
@@ -416,19 +462,42 @@ impl DocsStore {
         })
     }
 
-    fn wait_for_outbox(&self) {
-        let count = self
+    fn has_outbox_waiters(&self) -> bool {
+        self.outbox_gate
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .waiters
+            > 0
+    }
+
+    fn interrupt_maintenance(&self) -> bool {
+        let state = self
             .outbox_gate
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if *count == 0 {
+        if let Some(handle) = &state.maintenance {
+            handle.interrupt();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn wait_for_outbox(&self) {
+        let state = self
+            .outbox_gate
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.waiters == 0 {
             return;
         }
         let _ = self
             .outbox_gate
             .1
-            .wait_timeout_while(count, OUTBOX_YIELD_MAX_WAIT, |c| *c > 0)
+            .wait_timeout_while(state, OUTBOX_YIELD_MAX_WAIT, |s| s.waiters > 0)
             .unwrap_or_else(PoisonError::into_inner);
     }
 
@@ -471,11 +540,12 @@ impl DocsStore {
     }
 
     pub fn flush_for_sleep(&self) -> bool {
-        let _snapshots = self.snap_conn();
-        let conn = self.conn();
-        checkpoint_truncate(&conn, &self.path, "sleep");
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0))
-            .is_ok_and(|busy| busy == 0)
+        store_blocking(|| {
+            let _ = self.interrupt_maintenance();
+            let _snapshots = self.snap_conn();
+            let conn = self.conn();
+            checkpoint_truncate(&conn, &self.path, "sleep")
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -533,14 +603,40 @@ impl DocsStore {
         deadline: Duration,
         op: &mut impl FnMut(&mut Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
-        retry_locked_conn(&self.conn, deadline, op)
+        retry_locked_conn(
+            &self.conn,
+            deadline,
+            || {},
+            || false,
+            || {
+                self.interrupt_maintenance()
+                    .then_some(MAINTENANCE_YIELD_BUSY_TIMEOUT)
+            },
+            || {
+                let _ = self.interrupt_maintenance();
+            },
+            op,
+        )
     }
 
     fn retry_snap_conn<T>(
         &self,
         mut op: impl FnMut(&mut Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
-        retry_locked_conn(&self.snap_conn, BUSY_RETRY_DEADLINE, &mut op)
+        retry_locked_conn(
+            &self.snap_conn,
+            BUSY_RETRY_DEADLINE,
+            || self.wait_for_outbox(),
+            || self.has_outbox_waiters(),
+            || {
+                self.interrupt_maintenance()
+                    .then_some(MAINTENANCE_YIELD_BUSY_TIMEOUT)
+            },
+            || {
+                let _ = self.interrupt_maintenance();
+            },
+            &mut op,
+        )
     }
 
     fn enqueue_chat_update_blocking(
@@ -1565,16 +1661,26 @@ impl DocsStore {
 
     pub fn reclaim_free_space(&self) {
         store_blocking(|| {
-            let mut conn = self.conn();
-            let Some(path) = conn.path().map(std::path::PathBuf::from) else {
+            if self.has_outbox_waiters() {
                 return;
+            }
+            let conn = match Connection::open(&self.path) {
+                Ok(conn) => conn,
+                Err(err) => {
+                    tracing::warn!(%err, "docs store: reclaim skipped");
+                    return;
+                }
             };
             if let Err(err) = conn.busy_timeout(MAINTENANCE_BUSY_TIMEOUT) {
                 tracing::warn!(%err, "docs store: reclaim skipped");
                 return;
             }
-            let guard = BusyTimeoutRestore::always(&mut conn);
-            maintain(guard.conn, &path);
+            let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+            let _ = conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES);
+            let Some(_guard) = MaintenanceGuard::try_enter(&self.outbox_gate, &conn) else {
+                return;
+            };
+            maintain_with(&conn, &self.path, || self.has_outbox_waiters());
         });
     }
 
@@ -1637,26 +1743,28 @@ impl DocsStore {
     pub fn list_pending_sidecar_corrections(
         &self,
     ) -> Result<Vec<PendingSidecarCorrection>, StoreError> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT blob_key, chat_id, part_id, content_type, pending_rev, pending_body
-             FROM sidecar_blobs
-             WHERE pending_body IS NOT NULL AND pending_rev IS NOT NULL
-             ORDER BY pending_rev ASC",
-        )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(PendingSidecarCorrection {
-                    blob_key: row.get(0)?,
-                    chat_id: row.get(1)?,
-                    part_id: row.get(2)?,
-                    content_type: row.get(3)?,
-                    rev: row.get::<_, i64>(4)? as u64,
-                    body: row.get(5)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        store_blocking(|| {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT blob_key, chat_id, part_id, content_type, pending_rev, pending_body
+                 FROM sidecar_blobs
+                 WHERE pending_body IS NOT NULL AND pending_rev IS NOT NULL
+                 ORDER BY pending_rev ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(PendingSidecarCorrection {
+                        blob_key: row.get(0)?,
+                        chat_id: row.get(1)?,
+                        part_id: row.get(2)?,
+                        content_type: row.get(3)?,
+                        rev: row.get::<_, i64>(4)? as u64,
+                        body: row.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     fn snap_conn(&self) -> TimedMutexGuard<'_, Connection> {
@@ -1826,16 +1934,26 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn maintain(conn: &Connection, path: &Path) {
+fn maintain_with(conn: &Connection, path: &Path, should_yield: impl Fn() -> bool) {
+    if should_yield() {
+        return;
+    }
     checkpoint_truncate(conn, path, "open");
-    match reclaim_free_pages(conn) {
-        Ok(true) => checkpoint_truncate(conn, path, "vacuum"),
+    if should_yield() {
+        return;
+    }
+    match reclaim_free_pages_with(conn, &should_yield) {
+        Ok(true) => {
+            if !should_yield() {
+                checkpoint_truncate(conn, path, "vacuum");
+            }
+        }
         Ok(false) => {}
         Err(err) => tracing::warn!(%err, "docs store: VACUUM skipped"),
     }
 }
 
-fn checkpoint_truncate(conn: &Connection, path: &Path, reason: &str) {
+fn checkpoint_truncate(conn: &Connection, path: &Path, reason: &str) -> bool {
     let wal_path = path.with_extension("sqlite3-wal");
     let wal_bytes = || std::fs::metadata(&wal_path).map_or(0, |m| m.len());
     let before = wal_bytes();
@@ -1853,18 +1971,36 @@ fn checkpoint_truncate(conn: &Connection, path: &Path, reason: &str) {
                     "docs store: WAL checkpointed and truncated"
                 );
             }
+            true
         }
-        Ok((_, frames)) => tracing::warn!(
-            reason,
-            frames,
-            wal_bytes = before,
-            "docs store: WAL checkpoint busy (another connection is active); left for later"
-        ),
-        Err(err) => tracing::warn!(reason, %err, "docs store: WAL checkpoint failed"),
+        Ok((_, frames)) => {
+            tracing::warn!(
+                reason,
+                frames,
+                wal_bytes = before,
+                "docs store: WAL checkpoint busy (another connection is active); left for later"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::warn!(reason, %err, "docs store: WAL checkpoint failed");
+            false
+        }
     }
 }
 
+#[cfg(test)]
 fn reclaim_free_pages(conn: &Connection) -> rusqlite::Result<bool> {
+    reclaim_free_pages_with(conn, || false)
+}
+
+fn reclaim_free_pages_with(
+    conn: &Connection,
+    should_yield: impl Fn() -> bool,
+) -> rusqlite::Result<bool> {
+    if should_yield() {
+        return Ok(false);
+    }
     let pragma = |name: &str| conn.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
     let page_size = pragma("page_size")?;
     let page_count = pragma("page_count")?;
@@ -1873,6 +2009,43 @@ fn reclaim_free_pages(conn: &Connection) -> rusqlite::Result<bool> {
         return Ok(false);
     }
     let started = Instant::now();
+    let auto_vacuum = pragma("auto_vacuum")?;
+    if auto_vacuum == 2 {
+        let mut reclaimed_any = false;
+        let mut remaining = freelist;
+        while remaining > 0 {
+            if should_yield() {
+                tracing::info!(
+                    remaining_free_bytes = remaining * page_size,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "docs store: incremental vacuum yielded to outbox write"
+                );
+                return Ok(reclaimed_any);
+            }
+            conn.execute_batch(&format!(
+                "PRAGMA incremental_vacuum({INCREMENTAL_VACUUM_PAGES})"
+            ))?;
+            reclaimed_any = true;
+            let next = pragma("freelist_count")?;
+            if next >= remaining {
+                break;
+            }
+            remaining = next;
+        }
+        let after = pragma("page_count")? * page_size;
+        tracing::info!(
+            bytes_before = page_count * page_size,
+            bytes_after = after,
+            free_bytes = (freelist - remaining) * page_size,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "docs store: reclaimed free pages with incremental_vacuum"
+        );
+        return Ok(reclaimed_any);
+    }
+    if should_yield() {
+        return Ok(false);
+    }
+    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     conn.execute_batch("VACUUM")?;
     let after = pragma("page_count")? * page_size;
     tracing::info!(
@@ -1880,7 +2053,7 @@ fn reclaim_free_pages(conn: &Connection) -> rusqlite::Result<bool> {
         bytes_after = after,
         free_bytes = freelist * page_size,
         elapsed_ms = started.elapsed().as_millis() as u64,
-        "docs store: reclaimed free pages with VACUUM"
+        "docs store: reclaimed free pages with VACUUM and enabled incremental auto_vacuum"
     );
     Ok(true)
 }
@@ -3197,6 +3370,106 @@ mod maintenance_tests {
                 ("after-1".to_string(), b"a1".to_vec()),
                 ("after-2".to_string(), b"a2".to_vec()),
             ]
+        );
+    }
+
+    #[test]
+    fn reclaim_free_space_yields_to_concurrent_outbox_writes_for_incremental_and_legacy_stores() {
+        for legacy in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            fragmented_store(dir.path());
+            if legacy {
+                let raw = Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+                raw.pragma_update(None, "auto_vacuum", "NONE").unwrap();
+                raw.execute_batch("VACUUM").unwrap();
+                drop(raw);
+                let store = DocsStore::open(dir.path()).unwrap();
+                for i in 0..48 {
+                    store
+                        .save_snapshot(&format!("legacy-{i}"), &vec![9; MIB])
+                        .unwrap();
+                }
+                for i in 0..40 {
+                    store.delete_snapshot(&format!("legacy-{i}")).unwrap();
+                }
+                assert_eq!(pragma(&store.conn(), "auto_vacuum"), 0);
+            }
+
+            let store = std::sync::Arc::new(DocsStore::open(dir.path()).unwrap());
+            let reclaim_store = store.clone();
+            let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let started_reclaim = started.clone();
+            let reclaim = std::thread::spawn(move || {
+                started_reclaim.wait();
+                reclaim_store.reclaim_free_space();
+            });
+
+            started.wait();
+            let write_started = Instant::now();
+            for i in 0..20 {
+                let batch = vec![(format!("b-{legacy}-{i}"), vec![1u8; 256])];
+                store
+                    .enqueue_chat_updates("active-chat", &batch)
+                    .expect("outbox write must not fail with database is locked during reclaim");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let elapsed = write_started.elapsed();
+            reclaim.join().unwrap();
+
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "legacy={legacy}: outbox writes waited too long during reclaim ({elapsed:?})"
+            );
+            assert_eq!(store.pending_chat_updates("active-chat").unwrap().len(), 20);
+
+            store.reclaim_free_space();
+            assert_eq!(pragma(&store.conn(), "freelist_count"), 0);
+            assert_eq!(pragma(&store.conn(), "auto_vacuum"), 2);
+        }
+    }
+
+    #[test]
+    fn queued_snapshot_saves_yield_to_waiting_outbox_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(DocsStore::open(dir.path()).unwrap());
+        let payload = vec![5u8; 8 * MIB];
+        store.save_snapshot("snap-0", &payload).unwrap();
+
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut savers = Vec::new();
+        for worker in 0..2 {
+            let s = store.clone();
+            let p = payload.clone();
+            let d = done.clone();
+            savers.push(std::thread::spawn(move || {
+                for n in 0..4 {
+                    if d.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    s.save_snapshot(&format!("snap-{worker}-{n}"), &p).unwrap();
+                }
+            }));
+        }
+
+        let started = Instant::now();
+        for i in 0..10 {
+            let batch = vec![(format!("queued-{i}"), b"msg".to_vec())];
+            store
+                .enqueue_chat_updates("chat-snap-contention", &batch)
+                .expect("outbox write must succeed under concurrent snapshot saves");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        done.store(true, std::sync::atomic::Ordering::Release);
+        for saver in savers {
+            saver.join().unwrap();
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(
+            store
+                .pending_chat_updates("chat-snap-contention")
+                .unwrap()
+                .len(),
+            10
         );
     }
 }

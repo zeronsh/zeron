@@ -20,6 +20,9 @@ const OFFLINE_PARK_RECHECK: Duration = Duration::from_secs(30);
 const PROBE_QUIET_DEFAULT: Duration = Duration::from_secs(900);
 const CHECKPOINT_FETCH_DEADLINE: Duration = Duration::from_secs(300);
 const QUOTA_RETRY: Duration = Duration::from_secs(5);
+const HTTP_THROTTLE_BASE: Duration = Duration::from_secs(5);
+const HTTP_THROTTLE_MIN: Duration = Duration::from_secs(1);
+const HTTP_THROTTLE_CAP: Duration = Duration::from_secs(60);
 pub const MAX_PUSH_BYTES: usize = 1024 * 1024 - 4096;
 
 #[derive(Clone, Copy, Debug)]
@@ -174,6 +177,20 @@ impl BinConnector for WsBinConnector {
             tracing::debug!("chat2 dial: connecting");
             let ws = crate::dial::connect_ws(&url).await.map_err(|e| {
                 crate::budget::shared().observe_error(&e);
+                if let tokio_tungstenite::tungstenite::Error::Http(resp) = &e {
+                    let code = resp.status().as_u16();
+                    if code == 429 || code == 503 {
+                        let retry_after = resp
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(crate::types::parse_retry_after);
+                        return SyncError::Throttled {
+                            message: format!("ws http {code}"),
+                            retry_after,
+                        };
+                    }
+                }
                 SyncError::WebSocket(e.to_string())
             })?;
             drop(dial_permit);
@@ -481,6 +498,12 @@ pub struct ChatClient {
 }
 
 #[derive(Default)]
+struct HttpBackoff {
+    until: Option<tokio::time::Instant>,
+    streak: u32,
+}
+
+#[derive(Default)]
 struct Flags {
     connected: std::sync::atomic::AtomicBool,
     rejoins: std::sync::atomic::AtomicU64,
@@ -490,9 +513,38 @@ struct Flags {
     dial_seq: std::sync::atomic::AtomicU64,
     failed_dials: std::sync::atomic::AtomicU64,
     failing_since: Mutex<Option<tokio::time::Instant>>,
+    http_backoff: Mutex<HttpBackoff>,
     room_answer: std::sync::atomic::AtomicU8,
     socketless: std::sync::atomic::AtomicBool,
     room_relay_dirty: std::sync::atomic::AtomicBool,
+}
+
+fn note_http_throttle(flags: &Flags, retry_after: Option<Duration>) -> Duration {
+    let mut state = lock(&flags.http_backoff);
+    let base = retry_after
+        .map(|d| d.clamp(HTTP_THROTTLE_MIN, HTTP_THROTTLE_CAP))
+        .unwrap_or(HTTP_THROTTLE_BASE);
+    let factor = 1u32.checked_shl(state.streak.min(4)).unwrap_or(u32::MAX);
+    let wait = base
+        .checked_mul(factor)
+        .unwrap_or(HTTP_THROTTLE_CAP)
+        .min(HTTP_THROTTLE_CAP);
+    state.streak = state.streak.saturating_add(1);
+    state.until = Some(tokio::time::Instant::now() + wait);
+    wait
+}
+
+fn clear_http_throttle(flags: &Flags) {
+    let mut state = lock(&flags.http_backoff);
+    state.streak = 0;
+    state.until = None;
+}
+
+fn http_throttle_remaining(flags: &Flags) -> Duration {
+    lock(&flags.http_backoff)
+        .until
+        .map(|until| until.saturating_duration_since(tokio::time::Instant::now()))
+        .unwrap_or(Duration::ZERO)
 }
 
 const FALLBACK_AFTER_FAILED_DIALS: u64 = 3;
@@ -1138,7 +1190,17 @@ impl Actor {
                         let _ = ready.send(Err(err));
                         return;
                     }
-                    tracing::warn!(error = %err, attempt, "chat2 dial failed; backing off");
+                    if let SyncError::Throttled { retry_after, .. } = &err {
+                        let wait = note_http_throttle(&self.flags, *retry_after);
+                        tracing::warn!(
+                            error = %err,
+                            wait_ms = wait.as_millis() as u64,
+                            attempt,
+                            "chat2 dial throttled; backing off"
+                        );
+                    } else {
+                        tracing::warn!(error = %err, attempt, "chat2 dial failed; backing off");
+                    }
                     self.flags.failed_dials.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.spawn_offline_sync();
                     match self.wait_backoff(&mut wake, &mut online, backoff).await {
@@ -1222,6 +1284,7 @@ impl Actor {
     ) -> Waited {
         while wake.try_recv().is_ok() {}
         while online.try_recv().is_ok() {}
+        let wait = wait.max(http_throttle_remaining(&self.flags));
         let offline = crate::wake::path_is_offline();
         let wait = if offline {
             wait.max(OFFLINE_PARK_RECHECK)
@@ -1303,6 +1366,7 @@ impl Actor {
         }
         self.flags.failed_dials.store(0, Relaxed);
         self.flags.socketless.store(false, Relaxed);
+        clear_http_throttle(&self.flags);
         {
             let mut shared = lock(&self.shared);
             if shared.room_frontier != state_frame.payload {
@@ -1793,6 +1857,9 @@ impl Actor {
         let Some(transport) = self.transport.clone() else {
             return;
         };
+        if http_throttle_remaining(&self.flags) > Duration::ZERO {
+            return;
+        }
         if self.sync_busy.swap(true, Relaxed) {
             return;
         }
@@ -1840,6 +1907,7 @@ impl Actor {
                 }
                 match transport.push(push.batch_id, push.bytes).await {
                     Ok(ack) => {
+                        clear_http_throttle(&flags);
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ack) {
                             if let (Some(b), Some(seq)) = (v["batchId"].as_str(), v["seq"].as_u64())
                             {
@@ -1856,6 +1924,19 @@ impl Actor {
                                 let _ = events.send(ChatEvent::Applied);
                             }
                         }
+                    }
+                    Err(SyncError::Throttled {
+                        message,
+                        retry_after,
+                    }) => {
+                        let wait = note_http_throttle(&flags, retry_after);
+                        tracing::warn!(
+                            error = %message,
+                            wait_ms = wait.as_millis() as u64,
+                            "chat2: http push throttled; backing off"
+                        );
+                        busy.store(false, Relaxed);
+                        return;
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "chat2: http push failed; will retry");
@@ -1881,10 +1962,26 @@ impl Actor {
             };
             let body = match pull.await {
                 Ok(body) => {
+                    clear_http_throttle(&flags);
                     if dials_failing && !flags.connected.load(Relaxed) {
                         flags.socketless.store(true, Relaxed);
                     }
                     body
+                }
+                Err(SyncError::Throttled {
+                    message,
+                    retry_after,
+                }) => {
+                    let wait = note_http_throttle(&flags, retry_after);
+                    tracing::warn!(
+                        error = %message,
+                        wait_ms = wait.as_millis() as u64,
+                        "chat2: http pull throttled; backing off"
+                    );
+                    let mut sh = lock(&shared);
+                    sh.http_replay_epoch = sh.http_replay_epoch.wrapping_add(1);
+                    busy.store(false, Relaxed);
+                    return;
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "chat2: http pull failed; will retry");
