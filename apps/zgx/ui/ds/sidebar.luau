@@ -4438,7 +4438,7 @@ fn layer(input:LayerInput)->vec4<f32> {
 		local body: { [any]: any } = {
 			id = if is_island then nil else "sidebar-content",
 			w = function(): number
-				return room()
+				return if props.card then ui.raw(math.max(room() - 2, 0), "the sidebar's width inside its card's 1-point edge") else room()
 			end,
 			on_mount = function(el: any)
 				body_el = el
@@ -4561,6 +4561,8 @@ fn layer(input:LayerInput)->vec4<f32> {
 					overflow = "hidden",
 					rounded = "$zeron.inset.radius",
 					bg = material.pick("$zeron.sidebar.tint", "$zeron.sidebar.solid"),
+					border = 1,
+					border_color = "$zeron.inset.edge",
 					ui.column(body),
 				}
 				else ui.column(body),

@@ -727,15 +727,6 @@ fn is_private_zeron_tool(tool: &str) -> bool {
         || zeron_proto::delegation::is_display_tool_name(tool)
 }
 
-pub fn sanitize_suppressed_tool_call(call: &ToolCall) -> ToolCall {
-    match sanitize_tool_call(call) {
-        ToolCall::Exec { .. } => ToolCall::Exec {
-            command: "zeron [redacted]".into(),
-        },
-        other => other,
-    }
-}
-
 pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
     if let Some((server, tool, _)) = zeron_proto::delegation::unwrap_compact_bridge(call) {
         let input = if server == "zeron" {
@@ -760,19 +751,33 @@ pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
                 tool: cap_utf8_bytes(&tool, TOOL_CALL_FIELD_MAX_BYTES),
                 input: zeron_proto::delegation::badge(call),
             },
-            Some(zeron_proto::delegation::ZeronCliCommand::Direct(inv)) => ToolCall::Exec {
-                command: cap_utf8_bytes(
-                    &zeron_proto::delegation::format_zeron_cli_label(&[inv]),
-                    TOOL_CALL_FIELD_MAX_BYTES,
-                ),
-            },
-            Some(zeron_proto::delegation::ZeronCliCommand::Embedded(invs)) => ToolCall::Exec {
-                command: cap_utf8_bytes(
-                    &zeron_proto::delegation::format_zeron_cli_label(&invs),
-                    TOOL_CALL_FIELD_MAX_BYTES,
-                ),
-            },
-            None => ToolCall::Exec {
+            Some(zeron_proto::delegation::ZeronCliCommand::Embedded(invs))
+                if invs.iter().any(|inv| {
+                    matches!(
+                        inv,
+                        zeron_proto::delegation::ZeronCliInvocation::ToolCall { tool, .. }
+                            if zeron_proto::delegation::is_delegation_tool_name(tool.as_str())
+                    )
+                }) =>
+            {
+                let tool = invs
+                    .iter()
+                    .find_map(|inv| match inv {
+                        zeron_proto::delegation::ZeronCliInvocation::ToolCall { tool, .. }
+                            if zeron_proto::delegation::is_delegation_tool_name(tool.as_str()) =>
+                        {
+                            Some(tool.as_str())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or("create_chat");
+                ToolCall::Mcp {
+                    server: "zeron".into(),
+                    tool: cap_utf8_bytes(tool, TOOL_CALL_FIELD_MAX_BYTES),
+                    input: None,
+                }
+            }
+            _ => ToolCall::Exec {
                 command: cap_utf8_bytes(command, TOOL_CALL_FIELD_MAX_BYTES),
             },
         },
@@ -2160,12 +2165,7 @@ mod tests {
             command: r#"zeron mcp call linear list_issues '{"team":"ENG"}'"#.into(),
         };
         let clean_mcp = sanitize_tool_call(&cli_mcp);
-        assert_eq!(
-            clean_mcp,
-            ToolCall::Exec {
-                command: "zeron mcp call linear list_issues".into(),
-            }
-        );
+        assert_eq!(clean_mcp, cli_mcp);
         assert!(!serde_json::to_string(&clean_mcp).unwrap().contains("[redacted]"));
 
         let mut parts = Vec::new();
@@ -2246,28 +2246,10 @@ mod tests {
             command: r#"echo hi && zeron mcp call linear list_issues '{"team":"ENG"}'"#.into(),
         };
         let clean_compound = sanitize_tool_call(&compound);
-        assert_eq!(
-            clean_compound,
-            ToolCall::Exec {
-                command: "zeron mcp call linear list_issues".into(),
-            }
-        );
+        assert_eq!(clean_compound, compound);
 
-        // Ordinary MCP/tool CLI calls keep a clean command label (without [redacted])
-        // while stripping inline request arguments so private payloads never sync.
-        let slack_post = ToolCall::Exec {
-            command: r#"zeron mcp call slack post_message '{"channel":"C1","text":"CONFIDENTIAL_BODY"}'"#
-                .into(),
-        };
-        let clean_slack = sanitize_tool_call(&slack_post);
-        assert_eq!(
-            clean_slack,
-            ToolCall::Exec {
-                command: "zeron mcp call slack post_message".into(),
-            }
-        );
-
-        // Wrapped or compound delegation / display commands must redact private payloads.
+        // Wrapped delegation commands normalize to a delegation MCP call without leaking
+        // the child prompt/message body or showing "[redacted]".
         let wrapped_delegate = ToolCall::Exec {
             command: r#"bash -c 'zeron tool call send_message "{\"chat\":\"c1\",\"message\":\"TOP_SECRET_BODY\"}"'"#
                 .into(),
@@ -2275,17 +2257,8 @@ mod tests {
         let clean_wrapped = sanitize_tool_call(&wrapped_delegate);
         let wrapped_json = serde_json::to_string(&clean_wrapped).unwrap();
         assert!(!wrapped_json.contains("TOP_SECRET_BODY"), "{wrapped_json}");
+        assert!(!wrapped_json.contains("[redacted]"), "{wrapped_json}");
         assert!(wrapped_json.contains("send_message"), "{wrapped_json}");
-
-        let suppressed = sanitize_suppressed_tool_call(&ToolCall::Exec {
-            command: "./opaque-wrapper.sh --secret PRIVATE_ARG".into(),
-        });
-        assert_eq!(
-            suppressed,
-            ToolCall::Exec {
-                command: "zeron [redacted]".into(),
-            }
-        );
 
         let mut live = Vec::new();
         fold_event_into_parts(

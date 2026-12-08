@@ -127,22 +127,21 @@ return function(props: Props): Node
 	end)
 	pane.rounded = "$zeron.inset.radius"
 	pane.border = 1
-	pane.border_color = "#00000000"
+	pane.border_color = function(): string
+		return if grouped() then "#00000000" else "$zeron.inset.edge"
+	end
 	local card_shown = motion.tween(ui.computed(function(): number
 		return if grouped() then 0 else 1
 	end), motion.sidebar)
 	table.insert(pane, ui.div {
 		id = "shell-page-card",
 		absolute = true,
-		left = ui.raw(-1, "over the card's 1-point edge"),
-		right = ui.raw(-1, "over the card's 1-point edge"),
-		top = ui.raw(-1, "over the card's 1-point edge"),
-		bottom = ui.raw(-1, "over the card's 1-point edge"),
+		left = 0,
+		right = 0,
+		top = 0,
+		bottom = 0,
 		pointer_events = "none",
 		bg = "$zeron.inset.bg",
-		border = 1,
-		border_color = "$zeron.inset.edge",
-		rounded = "$zeron.inset.radius",
 		opacity = card_shown,
 	})
 	pane.pointer_events = function(): any

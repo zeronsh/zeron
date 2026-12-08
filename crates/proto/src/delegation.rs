@@ -1298,26 +1298,6 @@ pub fn contains_zeron_cli_invocation(command: &str) -> bool {
     parse_zeron_cli_command(command).is_some()
 }
 
-pub fn format_zeron_cli_label(invocations: &[ZeronCliInvocation]) -> String {
-    let labels: Vec<String> = invocations
-        .iter()
-        .filter_map(|inv| match inv {
-            ZeronCliInvocation::ToolCall { tool, .. } => Some(format!("zeron tool call {tool}")),
-            ZeronCliInvocation::ToolOther { subcommand } => Some(format!("zeron tool {subcommand}")),
-            ZeronCliInvocation::McpCall { server, tool } => {
-                Some(format!("zeron mcp call {server} {tool}"))
-            }
-            ZeronCliInvocation::McpOther { subcommand } => Some(format!("zeron mcp {subcommand}")),
-            ZeronCliInvocation::Ambiguous => None,
-        })
-        .collect();
-    if labels.is_empty() {
-        "zeron [redacted]".to_owned()
-    } else {
-        labels.join("; ")
-    }
-}
-
 pub fn redact_zeron_cli_command(invocations: &[ZeronCliInvocation]) -> String {
     let labels: Vec<String> = invocations
         .iter()
@@ -1382,7 +1362,6 @@ pub fn is_delegating_command(call: &crate::ToolCall) -> bool {
         }
         Some(ZeronCliCommand::Embedded(invs)) => invs.iter().any(|inv| match inv {
             ZeronCliInvocation::ToolCall { tool, .. } => is_delegation_tool_name(tool.as_str()),
-            ZeronCliInvocation::Ambiguous => true,
             _ => false,
         }),
         _ => false,

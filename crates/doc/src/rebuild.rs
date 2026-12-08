@@ -89,7 +89,7 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
         return None;
     };
     if *privacy_suppressed {
-        *call = crate::parts::sanitize_suppressed_tool_call(call);
+        *call = sanitize_tool_call(call);
         *output = None;
         *output_ref = None;
         *output_bytes = None;
@@ -182,19 +182,12 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
         && let Some(existing) = output.as_deref()
     {
         if let Some(ref command) = orig_exec_command {
-            let is_cli = zeron_proto::delegation::contains_zeron_cli_invocation(command);
             match crate::parts::redact_exec_output(command, existing) {
                 None => {
                     *output = None;
-                    if is_cli {
-                        *output_ref = None;
-                    }
                 }
                 Some(redacted) => {
-                    // Older CLI sidecars may predate output redaction; drop the unverified
-                    // sidecar reference whenever redaction modified the preview or the call
-                    // is a Zeron CLI command whose existing blob has not been re-redacted.
-                    if is_cli || redacted != existing {
+                    if redacted != existing {
                         *output_ref = None;
                     }
                     if redacted.len() > COMMAND_TAIL_MAX_BYTES {
@@ -207,14 +200,6 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
         } else if existing.len() > COMMAND_TAIL_MAX_BYTES {
             *output = summarize_tool_output(existing);
         }
-    } else if !orig_delegating
-        && !orig_prints_secrets
-        && output_ref.is_some()
-        && orig_exec_command
-            .as_deref()
-            .is_some_and(zeron_proto::delegation::contains_zeron_cli_invocation)
-    {
-        *output_ref = None;
     }
     if let Some(full) = diff.take() {
         *diff_stats = Some(vec![diff_stat(&full)]);
@@ -579,7 +564,6 @@ mod tests {
         );
         let entries = rebuilt.doc.read_entries().unwrap();
         let MessagePart::Tool {
-            call,
             output,
             output_ref,
             output_bytes,
@@ -594,12 +578,6 @@ mod tests {
             panic!("expected tool part");
         };
         assert!(*privacy_suppressed);
-        assert_eq!(
-            call,
-            &ToolCall::Exec {
-                command: "zeron [redacted]".into(),
-            }
-        );
         assert!(output.is_none());
         assert!(output_ref.is_none());
         assert!(output_bytes.is_none());

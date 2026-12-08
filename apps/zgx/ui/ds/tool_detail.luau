@@ -709,6 +709,13 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 		if not b or b.state ~= "failed" then
 			return nil
 		end
+		local t = tool()
+		if t.output_ref then
+			local fb = BLOBS:get()[t.output_ref]
+			if fb and (fb.state == "ready" or fb.state == "loading") then
+				return nil
+			end
+		end
 		return locale.s(WHY[b.error or ""] or "ds.tool_detail.whole_failed")
 	end
 	local function retry_whole()
@@ -1193,8 +1200,13 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool, embedded: boolea
 			request_blob(r)
 		end
 		local wk = whole_key(t)
-		if wk and WHOLE_OUTPUTS:peek()[wk] == nil and type(t.chat) == "string" and t.chat ~= "" and type(t.id) == "string" and t.id ~= "" then
-			request_whole(t.chat, t.id, t.execution_key)
+		if wk then
+			local wb = WHOLE_OUTPUTS:get()[wk]
+			if wb == nil and type(t.chat) == "string" and t.chat ~= "" and type(t.id) == "string" and t.id ~= "" then
+				request_whole(t.chat, t.id, t.execution_key)
+			elseif r and wb and wb.state == "failed" and (wb.error == "unavailable" or wb.error == "update") and BLOBS:peek()[r] == nil then
+				request_blob(r)
+			end
 		end
 	end)
 	local function ref_affordance(r: string?, what: string, bytes: number?): (string?, string?)
