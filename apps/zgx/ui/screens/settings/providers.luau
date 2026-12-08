@@ -468,7 +468,7 @@ local function card(row: State<agents.Agent>): Node
 		on_switch = function(acc)
 			if acc.id then
 				agents.switch(id, acc.id):after(function() end, function(err: any)
-					local message = if type(err) == "table" then err.message else nil
+					local message = if type(err) == "table" or type(err) == "userdata" then err.message else nil
 					toast.show {
 						title = ui.t("settings.providers.couldnt_switch"):get(),
 						body = if message == "offline"
@@ -733,7 +733,7 @@ local function settings_dialog(): Node
 				env_error:set("")
 				local _ = saved
 			end, function(err: any)
-				env_error:set(if type(err) == "table" and err.message ~= "offline" then err.message else ui.t("settings.engine.couldnt_save"):get())
+				env_error:set(if (type(err) == "table" or type(err) == "userdata") and type(err.message) == "string" and err.message ~= "" and err.message ~= "offline" then err.message else ui.t("settings.engine.couldnt_save"):get())
 			end)
 		end)
 	end)

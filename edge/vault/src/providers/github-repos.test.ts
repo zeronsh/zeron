@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { filterRepos, nextPage, toRepoView } from "./github-repos";
+import { filterRepos, isExactRepoQuery, nextPage, resolveGithubRepoName, toRepoView } from "./github-repos";
 
 describe("github repo listing helpers", () => {
   it("follows rel=next only on api.github.com", () => {
@@ -61,5 +61,45 @@ describe("github repo listing helpers", () => {
     ]);
     expect(filterRepos(repos, "  ZER ").map((r) => r.fullName)).toEqual(["zeron-org/desktop", "octo/Zeron"]);
     expect(filterRepos(repos, "nothing")).toEqual([]);
+  });
+
+  it("validates exact owner/name repository queries", () => {
+    expect(isExactRepoQuery("zeronsh/zgui")).toBe("zeronsh/zgui");
+    expect(isExactRepoQuery("  octo.org/my-repo_1  ")).toBe("octo.org/my-repo_1");
+    expect(isExactRepoQuery("zgui")).toBeUndefined();
+    expect(isExactRepoQuery("a/b/c")).toBeUndefined();
+    expect(isExactRepoQuery("../secret")).toBeUndefined();
+    expect(isExactRepoQuery("octo/..")).toBeUndefined();
+    expect(isExactRepoQuery("octo/repo?x=1")).toBeUndefined();
+  });
+
+  it("follows api.github.com redirects when resolving renamed repos and refuses other hosts", async () => {
+    const seen: string[] = [];
+    const okFetch = async (url: string) => {
+      seen.push(url);
+      if (url === "https://api.github.com/repos/zeronsh/zgui") {
+        return new Response(null, { status: 301, headers: { location: "https://api.github.com/repositories/1389703491" } });
+      }
+      if (url === "https://api.github.com/repositories/1389703491") {
+        return new Response(JSON.stringify({ full_name: "zeronsh/zgx" }), { status: 200 });
+      }
+      return new Response(null, { status: 404 });
+    };
+    expect(await resolveGithubRepoName("tok", "zeronsh/zgui", okFetch)).toEqual({ kind: "ok", fullName: "zeronsh/zgx" });
+    expect(seen).toEqual([
+      "https://api.github.com/repos/zeronsh/zgui",
+      "https://api.github.com/repositories/1389703491"
+    ]);
+
+    const evilSeen: string[] = [];
+    const evilFetch = async (url: string) => {
+      evilSeen.push(url);
+      return new Response(null, { status: 301, headers: { location: "https://evil.example.com/steal" } });
+    };
+    expect(await resolveGithubRepoName("tok", "zeronsh/zgui", evilFetch)).toEqual({
+      kind: "failed",
+      reason: "unexpected redirect host"
+    });
+    expect(evilSeen).toEqual(["https://api.github.com/repos/zeronsh/zgui"]);
   });
 });

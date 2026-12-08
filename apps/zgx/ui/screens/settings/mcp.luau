@@ -47,7 +47,7 @@ local function message_of(err: any): string?
 	if type(err) == "string" and err ~= "" then
 		return err
 	end
-	if type(err) == "table" and type(err.message) == "string" and err.message ~= "" then
+	if (type(err) == "table" or type(err) == "userdata") and type(err.message) == "string" and err.message ~= "" then
 		return err.message
 	end
 	return nil

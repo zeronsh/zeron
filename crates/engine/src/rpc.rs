@@ -1312,17 +1312,38 @@ impl EngineRpc {
             RpcError::Failed("This project has no GitHub repository for Cloud to clone.".into())
         })?;
         let cloud_client = self.cloud();
-        let repo = cloud_client
+        let listed = cloud_client
             .github_repos(Some(&full_name))
             .await
-            .map_err(failed)?
-            .into_iter()
+            .map_err(failed)?;
+        let repo = listed
+            .iter()
             .find(|repo| repo.full_name.eq_ignore_ascii_case(&full_name))
+            .or_else(|| {
+                listed.iter().find(|repo| {
+                    repo.renamed_from
+                        .as_deref()
+                        .is_some_and(|old| old.eq_ignore_ascii_case(&full_name))
+                })
+            })
+            .cloned()
             .ok_or_else(|| {
                 RpcError::Failed(format!(
                     "Cloud can't reach {full_name} — install the Zeron GitHub App on it in Settings → Cloud."
                 ))
             })?;
+        if !repo.full_name.eq_ignore_ascii_case(&full_name)
+            && let Err(err) = self
+                .workspace
+                .repoint_cloud_spaces_repo(&full_name, &repo.full_name)
+        {
+            tracing::warn!(
+                old = %full_name,
+                new = %repo.full_name,
+                error = %err,
+                "cloud: updating renamed cloud project repository failed"
+            );
+        }
         let session = cloud_client
             .create_session(chat_id, space_id, &repo, branch, reach)
             .await

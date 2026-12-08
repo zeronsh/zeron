@@ -56,7 +56,7 @@ function M.choose()
 				host.invoke("wallpaper.forget", { path = was.path })
 			end
 		end, function(err: any)
-			local word = if type(err) == "table" then err.message else nil
+			local word = if type(err) == "table" or type(err) == "userdata" then err.message else nil
 			M.problem:set(if word == "invalid" then "settings.appearance.wallpaper.unsupported" else "settings.appearance.wallpaper.couldnt_keep")
 		end)
 	end)

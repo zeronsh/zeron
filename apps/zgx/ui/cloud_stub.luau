@@ -19,12 +19,26 @@ local old_host = ui.state("cloud_stub_old_host", false)
 local approves_as = ui.state("cloud_stub_approves_as", "home-example")
 local fail = ui.state("cloud_stub_fail", false)
 
+local function ui_error(message: string): any
+	local u = newproxy(true)
+	local mt = getmetatable(u)
+	mt.__index = function(_self: any, k: string)
+		if k == "message" then
+			return message
+		end
+		return nil
+	end
+	mt.__tostring = function()
+		return message
+	end
+	return u
+end
 local function settled(value: any, word: string?): any
 	local p = { done = true }
 	function p.after(_self: any, ok: ((any) -> ())?, bad: ((any) -> ())?)
 		if word then
 			if bad then
-				bad({ message = word })
+				bad(ui_error(word))
 			end
 		elseif ok then
 			ok(value)
