@@ -3,8 +3,18 @@ name = "zeron"
 module = "github.com/zeronsh/zeron"
 
 [dependencies]
-rivet = { git = "https://github.com/zeronsh/rivet", version = "v0.4.0" }
-odinlibs = { git = "https://github.com/zeronsh/odinlibs", version = "v0.2.0" }
+rivet = { git = "https://github.com/zeronsh/rivet", version = "v0.4.1" }
+odinlibs = { git = "https://github.com/zeronsh/odinlibs", version = "v0.2.6" }
+# The relay as Rivet actors (relay/rivet) is on main, past v0.1.0.
+zsp = { git = "https://github.com/zeronsh/zeron-state-protocol", branch = "main" }
+
+[overrides]
+# rivet v0.4.1 pins odinlibs v0.2.5, and zsp v0.2.3: one odinlibs for all, so one nbio and one event loop to a thread, the latest.
+"github.com/zeronsh/odinlibs" = { version = "v0.2.6" }
+
+[build]
+# As zsp builds itself: a dependency's flags are not passed for it.
+flags = ["-define:ODIN_NBIO_QUEUE_SIZE=256"]
 
 [collections]
 actors = "actors"
