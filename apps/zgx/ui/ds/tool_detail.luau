@@ -1,5 +1,6 @@
 local locale = require("@self/locale")
 local Icon = require("@self/icon")
+local Syntax = require("@self/syntax")
 local control = require("@self/control")
 
 local M = {}
@@ -35,14 +36,18 @@ M.KEEP_BYTES = 32 * 1024
 M.KEEP_LINES = 400
 local LINE_CHARS = 2000
 local TAB = 8
-local FADE_LINES = 1.5
 local OUT_LINE = 19
+local MAX_VISIBLE_LINES = 14
+local MAX_OUTPUT_HEIGHT = MAX_VISIBLE_LINES * OUT_LINE + 20
+local MAX_DIFF_HEIGHT = 340
+local FOOTER_HEIGHT = 26
+local HIGHLIGHT_MAX_BYTES = 16384
+local HIGHLIGHT_MAX_LINES = 200
 local LINE = 21
 local NUM, SIGN = 34, 16
 
 local BLOBS = ui.state("tool_blobs", {} :: { [string]: Blob })
 local WHOLE_OUTPUTS = ui.state("tool_whole_outputs", {} :: { [string]: Blob })
-local OUTPUT_OPEN = ui.state("tool_output_open", {} :: { [string]: boolean })
 local asked = 0
 
 M.fetch = function(blob_ref: string): any
@@ -330,15 +335,95 @@ local function whole_key(t: Tool): string?
 	return nil
 end
 
-local function open_key_of(t: Tool): string
-	local list_key = (t :: any)._list_key
-	local base = if type(list_key) == "string" and list_key ~= ""
-		then list_key
-		elseif type(t.id) == "string" and t.id ~= "" then t.id
-		else nil
-	local chat = if type(t.chat) == "string" and t.chat ~= "" then t.chat else nil
-	local exec_key = if type(t.execution_key) == "string" and t.execution_key ~= "" then t.execution_key else nil
-	return `{tuple_part(chat)}|{tuple_part(base)}|{tuple_part(exec_key)}`
+local function detect_output_lang(t: Tool, lines: { string }): string?
+	local n = #lines
+	if n == 0 or n > HIGHLIGHT_MAX_LINES then
+		return nil
+	end
+	if t.kind == "read" and type(t.target) == "string" and t.target ~= "" then
+		local lang = Syntax.language(t.target)
+		if lang ~= "" and Syntax.highlighter(lang) ~= nil then
+			return lang
+		end
+	end
+	local first = (string.gsub(lines[1], "^%s+", ""))
+	local last = (string.gsub(lines[n], "%s+$", ""))
+	local first_ch = string.sub(first, 1, 1)
+	local last_ch = string.sub(last, -1)
+	if first_ch == "{" then
+		local looks_json = first == "{}"
+			or string.find(first, '"', 1, true) ~= nil
+			or (n >= 2 and string.match(lines[2], '^%s*"[^"]+"%s*:') ~= nil)
+		if looks_json and (last_ch == "}" or (n >= 2 and string.match(lines[2], '^%s*"[^"]+"%s*:') ~= nil)) then
+			return "json"
+		end
+	elseif first_ch == "[" then
+		local looks_json = first == "[]"
+			or string.find(first, '"', 1, true) ~= nil
+			or string.find(first, "{", 1, true) ~= nil
+			or (n >= 2 and (string.find(lines[2], '"', 1, true) ~= nil or string.find(lines[2], "{", 1, true) ~= nil))
+		if looks_json and (last_ch == "]" or (n >= 2 and string.match(lines[2], '^%s*[%{"%[]') ~= nil)) then
+			return "json"
+		end
+	end
+	if string.sub(first, 1, 11) == "diff --git " or (string.sub(first, 1, 4) == "--- " and n >= 2 and string.sub(lines[2], 1, 4) == "+++ ") then
+		return "diff"
+	end
+	if (string.sub(first, 1, 2) == "#!" and string.find(first, "sh", 3, true) ~= nil)
+		or string.match(first, "^export%s+[%a_][%w_]*=") ~= nil
+	then
+		return "shell"
+	end
+	return nil
+end
+
+local function highlighted_node(
+	text: string,
+	lang: string?,
+	opts: {
+		class: string?,
+		px: string?,
+		pr: string?,
+		color: string?,
+		line_height: any?,
+		shrink: number?,
+	}
+): Node
+	local base_color = opts.color or "$zeron.title"
+	if lang ~= nil and Syntax.highlighter(lang) ~= nil and #text > 0 and #text <= HIGHLIGHT_MAX_BYTES then
+		local props: { [any]: any } = {
+			class = opts.class,
+			px = opts.px,
+			pr = opts.pr,
+			shrink = opts.shrink,
+			font = "$font.mono",
+			text_size = "$font.size.sm",
+			line_height = opts.line_height,
+			color = base_color,
+			literal = true,
+		}
+		for i, line in Syntax.lines(text, lang) do
+			if i > 1 then
+				table.insert(props, ui.span { "\n", literal = true })
+			end
+			for _, run in line do
+				table.insert(props, ui.span { run.text, color = run.color, literal = true })
+			end
+		end
+		return ui.rich(props)
+	end
+	return ui.text {
+		text,
+		literal = true,
+		class = opts.class,
+		px = opts.px,
+		pr = opts.pr,
+		shrink = opts.shrink,
+		font = "$font.mono",
+		text_size = "$font.size.sm",
+		line_height = opts.line_height,
+		color = base_color,
+	}
 end
 
 local WHY = {
@@ -420,8 +505,8 @@ local CopyButton = ui.component(function(props: { text: () -> string, compact: b
 		label = function(): string
 			return if copied:get() then locale.s("ds.markdown.copied") else locale.s("common.copy")
 		end,
-		h = 22,
-		px = "$space.2",
+		h = 20,
+		px = "$zeron.space.tight",
 		gap = "$space.1",
 		shrink = 0,
 		items = "center",
@@ -525,19 +610,17 @@ local function call_header(now: () -> Tool, embedded: boolean): Node
 					min_w = 0,
 					fade_x = { 12, 24 },
 					fade_overflow = true,
-					ui.text {
-						function(): string
-							local c = now().call
-							return if type(c) == "string" then c else ""
-						end,
-						literal = true,
-						shrink = 0,
-						pr = "$space.2",
-						font = "$font.mono",
-						text_size = "$font.size.sm",
-						line_height = ui.raw(OUT_LINE, "comfortable mono leading"),
-						color = "$text.primary",
-					},
+					ui.presence(function(): string
+						local c = now().call
+						return if type(c) == "string" then c else ""
+					end, function(cmd: string): Node
+						return highlighted_node(cmd, if now().kind == "exec" then "shell" else nil, {
+							shrink = 0,
+							pr = "$space.2",
+							line_height = ui.raw(OUT_LINE, "comfortable mono leading"),
+							color = "$text.primary",
+						})
+					end),
 				}
 			end
 		),
@@ -564,7 +647,7 @@ local function affordance_button(affordance: () -> (string?, string?)): Node
 			local _, label = affordance()
 			return label or ""
 		end,
-		h = 22,
+		h = 20,
 		px = "$zeron.space.tight",
 		shrink = 0,
 		items = "center",
@@ -604,32 +687,9 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 		local k = whole()
 		return if k then WHOLE_OUTPUTS:get()[k] else nil
 	end
-	local function open_key(): string
-		return open_key_of(tool())
-	end
-	local function is_open(): boolean
-		if OUTPUT_OPEN:get()[open_key()] ~= true then
-			return false
-		end
-		local b = blob()
-		return whole() == nil or (b ~= nil and b.state == "ready")
-	end
-	local function long(): boolean
-		return #cleaned:get().lines > M.FOLD_LINES or whole() ~= nil
-	end
-	local function folded(): boolean
-		return long() and not is_open()
-	end
-	local function all_lines(): number
-		local t = tool()
-		if whole() and t.output_lines and not is_open() then
-			return t.output_lines
-		end
-		return #cleaned:get().lines
-	end
 	local function loading(): boolean
 		local b = blob()
-		return OUTPUT_OPEN:get()[open_key()] == true and b ~= nil and b.state == "loading"
+		return b ~= nil and b.state == "loading"
 	end
 	local function trouble(): string?
 		local b = blob()
@@ -638,117 +698,52 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 		end
 		return locale.s(WHY[b.error or ""] or "ds.tool_detail.whole_failed")
 	end
+	local function retry_whole()
+		local t = tool()
+		if whole_key(t) and type(t.chat) == "string" and t.chat ~= "" and type(t.id) == "string" and t.id ~= "" then
+			request_whole(t.chat, t.id, t.execution_key)
+		end
+	end
 	local function full_text(): string
 		return join_lines(cleaned:get().lines, nil)
 	end
-	local function text(): string
-		local c = cleaned:get()
-		if folded() then
-			return join_lines(c.lines, M.FOLD_LINES)
-		end
-		return join_lines(c.lines, nil)
-	end
 	local function code(): number?
-		local c = tool().exit_code or cleaned:get().exit_code
+		local t = tool()
+		local b = blob()
+		local c = t.exit_code
+			or (if b and b.state == "ready" and type(b.value) == "table" and type(b.value.exit_code) == "number" and b.value.exit_code ~= 0 then b.value.exit_code else nil)
+			or cleaned:get().exit_code
+			or (if type(t.output) == "string" then M.clean(t.output).exit_code else nil)
 		return if c and c ~= 0 then c else nil
 	end
 	local function more(): number
-		return if folded() then 0 else source().more
+		return source().more
 	end
 	local function has_affordance(): boolean
 		local r = affordance()
 		return r ~= nil
 	end
-	local function top_fold(): boolean
-		return whole() ~= nil and not is_open()
-	end
-	local function bottom_fold(): boolean
-		return long() and not top_fold()
-	end
-	local function toggle_fold()
-		if loading() then
-			return
-		end
-		local opening = not is_open()
-		OUTPUT_OPEN:set_key(open_key(), if opening then true else nil)
+	local function total_lines(): number
 		local t = tool()
-		if opening and whole_key(t) and type(t.chat) == "string" and t.chat ~= "" and type(t.id) == "string" and t.id ~= "" then
-			request_whole(t.chat, t.id, t.execution_key)
+		local b = blob()
+		if whole() and t.output_lines and (not b or b.state ~= "ready") then
+			return t.output_lines
 		end
+		return #cleaned:get().lines
 	end
 	local function has_footer(): boolean
-		return code() ~= nil or bottom_fold() or has_affordance() or #cleaned:get().lines >= 2
+		return code() ~= nil or loading() or trouble() ~= nil or has_affordance() or #cleaned:get().lines >= 2
 	end
 	local function show_line_count(): boolean
-		return code() == nil and not bottom_fold() and not has_affordance() and #cleaned:get().lines >= 2
+		return code() == nil and not loading() and trouble() == nil and not has_affordance() and #cleaned:get().lines >= 2
 	end
-	local function label(): string
-		if loading() then
-			return locale.s("ds.tool_detail.loading_all_lines", { n = tostring(all_lines()) })
-		end
-		return if is_open()
-			then locale.s("ds.activity.show_fewer_lines")
-			else locale.s("ds.activity.show_all_lines", { n = tostring(all_lines()) })
-	end
-	return ui.column {
-		w_full = true,
-		class = "tool-output",
-		ui.show(
-			top_fold,
-			function(): Node
-				return ui.column {
-					w_full = true,
-					ui.button {
-						label = label,
-						expanded = false,
-						class = "tool-output-fold",
-						w_full = true,
-						h = 28,
-						px = "$space.3",
-						gap = "$space.1",
-						items = "center",
-						bg = "#00000000",
-						color = "$text.tertiary",
-						hover = { bg = "$hover", color = "$text.primary" },
-						active = { bg = "$pressed", color = "$text.primary" },
-						focus = control.ring,
-						cursor = "pointer",
-						selectable = false,
-						on_click = toggle_fold,
-						Icon { name = "alt-arrow-up", size = 12 },
-						ui.text {
-							label,
-							text_size = "$font.size.xs",
-							weight = "$font.weight.medium",
-						},
-					},
-					ui.show(
-						function(): boolean
-							return trouble() ~= nil
-						end,
-						function(): Node
-							return ui.text {
-								function(): string
-									return trouble() or ""
-								end,
-								class = "tool-output-trouble",
-								px = "$space.3",
-								pb = "$space.1",
-								text_size = "$font.size.xs",
-								line_height = "$font.line.xs",
-								color = "$text.tertiary",
-							}
-						end
-					),
-				}
-			end
-		),
-		ui.column {
+	local lang = ui.computed(function(): string?
+		return detect_output_lang(tool(), cleaned:get().lines)
+	end)
+	local function body_column(): Node
+		return ui.column {
 			w_full = true,
-			pt = function(): string
-				return if top_fold() then "$zeron.space.hair" else "$zeron.space.snug"
-			end,
-			pb = "$zeron.space.snug",
+			py = "$zeron.space.snug",
 			gap = "$space.1",
 			ui.show(function(): boolean
 				return cleaned:get().earlier or source().earlier == true
@@ -762,33 +757,36 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 					return #cleaned:get().lines > 0
 				end,
 				function(): Node
-					return ui.column {
+					return ui.scroll_x {
 						w_full = true,
-						min_w = 0,
-						fade = function(): { number }
-							if top_fold() then
-								return { OUT_LINE * 1.15, 0 }
+						fade_x = { 16, 32 },
+						fade_overflow = true,
+						ui.presence(function(): string
+							local l = lang:get()
+							if l == nil then
+								return "plain"
 							end
-							if folded() and #cleaned:get().lines > M.FOLD_LINES then
-								return { 0, OUT_LINE * FADE_LINES }
+							return `hl:{l}:{full_text()}`
+						end, function(mode: string): Node
+							if mode == "plain" then
+								return ui.text {
+									full_text,
+									literal = true,
+									class = "tool-output-text",
+									px = "$space.3",
+									font = "$font.mono",
+									text_size = "$font.size.sm",
+									line_height = ui.raw(OUT_LINE, "comfortable mono leading"),
+									color = "$zeron.title",
+								}
 							end
-							return { 0, 0 }
-						end,
-						ui.scroll_x {
-							w_full = true,
-							fade_x = { 16, 32 },
-							fade_overflow = true,
-							ui.text {
-								text,
-								literal = true,
+							return highlighted_node(full_text(), lang:peek(), {
 								class = "tool-output-text",
 								px = "$space.3",
-								font = "$font.mono",
-								text_size = "$font.size.sm",
 								line_height = ui.raw(OUT_LINE, "comfortable mono leading"),
 								color = "$zeron.title",
-							},
-						},
+							})
+						end),
 					}
 				end
 			),
@@ -799,7 +797,26 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 					return locale.s("ds.tool_detail.more_lines", { n = more() })
 				end, "$text.tertiary")
 			end),
-		},
+		}
+	end
+	return ui.column {
+		w_full = true,
+		class = "tool-output",
+		ui.show(
+			function(): boolean
+				return #cleaned:get().lines > MAX_VISIBLE_LINES
+			end,
+			function(): Node
+				return ui.scroll {
+					w_full = true,
+					h = ui.raw(MAX_OUTPUT_HEIGHT, "bounded scrollable terminal output well"),
+					fade = { 14, 14 },
+					fade_overflow = true,
+					body_column(),
+				}
+			end,
+			body_column
+		),
 		ui.show(
 			has_footer,
 			function(): Node
@@ -808,9 +825,8 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 					divider(),
 					ui.row {
 						w_full = true,
-						min_h = 32,
+						h = FOOTER_HEIGHT,
 						px = "$zeron.space.tight",
-						py = "$space.1",
 						gap = "$space.1",
 						items = "center",
 						selectable = false,
@@ -822,7 +838,7 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 								return ui.row {
 									class = "tool-exit-code",
 									ml = "$zeron.space.tight",
-									h = 20,
+									h = 18,
 									px = ui.raw(7, "compact status pill"),
 									gap = ui.raw(5, "dot to label"),
 									items = "center",
@@ -851,15 +867,30 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 							end
 						),
 						ui.show(
-							bottom_fold,
+							loading,
+							function(): Node
+								return ui.text {
+									function(): string
+										return locale.s("ds.tool_detail.loading_all_lines", { n = tostring(total_lines()) })
+									end,
+									class = "tool-output-loading",
+									ml = "$zeron.space.tight",
+									text_size = "$font.size.xs",
+									tabular = true,
+									color = "$text.tertiary",
+								}
+							end
+						),
+						ui.show(
+							function(): boolean
+								return trouble() ~= nil
+							end,
 							function(): Node
 								return ui.button {
-									label = label,
-									expanded = is_open,
-									class = "tool-output-fold",
-									h = 22,
+									label = locale.t("common.retry"),
+									class = "tool-output-retry",
+									h = 20,
 									px = "$zeron.space.tight",
-									gap = "$space.1",
 									shrink = 0,
 									items = "center",
 									rounded = "$radius.sm",
@@ -870,15 +901,9 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 									focus = control.ring,
 									cursor = "pointer",
 									selectable = false,
-									on_click = toggle_fold,
-									Icon {
-										name = function()
-											return if is_open() then "alt-arrow-up" else "alt-arrow-down"
-										end,
-										size = 12,
-									},
+									on_click = retry_whole,
 									ui.text {
-										label,
+										locale.t("common.retry"),
 										text_size = "$font.size.xs",
 										weight = "$font.weight.medium",
 									},
@@ -914,7 +939,7 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 					},
 					ui.show(
 						function(): boolean
-							return not top_fold() and trouble() ~= nil
+							return trouble() ~= nil
 						end,
 						function(): Node
 							return ui.text {
@@ -1046,12 +1071,25 @@ local function diff_view(d: Diff, hide_header: boolean): Node
 				divider(),
 			}
 			else nil,
-		ui.scroll_x {
-			w_full = true,
-			fade_x = { 16, 32 },
-			fade_overflow = true,
-			ui.column { w_full = true, py = "$space.2", table.unpack(rows) },
-		},
+		if #rows > 16
+			then ui.scroll {
+				w_full = true,
+				h = ui.raw(MAX_DIFF_HEIGHT, "bounded scrollable diff well"),
+				fade = { 14, 14 },
+				fade_overflow = true,
+				ui.scroll_x {
+					w_full = true,
+					fade_x = { 16, 32 },
+					fade_overflow = true,
+					ui.column { w_full = true, py = "$space.2", table.unpack(rows) },
+				},
+			}
+			else ui.scroll_x {
+				w_full = true,
+				fade_x = { 16, 32 },
+				fade_overflow = true,
+				ui.column { w_full = true, py = "$space.2", table.unpack(rows) },
+			},
 		more_line(d.more),
 	}
 end
@@ -1093,9 +1131,8 @@ local function stats_view(stats: { Stat }, affordance: () -> (string?, string?))
 					divider(),
 					ui.row {
 						w_full = true,
-						min_h = 32,
+						h = FOOTER_HEIGHT,
 						px = "$zeron.space.tight",
-						py = "$space.1",
 						items = "center",
 						selectable = false,
 						affordance_button(affordance),
@@ -1111,6 +1148,7 @@ local function has_output(t: Tool): boolean
 end
 
 M.CopyButton = CopyButton
+M.highlighted_node = highlighted_node
 
 M.ToolDetail = ui.component(function(props: { tool: () -> Tool, embedded: boolean? }): Node
 	local embedded = props.embedded == true
@@ -1140,6 +1178,10 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool, embedded: boolea
 		local r = t.output_ref
 		if r and fetches_output(t) and BLOBS:peek()[r] == nil then
 			request_blob(r)
+		end
+		local wk = whole_key(t)
+		if wk and WHOLE_OUTPUTS:peek()[wk] == nil and type(t.chat) == "string" and t.chat ~= "" and type(t.id) == "string" and t.id ~= "" then
+			request_whole(t.chat, t.id, t.execution_key)
 		end
 	end)
 	local function affordance(): (string?, string?)
@@ -1208,9 +1250,8 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool, embedded: boolea
 					function(): Node
 						return ui.row {
 							w_full = true,
-							min_h = 32,
+							h = FOOTER_HEIGHT,
 							px = "$zeron.space.tight",
-							py = "$space.1",
 							items = "center",
 							selectable = false,
 							affordance_button(affordance),
@@ -1223,7 +1264,7 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool, embedded: boolea
 				return output_view(function(): Source
 					local t = now()
 					local k = whole_key(t)
-					local b = if k and OUTPUT_OPEN:get()[open_key_of(t)] then WHOLE_OUTPUTS:get()[k] else nil
+					local b = if k then WHOLE_OUTPUTS:get()[k] else nil
 					if b and b.state == "ready" and type(b.value) == "table" and type(b.value.text) == "string" then
 						return { text = b.value.text, more = 0, earlier = b.value.trimmed == true }
 					end
@@ -1268,7 +1309,6 @@ end
 function M.forget()
 	BLOBS:set({})
 	WHOLE_OUTPUTS:set({})
-	OUTPUT_OPEN:set({})
 end
 
 return M

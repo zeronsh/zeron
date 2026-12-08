@@ -796,17 +796,15 @@ local function row(
 					fade_x = { 12, 24 },
 					fade_overflow = true,
 					class = "tool-command-scroll",
-					ui.text {
-						function(): string
-							return single_line_command(now())
-						end,
-						literal = true,
-						shrink = 0,
-						pr = "$space.2",
-						font = "$font.mono",
-						text_size = "$font.size.sm",
-						color = "$text.primary",
-					},
+					ui.presence(function(): string
+						return single_line_command(now())
+					end, function(cmd: string): Node
+						return ToolDetail.highlighted_node(cmd, "shell", {
+							shrink = 0,
+							pr = "$space.2",
+							color = "$text.primary",
+						})
+					end),
 				},
 			},
 			ui.row {
