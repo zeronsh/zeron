@@ -1,4 +1,5 @@
 local locale = require("@self/locale")
+local Badge = require("@self/badge")
 local Icon = require("@self/icon")
 local Syntax = require("@self/syntax")
 local control = require("@self/control")
@@ -835,34 +836,14 @@ local function output_view(source: () -> Source, tool: () -> Tool, affordance: (
 								return code() ~= nil
 							end,
 							function(): Node
-								return ui.row {
+								return Badge.Badge {
+									function(): string
+										return locale.s("ds.tool_detail.exit_code", { code = tostring(code() or 0) })
+									end,
 									class = "tool-exit-code",
-									ml = "$zeron.space.tight",
-									h = 18,
-									px = ui.raw(7, "compact status pill"),
-									gap = ui.raw(5, "dot to label"),
-									items = "center",
-									shrink = 0,
-									rounded = "$radius.full",
-									bg = "$zeron.tone.danger.wash",
-									border = 1,
-									border_color = "$zeron.tone.danger.edge",
-									ui.div {
-										w = 5,
-										h = 5,
-										rounded = "$radius.full",
-										bg = "$zeron.tone.danger.ink",
-										shrink = 0,
-									},
-									ui.text {
-										function(): string
-											return locale.s("ds.tool_detail.exit_code", { code = tostring(code() or 0) })
-										end,
-										text_size = "$font.size.xs",
-										weight = "$font.weight.medium",
-										tabular = true,
-										color = "$zeron.tone.danger.ink",
-									},
+									tone = "danger",
+									size = "sm",
+									tabular = true,
 								}
 							end
 						),
