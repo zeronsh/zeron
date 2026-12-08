@@ -180,29 +180,48 @@ function M.bind(b: Bind): { [string]: any }
 		end
 	end)
 	local searched = ui.state(`{b.key}_mention_searched`, nil :: string?)
+	local search_gen = 0
+	local pending_key: string? = nil
 	ui.effect(function()
 		local t = Draft.end_token(b.text)
 		if not t or t.trigger ~= "@" then
+			search_gen += 1
+			pending_key = nil
 			return
 		end
 		local target: any = b.files()
 		if type(target) ~= "table" then
+			search_gen += 1
+			pending_key = nil
 			return
 		end
 		local key = `{target.device or ""}:{target.chat or target.space or ""}:{t.query}`
 		if key == searched:peek() then
+			search_gen += 1
+			pending_key = nil
 			return
 		end
+		if key == pending_key then
+			return
+		end
+		search_gen += 1
+		local gen = search_gen
+		pending_key = key
 		ui.after(120, function()
-			searched:set(key)
+			if gen ~= search_gen then
+				return
+			end
 			local req = files.search(target, t.query)
 			if not req then
+				pending_key = nil
 				return
 			end
 			req:after(function(found: any)
-				if searched:peek() ~= key then
+				if gen ~= search_gen then
 					return
 				end
+				pending_key = nil
+				searched:set(key)
 				local items = {}
 				for _, f in if type(found) == "table" then found else {} do
 					if type(f) == "table" and type(f.path) == "string" and f.path ~= "" then
@@ -220,6 +239,11 @@ function M.bind(b: Bind): { [string]: any }
 				end
 				sources:set { ["@"] = items, ["/"] = {}, ["$"] = {} }
 			end, function()
+				if gen ~= search_gen then
+					return
+				end
+				pending_key = nil
+				searched:set(nil)
 				sources:set { ["@"] = {}, ["/"] = {}, ["$"] = {} }
 			end)
 		end)

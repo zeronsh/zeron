@@ -297,11 +297,11 @@ local function theme_rows(): Node
 		end, theme_row("light")),
 		ui.show(function(): boolean
 			return scheme:get() == "system"
-		end, ds.Settings.Rule()),
+		end, settings_rule()),
 		ui.show(function(): boolean
 			return scheme:get() ~= "light"
 		end, theme_row("dark")),
-		ds.Settings.Rule(),
+		settings_rule(),
 		row("themes", {
 			label = ui.t("settings.appearance.theme.more"),
 			description = ui.t("settings.appearance.theme.more_description"),

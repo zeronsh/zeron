@@ -1783,6 +1783,7 @@ return ui.text { "file_tree_ok" }
         let ui = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui");
         for filter in [
             "streaming markdown with multi-byte UTF-8 and shifting syntax never splits a character",
+            "fenced code with backslash before multi-byte UTF-8 keeps every character intact",
             "a streaming reply's links and inline code fade in and settle without an error",
             "mention token helpers handle nil sources, clamped carets, and UTF-8 labels",
             "`@` opens the launcher: what's typed and how many match, the scopes, the sections in order, the keys",
@@ -1828,6 +1829,26 @@ local ReplyPicture = require("@ds/reply_picture")
 local Launcher = require("@ds/mention_launcher")
 local Mentions = require("@ds/composer_mentions")
 local SidebarV3 = require("@ds/sidebar")
+local Syntax = require("@ds/syntax")
+local Markdown = require("@ds/markdown")
+
+local syntax_cases = {
+	{ lang = "python", line = 'path = "C:\\日本語"' },
+	{ lang = "bash", line = 'echo "C:\\日本語" $\'\\🚀\'' },
+	{ lang = "javascript", line = 'const re = /\\日本語/g; const s = "\\café"' },
+	{ lang = "yaml", line = 'path: "C:\\日本語"' },
+	{ lang = "zig", line = 'const x = @"\\日本語";' },
+}
+for _, c in syntax_cases do
+	local lines = Syntax.lines(c.line, c.lang)
+	assert(#lines == 1)
+	local joined = {}
+	for _, r in lines[1] do
+		assert(utf8.len(r.text) ~= nil, c.lang)
+		table.insert(joined, r.text)
+	end
+	assert(table.concat(joined) == c.line, c.lang)
+end
 
 local empty_places, ew, eh = ReplyPicture.layout({}, 600)
 assert(next(empty_places) == nil and ew == 0 and eh == 0)
@@ -1950,6 +1971,7 @@ local Root = ui.component(function()
 		launcher_utf8,
 		launcher_nil,
 		sb_v3,
+		Markdown { text = '```python\npath = "C:\\日本語"\n```' },
 		ui.text { "batch2_ok" },
 	}
 end)
@@ -1966,6 +1988,180 @@ return Root {}
         app.frames(10);
         assert_eq!(app.error(), None);
         assert!(app.tree().contains("batch2_ok"), "{}", app.tree());
+        assert!(app.tree().contains(r#"C:\\日本語"#), "{}", app.tree());
+
+        let stale_entry = live_dir.join("stale_completions_check.luau");
+        std::fs::write(
+            &stale_entry,
+            r#"
+local ds = require("@ds")
+ds.setup()
+local Completions = require("@app/screens/chat/completions")
+
+local Root = ui.component(function()
+	local draft = ui.shared("stale_test.draft", "")
+	local c = Completions.bind {
+		key = "stale_test",
+		text = draft,
+		agent = function()
+			return nil
+		end,
+		target = function()
+			return nil
+		end,
+		files = function()
+			return { device = "d1", chat = "c1" }
+		end,
+		in_chat = function()
+			return true
+		end,
+		run = function() end,
+	}
+	return ui.text {
+		function(): string
+			local lists = c.lists:get()
+			local labels = {}
+			for _, item in (if type(lists) == "table" then lists["@"] else nil) or {} do
+				if item.section == "files" then
+					table.insert(labels, item.label)
+				end
+			end
+			return "files=" .. table.concat(labels, ",")
+		end,
+	}
+end)
+return Root {}
+"#,
+        )
+        .unwrap();
+        let pending_searches: std::rc::Rc<
+            std::cell::RefCell<
+                Vec<(
+                    String,
+                    zgx::task::LatestSender<Result<Vec<String>, String>>,
+                )>,
+            >,
+        > = Default::default();
+        let pending_for_host = pending_searches.clone();
+        let mut stale_app = TestApp::new(move |runtime| {
+            let host = ScriptHost::new(runtime, &stale_entry).limits(super::script_limits());
+            let pending = pending_for_host.clone();
+            host.async_action("files.search", move |arg| {
+                let query = match arg.field("query") {
+                    Some(zgx_script::Value::Str(s)) => s.to_string(),
+                    _ => String::new(),
+                };
+                let (tx, mut rx) = zgx::task::latest::<Result<Vec<String>, String>>();
+                pending.borrow_mut().push((query, tx));
+                async move {
+                    let paths = rx.recv().await.unwrap_or_else(|| Err("dropped".into()))?;
+                    Ok(zgx_script::Value::List(
+                        paths
+                            .into_iter()
+                            .map(|path| {
+                                zgx_script::Value::record([
+                                    ("path", zgx_script::Value::from(path.as_str())),
+                                    ("dir", zgx_script::Value::Bool(false)),
+                                ])
+                            })
+                            .collect::<Vec<_>>()
+                            .into(),
+                    ))
+                }
+            });
+            host
+        });
+        stale_app.frames(4);
+        assert_eq!(stale_app.error(), None);
+        assert!(pending_searches.borrow().is_empty());
+
+        stale_app
+            .host
+            .shared("stale_test.draft", "")
+            .set(zgx_script::Value::from("@old"));
+        stale_app.frames(15);
+        assert_eq!(pending_searches.borrow().len(), 1);
+        assert_eq!(pending_searches.borrow()[0].0, "old");
+
+        stale_app
+            .host
+            .shared("stale_test.draft", "")
+            .set(zgx_script::Value::from("@new"));
+        stale_app.frames(15);
+        assert_eq!(pending_searches.borrow().len(), 2);
+        assert_eq!(pending_searches.borrow()[1].0, "new");
+
+        let old_tx = pending_searches.borrow()[0].1.clone();
+        let new_tx = pending_searches.borrow()[1].1.clone();
+        new_tx.send(Ok(vec!["src/new.rs".into()]));
+        stale_app.frames(4);
+        assert_eq!(stale_app.error(), None);
+        assert!(stale_app.tree().contains("files=new.rs"), "{}", stale_app.tree());
+
+        old_tx.send(Err("stale failure".into()));
+        stale_app.frames(4);
+        assert_eq!(stale_app.error(), None);
+        assert!(
+            stale_app.tree().contains("files=new.rs"),
+            "stale rejection wiped newer results: {}",
+            stale_app.tree()
+        );
+
+        stale_app
+            .host
+            .shared("stale_test.draft", "")
+            .set(zgx_script::Value::from("@slow"));
+        stale_app.frames(15);
+        assert_eq!(pending_searches.borrow().len(), 3);
+        assert_eq!(pending_searches.borrow()[2].0, "slow");
+        let slow_tx = pending_searches.borrow()[2].1.clone();
+
+        stale_app
+            .host
+            .shared("stale_test.draft", "")
+            .set(zgx_script::Value::from("@fresh"));
+        stale_app.frames(2);
+        slow_tx.send(Err("stale during debounce".into()));
+        stale_app.frames(2);
+        assert!(
+            stale_app.tree().contains("files=new.rs"),
+            "stale rejection during debounce wiped results: {}",
+            stale_app.tree()
+        );
+        stale_app.frames(15);
+        assert_eq!(pending_searches.borrow().len(), 4);
+        assert_eq!(pending_searches.borrow()[3].0, "fresh");
+        let fresh_tx = pending_searches.borrow()[3].1.clone();
+        fresh_tx.send(Ok(vec!["src/fresh.rs".into()]));
+        stale_app.frames(4);
+        assert!(stale_app.tree().contains("files=fresh.rs"), "{}", stale_app.tree());
+
+        stale_app
+            .host
+            .shared("stale_test.draft", "")
+            .set(zgx_script::Value::from("@fail"));
+        stale_app.frames(15);
+        assert_eq!(pending_searches.borrow().len(), 5);
+        let fail_tx = pending_searches.borrow()[4].1.clone();
+        fail_tx.send(Err("current failure".into()));
+        stale_app.frames(4);
+        assert!(
+            !stale_app.tree().contains("files=fresh.rs"),
+            "{}",
+            stale_app.tree()
+        );
+        stale_app
+            .host
+            .shared("stale_test.draft", "")
+            .set(zgx_script::Value::from("@fresh"));
+        stale_app.frames(15);
+        assert_eq!(pending_searches.borrow().len(), 6);
+        assert_eq!(pending_searches.borrow()[5].0, "fresh");
+        let retry_tx = pending_searches.borrow()[5].1.clone();
+        retry_tx.send(Ok(vec!["src/fresh.rs".into()]));
+        stale_app.frames(4);
+        assert_eq!(stale_app.error(), None);
+        assert!(stale_app.tree().contains("files=fresh.rs"), "{}", stale_app.tree());
 
         super::plugins::live::compose(&templates, "zeron-v2", &Default::default(), false).unwrap();
         let v2_entry = live_dir.join("v2_sidebar_check.luau");
@@ -1999,8 +2195,12 @@ return ui.column {
         std::fs::create_dir_all(legacy.join("ds")).unwrap();
         std::fs::write(legacy.join("zeron-template.json"), r#"{"name":"Legacy"}"#).unwrap();
         let settings_src = std::fs::read_to_string(ui.join("ds/settings.luau")).unwrap();
-        let legacy_settings = settings_src.replace("function M.Later(", "local function _legacy_later(");
+        let legacy_settings = settings_src
+            .replace("function M.Later(", "local function _legacy_later(")
+            .replace("function M.Rule(", "local function _legacy_rule(")
+            .replace("M.Rule()", "_legacy_rule()");
         assert!(!legacy_settings.contains("function M.Later("));
+        assert!(!legacy_settings.contains("function M.Rule("));
         std::fs::write(legacy.join("ds/settings.luau"), legacy_settings).unwrap();
         super::plugins::live::compose(&templates, "legacy", &Default::default(), false).unwrap();
         let settings_entry = live_dir.join("legacy_settings_check.luau");
@@ -2010,6 +2210,7 @@ return ui.column {
 local ds = require("@ds")
 ds.setup()
 assert(ds.Settings.Later == nil)
+assert(ds.Settings.Rule == nil)
 local Appearance = require("@app/screens/settings/appearance")
 local Providers = require("@app/screens/settings/providers")
 return ui.column {

@@ -541,7 +541,7 @@ local function more(): Node
 							w_full = true,
 							ui.show(function()
 								return top() ~= a.id
-							end, ds.Settings.Rule()),
+							end, settings_rule()),
 							ds.ProviderCard.InstallRow({ id = a.id, name = a.name, mark = a.mark, icon = a.icon, manual = not a.can_install }, function()
 								return row:get().installing
 							end, function()
@@ -551,7 +551,7 @@ local function more(): Node
 					end, { key = by_id }),
 					ui.show(function()
 						return #list:get() > 0
-					end, ds.Settings.Rule()),
+					end, settings_rule()),
 					ds.Settings.Row {
 						label = ui.t("settings.providers.add.row_label"),
 						description = function(): string
