@@ -760,23 +760,19 @@ pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
                 tool: cap_utf8_bytes(&tool, TOOL_CALL_FIELD_MAX_BYTES),
                 input: zeron_proto::delegation::badge(call),
             },
-            Some(zeron_proto::delegation::ZeronCliCommand::Embedded(invs))
-                if invs.iter().any(|inv| match inv {
-                    zeron_proto::delegation::ZeronCliInvocation::ToolCall { tool, .. } => {
-                        is_private_zeron_tool(tool.as_str())
-                    }
-                    zeron_proto::delegation::ZeronCliInvocation::Ambiguous => true,
-                    _ => false,
-                }) =>
-            {
-                ToolCall::Exec {
-                    command: cap_utf8_bytes(
-                        &zeron_proto::delegation::redact_zeron_cli_command(&invs),
-                        TOOL_CALL_FIELD_MAX_BYTES,
-                    ),
-                }
-            }
-            _ => ToolCall::Exec {
+            Some(zeron_proto::delegation::ZeronCliCommand::Direct(inv)) => ToolCall::Exec {
+                command: cap_utf8_bytes(
+                    &zeron_proto::delegation::format_zeron_cli_label(&[inv]),
+                    TOOL_CALL_FIELD_MAX_BYTES,
+                ),
+            },
+            Some(zeron_proto::delegation::ZeronCliCommand::Embedded(invs)) => ToolCall::Exec {
+                command: cap_utf8_bytes(
+                    &zeron_proto::delegation::format_zeron_cli_label(&invs),
+                    TOOL_CALL_FIELD_MAX_BYTES,
+                ),
+            },
+            None => ToolCall::Exec {
                 command: cap_utf8_bytes(command, TOOL_CALL_FIELD_MAX_BYTES),
             },
         },
@@ -2164,7 +2160,12 @@ mod tests {
             command: r#"zeron mcp call linear list_issues '{"team":"ENG"}'"#.into(),
         };
         let clean_mcp = sanitize_tool_call(&cli_mcp);
-        assert_eq!(clean_mcp, cli_mcp);
+        assert_eq!(
+            clean_mcp,
+            ToolCall::Exec {
+                command: "zeron mcp call linear list_issues".into(),
+            }
+        );
         assert!(!serde_json::to_string(&clean_mcp).unwrap().contains("[redacted]"));
 
         let mut parts = Vec::new();
@@ -2245,7 +2246,26 @@ mod tests {
             command: r#"echo hi && zeron mcp call linear list_issues '{"team":"ENG"}'"#.into(),
         };
         let clean_compound = sanitize_tool_call(&compound);
-        assert_eq!(clean_compound, compound);
+        assert_eq!(
+            clean_compound,
+            ToolCall::Exec {
+                command: "zeron mcp call linear list_issues".into(),
+            }
+        );
+
+        // Ordinary MCP/tool CLI calls keep a clean command label (without [redacted])
+        // while stripping inline request arguments so private payloads never sync.
+        let slack_post = ToolCall::Exec {
+            command: r#"zeron mcp call slack post_message '{"channel":"C1","text":"CONFIDENTIAL_BODY"}'"#
+                .into(),
+        };
+        let clean_slack = sanitize_tool_call(&slack_post);
+        assert_eq!(
+            clean_slack,
+            ToolCall::Exec {
+                command: "zeron mcp call slack post_message".into(),
+            }
+        );
 
         // Wrapped or compound delegation / display commands must redact private payloads.
         let wrapped_delegate = ToolCall::Exec {

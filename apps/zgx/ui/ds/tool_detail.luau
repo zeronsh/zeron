@@ -152,6 +152,13 @@ local function whole_key_parts(chat: string, id: string, execution_key: string?)
 	return `output:{tuple_part(chat)}|{tuple_part(id)}|{tuple_part(exec_key)}`
 end
 
+local function whole_key(t: Tool): string?
+	if t.output_truncated and type(t.chat) == "string" and t.chat ~= "" and type(t.id) == "string" and t.id ~= "" then
+		return whole_key_parts(t.chat, t.id, t.execution_key)
+	end
+	return nil
+end
+
 local function request_blob(blob_ref: string)
 	request_in(BLOBS, blob_ref, function(): any
 		return M.fetch(blob_ref)
@@ -182,7 +189,7 @@ local function shown_ref(t: Tool, blobs: { [string]: Blob }): string?
 end
 
 local function fetches_output(t: Tool): boolean
-	return t.output_ref ~= nil and t.diff_ref == nil and t.diff == nil and not (t.stats and #t.stats > 0)
+	return t.output_ref ~= nil and whole_key(t) == nil and t.diff_ref == nil and t.diff == nil and not (t.stats and #t.stats > 0)
 end
 
 local function tail(text: string): (string, boolean)
@@ -328,13 +335,6 @@ function M.clean(text: string): Clean
 end
 
 type Source = { text: string, more: number, earlier: boolean? }
-
-local function whole_key(t: Tool): string?
-	if t.output_truncated and type(t.chat) == "string" and t.chat ~= "" and type(t.id) == "string" and t.id ~= "" then
-		return whole_key_parts(t.chat, t.id, t.execution_key)
-	end
-	return nil
-end
 
 local function detect_output_lang(t: Tool, lines: { string }): string?
 	local n = #lines
@@ -556,11 +556,11 @@ local function call_needs_block(t: Tool, embedded: boolean): boolean
 	end
 	if t.kind == "exec" then
 		if t.prose then
-			return t.call ~= t.target
+			return t.call ~= t.target or #t.call > 56
 		end
 		return string.find(t.call, "\n", 1, true) ~= nil
 	end
-	return t.call ~= t.target
+	return t.call ~= t.target or #t.call > 56
 end
 
 local function call_header(now: () -> Tool, embedded: boolean): Node
@@ -1141,8 +1141,16 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool, embedded: boolea
 	end
 	local shown = ui.computed(function(): any
 		local t = now()
+		local wk = whole_key(t)
+		local whole_blob = if wk then WHOLE_OUTPUTS:get()[wk] else nil
 		local blobs = BLOBS:get()
 		local r = shown_ref(t, blobs)
+		if r and r == t.diff_ref then
+			return { key = `blob:{r}`, value = blobs[r].value }
+		end
+		if whole_blob and whole_blob.state == "ready" then
+			return { key = "output" }
+		end
 		if r then
 			return { key = `blob:{r}`, value = blobs[r].value }
 		end

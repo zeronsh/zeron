@@ -19,6 +19,7 @@ export type Tool = {
 	subagent: { ref: string, title: string?, status: string? }?,
 	target: string?,
 	call: string?,
+	call_raw: string?,
 	prose: boolean?,
 	live: boolean?,
 	added: number?,
@@ -184,6 +185,9 @@ local function single_line_command(t: Tool): string
 end
 
 local function copy_command_text(t: Tool): string
+	if type(t.call_raw) == "string" and t.call_raw ~= "" then
+		return t.call_raw
+	end
 	if type(t.call) == "string" and t.call ~= "" then
 		return t.call
 	end

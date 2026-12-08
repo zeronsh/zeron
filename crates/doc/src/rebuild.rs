@@ -105,6 +105,9 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
         _ => None,
     };
     let orig_delegating = zeron_proto::delegation::is_delegating_command(call);
+    let orig_prints_secrets = orig_exec_command
+        .as_deref()
+        .is_some_and(zeron_proto::redact::command_prints_secrets);
     *call = sanitize_tool_call(call);
     if orig_delegating {
         *output = None;
@@ -113,6 +116,24 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
         *exit_code = None;
         *output_truncated = false;
         *output_lines = None;
+    } else if orig_prints_secrets {
+        let had_output = output.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || output_ref.is_some()
+            || output_bytes.is_some_and(|b| b > 0);
+        *output_ref = None;
+        *output_truncated = false;
+        *output_lines = None;
+        if had_output {
+            if let Some(full) = output.as_deref()
+                && output_bytes.is_none()
+            {
+                *output_bytes = Some(full.len() as u64);
+            }
+            *output = Some(zeron_proto::redact::SECRET_OUTPUT_WITHHELD.to_owned());
+        } else {
+            *output = None;
+            *output_bytes = None;
+        }
     }
     let mut payload = SidecarPayload {
         part_id: id.clone(),
@@ -120,19 +141,14 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
         diff: None,
     };
     if !orig_delegating
+        && !orig_prints_secrets
         && output_ref.is_none()
         && let Some(full) = output.take()
     {
         if let Some(ref command) = orig_exec_command {
-            let prints_secrets = zeron_proto::redact::command_prints_secrets(command);
             match crate::parts::redact_exec_output(command, &full) {
                 None => {
                     *output = None;
-                }
-                Some(redacted) if prints_secrets => {
-                    *output = Some(redacted);
-                    *output_bytes = Some(full.len() as u64);
-                    *output_ref = None;
                 }
                 Some(redacted) => {
                     *output = summarize_tool_output(&redacted);
@@ -150,6 +166,7 @@ fn strip_part(chat_id: &str, part: &mut MessagePart) -> Option<SidecarPayload> {
             payload.output = Some(full);
         }
     } else if !orig_delegating
+        && !orig_prints_secrets
         && let Some(existing) = output.as_deref()
     {
         if let Some(ref command) = orig_exec_command {
@@ -601,6 +618,31 @@ mod tests {
                         privacy_suppressed: false,
                         execution_key: None,
                     },
+                    MessagePart::Tool {
+                        id: "t-grant-ref".into(),
+                        call: ToolCall::Exec {
+                            command: "cat /tmp/grant.json".into(),
+                        },
+                        is_error: false,
+                        resolved: true,
+                        output: None,
+                        diff: None,
+                        output_ref: Some("c-cli-redact/t-grant-ref".into()),
+                        output_bytes: Some(256),
+                        diff_ref: None,
+                        diff_stats: None,
+                        subagent_ref: None,
+                        subagent_status: None,
+                        subagent_tail: None,
+                        preview_paths: Vec::new(),
+                        exit_code: Some(0),
+                        output_truncated: true,
+                        output_lines: Some(20),
+                        review: None,
+                        chats: Vec::new(),
+                        privacy_suppressed: false,
+                        execution_key: None,
+                    },
                 ],
                 created_at: 1_700_000_000_000,
                 device_id: "dev-1".into(),
@@ -653,5 +695,23 @@ mod tests {
             rebuilt.sidecar.iter().all(|p| p.part_id != "t-secret-cmd"),
             "secret-printing commands must not emit sidecar output"
         );
+
+        let MessagePart::Tool {
+            output: grant_out,
+            output_ref: grant_ref,
+            output_truncated: grant_trunc,
+            output_lines: grant_lines,
+            ..
+        } = &entries[0].parts[2]
+        else {
+            panic!("expected grant command part");
+        };
+        assert_eq!(
+            grant_out.as_deref(),
+            Some(zeron_proto::redact::SECRET_OUTPUT_WITHHELD)
+        );
+        assert!(grant_ref.is_none(), "preexisting output_ref must be cleared");
+        assert!(!*grant_trunc);
+        assert!(grant_lines.is_none());
     }
 }
