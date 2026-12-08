@@ -25,7 +25,7 @@ const sha256 = (text: string) =>
  * scoped to the bucket's objects, from which R2 derives the S3 keys (the token's id, and the SHA-256 of its value).
  */
 const R2Storage = Effect.gen(function* () {
-  const { accountId } = yield* yield* Cloudflare.CloudflareEnvironment;
+  const { accountId } = yield* Cloudflare.CloudflareEnvironment.current;
   const bucket = yield* Cloudflare.R2.Bucket("RivetBucket", {
     locationHint: "weur", // beside the engines in Nuremberg
   });
@@ -56,8 +56,7 @@ const R2Storage = Effect.gen(function* () {
 const HetznerControlPlane = Layer.unwrap(
   Effect.gen(function* () {
     const props = { location: HETZNER_LOCATION, image: ENGINE_IMAGE };
-    const runtime = (globalThis as { __ALCHEMY_RUNTIME__?: unknown }).__ALCHEMY_RUNTIME__;
-    if (runtime || (yield* Stage) !== R2_STAGE) {
+    if ((yield* Stage) !== R2_STAGE) {
       return RivetHetzner.ServerControlPlane("Rivet", props);
     }
     return RivetHetzner.ServerControlPlane("Rivet", { ...props, objectStorage: yield* R2Storage });

@@ -37,6 +37,9 @@
       },
     },
   },
+  "patchedDependencies": {
+    "@alchemy.run/rivet@2.0.0-beta.88": "patches/@alchemy.run%2Frivet@2.0.0-beta.88.patch",
+  },
   "overrides": {
     "rivetkit": "3.1.2",
   },

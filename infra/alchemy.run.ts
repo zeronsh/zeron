@@ -5,7 +5,7 @@ import * as Rivet from "@alchemy.run/rivet";
 import * as Alchemy from "alchemy";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { Actors } from "./src/actors.ts";
+import { Front } from "./src/front.ts";
 
 export default Alchemy.Stack(
   "Zeron",
@@ -16,10 +16,12 @@ export default Alchemy.Stack(
       Hetzner.providers(),
       Rivet.providers(),
     ),
-    state: Alchemy.localState(),
+    // Kept in the account, so that every machine that deploys sees the same stack.
+    state: Cloudflare.state(),
   },
   Effect.gen(function* () {
-    const actors = yield* Actors;
-    return { actors: actors.endpoint };
+    const front = yield* Front;
+    // What a space is joined with: the relay's address and its key, which devices pin.
+    return { relay: front.url, key: front.key };
   }),
 );

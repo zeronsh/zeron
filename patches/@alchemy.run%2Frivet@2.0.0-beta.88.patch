@@ -1,0 +1,179 @@
+diff --git a/lib/DurableObject.d.ts b/lib/DurableObject.d.ts
+index 2799b171285d8429c9972d900f1b376ad4dac11b..0d3a73ab01f03be61318818236c8d9c935471b71 100644
+--- a/lib/DurableObject.d.ts
++++ b/lib/DurableObject.d.ts
+@@ -202,6 +202,12 @@ export interface ImageDurableObjectProps {
+      * reference.
+      */
+     image: Input<string>;
++    /**
++     * Environment of the nodes that run it, beside the `RIVET_*` its program
++     * reads: each set as it is, a `Redacted` one kept apart where the host
++     * keeps secrets apart (a Kubernetes Secret, Secret Manager).
++     */
++    env?: Record<string, Input<string | Redacted.Redacted<string>>>;
+     main?: never;
+     crate?: never;
+     context?: never;
+@@ -233,6 +239,12 @@ export interface DockerfileDurableObjectProps {
+     dockerfile?: string | {
+         readonly content: Input<string>;
+     };
++    /**
++     * Environment of the nodes that run it, beside the `RIVET_*` its program
++     * reads: each set as it is, a `Redacted` one kept apart where the host
++     * keeps secrets apart (a Kubernetes Secret, Secret Manager).
++     */
++    env?: Record<string, Input<string | Redacted.Redacted<string>>>;
+     main?: never;
+     crate?: never;
+     image?: never;
+diff --git a/lib/DurableObject.js b/lib/DurableObject.js
+index dc1b9bed2a3691c2e34648ca7174fe5eb7cbf69b..44c70d80d7cdea5596fc86a51794bed24fb5f4a3 100644
+--- a/lib/DurableObject.js
++++ b/lib/DurableObject.js
+@@ -317,6 +317,7 @@ const rust = (id, props) => Effect.gen(function* () {
+  */
+ const image = (id, props) => dockerfile(id, {
+     dockerfile: { content: Output.interpolate `FROM ${props.image}\n` },
++    env: props.env,
+ });
+ /**
+  * A Dockerfile Durable Object: declare its resource, then have the pool it
+@@ -332,6 +333,7 @@ const dockerfile = (id, props) => Effect.gen(function* () {
+         id,
+         context: props.context,
+         dockerfile: props.dockerfile,
++        env: props.env,
+         resource,
+     });
+     return resource;
+diff --git a/lib/Host.d.ts b/lib/Host.d.ts
+index 6d822754df7701f22efc1b63bd44f4b3a2842acb..10538a36287ff7eb1f6896580a8ae5e3ba0cbd82 100644
+--- a/lib/Host.d.ts
++++ b/lib/Host.d.ts
+@@ -7,6 +7,7 @@
+ import type { Input } from "alchemy/Input";
+ import * as Context from "effect/Context";
+ import type * as Effect from "effect/Effect";
++import type * as Redacted from "effect/Redacted";
+ import type { DurableObject, HostedDurableObject } from "./DurableObject.ts";
+ import type { CargoBuild } from "./internal/RustProgram.ts";
+ declare const PoolHost_base: Context.ServiceClass<PoolHost, "Rivet.PoolHost", {
+@@ -27,6 +28,7 @@ declare const PoolHost_base: Context.ServiceClass<PoolHost, "Rivet.PoolHost", {
+         readonly dockerfile: string | {
+             readonly content: Input<string>;
+         } | undefined;
++        readonly env: Record<string, Input<string | Redacted.Redacted<string>>> | undefined;
+         readonly resource: DurableObject;
+     }) => Effect.Effect<void>;
+ }>;
+diff --git a/lib/internal/PoolHost.js b/lib/internal/PoolHost.js
+index a62a85bc1358e74613fd8ee16750a38d92473d2c..0970749abcef0208b83683c16cbf99a54de997bd 100644
+--- a/lib/internal/PoolHost.js
++++ b/lib/internal/PoolHost.js
+@@ -227,13 +227,13 @@ const makeHost = (options) => Effect.gen(function* () {
+             // A Rust program brings its own RivetKit.
+             crate);
+         }).pipe(Effect.provide(services), Effect.orDie),
+-        deployDockerfile: ({ id, context, dockerfile, resource }) => 
++        deployDockerfile: ({ id, context, dockerfile, env, resource }) => 
+         // oxlint-disable-next-line effecttsgo/unsafe-effect-type-assertion -- `bind` is typed `any`; what it needs is the providers in `context`
+         Effect.gen(function* () {
+             // The Dockerfile's image is the node, built wherever the host builds images.
+             const label = yield* stackDnsLabel(id);
+             const program = yield* stageDockerfileProgram(label, context, dockerfile);
+-            yield* deploy({ name: id, module: `dockerfile:${label}`, handler: "", external: true }, {}, resource.bind `Pool`(caller), () => program, 
++            yield* deploy({ name: id, module: `dockerfile:${label}`, handler: "", external: true }, Object.fromEntries(Object.entries(env ?? {}).map(([key, value]) => [key, output(value)])), resource.bind `Pool`(caller), () => program, 
+             // An image brings its own RivetKit, as a Rust program does.
+             (yield* Path.Path).resolve(context ?? "."));
+         }).pipe(Effect.provide(services), Effect.orDie),
+diff --git a/src/DurableObject.ts b/src/DurableObject.ts
+index e6cbe415f597d8d66d7a86193eea45193fcd2a1b..fbf5e73cd741a69899f662f769d5861e4afb102e 100644
+--- a/src/DurableObject.ts
++++ b/src/DurableObject.ts
+@@ -281,6 +281,12 @@ export interface ImageDurableObjectProps {
+    * reference.
+    */
+   image: Input<string>;
++  /**
++   * Environment of the nodes that run it, beside the `RIVET_*` its program
++   * reads: each set as it is, a `Redacted` one kept apart where the host
++   * keeps secrets apart (a Kubernetes Secret, Secret Manager).
++   */
++  env?: Record<string, Input<string | Redacted.Redacted<string>>>;
+   main?: never;
+   crate?: never;
+   context?: never;
+@@ -311,6 +317,12 @@ export interface DockerfileDurableObjectProps {
+    * @default `${context}/Dockerfile`
+    */
+   dockerfile?: string | { readonly content: Input<string> };
++  /**
++   * Environment of the nodes that run it, beside the `RIVET_*` its program
++   * reads: each set as it is, a `Redacted` one kept apart where the host
++   * keeps secrets apart (a Kubernetes Secret, Secret Manager).
++   */
++  env?: Record<string, Input<string | Redacted.Redacted<string>>>;
+   main?: never;
+   crate?: never;
+   image?: never;
+@@ -715,6 +727,7 @@ const rust = (id: string, props: RustDurableObjectProps) =>
+ const image = (id: string, props: ImageDurableObjectProps) =>
+   dockerfile(id, {
+     dockerfile: { content: Output.interpolate`FROM ${props.image}\n` },
++    env: props.env,
+   });
+ 
+ /**
+@@ -731,6 +744,7 @@ const dockerfile = (id: string, props: DockerfileDurableObjectProps) =>
+       id,
+       context: props.context,
+       dockerfile: props.dockerfile,
++      env: props.env,
+       resource,
+     });
+     return resource;
+diff --git a/src/Host.ts b/src/Host.ts
+index 10d62c270e1dc06614b5e020a8cee9c9bab3e9dd..c500b61e8bead64e2e308befff7be34e212a3cd5 100644
+--- a/src/Host.ts
++++ b/src/Host.ts
+@@ -7,6 +7,7 @@
+ import type { Input } from "alchemy/Input";
+ import * as Context from "effect/Context";
+ import type * as Effect from "effect/Effect";
++import type * as Redacted from "effect/Redacted";
+ import type { DurableObject, HostedDurableObject } from "./DurableObject.ts";
+ import type { CargoBuild } from "./internal/RustProgram.ts";
+ 
+@@ -34,6 +35,7 @@ export class PoolHost extends Context.Service<
+       readonly id: string;
+       readonly context: string | undefined;
+       readonly dockerfile: string | { readonly content: Input<string> } | undefined;
++      readonly env: Record<string, Input<string | Redacted.Redacted<string>>> | undefined;
+       readonly resource: DurableObject;
+     }) => Effect.Effect<void>;
+   }
+diff --git a/src/internal/PoolHost.ts b/src/internal/PoolHost.ts
+index b0c9e536e44eb1b5b09d8213d7d689a8d4da833c..7b934453e031cc2bdf1294676bbb30dfe81838bd 100644
+--- a/src/internal/PoolHost.ts
++++ b/src/internal/PoolHost.ts
+@@ -388,7 +388,7 @@ const makeHost = <Network, Req>(options: {
+             crate,
+           );
+         }).pipe(Effect.provide(services), Effect.orDie) as Effect.Effect<void>,
+-      deployDockerfile: ({ id, context, dockerfile, resource }) =>
++      deployDockerfile: ({ id, context, dockerfile, env, resource }) =>
+         // oxlint-disable-next-line effecttsgo/unsafe-effect-type-assertion -- `bind` is typed `any`; what it needs is the providers in `context`
+         Effect.gen(function* () {
+           // The Dockerfile's image is the node, built wherever the host builds images.
+@@ -396,7 +396,8 @@ const makeHost = <Network, Req>(options: {
+           const program = yield* stageDockerfileProgram(label, context, dockerfile);
+           yield* deploy(
+             { name: id, module: `dockerfile:${label}`, handler: "", external: true },
+-            {},
++            // Its own program reads its env as it is: nothing packed, as a class's is for alchemy's runtime.
++            Object.fromEntries(Object.entries(env ?? {}).map(([key, value]) => [key, output(value)])),
+             resource.bind`Pool`(caller),
+             () => program,
+             // An image brings its own RivetKit, as a Rust program does.

@@ -31,5 +31,8 @@
     "destroy:dev": "bun run --cwd infra destroy:dev",
     "deploy:prod": "bun run --cwd infra deploy:prod",
     "typecheck": "bun run --filter '*' typecheck"
+  },
+  "patchedDependencies": {
+    "@alchemy.run/rivet@2.0.0-beta.88": "patches/@alchemy.run%2Frivet@2.0.0-beta.88.patch"
   }
 }
