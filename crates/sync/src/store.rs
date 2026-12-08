@@ -2082,9 +2082,7 @@ fn reclaim_free_pages_with(
                 );
                 return Ok(reclaimed_any);
             }
-            conn.execute_batch(&format!(
-                "PRAGMA incremental_vacuum({INCREMENTAL_VACUUM_PAGES})"
-            ))?;
+            run_incremental_vacuum_chunk(conn, INCREMENTAL_VACUUM_PAGES)?;
             reclaimed_any = true;
             let next = pragma("freelist_count")?;
             if next >= remaining {
@@ -2116,6 +2114,13 @@ fn reclaim_free_pages_with(
         "docs store: reclaimed free pages with VACUUM and enabled incremental auto_vacuum"
     );
     Ok(true)
+}
+
+fn run_incremental_vacuum_chunk(conn: &Connection, pages: i64) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA incremental_vacuum({pages})"))?;
+    let mut rows = stmt.query([])?;
+    while rows.next()?.is_some() {}
+    Ok(())
 }
 
 fn worth_vacuuming(page_size: i64, page_count: i64, freelist: i64) -> bool {
@@ -3605,5 +3610,32 @@ mod maintenance_tests {
         });
         assert!(reclaim_after_sleep.load(SeqCst));
         assert_eq!(pragma(&store.conn(), "freelist_count"), 0);
+    }
+
+    #[test]
+    fn incremental_vacuum_chunk_reclaims_requested_page_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        fragmented_store(dir.path());
+        let conn = Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+        assert_eq!(pragma(&conn, "auto_vacuum"), 2);
+        let before = pragma(&conn, "freelist_count");
+        assert!(
+            before > INCREMENTAL_VACUUM_PAGES * 2,
+            "expected fixture to have >{} free pages, got {before}",
+            INCREMENTAL_VACUUM_PAGES * 2
+        );
+
+        run_incremental_vacuum_chunk(&conn, INCREMENTAL_VACUUM_PAGES).unwrap();
+
+        let after = pragma(&conn, "freelist_count");
+        let freed = before - after;
+        assert!(
+            freed >= INCREMENTAL_VACUUM_PAGES,
+            "expected a single chunk to free at least {INCREMENTAL_VACUUM_PAGES} pages, freed {freed} ({before} -> {after})"
+        );
+        assert!(
+            after > 0,
+            "expected bounded chunk to leave remaining free pages for later steps"
+        );
     }
 }

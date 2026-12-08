@@ -86,6 +86,7 @@ export class ChatRoom implements DurableObject {
   private flushAt?: number;
   private alarmAt?: number | null;
   private alarmEpoch = 0;
+  private roomGeneration = 0;
   private backupDueAt?: number | null;
   private wakeNextAt?: number | null;
   private stagedUploadExpiry?: number;
@@ -118,6 +119,7 @@ export class ChatRoom implements DurableObject {
 
     if (url.pathname === PURGE_PATH && request.method === "POST") {
       if (owner && owner !== userId) return json({ error: "forbidden" }, 403);
+      this.roomGeneration += 1;
       const prefix = `backup/chat2/${this.ctx.id.toString()}`;
       await this.env.BLOBS.delete([`${prefix}/latest.json`, `${prefix}/checkpoint.bin`]);
       await wipeRoom(this.ctx);
@@ -469,6 +471,7 @@ export class ChatRoom implements DurableObject {
       this.staleQueueChecked = false;
       this.unflushedOutcomes.clear();
       this.flushAt = undefined;
+      this.roomGeneration += 1;
       this.backupDueAt = null;
       this.wakeNextAt = null;
       this.stagedUploadExpiry = Infinity;
@@ -1393,17 +1396,22 @@ export class ChatRoom implements DurableObject {
       if (wake && wake.next_at <= Date.now()) await this.flushWake();
       const due = Number(getMeta(this.ctx.storage.sql, "backupDue") ?? "0");
       if (due <= Date.now()) {
-        try { await this.backup(); }
+        const generation = this.roomGeneration;
+        try { await this.backup(generation); }
         catch (error) {
-          const retryAt = Date.now() + 60_000;
-          setMeta(this.ctx.storage.sql, "backupDue", String(retryAt));
-          this.backupDueAt = retryAt;
+          if (this.roomGeneration === generation && getMeta(this.ctx.storage.sql, "backupDirty") === "1") {
+            const retryAt = Date.now() + 60_000;
+            setMeta(this.ctx.storage.sql, "backupDue", String(retryAt));
+            this.backupDueAt = retryAt;
+          }
           console.warn("chat2 backup retrying", error);
         }
       }
     } finally {
-      const alarm = this.scheduleAlarm();
-      if (alarm) await alarm;
+      if (!isPurged(this.ctx.storage.sql)) {
+        const alarm = this.scheduleAlarm();
+        if (alarm) await alarm;
+      }
     }
   }
 
@@ -1416,7 +1424,7 @@ export class ChatRoom implements DurableObject {
     return `${getMeta(sql, "checkpointSeq") ?? "0"}-${getMeta(sql, "checkpointAt") ?? "0"}-${size}`;
   }
 
-  private async backup(): Promise<void> {
+  private async backup(generation = this.roomGeneration): Promise<void> {
     const sql = this.ctx.storage.sql;
     if (getMeta(sql, "backupDirty") !== "1") return;
     const head = headSeq(sql);
@@ -1449,11 +1457,17 @@ export class ChatRoom implements DurableObject {
             .stream(CHECKPOINT_BLOB, 0, () => this.currentCheckpointRev() === rev)
             .pipeThrough(new FixedLengthStream(size))
         );
+        if (this.roomGeneration !== generation) {
+          await this.env.BLOBS.delete(checkpointObject).catch(() => {});
+          return;
+        }
         if (this.currentCheckpointRev() !== rev) {
           await this.env.BLOBS.delete(checkpointObject).catch(() => {});
-          const retryAt = Date.now() + 60_000;
-          setMeta(sql, "backupDue", String(retryAt));
-          this.backupDueAt = retryAt;
+          if (this.roomGeneration === generation && getMeta(sql, "backupDirty") === "1") {
+            const retryAt = Date.now() + 60_000;
+            setMeta(sql, "backupDue", String(retryAt));
+            this.backupDueAt = retryAt;
+          }
           return;
         }
       }
@@ -1468,6 +1482,7 @@ export class ChatRoom implements DurableObject {
           rows
         })
       );
+      if (this.roomGeneration !== generation) return;
       setMeta(sql, "backupSeq", String(head));
       setMeta(sql, "backupRev", rev);
       if (checkpointObject) {
@@ -1477,13 +1492,15 @@ export class ChatRoom implements DurableObject {
       }
       if (prevObject && prevObject !== checkpointObject) {
         await this.env.BLOBS.delete(prevObject).catch(() => {});
+        if (this.roomGeneration !== generation) return;
       }
     }
+    if (this.roomGeneration !== generation) return;
     if (headSeq(sql) === head && this.currentCheckpointRev() === rev) {
       setMeta(sql, "backupDirty", "0");
       sql.exec("DELETE FROM meta WHERE key='backupDue'");
       this.backupDueAt = null;
-    } else {
+    } else if (getMeta(sql, "backupDirty") === "1") {
       const nextDue = Date.now() + DAY_MS;
       setMeta(sql, "backupDue", String(nextDue));
       this.backupDueAt = nextDue;
