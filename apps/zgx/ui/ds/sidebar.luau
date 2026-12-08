@@ -10,7 +10,6 @@ local Surface = require("@self/surface")
 local Avatar = require("@self/avatar")
 local Switch = require("@self/switch")
 local Glass = require("@self/glass")
-local material = require("@self/material")
 local Menu = require("@self/menu")
 local icon_button = require("@self/icon_button")
 local IconButton = icon_button.IconButton
@@ -4560,7 +4559,7 @@ fn layer(input:LayerInput)->vec4<f32> {
 					bottom = 5,
 					overflow = "hidden",
 					rounded = "$zeron.inset.radius",
-					bg = material.pick("$zeron.sidebar.tint", "$zeron.sidebar.solid"),
+					bg = "$zeron.inset.bg",
 					border = 1,
 					border_color = "$zeron.inset.edge",
 					ui.column(body),
