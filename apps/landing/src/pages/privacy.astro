@@ -5,7 +5,7 @@ import Base from "../layouts/Base.astro";
 <Base title="Privacy Policy — Zeron" description="What Zeron collects, why, who it is shared with, and how to delete it." downloads="/#downloads">
   <article class="wrap prose">
     <h1>Privacy Policy</h1>
-    <p class="updated">Effective December 6, 2026</p>
+    <p class="updated">Effective December 8, 2026</p>
 
     <p class="lede">
       This policy covers the Zeron website (zeron.sh), the Zeron desktop app,
@@ -16,7 +16,7 @@ import Base from "../layouts/Base.astro";
     <h2>The short version</h2>
     <ul>
       <li>We collect what we need to sign you in and to sync your chats and workspace between your devices.</li>
-      <li>Your chats are stored on our servers so they can sync between your devices. They are encrypted in transit and at rest, but <strong>not end-to-end encrypted</strong>, so our systems can technically read them.</li>
+      <li>Chats hosted on your own devices are relayed between your devices, and <strong>we do not keep a copy</strong> of their transcripts on our servers. We do store sidebar metadata, Cloud-hosted chats, temporary offline delivery queues, and a few sync exceptions described below. Everything sent through or stored on our servers is encrypted in transit and at rest, but <strong>not end-to-end encrypted</strong>.</li>
       <li>Our apps contain no advertising or analytics SDKs, and no third-party crash-reporting SDKs. By default, they send first-party crash and error reports directly to our servers so we can fix bugs, and you can turn this off in Settings at any time. We don’t sell your data or use it for advertising, and we don’t train AI models on it.</li>
       <li>The coding agents you run (Claude Code, Codex and others) send your prompts and code to their own providers under your own accounts. Those providers’ privacy policies apply to that data.</li>
     </ul>
@@ -31,18 +31,26 @@ import Base from "../layouts/Base.astro";
     </p>
 
     <h3>Chats and workspace</h3>
-    <p>To keep your devices in sync, our servers store:</p>
-    <ul>
-      <li>chat transcripts: your messages, agent replies, tool output and diffs, and transcripts of voice calls;</li>
-      <li>chat titles, message previews and status;</li>
-      <li>your projects: name, folder path on your machine, branch and linked GitHub repository;</li>
-      <li>your devices: a random device ID, device name, platform, app version and when it was last online.</li>
-    </ul>
     <p>
-      Files, images and terminal sessions you open from another device are
-      relayed between your own devices. We do not keep a copy. Where possible,
-      terminals connect directly between your devices.
+      For chats hosted on your own devices, your messages, agent replies, tool
+      output, and voice transcripts live on your devices and are relayed through
+      our servers to your other devices. Files, images, and terminal sessions you
+      open from another device are relayed between your devices too (with
+      terminals connecting directly where possible). <strong>We do not keep a copy.</strong>
     </p>
+    <p>To keep your sidebar and devices in sync, our servers store:</p>
+    <ul>
+      <li>chat metadata: titles, short last-message previews, status, branch, folder path, and agent settings;</li>
+      <li>your projects: name, folder path on your machine, and linked GitHub repository;</li>
+      <li>your devices: a random device ID, device name, platform, app version, and when it was last online.</li>
+    </ul>
+    <p>There are specific cases where chat data is stored on our servers:</p>
+    <ul>
+      <li><strong>Offline delivery queues.</strong> Messages you send from another device (for example, from your phone to your laptop) are held temporarily on our servers until the host device confirms it has saved them, then deleted.</li>
+      <li><strong>Zeron Cloud chats.</strong> Chats hosted on Zeron Cloud store checkpoints and backups on our servers so you can open them while the cloud machine is asleep. Files or images attached to a Cloud chat are also staged temporarily on our servers until the cloud machine downloads and deletes them.</li>
+      <li><strong>Diffs and subagent snapshots.</strong> Working-tree diffs shared with your other devices and completed subagent transcripts are stored on our servers so other devices can view them.</li>
+      <li><strong>Fallbacks and older chats.</strong> Very large chats (over 24 MiB), chats created before our relay layer rolled out, and sessions accessed by older app versions or networks that block WebSockets fall back to stored checkpoints and rows on our servers.</li>
+    </ul>
 
     <h3>Voice</h3>
     <p>
@@ -109,7 +117,7 @@ import Base from "../layouts/Base.astro";
 
     <h2>What stays on your device</h2>
     <p>
-      The apps cache your chats, drafts and settings locally so they open
+      The apps store your chats, drafts and settings locally so they open
       quickly and work offline. On Android, sign-in tokens are encrypted with a
       key held in the Android Keystore, and app data is excluded from device
       backups. On iOS, credentials are stored in the Keychain. Signing out
