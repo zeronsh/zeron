@@ -1,0 +1,6 @@
+[workspace]
+members = ["tools"]
+resolver = "3"
+
+[profile.release]
+debug = false

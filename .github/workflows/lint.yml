@@ -1,0 +1,30 @@
+name: lint
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - name: opm
+        env:
+          OPM_VERSION: v0.2.0
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/zeronsh/opm/releases/download/$OPM_VERSION/opm-linux-amd64"
+          curl -fsSLO "https://github.com/zeronsh/opm/releases/download/$OPM_VERSION/checksums.txt"
+          grep ' opm-linux-amd64$' checksums.txt | sha256sum --check --strict
+          install -m 755 opm-linux-amd64 "$HOME/.local/bin/opm"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: opm toolchain install
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: bun install --frozen-lockfile
+      - run: ./x lint

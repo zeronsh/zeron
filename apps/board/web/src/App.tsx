@@ -79,7 +79,7 @@ function BoardView(props: { space: Space; error?: string }) {
   )
 
   const live = presence(client, me.id, setPeers)
-  Object.assign(window, { zsp: props.space }) // to look at from the console
+  Object.assign(window, { zsp: props.space })
   onSettled(() => {
     props.space.watch(setDoc)
     setDoc(board.state)
@@ -108,7 +108,6 @@ function BoardView(props: { space: Space; error?: string }) {
     }
   })
 
-  // Where this pointer is, on the board, and what it carries: said to every other device.
   let last: PointerEvent | undefined
   let held: { gx: number; gy: number; w: number; h: number } | undefined
   function sayPointer(e?: PointerEvent) {
@@ -127,7 +126,6 @@ function BoardView(props: { space: Space; error?: string }) {
           const q = preview.getBoundingClientRect()
           held = { gx: (q.left - r.left) / r.width, gy: q.top - r.top, w: q.width / r.width, h: q.height }
         }
-        // Where the copy was last seen, should it be gone a moment, as it is while the card changes lanes.
         if (draft.pointer && held) Object.assign(p.drag, held)
       }
     }
@@ -138,7 +136,6 @@ function BoardView(props: { space: Space; error?: string }) {
     () => sayPointer(),
   )
 
-  // New cards of this device's making get the focus.
   createEffect(
     () => lists(),
     (now, before) => {
@@ -160,7 +157,6 @@ function BoardView(props: { space: Space; error?: string }) {
       })
       .catch((e: Error) => console.error(e))
 
-  // A card dropped: where it now is in its lane, put in the document's one list before the card after it there.
   const commitMove = (next: TransferLists, details: { key: string; to: string; index: number }) => {
     const after = next[details.to][details.index + 1]
     board
@@ -199,7 +195,6 @@ function BoardView(props: { space: Space; error?: string }) {
 
   const shownStatus = () => (props.error ? "failed" : status())
   const others = createMemo(() => peers().filter((p) => p.id !== me.id))
-  // One face a device, however many of its tabs are open.
   const faces = createMemo(() => [...new Map(others().map((p) => [p.id, p])).values()])
 
   return (
@@ -330,7 +325,6 @@ function Face(props: { name: string; color: string }) {
   )
 }
 
-// A text field that shows the document's text as others change it, its caret staying where it was among what this one typed.
 function keep(field: HTMLTextAreaElement | HTMLInputElement, value: string) {
   if (field.value === value) return
   if (document.activeElement !== field) {
@@ -536,8 +530,6 @@ function Field(props: {
   )
 }
 
-// Everyone else's pointer, and the card each carries, over the board: where each is on its own screen, as a share of the
-// board's width and pixels down it.
 function Overlay(props: { peers: Peer[]; width: number; cards: Map<string, CardState>; board: () => HTMLElement }) {
   const line = (p: Peer) => {
     const drag = p.drag
@@ -557,8 +549,6 @@ function Overlay(props: { peers: Peer[]; width: number; cards: Map<string, CardS
     <div class="overlay" aria-hidden="true">
       <For each={props.peers} keyed={(p: Peer) => p.key}>
         {(p) => {
-          // Each peer's pointer and what it carries are made once, as it comes, and moved as it says where it is:
-          // what it says comes as a new object each time, which must not make them anew.
           const drag = () => p().drag
           const at = createMemo(() => line(p()))
           const card = () => props.cards.get(drag()?.key ?? "")

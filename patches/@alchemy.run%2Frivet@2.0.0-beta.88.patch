@@ -1,29 +1,19 @@
 diff --git a/lib/DurableObject.d.ts b/lib/DurableObject.d.ts
-index 2799b171285d8429c9972d900f1b376ad4dac11b..0d3a73ab01f03be61318818236c8d9c935471b71 100644
+index 2799b171285d8429c9972d900f1b376ad4dac11b..9bdee99481c4d50c2af2ee0893b945b2f8515438 100644
 --- a/lib/DurableObject.d.ts
 +++ b/lib/DurableObject.d.ts
-@@ -202,6 +202,12 @@ export interface ImageDurableObjectProps {
+@@ -202,6 +202,7 @@ export interface ImageDurableObjectProps {
       * reference.
       */
      image: Input<string>;
-+    /**
-+     * Environment of the nodes that run it, beside the `RIVET_*` its program
-+     * reads: each set as it is, a `Redacted` one kept apart where the host
-+     * keeps secrets apart (a Kubernetes Secret, Secret Manager).
-+     */
 +    env?: Record<string, Input<string | Redacted.Redacted<string>>>;
      main?: never;
      crate?: never;
      context?: never;
-@@ -233,6 +239,12 @@ export interface DockerfileDurableObjectProps {
+@@ -233,6 +234,7 @@ export interface DockerfileDurableObjectProps {
      dockerfile?: string | {
          readonly content: Input<string>;
      };
-+    /**
-+     * Environment of the nodes that run it, beside the `RIVET_*` its program
-+     * reads: each set as it is, a `Redacted` one kept apart where the host
-+     * keeps secrets apart (a Kubernetes Secret, Secret Manager).
-+     */
 +    env?: Record<string, Input<string | Redacted.Redacted<string>>>;
      main?: never;
      crate?: never;
@@ -89,36 +79,26 @@ index a62a85bc1358e74613fd8ee16750a38d92473d2c..0970749abcef0208b83683c16cbf99a5
              (yield* Path.Path).resolve(context ?? "."));
          }).pipe(Effect.provide(services), Effect.orDie),
 diff --git a/src/DurableObject.ts b/src/DurableObject.ts
-index e6cbe415f597d8d66d7a86193eea45193fcd2a1b..fbf5e73cd741a69899f662f769d5861e4afb102e 100644
+index e6cbe415f597d8d66d7a86193eea45193fcd2a1b..7b891f1120c956e1483bee753b09a31cc71692cb 100644
 --- a/src/DurableObject.ts
 +++ b/src/DurableObject.ts
-@@ -281,6 +281,12 @@ export interface ImageDurableObjectProps {
+@@ -281,6 +281,7 @@ export interface ImageDurableObjectProps {
     * reference.
     */
    image: Input<string>;
-+  /**
-+   * Environment of the nodes that run it, beside the `RIVET_*` its program
-+   * reads: each set as it is, a `Redacted` one kept apart where the host
-+   * keeps secrets apart (a Kubernetes Secret, Secret Manager).
-+   */
 +  env?: Record<string, Input<string | Redacted.Redacted<string>>>;
    main?: never;
    crate?: never;
    context?: never;
-@@ -311,6 +317,12 @@ export interface DockerfileDurableObjectProps {
+@@ -311,6 +312,7 @@ export interface DockerfileDurableObjectProps {
     * @default `${context}/Dockerfile`
     */
    dockerfile?: string | { readonly content: Input<string> };
-+  /**
-+   * Environment of the nodes that run it, beside the `RIVET_*` its program
-+   * reads: each set as it is, a `Redacted` one kept apart where the host
-+   * keeps secrets apart (a Kubernetes Secret, Secret Manager).
-+   */
 +  env?: Record<string, Input<string | Redacted.Redacted<string>>>;
    main?: never;
    crate?: never;
    image?: never;
-@@ -715,6 +727,7 @@ const rust = (id: string, props: RustDurableObjectProps) =>
+@@ -715,6 +717,7 @@ const rust = (id: string, props: RustDurableObjectProps) =>
  const image = (id: string, props: ImageDurableObjectProps) =>
    dockerfile(id, {
      dockerfile: { content: Output.interpolate`FROM ${props.image}\n` },
@@ -126,7 +106,7 @@ index e6cbe415f597d8d66d7a86193eea45193fcd2a1b..fbf5e73cd741a69899f662f769d5861e
    });
  
  /**
-@@ -731,6 +744,7 @@ const dockerfile = (id: string, props: DockerfileDurableObjectProps) =>
+@@ -731,6 +734,7 @@ const dockerfile = (id: string, props: DockerfileDurableObjectProps) =>
        id,
        context: props.context,
        dockerfile: props.dockerfile,
@@ -155,7 +135,7 @@ index 10d62c270e1dc06614b5e020a8cee9c9bab3e9dd..c500b61e8bead64e2e308befff7be34e
      }) => Effect.Effect<void>;
    }
 diff --git a/src/internal/PoolHost.ts b/src/internal/PoolHost.ts
-index b0c9e536e44eb1b5b09d8213d7d689a8d4da833c..7b934453e031cc2bdf1294676bbb30dfe81838bd 100644
+index b0c9e536e44eb1b5b09d8213d7d689a8d4da833c..63b0b105843e926c03ba8cb388e83c40a7cee9b5 100644
 --- a/src/internal/PoolHost.ts
 +++ b/src/internal/PoolHost.ts
 @@ -388,7 +388,7 @@ const makeHost = <Network, Req>(options: {
@@ -167,12 +147,11 @@ index b0c9e536e44eb1b5b09d8213d7d689a8d4da833c..7b934453e031cc2bdf1294676bbb30df
          // oxlint-disable-next-line effecttsgo/unsafe-effect-type-assertion -- `bind` is typed `any`; what it needs is the providers in `context`
          Effect.gen(function* () {
            // The Dockerfile's image is the node, built wherever the host builds images.
-@@ -396,7 +396,8 @@ const makeHost = <Network, Req>(options: {
+@@ -396,7 +396,7 @@ const makeHost = <Network, Req>(options: {
            const program = yield* stageDockerfileProgram(label, context, dockerfile);
            yield* deploy(
              { name: id, module: `dockerfile:${label}`, handler: "", external: true },
 -            {},
-+            // Its own program reads its env as it is: nothing packed, as a class's is for alchemy's runtime.
 +            Object.fromEntries(Object.entries(env ?? {}).map(([key, value]) => [key, output(value)])),
              resource.bind`Pool`(caller),
              () => program,

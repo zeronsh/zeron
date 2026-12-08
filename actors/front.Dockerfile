@@ -6,10 +6,8 @@ RUN apt-get update \
 RUN curl -fsSL "https://raw.githubusercontent.com/zeronsh/opm/${OPM_VERSION}/install.sh" \
   | OPM_VERSION="${OPM_VERSION}" OPM_INSTALL_DIR=/usr/local/bin sh
 WORKDIR /src
-# Dependencies and the compiler pinned in odin.toml, cached until the lock changes.
 COPY odin.toml odin.lock ./
 RUN opm sync --locked
-# zsp's front, as zsp ships it: the relay's public entry, in front of the actors (node.Dockerfile).
 RUN mkdir /out && opm build .opm/libs/zsp/relay/rivet/front --locked -o:speed -out:/out/front
 
 FROM debian:trixie-slim

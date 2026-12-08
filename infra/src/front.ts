@@ -12,11 +12,6 @@ import { CurrentTarget, HETZNER_LOCATION } from "./stage.ts";
 const PORT = 8787;
 const DOCKERFILE = fromRoot("actors", "front.Dockerfile");
 
-/**
- * The relay's front: where devices connect, at `ws://<front>/<space>`, and are passed to the relay's actors through the
- * engine's gateway with its token, which never leaves the front. It is what a Worker is to Durable Objects: the public
- * service in front of the actors, which themselves take no connection from devices.
- */
 export const Front = Effect.gen(function* () {
   const relay = yield* Relay;
   const env = {

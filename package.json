@@ -25,6 +25,7 @@
     "rivetkit": "3.1.2"
   },
   "scripts": {
+    "prepare": "git config core.hooksPath .githooks",
     "deploy": "bun run --cwd infra deploy",
     "destroy": "bun run --cwd infra destroy",
     "deploy:dev": "bun run --cwd infra deploy:dev",

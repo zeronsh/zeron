@@ -16,12 +16,10 @@ export default Alchemy.Stack(
       Hetzner.providers(),
       Rivet.providers(),
     ),
-    // Kept in the account, so that every machine that deploys sees the same stack.
     state: Cloudflare.state(),
   },
   Effect.gen(function* () {
     const front = yield* Front;
-    // What a space is joined with: the relay's address and its key, which devices pin.
     return { relay: front.url, key: front.key };
   }),
 );

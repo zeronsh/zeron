@@ -6,7 +6,6 @@ RUN apt-get update \
 RUN curl -fsSL "https://raw.githubusercontent.com/zeronsh/opm/${OPM_VERSION}/install.sh" \
   | OPM_VERSION="${OPM_VERSION}" OPM_INSTALL_DIR=/usr/local/bin sh
 WORKDIR /src
-# Dependencies and the compiler pinned in odin.toml, cached until the lock changes.
 COPY odin.toml odin.lock ./
 RUN opm sync --locked
 COPY actors actors

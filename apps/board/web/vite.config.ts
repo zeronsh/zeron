@@ -7,7 +7,6 @@ const board = "http://localhost:3001"
 export default defineConfig({
   plugins: [solid()],
   resolve: {
-    // zsp's TypeScript client, from the zsp the root odin.lock pins. Its worker and node come from build.sh, in public/zsp.
     alias: { zsp: fileURLToPath(new URL("../../../.opm/libs/zsp/web/src/browser.ts", import.meta.url)) },
   },
   optimizeDeps: { exclude: ["@ui-sdk/core"] },

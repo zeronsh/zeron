@@ -110,7 +110,6 @@ body {
 }
 .card[data-flash] { border-color: var(--flash); box-shadow: 0 0 0 3px color-mix(in oklch, var(--flash) 30%, transparent); transition: none; }
 .card[data-carried] { opacity: 0.45; border-style: dashed; border-color: var(--carrier); }
-/* Where this browser's drag would drop it: the card waits there, and a copy follows the pointer. */
 .card[data-dragging] { opacity: 0.35; border-style: dashed; box-shadow: none; }
 [data-drag-preview] {
   cursor: grabbing;
@@ -168,7 +167,6 @@ body {
 .delete[data-slot="button"]:hover { color: var(--bad); background: var(--ui-muted); }
 .delete svg { width: 12px; height: 12px; stroke: currentColor; stroke-width: 1.5; fill: none; }
 
-/* Others' pointers and what they carry. */
 .overlay { position: absolute; inset: 0; pointer-events: none; overflow: visible; z-index: 5; }
 .cursor {
   position: absolute; left: 0; top: 0;

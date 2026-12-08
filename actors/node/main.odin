@@ -5,8 +5,6 @@ import "core:os"
 import "libs:rivet"
 import zr "libs:zsp/relay/rivet/relay"
 
-// The actors: a ZSP relay's, one for each space, which keeps the space in its SQLite. RELAY_SECRET is the relay's (64
-// hex digits: openssl rand -hex 32). Devices reach a space through the relay's front, a service of its own (front.Dockerfile).
 main :: proc() {
 	context.logger = log.create_console_logger(.Info, {.Level, .Time, .Terminal_Color})
 

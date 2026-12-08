@@ -7,7 +7,6 @@ import {
 } from "@ui-sdk/core"
 import { createParts } from "@ui-sdk/solid/primitive"
 
-// A board of lists of cards, moved between them by pointer or keyboard: createTransfer, controlled by the document.
 type BoardOptions = {
   lists?: TransferLists
   onListsChange?: (lists: TransferLists, details: { key: string; from: string; to: string; index: number }) => void
@@ -72,7 +71,6 @@ const board = definePrimitive({
         "data-dragging": api.transfer.dragging(state, key) ? "" : undefined,
       }),
       on: {
-        // A press on the card's own text is for editing it: anywhere else, it picks the card up.
         pointerdown: (event, { api, key }) => {
           if (!editable(event)) api.transfer.pointerdown(event as PointerEvent, key)
         },
