@@ -1,0 +1,22 @@
+{
+  "name": "@zeron/board-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "zsp": "./build.sh",
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@solidjs/web": "2.0.5",
+    "@ui-sdk/core": "0.1.0-beta.24",
+    "@ui-sdk/solid": "0.1.0-beta.24",
+    "solid-js": "2.0.5"
+  },
+  "devDependencies": {
+    "@solidjs/vite-plugin": "3.0.1",
+    "typescript": "catalog:",
+    "vite": "8.4.1"
+  }
+}

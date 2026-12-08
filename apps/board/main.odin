@@ -13,9 +13,10 @@ devices going on apart and merging:
 
 	GET  /            the page
 	GET  /space       {"space", "relay": {"key", "url"}}: what a browser joins, and where: the way to the relay
-	POST /admit       a browser's key, as its device says it (128 hex digits): it may read and write the board
+	POST /admit       a browser's key, as its device says it (128 hex digits): it may read and write the board, and call the others
 	GET  /relay       {"cut": bool}; POST "cut" or "restore" to it to change that
-	GET  /zsp.js, /worker.js, /node.wasm   the bundle, from $BOARD_WEB or web/zsp (see web/build.sh)
+	GET  /assets/…, /zsp/…   the page's scripts and styles, and the ZSP node it runs: the page as built, in $BOARD_WEB or
+	                          web/dist (cd web && bun run zsp && bun run build)
 
 This device's node runs on the main thread, as a ZSP host's loop does; the server, and the way to the relay, on a thread of
 their own, an async runtime's. A browser's admission is handed to the node through a queue: its loop is woken, governs the
@@ -40,7 +41,6 @@ import "libs:zsp/host"
 import "libs:zsp/zsp"
 import "pkg:github.com/zeronsh/odinlibs/nbio"
 
-PAGE :: #load("web/index.html", string)
 SCOPE :: 1 // the one a space is made with
 
 // A browser's key, to admit: answered by the node's thread.
@@ -77,9 +77,9 @@ main :: proc() {
 		served.port = port
 	}
 	served.via = served.port + 1
-	served.bundle = os.lookup_env("BOARD_WEB", context.allocator) or_else join(filepath.dir(#file), "web/zsp", context.allocator)
-	if !os.exists(join(served.bundle, "node.wasm")) {
-		fail("no ZSP bundle in ", served.bundle, ": build it with apps/board/web/build.sh, or say where it is in BOARD_WEB\n")
+	served.bundle = os.lookup_env("BOARD_WEB", context.allocator) or_else join(filepath.dir(#file), "web/dist", context.allocator)
+	if !os.exists(join(served.bundle, "index.html")) || !os.exists(join(served.bundle, "zsp/node.wasm")) {
+		fail("no page built in ", served.bundle, ": cd apps/board/web && bun run zsp && bun run build, or say where it is in BOARD_WEB\n")
 	}
 
 	at := strings.trim_prefix(url, "ws://")
@@ -133,7 +133,7 @@ main :: proc() {
 		served.waiting = {}
 		sync.mutex_unlock(&served.mutex)
 		for a in waiting {
-			_, a.err = host.space_govern(opened, host.Admit{a.key, SCOPE, {.Read, .Write}})
+			_, a.err = host.space_govern(opened, host.Admit{a.key, SCOPE, {.Read, .Write, .Call}})
 			async.sema_post(&a.done)
 		}
 		delete(waiting)
@@ -170,7 +170,7 @@ serve :: proc() {
 handle :: proc(request: ^http.Request, response: ^http.Response) {
 	switch request.path {
 	case "/":
-		http.respond_html(response, PAGE)
+		file(response, "index.html")
 	case "/space":
 		// The way to the relay, on whichever host the page was asked of.
 		name := http.header(request, "host") or_else "localhost"
@@ -213,12 +213,13 @@ handle :: proc(request: ^http.Request, response: ^http.Response) {
 			return
 		}
 		http.respond_json(response, 200, transmute([]byte)fmt.tprintf(`{{"cut":%v}}`, sync.atomic_load(&way.cut)))
-	case "/zsp.js", "/worker.js":
-		file(response, request.path[1:], "text/javascript; charset=utf-8")
-	case "/node.wasm":
-		file(response, request.path[1:], "application/wasm")
 	case:
-		http.respond_text(response, 404, "not found")
+		name := request.path[1:]
+		if request.method != "GET" || !(strings.has_prefix(name, "assets/") || strings.has_prefix(name, "zsp/")) || strings.contains(name, "..") {
+			http.respond_text(response, 404, "not found")
+			return
+		}
+		file(response, name)
 	}
 }
 
@@ -247,14 +248,30 @@ admit :: proc(text: string, response: ^http.Response) {
 	http.respond_text(response, 200, "admitted")
 }
 
-file :: proc(response: ^http.Response, name, content_type: string) {
+file :: proc(response: ^http.Response, name: string) {
 	data, err := os.read_entire_file(join(served.bundle, name), context.temp_allocator)
 	if err != nil {
 		http.respond_text(response, 404, "not found")
 		return
 	}
-	http.respond(response, 200, data, content_type)
-	response.headers["cache-control"] = "no-cache"
+	type := "application/octet-stream"
+	switch filepath.ext(name) {
+	case ".html":
+		type = "text/html; charset=utf-8"
+	case ".js":
+		type = "text/javascript; charset=utf-8"
+	case ".css":
+		type = "text/css; charset=utf-8"
+	case ".wasm":
+		type = "application/wasm"
+	case ".svg":
+		type = "image/svg+xml"
+	case ".woff2":
+		type = "font/woff2"
+	}
+	http.respond(response, 200, data, type)
+	// What a build names by its content may be kept for good; the rest is asked about again.
+	response.headers["cache-control"] = "public, max-age=31536000, immutable" if strings.has_prefix(name, "assets/") else "no-cache"
 }
 
 // The way to the relay: each connection a browser makes, carried to the relay byte for byte, both ways; while cut, every

@@ -5,7 +5,8 @@
   "packageManager": "bun@1.4.5",
   "workspaces": {
     "packages": [
-      "infra"
+      "infra",
+      "apps/board/web"
     ],
     "catalog": {
       "@alchemy.run/cloudflare": "2.0.0-beta.88",
