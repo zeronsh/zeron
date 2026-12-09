@@ -47,6 +47,8 @@ use crate::engine::{
 };
 
 const TEMPLATES_LOOK: Duration = Duration::from_secs(2);
+const MISSING_ENTRY_RESCAN_TIMEOUT: Duration = Duration::from_secs(10);
+const MISSING_SNAPSHOT_PROBLEM: &str = "Its snapshot files are missing on disk; it wasn't loaded.";
 const LAUNCH_SETTLES: Duration = Duration::from_secs(20);
 const INBOX: usize = 256;
 const REQUESTS: usize = 32;
@@ -575,6 +577,21 @@ impl MissingEntryRecovery {
             }
         }
     }
+}
+
+fn exhausted_missing_snapshot_problem(
+    item: &Item,
+    loaded: &[Plugin],
+    missing_recovery: &MissingEntryRecovery,
+    conn_gen: u64,
+) -> Option<&'static str> {
+    if item.status() != "on" || loaded.iter().any(|p| p.name == item.id()) {
+        return None;
+    }
+    let plugin = item.plugin()?;
+    missing_recovery
+        .is_exhausted(item.id(), conn_gen, item.hash(), &plugin.entry)
+        .then_some(MISSING_SNAPSHOT_PROBLEM)
 }
 
 fn entry_is_file(path: &Path) -> bool {
@@ -2204,7 +2221,9 @@ impl Bridge {
     fn spawn_missing_entry_rescan(&self, rpc: Rpc, conn_gen: u64) {
         let me = Rc::downgrade(&self.me());
         self.tasks.spawn(async move {
-            let result = rpc.call("ListPlugins", json!({})).await;
+            let result = rpc
+                .call_with_timeout("ListPlugins", json!({}), MISSING_ENTRY_RESCAN_TIMEOUT)
+                .await;
             let Some(b) = me.upgrade() else { return };
             if b.connection_gen.get() != conn_gen {
                 return;
@@ -2681,57 +2700,68 @@ impl Bridge {
     fn publish_page_now(&self) {
         let (ids, classes, tree) = self.elements_report().map(|r| elements::from_report(&r)).unwrap_or_default();
         let contributions = self.host.contributions();
-        let items: Vec<Item> = self
-            .items
-            .borrow()
-            .iter()
-            .map(|i| {
-                let mut i = i.clone();
-                if let Some(why) = self.failed_plugins.borrow().why(i.id()) {
-                    i.json["failed"] = Json::String(why.to_string());
-                }
-                if let Some(lost) = SHORTCUTS_TAKEN.with(|t| t.borrow().get(i.id()).cloned())
-                    && !lost.is_empty()
-                {
-                    let name_of = |id: &str| self.item(id).map_or_else(|| id.to_string(), |p| p.name().to_string());
-                    i.json["problem"] = Json::String(shortcut_notice(&lost, name_of));
-                }
-                if let Some((hash, words)) = self.problems.borrow().get(i.id())
-                    && hash == i.hash()
-                {
-                    i.json["problem"] = Json::String(words.clone());
-                }
-                if i.status() == "on" {
-                    let mine: Vec<&zgx_script::ContributionReport> = contributions.iter().filter(|c| c.plugin == i.id()).collect();
-                    let nowhere: std::collections::BTreeSet<String> = mine
-                        .iter()
-                        .filter(|c| c.matches == 0 && c.error.is_none() && !ids.is_empty())
-                        .map(|c| c.target.clone())
-                        .collect();
-                    let mut missing: Vec<Json> = Vec::new();
-                    for target in elements::not_shown(&nowhere, &ids, &classes) {
-                        let place = Json::String(elements::place(&target).to_string());
-                        if !missing.contains(&place) {
-                            missing.push(place);
+        let conn_gen = self.connection_gen.get();
+        let items: Vec<Item> = {
+            let loaded = self.loaded.borrow();
+            let missing_entries = self.missing_entries.borrow();
+            self.items
+                .borrow()
+                .iter()
+                .map(|i| {
+                    let mut i = i.clone();
+                    if let Some(why) = self.failed_plugins.borrow().why(i.id()) {
+                        i.json["failed"] = Json::String(why.to_string());
+                    }
+                    if let Some(lost) = SHORTCUTS_TAKEN.with(|t| t.borrow().get(i.id()).cloned())
+                        && !lost.is_empty()
+                    {
+                        let name_of = |id: &str| self.item(id).map_or_else(|| id.to_string(), |p| p.name().to_string());
+                        i.json["problem"] = Json::String(shortcut_notice(&lost, name_of));
+                    }
+                    if let Some((hash, words)) = self.problems.borrow().get(i.id())
+                        && hash == i.hash()
+                    {
+                        i.json["problem"] = Json::String(words.clone());
+                    }
+                    if i.status() == "on" {
+                        let mine: Vec<&zgx_script::ContributionReport> = contributions.iter().filter(|c| c.plugin == i.id()).collect();
+                        let nowhere: std::collections::BTreeSet<String> = mine
+                            .iter()
+                            .filter(|c| c.matches == 0 && c.error.is_none() && !ids.is_empty())
+                            .map(|c| c.target.clone())
+                            .collect();
+                        let mut missing: Vec<Json> = Vec::new();
+                        for target in elements::not_shown(&nowhere, &ids, &classes) {
+                            let place = Json::String(elements::place(&target).to_string());
+                            if !missing.contains(&place) {
+                                missing.push(place);
+                            }
+                        }
+                        if !missing.is_empty() {
+                            i.json["hidden"] = Json::Array(missing);
+                        }
+                        if i.json["problem"].is_null()
+                            && i.json["failed"].is_null()
+                            && let Some(why) =
+                                exhausted_missing_snapshot_problem(&i, &loaded, &missing_entries, conn_gen)
+                        {
+                            i.json["problem"] = Json::String(why.to_string());
+                        }
+                        if i.json["problem"].is_null()
+                            && let Some(c) = mine.iter().find(|c| c.error.is_some())
+                        {
+                            i.json["problem"] = Json::String(problem_words(i.name(), &c.target, None, c.error.as_deref().unwrap_or("")));
+                        }
+                        if i.json["problem"].is_null()
+                            && let Some(slow) = self.costs.borrow().get(i.id()).and_then(surfaces::cost_words)
+                        {
+                            i.json["problem"] = Json::String(slow);
                         }
                     }
-                    if !missing.is_empty() {
-                        i.json["hidden"] = Json::Array(missing);
-                    }
-                    if i.json["problem"].is_null()
-                        && let Some(c) = mine.iter().find(|c| c.error.is_some())
-                    {
-                        i.json["problem"] = Json::String(problem_words(i.name(), &c.target, None, c.error.as_deref().unwrap_or("")));
-                    }
-                    if i.json["problem"].is_null()
-                        && let Some(slow) = self.costs.borrow().get(i.id()).and_then(surfaces::cost_words)
-                    {
-                        i.json["problem"] = Json::String(slow);
-                    }
-                }
-                i
-            })
-            .collect();
+                    i
+                })
+                .collect()
+        };
         let mut page = page_value(self.state.get(), self.dirs.borrow().as_ref(), &items, &[]);
         if let Value::Map(fields) = &page {
             let mut fields: Vec<(std::rc::Rc<str>, Value)> = fields.to_vec();
@@ -5380,20 +5410,28 @@ mod tests {
         assert!(!rec.begin_rescan_if_needed(&missing, 1), "duplicate rescan while inflight must coalesce");
         assert!(rec.is_withheld("greenlight", 1, "9c46d4d7adcf05ba", &snap_vanished.join("init.luau")));
 
-        // Rescan completes while snapshot is STILL absent -> transitions to Exhausted and never spins.
+        // Rescan completes while snapshot is STILL absent -> transitions to Exhausted,
+        // surfaces a recoverable problem in Settings, and never spins rescans.
         rec.finish_rescan(1);
         assert!(rec.is_exhausted("greenlight", 1, "9c46d4d7adcf05ba", &snap_vanished.join("init.luau")));
         let (want2, missing2) = partition_ready_plugins(&items, &mut failed, &rec, 1, entry_is_file);
         assert_eq!(want2.len(), 1);
         assert_eq!(missing2.len(), 1);
         assert!(!rec.begin_rescan_if_needed(&missing2, 1), "exhausted entry must not spin rescans");
+        assert_eq!(
+            exhausted_missing_snapshot_problem(&items[1], &want2, &rec, 1),
+            Some(MISSING_SNAPSHOT_PROBLEM)
+        );
+        assert_eq!(exhausted_missing_snapshot_problem(&items[0], &want2, &rec, 1), None);
 
-        // Snapshot reappears on disk -> Exhausted is NOT withheld, so greenlight loads cleanly.
+        // Snapshot reappears on disk -> Exhausted is NOT withheld, so greenlight loads cleanly
+        // and the recoverable missing-snapshot problem clears immediately.
         std::fs::create_dir_all(&snap_vanished).unwrap();
         std::fs::write(snap_vanished.join("init.luau"), "-- restored").unwrap();
         let (want3, missing3) = partition_ready_plugins(&items, &mut failed, &rec, 1, entry_is_file);
         assert_eq!(want3.len(), 2);
         assert!(missing3.is_empty());
+        assert_eq!(exhausted_missing_snapshot_problem(&items[1], &want3, &rec, 1), None);
 
         // A TOCTOU failure while another rescan is in flight queues as Pending so the
         // earlier rescan does not falsely exhaust it.
