@@ -52,6 +52,7 @@ const RELAY_KIND = " relay";
 export const NUDGE_KIND = "nudge";
 const NUDGE_ACK_KIND = "nudgeAck";
 const NUDGE_RETRY_MS = 5000;
+export const FRESH_NUDGE_RESERVE = 8;
 export const MAX_FAST_NUDGE_RETRIES = 6;
 export const NUDGE_SLOW_BACKOFF_BASE_MS = 30_000;
 export const NUDGE_MAX_BACKOFF_MS = 15 * 60_000;
@@ -126,24 +127,37 @@ export class DeviceRoom implements DurableObject {
     this.owner = userId;
   }
 
-  private enqueueAlarmOp(target: number | null): void {
-    if (this.purged || this.purgeFlight) return;
+  private enqueueAlarmOp(target: number | null, propagateError = false): Promise<void> {
+    if (this.purged || this.purgeFlight) return Promise.resolve();
     const epoch = ++this.alarmEpoch;
     this.alarmAt = target;
+    let opErr: unknown;
     const run = async (): Promise<void> => {
       if (this.alarmEpoch !== epoch || this.purged || this.purgeFlight) return;
       try {
         if (target === null) await this.ctx.storage.deleteAlarm();
         else await this.ctx.storage.setAlarm(target);
-      } catch {
+      } catch (err) {
         if (this.alarmEpoch === epoch) this.alarmAt = undefined;
+        if (propagateError) {
+          opErr = err;
+        } else {
+          console.warn("device-room: alarm storage op failed", target === null ? "delete" : "set", String(err));
+        }
       }
     };
-    const p = (this.alarmChain ? this.alarmChain.then(run) : run()).finally(() => {
-      if (this.alarmChain === p) this.alarmChain = undefined;
+    const prev = this.alarmChain;
+    const chain = (prev ? prev.then(run, run) : run()).finally(() => {
+      if (this.alarmChain === chain) this.alarmChain = undefined;
     });
-    this.alarmChain = p;
-    this.ctx.waitUntil(p);
+    this.alarmChain = chain;
+    if (!propagateError) {
+      this.ctx.waitUntil(chain);
+      return chain;
+    }
+    return chain.then(() => {
+      if (opErr !== undefined) throw opErr;
+    });
   }
 
   private getNudgeRetries(): number {
@@ -172,31 +186,42 @@ export class DeviceRoom implements DurableObject {
     }
   }
 
-  private ensureNudgeAlarm(respectRetryBudget = true): void {
+  private ensureNudgeAlarm(respectRetryBudget = true, propagateError = false): Promise<void> {
     const delayMs = respectRetryBudget ? nudgeRetryDelayMs(this.getNudgeRetries()) : NUDGE_RETRY_MS;
     const now = Date.now();
     const target = now + delayMs;
     if (this.alarmAt !== undefined && this.alarmAt !== null && this.alarmAt > now && this.alarmAt <= target) {
-      return;
+      return Promise.resolve();
     }
-    this.enqueueAlarmOp(target);
+    return this.enqueueAlarmOp(target, propagateError);
   }
 
-  private clearNudgeAlarm(): void {
-    if (this.alarmAt === null) return;
-    this.enqueueAlarmOp(null);
+  private clearNudgeAlarm(propagateError = false): Promise<void> {
+    if (this.alarmAt === null) return Promise.resolve();
+    return this.enqueueAlarmOp(null, propagateError);
   }
 
-  private hasOpenHost(exclude?: WebSocket): boolean {
+  private openCurrentHost(exclude?: WebSocket): WebSocket | undefined {
+    let latest: WebSocket | undefined;
+    let latestJoinedAt = -1;
     for (const host of this.ctx.getWebSockets(HOST_TAG)) {
       if (host === exclude || host.readyState !== WebSocket.OPEN) continue;
       const state = host.deserializeAttachment() as SocketState | null;
-      if (this.currentHostSocketId !== undefined && (!state || socketKey(state) !== this.currentHostSocketId)) {
+      if (this.currentHostSocketId !== undefined) {
+        if (state && socketKey(state) === this.currentHostSocketId) return host;
         continue;
       }
-      return true;
+      const joinedAt = state?.joinedAt ?? 0;
+      if (latest === undefined || joinedAt >= latestJoinedAt) {
+        latest = host;
+        latestJoinedAt = joinedAt;
+      }
     }
-    return false;
+    return latest;
+  }
+
+  private hasOpenHost(exclude?: WebSocket): boolean {
+    return this.openCurrentHost(exclude) !== undefined;
   }
 
   private liveHost(exclude?: WebSocket): WebSocket | undefined {
@@ -380,11 +405,38 @@ export class DeviceRoom implements DurableObject {
       if (this.purgeFlight || this.checkPurged()) return purgedResponse();
       const chatId = body?.chatId;
       if (!chatId || !CHAT_ID_RE.test(chatId)) return json({ error: "bad_chat_id" }, 400);
-      const queued = enqueueNudge(this.ctx.storage.sql, chatId);
+      const token = crypto.randomUUID();
+      const queued = enqueueNudge(this.ctx.storage.sql, chatId, token);
       const host = this.liveHost();
-      if (host) this.replayNudges(host, undefined, "reconcile-if-pending");
+      let delivered = false;
+      if (host) {
+        const state = host.deserializeAttachment() as SocketState;
+        void this.replayNudges(host, state, "reconcile-if-pending");
+        if (!state.nudgeAck) {
+          delivered = true;
+        } else if (queued) {
+          const key = socketKey(state);
+          const inflight = this.nudgeInflight.get(key) ?? new Map<string, string>();
+          if (inflight.has(token)) {
+            delivered = true;
+          } else if (inflight.size < NUDGE_PAGE + FRESH_NUDGE_RESERVE) {
+            // Bounded fresh-wake reserve so newly queued chats reach a recovered
+            // host immediately even when the 64-slot page is filled by stalled
+            // earlier receipts in slow backoff, without resetting their deadline.
+            this.deliver(
+              host,
+              { s: chatId, k: NUDGE_KIND },
+              new TextEncoder().encode(JSON.stringify({ chatId, token }))
+            );
+            inflight.set(token, chatId);
+            this.nudgeInflight.set(key, inflight);
+            void this.ensureNudgeAlarm(true);
+            delivered = true;
+          }
+        }
+      }
       if (!queued) return json({ error: "nudge_queue_full", retryable: true }, 503);
-      return json({ delivered: !!host, queued: true });
+      return json({ delivered, queued: true });
     }
 
     return new Response("not found", { status: 404 });
@@ -394,8 +446,9 @@ export class DeviceRoom implements DurableObject {
     host: WebSocket,
     preloadedState?: SocketState,
     alarmPolicy: "known" | "reconcile-if-pending" | "always-clear" = "known",
-    isAlarmRetry = false
-  ): void {
+    isAlarmRetry = false,
+    propagateAlarmError = false
+  ): Promise<void> {
     const state = preloadedState ?? (host.deserializeAttachment() as SocketState);
     const key = socketKey(state);
     const inflight = this.nudgeInflight.get(key) ?? new Map<string, string>();
@@ -432,14 +485,16 @@ export class DeviceRoom implements DurableObject {
       if (isAlarmRetry && state.nudgeAck) {
         this.setNudgeRetries(this.getNudgeRetries() + 1);
       }
-      this.ensureNudgeAlarm(Boolean(state.nudgeAck));
-    } else if (
+      return this.ensureNudgeAlarm(Boolean(state.nudgeAck), propagateAlarmError);
+    }
+    if (
       alarmPolicy === "always-clear" ||
       (alarmPolicy === "reconcile-if-pending" && sawPending) ||
       (this.alarmAt !== undefined && this.alarmAt !== null)
     ) {
-      this.clearNudgeAlarm();
+      return this.clearNudgeAlarm(propagateAlarmError);
     }
+    return Promise.resolve();
   }
 
   async alarm(): Promise<void> {
@@ -448,9 +503,27 @@ export class DeviceRoom implements DurableObject {
     this.alarmAt = null;
     this.nudgeInflight.clear();
     const host = this.liveHost();
-    if (!host) return;
+    if (!host) {
+      // If the current host socket is still OPEN (e.g., temporary heartbeat lapse)
+      // and deliverable nudges remain, rearm at the bounded backoff interval so
+      // once automatic pings restore liveness the backlog still gets delivered.
+      const openHost = this.openCurrentHost();
+      if (openHost) {
+        const state = openHost.deserializeAttachment() as SocketState;
+        const hasDeliverable = pendingNudges(this.ctx.storage.sql).some(
+          (row) => state.nudgeAck || row.chat_id !== "*"
+        );
+        if (hasDeliverable) {
+          if (state.nudgeAck) {
+            this.setNudgeRetries(this.getNudgeRetries() + 1);
+          }
+          await this.ensureNudgeAlarm(Boolean(state.nudgeAck), true);
+        }
+      }
+      return;
+    }
     const state = host.deserializeAttachment() as SocketState;
-    this.replayNudges(host, state, "known", Boolean(state.nudgeAck));
+    await this.replayNudges(host, state, "known", Boolean(state.nudgeAck), true);
   }
 
   webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): void {

@@ -15,17 +15,21 @@ export function ensureNudges(sql: SqlStorage): void {
   sql.exec("CREATE TABLE IF NOT EXISTS nudge_reconcile (id INTEGER PRIMARY KEY CHECK(id=1), token TEXT NOT NULL)");
 }
 
-export function enqueueNudge(sql: SqlStorage, chatId: string): boolean {
+export function enqueueNudge(sql: SqlStorage, chatId: string, token = crypto.randomUUID()): boolean {
   const exists = [...sql.exec("SELECT 1 FROM pending_nudges WHERE chat_id=?", chatId)].length > 0;
   if (!exists) {
     const count = [...sql.exec("SELECT count(*) AS n FROM pending_nudges")][0].n as number;
     if (count >= NUDGE_CAP) {
-      sql.exec("INSERT INTO nudge_reconcile VALUES (1,?) ON CONFLICT(id) DO UPDATE SET token=excluded.token", crypto.randomUUID());
+      sql.exec("INSERT INTO nudge_reconcile VALUES (1,?) ON CONFLICT(id) DO UPDATE SET token=excluded.token", token);
       return false;
     }
   }
-  sql.exec("INSERT INTO pending_nudges(chat_id,queued_at,token) VALUES (?,?,?) ON CONFLICT(chat_id) DO UPDATE SET queued_at=excluded.queued_at,token=excluded.token",
-    chatId, Date.now(), crypto.randomUUID());
+  sql.exec(
+    "INSERT INTO pending_nudges(chat_id,queued_at,token) VALUES (?,?,?) ON CONFLICT(chat_id) DO UPDATE SET queued_at=excluded.queued_at,token=excluded.token",
+    chatId,
+    Date.now(),
+    token
+  );
   return true;
 }
 

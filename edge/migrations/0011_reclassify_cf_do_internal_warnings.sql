@@ -1,17 +1,29 @@
 -- Reclassify existing Edge Durable Object opaque Cloudflare internal error
 -- issues (`Error: internal error; reference = <ref>`) from `error` to `warning`
--- for strictly DO-only routes (excluding mixed-binding routes such as
--- `/auth/me*`, `/auth/orgs*`, `/c/:username*`, and `/@:username*` that also
--- call R2, WorkOS, Browser Rendering, or D1). Historical `error_events` rows
--- remain unchanged.
+-- for strictly DO-only routes (excluding Vault service bindings and
+-- mixed-binding routes such as `/auth/me*`, `/auth/orgs*`, `/cards/:username`,
+-- `/c/:username*`, and `/@:username*` that also call R2, Cache API, WorkOS,
+-- Browser Rendering, or D1). Historical `error_events` rows remain unchanged.
 --
 -- Rollout note: `edge/scripts/card-assets.mjs` applies pending D1 migrations
 -- before `wrangler deploy`. Post-deploy classified DO errors use the distinct
 -- `CloudflareInternalDurableObjectError` message prefix (so they never collide
--- with unclassified non-DO errors on mixed-binding routes), and the existing
--- daily `runErrorRetentionCron` runs a bounded, error-isolated copy of this
--- statement after retention pruning so any pure-DO issue recorded by an older
--- Worker during the deploy window is repaired automatically after cutover.
+-- with unclassified non-DO errors on mixed-binding routes). `error_backfills`
+-- tracks a single bounded, PK-cursored post-cutover pass in
+-- `runErrorRetentionCron` (<= 500 rows examined per invocation, stopping
+-- permanently once `done_at` is set) so any pure-DO issue recorded by an older
+-- Worker during the deploy window is repaired automatically with zero
+-- recurring scan cost afterward.
+CREATE TABLE IF NOT EXISTS error_backfills (
+  name TEXT PRIMARY KEY,
+  cursor_id TEXT NOT NULL DEFAULT '',
+  done_at INTEGER
+);
+
+INSERT INTO error_backfills (name, cursor_id, done_at)
+VALUES ('cf_do_internal_warnings_v1', '', NULL)
+ON CONFLICT(name) DO NOTHING;
+
 UPDATE error_issues
 SET severity = 'warning'
 WHERE id IN (
@@ -49,8 +61,7 @@ WHERE id IN (
         '/diff/:id',
         '/snapshot/:id',
         '/append/:id',
-        '/cloud/:orgId',
-        '/vault/:orgId'
+        '/cloud/:orgId'
       )
       OR substr(loc, instr(loc, ' ') + 1) GLOB '/chat2/:id/*'
       OR substr(loc, instr(loc, ' ') + 1) GLOB '/device/:id/*'
@@ -61,6 +72,5 @@ WHERE id IN (
       OR substr(loc, instr(loc, ' ') + 1) GLOB '/preview/:orgId/*'
       OR substr(loc, instr(loc, ' ') + 1) GLOB '/cloud/:orgId/*'
       OR substr(loc, instr(loc, ' ') + 1) GLOB '/runner/*'
-      OR substr(loc, instr(loc, ' ') + 1) GLOB '/vault/:orgId/*'
     )
 );

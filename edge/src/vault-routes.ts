@@ -18,12 +18,6 @@ import {
 } from "../vault/src/api";
 import type { Verified } from "./auth";
 import type { Env } from "./env";
-import {
-  CloudflareInternalDurableObjectError,
-  isCloudflareInternalDurableObjectError,
-  isOverloadedDurableObjectError,
-  OverloadedDurableObjectError
-} from "./errors";
 import { callDurableObjectRpc } from "./forward";
 import { json, readJsonBody } from "./http";
 import { cloudAccountName } from "./cloud/policy";
@@ -148,12 +142,6 @@ export const handleVaultRoute = async (
     try {
       return vaultResponse(forClient(await run(), understood));
     } catch (e) {
-      if (isOverloadedDurableObjectError(e)) {
-        throw new OverloadedDurableObjectError(e);
-      }
-      if (isCloudflareInternalDurableObjectError(e)) {
-        throw new CloudflareInternalDurableObjectError(e, { safeToRetry: false, afterRetry: false });
-      }
       console.error("vault rpc failed", String(e));
       return json({ error: "unavailable", message: "The credential vault is unavailable." }, 503);
     }

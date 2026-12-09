@@ -683,7 +683,87 @@ export const handleErrorIngest = async (
   );
 };
 
-const RECLASSIFY_CF_DO_INTERNAL_CANDIDATE_QUERY = `SELECT id FROM (
+const CF_DO_BACKFILL_NAME = "cf_do_internal_warnings_v1";
+const CF_DO_BACKFILL_SCAN_LIMIT = 500;
+const CF_DO_FP_PREFIX = "worker_error|edge|";
+const CF_DO_FP_SUFFIX = "|Error: internal error; reference = <ref>";
+
+const PURE_DO_EXACT_LOCATIONS = new Set<string>([
+  "GET /admin/users",
+  "GET /admin/organizations",
+  "GET /admin/badges",
+  "POST /admin/badges",
+  "POST /admin/badges/grant",
+  "POST /admin/badges/revoke",
+  "GET /username",
+  "GET /username/check",
+  "POST /stripe/webhook"
+]);
+
+const PURE_DO_EXACT_PATHS = new Set<string>([
+  "/plugin-keys",
+  "/plugin-keys/:key",
+  "/onboarding",
+  "/tail/:id",
+  "/stats/:id",
+  "/diff/:id",
+  "/snapshot/:id",
+  "/append/:id",
+  "/cloud/:orgId"
+]);
+
+const PURE_DO_PATH_PREFIXES: readonly string[] = [
+  "/chat2/:id/",
+  "/device/:id/",
+  "/device/cloud-:id/",
+  "/registry/:orgId/",
+  "/session/:id/",
+  "/workspace/:orgId/",
+  "/preview/:orgId/",
+  "/cloud/:orgId/",
+  "/runner/"
+];
+
+/** True iff an `error_issues` row is an elevated pre-deploy opaque Cloudflare
+ * internal error on a strictly DO-only Edge route (excluding Vault service
+ * bindings and mixed-binding routes). */
+export const isPureDurableObjectOpaqueIssue = (row: {
+  readonly kind: string;
+  readonly source: string;
+  readonly severity: string;
+  readonly fingerprint: string;
+}): boolean => {
+  if (row.kind !== "worker_error" || row.source !== "edge" || row.severity !== "error") return false;
+  const fp = row.fingerprint;
+  if (fp.length <= CF_DO_FP_PREFIX.length + CF_DO_FP_SUFFIX.length) return false;
+  if (!fp.startsWith(CF_DO_FP_PREFIX) || !fp.endsWith(CF_DO_FP_SUFFIX)) return false;
+  const loc = fp.slice(CF_DO_FP_PREFIX.length, fp.length - CF_DO_FP_SUFFIX.length);
+  const sp = loc.indexOf(" ");
+  if (sp <= 0) return false;
+  if (PURE_DO_EXACT_LOCATIONS.has(loc)) return true;
+  const path = loc.slice(sp + 1);
+  if (PURE_DO_EXACT_PATHS.has(path)) return true;
+  return PURE_DO_PATH_PREFIXES.some((prefix) => path.startsWith(prefix));
+};
+
+/** Idempotent D1 backfill shared with `0011_reclassify_cf_do_internal_warnings.sql`.
+ * Strictly scoped to pure Durable Object routes (excluding Vault service
+ * bindings and mixed-binding routes that also call R2, Cache API, WorkOS,
+ * Browser Rendering, or D1). */
+export const RECLASSIFY_CF_DO_INTERNAL_SQL = `CREATE TABLE IF NOT EXISTS error_backfills (
+  name TEXT PRIMARY KEY,
+  cursor_id TEXT NOT NULL DEFAULT '',
+  done_at INTEGER
+);
+
+INSERT INTO error_backfills (name, cursor_id, done_at)
+VALUES ('cf_do_internal_warnings_v1', '', NULL)
+ON CONFLICT(name) DO NOTHING;
+
+UPDATE error_issues
+SET severity = 'warning'
+WHERE id IN (
+  SELECT id FROM (
     SELECT
       id,
       substr(fingerprint, 19, length(fingerprint) - 59) AS loc
@@ -717,8 +797,7 @@ const RECLASSIFY_CF_DO_INTERNAL_CANDIDATE_QUERY = `SELECT id FROM (
         '/diff/:id',
         '/snapshot/:id',
         '/append/:id',
-        '/cloud/:orgId',
-        '/vault/:orgId'
+        '/cloud/:orgId'
       )
       OR substr(loc, instr(loc, ' ') + 1) GLOB '/chat2/:id/*'
       OR substr(loc, instr(loc, ' ') + 1) GLOB '/device/:id/*'
@@ -729,26 +808,48 @@ const RECLASSIFY_CF_DO_INTERNAL_CANDIDATE_QUERY = `SELECT id FROM (
       OR substr(loc, instr(loc, ' ') + 1) GLOB '/preview/:orgId/*'
       OR substr(loc, instr(loc, ' ') + 1) GLOB '/cloud/:orgId/*'
       OR substr(loc, instr(loc, ' ') + 1) GLOB '/runner/*'
-      OR substr(loc, instr(loc, ' ') + 1) GLOB '/vault/:orgId/*'
-    )`;
-
-/** Idempotent D1 backfill shared with `0011_reclassify_cf_do_internal_warnings.sql`.
- * Strictly scoped to pure Durable Object routes (excluding mixed-binding routes
- * that also call R2, WorkOS, Browser Rendering, or D1). */
-export const RECLASSIFY_CF_DO_INTERNAL_SQL = `UPDATE error_issues
-SET severity = 'warning'
-WHERE id IN (
-  ${RECLASSIFY_CF_DO_INTERNAL_CANDIDATE_QUERY}
+    )
 );`;
 
-/** Bounded daily backfill query executed independently AFTER retention pruning
- * so a large backlog makes steady progress and can never block expiry deletes. */
-const RECLASSIFY_CF_DO_INTERNAL_BATCH_SQL = `UPDATE error_issues
-SET severity = 'warning'
-WHERE id IN (
-  ${RECLASSIFY_CF_DO_INTERNAL_CANDIDATE_QUERY}
-  LIMIT 500
-);`;
+/** Bounded, cursored post-cutover backfill pass: examines at most
+ * `CF_DO_BACKFILL_SCAN_LIMIT` primary-key-ordered `error_issues` rows per run
+ * and stops permanently once `done_at` is recorded, so steady-state daily
+ * retention incurs zero scans on `error_issues`. */
+const runPostCutoverDoBackfill = async (db: D1Database, nowMs: number): Promise<void> => {
+  const state = await db
+    .prepare("SELECT cursor_id, done_at FROM error_backfills WHERE name = ?")
+    .bind(CF_DO_BACKFILL_NAME)
+    .first<{ cursor_id: string; done_at: number | null }>();
+  if (!state || state.done_at !== null) return;
+
+  const pageRes = await db
+    .prepare(
+      `SELECT id, fingerprint, kind, source, severity
+       FROM error_issues
+       WHERE id > ?
+       ORDER BY id ASC
+       LIMIT ?`
+    )
+    .bind(state.cursor_id, CF_DO_BACKFILL_SCAN_LIMIT)
+    .all<{ id: string; fingerprint: string; kind: string; source: string; severity: string }>();
+  const rows = pageRes.results ?? [];
+  const matchingIds = rows.filter(isPureDurableObjectOpaqueIssue).map((r) => r.id);
+  const nextCursor = rows.length > 0 ? rows[rows.length - 1]!.id : state.cursor_id;
+  const doneAt = rows.length < CF_DO_BACKFILL_SCAN_LIMIT ? nowMs : null;
+
+  for (let i = 0; i < matchingIds.length; i += 100) {
+    const chunk = matchingIds.slice(i, i + 100);
+    await db.batch(
+      chunk.map((id) =>
+        db.prepare("UPDATE error_issues SET severity = 'warning' WHERE id = ? AND severity = 'error'").bind(id)
+      )
+    );
+  }
+  await db
+    .prepare("UPDATE error_backfills SET cursor_id = ?, done_at = ? WHERE name = ?")
+    .bind(nextCursor, doneAt, CF_DO_BACKFILL_NAME)
+    .run();
+};
 
 export const runErrorRetentionCron = async (
   env: Pick<Env, "ERRORS_DB" | "ERROR_RETENTION_DAYS">,
@@ -825,9 +926,11 @@ export const runErrorRetentionCron = async (
     console.error("telemetry/errors: retention prune failed", String(e));
   }
   try {
-    await env.ERRORS_DB.prepare(RECLASSIFY_CF_DO_INTERNAL_BATCH_SQL).run();
+    await runPostCutoverDoBackfill(env.ERRORS_DB, nowMs);
   } catch (e) {
-    console.error("telemetry/errors: DO warning reclassification failed", String(e));
+    if (!String(e).includes("no such table: error_backfills")) {
+      console.error("telemetry/errors: DO warning reclassification failed", String(e));
+    }
   }
   return result;
 };

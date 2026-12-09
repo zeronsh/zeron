@@ -9,6 +9,7 @@ import {
   computeFingerprint,
   isCloudflareInternalDurableObjectError,
   isOverloadedDurableObjectError,
+  isPureDurableObjectOpaqueIssue,
   isTransientDurableObjectError,
   normalizeEvent,
   normalizeLocationForFingerprint,
@@ -988,7 +989,7 @@ describe("error scrubbing & fingerprinting", () => {
     expect(buildFtsQuery('compose.rs:4715 "alice@zeron.sh"')).toBe('"compose.rs:4715"* AND "alice@zeron.sh"*');
   });
 
-  it("keeps migration 0011 in sync with RECLASSIFY_CF_DO_INTERNAL_SQL", () => {
+  it("keeps migration 0011 in sync with RECLASSIFY_CF_DO_INTERNAL_SQL and matches only pure-DO opaque issues", () => {
     const migrationPath = join(
       dirname(fileURLToPath(import.meta.url)),
       "../migrations/0011_reclassify_cf_do_internal_warnings.sql"
@@ -1000,6 +1001,24 @@ describe("error scrubbing & fingerprinting", () => {
       .join("\n")
       .trim();
     expect(sqlOnly).toBe(RECLASSIFY_CF_DO_INTERNAL_SQL.trim());
+
+    const row = (loc: string) => ({
+      kind: "worker_error",
+      source: "edge",
+      severity: "error",
+      fingerprint: `worker_error|edge|${loc}|Error: internal error; reference = <ref>`
+    });
+    expect(isPureDurableObjectOpaqueIssue(row("GET /chat2/:id/rows"))).toBe(true);
+    expect(isPureDurableObjectOpaqueIssue(row("GET /device/:id/ws"))).toBe(true);
+    expect(isPureDurableObjectOpaqueIssue(row("GET /admin/badges"))).toBe(true);
+    expect(isPureDurableObjectOpaqueIssue(row("POST /stripe/webhook"))).toBe(true);
+    // Vault service-binding routes, mixed-binding routes, and non-DO routes MUST be excluded:
+    expect(isPureDurableObjectOpaqueIssue(row("GET /vault/:orgId"))).toBe(false);
+    expect(isPureDurableObjectOpaqueIssue(row("POST /vault/:orgId/grant"))).toBe(false);
+    expect(isPureDurableObjectOpaqueIssue(row("PUT /auth/me/photo"))).toBe(false);
+    expect(isPureDurableObjectOpaqueIssue(row("GET /cards/:username"))).toBe(false);
+    expect(isPureDurableObjectOpaqueIssue(row("GET /releases/manifest.json"))).toBe(false);
+    expect(isPureDurableObjectOpaqueIssue(row("GET /admin/errors/issues"))).toBe(false);
   });
 });
 

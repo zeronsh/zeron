@@ -2023,6 +2023,8 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       expect(await res.json()).toEqual({ error: "overloaded" });
     }
 
+    // Vault service-binding failures keep the generic Vault 503 response without misattributing
+    // untyped service-binding RPC errors as Durable Object warnings.
     {
       const { ctx, flush } = makeCtx();
       const testEnv = {
@@ -2041,8 +2043,8 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       );
       await flush();
       expect(res.status).toBe(503);
-      expect(res.headers.get("retry-after")).toBe("5");
-      expect(await res.json()).toEqual({ error: "overloaded" });
+      expect(res.headers.get("retry-after")).toBeNull();
+      expect(await res.json()).toEqual({ error: "unavailable", message: "The credential vault is unavailable." });
     }
 
     // 8. Known transient DO disconnect with explicit retryable: false is NOT retried and omits Retry-After.
@@ -2175,7 +2177,7 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       expect(vaultCalls).toBe(1);
       expect(res.status).toBe(503);
       expect(res.headers.get("retry-after")).toBeNull();
-      expect(await res.json()).toEqual({ error: "unavailable" });
+      expect(await res.json()).toEqual({ error: "unavailable", message: "The credential vault is unavailable." });
     }
 
     {
@@ -2258,15 +2260,13 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       severity: "warning",
       eventCount: 1
     });
+    // Vault service-binding failures were NOT misattributed as DO warnings:
     expect(
-      byFp.get("worker_error|edge|GET /vault/:orgId|Error: Durable Object is overloaded. Requests queued for too long.")
-    ).toMatchObject({ severity: "warning", eventCount: 1 });
+      byFp.has("worker_error|edge|GET /vault/:orgId|Error: Durable Object is overloaded. Requests queued for too long.")
+    ).toBe(false);
     expect(
-      byFp.get("worker_error|edge|GET /vault/:orgId|CloudflareInternalDurableObjectError: internal error; reference = <ref>")
-    ).toMatchObject({
-      severity: "warning",
-      eventCount: 1
-    });
+      byFp.has("worker_error|edge|GET /vault/:orgId|CloudflareInternalDurableObjectError: internal error; reference = <ref>")
+    ).toBe(false);
     expect(byFp.get("worker_error|edge|GET /device/:id/status|Error: Network connection lost.")).toMatchObject({
       severity: "warning",
       eventCount: 1
@@ -2275,7 +2275,7 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(
       byFp.has("worker_error|edge|GET /device/:id/status|CloudflareInternalDurableObjectError: internal error; reference = <ref>")
     ).toBe(false);
-    expect(list.total).toBe(11);
+    expect(list.total).toBe(9);
 
     // Verify stored warning event context records effective overload & replay eligibility even for plain message-only errors:
     const ctxRows = await env.ERRORS_DB.prepare(
@@ -2360,6 +2360,13 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       handler: "fetch",
       method: "PUT",
       path: "/auth/me/photo",
+      host: "edge.zeron.sh",
+      severity: "error"
+    });
+    await captureWorkerError(env, new Error("internal error; reference = vlt1234567890abcdef12345"), {
+      handler: "fetch",
+      method: "GET",
+      path: "/vault/org_1",
       host: "edge.zeron.sh",
       severity: "error"
     });
@@ -2474,9 +2481,14 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       severity: "warning",
       event_count: 1
     });
-    // Mixed-binding PUT /auth/me/photo keeps its R2 Error issue at severity=error separate from DO warning:
+    // Mixed-binding PUT /auth/me/photo and Vault service-binding GET /vault/:orgId stay at severity=error:
     expect(byFp.get("worker_error|edge|PUT /auth/me/photo|Error: internal error; reference = <ref>")).toEqual({
       fingerprint: "worker_error|edge|PUT /auth/me/photo|Error: internal error; reference = <ref>",
+      severity: "error",
+      event_count: 1
+    });
+    expect(byFp.get("worker_error|edge|GET /vault/:orgId|Error: internal error; reference = <ref>")).toEqual({
+      fingerprint: "worker_error|edge|GET /vault/:orgId|Error: internal error; reference = <ref>",
       severity: "error",
       event_count: 1
     });
@@ -2513,7 +2525,30 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       "warning"
     );
 
-    // 4. Verify retention pruning succeeds even if the post-retention backfill query fails:
+    // 4. Verify backfill stops scanning error_issues permanently once done_at is set:
+    const bfState = await env.ERRORS_DB.prepare(
+      "SELECT cursor_id, done_at FROM error_backfills WHERE name = 'cf_do_internal_warnings_v1'"
+    ).first<{ cursor_id: string; done_at: number | null }>();
+    expect(bfState?.done_at).not.toBeNull();
+    let backfillIssueScans = 0;
+    const countingDb = new Proxy(env.ERRORS_DB, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") {
+          return (query: string) => {
+            if (query.includes("FROM error_issues") && query.includes("WHERE id > ?")) {
+              backfillIssueScans += 1;
+            }
+            return target.prepare(query);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+    });
+    await runErrorRetentionCron({ ERRORS_DB: countingDb, ERROR_RETENTION_DAYS: "90" }, Date.now(), true);
+    expect(backfillIssueScans).toBe(0);
+
+    // 5. Verify retention pruning succeeds even if the post-retention backfill fails:
     const oldMs = Date.now() - 10 * 86_400_000;
     await env.ERRORS_DB.prepare("UPDATE error_events SET created_at = ? WHERE message = ?")
       .bind(oldMs, "Error: internal error; reference = non1234567890abcdef12345")
@@ -2525,11 +2560,13 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       get(target, prop, receiver) {
         if (prop === "prepare") {
           return (query: string) => {
-            if (query.includes("SET severity = 'warning'")) {
+            if (query.includes("error_backfills")) {
               return {
-                run: async () => {
-                  throw new Error("simulated D1 backfill limit exceeded");
-                }
+                bind: () => ({
+                  first: async () => {
+                    throw new Error("simulated D1 backfill limit exceeded");
+                  }
+                })
               };
             }
             return target.prepare(query);

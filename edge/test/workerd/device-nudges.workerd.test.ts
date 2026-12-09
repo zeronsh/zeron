@@ -1,9 +1,10 @@
 import { SELF, env, runInDurableObject, runDurableObjectAlarm } from "cloudflare:test";
 import { expect, it } from "vitest";
-import { ensureNudges, enqueueNudge, pendingNudges, acknowledgeNudge, NUDGE_CAP } from "../../src/device-nudges";
+import { ensureNudges, enqueueNudge, pendingNudges, acknowledgeNudge, NUDGE_CAP, NUDGE_PAGE } from "../../src/device-nudges";
 import {
   decodeDeviceFrame,
   encodeDeviceFrame,
+  FRESH_NUDGE_RESERVE,
   MAX_FAST_NUDGE_RETRIES,
   NUDGE_MAX_BACKOFF_MS,
   NUDGE_SLOW_BACKOFF_BASE_MS,
@@ -908,4 +909,206 @@ it("skips queued alarm storage writes once purge advances the epoch and waits fo
       raw.ctx = origCtx;
     }
   });
+});
+
+it("keeps a bounded recovery alarm during a temporary heartbeat lapse and delivers once pings resume", async () => {
+  const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+  const headers = { "x-zeron-auth-user": "owner" };
+  const res = await room.fetch("https://test/ws?role=host&nudgeAck=1", {
+    headers: { ...headers, upgrade: "websocket" }
+  });
+  expect(res.status).toBe(101);
+  const ws = res.webSocket!;
+  ws.accept();
+  ws.binaryType = "arraybuffer";
+  const receipts: Array<{ chatId: string; token: string }> = [];
+  let onPong: (() => void) | undefined;
+  ws.addEventListener("message", (e) => {
+    if (e.data === "pong") {
+      onPong?.();
+      return;
+    }
+    const frame = decodeDeviceFrame(new Uint8Array(e.data as ArrayBuffer));
+    receipts.push(JSON.parse(new TextDecoder().decode(frame.payload)));
+  });
+
+  try {
+    const posted = await room.fetch("https://test/nudge", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ chatId: "lapse-chat" })
+    });
+    expect(await posted.json()).toEqual({ delivered: true, queued: true });
+    await expect.poll(() => receipts.length).toBe(1);
+
+    // Expire host heartbeat while the socket stays open and enters slow backoff.
+    await runInDurableObject(room, async (instance, state) => {
+      const host = state.getWebSockets("host")[0]!;
+      host.serializeAttachment({ ...(host.deserializeAttachment() as object), joinedAt: Date.now() - 120_000 });
+      (instance as unknown as { hostLastSeenAt: Map<string, number> }).hostLastSeenAt.clear();
+      state.storage.sql.exec("INSERT OR REPLACE INTO meta VALUES ('nudge_retries', '6')");
+      (instance as unknown as { nudgeRetries?: number }).nudgeRetries = undefined;
+      expect(await state.storage.getAlarm()).not.toBeNull();
+    });
+
+    // Alarm fires during heartbeat lapse: must rearm at slow backoff instead of stranding the wake.
+    expect(await runDurableObjectAlarm(room)).toBe(true);
+    const rearmed = await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm());
+    expect(rearmed).not.toBeNull();
+    expect(rearmed! - Date.now()).toBeGreaterThan(45_000);
+    expect(receipts.length).toBe(1);
+
+    // Host resumes pings via WebSocket auto-response without reconnecting or posting another nudge.
+    const pong = new Promise<void>((resolve) => {
+      onPong = resolve;
+    });
+    ws.send("ping");
+    await pong;
+    const status = await room.fetch("https://test/status", { headers });
+    expect(await status.json()).toMatchObject({ hostConnected: true });
+
+    // Next alarm sees the live host, redelivers the wake, and ACK drains + cancels alarm.
+    expect(await runDurableObjectAlarm(room)).toBe(true);
+    await expect.poll(() => receipts.length).toBe(2);
+    const ack = receipts[1]!;
+    ws.send(encodeDeviceFrame({ s: ack.chatId, k: "nudgeAck" }, new TextEncoder().encode(JSON.stringify(ack))));
+    await expect
+      .poll(() => runInDurableObject(room, (_i, state) => pendingNudges(state.storage.sql).length))
+      .toBe(0);
+    await expect
+      .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()), { timeout: 5000 })
+      .toBeNull();
+  } finally {
+    ws.close();
+  }
+});
+
+it("delivers fresh wakes via a bounded reserve when the 64-slot ACK page is stalled in slow backoff", async () => {
+  const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+  const headers = { "x-zeron-auth-user": "owner" };
+  const res = await room.fetch("https://test/ws?role=host&nudgeAck=1", {
+    headers: { ...headers, upgrade: "websocket" }
+  });
+  expect(res.status).toBe(101);
+  const ws = res.webSocket!;
+  ws.accept();
+  ws.binaryType = "arraybuffer";
+  const receipts: Array<{ chatId: string; token: string }> = [];
+  ws.addEventListener("message", (e) => {
+    const frame = decodeDeviceFrame(new Uint8Array(e.data as ArrayBuffer));
+    receipts.push(JSON.parse(new TextDecoder().decode(frame.payload)));
+  });
+
+  try {
+    // Fill all NUDGE_PAGE (64) inflight slots and drive them into slow backoff without ACKs.
+    await runInDurableObject(room, async (_i, state) => {
+      for (let i = 0; i < NUDGE_PAGE; i++) enqueueNudge(state.storage.sql, `stalled-${i}`);
+      await state.storage.setAlarm(Date.now() + 5000);
+    });
+    for (let i = 0; i < MAX_FAST_NUDGE_RETRIES; i++) {
+      expect(await runDurableObjectAlarm(room)).toBe(true);
+    }
+    await expect.poll(() => receipts.length).toBe(NUDGE_PAGE * MAX_FAST_NUDGE_RETRIES);
+    const slowAlarm = await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm());
+    expect(slowAlarm).not.toBeNull();
+    expect(slowAlarm! - Date.now()).toBeGreaterThan(20_000);
+
+    // Enqueue a fresh wake WITHOUT forcing the old alarm: delivered immediately via reserve while preserving slowAlarm.
+    const freshRes = await room.fetch("https://test/nudge", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ chatId: "fresh-wake" })
+    });
+    expect(await freshRes.json()).toEqual({ delivered: true, queued: true });
+    await expect.poll(() => receipts.some((r) => r.chatId === "fresh-wake")).toBe(true);
+    expect(await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm())).toBe(slowAlarm);
+
+    // Exhaust the rest of the fresh reserve: once full, an extra wake reports delivered: false (still durably queued).
+    for (let i = 1; i < FRESH_NUDGE_RESERVE; i++) {
+      const r = await room.fetch("https://test/nudge", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ chatId: `reserve-${i}` })
+      });
+      expect(await r.json()).toEqual({ delivered: true, queued: true });
+    }
+    const overflowReserve = await room.fetch("https://test/nudge", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ chatId: "beyond-reserve" })
+    });
+    expect(await overflowReserve.json()).toEqual({ delivered: false, queued: true });
+
+    // ACKing the fresh wake proves host recovery, resets backoff, and tightens the retry alarm back to ~5s.
+    const freshReceipt = receipts.find((r) => r.chatId === "fresh-wake")!;
+    ws.send(
+      encodeDeviceFrame(
+        { s: freshReceipt.chatId, k: "nudgeAck" },
+        new TextEncoder().encode(JSON.stringify(freshReceipt))
+      )
+    );
+    await expect
+      .poll(async () => {
+        const a = await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm());
+        return a !== null && a - Date.now() <= 10_000;
+      })
+      .toBe(true);
+  } finally {
+    ws.close();
+  }
+});
+
+it("propagates failed retry-alarm storage writes from alarm() so Cloudflare retries the alarm", async () => {
+  const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+  const headers = { "x-zeron-auth-user": "owner" };
+  const res = await room.fetch("https://test/ws?role=host&nudgeAck=1", {
+    headers: { ...headers, upgrade: "websocket" }
+  });
+  expect(res.status).toBe(101);
+  const ws = res.webSocket!;
+  ws.accept();
+
+  try {
+    const post = await room.fetch("https://test/nudge", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ chatId: "alarm-fail-chat" })
+    });
+    expect(post.status).toBe(200);
+    await post.arrayBuffer();
+
+    await runInDurableObject(room, async (instance) => {
+      const raw = instance as unknown as {
+        ctx: DurableObjectState;
+        alarmAt?: number | null;
+      };
+      const origCtx = raw.ctx;
+      const storageProxy = new Proxy(origCtx.storage, {
+        get(target, prop, receiver) {
+          if (prop === "setAlarm") {
+            return async () => {
+              throw new Error("simulated setAlarm storage failure");
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        }
+      });
+      raw.ctx = new Proxy(origCtx, {
+        get(target, prop, receiver) {
+          if (prop === "storage") return storageProxy;
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        }
+      });
+      try {
+        await expect(instance.alarm()).rejects.toThrow("simulated setAlarm storage failure");
+        expect(raw.alarmAt).toBeUndefined();
+      } finally {
+        raw.ctx = origCtx;
+      }
+    });
+  } finally {
+    ws.close();
+  }
 });
