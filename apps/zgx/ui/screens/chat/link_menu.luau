@@ -1,60 +1,26 @@
 -- A chat's links' context menus where they aren't the web's (ds/markdown's `link_menu`; ds/links makes the entries): a chat mentioned   Open, Copy link (its Zeron
 
-local ds = require("@ds")
 local Links = require("@ds/links")
-local FileLinks = require("@app/screens/chat/file_links")
-local sessions = require("@account/sessions")
-local files = require("@app/screens/files/api")
+local ChatLinks = require("@app/screens/chat/chat_links")
+local Context = require("@app/screens/chat/links/context")
+local Menu = require("@app/screens/chat/links/menu")
+local Open = require("@app/screens/chat/links/open")
 
-local function base_name(path: string): string
-	return string.match(path, "([^/]+)/?$") or path
-end
-
-return function(open: (target: string) -> (), session: () -> any?): (target: string) -> { Links.Entry }?
-	return function(target: string): { Links.Entry }?
-		local chat = string.match(target, "^zeron%-chat:([%w%-_]+)$")
+return function(open: (target: string) -> (), session: () -> any?, ctx_of: (() -> Context.Ctx?)?, source: string?): (target: string) -> Links.Menu?
+	return function(target: string): Links.Menu?
+		local chat = ChatLinks.chip_id(target)
 		if chat then
-			return Links.chat {
-				open = function()
-					open(target)
-				end,
-				copy = function()
-					sessions.link(chat):after(function(link: any)
-						if type(link) == "string" then
-							Links.copy(link)
-						end
-					end, function()
-						ds.toast.show { title = ui.t("ds.links.link_not_ready"), tone = "danger" }
-					end)
-				end,
-			}
+			if ChatLinks.listed(chat) == nil then
+				return {}
+			end
+			return Menu.chat(chat, function()
+				open(target)
+			end)
 		end
 		if Links.web(target) then
 			return nil
 		end
-		local s = session()
-		local cwd = if s then s.cwd else nil
-		local r = FileLinks.resolve(target, cwd)
-		if not r then
-			return {}
-		end
-		local path = r.path
-		if r.outside then
-			return Links.file { path = path }
-		end
-		local here = s ~= nil and (s.device == nil or s.device == sessions.now:peek().here)
-		return Links.file {
-			open = function()
-				open(target)
-			end,
-			reveal = if here and s and cwd
-				then function()
-					files.reveal({ chat = s.id, device = s.device, root = cwd }, path):after(function() end, function()
-						ds.toast.show { title = ui.t("files.workspace.not_revealed", { name = base_name(path), platform = ds.Locale.platform() }), tone = "danger" }
-					end)
-				end
-				else nil,
-			path = if cwd then `{(string.gsub(cwd, "/+$", ""))}/{path}` else path,
-		}
+		local ctx = if ctx_of then ctx_of() else Context.build(session())
+		return Open.menu(target, ctx, source)
 	end
 end

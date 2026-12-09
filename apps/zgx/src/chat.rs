@@ -6742,6 +6742,11 @@ fn tool_row(part: &Json, live: bool) -> Option<Value> {
     if let Some(target) = &target {
         fields.push(("target", Value::from(target.as_str())));
     }
+    if matches!(kind, "read" | "write" | "edit")
+        && let Some(path) = part["call"]["path"].as_str().map(str::trim).filter(|p| !p.is_empty() && !p.contains('\n'))
+    {
+        fields.push(("path", Value::from(path)));
+    }
     if let Some(call) = call_text(part).filter(|c| Some(c) != target.as_ref() || c.chars().count() > 56) {
         fields.push(("call", Value::from(call.as_str())));
         if kind == "exec"

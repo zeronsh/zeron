@@ -1,4 +1,4 @@
-local TEXT = "Yes. I called Zeron’s `show_image` tool three times to display `components.png`, `workbench.png`, and `zgx-effects.png` from the project.\n\n"
+local TEXT = "Yes. I called Zeron’s `show_image` tool three times to display `components.png`, `workbench.png`, and `zgx-effects.png` from the project.\n\nNothing else ran while they showed.\n\n"
 
 local function settle(app: any)
 	app:frames(30)
@@ -117,12 +117,12 @@ test("hover lane: under a reply written into its runway, hovered and scrolled as
 	for k = 1, 8 do
 		app:scroll("#transcript", if k % 2 == 0 then -200 else 220)
 		app:frames(2)
-		app:hover('~"Yes. I called"')
+		app:hover('~"Nothing else ran while they showed."')
 		app:frames(2)
 	end
 	wait(app, 150)
 	settle(app)
-	app:hover('~"Yes. I called"')
+	app:hover('~"Nothing else ran while they showed."')
 	wait(app, 150)
 	settle(app)
 	local gap = lane_gap(app, "Nov 2, 3:36 AM")

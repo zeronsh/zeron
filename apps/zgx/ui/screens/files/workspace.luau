@@ -472,6 +472,10 @@ function M.relative(document: string, target: string): (string?, string?)
 	return table.concat(parts, "/"), anchor
 end
 
+function M.in_document(target: string): boolean
+	return string.sub(target, 1, 1) == "#"
+end
+
 local pictures = ui.state("files_pictures", {} :: { [string]: string | false })
 local PICTURES = 32
 local reading: { [string]: boolean } = {}
@@ -517,6 +521,18 @@ function M.show_line(id: string, path: string, at: any)
 	M.lines:set_key(id, { path = path, at = at })
 end
 
+M.dirs = ui.state("files_dirs", {} :: { [string]: string })
+
+function M.show_dir(id: string, path: string)
+	M.dirs:set_key(id, path)
+end
+
+M.filters = ui.state("files_filters", {} :: { [string]: string })
+
+function M.show_filter(id: string, query: string)
+	M.filters:set_key(id, query)
+end
+
 function M.git_of(w: Workspace): { [string]: string }
 	return (api.git:peek() :: any)[w.key] or {}
 end
@@ -540,6 +556,13 @@ end
 
 local function bump(w: Workspace)
 	w.revision:set(w.revision:peek() + 1)
+end
+
+function M.place_dir(w: Workspace, path: string)
+	if not w.model.by_path[path] then
+		FileTree.place(w.model, path, true)
+		bump(w)
+	end
 end
 
 local function absolute(w: Workspace, path: string): string?

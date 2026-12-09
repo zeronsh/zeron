@@ -54,7 +54,7 @@ export type Props = {
 	reveal_line: State<any>?,
 	escape_hint: string?,
 	picture: ((path: string, src: string) -> string?)?,
-	on_link: ((path: string, target: string) -> ())?,
+	on_link: ((path: string, target: string, source: string?) -> ())?,
 	readonly: boolean?,
 	blocks: any?,
 	block_view: CodeEditor.BlockView?,
@@ -1438,6 +1438,9 @@ local function component(props: Props): Node
 					return locale.s("ds.file_viewer.large.title", { name = name })
 				end,
 				function(): string
+					if not doc_.size then
+						return locale.s("ds.file_viewer.large.body_unknown", { limit = bytes(props.limit or 8 * 1024 * 1024) })
+					end
 					return locale.s("ds.file_viewer.large.body", { size = bytes(doc_.size), limit = bytes(props.limit or 8 * 1024 * 1024) })
 				end,
 				{
@@ -1509,8 +1512,8 @@ local function component(props: Props): Node
 									end
 									else nil,
 								open = if props.on_link
-									then function(target: string)
-										(props.on_link :: any)(doc_.path, target)
+									then function(target: string, _mods: any?, source: any?)
+										(props.on_link :: any)(doc_.path, target, if type(source) == "string" then source else nil)
 									end
 									else nil,
 								task = if readonly

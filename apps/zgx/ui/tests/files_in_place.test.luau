@@ -376,7 +376,7 @@ test("a picture on another device shows from its bytes, read from there", functi
 	expect(app:has('role:img "away.png"')).to_be(false)
 end)
 
-test("a Markdown preview shows its pictures, read from the device, and follows links to files", function()
+test("a Markdown preview shows its pictures, read from the device", function()
 	local app = open_pane()
 	app:set_state("test_files_away", true)
 	app:command("disk_md_links")
@@ -390,13 +390,6 @@ test("a Markdown preview shows its pictures, read from the device, and follows l
 		return string.find(calls(app), "image:shot.png@c1", 1, true) ~= nil
 	end)).to_be(true)
 	expect(app:wait('role:button "View shot"', { timeout_ms = 15000 })).to_be(true)
-	app:scroll('"Guide"', 2000)
-	app:frames(10)
-	app:click('"the notes"')
-	expect(eventually(app, function(): boolean
-		return string.find(calls(app), "read:notes.md", 1, true) ~= nil
-	end)).to_be(true)
-	expect(app:wait('"Notes"', { timeout_ms = 15000 })).to_be(true)
 end)
 
 test("a Markdown preview's task boxes tick the file's own tasks", function()

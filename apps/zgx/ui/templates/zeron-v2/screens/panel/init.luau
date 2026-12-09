@@ -10,6 +10,7 @@ local IconButton = require("@ds/icon_button").IconButton
 local state = require("@app/screens/panel/state")
 require("@app/screens/panel/lanes_seen")
 local Files = require("@app/screens/files")
+local HostFile = require("@app/screens/panel/host_file")
 local FilePaths = require("@app/screens/files/paths")
 local shell_view: any = nil
 do
@@ -335,6 +336,79 @@ function M.open_file(session: any, path: string, project: any?, at: any?)
 	end
 end
 
+function M.open_host_file(owner: string, absolute: string, device: string?, at: any?)
+	local k = if type(owner) == "string" and type(absolute) == "string" and HostFile.whole(absolute) then state.key(owner, nil) else nil
+	if not k then
+		return
+	end
+	device = HostFile.device(device)
+	local shown: string? = nil
+	for _, t in state.of(k).tabs do
+		if t.kind == "file" and t.path == absolute and HostFile.device(t.device) == device then
+			shown = t.id
+			break
+		end
+	end
+	if shown then
+		state.activate(k, shown)
+	else
+		shown = state.open(k, "file", { path = absolute, device = device })
+	end
+	if at ~= nil then
+		HostFile.show_line(shown :: string, at)
+	end
+	local set_files = (if shell_view then shell_view.set_files else nil) :: ((boolean) -> ())?
+	if set_files then
+		set_files(true)
+	end
+end
+
+local function files_tab(k: string): string
+	local s = state.of(k)
+	local active = if s.active then state.find(k, s.active) else nil
+	if active and active.kind == "files" then
+		return active.id
+	end
+	for _, t in s.tabs do
+		if t.kind == "files" then
+			state.activate(k, t.id)
+			return t.id
+		end
+	end
+	return state.open(k, "files")
+end
+
+function M.reveal_dir(owner: any, path: string, project: any?)
+	local k = if type(path) == "string" then state.key(owner, project) else nil
+	if not k then
+		return
+	end
+	local dir = string.gsub(path, "/+$", "")
+	if dir == "." then
+		dir = ""
+	end
+	local shown = files_tab(k)
+	if dir ~= "" then
+		Files.show_dir(shown, dir)
+	end
+	local set_files = (if shell_view then shell_view.set_files else nil) :: ((boolean) -> ())?
+	if set_files then
+		set_files(true)
+	end
+end
+
+function M.find_in_files(owner: any, query: string, project: any?)
+	local k = if type(query) == "string" and query ~= "" then state.key(owner, project) else nil
+	if not k then
+		return
+	end
+	Files.show_filter(files_tab(k), query)
+	local set_files = (if shell_view then shell_view.set_files else nil) :: ((boolean) -> ())?
+	if set_files then
+		set_files(true)
+	end
+end
+
 function M.open_url(session: any, url: string?, project: any?, page: any?): boolean
 	local k = state.key(session, project, page)
 	if not k then
@@ -442,6 +516,9 @@ local function title_of(tab: Tab): (string, boolean)
 		local path, dirty = Files.tab_file(tab.id)
 		return if path then base_name(path) else ui.t("panel.tab.files"):get(), dirty
 	end
+	if tab.kind == "file" then
+		return base_name(tab.path or ""), false
+	end
 	if tab.title and tab.title ~= "" then
 		return tab.title, false
 	end
@@ -521,6 +598,8 @@ M.Panel = ui.component(function(props: Props): Node
 			lanes_card.watch(tab.id, nil)
 		elseif tab and tab.kind == "files" then
 			Files.close_tab(id)
+		elseif tab and tab.kind == "file" then
+			HostFile.close(id)
 		end
 		local close_with_last = require("@app/screens/settings/prefs").close_panel_with_last_tab:peek() == true
 		if tab and close_with_last and #state.of(k).tabs == 0 then
@@ -1084,6 +1163,16 @@ M.Panel = ui.component(function(props: Props): Node
 				fill = true,
 				title = ui.t("panel.broken.browser.title") :: any,
 				body = ui.t("panel.broken.browser.body") :: any,
+			}
+		end
+		if tab.kind == "file" then
+			return HostFile.Tab {
+				tab = tab.id,
+				path = tab.path or "",
+				device = tab.device,
+				project = project,
+				session = session,
+				escape_hint = ui.t("panel.escape_hint"):get(),
 			}
 		end
 		if tab.kind == "files" then

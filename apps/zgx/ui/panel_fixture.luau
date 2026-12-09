@@ -378,6 +378,41 @@ ui.command {
 		Panel.open_file(session:peek(), open_path:peek(), nil, open_at:peek())
 	end,
 }
+local reveal_dir = ui.state("test_reveal_dir", "")
+ui.command {
+	id = "test.reveal_dir",
+	title = "Reveal Folder",
+	run = function()
+		Panel.reveal_dir(session:peek().id, reveal_dir:peek(), nil)
+	end,
+}
+local find_query = ui.state("test_find_query", "")
+ui.command {
+	id = "test.find_in_files",
+	title = "Find In Files",
+	run = function()
+		Panel.find_in_files(session:peek().id, find_query:peek(), nil)
+	end,
+}
+local open_host = ui.state("test_open_host", "")
+local open_host_device = ui.state("test_open_host_device", "")
+local open_host_at = ui.state("test_open_host_at", nil :: any)
+ui.command {
+	id = "test.open_host_file",
+	title = "Open Outside File",
+	run = function()
+		local device = open_host_device:peek()
+		Panel.open_host_file(session:peek().id, open_host:peek(), if device == "" then nil else device, open_host_at:peek())
+	end,
+}
+local here_id = ui.state("test_here", "")
+ui.command {
+	id = "test.set_here",
+	title = "This Mac's Id",
+	run = function()
+		(require("@account/sessions") :: any).now:set_key("here", here_id:peek())
+	end,
+}
 ui.command {
 	id = "test.open_git",
 	title = "Open Git's Changes",

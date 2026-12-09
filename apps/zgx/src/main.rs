@@ -634,12 +634,15 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
             plugins::host_bar::links_need_keeping();
             return;
         }
-        if let Value::Str(url) = url
-            && (url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:"))
-            && !url.chars().any(char::is_control)
-            && let Err(error) = open::that_detached(&*url)
-        {
-            eprintln!("zeron-zgx: the browser didn't open: {error}");
+        let Value::Str(url) = url else { return };
+        match links::url_route(&url) {
+            links::UrlRoute::Browser => {
+                if let Err(error) = open::that_detached(&*url) {
+                    eprintln!("zeron-zgx: the browser didn't open: {error}");
+                }
+            }
+            links::UrlRoute::App => links::open(&url),
+            links::UrlRoute::Refused => eprintln!("zeron-zgx: not opened, not a link: {url:?}"),
         }
     });
     let selection = host.shared("selection", Value::Nil);

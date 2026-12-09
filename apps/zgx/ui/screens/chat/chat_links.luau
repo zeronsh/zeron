@@ -11,6 +11,66 @@ function M.title(title: string?): string
 	return if t ~= "" then t else ui.t("chat.chat_links.untitled"):get()
 end
 
+function M.id_of(target: string): string?
+	local id = string.match(target, "^zeron%-chat:([%w_%-]+)$")
+		or string.match(target, "^zeron://open/chat/([%w_%-]+)$")
+		or string.match(target, "^zeron://open/chat/([%w_%-]+)[?#]")
+	if id and M.valid(id) then
+		return id
+	end
+	return nil
+end
+
+function M.listed(id: string): { title: string }? | false
+	local sessions = require("@account/sessions")
+	local now = sessions.now:get()
+	if now.state ~= "ready" then
+		return false
+	end
+	for _, c in now.chats do
+		if c.id == id then
+			return { title = c.title }
+		end
+	end
+	for _, c in now.archived or {} do
+		if c.id == id then
+			return { title = c.title }
+		end
+	end
+	for _, children in now.children or {} do
+		for _, c in children do
+			if c.id == id then
+				return { title = c.title }
+			end
+		end
+	end
+	return nil
+end
+
+function M.chip_id(target: string): string?
+	local id = M.id_of(target)
+	if id then
+		return id
+	end
+	local raw = string.match(target, "^zeron%-chat:([%w_%-%%]+)$")
+		or string.match(target, "^zeron://open/chat/([%w_%-%%]+)$")
+		or string.match(target, "^zeron://open/chat/([%w_%-%%]+)[?#]")
+	if not raw or not string.find(raw, "%", 1, true) then
+		return nil
+	end
+	local bad = false
+	local decoded = string.gsub(raw, "%%(%x%x)", function(h: string): string
+		return string.char(tonumber(h, 16) :: number)
+	end)
+	if string.find(decoded, "%", 1, true) then
+		bad = true
+	end
+	if bad or not M.valid(decoded) then
+		return nil
+	end
+	return decoded
+end
+
 function M.link(title: string?, id: string): string?
 	if not M.valid(id) then
 		return nil
