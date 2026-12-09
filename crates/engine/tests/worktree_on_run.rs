@@ -426,6 +426,79 @@ async fn check_worktree_setup_and_reuse(use_project_symlink: bool, test_setup: b
     core.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spec_pointing_at_a_linked_worktree_is_named_after_the_repository() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp_path = tmp.path().canonicalize().unwrap();
+    let worktrees_root = tmp_path.join("worktrees");
+    let repo_dir = tmp_path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    git(&repo_dir, &["init", "-b", "main"]);
+    git(&repo_dir, &["config", "user.email", "t@example.com"]);
+    git(&repo_dir, &["config", "user.name", "Test"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+    git(&repo_dir, &["add", "."]);
+    git(&repo_dir, &["commit", "-m", "init"]);
+    let repo_path = repo_dir.to_string_lossy().to_string();
+
+    let cwds: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(RecordingHarness { cwds: cwds.clone() }));
+    let core = EngineCore::assemble(
+        &tmp_path.join("data"),
+        Arc::new(registry),
+        HarnessId::Mock,
+        None,
+    )
+    .expect("engine core assembles");
+    let client = zeron_rpc::memory_client(core.rpc_service());
+    client
+        .call(
+            zeron_rpc::methods::SET_WORKTREE_SETTINGS,
+            serde_json::json!({
+                "useCustomDirectory": true,
+                "customDirectory": worktrees_root,
+            }),
+        )
+        .await
+        .expect("choose worktree directory");
+    for chat in [CHAT, "chat-nested-worktree"] {
+        client
+            .call(
+                zeron_rpc::methods::MUTATE,
+                serde_json::json!({
+                    "op": "createChat",
+                    "chatId": chat,
+                    "deviceId": core.device_id,
+                }),
+            )
+            .await
+            .expect("createChat");
+    }
+
+    core.doc_host
+        .queue_command(CHAT, run_payload("msg-wt-parent", &repo_path, None))
+        .expect("queue parent worktree run");
+    wait_for(|| cwds.lock().unwrap().len() == 1, "first worktree run").await;
+    let first_cwd = cwds.lock().unwrap()[0].clone();
+
+    core.doc_host
+        .queue_command(
+            "chat-nested-worktree",
+            run_payload("msg-wt-child", &first_cwd, None),
+        )
+        .expect("queue child worktree run");
+    wait_for(|| cwds.lock().unwrap().len() == 2, "second worktree run").await;
+    let second_cwd = cwds.lock().unwrap()[1].clone();
+    let second = PathBuf::from(&second_cwd);
+    assert!(second.starts_with(worktrees_root.join("repo")), "{second_cwd}");
+    let parent_name = PathBuf::from(&first_cwd).file_name().unwrap().to_owned();
+    assert!(!second.starts_with(worktrees_root.join(parent_name)), "{second_cwd}");
+    assert_ne!(second_cwd, first_cwd);
+
+    core.shutdown().await;
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn worktree_location_supports_long_windows_files() {

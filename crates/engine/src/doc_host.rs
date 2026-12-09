@@ -6979,11 +6979,14 @@ impl DocHost {
         chat_id: &str,
         spec: &zeron_proto::WorktreeSpec,
     ) -> Result<(String, Option<zeron_proto::Worktree>), EngineError> {
+        let spec_path = std::path::Path::new(&spec.repo_path);
+        let repo_path = crate::workspace_host::linked_worktree_root(spec_path)
+            .unwrap_or_else(|| spec.repo_path.clone());
         if let Some(ws) = self.workspace()
             && let Ok(Some(chat)) = ws.chat(chat_id)
             && let Some(cwd) = chat.cwd
             && crate::workspace_host::linked_worktree_root(std::path::Path::new(&cwd)).is_some_and(
-                |root| same_file::is_same_file(&root, &spec.repo_path).unwrap_or(false),
+                |root| same_file::is_same_file(&root, &repo_path).unwrap_or(false),
             )
         {
             tracing::info!(chat = %chat_id, cwd = %cwd, "worktree spec: reusing the chat's existing worktree");
@@ -6995,7 +6998,7 @@ impl DocHost {
             .get()
             .ok_or_else(|| EngineError::Other("repos engine not wired".into()))?;
         let worktree = repos
-            .create_worktree(std::path::Path::new(&spec.repo_path), &spec.base)
+            .create_worktree(std::path::Path::new(&repo_path), &spec.base)
             .await?;
         tracing::info!(
             chat = %chat_id,
