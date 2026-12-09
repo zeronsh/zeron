@@ -4326,3 +4326,146 @@ async fn asks_already_stuck_on_archived_chats_and_closed_cards_close_at_start() 
     assert_eq!(rpc.close_stale_asks(now), 0, "once");
     core.sessions.shutdown().await;
 }
+
+// ── A stop on purpose outlives a restart ────────────────────────────────────
+
+async fn core_at(dir: &std::path::Path) -> crate::EngineCore {
+    let core = crate::EngineCore::assemble_with_profile(
+        crate::EngineProfile::local(dir).unwrap(),
+        std::sync::Arc::new(HarnessRegistry::new()),
+        HarnessId::Codex,
+        None,
+    )
+    .unwrap();
+    core.set_orchestrators(true).await;
+    core
+}
+
+/// The incident: an orchestrator's crew stopped on its person's order, the
+/// engine restarted, and their rows came back with no outcome. Their cards
+/// stalled again and the "isn't picking up its stalled cards" notice stayed.
+#[tokio::test]
+async fn a_crew_stopped_on_purpose_stays_stopped_across_a_restart_and_its_stall_notice_closes() {
+    use zeron_proto::orchestration::{AnswerVia, CardStatus, Place};
+    let temp = tempfile::tempdir().unwrap();
+    let threads = ["brain-t1", "brain-t2"];
+    let t0 = chrono::Utc::now() + chrono::Duration::minutes(5);
+    let at = |mins: i64| t0 + chrono::Duration::minutes(mins);
+    let (o, ids) = {
+        let core = core_at(temp.path()).await;
+        let o = orchestrator(&core, "Brain AI").await;
+        let mut ids = Vec::new();
+        for (n, t) in threads.iter().enumerate() {
+            // Hosted here: this engine applies their stop.
+            call(
+                &core,
+                Caller::Local,
+                methods::MUTATE,
+                json!({"op":"createChat", "chatId":t, "deviceId":core.device_id, "config":{"harness":"codex","sandbox":"workspace-write"}}),
+            )
+            .await
+            .unwrap();
+            op(&core, Caller::Local, json!({"op":"addToCrew","orchestratorId":o,"chatId":t})).await.unwrap();
+            ids.push(
+                op(&core, agent(&o), json!({"op":"upsertItem","item":{"title":format!("Step {n}"),"state":"active","threads":[t]}}))
+                    .await
+                    .unwrap(),
+            );
+            chat_row(&core, t, zeron_proto::SessionStatus::Idle, Some(zeron_proto::DoneStatus::Completed)).await;
+        }
+        // Its orchestrator can't act on them: the person is told.
+        op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":o,"paused":true})).await.unwrap();
+        let rpc = core.rpc_service();
+        rpc.derive_all(&ids, t0);
+        rpc.derive_all(&ids, at(11));
+        assert_eq!(open_stall_asks(&core).len(), 1, "the notice");
+        // Stopped on purpose.
+        for t in threads {
+            core.doc_host.queue_command(t, SessionCommandPayload::Interrupt {}).unwrap();
+        }
+        for t in threads {
+            let mut marked = false;
+            for _ in 0..500 {
+                if core.sessions.halted_at(t).is_some() {
+                    marked = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(marked, "{t}: its stop was never applied");
+        }
+        core.shutdown().await;
+        (o, ids)
+    };
+    // Restarted: their rows come back with no outcome.
+    let core = core_at(temp.path()).await;
+    for t in threads {
+        chat_row(&core, t, zeron_proto::SessionStatus::Idle, None).await;
+    }
+    let rpc = core.rpc_service();
+    rpc.derive_all(&ids, at(12));
+    for id in &ids {
+        let c = placed(&core, id);
+        assert_eq!((c.place, c.status), (Place::Planned, CardStatus::Stopped), "{id}");
+    }
+    // Nothing of its is stalled: the notice closes.
+    let notice = super::board::stall_notice_id(&o);
+    let ask = core.orchestration.state().asks.into_iter().find(|a| a.id == notice).unwrap();
+    assert_eq!((ask.state, ask.answered_via), (AskState::Answered, Some(AnswerVia::Resolved)));
+    assert!(open_stall_asks(&core).is_empty());
+    // Long after, never stalled or nudged.
+    rpc.derive_all(&ids, at(300));
+    for id in &ids {
+        assert_eq!(placed(&core, id).status, CardStatus::Stopped, "{id}");
+    }
+    assert!(nudges_to(&core, &o).is_empty());
+    assert!(open_stall_asks(&core).is_empty());
+    core.shutdown().await;
+}
+
+/// A notice left open over cards no longer stalled (an engine that stopped
+/// before its pass closed it) is closed at start.
+#[tokio::test]
+async fn a_stall_notice_left_open_over_no_stalled_card_closes_at_start() {
+    use zeron_proto::orchestration::AnswerVia;
+    let (_temp, core) = core().await;
+    let (o, ids) = two_stalling(&core).await;
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":o,"paused":true})).await.unwrap();
+    let rpc = core.rpc_service();
+    let t0 = chrono::Utc::now() + chrono::Duration::minutes(5);
+    rpc.derive_all(&ids, t0);
+    rpc.derive_all(&ids, t0 + chrono::Duration::minutes(11));
+    let notice = super::board::stall_notice_id(&o);
+    assert_eq!(open_stall_asks(&core).len(), 1);
+    // Its cards left Stalled behind the notice's back (here: closed by hand
+    // in the doc, as an engine from before could leave them).
+    core.orchestration.workspace().write_orchestration(|doc| {
+        for id in &ids {
+            let mut c = doc.board_card(id).unwrap();
+            c.status = CardStatus::Stopped;
+            c.stall = None;
+            doc.upsert_board_card(&c);
+        }
+    });
+    assert_eq!(open_stall_asks(&core).len(), 1, "still open");
+    rpc.supersede_stall_asks(chrono::Utc::now());
+    let ask = core.orchestration.state().asks.into_iter().find(|a| a.id == notice).unwrap();
+    assert_eq!((ask.state, ask.answered_via), (AskState::Answered, Some(AnswerVia::Resolved)));
+    // One still stalled keeps it open.
+    let (o2, ids2) = {
+        let o2 = orchestrator(&core, "Other").await;
+        chat(&core, "other-t1", "Other thread", None).await;
+        op(&core, Caller::Local, json!({"op":"addToCrew","orchestratorId":o2,"chatId":"other-t1"})).await.unwrap();
+        let c = op(&core, agent(&o2), json!({"op":"upsertItem","item":{"title":"Other step","state":"active","threads":["other-t1"]}}))
+            .await
+            .unwrap();
+        chat_row(&core, "other-t1", zeron_proto::SessionStatus::Idle, Some(zeron_proto::DoneStatus::Completed)).await;
+        (o2, vec![c])
+    };
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":o2,"paused":true})).await.unwrap();
+    rpc.derive_all(&ids2, t0);
+    rpc.derive_all(&ids2, t0 + chrono::Duration::minutes(11));
+    assert_eq!(open_stall_asks(&core).len(), 1);
+    rpc.supersede_stall_asks(chrono::Utc::now());
+    assert_eq!(open_stall_asks(&core).len(), 1, "its card is still stalled");
+}

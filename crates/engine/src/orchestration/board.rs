@@ -875,7 +875,14 @@ impl EngineRpc {
                 .map(|t| {
                     let session = sessions.get(t);
                     let progress = rows.progress.get(t);
-                    let standing = Thread::of(chats.get(t), session, progress, local.contains(t), now);
+                    // Stopped on purpose here, by its mark (it outlives a
+                    // restart that loses its row's outcome); only for a
+                    // chat this engine hosts, the one that marks it.
+                    let halted = chats
+                        .get(t)
+                        .filter(|c| c.device_id == orch.device_id())
+                        .and_then(|_| self.sessions_ref().halted_at(t));
+                    let standing = Thread::of(chats.get(t), session, progress, local.contains(t), now).or_halted(halted);
                     let live = standing.live();
                     let turn = session.is_some_and(|s| matches!(s.status, SessionStatus::Working | SessionStatus::AwaitingInput));
                     let limited = session
@@ -1585,7 +1592,10 @@ impl EngineRpc {
     /// Asks the engines from before stalls became the orchestrator's alone
     /// raised about stalled cards ("Nothing is moving on …"): closed as
     /// superseded, once, at start. (The ones on open cards are closed by
-    /// their card's next pass too.)
+    /// their card's next pass too.) With them, an orchestrator's open
+    /// stalled-cards notice ([`stall_notice_id`]) over cards none of which
+    /// is stalled any more (stopped on purpose, moved on while no pass
+    /// closed it): closed "resolved", as its own pass would.
     pub(crate) fn supersede_stall_asks(&self, now: DateTime<Utc>) -> usize {
         self.orchestration().workspace().write_orchestration(|doc| {
             let old = doc.asks_where(|a| a.state == AskState::Open && a.origin == AskOrigin::Stall && a.item_id.is_some());
@@ -1597,7 +1607,25 @@ impl EngineRpc {
                 a.deferred_until = None;
                 doc.upsert_ask(&a);
             }
-            old.len()
+            let settled: Vec<Ask> = doc
+                .asks_where(|a| a.state == AskState::Open && is_stall_notice(a))
+                .into_iter()
+                .filter(|a| {
+                    let o = a.orchestrator_id.as_deref();
+                    !doc.work_items_where(|i| !i.removed && i.orchestrator_id.as_deref() == o).into_iter().any(|i| {
+                        doc.board_card(&i.id).is_some_and(|c| c.closed.is_none() && c.status == CardStatus::Stalled && c.stall.is_some())
+                    })
+                })
+                .collect();
+            for mut a in settled.iter().cloned() {
+                a.state = AskState::Answered;
+                a.answer = Some("resolved: no card of its is stalled".into());
+                a.answered_at = Some(now);
+                a.answered_via = Some(AnswerVia::Resolved);
+                a.deferred_until = None;
+                doc.upsert_ask(&a);
+            }
+            old.len() + settled.len()
         })
     }
 

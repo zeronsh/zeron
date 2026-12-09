@@ -238,6 +238,10 @@ impl RunJournal {
         validated_journal_path(&self.dir, chat_id, "stopped")
     }
 
+    fn halted_path(&self, chat_id: &str) -> Result<PathBuf, JournalError> {
+        validated_journal_path(&self.dir, chat_id, "halted")
+    }
+
     fn limited_path(&self, chat_id: &str) -> Result<PathBuf, JournalError> {
         validated_journal_path(&self.dir, chat_id, "limited")
     }
@@ -420,6 +424,35 @@ impl RunJournal {
 
     pub fn clear_user_stop(&self, chat_id: &str) {
         if let Ok(path) = self.stop_path(chat_id) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// `chat_id` was stopped on purpose (the stop button, `interrupt_chat`,
+    /// an orchestrator's interrupt) at `at_ms`: kept beside its journal
+    /// (`{chat_id}.halted`) until its next turn starts, so the stop outlives
+    /// a restart that loses its session row. Never written for a turn the
+    /// engine's own shutdown cut (that turn is resumed instead).
+    pub fn note_halted(&self, chat_id: &str, at_ms: i64) {
+        let Ok(path) = self.halted_path(chat_id) else {
+            tracing::warn!(chat = %chat_id, "refusing stop mark write for invalid chat id");
+            return;
+        };
+        if let Err(err) = std::fs::write(path, at_ms.to_string()) {
+            tracing::warn!(chat = %chat_id, error = %err, "stop mark write failed");
+        }
+    }
+
+    /// When `chat_id` was stopped on purpose, if it was and no turn started
+    /// since ([`Self::note_halted`]).
+    pub fn halted_at(&self, chat_id: &str) -> Option<i64> {
+        let path = self.halted_path(chat_id).ok()?;
+        std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+
+    /// Its next turn started: no longer stopped.
+    pub fn clear_halted(&self, chat_id: &str) {
+        if let Ok(path) = self.halted_path(chat_id) {
             let _ = std::fs::remove_file(path);
         }
     }

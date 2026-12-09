@@ -5964,6 +5964,22 @@ impl DocHost {
         handle: &Arc<ChatDocHandle>,
     ) -> Result<bool, EngineError> {
         let _drain = handle.drain_lock.lock().await;
+        let stopped = self.interrupt_and_pause_queue_locked(sessions, handle).await;
+        // Stopped on purpose, kept until its next turn starts: its card
+        // reads Stopped even once a restart loses its session row. (The
+        // engine's own shutdown never comes this way: a turn it cut is
+        // resumed, not marked.)
+        if stopped.is_ok() {
+            sessions.note_halted(&handle.chat_id);
+        }
+        stopped
+    }
+
+    async fn interrupt_and_pause_queue_locked(
+        &self,
+        sessions: &SessionsEngine,
+        handle: &Arc<ChatDocHandle>,
+    ) -> Result<bool, EngineError> {
         // Waiting on its usage limit: the stop ends that wait (no resume at
         // the reset, none after a restart).
         sessions.stop_limit_wait(&handle.chat_id);

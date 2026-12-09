@@ -134,6 +134,30 @@ fn a_thread_reads_from_its_session() {
     assert_eq!(Thread::of(Some(&c), Some(&stopped), None, false, mins(3)), Thread::Stopped { at: mins(2) });
 }
 
+#[test]
+fn a_thread_stopped_on_purpose_stays_stopped_without_its_session_outcome() {
+    let c = chat("t1", "d1");
+    // After a restart: no row at all, or one with no outcome.
+    let bare = session("t1", SessionStatus::Idle);
+    let mut finished = bare.clone();
+    finished.last_completed_turn = Some("turn-1".into());
+    for row in [None, Some(&bare), Some(&finished)] {
+        let t = Thread::of(Some(&c), row, None, true, mins(3));
+        assert!(!matches!(t, Thread::Stopped { .. }), "{row:?}: no mark, no stop ({t:?})");
+        assert_eq!(t.or_halted(Some(mins(2))), Thread::Stopped { at: mins(2) }, "{row:?}");
+    }
+    // At work again, or gone: the mark says nothing.
+    let working = session("t1", SessionStatus::Working);
+    assert!(Thread::of(Some(&c), Some(&working), None, true, mins(3)).or_halted(Some(mins(2))).live());
+    assert_eq!(Thread::of(None, None, None, true, mins(3)).or_halted(Some(mins(2))), Thread::Gone);
+    // Its row's own stop, and the mark, agree on when.
+    let mut stopped = session("t1", SessionStatus::Idle);
+    stopped.last_turn_outcome = Some(NativeTurnOutcome { status: DoneStatus::Interrupted, finished_at: mins(2), resumes: false });
+    let t = Thread::of(Some(&c), Some(&stopped), None, true, mins(3));
+    assert_eq!(t.or_halted(Some(mins(2) + TimeDelta::seconds(1))), Thread::Stopped { at: mins(2) + TimeDelta::seconds(1) });
+    assert_eq!(t.or_halted(None), Thread::Stopped { at: mins(2) });
+}
+
 // ── Busy by its session, though not live ────────────────────────────────────
 
 fn task(command: &str, description: Option<&str>) -> zeron_proto::BackgroundTask {

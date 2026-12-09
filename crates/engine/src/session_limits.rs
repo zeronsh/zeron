@@ -332,4 +332,17 @@ impl SessionsEngine {
     pub(crate) fn limit_marks(&self) -> Vec<LimitMark> {
         self.inner.journal.limited_marks().unwrap_or_default()
     }
+
+    /// `chat_id` was stopped on purpose now (the stop button,
+    /// `interrupt_chat`, an orchestrator's interrupt): marked beside its
+    /// journal until its next turn starts ([`RunJournal::note_halted`]).
+    pub(crate) fn note_halted(&self, chat_id: &str) {
+        self.inner.journal.note_halted(chat_id, Utc::now().timestamp_millis());
+    }
+
+    /// When `chat_id` was stopped on purpose, if no turn started since: the
+    /// board's Stopped, with or without its session row.
+    pub(crate) fn halted_at(&self, chat_id: &str) -> Option<chrono::DateTime<Utc>> {
+        self.inner.journal.halted_at(chat_id).and_then(chrono::DateTime::from_timestamp_millis)
+    }
 }

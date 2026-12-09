@@ -3430,6 +3430,10 @@ impl Inner {
             } else if status == SessionStatus::Working && (fresh_start || !was_active) {
                 entry.last_turn_outcome = None;
             }
+            // A turn starting (anyone's message) ends a stop on purpose.
+            if status == SessionStatus::Working && (fresh_start || !was_active) {
+                self.journal.clear_halted(chat_id);
+            }
             // A turn starting ends a limit's wait (its resume, or anyone's
             // message): kept aside, for a limit that turn runs straight back
             // into. A chat running on another account meanwhile keeps its
@@ -10189,6 +10193,60 @@ pub(crate) mod tests {
             SessionStatus::Idle
         );
         core.sessions.shutdown().await;
+    }
+
+    /// Waits for `chat`'s stop-on-purpose mark to be `marked`.
+    async fn halted_becomes(core: &crate::EngineCore, chat: &str, marked: bool) {
+        for _ in 0..500 {
+            if core.sessions.halted_at(chat).is_some() == marked {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{chat}: stop mark never became {marked}");
+    }
+
+    #[tokio::test]
+    async fn a_stop_on_purpose_is_kept_until_the_next_turn_starts() {
+        let rig = wake_rig("chat-halt-kept", false).await;
+        assert_eq!(rig.core.sessions.halted_at(rig.chat), None);
+        // The app's Stop, `interrupt_chat`, an orchestrator's interrupt.
+        let before = Utc::now();
+        rig.core
+            .doc_host
+            .queue_command(rig.chat, zeron_doc::SessionCommandPayload::Interrupt {})
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), rig.turn.stop_requested())
+            .await
+            .ok();
+        rig.feed.send(done(DoneStatus::Interrupted)).ok();
+        halted_becomes(&rig.core, rig.chat, true).await;
+        let at = rig.core.sessions.halted_at(rig.chat).unwrap();
+        assert!(at >= before - chrono::Duration::seconds(1) && at <= Utc::now(), "{at}");
+        // Its session row lost (a restart): the mark is beside the journal.
+        lock(&rig.core.sessions.inner.statuses).remove(rig.chat);
+        assert_eq!(rig.core.sessions.halted_at(rig.chat), Some(at));
+        // A turn that ends, or a row that settles, doesn't clear it ...
+        rig.core.sessions.inner.update_status(rig.chat, SessionStatus::Idle, false, None, Some(DoneStatus::Interrupted), None);
+        assert_eq!(rig.core.sessions.halted_at(rig.chat), Some(at));
+        // ... the next turn starting (anyone's message) does.
+        rig.core.sessions.inner.update_status(rig.chat, SessionStatus::Working, true, None, None, None);
+        assert_eq!(rig.core.sessions.halted_at(rig.chat), None);
+        rig.core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_engines_own_shutdown_cutting_a_turn_is_no_stop_on_purpose() {
+        let rig = wake_rig("chat-halt-restart", false).await;
+        assert!(rig.core.sessions.turn_in_flight(rig.chat));
+        // A restart (its turn is resumed after it) and a quit alike.
+        rig.core.sessions.shutdown().await;
+        rig.feed.send(done(DoneStatus::Interrupted)).ok();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(rig.core.sessions.halted_at(rig.chat), None);
+        // (Nor a turn's own end on Interrupted, as a harness may report.)
+        rig.core.sessions.inner.update_status(rig.chat, SessionStatus::Idle, false, None, Some(DoneStatus::Interrupted), None);
+        assert_eq!(rig.core.sessions.halted_at(rig.chat), None);
     }
 
     pub(crate) struct WakeRig {

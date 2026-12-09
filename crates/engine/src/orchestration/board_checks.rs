@@ -180,6 +180,20 @@ impl Thread {
     pub(crate) fn live(&self) -> bool {
         matches!(self, Thread::Live { .. })
     }
+
+    /// A thread stopped on purpose at `halted_at` (its host's mark, kept
+    /// until its next turn starts) is Stopped, whatever its session row
+    /// still says after a restart: no outcome, or no row at all. A thread
+    /// at work again, or gone, stays as it is.
+    pub(crate) fn or_halted(self, halted_at: Option<DateTime<Utc>>) -> Thread {
+        match (self, halted_at) {
+            (Thread::Live { started_at }, _) => Thread::Live { started_at },
+            (Thread::Gone, _) => Thread::Gone,
+            (Thread::Stopped { at }, Some(mark)) => Thread::Stopped { at: at.max(mark) },
+            (_, Some(at)) => Thread::Stopped { at },
+            (t, None) => t,
+        }
+    }
 }
 
 /// A card's PR link as the app last saw it.
