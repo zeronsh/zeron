@@ -66,7 +66,7 @@ end)
 
 test("side panel: the header says how many work, of how many", function()
 	local app = open()
-	expect(app:has('#orch-crew-count >> "3 of 4 working"')).to_be(true)
+	expect(app:has('#orch-crew-count >> "3 of 4 running"')).to_be(true)
 end)
 
 -- (The Tasks tab's list, ds/orch_board_list: its Needs you head, and the

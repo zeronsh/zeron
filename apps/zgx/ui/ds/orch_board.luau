@@ -133,32 +133,56 @@ local OrchBoard = ui.component(function(props: Props): Node
 	local function menu(e: Ctx.Entry): { any }?
 		return act.menu(e)
 	end
-	-- A paused card's Resume, under its foot.
+	-- A paused card's Resume, or a Stopped card's Continue (its thread sent
+	-- on), under its foot.
 	local function resume_row(entry: () -> Ctx.Entry?): Node?
 		if not props.on_resume then
 			return nil
 		end
+		local function is(status: string): () -> boolean
+			return function(): boolean
+				local e = entry()
+				return e ~= nil and e.status == status
+			end
+		end
 		return ui.show(function(): boolean
 			local e = entry()
-			return e ~= nil and e.status == "paused"
+			return e ~= nil and (e.status == "paused" or e.status == "stopped")
 		end, function(): Node
 			return ui.row {
 				class = "orch-card-resume-row",
 				w_full = true,
 				pt = "$zeron.space.hair",
-				Button {
-					class = "orch-card-resume",
-					size = "xs",
-					tone = "secondary",
-					on_click = function()
-						local e = entry()
-						if e then
-							act.resume(e)
-						end
-					end,
-					Icon { name = "action-play", size = 12 },
-					locale.t("orch.board.resume"),
-				},
+				ui.show(is("paused"), function(): Node
+					return Button {
+						class = "orch-card-resume",
+						size = "xs",
+						tone = "secondary",
+						on_click = function()
+							local e = entry()
+							if e then
+								act.resume(e)
+							end
+						end,
+						Icon { name = "action-play", size = 12 },
+						locale.t("orch.board.resume"),
+					}
+				end),
+				ui.show(is("stopped"), function(): Node
+					return Button {
+						class = "orch-card-continue",
+						size = "xs",
+						tone = "secondary",
+						on_click = function()
+							local e = entry()
+							if e then
+								act.continue_on(e)
+							end
+						end,
+						Icon { name = "action-play", size = 12 },
+						locale.t("orch.board.continue"),
+					}
+				end),
 			}
 		end)
 	end

@@ -18,9 +18,16 @@
 //!    by a usage limit it will be resumed from; work sent to one of its
 //!    threads is on its way; a thread is being resumed after a restart; its
 //!    orchestrator has a turn on it (its report, the person's answer, a
-//!    card made inside the turn); a thread's turn ended a moment ago (what
-//!    it ended on is on its way). Every one of these ends by itself: none
-//!    can hold a card in Running for good.
+//!    card made inside the turn), or is in a turn as its thread's turn
+//!    ends. "Orchestrator checking" only then, never for an idle
+//!    orchestrator. Every one of these ends by itself: none can hold a card
+//!    in Running for good. A thread's turn that ended a moment ago while its
+//!    orchestrator is idle is not work: Planned, "Thread idle" (waiting on
+//!    its orchestrator), on the stall clock as before.
+//!    **Stopped on purpose** is read first after a live thread, work on its
+//!    way or a resume: a thread the person or its orchestrator stopped,
+//!    sent nothing since, is Planned, "Stopped": never checking, never
+//!    stalled, never nudged about, until someone sends it on.
 //! 4. **Its asks are all put off: Snoozed**, until the first comes back.
 //! 5. **Paused by the person, waiting on another card, held, or never
 //!    started: Planned.** A held card (kept for later, or left alone after
@@ -228,6 +235,8 @@ pub(crate) enum Why {
     Settling,
     Snoozed,
     Paused,
+    /// Its thread was stopped on purpose and nothing was sent to it since.
+    Stopped,
     After(String),
     Held,
     NotStarted,
@@ -306,6 +315,27 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
     }
     let resuming = here.iter().any(|t| t.resuming && !t.elsewhere);
     let working = !live.is_empty() || in_flight || resuming;
+    // A thread of it was stopped on purpose (the person, or its orchestrator)
+    // and nothing was sent to it since. (A turn the engine's own stop cut
+    // off is being resumed instead.)
+    let stopped = here
+        .iter()
+        .filter(|t| !t.elsewhere && !t.resuming)
+        .filter_map(|t| match t.standing {
+            Thread::Stopped { at } => Some(at),
+            _ => None,
+        })
+        .max()
+        .filter(|at| card.work_at.is_none_or(|sent| sent <= *at));
+    // Its orchestrator is in a turn now.
+    let owner_live = f.owner.as_ref().is_some_and(|o| o.live);
+    // What an idle card waits on, when it has an orchestrator: what its
+    // thread reported, or its thread's turn, for that orchestrator's next
+    // turn.
+    let idle_note = f.owner.as_ref().map(|_| {
+        let reported = card.word.as_ref().is_some_and(|w| card.work_at.is_none_or(|sent| w.at >= sent));
+        if reported { REPORTED_WAITING } else { IDLE_WAITING }.to_owned()
+    });
     // A thread's turn ended a moment ago.
     let just_ended = here
         .iter()
@@ -568,7 +598,16 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
             return match (working_now, waiting, limited) {
                 (Some(_), _, _) => running(CardStatus::Working, Why::ThreadLive, None, None, acts),
                 (None, Some(on), _) => running(CardStatus::Waiting, Why::ThreadLive, Some(on).filter(|s| !s.is_empty()), None, acts),
-                (None, None, Some(until)) => running(CardStatus::Limited, Why::ThreadLive, None, until, acts),
+                // (Its reset passed: its resume is queued behind the others',
+                // never "until" a time gone by.)
+                (None, None, Some(Some(until))) if until <= now => {
+                    running(CardStatus::Limited, Why::ThreadLive, Some(RESUMING_SHORTLY.to_owned()), None, acts)
+                }
+                (None, None, Some(until)) => {
+                    let mut d = running(CardStatus::Limited, Why::ThreadLive, None, until, acts);
+                    d.recheck = sooner(d.recheck, until);
+                    d
+                }
                 (None, None, None) => running(CardStatus::Working, Why::ThreadLive, None, None, acts),
             };
         }
@@ -579,6 +618,17 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
     if resuming && !item.paused() {
         return running(CardStatus::Working, Why::Resuming, Some("Resuming".into()), None, acts);
     }
+    // Stopped on purpose: it waits for someone to send it on. Not its
+    // orchestrator's turn on it, not stalled, never nudged about.
+    if stopped.is_some() && !item.paused() && !card.held {
+        clear_stall(&mut acts);
+        return Derived {
+            asks: ask_ids,
+            acts,
+            recheck: sooner(recheck, returns),
+            ..Derived::at(Place::Planned, CardStatus::Stopped, Why::Stopped)
+        };
+    }
     if let Some(c) = checking {
         return running(CardStatus::Checking, Why::OwnerChecking(c.why), None, None, acts);
     }
@@ -586,7 +636,12 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
         && !item.paused()
         && !card.held
     {
-        let mut d = running(CardStatus::Checking, Why::Settling, None, None, acts);
+        // Its orchestrator in a turn sees it now; idle, nothing runs on it.
+        let mut d = if owner_live {
+            running(CardStatus::Checking, Why::Settling, None, None, acts)
+        } else {
+            Derived { note: idle_note.clone(), acts, recheck, ..Derived::at(Place::Planned, CardStatus::Idle, Why::Settling) }
+        };
         d.recheck = sooner(d.recheck, Some(until));
         return d;
     }
@@ -637,10 +692,14 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
     if !gone.is_empty() {
         acts.push(Act::DropThreads(gone));
     }
-    let checking_d = |acts: Vec<Act>, until: DateTime<Utc>| Derived {
-        acts,
-        recheck: sooner(recheck, Some(until)),
-        ..Derived::at(Place::Running, CardStatus::Checking, Why::Settling)
+    // (Its orchestrator in a turn: checking; idle: nothing runs on it.)
+    let checking_d = |acts: Vec<Act>, until: DateTime<Utc>| {
+        let (place, status, note) = if owner_live {
+            (Place::Running, CardStatus::Checking, None)
+        } else {
+            (Place::Planned, CardStatus::Idle, idle_note.clone())
+        };
+        Derived { acts, note, recheck: sooner(recheck, Some(until)), ..Derived::at(place, status, Why::Settling) }
     };
     // A thread of it is busy with work of its own (a test suite in the
     // background, a blocked wait, its terminal): not stalled, and its
@@ -708,6 +767,14 @@ pub(crate) fn raised_question(item: &WorkItem, raise: &Raise) -> (String, Vec<(&
         ),
     }
 }
+
+/// A limited card's note once its reset passed: its resume is queued.
+pub(crate) const RESUMING_SHORTLY: &str = "Resuming shortly";
+/// An idle card's note: its thread reported, its orchestrator hasn't
+/// picked that up (it isn't in a turn).
+pub(crate) const REPORTED_WAITING: &str = "Reported, waiting on its orchestrator";
+/// An idle card's note: its thread's turn ended without a report.
+pub(crate) const IDLE_WAITING: &str = "Waiting on its orchestrator";
 
 /// How a question about a stall asked of the person before stalls became
 /// the orchestrator's alone is closed.

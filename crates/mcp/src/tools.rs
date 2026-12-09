@@ -177,7 +177,7 @@ fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "list_chats",
-            description: "Chats with project, device, harness/model, sidebar status, and last activity. Status is working, waiting (its turn ended into waiting on work that wakes it: waitingOn says what), awaitingInput (needs input), completed (unseen result), errored, or idle. statusStale marks expired live reports; terminalActivity explains OSC 7501 reports. sessionStatus is native execution state. Newest activity first.",
+            description: "Chats with project, device, harness/model, sidebar status, and last activity. Status is working, waiting (its turn ended into waiting on work that wakes it, or it is parked on its usage limit and resumes on its own: waitingOn says what, kind usage_limit with until and resumes \"after reset\" or \"queued\"; interrupt_chat ends that wait), awaitingInput (needs input), completed (unseen result), errored, or idle. statusStale marks expired live reports; terminalActivity explains OSC 7501 reports. sessionStatus is native execution state. Newest activity first.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -252,7 +252,7 @@ fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "interrupt_chat",
-            description: "Stop the chat's running turn.",
+            description: "Stop the chat: its running turn, and a wait on its usage limit (it isn't resumed at the reset or after a restart). A stopped crew thread's card shows Stopped: it isn't stalled, and nothing nudges about it. It goes again when anyone sends it a message.",
             input_schema: chat_key_schema(json!({})),
         },
         ToolDef {
@@ -939,6 +939,32 @@ fn status_of(session: Option<&Session>) -> (String, Option<i64>) {
     (label.into(), Some(age.num_seconds().max(0)))
 }
 
+/// What a chat parked on its usage limit waits on, as `waitingOn` says it:
+/// the reset (`until`, when known) and whether its resume comes after it or
+/// is queued already (the reset passed; resumes go one after another). None
+/// when it isn't waiting on one (running on another account meanwhile is
+/// work, not a wait).
+fn limit_waiting_on(session: &Session, now: chrono::DateTime<chrono::Utc>) -> Option<Value> {
+    let limit = session.limited.as_ref().filter(|l| l.waiting())?;
+    if matches!(session.status, zeron_proto::SessionStatus::Working | zeron_proto::SessionStatus::AwaitingInput) {
+        return None;
+    }
+    let queued = limit.until.is_some_and(|until| until <= now);
+    let label = match (&limit.window, queued) {
+        (_, true) => "Usage limit reset: its resume is queued".to_owned(),
+        (Some(window), false) => format!("Usage limit ({window}): resumes after the reset"),
+        (None, false) => "Usage limit: resumes after the reset".to_owned(),
+    };
+    Some(json!({
+        "kind": "usage_limit",
+        "label": label,
+        "until": limit.until,
+        "since": limit.since,
+        "account": limit.account_label,
+        "resumes": if queued { "queued" } else { "after reset" },
+    }))
+}
+
 fn summarize_chat(chat: &Chat, spaces: &[Space], sessions: &[Session]) -> Value {
     let space = chat
         .space_id
@@ -948,6 +974,13 @@ fn summarize_chat(chat: &Chat, spaces: &[Space], sessions: &[Session]) -> Value 
     let (_, status_age) = status_of(session.as_ref());
     let now = chrono::Utc::now();
     let status = zeron_proto::view::display_status(chat, session.as_ref(), now);
+    // Parked on its usage limit: waiting (its host resumes it), not errored.
+    let limit_wait = session.as_ref().and_then(|s| limit_waiting_on(s, now));
+    let status = if limit_wait.is_some() { json!(zeron_proto::ChatIndicator::Waiting) } else { json!(status) };
+    let waiting_on = match limit_wait {
+        Some(wait) => json!([wait]),
+        None => json!(zeron_proto::view::waiting(session.as_ref(), now).map(|w| &w.on)),
+    };
     json!({
         "id": chat.id,
         "title": chat.title,
@@ -970,7 +1003,7 @@ fn summarize_chat(chat: &Chat, spaces: &[Space], sessions: &[Session]) -> Value 
         "statusStale": session.as_ref().is_some_and(|s| zeron_proto::view::session_stale(s, now)),
         "lastTurnOutcome": session.as_ref().and_then(|s| s.last_turn_outcome),
         "terminalActivity": session.as_ref().and_then(|s| s.terminal_activity.as_ref()),
-        "waitingOn": zeron_proto::view::waiting(session.as_ref(), now).map(|w| &w.on),
+        "waitingOn": waiting_on,
         "statusAgeSecs": status_age,
         "lastMessageAt": chat.last_message_at,
         "lastMessagePreview": chat.last_message_preview,
@@ -3435,6 +3468,56 @@ mod tests {
             .unwrap();
         let writes = world.writes.lock().unwrap();
         assert_eq!(writes.last().unwrap().1["chatId"], second);
+    }
+
+    #[tokio::test]
+    async fn a_chat_parked_on_its_usage_limit_reads_as_waiting_on_it() {
+        let world = Arc::new(World::default());
+        let tools = tools(world.clone(), Origin::default());
+        let chats = tools.zeron.chats().await.unwrap();
+        let now = chrono::Utc::now();
+        let limit = |until: chrono::DateTime<chrono::Utc>| zeron_proto::usage_limit::SessionLimit {
+            provider: "claude".into(),
+            account_slot: None,
+            account_label: Some("me@work.dev".into()),
+            window: Some("5-hour".into()),
+            until: Some(until),
+            since: now - chrono::Duration::hours(3),
+            attempt: 0,
+            switched_to: None,
+        };
+        let parked = |until| Session {
+            chat_id: chats[0].id.clone(),
+            device_id: "dev-local".into(),
+            status: SessionStatus::Errored,
+            started_at: None,
+            updated_at: now - chrono::Duration::hours(3),
+            last_completed_turn: None,
+            last_turn_outcome: None,
+            terminal_activity: None,
+            running_subagents: 0,
+            background_tasks: Vec::new(),
+            waiting: None,
+            live: zeron_proto::SessionLive { limited: Some(limit(until)), ..Default::default() },
+            blocked_on_wait: false,
+        };
+        // Its reset still to come.
+        let summary = summarize_chat(&chats[0], &[], &[parked(now + chrono::Duration::hours(1))]);
+        assert_eq!(summary["status"], "waiting", "{summary}");
+        assert_eq!(summary["waitingOn"][0]["kind"], "usage_limit");
+        assert_eq!(summary["waitingOn"][0]["resumes"], "after reset");
+        assert!(summary["waitingOn"][0]["until"].is_string());
+        // Its reset long past (re-armed after a restart): its resume is queued.
+        let summary = summarize_chat(&chats[0], &[], &[parked(now - chrono::Duration::hours(22))]);
+        assert_eq!(summary["status"], "waiting");
+        assert_eq!(summary["waitingOn"][0]["resumes"], "queued");
+        // Stopped: its limit gone, a stopped turn (idle), waiting on nothing.
+        let mut stopped = parked(now);
+        stopped.live.limited = None;
+        stopped.status = SessionStatus::Idle;
+        let summary = summarize_chat(&chats[0], &[], &[stopped]);
+        assert_ne!(summary["status"], "waiting");
+        assert!(summary["waitingOn"].is_null(), "{summary}");
     }
 
     #[tokio::test]

@@ -4617,7 +4617,9 @@
         "after_named": "After {what}",
         "done": "Done",
         "done_in": "Done in {time}",
-        "dropped": "Dropped"
+        "dropped": "Dropped",
+        "stopped": "Stopped",
+        "idle": "Thread idle"
       },
       "day_time": "{day} {time}",
       "back_at": "back {time}",
@@ -4666,7 +4668,8 @@
         "snoozed": "Snoozed",
         "back": "Brought back",
         "answered": "Answered",
-        "reopened_started": "Reopened and started"
+        "reopened_started": "Reopened and started",
+        "continued": "Sent on"
       },
       "fact": {
         "status": "Status",
@@ -4693,7 +4696,10 @@
       "archive_done": "Archive all done",
       "archived": "{n, plural, one {Archived # done task} other {Archived # done tasks}}",
       "archive_failed": "Couldn't archive them",
-      "menu": "Board options"
+      "menu": "Board options",
+      "resuming_soon": "resuming shortly",
+      "continue": "Continue",
+      "continue_failed": "Couldn't send it on"
     },
     "reports": {
       "title": "Crew updates",
@@ -4756,7 +4762,7 @@
       "resume": "Resume",
       "settings": "Settings",
       "answer_failed": "Couldn't send the answer",
-      "working_of": "{working} of {total} working",
+      "working_of": "{working} of {total} running",
       "missing": "This orchestrator isn't here",
       "to_control": "Control room",
       "work": "Work",

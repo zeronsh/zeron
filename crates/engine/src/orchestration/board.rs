@@ -657,6 +657,7 @@ fn move_words(from: Option<Place>, d: &Derived, actor: Mover) -> (String, MoveCa
             Mover::You,
         ),
         Why::Paused => ("Paused by you".into(), MoveCause::Paused, Mover::You),
+        Why::Stopped => ("Its thread was stopped".into(), MoveCause::Paused, Mover::Engine),
         Why::After(dep) => (format!("Waiting on {}", one_line(dep, 80)), MoveCause::Waiting, Mover::Engine),
         Why::Held => ("Held for later".into(), MoveCause::Held, Mover::Engine),
         Why::NotStarted if from.is_none() => ("Planned".into(), MoveCause::Created, Mover::Engine),
@@ -2051,7 +2052,7 @@ struct Applied {
 /// one message, again with backoff while they stay stalled.
 pub(crate) fn stall_text(cards: &[(String, String, String)]) -> String {
     let mut out = String::from(
-        "[Board] Nothing is moving on these cards of yours. For each, do one: send its thread on (`send_message` in mode `queue` or `auto`, the default: neither cuts a turn it is in), ask the person what only they can decide (`ask`, on the card), or close it saying why (`item_close`). You'll be reminded while any stays unmoved; the person isn't asked about them.",
+        "[Board] Nothing is moving on these cards of yours. For each, do one: send its thread on (`send_message` in mode `queue` or `auto`, the default: neither cuts a turn it is in), ask the person what only they can decide (`ask`, on the card), or close it saying why (`item_close`). You'll be reminded while any stays unmoved; the person isn't asked about them. (To stop a thread on purpose, `interrupt_chat` it: its card shows Stopped and is never listed here, until anyone sends it a message.)",
     );
     for (id, title, said) in cards {
         out.push_str(&format!("\n- \"{}\" ({}): {}", one_line(title, 80), one_line(id, 40), one_line(said, 160)));

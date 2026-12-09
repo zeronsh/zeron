@@ -4652,7 +4652,9 @@
         "after_named": "After {what}",
         "done": "Done",
         "done_in": "Done in {time}",
-        "dropped": "Dropped"
+        "dropped": "Dropped",
+        "stopped": "已停止",
+        "idle": "线程空闲"
       },
       "day_time": "{day} {time}",
       "back_at": "back {time}",
@@ -4701,7 +4703,8 @@
         "snoozed": "Snoozed",
         "back": "Brought back",
         "answered": "Answered",
-        "reopened_started": "已重新打开并开始"
+        "reopened_started": "已重新打开并开始",
+        "continued": "已继续"
       },
       "fact": {
         "status": "Status",
@@ -4728,7 +4731,10 @@
       "archive_done": "Archive all done",
       "archived": "{n, plural, one {Archived # done task} other {Archived # done tasks}}",
       "archive_failed": "Couldn't archive them",
-      "menu": "Board options"
+      "menu": "Board options",
+      "resuming_soon": "即将恢复",
+      "continue": "继续",
+      "continue_failed": "无法继续"
     },
     "reports": {
       "title": "Crew updates",
@@ -4791,7 +4797,7 @@
       "resume": "Resume",
       "settings": "Settings",
       "answer_failed": "Couldn't send the answer",
-      "working_of": "{total} 个中 {working} 个在工作",
+      "working_of": "{total} 个中 {working} 个在运行",
       "missing": "This orchestrator isn't here",
       "to_control": "Control room",
       "work": "Work",

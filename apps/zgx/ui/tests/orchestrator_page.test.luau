@@ -35,7 +35,7 @@ test("orchestrator page: its head says what it is and how its crew stands", func
 	expect(app:has('#orch-name >> "Orchestrators"')).to_be(true)
 	expect(app:has('#orch-goal >> "Ship Orchestrators and the Control room in zgx."')).to_be(true)
 	-- Three of its four crew threads work now.
-	expect(app:has('#orch-crew-count >> "3 of 4 working"')).to_be(true)
+	expect(app:has('#orch-crew-count >> "3 of 4 running"')).to_be(true)
 	expect(app:has('#orch-model >> "Opus 5.5"')).to_be(true)
 end)
 

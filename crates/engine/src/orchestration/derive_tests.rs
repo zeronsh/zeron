@@ -347,8 +347,9 @@ fn a_thread_that_reports_to_nobody_is_done_when_its_turn_completes() {
     let mut c = Case::with(finished(mins(5)));
     c.item.orchestrator_id = None;
     c.owner = None;
-    // A moment for a question it ended on to be raised.
-    assert_eq!(place(&c, mins(5) + TimeDelta::seconds(10)), (Place::Running, CardStatus::Checking));
+    // A moment for a question it ended on to be raised (nothing runs on
+    // it meanwhile: not Running).
+    assert_eq!(place(&c, mins(5) + TimeDelta::seconds(10)), (Place::Planned, CardStatus::Idle));
     assert_eq!(c.at(mins(6)).place, Place::Done);
 }
 
@@ -436,7 +437,7 @@ fn the_urgent_ask_is_answered_first() {
 fn an_errored_thread_asks_retry_or_drop_once() {
     let mut c = Case::with(ThreadFact { ended_at: Some(mins(5)), active_at: Some(mins(5)), ..thread(Thread::Errored { at: Some(mins(5)) }) });
     // A moment first: a usage limit's mark, a resume, may be on its way.
-    assert_eq!(place(&c, mins(5) + TimeDelta::seconds(5)), (Place::Running, CardStatus::Checking));
+    assert_eq!(place(&c, mins(5) + TimeDelta::seconds(5)), (Place::Planned, CardStatus::Idle));
     let d = c.step(mins(6));
     assert_eq!((d.place, d.status), (Place::NeedsYou, CardStatus::Failed));
     assert!(d.acts.contains(&Act::Raise(Raise::Failed)));
@@ -617,7 +618,8 @@ fn a_stalled_card_nudges_its_orchestrator_with_backoff_and_never_asks_the_person
     // its way.
     for after in [10, HANDOFF_SECS + 1, STALL_SETTLE_SECS - 1] {
         let d = c.step(mins(5) + TimeDelta::seconds(after));
-        assert_eq!((d.place, d.status), (Place::Running, CardStatus::Checking), "{after}s");
+        // (Its orchestrator isn't in a turn: nothing runs on it.)
+        assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Idle), "{after}s");
         assert!(d.acts.is_empty(), "{after}s: {:?}", d.acts);
         // (Looked at again when the wait runs out, at the latest.)
         assert!(d.recheck.is_some_and(|at| at <= mins(5) + TimeDelta::seconds(STALL_SETTLE_SECS)), "{after}s: {:?}", d.recheck);
@@ -689,7 +691,8 @@ fn a_stall_is_over_when_something_moves() {
 #[test]
 fn with_no_orchestrator_to_nudge_it_stays_quietly_stalled() {
     for owner in [Some(Owner { wakeable: false, ..owner() }), None] {
-        let mut c = Case::with(ThreadFact { ended_at: Some(mins(5)), active_at: Some(mins(5)), ..thread(Thread::Stopped { at: mins(5) }) });
+        let mut c = Case::with(finished(mins(5)));
+        c.row.finish = Finish::of(FinishKind::Merged);
         c.owner = owner.clone();
         let d = c.step(mins(7));
         assert_eq!(d.acts, [Act::StallBegin], "{owner:?}");
@@ -823,7 +826,7 @@ fn a_recently_active_thread_is_never_stalled() {
     let mut c = quiet(ThreadFact { active_at: Some(mins(19)), ..finished(mins(5)) });
     let d = c.step(mins(20));
     assert!(!stalls(&d), "{:?}", d.acts);
-    assert_eq!((d.place, d.status), (Place::Running, CardStatus::Checking));
+    assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Idle));
     assert_eq!(d.recheck, Some(mins(19) + TimeDelta::seconds(STALL_SETTLE_SECS)));
     let d = c.step(mins(19) + TimeDelta::seconds(STALL_SETTLE_SECS - 1));
     assert!(!stalls(&d), "inside the grace: {:?}", d.acts);
@@ -959,12 +962,15 @@ fn something_is_on_it(c: &Case, now: DateTime<Utc>) -> bool {
         c.row.work_at.is_some_and(|s| last.is_none_or(|a| a < s) && now - s < TimeDelta::seconds(IN_FLIGHT_SECS));
     let resuming = c.threads.iter().any(|t| t.resuming && !t.elsewhere);
     let owner_turn = c.row.checking.is_some() && c.owner.as_ref().is_some_and(|o| o.wakeable);
-    let just_ended = c
-        .threads
-        .iter()
-        .filter_map(|t| t.ended_at)
-        .chain(c.owner.as_ref().and_then(|o| o.ended_at))
-        .any(|e| now - e < TimeDelta::seconds(HANDOFF_SECS));
+    // (A turn that just ended is work only while its orchestrator is in a
+    // turn to take it up.)
+    let owner_live = c.owner.as_ref().is_some_and(|o| o.live);
+    let just_ended = owner_live
+        && c.threads
+            .iter()
+            .filter_map(|t| t.ended_at)
+            .chain(c.owner.as_ref().and_then(|o| o.ended_at))
+            .any(|e| now - e < TimeDelta::seconds(HANDOFF_SECS));
     // Its session says a thread of it is busy (a background task, a wait).
     let busy = c.threads.iter().any(|t| t.busy.is_some() && !t.elsewhere);
     live || busy || in_flight || resuming || owner_turn || just_ended
@@ -994,7 +1000,13 @@ fn every_card_is_in_exactly_one_place_and_running_is_never_empty() {
             ),
             Place::Planned => matches!(
                 d.status,
-                CardStatus::Next | CardStatus::Held | CardStatus::Paused | CardStatus::After | CardStatus::Stalled
+                CardStatus::Next
+                    | CardStatus::Held
+                    | CardStatus::Paused
+                    | CardStatus::After
+                    | CardStatus::Stalled
+                    | CardStatus::Stopped
+                    | CardStatus::Idle
             ),
             Place::Done => d.status == CardStatus::Done,
             Place::Dropped => d.status == CardStatus::Dropped,
@@ -1024,6 +1036,16 @@ fn every_card_is_in_exactly_one_place_and_running_is_never_empty() {
         // Nothing sits in Running with nothing provably on it.
         if d.place == Place::Running {
             assert!(something_is_on_it(&c, now), "{name}: Running on nothing ({:?}, {:?})", d.status, d.why);
+        }
+        // "Orchestrator checking" only while it is in a turn, or a wake of
+        // it for this card is on its way.
+        if d.status == CardStatus::Checking {
+            let turn = c.owner.as_ref().is_some_and(|o| o.live);
+            assert!(turn || c.row.checking.is_some(), "{name}: checking with its orchestrator idle ({:?})", d.why);
+        }
+        // Stopped on purpose: never stalled, never nudged about.
+        if d.status == CardStatus::Stopped {
+            assert!(!d.acts.iter().any(|a| matches!(a, Act::StallBegin | Act::Nudge)), "{name}: {:?}", d.acts);
         }
         // Applied, it is stable: worked out again at once, the same place
         // and nothing more to do.
@@ -1107,7 +1129,7 @@ fn log_a_thread_that_finishes_silently_is_checked_once_and_never_put_up_for_revi
     c.threads = vec![finished(mins(24))];
     for at in [mins(24) + TimeDelta::seconds(4), mins(24) + TimeDelta::seconds(41)] {
         let d = c.step(at);
-        assert_eq!((d.place, d.status), (Place::Running, CardStatus::Checking), "no flag, no move");
+        assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Idle), "no flag, no claim of work");
         assert!(d.acts.is_empty());
         steps.push(d);
     }
@@ -1139,7 +1161,9 @@ fn log_a_thread_between_two_turns_costs_no_wake() {
     let mut steps = Vec::new();
     for after in [5, 30, 60] {
         let d = c.step(mins(10) + TimeDelta::seconds(16 + after));
-        assert_eq!(d.place, Place::Running, "{after}s after its turn");
+        // (Nothing runs on it meanwhile, its orchestrator idle: not Running,
+        // and not stalled either.)
+        assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Idle), "{after}s after its turn");
         steps.push(d);
     }
     // 11:11:40: its next turn.
@@ -1309,4 +1333,99 @@ fn log_a_dismissed_ask_alone_doesnt_put_a_card_to_work() {
     let d = c.step(mins(0) + TimeDelta::seconds(NUDGE_BACKOFF_SECS[0] + 10));
     assert_eq!(d.acts, [Act::Nudge]);
     assert!(!asked_the_person(&d));
+}
+
+// ── Stopped on purpose, and nothing claimed that isn't happening ────────────
+
+/// A thread the person or its orchestrator stopped at `at`.
+fn stopped(at: DateTime<Utc>) -> ThreadFact {
+    ThreadFact { ended_at: Some(at), active_at: Some(at), ..thread(Thread::Stopped { at }) }
+}
+
+fn stall_acts(d: &Derived) -> bool {
+    d.acts.iter().any(|a| matches!(a, Act::StallBegin | Act::Nudge))
+}
+
+#[test]
+fn a_stopped_thread_is_stopped_never_checking_stalled_or_running() {
+    let mut c = Case::with(stopped(mins(5)));
+    // Its orchestrator stopped it from inside a turn that was checking it.
+    c.row.checking = Some(Checking { since: mins(4), why: CheckWhy::Report });
+    c.owner = Some(Owner { live: true, started_at: Some(mins(4) + TimeDelta::seconds(10)), ..owner() });
+    for at in [mins(5) + TimeDelta::seconds(1), mins(6), mins(5) + TimeDelta::seconds(STALL_SETTLE_SECS + 1)] {
+        let d = c.step(at);
+        assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Stopped), "{at}");
+        assert!(!stall_acts(&d), "{at}: {:?}", d.acts);
+    }
+    // Its orchestrator's turn ends: still stopped, never nudged, however long.
+    c.owner = Some(Owner { started_at: Some(mins(4) + TimeDelta::seconds(10)), ended_at: Some(mins(7)), ..owner() });
+    for at in [mins(8), mins(30), mins(600)] {
+        let d = c.step(at);
+        assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Stopped), "{at}");
+        assert!(!stall_acts(&d), "{at}: {:?}", d.acts);
+        assert!(!asked_the_person(&d), "{at}");
+    }
+    assert!(c.row.stall.is_none());
+    // Someone sends it on: it goes again.
+    c.row.work_at = Some(mins(601));
+    let d = c.step(mins(601) + TimeDelta::seconds(1));
+    assert_eq!((d.place, d.status), (Place::Running, CardStatus::Queued));
+}
+
+#[test]
+fn a_stopped_card_that_was_stalled_is_no_longer() {
+    let mut c = Case::with(stopped(mins(5)));
+    c.row.stall = Some(Stall { woken_at: Some(mins(3)), nudges: 1, ..Stall::new(mins(3)) });
+    let d = c.at(mins(6));
+    assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Stopped));
+    assert!(d.acts.contains(&Act::ClearStall), "{:?}", d.acts);
+}
+
+#[test]
+fn a_stop_before_the_last_work_sent_isnt_a_stop() {
+    // Stopped, then sent on and that turn's work never showed: stalls as
+    // any card does, not Stopped.
+    let mut c = Case::with(stopped(mins(5)));
+    c.row.work_at = Some(mins(6));
+    let d = c.step(mins(30));
+    assert_ne!(d.status, CardStatus::Stopped);
+}
+
+#[test]
+fn a_paused_or_resuming_stopped_thread_is_not_called_stopped() {
+    let mut c = Case::with(stopped(mins(5)));
+    c.item.paused_at = Some(mins(5));
+    assert_eq!(place(&c, mins(6)), (Place::Planned, CardStatus::Paused));
+    let c = Case::with(ThreadFact { resuming: true, ..stopped(mins(5)) });
+    assert_eq!(place(&c, mins(6)), (Place::Running, CardStatus::Working));
+}
+
+#[test]
+fn a_thread_that_just_ended_is_checking_only_while_its_orchestrator_is_in_a_turn() {
+    let mut c = Case::with(finished(mins(5)));
+    c.row.finish = Finish::of(FinishKind::Merged);
+    // Its orchestrator is idle: nothing runs on the card.
+    let d = c.at(mins(5) + TimeDelta::seconds(5));
+    assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Idle));
+    assert_eq!(d.note.as_deref(), Some("Waiting on its orchestrator"));
+    assert!(d.acts.is_empty(), "{:?}", d.acts);
+    // Its report is there: said so.
+    c.row.word = word(ReportState::Done, mins(5));
+    assert_eq!(c.at(mins(5) + TimeDelta::seconds(5)).note.as_deref(), Some("Reported, waiting on its orchestrator"));
+    // Its orchestrator is in a turn: it is checking.
+    c.owner = Some(Owner { live: true, started_at: Some(mins(5) + TimeDelta::seconds(2)), ..owner() });
+    assert_eq!(place(&c, mins(5) + TimeDelta::seconds(5)), (Place::Running, CardStatus::Checking));
+}
+
+#[test]
+fn a_usage_limit_whose_reset_passed_says_its_resume_is_queued() {
+    let c = Case::with(ThreadFact { limited: Some(Some(mins(90))), ..live() });
+    let d = c.at(mins(5));
+    assert_eq!((d.place, d.status, d.until), (Place::Running, CardStatus::Limited, Some(mins(90))));
+    assert!(d.recheck.is_some_and(|at| at <= mins(90)), "{:?}", d.recheck);
+    // Its reset passed long ago; its resume waits in the stagger.
+    let d = c.at(mins(60 * 22));
+    assert_eq!((d.place, d.status), (Place::Running, CardStatus::Limited));
+    assert_eq!(d.until, None, "never a time in the past");
+    assert_eq!(d.note.as_deref(), Some(RESUMING_SHORTLY));
 }

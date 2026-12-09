@@ -104,6 +104,15 @@ pub enum CardStatus {
     /// thread is doing now.
     Queued,
     // Planned.
+    /// Its thread's last turn was stopped on purpose (by the person or its
+    /// orchestrator) and nobody has sent it anything since: it waits for
+    /// someone to send it on (Continue). Never stalled, never resumed on
+    /// its own.
+    Stopped,
+    /// Nothing runs on it: its thread's turn just ended (what it reported
+    /// waits for its orchestrator's next turn, [`BoardCard::note`]), and its
+    /// orchestrator isn't in a turn. Not working, not stalled yet.
+    Idle,
     /// Starts when a slot frees.
     Next,
     /// Kept for later: never starts on its own.
@@ -132,6 +141,8 @@ impl CardStatus {
             CardStatus::Limited => "Waiting for usage limit",
             CardStatus::Checking => "Orchestrator checking",
             CardStatus::Queued => "Queued",
+            CardStatus::Stopped => "Stopped",
+            CardStatus::Idle => "Thread idle",
             CardStatus::Next => "Up next",
             CardStatus::Held => "Held",
             CardStatus::Paused => "Paused by you",

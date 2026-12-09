@@ -84,6 +84,21 @@ impl Inner {
     }
 }
 
+/// `row`, waiting on its usage limit with no turn running, as a stop at
+/// `now` leaves it: no limit, its last turn stopped (idle, interrupted).
+/// `false` (untouched) when it wasn't waiting on one.
+pub(crate) fn stop_waiting_row(row: &mut Session, now: chrono::DateTime<Utc>) -> bool {
+    if is_active(row) || !row.limited.as_ref().is_some_and(|l| l.waiting()) {
+        return false;
+    }
+    row.limited = None;
+    row.status = SessionStatus::Idle;
+    row.started_at = None;
+    row.last_turn_outcome = Some(zeron_proto::NativeTurnOutcome { status: DoneStatus::Interrupted, finished_at: now, resumes: false });
+    row.updated_at = now;
+    true
+}
+
 /// Result of atomically rechecking whether a chat is still idle and waiting
 /// on a scheduled usage-limit generation right before dispatching its resume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +215,42 @@ impl SessionsEngine {
         {
             ws.record_session(&session);
         }
+        true
+    }
+
+    /// The person or its orchestrator stopped `chat_id` while it waited on
+    /// its usage limit (no turn running): the wait ends with no resume. Its
+    /// limit and its mark beside the journal go, so neither the limit task
+    /// (a resume scheduled already finds the limit changed) nor a restart
+    /// resumes it, and its row reads as a turn stopped now (idle,
+    /// interrupted): the board's Stopped, not a failure. Anyone's message
+    /// starts it again. `false`: it wasn't waiting on a limit here (one
+    /// running on another account meanwhile keeps its limit: its turn's
+    /// stop is the run's own).
+    pub(crate) fn stop_limit_wait(&self, chat_id: &str) -> bool {
+        let session = {
+            let mut statuses = lock(&self.inner.statuses);
+            let Some(row) = statuses.get_mut(chat_id) else {
+                return false;
+            };
+            if !stop_waiting_row(row, Utc::now()) {
+                return false;
+            }
+            self.inner.journal.clear_limited(chat_id);
+            let session = row.clone();
+            let mut list: Vec<Session> = statuses.values().cloned().collect();
+            list.sort_by(|a, b| a.chat_id.cmp(&b.chat_id));
+            self.inner.sessions_tx.send_replace(list);
+            session
+        };
+        // (A limit it runs straight back into next counts from zero.)
+        lock(&self.inner.limit_resumed).remove(chat_id);
+        if self.inner.activity_tx.get().is_none()
+            && let Some(ws) = self.inner.workspace()
+        {
+            ws.record_session(&session);
+        }
+        tracing::info!(chat = %chat_id, "usage limit: stopped while waiting; no resume");
         true
     }
 

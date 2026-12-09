@@ -51,6 +51,11 @@ local LOOK: { [string]: Look } = {
 	next = { icon = "clock-circle", ink = "$text.tertiary" },
 	after = { icon = "clock-circle", ink = "$text.tertiary" },
 	held = { icon = "archive-minimalistic", ink = "$text.tertiary" },
+	-- Stopped on purpose: it waits for someone to send it on.
+	stopped = { icon = "stop", ink = "$text.tertiary" },
+	-- Its thread's turn ended, nothing runs: its orchestrator hasn't picked
+	-- it up yet.
+	idle = { icon = "inbox", ink = "$text.tertiary" },
 	paused = { icon = "action-pause", ink = "$text.tertiary" },
 	done = { icon = "status-done", ink = "$zeron.status.done" },
 	dropped = { icon = "close-circle", ink = "$text.tertiary" },
@@ -126,7 +131,7 @@ function M.words(e: Ctx.Entry): string
 		return if note then locale.s("orch.board.status.waiting_on", { what = note }) else locale.s("orch.board.status.waiting")
 	elseif s == "after" then
 		return if note then locale.s("orch.board.status.after_named", { what = note }) else locale.s("orch.board.status.after")
-	elseif s == "working" and note then
+	elseif (s == "working" or s == "idle") and note then
 		return note
 	elseif s == "queued" then
 		return locale.s(if e.place == "running" then "orch.board.status.starting" else "orch.board.status.queued")
@@ -151,7 +156,15 @@ function M.tail(ctx: Ctx.Ctx, e: Ctx.Entry): string
 	if e.place == "snoozed" then
 		return if e.until_at then locale.s("orch.board.back_at", { time = M.time(e.until_at, ctx.clock(0)) }) else ""
 	elseif s == "limited" then
-		return if e.until_at then locale.s("orch.board.until", { time = M.time(e.until_at, ctx.clock(0)) }) else ""
+		-- (Its reset passed, its resume queued behind others': never "until"
+		-- a time gone by. An engine from before says the past time.)
+		local note = e.card and e.card.note
+		if e.until_at and e.until_at > ctx.clock(0) then
+			return locale.s("orch.board.until", { time = M.time(e.until_at, ctx.clock(0)) })
+		elseif e.until_at or (note and note ~= "") then
+			return locale.s("orch.board.resuming_soon")
+		end
+		return ""
 	elseif e.place == "needs_you" or e.place == "running" or s == "paused" then
 		return Ctx.age(ctx.clock(e.status_since) - e.status_since, locale)
 	elseif s == "next" then

@@ -16,6 +16,7 @@ local ds = require("@ds")
 local locale = require("@ds/locale")
 local hue = require("@ds/orch_hue")
 local data = require("@ds/orch_data")
+local MapModel = require("@ds/orch_map_model")
 local rows = require("@account/rows")
 local decide = require("@ds/orch_decide")
 local Links = require("@ds/links")
@@ -133,10 +134,13 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 		end
 		return out
 	end)
+	-- Its crew threads at work: working, waiting on their own work, or
+	-- parked on a usage limit their host resumes them from: what Running
+	-- holds a card for. (A thread idle or stopped is not.)
 	local working = ui.computed(function(): number
 		local n = 0
 		for _, c in crew:get() do
-			if c.chat and WORKING[c.chat.status or ""] then
+			if c.chat and (WORKING[c.chat.status or ""] or MapModel.status_of(c.chat) == "limited") then
 				n += 1
 			end
 		end

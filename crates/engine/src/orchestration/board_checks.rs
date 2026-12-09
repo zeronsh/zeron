@@ -419,7 +419,9 @@ impl EngineRpc {
     }
 
     /// The person resumes paused card `id`: its threads' held messages
-    /// sent, else each told to carry on; with no thread, it is started.
+    /// sent, else each told to carry on; with no thread, it is started. A
+    /// card that isn't paused but Stopped (its thread stopped on purpose) is
+    /// continued the same way: Continue on the board.
     /// `carry_on: false` only takes the pause off (an older app's drag to a
     /// waiting column): its held messages still go, nothing else is sent.
     pub(crate) async fn resume_item(&self, id: &str, carry_on: bool, now: DateTime<Utc>) -> Result<Value, RpcError> {
@@ -466,6 +468,12 @@ impl EngineRpc {
         let mut locked_threads = initial.threads.clone();
         locked_threads.sort_unstable();
         locked_threads.dedup();
+        // Stopped on purpose (not paused): Continue sends its threads on.
+        let stopped = carry_on
+            && !reopened
+            && self
+                .board_card(id)
+                .is_some_and(|c| c.status == zeron_proto::orchestration::CardStatus::Stopped && c.closed.is_none());
         enum ResumeOutcome {
             AlreadyUnpaused,
             Resumed(WorkItem),
@@ -487,7 +495,7 @@ impl EngineRpc {
                     let Some(item) = doc.work_item(id).filter(|c| !c.removed) else {
                         return Err(ResumeRetry::Err(RpcError::Failed(format!("No board item {id}"))));
                     };
-                    if !reopened && !item.paused() {
+                    if !reopened && !item.paused() && !stopped {
                         return Ok(ResumeOutcome::AlreadyUnpaused);
                     }
                     let mut current_threads = item.threads.clone();
@@ -518,7 +526,13 @@ impl EngineRpc {
             .filter(|t| self.workspace_host().chat(t).ok().flatten().is_some_and(|c| !c.archived))
             .cloned()
             .collect();
-        let said = if reopened { "Reopened and started" } else { "Resumed" };
+        let said = if reopened {
+            "Reopened and started"
+        } else if stopped {
+            "Continued"
+        } else {
+            "Resumed"
+        };
         orch.comms().say(CommKind::Message, YOU, card.orchestrator_id.as_deref().unwrap_or(YOU), &format!("{said}: {}", one_line(&card.title, 80)));
         tracing::info!(card = %id, title = %card.title, carry_on, threads = ?card.threads, "board: the person resumed a paused card");
         // Its threads' held messages go now, bound to the hold_gen captured when
@@ -572,6 +586,8 @@ impl EngineRpc {
             } else {
                 let text = if reopened {
                     format!("[Reopened] The person reopened \"{}\" and started it again: carry on with it.", one_line(&card.title, 80))
+                } else if stopped {
+                    format!("[Continue] The person asked you to continue \"{}\": carry on where you were stopped.", one_line(&card.title, 80))
                 } else {
                     format!("[Resumed] The person resumed \"{}\": carry on where you stopped.", one_line(&card.title, 80))
                 };

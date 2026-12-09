@@ -364,30 +364,34 @@ local Row = ui.component(function(props: RowProps): Node
 			}),
 		}
 	end)
-	-- A paused one's Resume.
-	local resume = ui.show(function(): boolean
-		local x = e()
-		return x ~= nil and x.status == "paused" and act.can("resume")
-	end, function(): Node
-		return ui.row {
-			w_full = true,
-			pl = ui.raw(INDENT, "under the title, past the glyph"),
-			pb = "$space.2",
-			Button {
-				class = "orch-list-resume",
-				size = "xs",
-				tone = "secondary",
-				on_click = function()
-					local x = entry:peek()
-					if x then
-						act.resume(x)
-					end
-				end,
-				Icon { name = "action-play", size = 12 },
-				locale.t("orch.board.resume"),
-			},
-		}
-	end)
+	-- A paused one's Resume; a Stopped one's Continue (its thread sent on).
+	local function foot(status: string, cls: string, key: string, run: (x: Ctx.Entry) -> ()): Node
+		return ui.show(function(): boolean
+			local x = e()
+			return x ~= nil and x.status == status and act.can("resume")
+		end, function(): Node
+			return ui.row {
+				w_full = true,
+				pl = ui.raw(INDENT, "under the title, past the glyph"),
+				pb = "$space.2",
+				Button {
+					class = cls,
+					size = "xs",
+					tone = "secondary",
+					on_click = function()
+						local x = entry:peek()
+						if x then
+							run(x)
+						end
+					end,
+					Icon { name = "action-play", size = 12 },
+					locale.t(key),
+				},
+			}
+		end)
+	end
+	local resume = foot("paused", "orch-list-resume", "orch.board.resume", act.resume)
+	local continue_on = foot("stopped", "orch-list-continue", "orch.board.continue", act.continue_on)
 	local whole = (ContextMenu {
 		label = locale.t("orch.board.card_actions"),
 		ring = Card.RADIUS,
@@ -407,6 +411,7 @@ local Row = ui.component(function(props: RowProps): Node
 			line,
 			asked,
 			resume,
+			continue_on,
 		},
 	}) :: Node
 	return ui.div {
@@ -627,7 +632,7 @@ M.Sections = ui.component(function(props: SectionsProps): Node
 		end
 		if e.place == "needs_you" and e.own then
 			return ASK_H
-		elseif e.status == "paused" and act.can("resume") then
+		elseif (e.status == "paused" or e.status == "stopped") and act.can("resume") then
 			return RESUME_H
 		end
 		return ROW_H

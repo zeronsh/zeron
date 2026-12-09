@@ -511,6 +511,24 @@ M.Detail = ui.component(function(props: Props): Node
 				end),
 				ui.show(function(): boolean
 					local x = e()
+					return x ~= nil and x.status == "stopped" and act.can("resume")
+				end, function(): Node
+					return Button {
+						id = "orch-detail-continue",
+						size = "sm",
+						tone = "secondary",
+						on_click = function()
+							local x = entry:peek()
+							if x then
+								act.continue_on(x)
+							end
+						end,
+						Icon { name = "action-play", size = 14 },
+						locale.t("orch.board.continue"),
+					}
+				end),
+				ui.show(function(): boolean
+					local x = e()
 					return x ~= nil and x.place == "planned" and x.status ~= "paused" and #(x.item.threads or {}) == 0 and act.can("start")
 				end, function(): Node
 					return Button {

@@ -622,3 +622,26 @@ mod engine {
         core.shutdown().await;
     }
 }
+
+#[test]
+fn a_crew_thread_stopped_on_purpose_is_not_resumed_after_a_restart() {
+    let chats: HashMap<String, Chat> = [chat("t1", "here")].into_iter().map(|c| (c.id.clone(), c)).collect();
+    let state = crew_state(vec![card(WorkState::Active)]);
+    let at = mins(30);
+    let none = HashMap::new();
+    // The person or its orchestrator stopped its turn before the engine
+    // stopped: an interrupted turn, not one the stop cut off.
+    let stopped = Session {
+        started_at: None,
+        last_turn_outcome: Some(NativeTurnOutcome { status: DoneStatus::Interrupted, finished_at: mins(5), resumes: false }),
+        ..session("t1", SessionStatus::Idle)
+    };
+    assert!(to_resume(std::slice::from_ref(&stopped), &[], &[], &none, &state, &chats, at).is_empty());
+    let idle_now: HashMap<String, Session> = [("t1".to_owned(), stopped.clone())].into();
+    assert!(to_resume(&[stopped], &[], &[], &idle_now, &state, &chats, at).is_empty());
+    // Stopped while it waited on its usage limit: its row reads the same
+    // (the stop took its limit off), so nothing comes back after a restart.
+    let mut was_limited = limited("t1", mins(2));
+    assert!(crate::sessions::stop_waiting_row(&mut was_limited, mins(5)));
+    assert!(to_resume(&[was_limited], &[], &[], &none, &state, &chats, at).is_empty());
+}

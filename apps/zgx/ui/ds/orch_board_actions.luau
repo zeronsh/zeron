@@ -8,7 +8,7 @@
 --   local act = Actions.make(ctx)
 --   act.close(entry, dropped), act.reopen(entry), act.reopen_start(entry),
 --   act.hold(entry, held),
---   act.pause(entry), act.resume(entry), act.start(entry), act.remove(entry),
+--   act.pause(entry), act.resume(entry), act.continue_on(entry), act.start(entry), act.remove(entry),
 --   act.archive_done() (every closed card archived: Done's and Earlier's),
 --   act.closed_count(),
 --   act.board_menu() -> { ContextMenu.Entry }? (the board's own: its "…"
@@ -41,6 +41,7 @@ export type Actions = {
 	hold: (e: Ctx.Entry, held: boolean) -> (),
 	pause: (e: Ctx.Entry) -> (),
 	resume: (e: Ctx.Entry) -> (),
+	continue_on: (e: Ctx.Entry) -> (),
 	start: (e: Ctx.Entry) -> (),
 	remove: (e: Ctx.Entry) -> (),
 	archive_done: () -> boolean,
@@ -396,6 +397,14 @@ function M.make(ctx: Ctx.Ctx): Actions
 			said(call(f, e.id, "active"), e.item.title, "orch.board.said.resumed", "orch.board.resume_failed")
 		end
 	end
+	-- A Stopped card (its thread stopped on purpose) sent on: the engine's
+	-- Resume tells its threads to carry on.
+	function act.continue_on(e: Ctx.Entry)
+		local f = props.on_resume
+		if f then
+			said(call(f, e.id, "active"), e.item.title, "orch.board.said.continued", "orch.board.continue_failed")
+		end
+	end
 	function act.start(e: Ctx.Entry)
 		local f = props.on_start
 		if f then
@@ -564,6 +573,10 @@ function M.make(ctx: Ctx.Ctx): Actions
 		if e.status == "paused" and props.on_resume then
 			table.insert(entries, { label = locale.s("orch.board.resume"), icon = "action-play", on_select = function()
 				act.resume(e)
+			end })
+		elseif e.status == "stopped" and props.on_resume then
+			table.insert(entries, { label = locale.s("orch.board.continue"), icon = "action-play", on_select = function()
+				act.continue_on(e)
 			end })
 		elseif e.place == "planned" and #threads == 0 and props.on_start then
 			table.insert(entries, { label = locale.s("orch.board.start_now"), icon = "action-play", on_select = function()

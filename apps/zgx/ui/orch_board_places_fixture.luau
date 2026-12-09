@@ -430,6 +430,19 @@ ui.command { id = "person_pause", title = "The person pauses a running card", ru
 	patch(items, "it-tool", { state = "blocked", paused_at = T })
 	move("it-tool", "planned", "paused", "You paused it", { old_state = "blocked" })
 end }
+-- Its orchestrator stopped a running card's thread on purpose: Stopped, in
+-- Planned, with Continue.
+ui.command { id = "engine_stopped", title = "An orchestrator stops a running card's thread", run = function()
+	move("it-tool", "planned", "stopped", "Its thread was stopped", { by = "engine", cause = "paused" })
+end }
+-- A thread's turn ended with its orchestrator idle: nothing runs on it.
+ui.command { id = "engine_idle", title = "A thread reports while its orchestrator is idle", run = function()
+	move("it-release", "planned", "idle", "Thread finished", { by = "engine", cause = "finished", note = "Reported, waiting on its orchestrator", checking = false })
+end }
+-- The usage limit's reset passed long ago; its resume is queued.
+ui.command { id = "engine_limit_past", title = "A usage limit's reset passed, its resume queued", run = function()
+	patch(cards, "it-ios", { ["until"] = T - 22 * HOUR, note = "Resuming shortly" })
+end }
 ui.command { id = "engine_start", title = "The engine starts a planned card", run = function()
 	patch(items, "it-keyed", { state = "active", threads = { "th-keyed" } })
 	move("it-keyed", "running", "starting", "Thread started", { by = "engine", cause = "started", old_state = "active" })

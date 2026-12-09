@@ -546,3 +546,112 @@ async fn held_queue_at_admission_defers_limit_resume_without_stamping() {
     );
     core.shutdown().await;
 }
+
+/// What a stop leaves of `chat`: no limit on its row, no mark, and its row
+/// reads as a turn stopped (idle, interrupted), not a failure.
+fn stopped_cleanly(core: &crate::EngineCore, chat: &str) {
+    let row = core.sessions.session_status(chat).expect("its row");
+    assert!(row.limited.is_none(), "{chat}: {:?}", row.limited);
+    assert_eq!(row.status, zeron_proto::SessionStatus::Idle, "{chat}");
+    assert_eq!(row.last_turn_outcome.map(|o| o.status), Some(zeron_proto::DoneStatus::Interrupted), "{chat}");
+    assert!(!core.sessions.limit_marks().iter().any(|m| m.chat_id == chat), "{chat}: its mark stays");
+}
+
+#[tokio::test]
+async fn a_stop_while_waiting_on_the_limit_cancels_its_resume_now_and_after_a_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let t = Utc::now();
+    // The incident: resets long past, re-armed after a sign-in.
+    let until = t - TimeDelta::hours(22);
+    {
+        let core = core_at(temp.path()).await;
+        let rpc = core.rpc_service();
+        let orch = orchestrator(&core, "Brain").await;
+        crew(&core, &orch, "crew-a", None).await;
+        crew(&core, &orch, "crew-b", None).await;
+        crew(&core, &orch, "crew-c", None).await;
+        for chat in ["crew-a", "crew-b", "crew-c"] {
+            limited(&core, chat, limit(until - TimeDelta::hours(2), Some(until)));
+        }
+        let mut book = LimitBook::default();
+        // The first goes now, the others are staggered after it.
+        assert_eq!(rpc.limits_pass(&mut book, t).await.len(), 1);
+        let pending: Vec<&str> =
+            ["crew-a", "crew-b", "crew-c"].into_iter().filter(|c| book.fire_at(c).is_some_and(|at| at > t)).collect();
+        assert_eq!(pending.len(), 2, "two scheduled");
+        // Its orchestrator stops its crew.
+        for chat in &pending {
+            assert!(core.sessions.stop_limit_wait(chat), "{chat}");
+            stopped_cleanly(&core, chat);
+            assert!(!core.sessions.stop_limit_wait(chat), "{chat}: once");
+        }
+        // Their scheduled resumes never go.
+        for at in [t + TimeDelta::seconds(61), t + TimeDelta::seconds(200), t + TimeDelta::hours(2)] {
+            assert!(rpc.limits_pass(&mut book, at).await.is_empty(), "{at}");
+        }
+        for chat in &pending {
+            assert_eq!(resumes_sent(&core, chat), 0, "{chat}");
+            assert_eq!(book.fire_at(chat), None, "{chat}");
+        }
+        core.shutdown().await;
+    }
+    // Restarted: nothing to re-arm for the stopped ones.
+    let core = core_at(temp.path()).await;
+    let mut book = LimitBook::default();
+    let restored = core.rpc_service().restore_limits(&mut book);
+    assert!(restored.len() <= 1, "only the one resumed before the stop may still be marked: {restored:?}");
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stop_leaves_a_chat_running_on_another_account_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = core_at(temp.path()).await;
+    chat(&core, "switched").await;
+    let t = Utc::now();
+    limited(&core, "switched", limit(t - TimeDelta::hours(1), Some(t + TimeDelta::hours(1))));
+    core.sessions.update_limited(
+        "switched",
+        |l| {
+            if let Some(l) = l.as_mut() {
+                l.switched_to = Some(zeron_proto::usage_limit::SwitchedAccount {
+                    account_slot: "other".into(),
+                    account_label: "other@work.dev".into(),
+                    at: t,
+                    harness: None,
+                    model: None,
+                });
+            }
+        },
+        None,
+    );
+    assert!(!core.sessions.stop_limit_wait("switched"));
+    assert!(core.sessions.session_status("switched").unwrap().limited.is_some());
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_stop_command_ends_a_limit_wait_on_a_chat_hosted_here() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = core_at(temp.path()).await;
+    call(
+        &core,
+        Caller::Local,
+        methods::MUTATE,
+        json!({"op":"createChat", "chatId":"here", "deviceId":core.device_id, "config":{"harness":"codex","sandbox":"workspace-write"}}),
+    )
+    .await;
+    let t = Utc::now();
+    limited(&core, "here", limit(t - TimeDelta::hours(3), Some(t - TimeDelta::hours(1))));
+    // The `interrupt_chat` tool's command, and the app's Stop.
+    core.doc_host.queue_command("here", SessionCommandPayload::Interrupt {}).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while core.sessions.session_status("here").is_some_and(|r| r.limited.is_some()) {
+        assert!(std::time::Instant::now() < deadline, "the stop never ended the wait");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    stopped_cleanly(&core, "here");
+    let mut book = LimitBook::default();
+    assert!(core.rpc_service().limits_pass(&mut book, t).await.is_empty());
+    core.shutdown().await;
+}

@@ -24,6 +24,8 @@ mod live;
 #[path = "session_limits.rs"]
 mod limits;
 pub(crate) use limits::LimitDispatchCheck;
+#[cfg(test)]
+pub(crate) use limits::stop_waiting_row;
 use crate::registry::{HarnessDescriptor, HarnessRegistry};
 use crate::run_journal::RunJournal;
 use crate::{EngineError, new_id, now_ms};
@@ -2364,6 +2366,8 @@ impl SessionsEngine {
     }
 
     pub async fn interrupt(&self, chat_id: &str) -> Result<bool, EngineError> {
+        // (Waiting on its usage limit: the stop ends that wait too.)
+        self.stop_limit_wait(chat_id);
         self.note_user_stop(chat_id);
         self.terminate(chat_id).await
     }

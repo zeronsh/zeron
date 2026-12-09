@@ -3474,7 +3474,8 @@ async fn an_errored_threads_ask_closes_itself_once_it_works_again() {
     // may be on its way), then the engine asks: Retry / Drop.
     geese_row(&core, zeron_proto::SessionStatus::Errored, Some(zeron_proto::DoneStatus::Errored)).await;
     rpc.derive_all(ids, chrono::Utc::now());
-    assert_eq!(placed(&core, &card).place, Place::Running, "just ended");
+    // (Nothing runs on it meanwhile: not Running.)
+    assert_eq!((placed(&core, &card).place, placed(&core, &card).status), (Place::Planned, CardStatus::Idle), "just ended");
     assert!(core.orchestration.state().asks.iter().all(|a| a.item_id.as_deref() != Some(card.as_str())));
     rpc.derive_all(ids, chrono::Utc::now() + chrono::Duration::seconds(40));
     let row = placed(&core, &card);

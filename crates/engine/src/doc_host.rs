@@ -5904,6 +5904,9 @@ impl DocHost {
         handle: &Arc<ChatDocHandle>,
     ) -> Result<bool, EngineError> {
         let _drain = handle.drain_lock.lock().await;
+        // Waiting on its usage limit: the stop ends that wait (no resume at
+        // the reset, none after a restart).
+        sessions.stop_limit_wait(&handle.chat_id);
         let delegated = sessions.stop_delegated(&handle.chat_id);
         for child in &delegated {
             crate::delegation::interrupt(self, child);
