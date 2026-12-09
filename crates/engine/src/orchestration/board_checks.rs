@@ -17,10 +17,15 @@
 use chrono::{DateTime, Duration as TimeDelta, Utc};
 use serde_json::{Value, json};
 use zeron_proto::orchestration::{
-    Ask, AskKind, AskOrigin, AskState, CheckKind, CommKind, ItemAsk, LinkKind, Mover, PROGRESS_LIVE_SECS, WorkItem,
+    Ask, AskKind, AskOrigin, AskState, CheckKind, CommKind, ItemAsk, LinkKind, Mover, PROGRESS_LIVE_SECS, Place, WorkItem,
     WorkState, prompt_text::one_line,
 };
-use zeron_proto::{Chat, DoneStatus, Session, SessionStatus};
+use zeron_proto::{Chat, ChildKind, DoneStatus, Session, SessionStatus};
+use std::collections::HashMap;
+
+/// Beside the engine's data: the start-up pass gave the open cards back the
+/// crew threads auto-archive took ([`EngineRpc::reattach_archived_threads`]).
+pub(crate) const REATTACHED_MARK: &str = "orchestration-crew-threads-reattached";
 use zeron_rpc::RpcError;
 
 use super::Orchestration;
@@ -267,12 +272,102 @@ impl EngineRpc {
         done
     }
 
+    /// Once per data dir, at start: the open cards whose crew thread an
+    /// engine from before auto-archived and took off them (a chat link left
+    /// in its place) get it back, unarchived: a thread stopped on purpose
+    /// (its mark here) waits on its card for the person's Continue, and a
+    /// card left with no thread at all has its way to go on again. Only the
+    /// threads this engine hosts; a closed card's stay as they are. Marked
+    /// done ([`REATTACHED_MARK`]) so a thread archived by hand later is never
+    /// brought back. The threads given back.
+    pub(crate) fn reattach_archived_threads(&self, now: DateTime<Utc>) -> Vec<String> {
+        let mark = self.data_dir().join(REATTACHED_MARK);
+        if mark.exists() {
+            return Vec::new();
+        }
+        let orch = self.orchestration();
+        let here = orch.device_id().to_owned();
+        let chats: HashMap<String, Chat> = match orch.workspace().read_chats() {
+            Ok(chats) => chats.into_iter().map(|c| (c.id.clone(), c)).collect(),
+            Err(error) => {
+                tracing::warn!(%error, "board: archived crew threads not looked at (chats unreadable)");
+                return Vec::new();
+            }
+        };
+        let state = orch.workspace().orchestration_state();
+        let mut give: Vec<(String, String)> = Vec::new();
+        for item in state.items.iter().filter(|i| !i.removed) {
+            let open = match state.cards.iter().find(|c| c.id == item.id) {
+                Some(row) => row.closed.is_none() && !matches!(row.place, Place::Done | Place::Dropped),
+                None => !matches!(item.state, WorkState::Done | WorkState::Dropped),
+            };
+            if !open {
+                continue;
+            }
+            let linked = item
+                .links
+                .iter()
+                .filter(|l| l.kind == LinkKind::Chat)
+                .map(|l| l.target.as_str())
+                .chain(state.crew.iter().filter(|m| m.item_id.as_deref() == Some(item.id.as_str())).map(|m| m.chat_id.as_str()));
+            for t in linked {
+                if item.threads.iter().any(|x| x == t) || give.iter().any(|(_, x)| x == t) {
+                    continue;
+                }
+                let Some(chat) = chats.get(t) else { continue };
+                let crew = state.crew.iter().any(|m| {
+                    m.chat_id == t && (item.orchestrator_id.is_none() || item.orchestrator_id.as_deref() == Some(m.orchestrator_id.as_str()))
+                });
+                if !chat.archived || chat.device_id != here || chat.child_kind != Some(ChildKind::Crew) || !crew {
+                    continue;
+                }
+                if self.sessions_ref().halted_at(t).is_some() || item.threads.is_empty() {
+                    give.push((item.id.clone(), t.to_owned()));
+                }
+            }
+        }
+        let mut given = Vec::new();
+        for (card, t) in give {
+            match orch.workspace().set_chat_archived(&t, false) {
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, thread = %t, card = %card, "board: an archived crew thread couldn't be unarchived");
+                    continue;
+                }
+            }
+            orch.workspace().write_orchestration(|doc| {
+                if let Some(mut item) = doc.work_item(&card).filter(|i| !i.removed)
+                    && !item.threads.contains(&t)
+                {
+                    item.threads.push(t.clone());
+                    item.updated_at = now;
+                    doc.upsert_work_item(&item);
+                }
+                if let Some(mut member) = doc.crew_member(&t) {
+                    member.archived_seen_at = None;
+                    member.revived_at = Some(now);
+                    doc.upsert_crew_member(&member);
+                }
+            });
+            tracing::warn!(thread = %t, card = %card, "board: gave an open card back the crew thread auto-archive took");
+            given.push(t);
+        }
+        if let Err(error) = std::fs::write(&mark, now.to_rfc3339()) {
+            tracing::warn!(%error, "board: the reattach pass's mark wasn't written");
+        }
+        given
+    }
+
     /// The start-up pass with Orchestrators on: the cards the engine had
     /// paused itself un-paused, the chats the stop left at work resumed
     /// ([`EngineRpc::restart_resume_pass`], the same pass as with it off),
     /// then every card this engine keeps worked out (`board.rs`; a card from
     /// before places gets its row from its old column). `(resumed, moved)`.
     pub(crate) async fn start_up_pass(&self) -> (Vec<String>, Vec<super::board::Moved>) {
+        let given = self.reattach_archived_threads(Utc::now());
+        if !given.is_empty() {
+            tracing::warn!(threads = ?given, "board: open cards given back the crew threads auto-archive took");
+        }
         let unpaused = self.unpause_engine_pauses(Utc::now()).await;
         if !unpaused.is_empty() {
             tracing::warn!(cards = ?unpaused, "board: cards the engine had paused (not the person) un-paused");
@@ -286,6 +381,10 @@ impl EngineRpc {
     /// on after the engine's start-up resume ran: the cards the engine had
     /// paused itself un-paused, then every card worked out.
     pub(crate) async fn start_up_pass_on(&self) -> (Vec<String>, Vec<super::board::Moved>) {
+        let given = self.reattach_archived_threads(Utc::now());
+        if !given.is_empty() {
+            tracing::warn!(threads = ?given, "board: open cards given back the crew threads auto-archive took");
+        }
         let unpaused = self.unpause_engine_pauses(Utc::now()).await;
         if !unpaused.is_empty() {
             tracing::warn!(cards = ?unpaused, "board: cards the engine had paused (not the person) un-paused");
@@ -550,6 +649,18 @@ impl EngineRpc {
                 Err(ResumeRetry::Err(err)) => return Err(err),
             }
         };
+        // Sent on: a thread of it archived meanwhile (by hand, or an engine
+        // from before) is brought back first, so the card goes on with it.
+        if carry_on {
+            for t in &card.threads {
+                if self.workspace_host().chat(t).ok().flatten().is_some_and(|c| c.archived) {
+                    match orch.workspace().set_chat_archived(t, false) {
+                        Ok(_) => tracing::info!(card = %id, thread = %t, "board: unarchived a thread to send it on"),
+                        Err(error) => tracing::warn!(%error, card = %id, thread = %t, "board: a thread couldn't be unarchived"),
+                    }
+                }
+            }
+        }
         let live: Vec<String> = card
             .threads
             .iter()

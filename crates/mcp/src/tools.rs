@@ -136,6 +136,10 @@ fn device_schema() -> Value {
     json!({ "type": "string", "description": "Host device id or exact name. Omit for the local engine." })
 }
 
+/// When `peer: true` is set (a chat that isn't the caller's child): the
+/// rule the refusal quotes, offered with `peer` wherever it is listed.
+pub(crate) const PEER_RULE: &str = "For a chat that isn't your child: set only when the person asked for this, when you're answering a message that chat sent you, or when there is no other way.";
+
 fn catalog() -> Vec<ToolDef> {
     let mut tools = vec![
         ToolDef {
@@ -240,7 +244,8 @@ fn catalog() -> Vec<ToolDef> {
                 "text": { "type": "string" },
                 "mode": { "type": "string", "enum": ["auto", "run", "steer", "queue"], "default": "auto" },
                 "wait": { "type": "boolean", "default": false },
-                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 }
+                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 },
+                "peer": { "type": "boolean", "default": false, "description": PEER_RULE }
             })),
         },
         ToolDef {
@@ -3757,6 +3762,25 @@ mod tests {
         };
         assert!(schema(&off).get("mode").is_none() && schema(&off).get("wait").is_some());
         assert!(schema(&tools).get("mode").is_some() && schema(&tools).get("wait").is_none());
+    }
+
+    #[tokio::test]
+    async fn send_message_offers_peer_wherever_it_is_listed() {
+        let world = Arc::new(World::default());
+        for origin in [
+            Origin::default(),
+            Origin { chat_id: Some("chat-alpha-1".into()), ..Default::default() },
+            Origin { chat_id: Some("chat-alpha-1".into()), delegation: Delegation::Parent, ..Default::default() },
+            Origin { chat_id: Some("chat-beta-2".into()), delegation: Delegation::Child, ..Default::default() },
+        ] {
+            let listed = tools(world.clone(), origin.clone()).list();
+            let one = listed.iter().find(|t| t.name == "send_message").unwrap();
+            let peer = &one.input_schema["properties"]["peer"];
+            assert_eq!(peer["type"], "boolean", "{origin:?}: {}", one.input_schema);
+            assert!(peer["description"].as_str().is_some_and(|d| d.contains("isn't your child")), "{origin:?}: {peer}");
+            let many = listed.iter().find(|t| t.name == "send_messages").unwrap();
+            assert_eq!(many.input_schema["properties"]["requests"]["items"]["properties"]["peer"]["type"], "boolean", "{origin:?}");
+        }
     }
 
     #[tokio::test]

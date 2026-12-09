@@ -7,7 +7,9 @@
 //! its last message in or out (`lastMessageAt`), its last turn's start and
 //! end, its joining the crew, its last report, and its last unarchive. It is
 //! kept while it works or waits on the person or on work of its own, while an
-//! ask of its is open, and while its card is in Now or Blocked.
+//! ask of its is open, while it is stopped on purpose (its host's mark: it
+//! waits for the person's Continue), and while a card of its is open (not
+//! Done or Dropped): its thread is that card's way to go on.
 //!
 //! Archiving goes through the person's own path (the chat row's `archived`),
 //! so the Archived list and Unarchive work as ever. Its card keeps its
@@ -19,7 +21,7 @@
 
 use chrono::{DateTime, Duration as TimeDelta, Utc};
 use zeron_proto::orchestration::{
-    AskState, CardStatus, CrewMember, LinkKind, OrchestrationState, Place, WorkLink, WorkState,
+    AskState, CrewMember, LinkKind, OrchestrationState, Place, WorkLink, WorkState,
 };
 use zeron_proto::{Chat, ChildKind, Session, SessionStatus};
 
@@ -48,6 +50,8 @@ pub(crate) enum Kept {
     AwaitingInput,
     OpenAsk,
     CardInPlay,
+    /// Stopped on purpose, waiting for someone to send it on.
+    Stopped,
 }
 
 /// The latest activity of a crew thread.
@@ -69,12 +73,14 @@ pub(crate) fn last_activity(chat: &Chat, member: &CrewMember, session: Option<&S
     at
 }
 
-/// Why `chat` is kept however long it's idle, if it is.
+/// Why `chat` is kept however long it's idle, if it is. `halted`: it was
+/// stopped on purpose and no turn started since.
 pub(crate) fn kept(
     chat: &Chat,
     member: &CrewMember,
     session: Option<&Session>,
     state: &OrchestrationState,
+    halted: bool,
 ) -> Option<Kept> {
     if let Some(s) = session {
         match s.status {
@@ -87,35 +93,47 @@ pub(crate) fn kept(
             return Some(Kept::Working);
         }
     }
+    if halted {
+        return Some(Kept::Stopped);
+    }
     if state.asks.iter().any(|a| a.state == AskState::Open && a.from_chat == chat.id) {
         return Some(Kept::OpenAsk);
     }
-    // A card at work, paused, or waiting on the person's answer (which
-    // comes back to its thread); not one that only waits to be looked at.
+    // A card of its open, whatever its place (at work, stopped, idle waiting
+    // on its orchestrator, up next, in review): an archived thread reads as
+    // gone and leaves its card, which would have no thread to go on with.
     // By its row; from before places, by its old column.
-    let in_play = |i: &zeron_proto::orchestration::WorkItem| match state.cards.iter().find(|c| c.id == i.id) {
-        Some(row) => {
-            // (A stalled card is its orchestrator's to send on: its thread stays.)
-            row.place == Place::Running
-                || row.status == CardStatus::Stalled
-                || (matches!(row.place, Place::NeedsYou | Place::Snoozed) && row.status != CardStatus::Review)
-                || i.paused()
-        }
-        None => matches!(i.state, WorkState::Active | WorkState::Blocked),
+    let open = |i: &zeron_proto::orchestration::WorkItem| match state.cards.iter().find(|c| c.id == i.id) {
+        Some(row) => row.closed.is_none() && !matches!(row.place, Place::Done | Place::Dropped),
+        None => !matches!(i.state, WorkState::Done | WorkState::Dropped),
     };
     let on_card = state.items.iter().filter(|i| !i.removed).any(|i| {
-        in_play(i) && (i.threads.contains(&chat.id) || member.item_id.as_deref() == Some(i.id.as_str()))
+        open(i) && (i.threads.contains(&chat.id) || member.item_id.as_deref() == Some(i.id.as_str()))
     });
     on_card.then_some(Kept::CardInPlay)
 }
 
 /// What the sweep does now, on the crew threads hosted on `here`.
+#[cfg(test)]
 pub(crate) fn plan(
     now: DateTime<Utc>,
     here: &str,
     chats: &[Chat],
     state: &OrchestrationState,
     session: impl Fn(&str) -> Option<Session>,
+) -> Vec<Step> {
+    plan_with(now, here, chats, state, session, |_| false)
+}
+
+/// [`plan`], with `halted`: whether a chat was stopped on purpose (its
+/// host's mark), never archived while it is.
+pub(crate) fn plan_with(
+    now: DateTime<Utc>,
+    here: &str,
+    chats: &[Chat],
+    state: &OrchestrationState,
+    session: impl Fn(&str) -> Option<Session>,
+    halted: impl Fn(&str) -> bool,
 ) -> Vec<Step> {
     let settings = &state.settings;
     let window = settings.crew_idle();
@@ -146,7 +164,7 @@ pub(crate) fn plan(
         }
         let live = session(&chat.id);
         let idle = now - last_activity(chat, member, live.as_ref());
-        if idle < window || kept(chat, member, live.as_ref(), state).is_some() {
+        if idle < window || kept(chat, member, live.as_ref(), state, halted(&chat.id)).is_some() {
             continue;
         }
         steps.push(Step::Archive { chat_id: chat.id.clone(), idle });
@@ -248,7 +266,14 @@ pub(crate) fn sweep(orchestration: &Orchestration, rpc: &crate::rpc::EngineRpc) 
     };
     let state = orchestration.workspace().orchestration_state();
     let now = Utc::now();
-    let steps = plan(now, orchestration.device_id(), &chats, &state, |id| rpc.sessions_ref().session_status(id));
+    let steps = plan_with(
+        now,
+        orchestration.device_id(),
+        &chats,
+        &state,
+        |id| rpc.sessions_ref().session_status(id),
+        |id| rpc.sessions_ref().halted_at(id).is_some(),
+    );
     apply(orchestration, &steps, now)
 }
 
@@ -413,8 +438,11 @@ mod tests {
         ask.state = AskState::Answered;
         st.asks = vec![ask];
         assert_eq!(archived_ids(&plan(late, HERE, &chats, &st, none)), ["c"]);
-        // Its card in Now or Blocked keeps it; in Review or Done, not.
-        for (column, held) in [("active", true), ("blocked", true), ("review", false), ("done", false), ("planned", false)] {
+        // Its card open keeps it (Now, Blocked, Review, Up next, Later: its
+        // way to go on); Done or Dropped, not.
+        for (column, held) in
+            [("active", true), ("blocked", true), ("review", true), ("planned", true), ("inbox", true), ("done", false), ("dropped", false)]
+        {
             let item: WorkItem = serde_json::from_value(json!({ "id": "i", "title": "t", "state": column,
                 "priority": "normal", "threads": ["c"], "createdAt": t0(), "updatedAt": t0() }))
             .unwrap();
@@ -431,6 +459,59 @@ mod tests {
         let mut st = state(vec![m]);
         st.items = vec![item];
         assert!(plan(late, HERE, &chats, &st, none).is_empty(), "its crew row's card");
+    }
+
+    fn card_row(id: &str, place: &str, status: &str, closed: bool) -> zeron_proto::orchestration::BoardCard {
+        let mut v = json!({ "id": id, "place": place, "status": status, "since": t0(), "statusSince": t0(), "updatedAt": t0() });
+        if closed {
+            v["closed"] = json!({ "at": t0(), "by": "you", "how": if place == "dropped" { "dropped" } else { "marked" } });
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn a_thread_of_an_open_card_is_never_archived_whatever_its_place() {
+        let chats = [chat("c", Some("crew"), false)];
+        let late = hours(100);
+        let item: WorkItem = serde_json::from_value(json!({ "id": "i", "title": "t", "state": "active",
+            "priority": "normal", "threads": ["c"], "createdAt": t0(), "updatedAt": t0() }))
+        .unwrap();
+        // Stopped on purpose, idle waiting on its orchestrator, up next,
+        // waiting on the person's review: all its card's, its way to go on.
+        for (place, status) in [("planned", "stopped"), ("planned", "idle"), ("planned", "next"), ("needsYou", "review"), ("snoozed", "snoozed")] {
+            let mut st = state(vec![member("c")]);
+            st.items = vec![item.clone()];
+            st.cards = vec![card_row("i", place, status, false)];
+            assert!(plan(late, HERE, &chats, &st, none).is_empty(), "{place}/{status}");
+        }
+        // Its card closed: archived.
+        for place in ["done", "dropped"] {
+            let mut st = state(vec![member("c")]);
+            st.items = vec![item.clone()];
+            st.cards = vec![card_row("i", place, place, true)];
+            assert_eq!(archived_ids(&plan(late, HERE, &chats, &st, none)), ["c"], "{place}");
+        }
+        // Its card by its crew row only (gone from `threads`): still its.
+        let mut loose = item.clone();
+        loose.threads.clear();
+        let mut m = member("c");
+        m.item_id = Some("i".into());
+        let mut st = state(vec![m]);
+        st.items = vec![loose];
+        st.cards = vec![card_row("i", "planned", "stopped", false)];
+        assert!(plan(late, HERE, &chats, &st, none).is_empty(), "its crew row's open card");
+    }
+
+    #[test]
+    fn a_thread_stopped_on_purpose_is_never_archived() {
+        // No card at all: stopped by the person or its orchestrator, it
+        // waits for someone to send it on.
+        let chats = [chat("c", Some("crew"), false)];
+        let st = state(vec![member("c")]);
+        let late = hours(1000);
+        assert!(plan_with(late, HERE, &chats, &st, none, |id| id == "c").is_empty());
+        assert_eq!(archived_ids(&plan_with(late, HERE, &chats, &st, none, |_| false)), ["c"]);
+        assert_eq!(kept(&chats[0], &st.crew[0], None, &st, true), Some(Kept::Stopped));
     }
 
     #[test]

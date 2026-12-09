@@ -1837,6 +1837,10 @@ async fn idle_crew_threads_are_archived_and_an_unarchive_starts_over() {
     let now = chrono::Utc::now();
     let later = now + chrono::Duration::hours(7);
     assert!(plan(now, REMOTE, &chats(), &st(), |_| None).is_empty(), "not idle yet");
+    // Its card open (in Review): its thread is its way to go on, kept.
+    assert!(plan(later, REMOTE, &chats(), &st(), |_| None).is_empty(), "an open card's thread");
+    // Its card done: archived.
+    op(&core, Caller::Local, json!({"op":"closeItem","id":item})).await.unwrap();
     let steps = plan(later, REMOTE, &chats(), &st(), |_| None);
     assert!(matches!(steps.as_slice(), [Step::Archive { chat_id, .. }] if chat_id == "worker"), "{steps:?}");
     // The orchestrator's own chat isn't among them.
@@ -1845,7 +1849,7 @@ async fn idle_crew_threads_are_archived_and_an_unarchive_starts_over() {
 
     assert!(core.workspace.chat("worker").unwrap().unwrap().archived, "archived as the person's Archive does");
     let card = core.orchestration.item(&item).unwrap();
-    assert_eq!(placed(&core, &item).place, zeron_proto::orchestration::Place::NeedsYou, "its place kept");
+    assert_eq!(placed(&core, &item).place, zeron_proto::orchestration::Place::Done, "its place kept");
     assert!(!card.threads.contains(&"worker".to_owned()));
     assert!(card.links.iter().any(|l| l.kind == LinkKind::Chat && l.target == "worker" && l.label == "Worker"));
     assert!(core.orchestration.crew_of("worker").unwrap().archived_seen_at.is_some());
@@ -4468,4 +4472,211 @@ async fn a_stall_notice_left_open_over_no_stalled_card_closes_at_start() {
     assert_eq!(open_stall_asks(&core).len(), 1);
     rpc.supersede_stall_asks(chrono::Utc::now());
     assert_eq!(open_stall_asks(&core).len(), 1, "its card is still stalled");
+}
+
+// ── An open card never loses its thread to auto-archive ─────────────────────
+
+/// A crew thread of `o` hosted here on a new card; its id.
+async fn crew_card_here(core: &crate::EngineCore, o: &str, t: &str, title: &str) -> String {
+    call(
+        core,
+        Caller::Local,
+        methods::MUTATE,
+        json!({"op":"createChat", "chatId":t, "deviceId":core.device_id, "parentChatId":o, "childKind":"crew",
+            "config":{"harness":"codex","sandbox":"workspace-write"}}),
+    )
+    .await
+    .unwrap();
+    op(core, Caller::Local, json!({"op":"addToCrew","orchestratorId":o,"chatId":t})).await.unwrap();
+    op(core, agent(o), json!({"op":"upsertItem","item":{"title":title,"state":"active","threads":[t]}})).await.unwrap()
+}
+
+async fn halt(core: &crate::EngineCore, t: &str) {
+    core.doc_host.queue_command(t, SessionCommandPayload::Interrupt {}).unwrap();
+    for _ in 0..500 {
+        if core.sessions.halted_at(t).is_some() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("{t}: its stop was never applied");
+}
+
+/// The incident: the 4df78017c engine's sweep archived Brain's crew threads
+/// stopped on purpose and took them off their open cards (a chat link left),
+/// so their cards stalled with no thread to read the stop from or Continue.
+#[tokio::test]
+async fn an_open_cards_thread_auto_archive_took_is_given_back_at_start() {
+    use super::crew_archive::unlink_cards;
+    use zeron_proto::orchestration::{AnswerVia, CardStatus, Place};
+    let temp = tempfile::tempdir().unwrap();
+    let core = core_at(temp.path()).await;
+    let o = orchestrator(&core, "Brain AI").await;
+    let stopped = crew_card_here(&core, &o, "brain-s1", "Stopped step").await;
+    let idle = crew_card_here(&core, &o, "brain-i1", "Idle step").await;
+    let done = crew_card_here(&core, &o, "brain-d1", "Done step").await;
+    for t in ["brain-s1", "brain-i1", "brain-d1"] {
+        chat_row(&core, t, zeron_proto::SessionStatus::Idle, Some(zeron_proto::DoneStatus::Completed)).await;
+    }
+    halt(&core, "brain-s1").await;
+    op(&core, Caller::Local, json!({"op":"closeItem","id":done})).await.unwrap();
+    // What the old sweep did: each archived, off its card, a chat link left.
+    for t in ["brain-s1", "brain-i1", "brain-d1"] {
+        assert!(core.workspace.set_chat_archived(t, true).unwrap());
+        core.workspace.write_orchestration(|doc| unlink_cards(doc, t, Some(t), chrono::Utc::now()));
+    }
+    let ids = vec![stopped.clone(), idle.clone(), done.clone()];
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":o,"paused":true})).await.unwrap();
+    let rpc = core.rpc_service();
+    let t0 = chrono::Utc::now() + chrono::Duration::minutes(5);
+    rpc.derive_all(&ids, t0);
+    rpc.derive_all(&ids, t0 + chrono::Duration::minutes(11));
+    assert_ne!(placed(&core, &stopped).status, CardStatus::Stopped, "no thread: its stop is unread");
+    assert_eq!(open_stall_asks(&core).len(), 1, "the notice");
+    core.shutdown().await;
+    drop(core);
+    // (The engine from before never ran the pass; this test's first engine
+    // may have, on its own start.)
+    let _ = std::fs::remove_file(temp.path().join(super::board_checks::REATTACHED_MARK));
+
+    // The next start gives each open card its thread back, unarchived.
+    let core = core_at(temp.path()).await;
+    let rpc = core.rpc_service();
+    let given = rpc.reattach_archived_threads(chrono::Utc::now());
+    assert_eq!(given.len(), 2, "{given:?}");
+    for (card, t) in [(&stopped, "brain-s1"), (&idle, "brain-i1")] {
+        assert!(core.orchestration.item(card).unwrap().threads.contains(&t.to_owned()), "{t}");
+        assert!(!core.workspace.chat(t).unwrap().unwrap().archived, "{t}");
+    }
+    // A closed card's stays as it was.
+    assert!(core.orchestration.item(&done).unwrap().threads.is_empty());
+    assert!(core.workspace.chat("brain-d1").unwrap().unwrap().archived);
+    let at = t0 + chrono::Duration::minutes(12);
+    rpc.derive_all(&ids, at);
+    assert_eq!((placed(&core, &stopped).place, placed(&core, &stopped).status), (Place::Planned, CardStatus::Stopped));
+    // The idle one is its orchestrator's again, with its thread to send on:
+    // the notice stays while it stalls, and closes once it no longer does.
+    assert_ne!(placed(&core, &idle).status, CardStatus::Stopped);
+    halt(&core, "brain-i1").await;
+    rpc.derive_all(&ids, at + chrono::Duration::minutes(1));
+    assert_eq!(placed(&core, &idle).status, CardStatus::Stopped);
+    let notice = super::board::stall_notice_id(&o);
+    let ask = core.orchestration.state().asks.into_iter().find(|a| a.id == notice).unwrap();
+    assert_eq!((ask.state, ask.answered_via), (AskState::Answered, Some(AnswerVia::Resolved)));
+    // Once: a thread the person archives by hand later isn't brought back.
+    assert!(core.workspace.set_chat_archived("brain-i1", true).unwrap());
+    core.workspace.write_orchestration(|doc| unlink_cards(doc, "brain-i1", None, chrono::Utc::now()));
+    assert!(rpc.reattach_archived_threads(chrono::Utc::now()).is_empty());
+    assert!(core.workspace.chat("brain-i1").unwrap().unwrap().archived);
+    core.shutdown().await;
+}
+
+/// Continue on a Stopped card whose thread is archived: unarchived, and sent
+/// on with [Continue].
+#[tokio::test]
+async fn continue_on_a_stopped_card_unarchives_its_thread_and_sends_it_on() {
+    use zeron_proto::orchestration::CardStatus;
+    let (_temp, core) = core().await;
+    let (_o, card) = geese(&core).await;
+    geese_row(&core, zeron_proto::SessionStatus::Idle, Some(zeron_proto::DoneStatus::Interrupted)).await;
+    let rpc = core.rpc_service();
+    rpc.derive_all(std::slice::from_ref(&card), chrono::Utc::now());
+    assert_eq!(placed(&core, &card).status, CardStatus::Stopped);
+    // Archived (by hand, or an engine from before) while the card waits.
+    assert!(core.workspace.set_chat_archived("geese-t1", true).unwrap());
+    rpc.resume_item(&card, true, chrono::Utc::now()).await.unwrap();
+    assert!(!core.workspace.chat("geese-t1").unwrap().unwrap().archived, "unarchived");
+    assert!(sent(&core, "geese-t1").iter().any(|m| m.starts_with("[Continue]")), "{:?}", sent(&core, "geese-t1"));
+}
+
+// ── A thread attached while it works ────────────────────────────────────────
+
+/// The incident: a thread at work on one card was put on another with
+/// `item_upsert` threads; that card read its turn as elsewhere and its last
+/// turn's end (before the attach, on the old card) as its own thread
+/// ending, so it stalled and its orchestrator was nudged.
+#[tokio::test]
+async fn a_thread_attached_while_it_works_works_there_and_an_earlier_turn_is_not_its_end() {
+    use zeron_proto::orchestration::{CardStatus, Place};
+    let (_temp, core) = core().await;
+    let o = orchestrator(&core, "Fixes").await;
+    let rpc = core.rpc_service();
+    let mut old_cards = Vec::new();
+    for t in ["fix-w", "fix-e"] {
+        chat(&core, t, t, None).await;
+        op(&core, Caller::Local, json!({"op":"addToCrew","orchestratorId":o,"chatId":t})).await.unwrap();
+        let old = op(&core, agent(&o), json!({"op":"upsertItem","item":{"title":format!("{t} old"),"state":"active","threads":[t]}}))
+            .await
+            .unwrap();
+        // Given its work a while ago, still open.
+        rpc.with_card(&old, chrono::Utc::now(), |row, _| row.work_at = Some(chrono::Utc::now() - chrono::Duration::minutes(30)));
+        old_cards.push(old);
+    }
+    // Made before either thread is put on it.
+    let new_w = op(&core, agent(&o), json!({"op":"upsertItem","item":{"title":"New W","state":"active"}})).await.unwrap();
+    let new_e = op(&core, agent(&o), json!({"op":"upsertItem","item":{"title":"New E","state":"active"}})).await.unwrap();
+    // fix-w's last turn ended, and it's at work again; fix-e's ended.
+    chat_row(&core, "fix-e", zeron_proto::SessionStatus::Idle, Some(zeron_proto::DoneStatus::Completed)).await;
+    chat_row(&core, "fix-w", zeron_proto::SessionStatus::Working, None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    // Then put on the new cards.
+    op(&core, agent(&o), json!({"op":"upsertItem","item":{"id":new_w,"threads":["fix-w"]}})).await.unwrap();
+
+    op(&core, agent(&o), json!({"op":"upsertItem","item":{"id":new_e,"threads":["fix-e"]}})).await.unwrap();
+
+    // At work when put on it: it works there.
+    let now = chrono::Utc::now();
+    rpc.derive_all(std::slice::from_ref(&new_w), now);
+    let c = placed(&core, &new_w);
+    assert_eq!((c.place, c.status), (Place::Running, CardStatus::Working), "{c:?}");
+    // A turn that ended before it was put on the card isn't that card's
+    // thread ending: not started on it, never stalled.
+    for later in [5, 30, 600] {
+        let at = now + chrono::Duration::minutes(later);
+        rpc.derive_all(std::slice::from_ref(&new_e), at);
+        let c = placed(&core, &new_e);
+        assert_ne!(c.status, CardStatus::Stalled, "{later} min: {c:?}");
+        assert!(c.stall.is_none(), "{later} min");
+    }
+    assert!(nudges_to(&core, &o).is_empty(), "{:?}", nudges_to(&core, &o));
+}
+
+/// The incident: a thread on a card its orchestrator closed as done, and on
+/// the card it works on now; a message to it reopened the closed one
+/// (Planned, stalled). A message moves only the cards it works on now.
+#[tokio::test]
+async fn a_message_to_a_thread_never_reopens_a_closed_card_it_once_worked_on() {
+    use zeron_proto::orchestration::Place;
+    let (_temp, core) = core().await;
+    let o = orchestrator(&core, "Fixes").await;
+    let rpc = core.rpc_service();
+    chat(&core, "fix-t", "fix-t", None).await;
+    op(&core, Caller::Local, json!({"op":"addToCrew","orchestratorId":o,"chatId":"fix-t"})).await.unwrap();
+    let old = op(&core, agent(&o), json!({"op":"upsertItem","item":{"title":"Old","state":"active","threads":["fix-t"]}}))
+        .await
+        .unwrap();
+    chat_row(&core, "fix-t", zeron_proto::SessionStatus::Idle, Some(zeron_proto::DoneStatus::Completed)).await;
+    op(&core, agent(&o), json!({"op":"closeItem","id":old,"reason":"shipped"})).await.unwrap();
+    rpc.derive_all(std::slice::from_ref(&old), chrono::Utc::now());
+    assert_eq!(placed(&core, &old).place, Place::Done);
+
+    // On no open card: a message to it moves nothing.
+    let sent_at = chrono::Utc::now() + chrono::Duration::seconds(5);
+    rpc.work_sent("fix-t", sent_at);
+    rpc.derive_all(std::slice::from_ref(&old), sent_at + chrono::Duration::minutes(10));
+    let c = placed(&core, &old);
+    assert_eq!(c.place, Place::Done, "{c:?}");
+    assert!(c.closed.is_some());
+
+    // On an open card too: that one is moved, the closed one stays closed.
+    let new = op(&core, agent(&o), json!({"op":"upsertItem","item":{"title":"New","state":"active","threads":["fix-t"]}}))
+        .await
+        .unwrap();
+    let sent_at = chrono::Utc::now() + chrono::Duration::seconds(5);
+    rpc.work_sent("fix-t", sent_at);
+    assert_eq!(placed(&core, &new).work_at, Some(sent_at));
+    rpc.derive_all(&[old.clone(), new.clone()], sent_at + chrono::Duration::minutes(10));
+    let c = placed(&core, &old);
+    assert_eq!(c.place, Place::Done, "{c:?}");
+    assert_ne!(c.work_at, Some(sent_at));
 }

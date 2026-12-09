@@ -870,6 +870,17 @@ impl EngineRpc {
             let seeded = rows.row.is_none();
             let row = rows.row.clone().unwrap_or_else(|| seed_row(item, &rows.asks, &prs, &rows.reports, now));
 
+            // A thread put on it after its turn ended (and no work sent to
+            // the card since): that turn was another card's, never this
+            // one's thread ending. (Work sent before the attach still counts:
+            // a thread joining a card later doesn't undo another's.)
+            let before_attach =
+                |e: DateTime<Utc>| item.threads_at.is_some_and(|a| e < a) && row.work_at.is_none_or(|w| e < w);
+            // Put on a card is work given it: a thread at work when put on it
+            // works there, not for the card it was on before (whose work was
+            // given earlier). (Not by its old column: that follows its place,
+            // Planned until this very pass.)
+            let given_at = row.work_at.max(item.threads_at);
             let threads: Vec<ThreadFact> = linked
                 .iter()
                 .map(|t| {
@@ -883,6 +894,13 @@ impl EngineRpc {
                         .filter(|c| c.device_id == orch.device_id())
                         .and_then(|_| self.sessions_ref().halted_at(t));
                     let standing = Thread::of(chats.get(t), session, progress, local.contains(t), now).or_halted(halted);
+                    let active_at = Thread::active_at(session, progress);
+                    // (Its last turn ended before it was put on this card.)
+                    let standing = match standing {
+                        Thread::Finished if active_at.is_none_or(before_attach) => Thread::Idle,
+                        Thread::Stopped { at } | Thread::Errored { at: Some(at) } if before_attach(at) => Thread::Idle,
+                        s => s,
+                    };
                     let live = standing.live();
                     let turn = session.is_some_and(|s| matches!(s.status, SessionStatus::Working | SessionStatus::AwaitingInput));
                     let limited = session
@@ -905,9 +923,12 @@ impl EngineRpc {
                         waiting,
                         awaiting_input: live && session.is_some_and(|s| s.status == SessionStatus::AwaitingInput),
                         limited,
-                        active_at: Thread::active_at(session, progress),
-                        ended_at: session.filter(|_| !turn).and_then(|s| s.last_turn_outcome.map(|o| o.finished_at)),
-                        elsewhere: at_work_elsewhere(row.work_at, &item.id, rows.shared.get(t)),
+                        active_at: active_at.filter(|a| !before_attach(*a)),
+                        ended_at: session
+                            .filter(|_| !turn)
+                            .and_then(|s| s.last_turn_outcome.map(|o| o.finished_at))
+                            .filter(|e| !before_attach(*e)),
+                        elsewhere: at_work_elsewhere(given_at, &item.id, rows.shared.get(t)),
                         resuming: !live && resumed.contains(t),
                         busy: (!live).then(|| Thread::busy(session, local.contains(t), now)).flatten(),
                     }
@@ -1819,11 +1840,14 @@ impl EngineRpc {
             let newest = |list: Vec<&(WorkItem, Option<BoardCard>)>| {
                 list.into_iter().max_by_key(|(i, row)| (stamp(i, row.as_ref()), i.id.clone())).map(|(i, _)| i.id.clone())
             };
+            // The card the message names, else the open card it works on now.
+            // Never a closed card it once worked on: a message to a thread
+            // on no open card moves nothing (reopening one is the person's
+            // Reopen, or a message that names it).
             let pick = named
                 .filter(|id| on.iter().any(|(i, _)| i.id == *id))
                 .map(str::to_owned)
-                .or_else(|| newest(on.iter().filter(|c| !closed(c)).collect()))
-                .or_else(|| newest(on.iter().collect()))?;
+                .or_else(|| newest(on.iter().filter(|c| !closed(c)).collect()))?;
             // (A card from before places gets its row when it's worked out.)
             if let Some(mut row) = doc.board_card(&pick) {
                 row.work_at = Some(now);
