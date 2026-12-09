@@ -153,26 +153,35 @@ fn composer_transcript_and_markdown_do_not_oscillate_across_resizes() {
         assert_eq!(app.error(), None, "Composer layout oscillated during fine sweep at width {w}");
     }
 
-    // Drive actual Transcript & Markdown content viewport widths across narrow/wide reflows and scroll boundaries
+    // Drive actual Transcript (with >48 virtualized blocks_of runs) & Markdown content viewport widths across narrow/wide reflows and scroll boundaries
+    let tr_node = app.find("#transcript").expect("transcript scroll node");
+    // Break initial at_end pin so programmatic offset sweeps walk from top to bottom across RUN_OVERSCAN
+    zgx_script::driver::wheel(&mut app.ui, tr_node, 0., -40., None);
+    app.frames(10);
+
     let steps = [
-        (480., 0.),
-        (260., 360.),
-        (640., 900.),
-        (280., 1600.),
-        (560., 2200.),
-        (300., 800.),
-        (480., 0.),
+        (480., 0., 0.),
+        (260., 360., 1200.),
+        (640., 900., 2800.),
+        (280., 1600., 4500.),
+        (560., 2200., 6200.),
+        (300., 800., 2400.),
+        (480., 0., 0.),
     ];
-    let mut saw_deep_section = false;
-    for (content_w, offset) in steps {
+    let mut saw_deep_md_section = false;
+    let mut saw_early_run_mounted = false;
+    let mut saw_early_run_unmounted = false;
+    let mut saw_late_run_mounted = false;
+    let mut saw_late_run_unmounted = false;
+    for (content_w, md_offset, tr_offset) in steps {
         app.host.set_state("v0327_content_w", Value::Num(content_w)).unwrap();
-        app.host.set_state("v0327_transcript_offset", Value::Num(offset)).unwrap();
-        app.host.set_state("v0327_markdown_offset", Value::Num(offset)).unwrap();
-        app.frames(15);
+        app.host.set_state("v0327_markdown_offset", Value::Num(md_offset)).unwrap();
+        app.host.set_state("v0327_transcript_offset", Value::Num(tr_offset)).unwrap();
+        app.frames(18);
         assert_eq!(
             app.error(),
             None,
-            "Transcript/Markdown layout oscillated at content_w={content_w}, offset={offset}"
+            "Transcript/Markdown layout oscillated at content_w={content_w}, md_offset={md_offset}, tr_offset={tr_offset}"
         );
         let md_w = app.bounds("#sec-markdown").width;
         let tr_w = app.bounds("#sec-transcript").width;
@@ -180,14 +189,30 @@ fn composer_transcript_and_markdown_do_not_oscillate_across_resizes() {
             (md_w - content_w as f32).abs() <= 2.0 && (tr_w - content_w as f32).abs() <= 2.0,
             "content viewports did not resize to {content_w} (markdown={md_w}, transcript={tr_w})"
         );
-        if offset >= 1600. {
-            let tree = app.tree();
-            if tree.contains("Section 12") || tree.contains("Section 15") || tree.contains("Section 20") {
-                saw_deep_section = true;
-            }
+        let tree = app.tree();
+        if md_offset >= 1600. && (tree.contains("Section 12") || tree.contains("Section 15") || tree.contains("Section 20")) {
+            saw_deep_md_section = true;
+        }
+        if tree.contains("RunBlock 1:") {
+            saw_early_run_mounted = true;
+        } else {
+            saw_early_run_unmounted = true;
+        }
+        if tree.contains("RunBlock 60:") {
+            saw_late_run_mounted = true;
+        } else {
+            saw_late_run_unmounted = true;
         }
     }
-    assert!(saw_deep_section, "Markdown scroll sweep never mounted deeper virtualized chunks");
+    assert!(saw_deep_md_section, "Markdown scroll sweep never mounted deeper virtualized chunks");
+    assert!(
+        saw_early_run_mounted && saw_early_run_unmounted,
+        "Transcript virtualized early run did not mount and unmount across RUN_OVERSCAN (mounted={saw_early_run_mounted}, unmounted={saw_early_run_unmounted})"
+    );
+    assert!(
+        saw_late_run_mounted && saw_late_run_unmounted,
+        "Transcript virtualized late run did not mount and unmount across RUN_OVERSCAN (mounted={saw_late_run_mounted}, unmounted={saw_late_run_unmounted})"
+    );
     assert!(
         app.tree().contains("Section 1"),
         "Markdown did not return to Section 1 at offset 0"

@@ -1788,6 +1788,8 @@ return function(props: Props): Node
 		local seen: boolean? = nil
 		local flips = 0
 		local flip_reset = false
+		local latched = ui.use_state(false)
+		local latched_off, latched_vw, latched_vh = 0, 0, 0
 		local function judge(): boolean
 			if seen == nil then
 				return near:peek()
@@ -1795,7 +1797,8 @@ return function(props: Props): Node
 			local live = w.live
 			local c = if find then find.current() else nil
 			local holds = c ~= nil and find ~= nil and c.key == w.key and (c.block - 1) // CHUNK + 1 == at
-			local shows = (live ~= nil and live() and last()) or holds or seen :: boolean
+			local raw_shows = (live ~= nil and live() and last()) or holds or seen :: boolean
+			local shows = raw_shows
 			if near:peek() ~= shows then
 				flips += 1
 				if not flip_reset then
@@ -1803,11 +1806,27 @@ return function(props: Props): Node
 					ui.after(0, function()
 						flips = 0
 						flip_reset = false
+						if latched:peek() then
+							latched_off = w.offset:peek()
+							latched_vw = w.view.width or 0
+							latched_vh = w.view.height or 0
+						end
 					end)
 				end
 				if flips >= 6 then
 					shows = true
+					if not raw_shows then
+						latched_off = w.offset:peek()
+						latched_vw = w.view.width or 0
+						latched_vh = w.view.height or 0
+						if not latched:peek() then
+							latched:set(true)
+						end
+					end
 				end
+			end
+			if raw_shows and latched:peek() then
+				latched:set(false)
 			end
 			if NEAR.get(k) ~= shows then
 				NEAR.set(k, shows)
@@ -1818,6 +1837,17 @@ return function(props: Props): Node
 			end
 			return shows
 		end
+		ui.effect(function()
+			if not latched:get() then
+				return
+			end
+			local off = w.offset:get()
+			local vw, vh = w.view.width or 0, w.view.height or 0
+			if flips == 0 and (math.abs(off - latched_off) >= 0.5 or math.abs(vw - latched_vw) >= 0.5 or math.abs(vh - latched_vh) >= 0.5) then
+				latched:set(false)
+				judge()
+			end
+		end)
 		judges[at] = judge
 		return ui.div {
 			ref = r,

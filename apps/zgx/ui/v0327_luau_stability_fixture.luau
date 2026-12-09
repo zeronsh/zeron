@@ -88,14 +88,27 @@ local DEVICES: { Composer.Device } = {
 	{ id = "dev-1", label = "macbook-pro-16-m4-max", online = true },
 }
 
-local long_msgs: { Transcript.Message } = {}
-for i = 1, 24 do
-	table.insert(long_msgs, {
-		id = `m-{i}`,
-		role = if i % 2 == 1 then "user" else "assistant",
-		text = `Message {i}: checking layout stability with braces \{k} and $\{var} across multiple wrapped lines in the virtualized transcript viewport so chunk mounting and unmounting stay settled.`,
+local long_blocks: { Transcript.Block } = {}
+for j = 1, 60 do
+	table.insert(long_blocks, {
+		id = `run-blk-{j}`,
+		kind = "text",
+		text = `RunBlock {j}: virtualized run paragraph with literal braces \{k} and $\{var} spanning multiple wrapped lines so Transcript blocks_of mounts and unmounts runs across overscan.`,
 	})
 end
+local long_msgs: { Transcript.Message } = {
+	{
+		id = "m-user-1",
+		role = "user",
+		text = "Start virtualized run test {k}",
+	},
+	{
+		id = "m-runs-1",
+		role = "assistant",
+		text = "",
+		blocks = long_blocks,
+	},
+}
 local transcript_messages = ui.state("v0327_transcript_messages", long_msgs)
 
 local md_parts: { string } = {}
