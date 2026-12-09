@@ -1,17 +1,17 @@
 -- Reclassify existing Edge Durable Object opaque Cloudflare internal error
 -- issues (`Error: internal error; reference = <ref>`) from `error` to `warning`
--- so pre-deploy issue rows reflect the new classification (historical
--- `error_events` rows remain unchanged, and non-DO routes such as R2/D1 remain
--- untouched).
+-- for strictly DO-only routes (excluding mixed-binding routes such as
+-- `/auth/me*`, `/auth/orgs*`, `/c/:username*`, and `/@:username*` that also
+-- call R2, WorkOS, Browser Rendering, or D1). Historical `error_events` rows
+-- remain unchanged.
 --
 -- Rollout note: `edge/scripts/card-assets.mjs` applies pending D1 migrations
--- before `wrangler deploy`. If an older Worker instance records one more
--- `error` event on a DO route between migration and cutover:
---   1. Active issues self-heal immediately on the first post-cutover warning
---      recorded by the new Worker (`recordErrorEvents`).
---   2. Non-recurring issues are automatically repaired after cutover by the
---      existing daily `runErrorRetentionCron` (`RECLASSIFY_CF_DO_INTERNAL_SQL`),
---      which executes this same idempotent statement once old Workers are gone.
+-- before `wrangler deploy`. Post-deploy classified DO errors use the distinct
+-- `CloudflareInternalDurableObjectError` message prefix (so they never collide
+-- with unclassified non-DO errors on mixed-binding routes), and the existing
+-- daily `runErrorRetentionCron` runs a bounded, error-isolated copy of this
+-- statement after retention pruning so any pure-DO issue recorded by an older
+-- Worker during the deploy window is repaired automatically after cutover.
 UPDATE error_issues
 SET severity = 'warning'
 WHERE id IN (
@@ -36,32 +36,8 @@ WHERE id IN (
         'POST /admin/badges',
         'POST /admin/badges/grant',
         'POST /admin/badges/revoke',
-        'POST /admin/usernames/set',
-        'POST /admin/usernames/clear',
-        'POST /admin/usernames/face',
         'GET /username',
-        'POST /username',
         'GET /username/check',
-        'GET /cards/:username',
-        'HEAD /cards/:username',
-        'GET /c/:username',
-        'HEAD /c/:username',
-        'GET /@:username',
-        'HEAD /@:username',
-        'POST /auth/orgs',
-        'PATCH /auth/orgs/:orgId',
-        'DELETE /auth/orgs/:orgId',
-        'POST /auth/orgs/:orgId/invitations',
-        'POST /auth/orgs/:orgId/invitations/:id/resend',
-        'DELETE /auth/orgs/:orgId/invitations/:id',
-        'PATCH /auth/orgs/:orgId/members/:id',
-        'DELETE /auth/orgs/:orgId/members/:id',
-        'PATCH /auth/me',
-        'DELETE /auth/me',
-        'PUT /auth/me/photo',
-        'DELETE /auth/me/photo',
-        'PUT /auth/me/images',
-        'DELETE /auth/me/images/:key',
         'POST /stripe/webhook'
       )
       OR substr(loc, instr(loc, ' ') + 1) IN (
@@ -86,9 +62,5 @@ WHERE id IN (
       OR substr(loc, instr(loc, ' ') + 1) GLOB '/cloud/:orgId/*'
       OR substr(loc, instr(loc, ' ') + 1) GLOB '/runner/*'
       OR substr(loc, instr(loc, ' ') + 1) GLOB '/vault/:orgId/*'
-      OR loc GLOB 'GET /c/:username/*'
-      OR loc GLOB 'HEAD /c/:username/*'
-      OR loc GLOB 'GET /@:username/*'
-      OR loc GLOB 'HEAD /@:username/*'
     )
 );

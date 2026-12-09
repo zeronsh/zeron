@@ -4,7 +4,13 @@ import migrationSql from "../../migrations/0001_errors.sql?raw";
 import reclassifyMigrationSql from "../../migrations/0011_reclassify_cf_do_internal_warnings.sql?raw";
 import { handleAdminDashboard } from "../../src/admin-ui";
 import { lockOrgs } from "../../src/auth-routes";
-import { captureWorkerError, purgeUserErrors, runErrorRetentionCron, TransientDurableObjectError } from "../../src/errors";
+import {
+  captureWorkerError,
+  CloudflareInternalDurableObjectError,
+  purgeUserErrors,
+  runErrorRetentionCron,
+  TransientDurableObjectError
+} from "../../src/errors";
 import { signPayload } from "../../src/cloud/stripe";
 import type { Env } from "../../src/env";
 import { handleUserDirectoryRoute } from "../../src/user-directory";
@@ -1355,7 +1361,9 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(chatRowsReset?.severity).toBe("warning");
     expect(chatRowsReset?.eventCount).toBe(2);
     // Cloudflare opaque DO internal error on GET /chat2/:id/rows grouped across root + subagent IDs + refs into ONE warning (eventCount 2):
-    const chatRowsInternal = byFp.get("worker_error|edge|GET /chat2/:id/rows|Error: internal error; reference = <ref>");
+    const chatRowsInternal = byFp.get(
+      "worker_error|edge|GET /chat2/:id/rows|CloudflareInternalDurableObjectError: internal error; reference = <ref>"
+    );
     expect(chatRowsInternal?.severity).toBe("warning");
     expect(chatRowsInternal?.eventCount).toBe(2);
     // Genuine Zeron DO application bug on GET /chat2/:id/stats stays severity=error (eventCount 1):
@@ -2216,11 +2224,15 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(
       byFp.get("worker_error|edge|GET /device/:id/ws|Error: Durable Object is overloaded. Requests queued for too long.")
     ).toMatchObject({ severity: "warning", eventCount: 1 });
-    expect(byFp.get("worker_error|edge|GET /device/:id/ws|Error: internal error; reference = <ref>")).toMatchObject({
+    expect(
+      byFp.get("worker_error|edge|GET /device/:id/ws|CloudflareInternalDurableObjectError: internal error; reference = <ref>")
+    ).toMatchObject({
       severity: "warning",
       eventCount: 3
     });
-    expect(byFp.get("worker_error|edge|GET /chat2/:id/stats|Error: internal error; reference = <ref>")).toMatchObject({
+    expect(
+      byFp.get("worker_error|edge|GET /chat2/:id/stats|CloudflareInternalDurableObjectError: internal error; reference = <ref>")
+    ).toMatchObject({
       severity: "warning",
       eventCount: 1
     });
@@ -2234,18 +2246,24 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
         "worker_error|edge|GET /cloud/:orgId|Error: Your account is generating too much load on Durable Objects. Please back off and try again later."
       )
     ).toMatchObject({ severity: "warning", eventCount: 1 });
-    expect(byFp.get("worker_error|edge|GET /cloud/:orgId|Error: internal error; reference = <ref>")).toMatchObject({
+    expect(
+      byFp.get("worker_error|edge|GET /cloud/:orgId|CloudflareInternalDurableObjectError: internal error; reference = <ref>")
+    ).toMatchObject({
       severity: "warning",
       eventCount: 1
     });
-    expect(byFp.get("worker_error|edge|POST /stripe/webhook|Error: internal error; reference = <ref>")).toMatchObject({
+    expect(
+      byFp.get("worker_error|edge|POST /stripe/webhook|CloudflareInternalDurableObjectError: internal error; reference = <ref>")
+    ).toMatchObject({
       severity: "warning",
       eventCount: 1
     });
     expect(
       byFp.get("worker_error|edge|GET /vault/:orgId|Error: Durable Object is overloaded. Requests queued for too long.")
     ).toMatchObject({ severity: "warning", eventCount: 1 });
-    expect(byFp.get("worker_error|edge|GET /vault/:orgId|Error: internal error; reference = <ref>")).toMatchObject({
+    expect(
+      byFp.get("worker_error|edge|GET /vault/:orgId|CloudflareInternalDurableObjectError: internal error; reference = <ref>")
+    ).toMatchObject({
       severity: "warning",
       eventCount: 1
     });
@@ -2254,7 +2272,9 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       eventCount: 1
     });
     // Recovered GET /device/:id/status recorded zero issues:
-    expect(byFp.has("worker_error|edge|GET /device/:id/status|Error: internal error; reference = <ref>")).toBe(false);
+    expect(
+      byFp.has("worker_error|edge|GET /device/:id/status|CloudflareInternalDurableObjectError: internal error; reference = <ref>")
+    ).toBe(false);
     expect(list.total).toBe(11);
 
     // Verify stored warning event context records effective overload & replay eligibility even for plain message-only errors:
@@ -2283,24 +2303,24 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     // Plain opaque error exhausting safe-read retries (GET /chat2/:id/stats)
     expect(
       ctxByMsg.get(
-        "worker_error|edge|GET /chat2/:id/stats|Error: internal error; reference = <ref>::Error: internal error; reference = lur0uquc26t47jp96fnqec4j"
+        "worker_error|edge|GET /chat2/:id/stats|CloudflareInternalDurableObjectError: internal error; reference = <ref>::CloudflareInternalDurableObjectError: internal error; reference = lur0uquc26t47jp96fnqec4j"
       )
     ).toMatchObject({ overloaded: false, retryable: true });
     // Plain opaque error on non-retryable WebSocket upgrade (GET /device/:id/ws)
     expect(
       ctxByMsg.get(
-        "worker_error|edge|GET /device/:id/ws|Error: internal error; reference = <ref>::Error: internal error; reference = fsm4902qo7ine53f5pq3kg4t"
+        "worker_error|edge|GET /device/:id/ws|CloudflareInternalDurableObjectError: internal error; reference = <ref>::CloudflareInternalDurableObjectError: internal error; reference = fsm4902qo7ine53f5pq3kg4t"
       )
     ).toMatchObject({ overloaded: false, retryable: false });
     // Plain opaque error on CloudAccount status and Stripe webhook
     expect(
       ctxByMsg.get(
-        "worker_error|edge|GET /cloud/:orgId|Error: internal error; reference = <ref>::Error: internal error; reference = cld0stat1234567890abcdef"
+        "worker_error|edge|GET /cloud/:orgId|CloudflareInternalDurableObjectError: internal error; reference = <ref>::CloudflareInternalDurableObjectError: internal error; reference = cld0stat1234567890abcdef"
       )
     ).toMatchObject({ overloaded: false, retryable: false });
     expect(
       ctxByMsg.get(
-        "worker_error|edge|POST /stripe/webhook|Error: internal error; reference = <ref>::Error: internal error; reference = str0hook1234567890abcdef"
+        "worker_error|edge|POST /stripe/webhook|CloudflareInternalDurableObjectError: internal error; reference = <ref>::CloudflareInternalDurableObjectError: internal error; reference = str0hook1234567890abcdef"
       )
     ).toMatchObject({ overloaded: false, retryable: false });
     // Known transient DO disconnect with explicit raw `retryable: false`
@@ -2311,10 +2331,10 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     ).toMatchObject({ overloaded: false, retryable: false, rawRetryable: false });
   });
 
-  it("reclassifies pre-deploy opaque DO internal error issues via migration 0011 and post-cutover retention cron without touching non-DO issues", async () => {
+  it("reclassifies pre-deploy pure-DO opaque error issues via migration 0011 and retention cron while preserving mixed-binding R2/non-DO issues and keeping retention independent", async () => {
     const devAuthHeader = { authorization: "Bearer user_1@org_1" };
-    // Seed pre-deploy error issues (as recorded before this change) for DO routes (including UserDirectory /admin/badges)
-    // and non-DO routes (/releases/manifest.json and unrelated /admin/errors/issues):
+    // Seed pre-deploy error issues for pure DO routes (including UserDirectory /admin/badges),
+    // mixed-binding routes (PUT /auth/me/photo touching R2 + UserDirectory), and non-DO routes:
     await captureWorkerError(env, new Error("internal error; reference = 5gv4ugs0g21fothdr04lt3ll"), {
       handler: "fetch",
       method: "GET",
@@ -2336,6 +2356,13 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       host: "edge.zeron.sh",
       severity: "error"
     });
+    await captureWorkerError(env, new Error("internal error; reference = r2p1234567890abcdef12345"), {
+      handler: "fetch",
+      method: "PUT",
+      path: "/auth/me/photo",
+      host: "edge.zeron.sh",
+      severity: "error"
+    });
     await captureWorkerError(env, new Error("internal error; reference = non1234567890abcdef12345"), {
       handler: "fetch",
       method: "GET",
@@ -2353,16 +2380,8 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
 
     await applySqlScript(env.ERRORS_DB, reclassifyMigrationSql);
 
-    // Simulate a rolling-deploy race: an old Worker instance records `error` events AFTER migration 0011 ran
-    // and BEFORE Worker cutover finishes — one on an active route (GET /chat2/:id/rows) and one on a route
-    // that does NOT recur afterward (GET /device/:id/ws).
-    await captureWorkerError(env, new Error("internal error; reference = race1234567890abcdef1234"), {
-      handler: "fetch",
-      method: "GET",
-      path: "/chat2/4d5f03a9-e6db-411e-93d0-0e631c6f2810/rows",
-      host: "edge.zeron.sh",
-      severity: "error"
-    });
+    // Simulate a rolling-deploy race: an old Worker instance records an `error` event AFTER migration 0011 ran
+    // and BEFORE Worker cutover finishes on a pure DO route (GET /device/:id/ws).
     await captureWorkerError(env, new Error("internal error; reference = race5678901234abcdef5678"), {
       handler: "fetch",
       method: "GET",
@@ -2370,16 +2389,31 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       host: "edge.zeron.sh",
       severity: "error"
     });
-    const midChat = await env.ERRORS_DB.prepare("SELECT severity FROM error_issues WHERE fingerprint = ?")
-      .bind("worker_error|edge|GET /chat2/:id/rows|Error: internal error; reference = <ref>")
-      .first<{ severity: string }>();
     const midDevice = await env.ERRORS_DB.prepare("SELECT severity FROM error_issues WHERE fingerprint = ?")
       .bind("worker_error|edge|GET /device/:id/ws|Error: internal error; reference = <ref>")
       .first<{ severity: string }>();
-    expect(midChat?.severity).toBe("error");
     expect(midDevice?.severity).toBe("error");
 
-    // 1. Active route self-heals immediately on the next post-cutover warning recorded by the new Worker:
+    // 1. Post-cutover classified DO failure on a mixed-binding route (PUT /auth/me/photo) uses distinct
+    //    `CloudflareInternalDurableObjectError` provenance so it NEVER downgrades the R2 `Error` issue on that route:
+    await captureWorkerError(
+      env,
+      new CloudflareInternalDurableObjectError(new Error("internal error; reference = dop1234567890abcdef12345"), {
+        safeToRetry: false,
+        afterRetry: false
+      }),
+      {
+        handler: "fetch",
+        method: "PUT",
+        path: "/auth/me/photo",
+        host: "edge.zeron.sh",
+        severity: "warning",
+        overloaded: false,
+        retryable: false
+      }
+    );
+
+    // 2. Post-cutover classified DO error on GET /chat2/:id/rows records its own grouped warning issue:
     const pending: Promise<unknown>[] = [];
     const ctx = {
       waitUntil: (p: Promise<unknown>) => {
@@ -2409,18 +2443,9 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     await Promise.all(pending);
     expect(res.status).toBe(503);
 
-    // 2. Non-recurring rollout-race issue (GET /device/:id/ws) is repaired automatically after cutover
-    //    when the existing daily retention cron runs, without touching non-DO issues:
+    // 3. Non-recurring rollout-race issue (GET /device/:id/ws) is repaired automatically after cutover
+    //    by the bounded post-retention backfill in `runErrorRetentionCron`, leaving mixed-binding and non-DO issues untouched:
     await runErrorRetentionCron(env, Date.now(), true);
-
-    // Ordinary warning events (without allowSeverityDowngrade) MUST NOT downgrade non-DO `error` issues.
-    await captureWorkerError(env, new Error("internal error; reference = non9999999999abcdef12345"), {
-      handler: "fetch",
-      method: "GET",
-      path: "/releases/manifest.json",
-      host: "edge.zeron.sh",
-      severity: "warning"
-    });
 
     const issuesRes = await env.ERRORS_DB.prepare(
       "SELECT fingerprint, severity, event_count FROM error_issues"
@@ -2429,7 +2454,15 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(byFp.get("worker_error|edge|GET /chat2/:id/rows|Error: internal error; reference = <ref>")).toEqual({
       fingerprint: "worker_error|edge|GET /chat2/:id/rows|Error: internal error; reference = <ref>",
       severity: "warning",
-      event_count: 3
+      event_count: 1
+    });
+    expect(
+      byFp.get("worker_error|edge|GET /chat2/:id/rows|CloudflareInternalDurableObjectError: internal error; reference = <ref>")
+    ).toEqual({
+      fingerprint:
+        "worker_error|edge|GET /chat2/:id/rows|CloudflareInternalDurableObjectError: internal error; reference = <ref>",
+      severity: "warning",
+      event_count: 1
     });
     expect(byFp.get("worker_error|edge|GET /device/:id/ws|Error: internal error; reference = <ref>")).toEqual({
       fingerprint: "worker_error|edge|GET /device/:id/ws|Error: internal error; reference = <ref>",
@@ -2441,10 +2474,24 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       severity: "warning",
       event_count: 1
     });
+    // Mixed-binding PUT /auth/me/photo keeps its R2 Error issue at severity=error separate from DO warning:
+    expect(byFp.get("worker_error|edge|PUT /auth/me/photo|Error: internal error; reference = <ref>")).toEqual({
+      fingerprint: "worker_error|edge|PUT /auth/me/photo|Error: internal error; reference = <ref>",
+      severity: "error",
+      event_count: 1
+    });
+    expect(
+      byFp.get("worker_error|edge|PUT /auth/me/photo|CloudflareInternalDurableObjectError: internal error; reference = <ref>")
+    ).toEqual({
+      fingerprint:
+        "worker_error|edge|PUT /auth/me/photo|CloudflareInternalDurableObjectError: internal error; reference = <ref>",
+      severity: "warning",
+      event_count: 1
+    });
     expect(byFp.get("worker_error|edge|GET /releases/manifest.json|Error: internal error; reference = <ref>")).toEqual({
       fingerprint: "worker_error|edge|GET /releases/manifest.json|Error: internal error; reference = <ref>",
       severity: "error",
-      event_count: 2
+      event_count: 1
     });
     expect(byFp.get("worker_error|edge|GET /admin/errors/issues|Error: internal error; reference = <ref>")).toEqual({
       fingerprint: "worker_error|edge|GET /admin/errors/issues|Error: internal error; reference = <ref>",
@@ -2458,10 +2505,42 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     ).all<{ message: string; severity: string }>();
     const byMsg = new Map((eventsRes.results ?? []).map((r) => [r.message, r.severity]));
     expect(byMsg.get("Error: internal error; reference = 5gv4ugs0g21fothdr04lt3ll")).toBe("error");
-    expect(byMsg.get("Error: internal error; reference = race1234567890abcdef1234")).toBe("error");
     expect(byMsg.get("Error: internal error; reference = fsm4902qo7ine53f5pq3kg4t")).toBe("error");
     expect(byMsg.get("Error: internal error; reference = race5678901234abcdef5678")).toBe("error");
     expect(byMsg.get("Error: internal error; reference = bdg1234567890abcdef12345")).toBe("error");
-    expect(byMsg.get("Error: internal error; reference = lur0uquc26t47jp96fnqec4j")).toBe("warning");
+    expect(byMsg.get("Error: internal error; reference = r2p1234567890abcdef12345")).toBe("error");
+    expect(byMsg.get("CloudflareInternalDurableObjectError: internal error; reference = lur0uquc26t47jp96fnqec4j")).toBe(
+      "warning"
+    );
+
+    // 4. Verify retention pruning succeeds even if the post-retention backfill query fails:
+    const oldMs = Date.now() - 10 * 86_400_000;
+    await env.ERRORS_DB.prepare("UPDATE error_events SET created_at = ? WHERE message = ?")
+      .bind(oldMs, "Error: internal error; reference = non1234567890abcdef12345")
+      .run();
+    await env.ERRORS_DB.prepare("UPDATE error_issues SET last_seen = ? WHERE fingerprint = ?")
+      .bind(oldMs, "worker_error|edge|GET /releases/manifest.json|Error: internal error; reference = <ref>")
+      .run();
+    const flakyDb = new Proxy(env.ERRORS_DB, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") {
+          return (query: string) => {
+            if (query.includes("SET severity = 'warning'")) {
+              return {
+                run: async () => {
+                  throw new Error("simulated D1 backfill limit exceeded");
+                }
+              };
+            }
+            return target.prepare(query);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+    });
+    const pruned = await runErrorRetentionCron({ ERRORS_DB: flakyDb, ERROR_RETENTION_DAYS: "7" }, Date.now(), true);
+    expect(pruned.deleted).toBe(1);
+    expect(pruned.deletedIssues).toBe(1);
   });
 });

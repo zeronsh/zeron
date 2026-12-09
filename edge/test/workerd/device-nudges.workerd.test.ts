@@ -1,7 +1,14 @@
 import { SELF, env, runInDurableObject, runDurableObjectAlarm } from "cloudflare:test";
 import { expect, it } from "vitest";
 import { ensureNudges, enqueueNudge, pendingNudges, acknowledgeNudge, NUDGE_CAP } from "../../src/device-nudges";
-import { decodeDeviceFrame, encodeDeviceFrame, MAX_NUDGE_ALARM_RETRIES } from "../../src/device-room";
+import {
+  decodeDeviceFrame,
+  encodeDeviceFrame,
+  MAX_FAST_NUDGE_RETRIES,
+  NUDGE_MAX_BACKOFF_MS,
+  NUDGE_SLOW_BACKOFF_BASE_MS,
+  nudgeRetryDelayMs
+} from "../../src/device-room";
 
 it("migrates legacy receipts, keeps more than 256 wakes, and fences stale acknowledgments", async () => {
   const room = env.TEST_LOG.get(env.TEST_LOG.idFromName(crypto.randomUUID()));
@@ -645,7 +652,13 @@ it("cancels the retry alarm when the replacement host closes before a superseded
   wsA.close();
 });
 
-it("bounds automatic nudge retries without ACK progress across hibernation and resumes on ACK or reconnect", async () => {
+it("switches from fast retries to capped slow backoff without ACK progress, ignores mismatched ACKs, and recovers on the same socket or reconnect", async () => {
+  expect(nudgeRetryDelayMs(0)).toBe(5000);
+  expect(nudgeRetryDelayMs(MAX_FAST_NUDGE_RETRIES - 1)).toBe(5000);
+  expect(nudgeRetryDelayMs(MAX_FAST_NUDGE_RETRIES)).toBe(NUDGE_SLOW_BACKOFF_BASE_MS);
+  expect(nudgeRetryDelayMs(MAX_FAST_NUDGE_RETRIES + 1)).toBe(NUDGE_SLOW_BACKOFF_BASE_MS * 2);
+  expect(nudgeRetryDelayMs(MAX_FAST_NUDGE_RETRIES + 20)).toBe(NUDGE_MAX_BACKOFF_MS);
+
   const deviceId = `cap-ack-${crypto.randomUUID().slice(0, 8)}`;
   const authHeader = { authorization: "Bearer owner@org" };
 
@@ -673,37 +686,67 @@ it("bounds automatic nudge retries without ACK progress across hibernation and r
 
   const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(`d2/${deviceId}`));
 
-  // Run MAX_NUDGE_ALARM_RETRIES automatic alarms without any ACK progress, resetting in-memory cache mid-way
-  // to verify the retry budget persists across hibernation.
-  for (let i = 0; i < MAX_NUDGE_ALARM_RETRIES; i++) {
-    if (i === Math.floor(MAX_NUDGE_ALARM_RETRIES / 2)) {
+  // Run MAX_FAST_NUDGE_RETRIES automatic alarms without any ACK progress, resetting in-memory cache mid-way
+  // to verify the retry counter persists across hibernation.
+  for (let i = 0; i < MAX_FAST_NUDGE_RETRIES; i++) {
+    if (i === Math.floor(MAX_FAST_NUDGE_RETRIES / 2)) {
       await runInDurableObject(room, (instance) => {
         (instance as unknown as { nudgeRetries?: number }).nudgeRetries = undefined;
       });
     }
     expect(await runDurableObjectAlarm(room)).toBe(true);
   }
-  await expect.poll(() => receipts1.length).toBe(1 + MAX_NUDGE_ALARM_RETRIES);
+  await expect.poll(() => receipts1.length).toBe(1 + MAX_FAST_NUDGE_RETRIES);
 
-  // Retry budget is exhausted: no further alarm is scheduled, while the unacked row stays durable.
-  await expect
-    .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()), { timeout: 5000 })
-    .toBeNull();
+  // Fast retry budget is exhausted: room switches to slow capped backoff (30s+), keeping the row durable.
+  const slowAlarm = await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm());
+  expect(slowAlarm).not.toBeNull();
+  expect(slowAlarm! - Date.now()).toBeGreaterThan(20_000);
   await runInDurableObject(room, (_i, state) => {
     expect(pendingNudges(state.storage.sql).map((r) => r.chat_id)).toEqual(["stalled-1"]);
   });
 
-  // A bogus nudgeAck (wrong token) must NOT reset the retry budget or re-arm the alarm.
+  // Neither an unknown token nor a real inflight token with a mismatched chatId may trigger replay or reset backoff.
+  const realReceipt = receipts1[0]!;
   ws1.send(
     encodeDeviceFrame(
       { s: "stalled-1", k: "nudgeAck" },
       new TextEncoder().encode(JSON.stringify({ chatId: "stalled-1", token: "bogus-token" }))
     )
   );
-  await new Promise((resolve) => setTimeout(resolve, 30));
-  expect(await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm())).toBeNull();
+  ws1.send(
+    encodeDeviceFrame(
+      { s: "wrong-chat", k: "nudgeAck" },
+      new TextEncoder().encode(JSON.stringify({ chatId: "wrong-chat", token: realReceipt.token }))
+    )
+  );
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  expect(receipts1.length).toBe(1 + MAX_FAST_NUDGE_RETRIES);
+  expect(await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm())).toBe(slowAlarm);
 
-  // Enqueue a second wake while stalled, then send a valid ACK for stalled-1 -> budget resets and stalled-2 arms alarm.
+  // Recovery on the SAME open socket after the fast retry budget expires: the slow-backoff alarm redelivers the
+  // wake, the host now accepts and ACKs it, the queue drains, the alarm cancels, and retry backoff resets to 0.
+  expect(await runDurableObjectAlarm(room)).toBe(true);
+  await expect.poll(() => receipts1.length).toBe(2 + MAX_FAST_NUDGE_RETRIES);
+  const laterAlarm = await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm());
+  expect(laterAlarm).not.toBeNull();
+  expect(laterAlarm! - Date.now()).toBeGreaterThan(45_000);
+
+  const recoveredReceipt = receipts1[receipts1.length - 1]!;
+  ws1.send(
+    encodeDeviceFrame(
+      { s: recoveredReceipt.chatId, k: "nudgeAck" },
+      new TextEncoder().encode(JSON.stringify(recoveredReceipt))
+    )
+  );
+  await expect
+    .poll(() => runInDurableObject(room, (_i, state) => pendingNudges(state.storage.sql).length))
+    .toBe(0);
+  await expect
+    .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()), { timeout: 5000 })
+    .toBeNull();
+
+  // Enqueue another wake, exhaust fast retries again, then verify host reconnect resets slow backoff back to 5s.
   const nudge2 = await SELF.fetch(`https://edge.test/device/${deviceId}/nudge`, {
     method: "POST",
     headers: { ...authHeader, "content-type": "application/json" },
@@ -712,26 +755,11 @@ it("bounds automatic nudge retries without ACK progress across hibernation and r
   expect(nudge2.status).toBe(200);
   await nudge2.arrayBuffer();
   await expect.poll(() => receipts1.some((r) => r.chatId === "stalled-2")).toBe(true);
-  expect(await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm())).toBeNull();
-
-  const firstReceipt = receipts1[0]!;
-  ws1.send(
-    encodeDeviceFrame(
-      { s: firstReceipt.chatId, k: "nudgeAck" },
-      new TextEncoder().encode(JSON.stringify(firstReceipt))
-    )
-  );
-  await expect
-    .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()), { timeout: 5000 })
-    .not.toBeNull();
-
-  // Exhaust retries again for stalled-2, then reconnect host -> budget resets and durable stalled-2 replays + re-arms.
-  for (let i = 0; i < MAX_NUDGE_ALARM_RETRIES; i++) {
+  for (let i = 0; i < MAX_FAST_NUDGE_RETRIES; i++) {
     expect(await runDurableObjectAlarm(room)).toBe(true);
   }
-  await expect
-    .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()), { timeout: 5000 })
-    .toBeNull();
+  const slowAlarm2 = await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm());
+  expect(slowAlarm2! - Date.now()).toBeGreaterThan(20_000);
 
   const wsRes2 = await SELF.fetch(`https://edge.test/device/${deviceId}/ws?role=host&nudgeAck=1`, {
     headers: { ...authHeader, upgrade: "websocket" }
@@ -747,9 +775,137 @@ it("bounds automatic nudge retries without ACK progress across hibernation and r
   });
   await expect.poll(() => receipts2.map((r) => r.chatId)).toEqual(["stalled-2"]);
   await expect
-    .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()), { timeout: 5000 })
-    .not.toBeNull();
+    .poll(async () => {
+      const a = await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm());
+      return a !== null && a - Date.now() <= 10_000;
+    })
+    .toBe(true);
 
   ws2.close();
   ws1.close();
+});
+
+it("preserves the replacement host's retry alarm when a delayed superseded close arrives after heartbeat expiry", async () => {
+  const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+  const headers = { "x-zeron-auth-user": "owner", upgrade: "websocket" };
+
+  // Host A connects; keep client side unaccepted so its close event is delayed until we accept it.
+  const resA = await room.fetch("https://test/ws?role=host&nudgeAck=1", { headers });
+  expect(resA.status).toBe(101);
+  const wsA = resA.webSocket!;
+
+  // Host B supersedes Host A and receives a nudge, arming a retry alarm.
+  const resB = await room.fetch("https://test/ws?role=host&nudgeAck=1", { headers });
+  expect(resB.status).toBe(101);
+  const wsB = resB.webSocket!;
+  wsB.accept();
+
+  const nudgeRes = await room.fetch("https://test/nudge", {
+    method: "POST",
+    headers: { "x-zeron-auth-user": "owner" },
+    body: JSON.stringify({ chatId: "preserve-alarm-chat" })
+  });
+  expect(nudgeRes.status).toBe(200);
+  await nudgeRes.arrayBuffer();
+  const armedAlarm = await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm());
+  expect(armedAlarm).not.toBeNull();
+
+  // Age Host B past HOST_LIVENESS_MS (75s) while Host B remains open, then deliver Host A's delayed close.
+  await runInDurableObject(room, (instance, state) => {
+    for (const sock of state.getWebSockets("host")) {
+      const att = sock.deserializeAttachment() as Record<string, unknown>;
+      sock.serializeAttachment({ ...att, joinedAt: Date.now() - 120_000 });
+    }
+    (instance as unknown as { hostLastSeenAt: Map<string, number> }).hostLastSeenAt.clear();
+  });
+
+  const wsAClosed = new Promise<void>((resolve) => {
+    wsA.addEventListener("close", () => resolve(), { once: true });
+  });
+  wsA.accept();
+  await wsAClosed;
+  await expect
+    .poll(() => runInDurableObject(room, (_i, state) => state.getWebSockets("host").length))
+    .toBe(1);
+
+  // Superseded Host A's close MUST NOT cancel Host B's armed retry alarm.
+  expect(await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm())).toBe(armedAlarm);
+  wsB.close();
+});
+
+it("skips queued alarm storage writes once purge advances the epoch and waits for in-flight alarm I/O before wiping", async () => {
+  const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+  const claimRes = await room.fetch("https://test/claim", {
+    method: "POST",
+    headers: { "x-zeron-auth-user": "owner" }
+  });
+  expect(claimRes.status).toBe(200);
+  await claimRes.arrayBuffer();
+
+  await runInDurableObject(room, async (instance, state) => {
+    const raw = instance as unknown as {
+      ctx: DurableObjectState;
+      enqueueAlarmOp: (target: number | null) => void;
+    };
+    const origCtx = raw.ctx;
+    let setAlarmCalls = 0;
+    let releaseFirstSetAlarm!: () => void;
+    const firstSetAlarmGate = new Promise<void>((resolve) => {
+      releaseFirstSetAlarm = resolve;
+    });
+
+    const storageProxy = new Proxy(origCtx.storage, {
+      get(target, prop, receiver) {
+        if (prop === "setAlarm") {
+          return async (scheduledTime: number | Date) => {
+            setAlarmCalls += 1;
+            if (setAlarmCalls === 1) {
+              await firstSetAlarmGate;
+            }
+            return target.setAlarm(scheduledTime);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+    });
+    const ctxProxy = new Proxy(origCtx, {
+      get(target, prop, receiver) {
+        if (prop === "storage") return storageProxy;
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+    });
+
+    raw.ctx = ctxProxy;
+    try {
+      // 1. Start alarm write #1 (pauses inside setAlarm on firstSetAlarmGate).
+      raw.enqueueAlarmOp(Date.now() + 5000);
+      expect(setAlarmCalls).toBe(1);
+
+      // 2. Queue alarm write #2 behind #1 on alarmChain.
+      raw.enqueueAlarmOp(Date.now() + 10_000);
+      expect(setAlarmCalls).toBe(1);
+
+      // 3. Start purge: advances alarmEpoch and waits for in-flight alarmChain before calling wipeRoom.
+      const purgePromise = instance.fetch(
+        new Request("https://test/purge", { method: "POST", headers: { "x-zeron-auth-user": "owner" } })
+      );
+      const earlyState = await Promise.race([
+        purgePromise.then(() => "settled"),
+        new Promise<string>((resolve) => setTimeout(() => resolve("pending"), 25))
+      ]);
+      expect(earlyState).toBe("pending");
+
+      // 4. Release alarm write #1: queued write #2 must see the advanced epoch/purge fence and NEVER touch storage,
+      //    and purge must finish with no alarm left in storage.
+      releaseFirstSetAlarm();
+      const purgeRes = await purgePromise;
+      expect(purgeRes.status).toBe(200);
+      expect(setAlarmCalls).toBe(1);
+      expect(await origCtx.storage.getAlarm()).toBeNull();
+    } finally {
+      raw.ctx = origCtx;
+    }
+  });
 });

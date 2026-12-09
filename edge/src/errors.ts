@@ -86,7 +86,6 @@ export interface NormalizedErrorEvent {
   readonly breadcrumbsJson: string | null;
   readonly contextJson: string | null;
   readonly createdAt: number;
-  readonly allowSeverityDowngrade?: boolean;
 }
 
 const MAX_INGEST_BODY_BYTES = 128 * 1024;
@@ -339,7 +338,9 @@ export const primaryLocationFromStack = (stack: string | null): string | null =>
     if (rustAt) return rustAt[1]!;
     const zgxAt = line.match(/(crates\/zgx[^/\s]*\/src\/[^\s:]+\.rs:\d+)/);
     if (zgxAt) return zgxAt[1]!;
-    const luauAt = line.match(/([A-Za-z0-9_./-]+\.luau:\d+)/);
+    const loadedAt = line.match(/(\.loaded[/\\][^\s"'`<>:]+?\.(?:luau|[cm]?[jt]sx?):\d+)/i);
+    if (loadedAt) return loadedAt[1]!;
+    const luauAt = line.match(/([A-Za-z0-9_./\\-]+\.luau:\d+)/);
     if (luauAt) return luauAt[1]!;
     const jsAt = line.match(/\bat\s+(?:[^(]+\()?(?:file:\/\/\/[^\s)]*\/)?([A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?):\d+)/);
     if (jsAt) return jsAt[1]!;
@@ -501,7 +502,6 @@ export const recordErrorEvents = async (db: D1Database, events: readonly Normali
              event_count = error_issues.event_count + 1,
              severity = CASE
                WHEN excluded.severity = 'fatal' OR error_issues.severity = 'fatal' THEN 'fatal'
-               WHEN excluded.severity = 'warning' AND ? = 1 THEN 'warning'
                WHEN excluded.severity = 'error' OR error_issues.severity = 'error' THEN 'error'
                ELSE 'warning'
              END,
@@ -532,8 +532,7 @@ export const recordErrorEvents = async (db: D1Database, events: readonly Normali
           ev.platform,
           ev.message,
           ev.location,
-          ev.stack,
-          ev.allowSeverityDowngrade ? 1 : 0
+          ev.stack
         )
     );
 
@@ -684,14 +683,7 @@ export const handleErrorIngest = async (
   );
 };
 
-/** Idempotent D1 backfill shared with `0011_reclassify_cf_do_internal_warnings.sql`.
- * Executed during the daily `runErrorRetentionCron` after rollout cutover so
- * any opaque DO platform error recorded by an older Worker during the deploy
- * window is repaired even if that fingerprint never recurs. */
-export const RECLASSIFY_CF_DO_INTERNAL_SQL = `UPDATE error_issues
-SET severity = 'warning'
-WHERE id IN (
-  SELECT id FROM (
+const RECLASSIFY_CF_DO_INTERNAL_CANDIDATE_QUERY = `SELECT id FROM (
     SELECT
       id,
       substr(fingerprint, 19, length(fingerprint) - 59) AS loc
@@ -712,32 +704,8 @@ WHERE id IN (
         'POST /admin/badges',
         'POST /admin/badges/grant',
         'POST /admin/badges/revoke',
-        'POST /admin/usernames/set',
-        'POST /admin/usernames/clear',
-        'POST /admin/usernames/face',
         'GET /username',
-        'POST /username',
         'GET /username/check',
-        'GET /cards/:username',
-        'HEAD /cards/:username',
-        'GET /c/:username',
-        'HEAD /c/:username',
-        'GET /@:username',
-        'HEAD /@:username',
-        'POST /auth/orgs',
-        'PATCH /auth/orgs/:orgId',
-        'DELETE /auth/orgs/:orgId',
-        'POST /auth/orgs/:orgId/invitations',
-        'POST /auth/orgs/:orgId/invitations/:id/resend',
-        'DELETE /auth/orgs/:orgId/invitations/:id',
-        'PATCH /auth/orgs/:orgId/members/:id',
-        'DELETE /auth/orgs/:orgId/members/:id',
-        'PATCH /auth/me',
-        'DELETE /auth/me',
-        'PUT /auth/me/photo',
-        'DELETE /auth/me/photo',
-        'PUT /auth/me/images',
-        'DELETE /auth/me/images/:key',
         'POST /stripe/webhook'
       )
       OR substr(loc, instr(loc, ' ') + 1) IN (
@@ -762,11 +730,24 @@ WHERE id IN (
       OR substr(loc, instr(loc, ' ') + 1) GLOB '/cloud/:orgId/*'
       OR substr(loc, instr(loc, ' ') + 1) GLOB '/runner/*'
       OR substr(loc, instr(loc, ' ') + 1) GLOB '/vault/:orgId/*'
-      OR loc GLOB 'GET /c/:username/*'
-      OR loc GLOB 'HEAD /c/:username/*'
-      OR loc GLOB 'GET /@:username/*'
-      OR loc GLOB 'HEAD /@:username/*'
-    )
+    )`;
+
+/** Idempotent D1 backfill shared with `0011_reclassify_cf_do_internal_warnings.sql`.
+ * Strictly scoped to pure Durable Object routes (excluding mixed-binding routes
+ * that also call R2, WorkOS, Browser Rendering, or D1). */
+export const RECLASSIFY_CF_DO_INTERNAL_SQL = `UPDATE error_issues
+SET severity = 'warning'
+WHERE id IN (
+  ${RECLASSIFY_CF_DO_INTERNAL_CANDIDATE_QUERY}
+);`;
+
+/** Bounded daily backfill query executed independently AFTER retention pruning
+ * so a large backlog makes steady progress and can never block expiry deletes. */
+const RECLASSIFY_CF_DO_INTERNAL_BATCH_SQL = `UPDATE error_issues
+SET severity = 'warning'
+WHERE id IN (
+  ${RECLASSIFY_CF_DO_INTERNAL_CANDIDATE_QUERY}
+  LIMIT 500
 );`;
 
 export const runErrorRetentionCron = async (
@@ -780,9 +761,8 @@ export const runErrorRetentionCron = async (
   }
   const days = Math.max(1, Number(env.ERROR_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS) || DEFAULT_RETENTION_DAYS);
   const cutoff = nowMs - days * 86_400_000;
+  let result = { deleted: 0, deletedUsers: 0, deletedIssues: 0 };
   try {
-    await env.ERRORS_DB.prepare(RECLASSIFY_CF_DO_INTERNAL_SQL).run();
-
     const eventsRes = await env.ERRORS_DB.prepare(
       `DELETE FROM error_events WHERE id IN (
          SELECT id FROM error_events WHERE created_at < ? ORDER BY created_at ASC LIMIT 5000
@@ -836,15 +816,20 @@ export const runErrorRetentionCron = async (
       );
     }
 
-    return {
+    result = {
       deleted: deletedEvents.length,
       deletedUsers: deletedUsers.length,
       deletedIssues: deletedIssues.length
     };
   } catch (e) {
     console.error("telemetry/errors: retention prune failed", String(e));
-    return { deleted: 0, deletedUsers: 0, deletedIssues: 0 };
   }
+  try {
+    await env.ERRORS_DB.prepare(RECLASSIFY_CF_DO_INTERNAL_BATCH_SQL).run();
+  } catch (e) {
+    console.error("telemetry/errors: DO warning reclassification failed", String(e));
+  }
+  return result;
 };
 
 export const purgeUserErrors = async (
@@ -904,7 +889,6 @@ export interface WorkerErrorContext {
   readonly severity?: ErrorSeverity;
   readonly retryable?: boolean;
   readonly overloaded?: boolean;
-  readonly allowSeverityDowngrade?: boolean;
 }
 
 /** Production fetch error boundary shared by `index.ts` and the workerd
@@ -963,8 +947,7 @@ export const withEdgeFetchErrorHandling = async (
           host: url.hostname,
           severity: "warning",
           overloaded: false,
-          retryable: clientSafeToRetry,
-          allowSeverityDowngrade: true
+          retryable: clientSafeToRetry
         })
       );
       if (clientSafeToRetry) {
@@ -1043,7 +1026,15 @@ export const captureWorkerError = async (
       err instanceof CloudflareInternalDurableObjectError
         ? err.cause
         : err;
-    const name = root instanceof Error && root.name ? root.name : "Error";
+    // Preserve DO provenance in the recorded message/fingerprint for classified
+    // opaque Cloudflare DO errors so mixed-binding routes (e.g. R2 + DO) keep
+    // separate issues for DO warnings vs unclassified non-DO errors.
+    const name =
+      err instanceof CloudflareInternalDurableObjectError
+        ? err.name
+        : root instanceof Error && root.name
+          ? root.name
+          : "Error";
     const rawMsg = root instanceof Error ? root.message : String(root);
     const message = rawMsg ? `${name}: ${rawMsg}` : name;
     const stack = root instanceof Error ? (root.stack ?? null) : null;
@@ -1099,9 +1090,7 @@ export const captureWorkerError = async (
       Date.now()
     );
     if (ev) {
-      await recordErrorEvents(env.ERRORS_DB, [
-        context.allowSeverityDowngrade ? { ...ev, allowSeverityDowngrade: true } : ev
-      ]);
+      await recordErrorEvents(env.ERRORS_DB, [ev]);
     }
   } catch (captureErr) {
     console.error("telemetry/errors: worker self-capture failed", String(captureErr));

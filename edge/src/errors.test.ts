@@ -10,6 +10,7 @@ import {
   isCloudflareInternalDurableObjectError,
   isOverloadedDurableObjectError,
   isTransientDurableObjectError,
+  normalizeEvent,
   normalizeLocationForFingerprint,
   normalizeMessageForFingerprint,
   OverloadedDurableObjectError,
@@ -154,6 +155,54 @@ describe("error scrubbing & fingerprinting", () => {
 
     const luau = `ui/screens/chat/transcript.luau:412: attempt to index nil with 'id'`;
     expect(primaryLocationFromStack(luau)).toBe("ui/screens/chat/transcript.luau:412");
+
+    // Windows and Unix plugin snapshot stacks preserve `.loaded/<plugin>/<hash>/...`
+    const winPlugin = `stack traceback:\n\tC:\\Users\\alice\\.zeron\\plugins\\.loaded\\greenlight\\0123456789abcdef\\ui\\init.luau:11: in function 'render'`;
+    const unixPlugin = `stack traceback:\n\t/Users/bob/.zeron/plugins/.loaded/greenlight/fedcba9876543210/ui/init.luau:11: in function 'render'`;
+    const otherWinPlugin = `stack traceback:\n\tC:\\Users\\bob\\.zeron\\plugins\\.loaded\\other-plugin\\fedcba9876543210\\ui\\init.luau:11: in function 'render'`;
+    expect(primaryLocationFromStack(winPlugin)).toBe(".loaded\\greenlight\\0123456789abcdef\\ui\\init.luau:11");
+    expect(primaryLocationFromStack(unixPlugin)).toBe(".loaded/greenlight/fedcba9876543210/ui/init.luau:11");
+    expect(primaryLocationFromStack(otherWinPlugin)).toBe(".loaded\\other-plugin\\fedcba9876543210\\ui\\init.luau:11");
+  });
+
+  it("preserves plugin identity across Windows and Unix stack-only Luau error events", async () => {
+    const emptyId = { userId: null, userEmail: null, orgId: null, runnerDeviceId: null };
+    const now = Date.now();
+    const evWinA = await normalizeEvent(
+      {
+        kind: "luau_error",
+        source: "desktop",
+        message: "attempt to index nil",
+        stack: "stack traceback:\n\tC:\\Users\\alice\\.zeron\\plugins\\.loaded\\greenlight\\0123456789abcdef\\ui\\init.luau:11: in function 'render'"
+      },
+      emptyId,
+      now
+    );
+    const evUnixA = await normalizeEvent(
+      {
+        kind: "luau_error",
+        source: "desktop",
+        message: "attempt to index nil",
+        stack: "stack traceback:\n\t/Users/bob/.zeron/plugins/.loaded/greenlight/fedcba9876543210/ui/init.luau:11: in function 'render'"
+      },
+      emptyId,
+      now
+    );
+    const evWinB = await normalizeEvent(
+      {
+        kind: "luau_error",
+        source: "desktop",
+        message: "attempt to index nil",
+        stack: "stack traceback:\n\tC:\\Users\\bob\\.zeron\\plugins\\.loaded\\other-plugin\\fedcba9876543210\\ui\\init.luau:11: in function 'render'"
+      },
+      emptyId,
+      now
+    );
+    expect(evWinA?.fingerprint).toBe("luau_error|desktop|.loaded/greenlight/<hash>/ui/init.luau:11|attempt to index nil");
+    expect(evUnixA?.fingerprint).toBe(evWinA?.fingerprint);
+    expect(evUnixA?.issueId).toBe(evWinA?.issueId);
+    expect(evWinB?.fingerprint).toBe("luau_error|desktop|.loaded/other-plugin/<hash>/ui/init.luau:11|attempt to index nil");
+    expect(evWinB?.issueId).not.toBe(evWinA?.issueId);
   });
 
   it("groups same panic across column variations and checkout prefixes", () => {

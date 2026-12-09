@@ -52,14 +52,27 @@ const RELAY_KIND = " relay";
 export const NUDGE_KIND = "nudge";
 const NUDGE_ACK_KIND = "nudgeAck";
 const NUDGE_RETRY_MS = 5000;
-export const MAX_NUDGE_ALARM_RETRIES = 6;
+export const MAX_FAST_NUDGE_RETRIES = 6;
+export const NUDGE_SLOW_BACKOFF_BASE_MS = 30_000;
+export const NUDGE_MAX_BACKOFF_MS = 15 * 60_000;
+const MAX_STORED_NUDGE_RETRIES = 12;
 const NUDGE_RETRIES_META_KEY = "nudge_retries";
 const CHAT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** Retry interval for unacknowledged nudges: 5s for the first
+ * `MAX_FAST_NUDGE_RETRIES` attempts, then exponential backoff starting at 30s
+ * and capped at 15 minutes so a stalled host never sustains a hot 5s loop while
+ * durable wakes can still recover automatically once host admission recovers. */
+export const nudgeRetryDelayMs = (retries: number): number => {
+  if (retries < MAX_FAST_NUDGE_RETRIES) return NUDGE_RETRY_MS;
+  const step = Math.min(retries - MAX_FAST_NUDGE_RETRIES, 6);
+  return Math.min(NUDGE_SLOW_BACKOFF_BASE_MS * 2 ** step, NUDGE_MAX_BACKOFF_MS);
+};
 
 export class DeviceRoom implements DurableObject {
   private readonly ctx: DurableObjectState;
   private readonly blobs: BlobStore;
-  private readonly nudgeInflight = new Map<string, Set<string>>();
+  private readonly nudgeInflight = new Map<string, Map<string, string>>();
   private readonly hostLastSeenAt = new Map<string, number>();
   private currentHostSocketId?: string;
   private owner?: string | null;
@@ -143,7 +156,7 @@ export class DeviceRoom implements DurableObject {
   }
 
   private setNudgeRetries(count: number): void {
-    const normalized = Math.max(0, Math.floor(count));
+    const normalized = Math.min(MAX_STORED_NUDGE_RETRIES, Math.max(0, Math.floor(count)));
     if (this.nudgeRetries === normalized) return;
     if (normalized === 0) {
       this.ctx.storage.sql.exec("DELETE FROM meta WHERE key = ?", NUDGE_RETRIES_META_KEY);
@@ -160,19 +173,30 @@ export class DeviceRoom implements DurableObject {
   }
 
   private ensureNudgeAlarm(respectRetryBudget = true): void {
-    if (respectRetryBudget && this.getNudgeRetries() >= MAX_NUDGE_ALARM_RETRIES) {
-      return;
-    }
+    const delayMs = respectRetryBudget ? nudgeRetryDelayMs(this.getNudgeRetries()) : NUDGE_RETRY_MS;
     const now = Date.now();
-    if (this.alarmAt !== undefined && this.alarmAt !== null && this.alarmAt > now) {
+    const target = now + delayMs;
+    if (this.alarmAt !== undefined && this.alarmAt !== null && this.alarmAt > now && this.alarmAt <= target) {
       return;
     }
-    this.enqueueAlarmOp(now + NUDGE_RETRY_MS);
+    this.enqueueAlarmOp(target);
   }
 
   private clearNudgeAlarm(): void {
     if (this.alarmAt === null) return;
     this.enqueueAlarmOp(null);
+  }
+
+  private hasOpenHost(exclude?: WebSocket): boolean {
+    for (const host of this.ctx.getWebSockets(HOST_TAG)) {
+      if (host === exclude || host.readyState !== WebSocket.OPEN) continue;
+      const state = host.deserializeAttachment() as SocketState | null;
+      if (this.currentHostSocketId !== undefined && (!state || socketKey(state) !== this.currentHostSocketId)) {
+        continue;
+      }
+      return true;
+    }
+    return false;
   }
 
   private liveHost(exclude?: WebSocket): WebSocket | undefined {
@@ -374,7 +398,7 @@ export class DeviceRoom implements DurableObject {
   ): void {
     const state = preloadedState ?? (host.deserializeAttachment() as SocketState);
     const key = socketKey(state);
-    const inflight = this.nudgeInflight.get(key) ?? new Set<string>();
+    const inflight = this.nudgeInflight.get(key) ?? new Map<string, string>();
     let sawPending = false;
     let sent = 0;
     let moreLegacyPending = false;
@@ -392,7 +416,7 @@ export class DeviceRoom implements DurableObject {
         new TextEncoder().encode(JSON.stringify({ chatId: row.chat_id, token: row.token }))
       );
       if (state.nudgeAck) {
-        inflight.add(row.token);
+        inflight.set(row.token, row.chat_id);
       } else {
         acknowledgeNudge(this.ctx.storage.sql, row.chat_id, row.token);
       }
@@ -426,7 +450,6 @@ export class DeviceRoom implements DurableObject {
     const host = this.liveHost();
     if (!host) return;
     const state = host.deserializeAttachment() as SocketState;
-    if (state.nudgeAck && this.getNudgeRetries() >= MAX_NUDGE_ALARM_RETRIES) return;
     this.replayNudges(host, state, "known", Boolean(state.nudgeAck));
   }
 
@@ -466,11 +489,16 @@ export class DeviceRoom implements DurableObject {
         const ack = JSON.parse(new TextDecoder().decode(frame.payload)) as { chatId?: string; token?: string };
         if (typeof ack.chatId === "string" && typeof ack.token === "string") {
           const retired = acknowledgeNudge(this.ctx.storage.sql, ack.chatId, ack.token);
-          this.nudgeInflight.get(socketKey(state))?.delete(ack.token);
+          const inflight = this.nudgeInflight.get(socketKey(state));
+          let freedInflight = false;
+          if (inflight?.get(ack.token) === ack.chatId) {
+            inflight.delete(ack.token);
+            freedInflight = true;
+          }
           if (retired) {
             this.resetNudgeRetries();
           }
-          if (currentHost) {
+          if (currentHost && (retired || freedInflight)) {
             this.replayNudges(ws, state, "always-clear");
           }
         }
@@ -503,7 +531,10 @@ export class DeviceRoom implements DurableObject {
       }
       return;
     }
-    if (this.liveHost(ws)) return;
+    if (this.currentHostSocketId !== undefined && socketKey(state) !== this.currentHostSocketId) {
+      return;
+    }
+    if (this.hasOpenHost(ws)) return;
     this.clearNudgeAlarm();
     for (const client of this.ctx.getWebSockets()) {
       const cs = client.deserializeAttachment() as SocketState | null;
