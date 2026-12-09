@@ -1154,3 +1154,28 @@ async fn a_question_nobody_answers_for_twenty_minutes_is_chased_quietly() {
     assert_eq!(chase.state, AskState::Dismissed);
     core.sessions.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_released_threads_progress_is_closed_to_its_former_orchestrator() {
+    let (_temp, core, rpc) = core().await;
+    let orch = &core.orchestration;
+    let (f, _) = notes("ok");
+    orch.progress().set_note_fn(f);
+    for id in ["ops", "thread"] {
+        chat(&rpc, id, &core.device_id, None).await;
+        orch.progress().observe(orch, &local(&core, id, SessionStatus::Working), Utc::now());
+    }
+    call(&rpc, Caller::Local, methods::ORCHESTRATE, json!({"op":"promoteChat","chatId":"ops","name":"Ops"})).await.unwrap();
+    call(&rpc, Caller::Local, methods::ORCHESTRATE, json!({"op":"addToCrew","orchestratorId":"ops","chatId":"thread"}))
+        .await
+        .unwrap();
+    let check = || call(&rpc, agent("ops"), methods::ORCHESTRATE, json!({"op":"progressCheck","chatId":"thread"}));
+    assert!(check().await.is_ok(), "its crew");
+    call(&rpc, Caller::Local, methods::ORCHESTRATE, json!({"op":"releaseFromCrew","chatId":"thread"})).await.unwrap();
+    let refused = check().await.unwrap_err();
+    assert!(refused.contains("You may check"), "{refused}");
+    let rows = call(&rpc, agent("ops"), methods::WATCH_PROGRESS, json!({})).await.unwrap();
+    let ids: Vec<&str> = rows.as_array().unwrap().iter().filter_map(|r| r["chatId"].as_str()).collect();
+    assert_eq!(ids, ["ops"], "a plain chat now");
+    core.sessions.shutdown().await;
+}

@@ -1049,12 +1049,9 @@ pub(crate) fn may_check(rpc: &EngineRpc, who: &Who, chat_id: &str) -> bool {
     if chat == chat_id || matches!(role, super::ChatRole::BrainDump { .. }) {
         return true;
     }
+    // Its crew now: a released thread is a plain chat again.
     if let super::ChatRole::Orchestrator { id } = role
-        && rpc
-            .orchestration()
-            .workspace()
-            .read_orchestration_with(|doc| doc.crew_member(chat_id))
-            .is_some_and(|m| m.orchestrator_id == *id)
+        && rpc.orchestration().crew_of(chat_id).is_some_and(|m| m.orchestrator_id == *id)
     {
         return true;
     }
