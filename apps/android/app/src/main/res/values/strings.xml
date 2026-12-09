@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Zeron</string>
+    <!-- What a screen reader says for a picture opened in the file viewer; %1$s is the file's name. -->
+    <string name="file_viewer_image">Image: %1$s</string>
 </resources>

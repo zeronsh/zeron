@@ -709,3 +709,379 @@ fn delegation_lists_its_children_as_subagents_and_answers_them_in_their_own_chat
 
     assert!(session.composer().live.can_interrupt);
 }
+
+mod files {
+    use super::*;
+    use zeron_client::{FileError, FileRead, PathKind, PathMeta};
+
+    fn read(client: &Client, chat: &str, path: &str, outside: bool) -> Result<FileRead, FileError> {
+        zeron_client::runtime::shared().block_on(client.read_file(chat, path, outside))
+    }
+
+    fn meta(client: &Client, chat: &str, paths: &[&str]) -> Result<Vec<Option<PathMeta>>, FileError> {
+        let paths: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
+        zeron_client::runtime::shared().block_on(client.paths_metadata(chat, &paths))
+    }
+
+    fn text(read: Result<FileRead, FileError>) -> String {
+        let read = read.expect("a text file");
+        assert!(!read.binary && !read.truncated);
+        read.text.expect("text")
+    }
+
+    const MARKDOWN_RS: &str = "crates/mobile/src/layout/markdown.rs";
+
+    #[test]
+    fn a_file_in_the_chats_root_reads_by_relative_or_absolute_path() {
+        let (client, _dir) = demo(fast());
+        let relative = text(read(&client, "chat-veil", MARKDOWN_RS, false));
+        assert!(relative.starts_with("//! Markdown to display rows.\n"), "{relative}");
+        assert!(relative.contains("pub fn classify"));
+        assert_eq!(text(read(&client, "chat-veil", &format!("./{MARKDOWN_RS}"), false)), relative);
+        let absolute = format!("/Users/dev/zeron/{MARKDOWN_RS}");
+        assert_eq!(text(read(&client, "chat-veil", &absolute, true)), relative);
+        assert_eq!(
+            text(read(&client, "chat-home", "notes/todo.md", false)),
+            "# Todo\n\n- [ ] ship the viewer\n- [x] read files from the phone\n"
+        );
+    }
+
+    #[test]
+    fn a_live_symlink_in_the_root_reads_as_its_target() {
+        let (client, _dir) = demo(fast());
+        let readme = text(read(&client, "chat-veil", "README.md", false));
+        assert_eq!(text(read(&client, "chat-veil", "CLAUDE.md", false)), readme);
+        assert_eq!(text(read(&client, "chat-veil", "./CLAUDE.md", false)), readme);
+        assert_eq!(text(read(&client, "chat-veil", "/Users/dev/zeron/CLAUDE.md", true)), readme);
+        let lib = text(read(&client, "chat-veil", "crates/mobile/src/lib.rs", false));
+        assert_eq!(text(read(&client, "chat-veil", "mobile/src/lib.rs", false)), lib);
+        assert_eq!(text(read(&client, "chat-veil", "/Users/dev/zeron/mobile/src/lib.rs", true)), lib);
+        assert_eq!(read(&client, "chat-veil", "mobile", false), Err(FileError::NotAFile));
+        assert_eq!(read(&client, "chat-veil", "docs/latest", false), Err(FileError::NotAFile));
+        assert_eq!(read(&client, "chat-veil", "/Users/dev/zeron/docs/latest", true), Err(FileError::NotAFile));
+        let found = meta(&client, "chat-veil", &["CLAUDE.md", "mobile/src/lib.rs", "mobile", "docs/latest"]).unwrap();
+        assert_eq!(found[0].as_ref().map(|m| m.kind), Some(PathKind::File));
+        assert_eq!(found[0].as_ref().and_then(|m| m.size), Some(readme.len() as u64));
+        assert_eq!(found[1].as_ref().map(|m| m.kind), Some(PathKind::File));
+        assert_eq!(found[2].as_ref().map(|m| m.kind), Some(PathKind::Directory));
+        assert_eq!(found[3], None);
+    }
+
+    #[test]
+    fn a_file_beyond_the_root_reads_on_the_host() {
+        let (client, _dir) = demo(fast());
+        let todo = text(read(&client, "chat-veil", "/Users/dev/notes/todo.md", true));
+        assert!(todo.starts_with("# Todo"));
+        assert_eq!(text(read(&client, "chat-veil", "~/notes/todo.md", true)), todo);
+        assert_eq!(text(read(&client, "chat-veil", "../notes/todo.md", true)), todo);
+        assert!(text(read(&client, "chat-veil", "/Users/dev/zeron-ios/README.md", true)).contains("Zeron iOS"));
+        assert!(text(read(&client, "chat-veil", "/tmp/build.log", true)).contains("E0308"));
+    }
+
+    #[test]
+    fn what_cannot_be_shown_says_why() {
+        let (client, _dir) = demo(fast());
+        let missing = |chat, path, outside| read(&client, chat, path, outside);
+        assert_eq!(missing("chat-veil", "src/nope.rs", false), Err(FileError::NotFound));
+        assert_eq!(missing("chat-veil", "/tmp/nope.log", true), Err(FileError::NotFound));
+        assert_eq!(missing("chat-veil", "../../../nope", true), Err(FileError::NotFound));
+        for (path, outside) in [("assets/logo.png", false), ("/Users/dev/zeron/assets/logo.png", true)] {
+            let png = missing("chat-veil", path, outside).unwrap();
+            assert!(png.binary && png.text.is_none() && !png.truncated, "{path}");
+        }
+        assert_eq!(missing("chat-veil", "target/debug/zeron", false), Err(FileError::TooLarge));
+        assert_eq!(
+            missing("chat-ios-scroll", "/Users/dev/zeron/target/debug/zeron", true),
+            Err(FileError::TooLarge)
+        );
+        assert_eq!(missing("chat-veil", "crates/mobile", false), Err(FileError::NotAFile));
+        assert_eq!(missing("chat-veil", "/tmp", true), Err(FileError::NotAFile));
+        assert_eq!(missing("chat-veil", "docs/latest", false), Err(FileError::NotAFile));
+        assert_eq!(missing("chat-veil", "~/.zeron/cloud/credentials.json", true), Err(FileError::Blocked));
+        assert_eq!(missing("chat-veil", "//server/share/a.txt", true), Err(FileError::NetworkPath));
+        assert_eq!(missing("chat-blog", "draft.md", false), Err(FileError::Offline));
+        assert!(matches!(missing("no-such-chat", "a.rs", false), Err(FileError::Other(_))));
+        assert_eq!(missing("chat-veil", "../x", false), Err(FileError::NotFound));
+        assert!(text(read(&client, "chat-veil", "../zeron-ios/README.md", false)).contains("Zeron iOS"));
+    }
+
+    fn bytes(
+        client: &Client,
+        chat: &str,
+        path: &str,
+        outside: bool,
+    ) -> Result<zeron_client::FileBytes, FileError> {
+        zeron_client::runtime::shared().block_on(client.read_file_bytes(chat, path, outside))
+    }
+
+    #[test]
+    fn a_picture_comes_as_bytes_and_a_binary_that_is_none_says_so() {
+        let (client, _dir) = demo(fast());
+        let shot = bytes(&client, "chat-veil", "assets/screenshot.png", false).unwrap();
+        for (path, outside) in [
+            ("/Users/dev/zeron/assets/screenshot.png", true),
+            ("./assets/screenshot.png", false),
+            ("~/../dev/zeron/assets/screenshot.png", true),
+            ("../zeron/assets/screenshot.png", true),
+        ] {
+            let same = bytes(&client, "chat-veil", path, outside);
+            if path.starts_with("~/..") {
+                assert!(matches!(same, Err(FileError::Other(_))), "{path}");
+            } else {
+                assert_eq!(same.as_ref(), Ok(&shot), "{path}");
+            }
+        }
+        assert_eq!((shot.name.as_str(), shot.mime.as_str()), ("screenshot.png", "image/png"));
+        assert!(shot.is_image());
+        assert_eq!(shot.size, shot.bytes.len() as u64);
+        assert_eq!(&shot.bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&shot.bytes[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes(shot.bytes[16..20].try_into().unwrap()), 96);
+        assert_eq!(u32::from_be_bytes(shot.bytes[20..24].try_into().unwrap()), 64);
+        assert_eq!(&shot.bytes[shot.bytes.len() - 8..shot.bytes.len() - 4], b"IEND");
+        let found = meta(&client, "chat-veil", &["assets/screenshot.png"]).unwrap();
+        assert_eq!(
+            found,
+            [Some(PathMeta { kind: PathKind::File, size: Some(shot.size) })]
+        );
+        assert!(read(&client, "chat-veil", "assets/screenshot.png", false).unwrap().binary);
+
+        let logo = bytes(&client, "chat-veil", "assets/logo.png", false).unwrap();
+        assert_eq!(logo.bytes, vec![0; 4096]);
+        assert_eq!(logo.mime, "application/octet-stream");
+        assert!(!logo.is_image());
+        let readme = bytes(&client, "chat-veil", "README.md", false).unwrap();
+        assert_eq!((readme.mime.as_str(), readme.name.as_str()), ("text/markdown", "README.md"));
+        assert!(readme.bytes.starts_with(b"# Zeron"));
+        assert_eq!(bytes(&client, "chat-veil", "CLAUDE.md", false).unwrap().bytes, readme.bytes);
+        assert_eq!(bytes(&client, "chat-veil", "/tmp/build.log", true).unwrap().mime, "text/plain");
+        assert!(!bytes(&client, "chat-veil", "~/notes/todo.md", true).unwrap().bytes.is_empty());
+    }
+
+    #[test]
+    fn what_has_no_bytes_to_show_says_why() {
+        let (client, _dir) = demo(fast());
+        let refused = |chat, path, outside| bytes(&client, chat, path, outside).unwrap_err();
+        assert_eq!(refused("chat-veil", "assets/nope.png", false), FileError::NotFound);
+        assert_eq!(refused("chat-veil", "/tmp/nope.png", true), FileError::NotFound);
+        assert_eq!(refused("chat-veil", "target/debug/zeron", false), FileError::TooLarge);
+        assert_eq!(refused("chat-veil", "crates/mobile", false), FileError::NotAFile);
+        assert_eq!(refused("chat-veil", "/tmp", true), FileError::NotAFile);
+        assert_eq!(refused("chat-veil", "docs/latest", false), FileError::NotAFile);
+        assert_eq!(refused("chat-veil", "~/.zeron/cloud/credentials.json", true), FileError::Blocked);
+        assert_eq!(refused("chat-veil", "//server/share/a.png", true), FileError::NetworkPath);
+        assert_eq!(refused("chat-blog", "draft.md", false), FileError::Offline);
+        assert!(matches!(refused("no-such-chat", "a.png", false), FileError::Other(_)));
+    }
+
+    #[test]
+    fn metadata_answers_in_order_with_null_for_what_is_not_there() {
+        let (client, _dir) = demo(fast());
+        let file = |size| Some(PathMeta { kind: PathKind::File, size: Some(size) });
+        let folder = Some(PathMeta { kind: PathKind::Directory, size: None });
+        let found = meta(
+            &client,
+            "chat-veil",
+            &[
+                "README.md",
+                "nope.rs",
+                "crates/mobile",
+                "/tmp/build.log",
+                "~/.zeron/cloud/credentials.json",
+                "../notes/todo.md",
+                "docs/latest",
+                "//server/share/x",
+                "/Users/dev/zeron/assets/logo.png",
+                "~/notes/todo.md",
+            ],
+        )
+        .unwrap();
+        let size = |text: &str| text.len() as u64;
+        let todo = size("# Todo\n\n- [ ] ship the viewer\n- [x] read files from the phone\n");
+        assert_eq!(
+            found,
+            [
+                file(size("# Zeron\n\nAgents, from anywhere.\n\n- `crates/mobile`: the phone's core\n")),
+                None,
+                folder,
+                file(size("compiling zeron-mobile\nerror[E0308]: mismatched types\n")),
+                None,
+                file(todo),
+                None,
+                None,
+                file(4096),
+                file(todo),
+            ]
+        );
+    }
+
+    #[test]
+    fn metadata_handles_any_number_of_paths_and_none() {
+        let (client, _dir) = demo(fast());
+        assert_eq!(meta(&client, "chat-veil", &[]).unwrap(), []);
+        let mut paths: Vec<String> = (0..150).map(|i| format!("missing/{i}.rs")).collect();
+        paths[0] = "README.md".into();
+        paths[70] = "Cargo.toml".into();
+        paths[149] = "/tmp/build.log".into();
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let found = meta(&client, "chat-veil", &refs).unwrap();
+        assert_eq!(found.len(), 150);
+        let present: Vec<usize> = found.iter().enumerate().filter(|(_, m)| m.is_some()).map(|(i, _)| i).collect();
+        assert_eq!(present, [0, 70, 149]);
+        assert_eq!(meta(&client, "chat-blog", &["a.rs"]), Err(FileError::Offline));
+        assert!(matches!(meta(&client, "no-such-chat", &["a.rs"]), Err(FileError::Other(_))));
+    }
+}
+
+mod links {
+    use super::*;
+    use zeron_client::FileError;
+    use zeron_proto::links::Source;
+    use zeron_proto::links::resolve::{Candidate, How, Kind, Place, Resolution};
+
+    fn ask(
+        client: &Client,
+        chat: &str,
+        cmds: &[&str],
+        candidates: &[(&str, &str, Source)],
+    ) -> Result<Vec<(String, Resolution)>, FileError> {
+        let candidates: Vec<Candidate> = candidates
+            .iter()
+            .map(|(id, text, source)| Candidate {
+                id: (*id).to_owned(),
+                text: (*text).to_owned(),
+                source: *source,
+            })
+            .collect();
+        let cmds: Vec<String> = cmds.iter().map(|c| (*c).to_owned()).collect();
+        zeron_client::runtime::shared().block_on(client.resolve_links(chat, &candidates, &cmds))
+    }
+
+    fn one(client: &Client, chat: &str, cmds: &[&str], text: &str, source: Source) -> Resolution {
+        let mut answers = ask(client, chat, cmds, &[("x", text, source)]).unwrap();
+        assert_eq!(answers.len(), 1);
+        answers.remove(0).1
+    }
+
+    fn place(path: &str) -> Place {
+        Place { path: path.into(), outside: false, dir: false }
+    }
+
+    #[test]
+    fn a_path_in_the_root_is_found_as_written() {
+        let (client, _dir) = demo(fast());
+        for source in [Source::Href, Source::Code, Source::Tool] {
+            let r = one(&client, "chat-veil", &[], "crates/mobile/src/lib.rs:7", source);
+            assert_eq!(r.kind, Kind::WorkspaceFile, "{source:?}");
+            assert_eq!(r.path.as_deref(), Some("crates/mobile/src/lib.rs"));
+            assert_eq!((r.how, r.line), (Some(How::Literal), Some(7)));
+        }
+        let r = one(&client, "chat-veil", &[], "/Users/dev/zeron/README.md", Source::Href);
+        assert_eq!((r.kind, r.path.as_deref()), (Kind::WorkspaceFile, Some("README.md")));
+    }
+
+    #[test]
+    fn a_bare_path_is_looked_for_where_the_agent_went() {
+        let (client, _dir) = demo(fast());
+        let cmds = ["cargo build", "cd crates/mobile && cargo test"];
+        for source in [Source::Href, Source::Code] {
+            let r = one(&client, "chat-veil", &cmds, "src/lib.rs", source);
+            assert_eq!(r.kind, Kind::WorkspaceFile, "{source:?}");
+            assert_eq!(r.path.as_deref(), Some("crates/mobile/src/lib.rs"));
+            assert_eq!(r.how, Some(How::AgentDir));
+        }
+        let none = one(&client, "chat-veil", &[], "src/lib.rs", Source::Href);
+        assert_eq!(none.kind, Kind::Ambiguous);
+    }
+
+    #[test]
+    fn a_name_in_two_places_is_ambiguous_and_one_place_is_taken() {
+        let (client, _dir) = demo(fast());
+        let r = one(&client, "chat-veil", &[], "lib.rs:3", Source::Href);
+        assert_eq!(r.kind, Kind::Ambiguous);
+        assert_eq!(
+            r.candidates,
+            Some(vec![place("crates/mobile/src/lib.rs"), place("crates/client/src/lib.rs")])
+        );
+        assert_eq!(r.line, Some(3), "the position is the link's, whichever is chosen");
+        assert!(!r.pending);
+        let r = one(&client, "chat-veil", &[], "markdown.rs:12", Source::Code);
+        assert_eq!(r.kind, Kind::WorkspaceFile);
+        assert_eq!(r.path.as_deref(), Some("crates/mobile/src/layout/markdown.rs"));
+        assert_eq!((r.how, r.line), (Some(How::Search), Some(12)));
+        assert_eq!(one(&client, "chat-veil", &[], "zeron", Source::Href).kind, Kind::Missing);
+        let r = one(&client, "chat-veil", &[], "nope.rs", Source::Href);
+        assert_eq!((r.kind, r.pending), (Kind::Missing, false));
+        assert_eq!(one(&client, "chat-veil", &[], "markdown.rs", Source::Tool).kind, Kind::Missing);
+    }
+
+    #[test]
+    fn an_index_still_being_built_is_pending_not_missing() {
+        let (client, _dir) = demo(fast());
+        let r = one(&client, "chat-ios-scroll", &[], "lib.rs", Source::Href);
+        assert_eq!((r.kind, r.pending), (Kind::Missing, true));
+        let r = one(&client, "chat-ios-scroll", &[], "README.md", Source::Href);
+        assert_eq!((r.kind, r.path.as_deref(), r.pending), (Kind::WorkspaceFile, Some("README.md"), false));
+    }
+
+    #[test]
+    fn a_home_folder_is_never_searched() {
+        let (client, _dir) = demo(fast());
+        let r = one(&client, "chat-home", &[], "todo.md", Source::Href);
+        assert_eq!((r.kind, r.pending), (Kind::Missing, false));
+        let r = one(&client, "chat-home", &[], "notes/todo.md", Source::Href);
+        assert_eq!((r.kind, r.path.as_deref(), r.how), (Kind::WorkspaceFile, Some("notes/todo.md"), Some(How::Literal)));
+    }
+
+    #[test]
+    fn a_reply_is_answered_whole_in_order() {
+        let (client, _dir) = demo(fast());
+        let answers = ask(
+            &client,
+            "chat-veil",
+            &[],
+            &[
+                ("a", "/tmp/build.log", Source::Href),
+                ("b", "/tmp/nope.log", Source::Code),
+                ("c", "zeron-chat:chat-side", Source::Href),
+                ("d", "https://example.com/x", Source::Href),
+                ("e", "self.state", Source::Code),
+                ("f", "~/notes/todo.md:2", Source::Href),
+                ("g", "Cargo.toml", Source::Code),
+            ],
+        )
+        .unwrap();
+        let ids: Vec<&str> = answers.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c", "d", "e", "f", "g"]);
+        let kinds: Vec<Kind> = answers.iter().map(|(_, r)| r.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                Kind::OutsideFile,
+                Kind::Missing,
+                Kind::Chat,
+                Kind::Web,
+                Kind::NotLink,
+                Kind::OutsideFile,
+                Kind::WorkspaceFile,
+            ]
+        );
+        assert_eq!(answers[0].1.path.as_deref(), Some("/tmp/build.log"));
+        assert_eq!(answers[5].1.path.as_deref(), Some("/Users/dev/notes/todo.md"));
+        assert_eq!(answers[5].1.line, Some(2));
+    }
+
+    #[test]
+    fn the_whole_call_fails_as_a_file_read_does() {
+        let (client, _dir) = demo(fast());
+        let c = [("x", "a.rs", Source::Href)];
+        assert_eq!(ask(&client, "chat-blog", &[], &c).unwrap_err(), FileError::Offline);
+        assert!(matches!(ask(&client, "no-such-chat", &[], &c), Err(FileError::Other(_))));
+        let many: Vec<(String, &str, Source)> =
+            (0..65).map(|i| (format!("c{i}"), "README.md", Source::Href)).collect();
+        let many: Vec<(&str, &str, Source)> = many.iter().map(|(i, t, s)| (i.as_str(), *t, *s)).collect();
+        assert!(matches!(ask(&client, "chat-veil", &[], &many), Err(FileError::Other(_))));
+        assert_eq!(ask(&client, "chat-veil", &[], &many[..64]).unwrap().len(), 64);
+        assert_eq!(ask(&client, "chat-veil", &[], &[]).unwrap(), []);
+    }
+}

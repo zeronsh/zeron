@@ -107,6 +107,8 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     var onAction: ((String) -> Void)?
     var onSubagent: ((String, String, Bool) -> Void)?
     var onOpenChat: ((String) -> Void)?
+    var onOpenFile: ((FileLink) -> Void)?
+    var onOpenLocalhost: ((UInt16, String) -> Void)?
     var onDistanceFromBottom: ((CGFloat) -> Void)?
     var imageLoader: ((String, UIImageView) -> Void)?
     var imageFetcher: ((String) async -> UIImage?)?
@@ -573,9 +575,9 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     @objc private func tapped(_ tap: UITapGestureRecognizer) {
         let point = tap.location(in: self)
         guard let row = visible.values.first(where: { !$0.isHidden && $0.frame.contains(point) }),
-              let url = row.link(at: tap.location(in: row))
+              let hit = row.link(at: tap.location(in: row))
         else { return }
-        rowView(row, open: url)
+        rowView(row, open: hit)
     }
 
     func rowView(_ view: RowView, toggle key: UInt64) {
@@ -597,30 +599,35 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         onSubagent?(docId, title, running)
     }
 
-    func rowView(_ view: RowView, open url: URL) {
+    func rowView(_ view: RowView, open hit: LinkHit) {
         guard let vc = findViewController() else { return }
-        if url.scheme == "zeron-preview" {
-            guard let reference = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-                .queryItems?.first(where: { $0.name == "ref" })?.value
-            else { return }
+        switch hit.kind {
+        case .imagePreview(let reference):
             Task { @MainActor [weak self, weak view, weak vc] in
                 guard let image = await self?.imageFetcher?(reference), let view, let vc else { return }
                 vc.present(ImageViewer(image: image, source: view), animated: true)
             }
-            return
-        }
-        if url.scheme == "zeron-chat" {
-            guard let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-                .queryItems?.first(where: { $0.name == "id" })?.value
-            else { return }
+        case .chat(let id, _):
             onOpenChat?(id)
-            return
+        case .web(let url):
+            openWebURL(url, in: vc)
+        case .localhost(let port, let url):
+            onOpenLocalhost?(port, url)
+        case .file(let path, let line, let endLine, let outside):
+            onOpenFile?(FileLink(path: path, line: line, endLine: endLine, outside: outside))
+        case .unknown:
+            break
         }
-        if url.scheme == "http" || url.scheme == "https" {
+    }
+
+    private func openWebURL(_ string: String, in vc: UIViewController) {
+        guard let url = URL(string: string) else { return }
+        let scheme = url.scheme?.lowercased()
+        if scheme == "http" || scheme == "https" {
             let safari = SFSafariViewController(url: url)
             safari.preferredControlTintColor = Palette.accent
             vc.present(safari, animated: true)
-        } else {
+        } else if scheme == "mailto" {
             UIApplication.shared.open(url)
         }
     }
@@ -633,9 +640,13 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         if let live = visuals[id] { return live }
         guard let session = engine.visual(id: id) else { return nil }
         let live = VisualView(session: session, scale: traitCollection.displayScale)
-        live.openURL = { [weak self, weak live] url in
-            guard let self, let row = live?.superview as? RowView else { return }
-            self.rowView(row, open: url)
+        live.openURL = { [weak self] url in
+            guard let self, let vc = self.findViewController() else { return }
+            if case .localhost(let port, let target) = classifyLink(target: url.absoluteString) {
+                self.onOpenLocalhost?(port, target)
+            } else {
+                self.openWebURL(url.absoluteString, in: vc)
+            }
         }
         visuals[id] = live
         return live
@@ -652,8 +663,17 @@ extension TranscriptListView: UIContextMenuInteractionDelegate {
               let index = frame.indexOf(key: model.display.key)
         else { return nil }
         let block = model.display.copyText
+        let filePath = row.link(at: row.convert(location, from: self)).flatMap { hit -> String? in
+            guard case .file(let path, _, _, _) = hit.kind else { return nil }
+            return path
+        }
         return UIContextMenuConfiguration(identifier: NSNumber(value: model.display.key), previewProvider: nil) { _ in
             var actions: [UIMenuElement] = []
+            if let filePath {
+                actions.append(UIAction(title: "Copy Path", image: UIImage(systemName: "doc.on.doc")) { _ in
+                    UIPasteboard.general.string = filePath
+                })
+            }
             if !block.isEmpty {
                 actions.append(UIAction(title: "Copy", image: UIImage(systemName: "doc.on.doc")) { _ in
                     UIPasteboard.general.string = block

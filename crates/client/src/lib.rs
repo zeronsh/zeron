@@ -10,8 +10,12 @@ mod crash;
 mod demo;
 pub mod error;
 pub mod events;
+pub mod files;
 mod host_stream;
 mod live;
+pub mod links;
+pub mod preview;
+mod preview_proxy;
 pub mod provider_login;
 pub mod providers;
 pub mod rpc;
@@ -29,6 +33,8 @@ pub use config::{
 pub use connectivity::{Connectivity, ConnectivityState, SendState};
 pub use error::ClientError;
 pub use events::{ClientEvent, ClientListener};
+pub use files::{FileBytes, FileError, FileRead, PathKind, PathMeta, is_image_mime};
+pub use preview::{PreviewError, PreviewTarget};
 pub use provider_login::{LoginProvider, ProviderLoginStart};
 pub use session::{
     AppendHint, BusyPolicy, ComposerState, Entry, HostCapabilities, HostInfo, InputRequest,
