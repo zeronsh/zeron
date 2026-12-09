@@ -134,6 +134,9 @@ pub mod methods {
     pub const LIST_WORKSPACE_DIRECTORY: &str = "ListWorkspaceDirectory";
     pub const SEARCH_WORKSPACE_FILES: &str = "SearchWorkspaceFiles";
     pub const WARM_WORKSPACE_SEARCH: &str = "WarmWorkspaceSearch";
+    pub const GET_PATHS_METADATA: &str = "GetPathsMetadata";
+    pub const READ_HOST_FILE: &str = "ReadHostFile";
+    pub const READ_HOST_FILE_CHUNK: &str = "ReadHostFileChunk";
     pub const SEARCH_WORKSPACE_CONTENT: &str = "SearchWorkspaceContent";
     pub const READ_WORKSPACE_IMAGE: &str = "ReadWorkspaceImage";
     pub const READ_WORKSPACE_FILE: &str = "ReadWorkspaceFile";
@@ -455,6 +458,11 @@ pub mod capability_errors {
     pub const PULL_REQUESTS_COMMAND_FAILED: &str = "pull_requests.command_failed";
     pub const TOOL_OUTPUT_UNAVAILABLE: &str = "tool_output.unavailable";
     pub const TOOL_OUTPUT_NOT_FINISHED: &str = "tool_output.not_finished";
+    pub const HOST_FILE_NOT_FOUND: &str = "not_found";
+    pub const HOST_FILE_TOO_LARGE: &str = "too_large";
+    pub const HOST_FILE_BLOCKED: &str = "blocked";
+    pub const HOST_FILE_NETWORK_PATH: &str = "network_path";
+    pub const HOST_FILE_NOT_A_FILE: &str = "not_a_file";
 }
 
 #[derive(Debug, thiserror::Error)]
