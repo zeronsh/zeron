@@ -2311,9 +2311,10 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     ).toMatchObject({ overloaded: false, retryable: false, rawRetryable: false });
   });
 
-  it("reclassifies pre-deploy opaque DO internal error issues via migration 0011 and self-heals rollout races without touching non-DO issues", async () => {
+  it("reclassifies pre-deploy opaque DO internal error issues via migration 0011 and post-cutover retention cron without touching non-DO issues", async () => {
     const devAuthHeader = { authorization: "Bearer user_1@org_1" };
-    // Seed pre-deploy error issues (as recorded before this change) for DO routes and a non-DO route:
+    // Seed pre-deploy error issues (as recorded before this change) for DO routes (including UserDirectory /admin/badges)
+    // and non-DO routes (/releases/manifest.json and unrelated /admin/errors/issues):
     await captureWorkerError(env, new Error("internal error; reference = 5gv4ugs0g21fothdr04lt3ll"), {
       handler: "fetch",
       method: "GET",
@@ -2328,6 +2329,13 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       host: "edge.zeron.sh",
       severity: "error"
     });
+    await captureWorkerError(env, new Error("internal error; reference = bdg1234567890abcdef12345"), {
+      handler: "fetch",
+      method: "GET",
+      path: "/admin/badges",
+      host: "edge.zeron.sh",
+      severity: "error"
+    });
     await captureWorkerError(env, new Error("internal error; reference = non1234567890abcdef12345"), {
       handler: "fetch",
       method: "GET",
@@ -2335,11 +2343,19 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       host: "edge.zeron.sh",
       severity: "error"
     });
+    await captureWorkerError(env, new Error("internal error; reference = adm1234567890abcdef12345"), {
+      handler: "fetch",
+      method: "GET",
+      path: "/admin/errors/issues",
+      host: "admin.zeron.sh",
+      severity: "error"
+    });
 
     await applySqlScript(env.ERRORS_DB, reclassifyMigrationSql);
 
-    // Simulate a rolling-deploy race: an old Worker instance records one more `error` event
-    // on GET /chat2/:id/rows AFTER migration 0011 ran and BEFORE Worker cutover finishes.
+    // Simulate a rolling-deploy race: an old Worker instance records `error` events AFTER migration 0011 ran
+    // and BEFORE Worker cutover finishes — one on an active route (GET /chat2/:id/rows) and one on a route
+    // that does NOT recur afterward (GET /device/:id/ws).
     await captureWorkerError(env, new Error("internal error; reference = race1234567890abcdef1234"), {
       handler: "fetch",
       method: "GET",
@@ -2347,13 +2363,23 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       host: "edge.zeron.sh",
       severity: "error"
     });
-    const midRow = await env.ERRORS_DB.prepare("SELECT severity FROM error_issues WHERE fingerprint = ?")
+    await captureWorkerError(env, new Error("internal error; reference = race5678901234abcdef5678"), {
+      handler: "fetch",
+      method: "GET",
+      path: "/device/c1bbb02f-3730-4c4a-86c6-76a6d82b46c1/ws",
+      host: "edge.zeron.sh",
+      severity: "error"
+    });
+    const midChat = await env.ERRORS_DB.prepare("SELECT severity FROM error_issues WHERE fingerprint = ?")
       .bind("worker_error|edge|GET /chat2/:id/rows|Error: internal error; reference = <ref>")
       .first<{ severity: string }>();
-    expect(midRow?.severity).toBe("error");
+    const midDevice = await env.ERRORS_DB.prepare("SELECT severity FROM error_issues WHERE fingerprint = ?")
+      .bind("worker_error|edge|GET /device/:id/ws|Error: internal error; reference = <ref>")
+      .first<{ severity: string }>();
+    expect(midChat?.severity).toBe("error");
+    expect(midDevice?.severity).toBe("error");
 
-    // Once the new Worker handles the next opaque DO error on GET /chat2/:id/rows,
-    // the issue row automatically self-heals back from `error` to `warning`.
+    // 1. Active route self-heals immediately on the next post-cutover warning recorded by the new Worker:
     const pending: Promise<unknown>[] = [];
     const ctx = {
       waitUntil: (p: Promise<unknown>) => {
@@ -2383,6 +2409,10 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     await Promise.all(pending);
     expect(res.status).toBe(503);
 
+    // 2. Non-recurring rollout-race issue (GET /device/:id/ws) is repaired automatically after cutover
+    //    when the existing daily retention cron runs, without touching non-DO issues:
+    await runErrorRetentionCron(env, Date.now(), true);
+
     // Ordinary warning events (without allowSeverityDowngrade) MUST NOT downgrade non-DO `error` issues.
     await captureWorkerError(env, new Error("internal error; reference = non9999999999abcdef12345"), {
       handler: "fetch",
@@ -2404,12 +2434,22 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(byFp.get("worker_error|edge|GET /device/:id/ws|Error: internal error; reference = <ref>")).toEqual({
       fingerprint: "worker_error|edge|GET /device/:id/ws|Error: internal error; reference = <ref>",
       severity: "warning",
+      event_count: 2
+    });
+    expect(byFp.get("worker_error|edge|GET /admin/badges|Error: internal error; reference = <ref>")).toEqual({
+      fingerprint: "worker_error|edge|GET /admin/badges|Error: internal error; reference = <ref>",
+      severity: "warning",
       event_count: 1
     });
     expect(byFp.get("worker_error|edge|GET /releases/manifest.json|Error: internal error; reference = <ref>")).toEqual({
       fingerprint: "worker_error|edge|GET /releases/manifest.json|Error: internal error; reference = <ref>",
       severity: "error",
       event_count: 2
+    });
+    expect(byFp.get("worker_error|edge|GET /admin/errors/issues|Error: internal error; reference = <ref>")).toEqual({
+      fingerprint: "worker_error|edge|GET /admin/errors/issues|Error: internal error; reference = <ref>",
+      severity: "error",
+      event_count: 1
     });
 
     // Historical event rows keep their original severities while new post-deploy events store warning:
@@ -2420,6 +2460,8 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(byMsg.get("Error: internal error; reference = 5gv4ugs0g21fothdr04lt3ll")).toBe("error");
     expect(byMsg.get("Error: internal error; reference = race1234567890abcdef1234")).toBe("error");
     expect(byMsg.get("Error: internal error; reference = fsm4902qo7ine53f5pq3kg4t")).toBe("error");
+    expect(byMsg.get("Error: internal error; reference = race5678901234abcdef5678")).toBe("error");
+    expect(byMsg.get("Error: internal error; reference = bdg1234567890abcdef12345")).toBe("error");
     expect(byMsg.get("Error: internal error; reference = lur0uquc26t47jp96fnqec4j")).toBe("warning");
   });
 });

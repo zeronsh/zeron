@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { isAdminAllowed, isSuperadmin, signCookiePayload, verifyCookiePayload } from "./admin-auth";
 import {
@@ -11,6 +14,7 @@ import {
   normalizeMessageForFingerprint,
   OverloadedDurableObjectError,
   primaryLocationFromStack,
+  RECLASSIFY_CF_DO_INTERNAL_SQL,
   scrubText,
   TransientDurableObjectError
 } from "./errors";
@@ -205,12 +209,58 @@ describe("error scrubbing & fingerprinting", () => {
       normalizeLocationForFingerprint(
         "/Users/<redacted>/.zeron/plugins/.loaded/working-accordion/689007b5412ca272/screens/chat/working/accordion.luau:11:4"
       )
-    ).toBe("/Users/<redacted>/.zeron/plugins/.loaded/working-accordion/<hash>/screens/chat/working/accordion.luau:11");
+    ).toBe(".loaded/working-accordion/<hash>/screens/chat/working/accordion.luau:11");
     expect(
       normalizeLocationForFingerprint(
         "/home/<redacted>/.zeron/plugins/.loaded/greenlight/9c46d4d7adcf05ba/init.luau"
       )
-    ).toBe("/home/<redacted>/.zeron/plugins/.loaded/greenlight/<hash>/init.luau");
+    ).toBe(".loaded/greenlight/<hash>/init.luau");
+    // Distinct plugins sharing repo-like directories (ui/, apps/, crates/, edge/) MUST preserve plugin identity:
+    expect(
+      normalizeLocationForFingerprint(
+        "/Users/<redacted>/.zeron/plugins/.loaded/greenlight/0123456789abcdef/ui/init.luau:11:4"
+      )
+    ).toBe(".loaded/greenlight/<hash>/ui/init.luau:11");
+    expect(
+      normalizeLocationForFingerprint(
+        "/Users/<redacted>/.zeron/plugins/.loaded/other-plugin/fedcba9876543210/ui/init.luau:11:4"
+      )
+    ).toBe(".loaded/other-plugin/<hash>/ui/init.luau:11");
+    expect(
+      normalizeLocationForFingerprint(
+        "C:\\Users\\<redacted>\\.zeron\\plugins\\.loaded\\greenlight\\fedcba9876543210\\ui\\init.luau:11"
+      )
+    ).toBe(".loaded/greenlight/<hash>/ui/init.luau:11");
+    expect(
+      computeFingerprint(
+        "luau_error",
+        "desktop",
+        "attempt to index nil",
+        "/Users/<redacted>/.zeron/plugins/.loaded/greenlight/0123456789abcdef/ui/init.luau:11"
+      )
+    ).not.toBe(
+      computeFingerprint(
+        "luau_error",
+        "desktop",
+        "attempt to index nil",
+        "/Users/<redacted>/.zeron/plugins/.loaded/other-plugin/fedcba9876543210/ui/init.luau:11"
+      )
+    );
+    expect(
+      computeFingerprint(
+        "luau_error",
+        "desktop",
+        "attempt to index nil",
+        "/Users/<redacted>/.zeron/plugins/.loaded/greenlight/0123456789abcdef/ui/init.luau:11"
+      )
+    ).toBe(
+      computeFingerprint(
+        "luau_error",
+        "desktop",
+        "attempt to index nil",
+        "C:\\Users\\<redacted>\\.zeron\\plugins\\.loaded\\greenlight\\fedcba9876543210\\ui\\init.luau:11"
+      )
+    );
     expect(
       computeFingerprint(
         "worker_error",
@@ -887,6 +937,20 @@ describe("error scrubbing & fingerprinting", () => {
     expect(buildFtsQuery("   ")).toBeNull();
     expect(buildFtsQuery("duplicate virtual list")).toBe('"duplicate"* AND "virtual"* AND "list"*');
     expect(buildFtsQuery('compose.rs:4715 "alice@zeron.sh"')).toBe('"compose.rs:4715"* AND "alice@zeron.sh"*');
+  });
+
+  it("keeps migration 0011 in sync with RECLASSIFY_CF_DO_INTERNAL_SQL", () => {
+    const migrationPath = join(
+      dirname(fileURLToPath(import.meta.url)),
+      "../migrations/0011_reclassify_cf_do_internal_warnings.sql"
+    );
+    const migration = readFileSync(migrationPath, "utf8");
+    const sqlOnly = migration
+      .split(/\r?\n/)
+      .filter((line) => !line.trimStart().startsWith("--"))
+      .join("\n")
+      .trim();
+    expect(sqlOnly).toBe(RECLASSIFY_CF_DO_INTERNAL_SQL.trim());
   });
 });
 

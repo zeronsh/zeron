@@ -35,7 +35,10 @@ export function pendingNudges(sql: SqlStorage): PendingNudge[] {
   return [...reconcile, ...rows] as PendingNudge[];
 }
 
-export function acknowledgeNudge(sql: SqlStorage, chatId: string, token: string): void {
-  if (chatId === "*") sql.exec("DELETE FROM nudge_reconcile WHERE id=1 AND token=?", token);
-  else sql.exec("DELETE FROM pending_nudges WHERE chat_id=? AND token=?", chatId, token);
+export function acknowledgeNudge(sql: SqlStorage, chatId: string, token: string): boolean {
+  const cursor =
+    chatId === "*"
+      ? sql.exec("DELETE FROM nudge_reconcile WHERE id=1 AND token=? RETURNING 1", token)
+      : sql.exec("DELETE FROM pending_nudges WHERE chat_id=? AND token=? RETURNING 1", chatId, token);
+  return [...cursor].length > 0;
 }

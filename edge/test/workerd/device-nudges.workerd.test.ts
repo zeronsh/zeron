@@ -1,7 +1,7 @@
 import { SELF, env, runInDurableObject, runDurableObjectAlarm } from "cloudflare:test";
 import { expect, it } from "vitest";
 import { ensureNudges, enqueueNudge, pendingNudges, acknowledgeNudge, NUDGE_CAP } from "../../src/device-nudges";
-import { decodeDeviceFrame, encodeDeviceFrame } from "../../src/device-room";
+import { decodeDeviceFrame, encodeDeviceFrame, MAX_NUDGE_ALARM_RETRIES } from "../../src/device-room";
 
 it("migrates legacy receipts, keeps more than 256 wakes, and fences stale acknowledgments", async () => {
   const room = env.TEST_LOG.get(env.TEST_LOG.idFromName(crypto.randomUUID()));
@@ -499,4 +499,257 @@ it("forwards nudgeAck=1 through the public /device/:id/ws route and keeps nudges
     .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()), { timeout: 5000 })
     .toBeNull();
   ws.close();
+});
+
+it("rechecks the purge fence after streaming request bodies complete", async () => {
+  const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+  const claimRes = await room.fetch("https://test/claim", {
+    method: "POST",
+    headers: { "x-zeron-auth-user": "owner" }
+  });
+  expect(claimRes.status).toBe(200);
+  await claimRes.arrayBuffer();
+
+  const makeDeferredStream = () => {
+    let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        ctrl = controller;
+      }
+    });
+    return {
+      stream,
+      finish(jsonText: string) {
+        ctrl.enqueue(new TextEncoder().encode(jsonText));
+        ctrl.close();
+      }
+    };
+  };
+
+  await runInDurableObject(room, async (instance, state) => {
+    const sidecarBody = makeDeferredStream();
+    const nudgeBody = makeDeferredStream();
+
+    // Start both writes so they pass the pre-await purge check and suspend inside request.json().
+    const sidecarReq = new Request("https://test/sidecar/prefs", {
+      method: "POST",
+      headers: { "x-zeron-auth-user": "owner", "content-type": "application/json" },
+      body: sidecarBody.stream
+    });
+    const nudgeReq = new Request("https://test/nudge", {
+      method: "POST",
+      headers: { "x-zeron-auth-user": "owner", "content-type": "application/json" },
+      body: nudgeBody.stream
+    });
+    const sidecarPromise = instance.fetch(sidecarReq);
+    const nudgePromise = instance.fetch(nudgeReq);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    // Complete a purge while both body reads are suspended.
+    const purgeRes = await instance.fetch(
+      new Request("https://test/purge", { method: "POST", headers: { "x-zeron-auth-user": "owner" } })
+    );
+    expect(purgeRes.status).toBe(200);
+
+    // Resume both body reads: each must observe the post-await purge fence and return 410 cleanly.
+    sidecarBody.finish(JSON.stringify({ theme: "dark" }));
+    nudgeBody.finish(JSON.stringify({ chatId: "late-chat" }));
+    const [sidecarRes, nudgeRes] = await Promise.all([sidecarPromise, nudgePromise]);
+    expect(sidecarRes.status).toBe(410);
+    expect(nudgeRes.status).toBe(410);
+    expect(
+      state.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'purge_marker'").toArray()
+        .length
+    ).toBe(1);
+  });
+});
+
+it("clears a persisted alarm when a cold surviving legacy host drains via POST /nudge", async () => {
+  const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+  const res = await room.fetch("https://test/ws?role=host", {
+    headers: { "x-zeron-auth-user": "owner", upgrade: "websocket" }
+  });
+  expect(res.status).toBe(101);
+  const ws = res.webSocket!;
+  ws.accept();
+  ws.binaryType = "arraybuffer";
+  const received: string[] = [];
+  ws.addEventListener("message", (e) => {
+    const frame = decodeDeviceFrame(new Uint8Array(e.data as ArrayBuffer));
+    received.push(JSON.parse(new TextDecoder().decode(frame.payload)).chatId);
+  });
+
+  // Model a cold start where a legacy host survived with a persisted alarm and a small queued backlog.
+  await runInDurableObject(room, async (instance, state) => {
+    enqueueNudge(state.storage.sql, "leftover-chat");
+    await state.storage.setAlarm(Date.now() + 5000);
+    (instance as unknown as { alarmAt?: number | null }).alarmAt = undefined;
+    expect(await state.storage.getAlarm()).not.toBeNull();
+  });
+
+  const nudgeRes = await room.fetch("https://test/nudge", {
+    method: "POST",
+    headers: { "x-zeron-auth-user": "owner" },
+    body: JSON.stringify({ chatId: "fresh-chat" })
+  });
+  expect(nudgeRes.status).toBe(200);
+  await nudgeRes.arrayBuffer();
+
+  await expect.poll(() => received).toEqual(["leftover-chat", "fresh-chat"]);
+  await expect
+    .poll(() => runInDurableObject(room, (_i, state) => pendingNudges(state.storage.sql).length))
+    .toBe(0);
+  await expect
+    .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()), { timeout: 5000 })
+    .toBeNull();
+  ws.close();
+});
+
+it("cancels the retry alarm when the replacement host closes before a superseded host finishes closing", async () => {
+  const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+  const headers = { "x-zeron-auth-user": "owner", upgrade: "websocket" };
+
+  // Host A connects, but keep its client side unaccepted so its close handshake remains pending when superseded.
+  const resA = await room.fetch("https://test/ws?role=host&nudgeAck=1", { headers });
+  expect(resA.status).toBe(101);
+  const wsA = resA.webSocket!;
+
+  // Host B supersedes Host A and receives a nudge, arming the retry alarm.
+  const resB = await room.fetch("https://test/ws?role=host&nudgeAck=1", { headers });
+  expect(resB.status).toBe(101);
+  const wsB = resB.webSocket!;
+  wsB.accept();
+
+  const nudgeRes = await room.fetch("https://test/nudge", {
+    method: "POST",
+    headers: { "x-zeron-auth-user": "owner" },
+    body: JSON.stringify({ chatId: "closing-race-chat" })
+  });
+  expect(nudgeRes.status).toBe(200);
+  await nudgeRes.arrayBuffer();
+  await expect
+    .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()))
+    .not.toBeNull();
+
+  // Host B closes while Host A is still in CLOSING state; alarm must still cancel and status must report disconnected.
+  wsB.close();
+  await expect
+    .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()), { timeout: 5000 })
+    .toBeNull();
+  const statusRes = await room.fetch("https://test/status", {
+    headers: { "x-zeron-auth-user": "owner" }
+  });
+  expect(await statusRes.json()).toMatchObject({ hostConnected: false });
+
+  wsA.accept();
+  wsA.close();
+});
+
+it("bounds automatic nudge retries without ACK progress across hibernation and resumes on ACK or reconnect", async () => {
+  const deviceId = `cap-ack-${crypto.randomUUID().slice(0, 8)}`;
+  const authHeader = { authorization: "Bearer owner@org" };
+
+  const wsRes = await SELF.fetch(`https://edge.test/device/${deviceId}/ws?role=host&nudgeAck=1`, {
+    headers: { ...authHeader, upgrade: "websocket" }
+  });
+  expect(wsRes.status).toBe(101);
+  const ws1 = wsRes.webSocket!;
+  ws1.accept();
+  ws1.binaryType = "arraybuffer";
+  const receipts1: Array<{ chatId: string; token: string }> = [];
+  ws1.addEventListener("message", (e) => {
+    const frame = decodeDeviceFrame(new Uint8Array(e.data as ArrayBuffer));
+    receipts1.push(JSON.parse(new TextDecoder().decode(frame.payload)));
+  });
+
+  const nudge1 = await SELF.fetch(`https://edge.test/device/${deviceId}/nudge`, {
+    method: "POST",
+    headers: { ...authHeader, "content-type": "application/json" },
+    body: JSON.stringify({ chatId: "stalled-1" })
+  });
+  expect(nudge1.status).toBe(200);
+  await nudge1.arrayBuffer();
+  await expect.poll(() => receipts1.length).toBe(1);
+
+  const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(`d2/${deviceId}`));
+
+  // Run MAX_NUDGE_ALARM_RETRIES automatic alarms without any ACK progress, resetting in-memory cache mid-way
+  // to verify the retry budget persists across hibernation.
+  for (let i = 0; i < MAX_NUDGE_ALARM_RETRIES; i++) {
+    if (i === Math.floor(MAX_NUDGE_ALARM_RETRIES / 2)) {
+      await runInDurableObject(room, (instance) => {
+        (instance as unknown as { nudgeRetries?: number }).nudgeRetries = undefined;
+      });
+    }
+    expect(await runDurableObjectAlarm(room)).toBe(true);
+  }
+  await expect.poll(() => receipts1.length).toBe(1 + MAX_NUDGE_ALARM_RETRIES);
+
+  // Retry budget is exhausted: no further alarm is scheduled, while the unacked row stays durable.
+  await expect
+    .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()), { timeout: 5000 })
+    .toBeNull();
+  await runInDurableObject(room, (_i, state) => {
+    expect(pendingNudges(state.storage.sql).map((r) => r.chat_id)).toEqual(["stalled-1"]);
+  });
+
+  // A bogus nudgeAck (wrong token) must NOT reset the retry budget or re-arm the alarm.
+  ws1.send(
+    encodeDeviceFrame(
+      { s: "stalled-1", k: "nudgeAck" },
+      new TextEncoder().encode(JSON.stringify({ chatId: "stalled-1", token: "bogus-token" }))
+    )
+  );
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  expect(await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm())).toBeNull();
+
+  // Enqueue a second wake while stalled, then send a valid ACK for stalled-1 -> budget resets and stalled-2 arms alarm.
+  const nudge2 = await SELF.fetch(`https://edge.test/device/${deviceId}/nudge`, {
+    method: "POST",
+    headers: { ...authHeader, "content-type": "application/json" },
+    body: JSON.stringify({ chatId: "stalled-2" })
+  });
+  expect(nudge2.status).toBe(200);
+  await nudge2.arrayBuffer();
+  await expect.poll(() => receipts1.some((r) => r.chatId === "stalled-2")).toBe(true);
+  expect(await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm())).toBeNull();
+
+  const firstReceipt = receipts1[0]!;
+  ws1.send(
+    encodeDeviceFrame(
+      { s: firstReceipt.chatId, k: "nudgeAck" },
+      new TextEncoder().encode(JSON.stringify(firstReceipt))
+    )
+  );
+  await expect
+    .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()), { timeout: 5000 })
+    .not.toBeNull();
+
+  // Exhaust retries again for stalled-2, then reconnect host -> budget resets and durable stalled-2 replays + re-arms.
+  for (let i = 0; i < MAX_NUDGE_ALARM_RETRIES; i++) {
+    expect(await runDurableObjectAlarm(room)).toBe(true);
+  }
+  await expect
+    .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()), { timeout: 5000 })
+    .toBeNull();
+
+  const wsRes2 = await SELF.fetch(`https://edge.test/device/${deviceId}/ws?role=host&nudgeAck=1`, {
+    headers: { ...authHeader, upgrade: "websocket" }
+  });
+  expect(wsRes2.status).toBe(101);
+  const ws2 = wsRes2.webSocket!;
+  ws2.accept();
+  ws2.binaryType = "arraybuffer";
+  const receipts2: Array<{ chatId: string; token: string }> = [];
+  ws2.addEventListener("message", (e) => {
+    const frame = decodeDeviceFrame(new Uint8Array(e.data as ArrayBuffer));
+    receipts2.push(JSON.parse(new TextDecoder().decode(frame.payload)));
+  });
+  await expect.poll(() => receipts2.map((r) => r.chatId)).toEqual(["stalled-2"]);
+  await expect
+    .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()), { timeout: 5000 })
+    .not.toBeNull();
+
+  ws2.close();
+  ws1.close();
 });

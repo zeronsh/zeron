@@ -205,16 +205,24 @@ export const normalizeLocationForFingerprint = (location: string): string => {
   if (methodPath) {
     return `${methodPath[1]!.toUpperCase()} ${normalizeRoutePathForFingerprint(methodPath[2]!)}`;
   }
+  const loadedIdx = trimmed.search(/(?:^|[/\\])\.loaded[/\\]/i);
+  if (loadedIdx !== -1) {
+    const fromLoaded = trimmed.slice(loadedIdx).replace(/^[/\\]+/, "").replace(/\\/g, "/");
+    return fromLoaded
+      .replace(LOADED_PLUGIN_HASH_RE, "$1<hash>")
+      .replace(/:\d+:\d+$/, (m) => m.replace(/:\d+$/, ""))
+      .replace(SUBAGENT_UUID_RE, "<uuid>")
+      .replace(UUID_RE, "<uuid>")
+      .trim();
+  }
   const looksLikeSourceFrame =
     /^.*\/(apps|crates|ui|edge)\//.test(trimmed) ||
-    /[/\\]\.loaded[/\\]/i.test(trimmed) ||
     /\.(?:rs|luau|[cm]?[jt]sx?)(?::\d+(?::\d+)?)?$/.test(trimmed);
   if (!looksLikeSourceFrame && /^\/\S*$/.test(trimmed)) {
     return normalizeRoutePathForFingerprint(trimmed);
   }
   return trimmed
     .replace(/^.*\/(apps|crates|ui|edge)\//, "$1/")
-    .replace(LOADED_PLUGIN_HASH_RE, "$1<hash>")
     .replace(/:\d+:\d+$/, (m) => m.replace(/:\d+$/, ""))
     .replace(SUBAGENT_UUID_RE, "<uuid>")
     .replace(UUID_RE, "<uuid>")
@@ -676,6 +684,91 @@ export const handleErrorIngest = async (
   );
 };
 
+/** Idempotent D1 backfill shared with `0011_reclassify_cf_do_internal_warnings.sql`.
+ * Executed during the daily `runErrorRetentionCron` after rollout cutover so
+ * any opaque DO platform error recorded by an older Worker during the deploy
+ * window is repaired even if that fingerprint never recurs. */
+export const RECLASSIFY_CF_DO_INTERNAL_SQL = `UPDATE error_issues
+SET severity = 'warning'
+WHERE id IN (
+  SELECT id FROM (
+    SELECT
+      id,
+      substr(fingerprint, 19, length(fingerprint) - 59) AS loc
+    FROM error_issues
+    WHERE kind = 'worker_error'
+      AND source = 'edge'
+      AND severity = 'error'
+      AND length(fingerprint) > 59
+      AND substr(fingerprint, 1, 18) = 'worker_error|edge|'
+      AND substr(fingerprint, -41) = '|Error: internal error; reference = <ref>'
+  )
+  WHERE instr(loc, ' ') > 0
+    AND (
+      loc IN (
+        'GET /admin/users',
+        'GET /admin/organizations',
+        'GET /admin/badges',
+        'POST /admin/badges',
+        'POST /admin/badges/grant',
+        'POST /admin/badges/revoke',
+        'POST /admin/usernames/set',
+        'POST /admin/usernames/clear',
+        'POST /admin/usernames/face',
+        'GET /username',
+        'POST /username',
+        'GET /username/check',
+        'GET /cards/:username',
+        'HEAD /cards/:username',
+        'GET /c/:username',
+        'HEAD /c/:username',
+        'GET /@:username',
+        'HEAD /@:username',
+        'POST /auth/orgs',
+        'PATCH /auth/orgs/:orgId',
+        'DELETE /auth/orgs/:orgId',
+        'POST /auth/orgs/:orgId/invitations',
+        'POST /auth/orgs/:orgId/invitations/:id/resend',
+        'DELETE /auth/orgs/:orgId/invitations/:id',
+        'PATCH /auth/orgs/:orgId/members/:id',
+        'DELETE /auth/orgs/:orgId/members/:id',
+        'PATCH /auth/me',
+        'DELETE /auth/me',
+        'PUT /auth/me/photo',
+        'DELETE /auth/me/photo',
+        'PUT /auth/me/images',
+        'DELETE /auth/me/images/:key',
+        'POST /stripe/webhook'
+      )
+      OR substr(loc, instr(loc, ' ') + 1) IN (
+        '/plugin-keys',
+        '/plugin-keys/:key',
+        '/onboarding',
+        '/tail/:id',
+        '/stats/:id',
+        '/diff/:id',
+        '/snapshot/:id',
+        '/append/:id',
+        '/cloud/:orgId',
+        '/vault/:orgId'
+      )
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/chat2/:id/*'
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/device/:id/*'
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/device/cloud-:id/*'
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/registry/:orgId/*'
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/session/:id/*'
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/workspace/:orgId/*'
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/preview/:orgId/*'
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/cloud/:orgId/*'
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/runner/*'
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/vault/:orgId/*'
+      OR loc GLOB 'GET /c/:username/*'
+      OR loc GLOB 'HEAD /c/:username/*'
+      OR loc GLOB 'GET /@:username/*'
+      OR loc GLOB 'HEAD /@:username/*'
+    )
+);`;
+
 export const runErrorRetentionCron = async (
   env: Pick<Env, "ERRORS_DB" | "ERROR_RETENTION_DAYS">,
   nowMs: number,
@@ -688,6 +781,8 @@ export const runErrorRetentionCron = async (
   const days = Math.max(1, Number(env.ERROR_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS) || DEFAULT_RETENTION_DAYS);
   const cutoff = nowMs - days * 86_400_000;
   try {
+    await env.ERRORS_DB.prepare(RECLASSIFY_CF_DO_INTERNAL_SQL).run();
+
     const eventsRes = await env.ERRORS_DB.prepare(
       `DELETE FROM error_events WHERE id IN (
          SELECT id FROM error_events WHERE created_at < ? ORDER BY created_at ASC LIMIT 5000
