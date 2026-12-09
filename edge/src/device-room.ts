@@ -1,4 +1,13 @@
-import { ensureNudges, enqueueNudge, pendingNudges, pendingTailNudges, acknowledgeNudge, NUDGE_PAGE, type PendingNudge } from "./device-nudges";
+import {
+  ensureNudges,
+  enqueueNudge,
+  pendingNudges,
+  pendingNudgeForChat,
+  pendingTailNudgesAfter,
+  acknowledgeNudge,
+  NUDGE_PAGE,
+  type PendingNudge
+} from "./device-nudges";
 import { BytesReader, BytesWriter } from "loro-protocol";
 import { createBlobStore, getJsonBlob, putJsonBlob, type BlobStore } from "./blobs";
 import { AUTH_USER_HEADER, CALLER_DEVICE_HEADER, type Env } from "./env";
@@ -58,7 +67,16 @@ export const NUDGE_SLOW_BACKOFF_BASE_MS = 30_000;
 export const NUDGE_MAX_BACKOFF_MS = 15 * 60_000;
 const MAX_STORED_NUDGE_RETRIES = 12;
 const NUDGE_RETRIES_META_KEY = "nudge_retries";
+const NUDGE_TAIL_CURSOR_META_KEY = "nudge_tail_cursor";
 const CHAT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+interface RetryTailCursor {
+  queuedAt: number;
+  chatId: string;
+}
+
+const compareTailCursor = (a: RetryTailCursor, b: RetryTailCursor): number =>
+  a.queuedAt !== b.queuedAt ? a.queuedAt - b.queuedAt : a.chatId < b.chatId ? -1 : a.chatId > b.chatId ? 1 : 0;
 
 /** Retry interval for unacknowledged nudges: 5s for the first
  * `MAX_FAST_NUDGE_RETRIES` attempts, then exponential backoff starting at 30s
@@ -83,7 +101,7 @@ export class DeviceRoom implements DurableObject {
   private alarmEpoch = 0;
   private alarmChain?: Promise<void>;
   private nudgeRetries?: number;
-  private retryTailOffset = 0;
+  private retryTailCursor?: RetryTailCursor | null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     this.ctx = ctx;
@@ -128,16 +146,40 @@ export class DeviceRoom implements DurableObject {
     this.owner = userId;
   }
 
-  private enqueueAlarmOp(target: number | null, propagateError = false): Promise<void> {
+  private enqueueAlarmOp(
+    target: number | null,
+    opts?: { preserveEarlier?: boolean; propagateError?: boolean }
+  ): Promise<void> {
     if (this.purged || this.purgeFlight) return Promise.resolve();
     const epoch = ++this.alarmEpoch;
-    this.alarmAt = target;
+    const preserveEarlier = Boolean(opts?.preserveEarlier);
+    const propagateError = Boolean(opts?.propagateError);
+    // On a cold room (`this.alarmAt === undefined`), leave `this.alarmAt`
+    // undefined until `run()` reads `storage.getAlarm()` inside the serialized
+    // chain so concurrent callers cannot mistake an unverified optimistic
+    // deadline for a known persisted alarm.
+    if (target === null || !preserveEarlier || this.alarmAt !== undefined) {
+      this.alarmAt = target;
+    }
     let opErr: unknown;
     const run = async (): Promise<void> => {
       if (this.alarmEpoch !== epoch || this.purged || this.purgeFlight) return;
       try {
-        if (target === null) await this.ctx.storage.deleteAlarm();
-        else await this.ctx.storage.setAlarm(target);
+        if (target === null) {
+          await this.ctx.storage.deleteAlarm();
+          if (this.alarmEpoch === epoch) this.alarmAt = null;
+        } else {
+          if (preserveEarlier && this.alarmAt === undefined) {
+            const existing = await this.ctx.storage.getAlarm();
+            if (this.alarmEpoch !== epoch || this.purged || this.purgeFlight) return;
+            if (existing !== null && existing <= target) {
+              this.alarmAt = existing;
+              return;
+            }
+          }
+          await this.ctx.storage.setAlarm(target);
+          if (this.alarmEpoch === epoch) this.alarmAt = target;
+        }
       } catch (err) {
         if (this.alarmEpoch === epoch) this.alarmAt = undefined;
         if (propagateError) {
@@ -182,10 +224,52 @@ export class DeviceRoom implements DurableObject {
   }
 
   private resetNudgeRetries(): void {
-    this.retryTailOffset = 0;
     if (this.getNudgeRetries() > 0) {
       this.setNudgeRetries(0);
     }
+  }
+
+  private getRetryTailCursor(): RetryTailCursor | null {
+    if (this.retryTailCursor === undefined) {
+      const raw = this.getMeta(NUDGE_TAIL_CURSOR_META_KEY);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as { queuedAt?: unknown; chatId?: unknown };
+          if (
+            typeof parsed.queuedAt === "number" &&
+            Number.isFinite(parsed.queuedAt) &&
+            typeof parsed.chatId === "string"
+          ) {
+            this.retryTailCursor = { queuedAt: parsed.queuedAt, chatId: parsed.chatId };
+          } else {
+            this.retryTailCursor = null;
+          }
+        } catch {
+          this.retryTailCursor = null;
+        }
+      } else {
+        this.retryTailCursor = null;
+      }
+    }
+    return this.retryTailCursor;
+  }
+
+  private setRetryTailCursor(cursor: RetryTailCursor | null): void {
+    const prev = this.retryTailCursor;
+    if (
+      prev !== undefined &&
+      (prev === null
+        ? cursor === null
+        : cursor !== null && prev.queuedAt === cursor.queuedAt && prev.chatId === cursor.chatId)
+    ) {
+      return;
+    }
+    if (cursor === null) {
+      this.ctx.storage.sql.exec("DELETE FROM meta WHERE key = ?", NUDGE_TAIL_CURSOR_META_KEY);
+    } else {
+      this.setMeta(NUDGE_TAIL_CURSOR_META_KEY, JSON.stringify(cursor));
+    }
+    this.retryTailCursor = cursor;
   }
 
   private ensureNudgeAlarm(respectRetryBudget = true, propagateError = false): Promise<void> {
@@ -194,12 +278,12 @@ export class DeviceRoom implements DurableObject {
     if (this.alarmAt !== undefined && this.alarmAt !== null && this.alarmAt <= target) {
       return Promise.resolve();
     }
-    return this.enqueueAlarmOp(target, propagateError);
+    return this.enqueueAlarmOp(target, { preserveEarlier: true, propagateError });
   }
 
   private clearNudgeAlarm(propagateError = false): Promise<void> {
     if (this.alarmAt === null) return Promise.resolve();
-    return this.enqueueAlarmOp(null, propagateError);
+    return this.enqueueAlarmOp(null, { propagateError });
   }
 
   private openCurrentHost(exclude?: WebSocket): WebSocket | undefined {
@@ -285,7 +369,7 @@ export class DeviceRoom implements DurableObject {
             this.hostLastSeenAt.clear();
             this.currentHostSocketId = undefined;
             this.nudgeRetries = 0;
-            this.retryTailOffset = 0;
+            this.retryTailCursor = null;
             this.purged = true;
             this.owner = null;
           } catch (err) {
@@ -293,6 +377,7 @@ export class DeviceRoom implements DurableObject {
             this.owner = undefined;
             this.alarmAt = undefined;
             this.nudgeRetries = undefined;
+            this.retryTailCursor = undefined;
             throw err;
           } finally {
             this.purgeFlight = undefined;
@@ -421,11 +506,13 @@ export class DeviceRoom implements DurableObject {
           const inflight = this.nudgeInflight.get(key) ?? new Map<string, string>();
           if (inflight.get(chatId) === token) {
             delivered = true;
-          } else if (inflight.has(chatId) || inflight.size < NUDGE_PAGE + FRESH_NUDGE_RESERVE) {
-            // Bounded fresh-wake reserve (at most 1 outstanding slot per chat) so
-            // newly queued chats reach a recovered host immediately even when the
-            // 64-slot page is filled by stalled earlier receipts in slow backoff,
-            // without resetting their retry deadline.
+          } else if (!inflight.has(chatId) && inflight.size < NUDGE_PAGE + FRESH_NUDGE_RESERVE) {
+            // Bounded fresh-wake reserve (strictly at most 1 unacknowledged send
+            // per chat, and at most NUDGE_PAGE + FRESH_NUDGE_RESERVE total in
+            // flight) so newly queued chats reach a recovered host immediately
+            // even when the 64-slot page is filled by stalled earlier receipts in
+            // slow backoff, without resetting their retry deadline or amplifying
+            // repeated bursts for one chat.
             this.deliver(
               host,
               { s: chatId, k: NUDGE_KIND },
@@ -453,15 +540,34 @@ export class DeviceRoom implements DurableObject {
 
   private selectAlarmRetryRows(rows: readonly PendingNudge[]): PendingNudge[] {
     if (rows.length <= NUDGE_PAGE) {
-      this.retryTailOffset = 0;
+      if (this.getRetryTailCursor() !== null) {
+        this.setRetryTailCursor(null);
+      }
       return [...rows];
     }
     const headLimit = NUDGE_PAGE - FRESH_NUDGE_RESERVE;
     const head = rows.slice(0, headLimit);
     const seen = new Set(head.map((r) => r.chat_id));
-    const sqlHeadCount = head.filter((r) => r.chat_id !== "*").length;
+    let headEnd: RetryTailCursor | null = null;
+    for (let i = head.length - 1; i >= 0; i--) {
+      const row = head[i]!;
+      if (row.chat_id !== "*" && typeof row.queued_at === "number") {
+        headEnd = { queuedAt: row.queued_at, chatId: row.chat_id };
+        break;
+      }
+    }
+    if (!headEnd) {
+      return rows.slice(0, NUDGE_PAGE);
+    }
+    const saved = this.getRetryTailCursor();
+    const startAfter = saved && compareTailCursor(saved, headEnd) > 0 ? saved : headEnd;
     const tail: PendingNudge[] = [];
-    const page = pendingTailNudges(this.ctx.storage.sql, sqlHeadCount + this.retryTailOffset, FRESH_NUDGE_RESERVE);
+    const page = pendingTailNudgesAfter(
+      this.ctx.storage.sql,
+      startAfter.queuedAt,
+      startAfter.chatId,
+      FRESH_NUDGE_RESERVE
+    );
     for (const row of page) {
       if (!seen.has(row.chat_id)) {
         seen.add(row.chat_id);
@@ -469,10 +575,10 @@ export class DeviceRoom implements DurableObject {
       }
     }
     if (page.length < FRESH_NUDGE_RESERVE) {
-      this.retryTailOffset = 0;
+      this.setRetryTailCursor(null);
       const remaining = FRESH_NUDGE_RESERVE - tail.length;
       if (remaining > 0) {
-        for (const row of pendingTailNudges(this.ctx.storage.sql, sqlHeadCount, remaining)) {
+        for (const row of pendingTailNudgesAfter(this.ctx.storage.sql, headEnd.queuedAt, headEnd.chatId, remaining)) {
           if (!seen.has(row.chat_id)) {
             seen.add(row.chat_id);
             tail.push(row);
@@ -480,7 +586,8 @@ export class DeviceRoom implements DurableObject {
         }
       }
     } else {
-      this.retryTailOffset += FRESH_NUDGE_RESERVE;
+      const last = page[page.length - 1]!;
+      this.setRetryTailCursor({ queuedAt: last.queued_at, chatId: last.chat_id });
     }
     return [...head, ...tail];
   }
@@ -497,15 +604,17 @@ export class DeviceRoom implements DurableObject {
     const inflight = this.nudgeInflight.get(key) ?? new Map<string, string>();
     const pending = pendingNudges(this.ctx.storage.sql);
     const rows = isAlarmRetry && state.nudgeAck ? this.selectAlarmRetryRows(pending) : pending;
+    if (!isAlarmRetry && pending.length <= NUDGE_PAGE && this.retryTailCursor) {
+      this.setRetryTailCursor(null);
+    }
     let sawPending = pending.length > 0;
     let sent = 0;
     let moreLegacyPending = false;
     for (const row of rows) {
       sawPending = true;
-      const prevToken = inflight.get(row.chat_id);
-      if (state.nudgeAck && prevToken === row.token) continue;
+      if (state.nudgeAck && inflight.has(row.chat_id)) continue;
       if (row.chat_id === "*" && !state.nudgeAck) continue;
-      if (state.nudgeAck ? prevToken === undefined && inflight.size >= NUDGE_PAGE : sent >= NUDGE_PAGE) {
+      if (state.nudgeAck ? inflight.size >= NUDGE_PAGE : sent >= NUDGE_PAGE) {
         if (!state.nudgeAck) moreLegacyPending = true;
         break;
       }
@@ -610,17 +719,65 @@ export class DeviceRoom implements DurableObject {
         const ack = JSON.parse(new TextDecoder().decode(frame.payload)) as { chatId?: string; token?: string };
         if (typeof ack.chatId === "string" && typeof ack.token === "string") {
           const retired = acknowledgeNudge(this.ctx.storage.sql, ack.chatId, ack.token);
-          const inflight = this.nudgeInflight.get(socketKey(state));
-          let freedInflight = false;
-          if (inflight?.get(ack.chatId) === ack.token) {
-            inflight.delete(ack.chatId);
-            freedInflight = true;
-          }
-          if (retired) {
+          if (currentHost) {
+            const key = socketKey(state);
+            const inflight = this.nudgeInflight.get(key);
+            let freedInflight = false;
+            if (inflight?.get(ack.chatId) === ack.token) {
+              inflight.delete(ack.chatId);
+              freedInflight = true;
+            }
+            if (retired || freedInflight) {
+              this.resetNudgeRetries();
+              void this.replayNudges(ws, state, "always-clear");
+              if (freedInflight && !retired) {
+                // The ACKed frame was superseded by a newer durable wake for the
+                // same chat. If the 64-slot page is filled by stalled older wakes,
+                // deliver the newer wake via the freed reserve slot immediately
+                // while still keeping at most 1 unacknowledged frame per chat.
+                const latest = pendingNudgeForChat(this.ctx.storage.sql, ack.chatId);
+                const activeInflight = this.nudgeInflight.get(key) ?? new Map<string, string>();
+                if (
+                  latest &&
+                  !activeInflight.has(latest.chat_id) &&
+                  activeInflight.size < NUDGE_PAGE + FRESH_NUDGE_RESERVE
+                ) {
+                  this.deliver(
+                    ws,
+                    { s: latest.chat_id, k: NUDGE_KIND },
+                    new TextEncoder().encode(JSON.stringify({ chatId: latest.chat_id, token: latest.token }))
+                  );
+                  activeInflight.set(latest.chat_id, latest.token);
+                  this.nudgeInflight.set(key, activeInflight);
+                  void this.ensureNudgeAlarm(true);
+                }
+              }
+            }
+          } else if (retired) {
+            // A superseded host's late ACK retired a durable wake: reconcile the
+            // active replacement host's in-flight window and alarm state so the
+            // retired receipt does not occupy a slot or keep a stale alarm armed.
             this.resetNudgeRetries();
-          }
-          if (currentHost && (retired || freedInflight)) {
-            void this.replayNudges(ws, state, "always-clear");
+            const activeHost = this.liveHost();
+            if (activeHost) {
+              const activeState = activeHost.deserializeAttachment() as SocketState;
+              const activeInflight = this.nudgeInflight.get(socketKey(activeState));
+              if (activeInflight?.get(ack.chatId) === ack.token) {
+                activeInflight.delete(ack.chatId);
+              }
+              void this.replayNudges(activeHost, activeState, "always-clear");
+            } else {
+              const openHost = this.openCurrentHost();
+              const hasDeliverable = openHost
+                ? (() => {
+                    const openState = openHost.deserializeAttachment() as SocketState;
+                    return pendingNudges(this.ctx.storage.sql).some((row) => openState.nudgeAck || row.chat_id !== "*");
+                  })()
+                : false;
+              if (!hasDeliverable) {
+                void this.clearNudgeAlarm();
+              }
+            }
           }
         }
       } catch { }

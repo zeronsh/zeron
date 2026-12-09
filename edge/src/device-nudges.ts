@@ -1,6 +1,6 @@
 export const NUDGE_PAGE = 64;
 export const NUDGE_CAP = 4096;
-export type PendingNudge = { chat_id: string; token: string };
+export type PendingNudge = { chat_id: string; token: string; queued_at?: number };
 
 export function ensureNudges(sql: SqlStorage): void {
   sql.exec(
@@ -35,15 +35,36 @@ export function enqueueNudge(sql: SqlStorage, chatId: string, token = crypto.ran
 
 export function pendingNudges(sql: SqlStorage): PendingNudge[] {
   const reconcile = [...sql.exec("SELECT '*' AS chat_id,token FROM nudge_reconcile")];
-  const rows = [...sql.exec("SELECT chat_id,token FROM pending_nudges ORDER BY queued_at,chat_id LIMIT ?", NUDGE_PAGE * 2)];
+  const rows = [
+    ...sql.exec("SELECT chat_id,token,queued_at FROM pending_nudges ORDER BY queued_at,chat_id LIMIT ?", NUDGE_PAGE * 2)
+  ];
   return [...reconcile, ...rows] as PendingNudge[];
 }
 
-export function pendingTailNudges(sql: SqlStorage, offset: number, limit: number): PendingNudge[] {
+export function pendingNudgeForChat(sql: SqlStorage, chatId: string): PendingNudge | undefined {
+  const rows =
+    chatId === "*"
+      ? [...sql.exec("SELECT '*' AS chat_id,token FROM nudge_reconcile")]
+      : [...sql.exec("SELECT chat_id,token,queued_at FROM pending_nudges WHERE chat_id=?", chatId)];
+  return rows[0] as PendingNudge | undefined;
+}
+
+export function pendingTailNudgesAfter(
+  sql: SqlStorage,
+  queuedAt: number,
+  chatId: string,
+  limit: number
+): Array<{ chat_id: string; token: string; queued_at: number }> {
   if (limit <= 0) return [];
   return [
-    ...sql.exec("SELECT chat_id,token FROM pending_nudges ORDER BY queued_at,chat_id LIMIT ? OFFSET ?", limit, offset)
-  ] as PendingNudge[];
+    ...sql.exec(
+      "SELECT chat_id,token,queued_at FROM pending_nudges WHERE queued_at > ? OR (queued_at = ? AND chat_id > ?) ORDER BY queued_at,chat_id LIMIT ?",
+      queuedAt,
+      queuedAt,
+      chatId,
+      limit
+    )
+  ] as Array<{ chat_id: string; token: string; queued_at: number }>;
 }
 
 export function acknowledgeNudge(sql: SqlStorage, chatId: string, token: string): boolean {

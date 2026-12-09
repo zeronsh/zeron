@@ -2,6 +2,7 @@ import { SELF, env, runInDurableObject, runDurableObjectAlarm } from "cloudflare
 import { expect, it } from "vitest";
 import { ensureNudges, enqueueNudge, pendingNudges, acknowledgeNudge, NUDGE_CAP, NUDGE_PAGE } from "../../src/device-nudges";
 import {
+  DeviceRoom,
   decodeDeviceFrame,
   encodeDeviceFrame,
   FRESH_NUDGE_RESERVE,
@@ -46,10 +47,19 @@ it("replays unacknowledged frames and retires only the matching token", async ()
   await runDurableObjectAlarm(room);
   await expect.poll(() => messages.length).toBe(2);
   expect(messages[1]).toEqual(first);
-  await post();
+  // A newer wake for the same chat is stored durably without sending a second
+  // concurrent frame until the earlier in-flight frame is acknowledged.
+  const secondPost = await post();
+  expect(await secondPost.json()).toEqual({ delivered: false, queued: true });
+  const storedNewerToken = await runInDurableObject(room, (_i, state) => pendingNudges(state.storage.sql)[0]!.token);
+  expect(storedNewerToken).not.toBe(first.token);
+  expect(messages.length).toBe(2);
+  // ACKing the stale first token must not retire the newer durable row, and must
+  // free the chat's in-flight slot so the newer token is delivered immediately.
+  ws.send(encodeDeviceFrame({s:"chat", k:"nudgeAck"}, new TextEncoder().encode(JSON.stringify(first))));
   await expect.poll(() => messages.length).toBe(3);
   const newer = messages[2];
-  ws.send(encodeDeviceFrame({s:"chat", k:"nudgeAck"}, new TextEncoder().encode(JSON.stringify(first))));
+  expect(newer.token).toBe(storedNewerToken);
   await runInDurableObject(room, (_i, state) => { expect(pendingNudges(state.storage.sql)[0].token).toBe(newer.token); });
   ws.send(encodeDeviceFrame({s:"chat", k:"nudgeAck"}, new TextEncoder().encode(JSON.stringify(newer))));
   await expect.poll(() => runInDurableObject(room, (_i, state) => pendingNudges(state.storage.sql).length)).toBe(0);
@@ -1241,7 +1251,8 @@ it("backs off recovery alarms for stale open legacy hosts and keeps superseded t
     }
   }
 
-  // 2. Repeated updates to one chat reuse its single inflight slot and never starve other chats.
+  // 2. Repeated updates to one chat keep strictly 1 unacknowledged frame in flight
+  //    until ACK, coalesce intermediate bursts, and never starve other chats.
   {
     const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
     const headers = { "x-zeron-auth-user": "owner" };
@@ -1258,13 +1269,14 @@ it("backs off recovery alarms for stale open legacy hosts and keeps superseded t
       receipts.push(JSON.parse(new TextDecoder().decode(frame.payload)));
     });
     try {
-      for (let i = 0; i < NUDGE_PAGE + FRESH_NUDGE_RESERVE + 5; i++) {
+      const burstCount = NUDGE_PAGE + FRESH_NUDGE_RESERVE + 5;
+      for (let i = 0; i < burstCount; i++) {
         const r = await room.fetch("https://test/nudge", {
           method: "POST",
           headers,
           body: JSON.stringify({ chatId: "noisy-chat" })
         });
-        expect(await r.json()).toEqual({ delivered: true, queued: true });
+        expect(await r.json()).toEqual({ delivered: i === 0, queued: true });
       }
       const other = await room.fetch("https://test/nudge", {
         method: "POST",
@@ -1273,8 +1285,311 @@ it("backs off recovery alarms for stale open legacy hosts and keeps superseded t
       });
       expect(await other.json()).toEqual({ delivered: true, queued: true });
       await expect.poll(() => receipts.some((r) => r.chatId === "other-chat")).toBe(true);
+      // Only the first frame for noisy-chat was sent; all intermediate updates coalesced.
+      const noisyBeforeAck = receipts.filter((r) => r.chatId === "noisy-chat");
+      expect(noisyBeforeAck.length).toBe(1);
+
+      // ACKing the first frame delivers the latest coalesced token (not every burst frame).
+      const firstNoisy = noisyBeforeAck[0]!;
+      const latestStored = await runInDurableObject(
+        room,
+        (_i, state) => pendingNudges(state.storage.sql).find((r) => r.chat_id === "noisy-chat")!.token
+      );
+      expect(latestStored).not.toBe(firstNoisy.token);
+      ws.send(
+        encodeDeviceFrame(
+          { s: firstNoisy.chatId, k: "nudgeAck" },
+          new TextEncoder().encode(JSON.stringify(firstNoisy))
+        )
+      );
+      await expect.poll(() => receipts.filter((r) => r.chatId === "noisy-chat").length).toBe(2);
+      const coalesced = receipts.filter((r) => r.chatId === "noisy-chat")[1]!;
+      expect(coalesced.token).toBe(latestStored);
+      ws.send(
+        encodeDeviceFrame(
+          { s: coalesced.chatId, k: "nudgeAck" },
+          new TextEncoder().encode(JSON.stringify(coalesced))
+        )
+      );
+      await expect
+        .poll(() =>
+          runInDurableObject(room, (_i, state) =>
+            pendingNudges(state.storage.sql).some((r) => r.chat_id === "noisy-chat")
+          )
+        )
+        .toBe(false);
     } finally {
       ws.close();
+    }
+  }
+});
+
+it("persists retry-window progress across hibernation and does not rewind it on unrelated ACKs", async () => {
+  const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+  const headers = { "x-zeron-auth-user": "owner" };
+  const res = await room.fetch("https://test/ws?role=host&nudgeAck=1", {
+    headers: { ...headers, upgrade: "websocket" }
+  });
+  expect(res.status).toBe(101);
+  const ws = res.webSocket!;
+  ws.accept();
+  ws.binaryType = "arraybuffer";
+  const receipts: Array<{ chatId: string; token: string }> = [];
+  ws.addEventListener("message", (e) => {
+    const frame = decodeDeviceFrame(new Uint8Array(e.data as ArrayBuffer));
+    receipts.push(JSON.parse(new TextDecoder().decode(frame.payload)));
+  });
+
+  try {
+    // Queue 64 stalled wakes plus a 65th queued wake behind them with a strictly newer timestamp.
+    await runInDurableObject(room, async (_i, state) => {
+      const base = Date.now() - 10_000;
+      for (let i = 0; i < NUDGE_PAGE; i++) {
+        state.storage.sql.exec(
+          "INSERT INTO pending_nudges(chat_id,queued_at,token) VALUES (?,?,?)",
+          `stalled-${String(i).padStart(2, "0")}`,
+          base + i,
+          crypto.randomUUID()
+        );
+      }
+      state.storage.sql.exec(
+        "INSERT INTO pending_nudges(chat_id,queued_at,token) VALUES (?,?,?)",
+        "queued-behind-page",
+        base + NUDGE_PAGE + 100,
+        crypto.randomUUID()
+      );
+      await state.storage.setAlarm(Date.now() + 5000);
+    });
+
+    // Alarm 1 retries stalled-00..63 and persists the tail cursor after stalled-63.
+    expect(await runDurableObjectAlarm(room)).toBe(true);
+    await expect.poll(() => receipts.length).toBe(NUDGE_PAGE);
+    expect(receipts.some((r) => r.chatId === "queued-behind-page")).toBe(false);
+
+    // Interleave an unrelated fresh-reserve wake + ACK on the warm room:
+    // this resets backoff delay but MUST NOT rewind the persisted retry tail cursor.
+    const freshRes = await room.fetch("https://test/nudge", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ chatId: "unrelated-fresh" })
+    });
+    expect(await freshRes.json()).toEqual({ delivered: true, queued: true });
+    await expect.poll(() => receipts.some((r) => r.chatId === "unrelated-fresh")).toBe(true);
+    const freshReceipt = receipts.find((r) => r.chatId === "unrelated-fresh")!;
+    ws.send(
+      encodeDeviceFrame(
+        { s: freshReceipt.chatId, k: "nudgeAck" },
+        new TextEncoder().encode(JSON.stringify(freshReceipt))
+      )
+    );
+    await expect
+      .poll(() =>
+        runInDurableObject(room, (_i, state) =>
+          pendingNudges(state.storage.sql).some((r) => r.chat_id === "unrelated-fresh")
+        )
+      )
+      .toBe(false);
+
+    // Recreate a brand-new cold DeviceRoom instance sharing the same storage and open host socket
+    // (simulating DO hibernation between alarms), then run alarm() on the cold instance.
+    await runInDurableObject(room, async (_i, state) => {
+      const coldRoom = new DeviceRoom(state, env);
+      await coldRoom.alarm();
+    });
+    await expect.poll(() => receipts.some((r) => r.chatId === "queued-behind-page")).toBe(true);
+  } finally {
+    ws.close();
+  }
+});
+
+it("preserves an earlier persisted alarm deadline when a cold room receives a new nudge", async () => {
+  const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+  const headers = { "x-zeron-auth-user": "owner" };
+  const res = await room.fetch("https://test/ws?role=host&nudgeAck=1", {
+    headers: { ...headers, upgrade: "websocket" }
+  });
+  expect(res.status).toBe(101);
+  const ws = res.webSocket!;
+  ws.accept();
+
+  try {
+    const earlierAlarm = Date.now() + 25_000;
+    await runInDurableObject(room, async (_i, state) => {
+      // Seed high retry count (would compute a 15-minute backoff deadline) alongside an
+      // already-persisted earlier alarm deadline, then recreate a cold DeviceRoom instance.
+      state.storage.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('nudge_retries', '12')");
+      enqueueNudge(state.storage.sql, "existing-stalled");
+      await state.storage.setAlarm(earlierAlarm);
+
+      const coldRoom = new DeviceRoom(state, env);
+      const postRes = await coldRoom.fetch(
+        new Request("https://test/nudge", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ chatId: "arrived-on-cold-room" })
+        })
+      );
+      expect(await postRes.json()).toEqual({ delivered: true, queued: true });
+      const chain = (coldRoom as unknown as { alarmChain?: Promise<void> }).alarmChain;
+      if (chain) await chain;
+
+      // The cold room reconciled against storage.getAlarm() and kept the earlier deadline.
+      expect(await state.storage.getAlarm()).toBe(earlierAlarm);
+      expect((coldRoom as unknown as { alarmAt?: number | null }).alarmAt).toBe(earlierAlarm);
+    });
+  } finally {
+    ws.close();
+  }
+});
+
+it("reconciles the active host nudge window and alarm when a superseded host retires a receipt", async () => {
+  // 1. Backlog case: superseded host A retires w0 after replacement host B replayed w0..w63 -> B immediately sends w64.
+  {
+    const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+    const headers = { "x-zeron-auth-user": "owner" };
+    const resA = await room.fetch("https://test/ws?role=host&nudgeAck=1", {
+      headers: { ...headers, upgrade: "websocket" }
+    });
+    expect(resA.status).toBe(101);
+    const wsA = resA.webSocket!;
+    wsA.accept();
+    wsA.binaryType = "arraybuffer";
+    const receiptsA: Array<{ chatId: string; token: string }> = [];
+    wsA.addEventListener("message", (e) => {
+      const frame = decodeDeviceFrame(new Uint8Array(e.data as ArrayBuffer));
+      receiptsA.push(JSON.parse(new TextDecoder().decode(frame.payload)));
+    });
+
+    await runInDurableObject(room, async (_i, state) => {
+      const base = Date.now() - 10_000;
+      for (let i = 0; i < NUDGE_PAGE + 1; i++) {
+        state.storage.sql.exec(
+          "INSERT INTO pending_nudges(chat_id,queued_at,token) VALUES (?,?,?)",
+          `handoff-${String(i).padStart(2, "0")}`,
+          base + i,
+          crypto.randomUUID()
+        );
+      }
+      await state.storage.setAlarm(Date.now() + 5000);
+    });
+    expect(await runDurableObjectAlarm(room)).toBe(true);
+    await expect.poll(() => receiptsA.length).toBe(NUDGE_PAGE);
+
+    // Host B supersedes Host A and receives its own 64-slot replay window (handoff-00..63).
+    const resB = await room.fetch("https://test/ws?role=host&nudgeAck=1", {
+      headers: { ...headers, upgrade: "websocket" }
+    });
+    expect(resB.status).toBe(101);
+    const wsB = resB.webSocket!;
+    wsB.accept();
+    wsB.binaryType = "arraybuffer";
+    const receiptsB: Array<{ chatId: string; token: string }> = [];
+    wsB.addEventListener("message", (e) => {
+      const frame = decodeDeviceFrame(new Uint8Array(e.data as ArrayBuffer));
+      receiptsB.push(JSON.parse(new TextDecoder().decode(frame.payload)));
+    });
+
+    try {
+      await expect.poll(() => receiptsB.length).toBe(NUDGE_PAGE);
+      const firstOnB = receiptsB[0]!;
+      expect(receiptsB.some((r) => r.chatId === "handoff-64")).toBe(false);
+
+      // Process a late ACK from superseded Host A for the receipt currently occupying a slot on B.
+      await runInDurableObject(room, async (instance, state) => {
+        const fakeSupersededA = {
+          deserializeAttachment: () => ({
+            userId: "owner",
+            role: "host",
+            connId: "superseded-a",
+            socketId: "superseded-a-sock",
+            joinedAt: Date.now() - 1000,
+            nudgeAck: true
+          }),
+          close: () => {}
+        } as unknown as WebSocket;
+        const ackFrame = encodeDeviceFrame(
+          { s: firstOnB.chatId, k: "nudgeAck" },
+          new TextEncoder().encode(JSON.stringify(firstOnB))
+        );
+        instance.webSocketMessage(
+          fakeSupersededA,
+          ackFrame.buffer.slice(ackFrame.byteOffset, ackFrame.byteOffset + ackFrame.byteLength)
+        );
+        const chain = (instance as unknown as { alarmChain?: Promise<void> }).alarmChain;
+        if (chain) await chain;
+        expect(pendingNudges(state.storage.sql).some((r) => r.chat_id === firstOnB.chatId)).toBe(false);
+      });
+
+      // Freed slot on B immediately replays the 65th wake (handoff-64).
+      await expect.poll(() => receiptsB.some((r) => r.chatId === "handoff-64")).toBe(true);
+    } finally {
+      wsA.close();
+      wsB.close();
+    }
+  }
+
+  // 2. Last-wake case: superseded Host A retires the only remaining wake -> replacement Host B's alarm clears.
+  {
+    const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+    const headers = { "x-zeron-auth-user": "owner" };
+    const resA = await room.fetch("https://test/ws?role=host&nudgeAck=1", {
+      headers: { ...headers, upgrade: "websocket" }
+    });
+    expect(resA.status).toBe(101);
+    const wsA = resA.webSocket!;
+    wsA.accept();
+
+    const post = await room.fetch("https://test/nudge", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ chatId: "only-wake" })
+    });
+    expect(await post.json()).toEqual({ delivered: true, queued: true });
+
+    const resB = await room.fetch("https://test/ws?role=host&nudgeAck=1", {
+      headers: { ...headers, upgrade: "websocket" }
+    });
+    expect(resB.status).toBe(101);
+    const wsB = resB.webSocket!;
+    wsB.accept();
+    wsB.binaryType = "arraybuffer";
+    const receiptsB: Array<{ chatId: string; token: string }> = [];
+    wsB.addEventListener("message", (e) => {
+      const frame = decodeDeviceFrame(new Uint8Array(e.data as ArrayBuffer));
+      receiptsB.push(JSON.parse(new TextDecoder().decode(frame.payload)));
+    });
+
+    try {
+      await expect.poll(() => receiptsB.length).toBe(1);
+      const receipt = receiptsB[0]!;
+      await runInDurableObject(room, async (instance, state) => {
+        const fakeSupersededA = {
+          deserializeAttachment: () => ({
+            userId: "owner",
+            role: "host",
+            connId: "superseded-a2",
+            socketId: "superseded-a2-sock",
+            joinedAt: Date.now() - 1000,
+            nudgeAck: true
+          }),
+          close: () => {}
+        } as unknown as WebSocket;
+        const ackFrame = encodeDeviceFrame(
+          { s: receipt.chatId, k: "nudgeAck" },
+          new TextEncoder().encode(JSON.stringify(receipt))
+        );
+        instance.webSocketMessage(
+          fakeSupersededA,
+          ackFrame.buffer.slice(ackFrame.byteOffset, ackFrame.byteOffset + ackFrame.byteLength)
+        );
+        const chain = (instance as unknown as { alarmChain?: Promise<void> }).alarmChain;
+        if (chain) await chain;
+        expect(pendingNudges(state.storage.sql).length).toBe(0);
+        expect(await state.storage.getAlarm()).toBeNull();
+      });
+    } finally {
+      wsA.close();
+      wsB.close();
     }
   }
 });

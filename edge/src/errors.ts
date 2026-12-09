@@ -685,6 +685,7 @@ export const handleErrorIngest = async (
 
 const CF_DO_BACKFILL_NAME = "cf_do_internal_warnings_v1";
 const CF_DO_BACKFILL_SCAN_LIMIT = 500;
+export const CF_DO_BACKFILL_DRAIN_MS = 3_600_000;
 const CF_DO_FP_PREFIX = "worker_error|edge|";
 const CF_DO_FP_SUFFIX = "|Error: internal error; reference = <ref>";
 
@@ -753,12 +754,12 @@ export const isPureDurableObjectOpaqueIssue = (row: {
 export const RECLASSIFY_CF_DO_INTERNAL_SQL = `CREATE TABLE IF NOT EXISTS error_backfills (
   name TEXT PRIMARY KEY,
   cursor_id TEXT NOT NULL DEFAULT '',
-  ready_after INTEGER NOT NULL DEFAULT 0,
+  ready_after INTEGER,
   done_at INTEGER
 );
 
 INSERT INTO error_backfills (name, cursor_id, ready_after, done_at)
-VALUES ('cf_do_internal_warnings_v1', '', (CAST(strftime('%s', 'now') AS INTEGER) + 3600) * 1000, NULL)
+VALUES ('cf_do_internal_warnings_v1', '', NULL, NULL)
 ON CONFLICT(name) DO NOTHING;
 
 UPDATE error_issues
@@ -820,8 +821,20 @@ const runPostCutoverDoBackfill = async (db: D1Database, nowMs: number): Promise<
   const state = await db
     .prepare("SELECT cursor_id, ready_after, done_at FROM error_backfills WHERE name = ?")
     .bind(CF_DO_BACKFILL_NAME)
-    .first<{ cursor_id: string; ready_after: number; done_at: number | null }>();
-  if (!state || state.done_at !== null || nowMs < state.ready_after) return;
+    .first<{ cursor_id: string; ready_after: number | null; done_at: number | null }>();
+  if (!state || state.done_at !== null) return;
+  if (state.ready_after === null) {
+    // Migration 0011 seeds `ready_after = NULL` before `wrangler deploy`. Start
+    // the drain grace period only once the new Worker has actually cut over and
+    // is running scheduled triggers, so a failed or delayed deploy never
+    // consumes the grace window or lets the scan finish before old Workers drain.
+    await db
+      .prepare("UPDATE error_backfills SET ready_after = ? WHERE name = ? AND ready_after IS NULL")
+      .bind(nowMs + CF_DO_BACKFILL_DRAIN_MS, CF_DO_BACKFILL_NAME)
+      .run();
+    return;
+  }
+  if (nowMs < state.ready_after) return;
 
   const pageRes = await db
     .prepare(

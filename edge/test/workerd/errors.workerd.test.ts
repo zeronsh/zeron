@@ -6,6 +6,7 @@ import { handleAdminDashboard } from "../../src/admin-ui";
 import { lockOrgs } from "../../src/auth-routes";
 import {
   captureWorkerError,
+  CF_DO_BACKFILL_DRAIN_MS,
   CloudflareInternalDurableObjectError,
   purgeUserErrors,
   runErrorRetentionCron,
@@ -2450,17 +2451,42 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     await Promise.all(pending);
     expect(res.status).toBe(503);
 
-    // 3. Running retention BEFORE the post-deploy drain window (`ready_after`) MUST NOT prematurely mark
-    //    the one-pass backfill done while older Worker instances could still be finishing requests:
-    await runErrorRetentionCron(env, Date.now(), true);
-    const earlyState = await env.ERRORS_DB.prepare(
+    // 3. Migration 0011 leaves ready_after = NULL so a failed or delayed deploy never consumes
+    //    the grace window before cutover. Even if deploy is delayed by 12 hours, the FIRST
+    //    retention cron on the newly deployed Worker only arms ready_after = cutoverNow + 1 hour
+    //    and does NOT scan or mark done_at while in-flight old-Worker requests could still drain.
+    const initialState = await env.ERRORS_DB.prepare(
+      "SELECT ready_after, done_at FROM error_backfills WHERE name = 'cf_do_internal_warnings_v1'"
+    ).first<{ ready_after: number | null; done_at: number | null }>();
+    expect(initialState).toEqual({ ready_after: null, done_at: null });
+
+    const delayedCutoverNow = Date.now() + 12 * 3_600_000;
+    await runErrorRetentionCron(env, delayedCutoverNow, true);
+    const armedState = await env.ERRORS_DB.prepare(
+      "SELECT ready_after, done_at FROM error_backfills WHERE name = 'cf_do_internal_warnings_v1'"
+    ).first<{ ready_after: number | null; done_at: number | null }>();
+    expect(armedState).toEqual({
+      ready_after: delayedCutoverNow + CF_DO_BACKFILL_DRAIN_MS,
+      done_at: null
+    });
+
+    // Simulate a late in-flight old-Worker telemetry write arriving shortly after cutover,
+    // plus another retention tick still inside the post-cutover drain window:
+    await captureWorkerError(env, new Error("internal error; reference = late5678901234abcdef5678"), {
+      handler: "fetch",
+      method: "GET",
+      path: "/device/99999999-8888-4777-8666-555555555555/ws"
+    });
+    await runErrorRetentionCron(env, delayedCutoverNow + CF_DO_BACKFILL_DRAIN_MS / 2, true);
+    const midWindowState = await env.ERRORS_DB.prepare(
       "SELECT done_at FROM error_backfills WHERE name = 'cf_do_internal_warnings_v1'"
     ).first<{ done_at: number | null }>();
-    expect(earlyState?.done_at).toBeNull();
+    expect(midWindowState?.done_at).toBeNull();
 
-    // Once past `ready_after` (old Workers drained), the bounded PK-cursored pass repairs the rollout-race
-    // issue (GET /device/:id/ws) and leaves mixed-binding, Vault, and non-DO issues untouched:
-    const postDrainNow = Date.now() + 2 * 3_600_000;
+    // Once past ready_after (old Workers drained after actual cutover), the bounded PK-cursored
+    // pass repairs the rollout-race and late-drain pure-DO issues (GET /device/:id/ws) and leaves
+    // mixed-binding, Vault, and non-DO issues untouched:
+    const postDrainNow = delayedCutoverNow + CF_DO_BACKFILL_DRAIN_MS + 1000;
     await runErrorRetentionCron(env, postDrainNow, true);
 
     const issuesRes = await env.ERRORS_DB.prepare(
@@ -2483,7 +2509,7 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(byFp.get("worker_error|edge|GET /device/:id/ws|Error: internal error; reference = <ref>")).toEqual({
       fingerprint: "worker_error|edge|GET /device/:id/ws|Error: internal error; reference = <ref>",
       severity: "warning",
-      event_count: 2
+      event_count: 3
     });
     expect(byFp.get("worker_error|edge|GET /admin/badges|Error: internal error; reference = <ref>")).toEqual({
       fingerprint: "worker_error|edge|GET /admin/badges|Error: internal error; reference = <ref>",
