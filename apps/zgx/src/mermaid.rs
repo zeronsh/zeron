@@ -23,17 +23,26 @@ const KEEP_FAILURES: usize = 256;
 static RENDER_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn install(host: &ScriptHost) {
-    host.async_action("mermaid.render", |arg| async move {
-        let request = Request::from_value(&arg)?;
-        let dir = crate::engine::data_dir().map(|d| d.join("mermaid")).unwrap_or_else(cache_dir);
-        let drawn = off_thread(move || draw_cached(&request, &dir)).await.ok_or("Diagram could not be rendered")??;
-        Ok(Value::record([
-            ("svg", Value::from(drawn.svg.as_str())),
-            ("plate_svg", Value::from(drawn.plate_svg.as_str())),
-            ("plate", Value::from(drawn.plate.to_string_lossy().as_ref())),
-            ("w", Value::from(drawn.w as f64)),
-            ("h", Value::from(drawn.h as f64)),
-        ]))
+    install_in(host, crate::engine::data_dir().map(|d| d.join("mermaid")).unwrap_or_else(cache_dir));
+}
+
+pub(super) fn install_in(host: &ScriptHost, dir: PathBuf) {
+    // Only the app's lightbox can use a cached file. Plugins get its vectors.
+    host.shared("mermaid.cache_dir", dir.join("").to_string_lossy().as_ref());
+    host.async_action("mermaid.render", move |arg| {
+        let dir = dir.clone();
+        async move {
+            let request = Request::from_value(&arg)?;
+            let drawn = off_thread(move || draw_cached(&request, &dir)).await.ok_or("Diagram could not be rendered")??;
+            let file = drawn.plate.file_name().and_then(|name| name.to_str()).ok_or("Missing diagram file name")?;
+            Ok(Value::record([
+                ("svg", Value::from(drawn.svg.as_str())),
+                ("plate_svg", Value::from(drawn.plate_svg.as_str())),
+                ("plate", Value::from(file)),
+                ("w", Value::from(drawn.w as f64)),
+                ("h", Value::from(drawn.h as f64)),
+            ]))
+        }
     });
 }
 

@@ -30,9 +30,10 @@ pub const SHARED_WRITE: &[(&str, &str)] = &[("sidebar.filter", "zeron.sidebar.fi
 
 const SIDEBAR: &[&str] = &["#sidebar", "#shell-sidebar", ".session-row", "hook:sidebar.sessions"];
 
-pub const ACTIONS: &[(&str, &str)] = &[
-    ("zeron.open", "zeron.navigate"),
-    ("zeron.compose.insert", "zeron.compose"),
+pub const ACTIONS: &[(&str, Option<&str>)] = &[
+    ("mermaid.render", None),
+    ("zeron.open", Some("zeron.navigate")),
+    ("zeron.compose.insert", Some("zeron.compose")),
 ];
 
 pub const NEVER_REPLACED: &[&str] = &["@app/screens/plugins", "@app/screens/shell/settings"];
