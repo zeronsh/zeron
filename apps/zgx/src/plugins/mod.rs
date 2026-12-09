@@ -27,6 +27,7 @@ pub mod host_bar;
 pub mod locales;
 pub mod network;
 pub mod plugin_menus;
+pub mod switch;
 
 use std::{
     cell::{Cell, RefCell},
@@ -88,6 +89,11 @@ impl Item {
     pub fn hash(&self) -> &str {
         self.str("hash")
     }
+    /// One of Zeron's own whose switch is the account's (`"scope":
+    /// "account"`): one switch for every device, set on this engine alone.
+    pub fn account_switch(&self) -> bool {
+        self.str("scope") == "account"
+    }
     pub fn builtin(&self) -> bool {
         self.json["builtin"].as_bool().unwrap_or(false)
     }
@@ -111,26 +117,81 @@ impl Item {
         self.status() == "on" && self.permissions().iter().any(|p| p == permission)
     }
     pub fn plugin(&self) -> Option<Plugin> {
+        self.plugin_with(&builtin_dir())
+    }
+
+    /// `plugin`, Zeron's own plugins shipped in `builtin` (the app's
+    /// plugins-builtin folder): a bundled built-in (`bundled`) loads from
+    /// its folder there and may replace the app modules it names; any
+    /// other loads from its snapshot with what its permissions give.
+    pub(crate) fn plugin_with(&self, builtin: &Path) -> Option<Plugin> {
         if self.status() != "on" || RESERVED.contains(&self.id()) {
             return None;
         }
-        let snapshot = PathBuf::from(self.json["snapshot"].as_str()?);
         let entry = self.json["entry"].as_str().filter(|e| !e.is_empty()).unwrap_or("init.luau");
         if entry.contains("..") || entry.starts_with('/') {
             return None;
         }
         let ui = &self.json["ui"];
+        let mut grants = grants::capabilities(
+            self.id(),
+            &self.permissions(),
+            &self.list(&ui["change"]),
+            &self.list(&ui["replace"]),
+        );
+        let dir = match self.bundled(builtin) {
+            Some(bundled) => {
+                grants.extend(grants::bundled(&bundled.modules));
+                bundled.dir
+            }
+            None => PathBuf::from(self.json["snapshot"].as_str()?),
+        };
         Some(Plugin {
             name: self.id().into(),
-            entry: snapshot.join(entry),
-            grants: grants::capabilities(
-                self.id(),
-                &self.permissions(),
-                &self.list(&ui["change"]),
-                &self.list(&ui["replace"]),
-            ),
+            entry: dir.join(entry),
+            grants,
         })
     }
+
+    /// One of Zeron's own, shipped inside this app: the engine lists it as
+    /// a built-in by Zeron, from the folder `builtin/<id>` as this window
+    /// finds it on its own disk, whose manifest there names the same id.
+    /// None for any other: a plugin you installed is never this, whatever
+    /// its id or name (its folder is yours, and the engine lists one with a
+    /// built-in's id as broken), nor is a list that says "built-in" of a
+    /// folder elsewhere. What it's trusted with is read from the app's own
+    /// folder, not the list: the app modules its manifest names
+    /// (`app_modules`), which it may replace as the app's own code
+    /// (`grants::bundled`). docs/plugins.md, "Zeron's own plugins".
+    pub fn bundled(&self, builtin: &Path) -> Option<Bundled> {
+        let id = self.id();
+        let plain = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !plain || self.json["builtin"] != Json::Bool(true) || self.json["author"]["kind"] != "zeron" {
+            return None;
+        }
+        let shipped = builtin.join(id).canonicalize().ok()?;
+        let listed = Path::new(self.json["dir"].as_str()?).canonicalize().ok()?;
+        // (Canonical both: a link in the app's folder reaching out of it is
+        // no folder of the app's.)
+        if listed != shipped || !shipped.starts_with(builtin.canonicalize().ok()?) {
+            return None;
+        }
+        let manifest: Json = serde_json::from_slice(&std::fs::read(shipped.join("zeron-plugin.json")).ok()?).ok()?;
+        if manifest["id"].as_str() != Some(id) {
+            return None;
+        }
+        let modules = self.list(&manifest["app_modules"]);
+        Some(Bundled { dir: shipped, modules })
+    }
+}
+
+/// One of Zeron's own plugins as this window ships it (`Item::bundled`):
+/// its folder in the app's plugins-builtin, and the app modules its
+/// manifest there names (`app_modules`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bundled {
+    pub dir: PathBuf,
+    pub modules: Vec<String>,
 }
 
 #[derive(Default)]
@@ -2279,14 +2340,28 @@ impl Bridge {
         self.publish_page();
         let (sources, list) = self.sources(false);
         self.publish_records(&sources, &list);
-        if *self.loaded.borrow() == want {
-            return;
+        if *self.loaded.borrow() != want {
+            *self.loaded.borrow_mut() = want.clone();
+            self.host.set_plugins(want);
+            if reload && !self.first_load.get() {
+                self.publish_on();
+                self.reload();
+            }
         }
-        *self.loaded.borrow_mut() = want.clone();
-        self.host.set_plugins(want);
-        if reload && !self.first_load.get() {
-            self.reload();
-        }
+        self.publish_on();
+    }
+
+    /// Which plugins run in this window (`plugins.on`, `{ [id] = true }`),
+    /// for the app's own hooks gated on one (`@account/plugins`): on in the
+    /// engine's list, and loaded. Said after the load that brings a
+    /// built-in's app modules in, and as loaded then (a plugin that failed
+    /// and was set aside isn't on).
+    fn publish_on(&self) {
+        let on = Value::record(self.loaded.borrow().iter().map(|p| (p.name.as_str(), Value::from(true))).collect::<Vec<_>>());
+        self.host.shared("plugins.on", Value::Nil).set(on);
+        // (The app's Rust behind those hooks, at the same moment.)
+        let loaded = self.loaded.borrow().clone();
+        switch::set(loaded.iter().map(|p| p.name.as_str()));
     }
 
     fn spawn_missing_entry_rescan(&self, rpc: Rpc, conn_gen: u64) {
@@ -2618,7 +2693,10 @@ impl Bridge {
             eprintln!("zeron-zgx: the template wasn't laid over Zeron's own: it couldn't be copied");
         }
         self.publish_templates();
-        self.publish_page();
+        if compose || kept || retry || was != id || !self.page_published.get() {
+            self.publish_page();
+        }
+        let reloads = kept || (changed > 0 && template);
         let lay = {
             let (me, root) = (self.clone(), root.to_path_buf());
             move |which: preview::Lay| me.clone().lay_for_switch(root.clone(), which, want_again.clone(), source.clone(), laid_judged.clone())
@@ -2630,7 +2708,7 @@ impl Bridge {
             move || me.prune_missing_for_reload()
         };
         let finished = switch
-            .finish_with(was_laid, kept || (changed > 0 && template), own_app, &self.host, held_state, lay, before_reload)
+            .finish_with(was_laid, reloads, own_app, &self.host, held_state, lay, before_reload)
             .await;
         if let preview::Finished::Failed { error, lifted } = finished {
             eprintln!("zeron-zgx: the window didn't reload: {}", recovery::first_line(&error));
@@ -2640,6 +2718,9 @@ impl Bridge {
             } else if lifted {
                 eprintln!("zeron-zgx: the window still owes a load: tried again at the next change");
             }
+        }
+        if !reloads && changed > 0 {
+            self.host.reload_if_changed();
         }
         if retry {
             self.look();
@@ -4310,6 +4391,12 @@ fn set_off_action(host: &ScriptHost, me: Weak<Bridge>) {
         { let allowed = preview::refuse("plugins.set_off"); async move {
             allowed?;
             let (id, device) = remote::id_and_device(&arg);
+            // (An account's switch is set here, never forwarded: another
+            // device's engine may not have the plugin's files.)
+            let account = me.upgrade().is_some_and(|b| {
+                [None, device.as_deref()].into_iter().any(|on| b.item_on(on, &id).is_some_and(|i| i.account_switch()))
+            });
+            let device = device.filter(|_| !account);
             let off = arg.field("off").is_some_and(Value::truthy);
             eprintln!("zeron-zgx: plugins: {id} turned {} from Settings", if off { "off" } else { "on" });
             call_on(&me, device, "SetPluginOff", json!({ "id": id, "off": off })).await.map(|_| Value::Nil)
@@ -4374,6 +4461,13 @@ mod tests {
         let now = vec![at("focus", "https://a/focus"), at("ping", "https://evil/ping")];
         let gone: Vec<String> = gone(&before, &now).into_iter().map(|(id, _)| id).collect();
         assert_eq!(gone, vec!["clock".to_string(), "ping".to_string()]);
+    }
+
+    #[test]
+    fn an_account_scoped_item_has_the_accounts_switch() {
+        assert!(item(json!({ "id": "orchestrators", "scope": "account", "default_off": true })).account_switch());
+        assert!(!item(json!({ "id": "focus" })).account_switch());
+        assert!(!item(json!({ "id": "focus", "scope": "device" })).account_switch());
     }
 
     #[test]
@@ -5670,6 +5764,8 @@ mod hotkeys_tests;
 mod markdown_tests;
 #[cfg(test)]
 mod network_tests;
+#[cfg(test)]
+mod bundled_tests;
 
 #[cfg(test)]
 mod menu_tests {

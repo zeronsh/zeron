@@ -57,7 +57,7 @@ pub struct CursorHarness {
     stop_timeout: Duration,
     silence_timeout: Duration,
     pub(crate) models_cache: catalog::Catalog,
-    max_mode_defaults: std::sync::Mutex<std::collections::HashSet<String>>,
+    variants: std::sync::Mutex<Variants>,
 }
 
 impl Default for CursorHarness {
@@ -69,7 +69,7 @@ impl Default for CursorHarness {
             stop_timeout: DEFAULT_STOP_TIMEOUT,
             silence_timeout: DEFAULT_SILENCE_TIMEOUT,
             models_cache: catalog::Catalog::default(),
-            max_mode_defaults: Default::default(),
+            variants: Default::default(),
         }
     }
 }
@@ -154,10 +154,7 @@ impl CursorHarness {
                 .ok_or_else(|| {
                     HarnessError::Protocol("cursor models probe returned no catalog".into())
                 })?;
-            *self
-                .max_mode_defaults
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = max_mode_default_ids(&items);
+            *self.variants.lock().unwrap_or_else(|e| e.into_inner()) = catalog_variants(&items);
             Ok::<_, HarnessError>(map_model_items(&items))
         };
         tokio::time::timeout(Duration::from_secs(15), run)
@@ -165,8 +162,8 @@ impl CursorHarness {
             .map_err(|_| HarnessError::Protocol("cursor models probe timed out".into()))?
     }
 
-    async fn catalog_for_defaults(&self) -> Vec<Model> {
-        let mut models = match self
+    async fn catalog_for_defaults(&self) -> Defaults {
+        let models = match self
             .model_context()
             .ok()
             .flatten()
@@ -175,12 +172,12 @@ impl CursorHarness {
             Some(models) => models,
             None => self.models().await.unwrap_or_default(),
         };
-        let max_mode = self
-            .max_mode_defaults
+        let variants = self
+            .variants
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        models.retain(|model| !max_mode.contains(&model.id));
-        models
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Defaults { models, variants }
     }
 
     pub async fn resolve_shim(&self) -> Result<(PathBuf, Vec<String>), HarnessError> {
@@ -409,43 +406,150 @@ impl Harness for CursorHarness {
     }
 }
 
-fn fill_catalog_defaults(
-    catalog: &[Model],
-    model: Option<&str>,
-    options: &mut serde_json::Map<String, Value>,
-) {
-    let Some(model) = model.and_then(|id| catalog.iter().find(|m| m.id == id)) else {
-        return;
-    };
-    for option in &model.options {
-        if option.id == "optimize_for" && options.contains_key("optimizeFor") {
-            continue;
-        }
-        options
-            .entry(option.id.clone())
-            .or_insert_with(|| Value::String(option.default_choice.clone()));
-    }
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Variant {
+    params: std::collections::BTreeMap<String, String>,
+    default: bool,
+    max_mode: bool,
 }
 
-fn max_mode_default_ids(items: &Value) -> std::collections::HashSet<String> {
+type Variants = std::collections::HashMap<String, Vec<Variant>>;
+
+#[derive(Clone, Debug, Default)]
+struct Defaults {
+    models: Vec<Model>,
+    variants: Variants,
+}
+
+fn item_variants(item: &Value) -> Vec<Variant> {
+    let flag = |v: &Value, key: &str| v.get(key).and_then(Value::as_bool) == Some(true);
+    item.get("variants")
+        .and_then(Value::as_array)
+        .map(|a| a.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(|v| Variant {
+            params: v
+                .get("params")
+                .and_then(Value::as_array)
+                .map(|a| a.as_slice())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|p| {
+                    let id = p
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())?;
+                    let value = p
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())?;
+                    Some((id.to_owned(), value.to_owned()))
+                })
+                .collect(),
+            default: flag(v, "isDefault"),
+            max_mode: flag(v, "isMaxMode") || flag(v, "maxMode"),
+        })
+        .filter(|v| !v.params.is_empty())
+        .collect()
+}
+
+fn catalog_variants(items: &Value) -> Variants {
     items
         .as_array()
         .map(|a| a.as_slice())
         .unwrap_or_default()
         .iter()
-        .filter(|item| {
-            item.get("variants")
-                .and_then(Value::as_array)
-                .and_then(|variants| {
-                    variants
-                        .iter()
-                        .find(|v| v.get("isDefault").and_then(Value::as_bool) == Some(true))
-                })
-                .and_then(|v| v.get("isMaxMode").and_then(Value::as_bool))
-                == Some(true)
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?;
+            let variants = item_variants(item);
+            (!variants.is_empty()).then(|| (id.to_owned(), variants))
         })
-        .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_owned))
         .collect()
+}
+
+fn default_first(variants: &[Variant]) -> impl Iterator<Item = &Variant> + Clone {
+    variants
+        .iter()
+        .filter(|v| v.default)
+        .chain(variants.iter().filter(|v| !v.default))
+}
+
+fn starting_variant(variants: &[Variant]) -> Option<&Variant> {
+    default_first(variants).find(|v| !v.max_mode)
+}
+
+fn variant_for<'a>(variants: &'a [Variant], picks: &[(String, String)]) -> Option<&'a Variant> {
+    let tied: Vec<&(String, String)> = picks
+        .iter()
+        .filter(|(id, _)| variants.iter().any(|v| v.params.contains_key(id)))
+        .collect();
+    if tied.is_empty() {
+        return starting_variant(variants);
+    }
+    let holds = |v: &&Variant| {
+        tied.iter()
+            .all(|(id, value)| v.params.get(id) == Some(value))
+    };
+    let candidates = default_first(variants);
+    candidates
+        .clone()
+        .filter(|v| !v.max_mode)
+        .find(holds)
+        .or_else(|| candidates.filter(|v| v.max_mode).find(holds))
+}
+
+fn fill_catalog_defaults(
+    defaults: &Defaults,
+    model: Option<&str>,
+    options: &mut serde_json::Map<String, Value>,
+) {
+    let Some(id) = model else {
+        return;
+    };
+    let Some(model) = defaults.models.iter().find(|m| m.id == id) else {
+        return;
+    };
+    let has = |param: &str| model.options.iter().any(|o| o.id == param);
+    options.retain(|key, _| has(key) || (key == "optimizeFor" && has("optimize_for")));
+    let picks: Vec<(String, String)> = options
+        .iter()
+        .filter_map(|(key, value)| {
+            let value = value.as_str().filter(|v| !v.is_empty())?;
+            Some(if key == "optimizeFor" {
+                let value = if value == "speed" { "cost" } else { value };
+                ("optimize_for".to_owned(), value.to_owned())
+            } else {
+                (key.clone(), value.to_owned())
+            })
+        })
+        .collect();
+    let picked = |param: &str| picks.iter().any(|(id, _)| id == param);
+    let variants = defaults
+        .variants
+        .get(id)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if variants.is_empty() {
+        // No combinations listed: each option's own default.
+        for option in &model.options {
+            if !picked(&option.id) {
+                options
+                    .entry(option.id.clone())
+                    .or_insert_with(|| Value::String(option.default_choice.clone()));
+            }
+        }
+        return;
+    }
+    // Picks no variant holds together are sent as picked, nothing added.
+    let Some(variant) = variant_for(variants, &picks) else {
+        return;
+    };
+    for (param, value) in &variant.params {
+        if !picked(param) {
+            options.insert(param.clone(), Value::String(value.clone()));
+        }
+    }
 }
 
 fn map_model_items(items: &Value) -> Vec<Model> {
@@ -466,14 +570,10 @@ fn map_model_items(items: &Value) -> Vec<Model> {
                 return None;
             }
             let label = str_of(item, "displayName").unwrap_or_else(|| id.clone());
-            let default_variant = item
-                .get("variants")
-                .and_then(Value::as_array)
-                .map(|a| a.as_slice())
-                .unwrap_or_default()
-                .iter()
-                .find(|v| v.get("isDefault").and_then(Value::as_bool) == Some(true))
-                .and_then(|v| v.get("params").and_then(Value::as_array).cloned())
+            let variants = item_variants(item);
+            let default_variant = starting_variant(&variants)
+                .or_else(|| variants.iter().find(|v| v.default))
+                .map(|v| v.params.clone())
                 .unwrap_or_default();
             let options: Vec<ModelOption> = item
                 .get("parameters")
@@ -501,9 +601,9 @@ fn map_model_items(items: &Value) -> Vec<Model> {
                         return None;
                     }
                     let default_choice = default_variant
-                        .iter()
-                        .find(|dv| dv.get("id").and_then(Value::as_str) == Some(pid.as_str()))
-                        .and_then(|dv| str_of(dv, "value"))
+                        .get(&pid)
+                        .filter(|value| choices.iter().any(|c| &c.id == *value))
+                        .cloned()
                         .unwrap_or_else(|| choices[0].id.clone());
                     Some(ModelOption {
                         label: str_of(p, "displayName").unwrap_or_else(|| pid.clone()),
@@ -554,7 +654,7 @@ struct Session {
     controls: RunControls,
     request_cwd: String,
     request_model: String,
-    catalog: Vec<Model>,
+    catalog: Defaults,
     interrupt_grace: Duration,
     kill_grace: Duration,
     stop_timeout: Duration,
@@ -1093,6 +1193,178 @@ fn map_shim_frame(frame: &Value, interrupted: bool) -> Vec<AgentEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn grok() -> Value {
+        json!({
+            "id": "grok-4.7",
+            "displayName": "Grok 4.7",
+            "parameters": [{"id": "context", "values": [{"value": "256k"}, {"value": "500k"}]}],
+            "variants": [
+                {"params": [{"id": "context", "value": "500k"}], "isDefault": true, "isMaxMode": true},
+                {"params": [{"id": "context", "value": "256k"}]},
+            ],
+        })
+    }
+
+    fn carbon() -> Value {
+        json!({
+            "id": "gemini-4-carbon",
+            "displayName": "Gemini 4 Carbon",
+            "parameters": [
+                {"id": "thinking", "values": [{"value": "low"}, {"value": "high"}]},
+                {"id": "context", "values": [{"value": "1m"}, {"value": "200k"}]},
+                {"id": "fast", "values": [{"value": "true"}, {"value": "false"}]},
+            ],
+            "variants": [
+                {"params": [{"id": "thinking", "value": "high"}, {"id": "context", "value": "1m"}, {"id": "fast", "value": "false"}], "isDefault": true, "isMaxMode": true},
+                {"params": [{"id": "thinking", "value": "high"}, {"id": "context", "value": "200k"}, {"id": "fast", "value": "false"}]},
+                {"params": [{"id": "thinking", "value": "low"}, {"id": "context", "value": "200k"}, {"id": "fast", "value": "false"}]},
+                {"params": [{"id": "thinking", "value": "high"}, {"id": "context", "value": "200k"}, {"id": "fast", "value": "true"}]},
+            ],
+        })
+    }
+
+    fn defaults(items: Value) -> Defaults {
+        Defaults {
+            models: map_model_items(&items),
+            variants: catalog_variants(&items),
+        }
+    }
+
+    fn filled(defaults: &Defaults, model: &str, picks: Value) -> Value {
+        let mut options = picks.as_object().cloned().unwrap_or_default();
+        fill_catalog_defaults(defaults, Some(model), &mut options);
+        Value::Object(options)
+    }
+
+    fn default_of(models: &[Model], model: &str, option: &str) -> String {
+        let model = models.iter().find(|m| m.id == model).unwrap();
+        let option = model.options.iter().find(|o| o.id == option).unwrap();
+        option.default_choice.clone()
+    }
+
+    #[test]
+    fn a_max_mode_default_shows_the_variant_a_run_starts_on() {
+        let models = map_model_items(&json!([grok(), carbon()]));
+        assert_eq!(default_of(&models, "grok-4.7", "context"), "256k");
+        assert_eq!(default_of(&models, "gemini-4-carbon", "thinking"), "high");
+        assert_eq!(default_of(&models, "gemini-4-carbon", "context"), "200k");
+        assert_eq!(default_of(&models, "gemini-4-carbon", "fast"), "false");
+    }
+
+    #[test]
+    fn implicit_parameters_fill_from_a_variant_that_is_not_max_mode() {
+        let defaults = defaults(json!([grok(), carbon()]));
+        assert_eq!(
+            filled(&defaults, "grok-4.7", json!({})),
+            json!({"context": "256k"})
+        );
+        assert_eq!(
+            filled(&defaults, "gemini-4-carbon", json!({})),
+            json!({"thinking": "high", "context": "200k", "fast": "false"})
+        );
+    }
+
+    #[test]
+    fn picks_are_completed_to_a_listed_variant() {
+        let defaults = defaults(json!([carbon()]));
+        assert_eq!(
+            filled(&defaults, "gemini-4-carbon", json!({"fast": "false"})),
+            json!({"thinking": "high", "context": "200k", "fast": "false"})
+        );
+        assert_eq!(
+            filled(&defaults, "gemini-4-carbon", json!({"fast": "true"})),
+            json!({"thinking": "high", "context": "200k", "fast": "true"})
+        );
+        assert_eq!(
+            filled(
+                &defaults,
+                "gemini-4-carbon",
+                json!({"thinking": "low", "fast": "false"})
+            ),
+            json!({"thinking": "low", "context": "200k", "fast": "false"})
+        );
+    }
+
+    #[test]
+    fn a_picked_max_mode_value_runs_its_variant() {
+        let defaults = defaults(json!([grok(), carbon()]));
+        assert_eq!(
+            filled(&defaults, "grok-4.7", json!({"context": "500k"})),
+            json!({"context": "500k"})
+        );
+        assert_eq!(
+            filled(
+                &defaults,
+                "gemini-4-carbon",
+                json!({"context": "1m", "fast": "false"})
+            ),
+            json!({"thinking": "high", "context": "1m", "fast": "false"})
+        );
+    }
+
+    #[test]
+    fn picks_no_variant_holds_are_sent_as_picked() {
+        let defaults = defaults(json!([carbon()]));
+        assert_eq!(
+            filled(
+                &defaults,
+                "gemini-4-carbon",
+                json!({"thinking": "low", "fast": "true"})
+            ),
+            json!({"thinking": "low", "fast": "true"})
+        );
+    }
+
+    #[test]
+    fn picks_of_parameters_the_model_lacks_are_dropped() {
+        let defaults = defaults(json!([grok()]));
+        assert_eq!(
+            filled(
+                &defaults,
+                "grok-4.7",
+                json!({"thinking": "enabled", "fast": "true"})
+            ),
+            json!({"context": "256k"})
+        );
+        assert_eq!(
+            filled(&defaults, "unlisted", json!({"thinking": "enabled"})),
+            json!({"thinking": "enabled"})
+        );
+    }
+
+    #[test]
+    fn only_max_mode_listed_sends_the_bare_id() {
+        let item = json!({
+            "id": "grok-4.7",
+            "parameters": [{"id": "context", "values": [{"value": "500k"}]}],
+            "variants": [{"params": [{"id": "context", "value": "500k"}], "isDefault": true, "isMaxMode": true}],
+        });
+        let defaults = defaults(json!([item]));
+        assert_eq!(filled(&defaults, "grok-4.7", json!({})), json!({}));
+        assert_eq!(default_of(&defaults.models, "grok-4.7", "context"), "500k");
+    }
+
+    #[test]
+    fn legacy_optimize_for_matches_its_catalog_twin() {
+        let auto = json!({
+            "id": "auto-smart",
+            "parameters": [{"id": "optimize_for", "values": [{"value": "intelligence"}, {"value": "balanced"}, {"value": "cost"}]}],
+            "variants": [
+                {"params": [{"id": "optimize_for", "value": "balanced"}], "isDefault": true},
+                {"params": [{"id": "optimize_for", "value": "cost"}]},
+            ],
+        });
+        let defaults = defaults(json!([auto]));
+        assert_eq!(
+            filled(&defaults, "auto-smart", json!({"optimizeFor": "speed"})),
+            json!({"optimizeFor": "speed"})
+        );
+        assert_eq!(
+            filled(&defaults, "auto-smart", json!({})),
+            json!({"optimize_for": "balanced"})
+        );
+    }
 
     #[cfg(unix)]
     #[tokio::test]

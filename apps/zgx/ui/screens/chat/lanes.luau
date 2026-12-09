@@ -210,12 +210,13 @@ function M.view(slot: string): any
 	return views[slot]
 end
 
-function M.watch(slot: string, id: string?, frozen: boolean?, chat: string?)
+function M.watch(slot: string, id: string?, frozen: boolean?, chat: string?, session_only: boolean?)
 	ui.invoke("chat.open_lane", {
 		slot = slot,
 		id = if id then id else ui.null,
 		frozen = frozen == true,
 		chat = if chat then chat else ui.null,
+		session_only = session_only == true,
 	})
 end
 

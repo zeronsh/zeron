@@ -15,6 +15,7 @@ local cloud = require("@account/cloud")
 local LinkNotice = require("@app/screens/chat/link_notice")
 local CloudTray = require("@app/screens/chat/cloud_tray")
 local Held = require("@app/screens/chat/held")
+local CardHold = require("@app/screens/chat/card_hold")
 local CloudMachine = require("@app/screens/chat/cloud_machine")
 local Where = require("@app/screens/chat/where")
 local Warm = require("@app/screens/chat/warm")
@@ -131,6 +132,8 @@ local function Composer(): Node
 	local checkout = ui.state("chat_checkout", "worktree" :: string?)
 	local branch = ui.state("chat_branch", nil :: string?)
 	local project = ui.state("chat_project", nil :: string?)
+	local machine_size = ui.state("chat_machine", nil :: string?)
+	local fixed_size = ui.state("chat_fixed_machine", nil :: string?)
 	local reach = ui.state("chat_reach", nil :: string?)
 	local locals: { [string]: State<any> } =
 		{ model = model, effort = effort, fast = fast, options = options, access = access, plan = plan }
@@ -397,6 +400,18 @@ local function Composer(): Node
 		branch = branch,
 		active = new_chat,
 	}
+	local function machine_choices(): { CloudMachine.SizeChoice }
+		return CloudMachine.size_choices(cloud.machines(), cloud.machine())
+	end
+	local seen_default: string? = nil
+	ui.effect(function()
+		local default = cloud.machine()
+		local size = CloudMachine.size_for(cloud.machines(), if default == seen_default then machine_size:peek() else nil, default)
+		seen_default = default
+		if machine_size:peek() ~= size then
+			machine_size:set(size)
+		end
+	end)
 	local warm = Warm.bind {
 		session = function(): string?
 			return session_id:get()
@@ -458,6 +473,12 @@ local function Composer(): Node
 		return s ~= nil and s.running == true
 	end)
 	local own_notice = ui.state("chat_own_notice", nil :: any)
+	-- A paused card's thread (screens/chat/card_hold): its queue held.
+	local card_held, resume_card = CardHold.bind(function(): string?
+		return session_id:get()
+	end, function()
+		own_notice:set { tone = "danger", key = "chat.composer.didnt_resume", dismissable = true }
+	end)
 	local asks = Asks.bind {
 		id = function(): string?
 			return session_id:peek()
@@ -895,8 +916,12 @@ local function Composer(): Node
 			store.open(chat_id)
 			slide_to = chat_id
 			route.open_session(chat_id)
+			-- On the size picked (Work in's Machine), the account's default
+			-- until another is; the next new chat starts on the default again.
+			local size = CloudMachine.size_for(cloud.machines(), machine_size:peek(), cloud.machine())
+			machine_size:set(CloudMachine.size_for(cloud.machines(), nil, cloud.machine()))
 			sessions
-				.create({ id = chat_id, project = plan.project, branch = plan.branch, cloud = true, reach = reach:peek() })
+				.create({ id = chat_id, project = plan.project, branch = plan.branch, cloud = true, machine = size, reach = reach:peek() })
 				:after(function(made: any)
 					local cwd = if type(made) == "table" then made.cwd else nil
 					req.cwd = if type(cwd) == "string" and cwd ~= "" then cwd else nil
@@ -996,6 +1021,14 @@ local function Composer(): Node
 		end, function() end)
 	end)
 	local accounts = shared.model_accounts(run_device)
+	-- (The chip's chosen size: the one its machine is on, or will come back on.)
+	ui.effect(function()
+		local s = machine.session()
+		local size = if s then cloud.resizing:get()[s.chat] or s.machine else nil
+		if fixed_size:peek() ~= size then
+			fixed_size:set(size)
+		end
+	end)
 	local branch_fixed_state = ui.computed(function(): ds.ComposerFixed?
 		local s = open()
 		if not s then
@@ -1022,13 +1055,23 @@ local function Composer(): Node
 				end
 			end
 		end
-		local is_cloud = cloud.on_device(dev)
-		local machine = if is_cloud then cloud.session_for(s.id, dev) else nil
+		local on_cloud = cloud.on_device(dev)
+		local machine = if on_cloud then cloud.session_for(s.id, dev) else nil
+		local restarting = false
+		local size: { string }? = nil
+		if on_cloud then
+			local to = cloud.resizing:get()[s.id]
+			on = "Cloud"
+			size = CloudMachine.size_words(CloudMachine.size_name(cloud.machines(), to or (machine and machine.machine)))
+			restarting = to ~= nil
+		end
 		local look = if project and s.project then route.look(s.project) else nil
 		return {
 			device = on,
+			size = size,
+			cloud = on_cloud,
+			restarting = restarting,
 			name = name,
-			cloud = is_cloud,
 			reach = if machine then machine.reach else nil,
 			worktree = path ~= nil and s.cwd ~= nil and s.cwd ~= path,
 			project = project,
@@ -1044,7 +1087,7 @@ local function Composer(): Node
 	local dictation = Dictation.bind(shared.text, function(): string
 		return `{session_id:get() or ""}|{if editing:get() then editing:get().item else ""}|{route.current:get().name}`
 	end, function(): boolean
-		return asks.question:get() ~= nil or asks.approval:get() ~= nil or route.current:get().name == "settings" or route.current:get().name == "plugin"
+		return asks.question:get() ~= nil or asks.approval:get() ~= nil or route.current:get().name == "settings" or route.own_page(route.current:get().name)
 	end, "main")
 
 	local composer_sizes = ui.state("chat_composer_sizes", nil :: ds.ComposerSizes?)
@@ -1120,6 +1163,13 @@ local function Composer(): Node
 			account_group = accounts.account_group,
 			on_account = accounts.on_account,
 			on_accounts_open = accounts.on_accounts_open,
+			on_models_open = function()
+				store.refresh_catalog()
+			end,
+			on_models_retry = function(harness: string)
+				store.retry_catalog(harness)
+			end,
+			on_models_sign_in = accounts.on_sign_in,
 			usage = function(): ds.ComposerUsage?
 				local s = open()
 				if not s or (s.context_tokens == nil and s.context_window == nil) then
@@ -1141,10 +1191,27 @@ local function Composer(): Node
 			device = device,
 			devices = where.devices,
 			checkout = checkout,
+			machine = machine_size,
+			machines = machine_choices,
 			branch = branch,
 			branches = where.branches,
 			branches_empty = where.branches_empty,
 			branch_fixed = branch_fixed,
+			fixed_machine = {
+				value = fixed_size,
+				items = function(): { any }
+					return CloudMachine.chat_size_choices(cloud.machines(), cloud.machine(), running:get()) :: any
+				end,
+				on_choose = function(size: string)
+					local s = machine.session()
+					if s and s.machine ~= size then
+						machine.pick(size)
+					end
+				end,
+				note = function(): string?
+					return CloudMachine.size_note(machine.session(), running:get())
+				end,
+			},
 			on_reach = function(r: string)
 				local s = open()
 				local machine = if s then cloud.session_for(s.id, (s :: any).device) else nil
@@ -1189,6 +1256,8 @@ local function Composer(): Node
 			end,
 			on_escape = store.escape,
 			queue = shown_queue,
+			held = card_held,
+			on_held_action = resume_card,
 			can_steer = function(): boolean
 				local s = open()
 				return running:get() and s ~= nil and s.steers == true
@@ -1452,7 +1521,7 @@ local function Composer(): Node
 	return ui.overlay {
 		ref = page,
 		opacity = function(): number
-			return if route.current:get().name == "plugin" then 0 else 1
+			return if route.own_page(route.current:get().name) then 0 else 1
 		end,
 		on_resize = function(size: { w: number, h: number })
 			if size.h >= 1 and math.abs(page_h:peek() - size.h) >= 1 then
@@ -1512,7 +1581,7 @@ local function Composer(): Node
 				on_hover = composer_zone.on_hover,
 				on_drop = composer_zone.on_drop,
 				ui.show(function(): boolean
-					return not route.needs_project:get() and route.current:get().name ~= "plugin"
+					return not route.needs_project:get() and not route.own_page(route.current:get().name)
 				end, composer()),
 			},
 		},

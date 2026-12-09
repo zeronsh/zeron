@@ -957,6 +957,7 @@ export class CloudAccount extends DurableObject<Env> {
     edgeUrl: string,
     baseBranch?: string,
     parentChatId?: string,
+    machine?: SandboxMachine,
     reach: RunnerReach = this.acct.reach ?? "devices"
   ): Promise<CloudResult<CloudSessionView>> {
     const off = this.accountOf(caller);
@@ -967,8 +968,16 @@ export class CloudAccount extends DurableObject<Env> {
     if (!ID_RE.test(chatId)) return fail(400, "bad_request", "Malformed chatId.");
     if (!ID_RE.test(spaceId)) return fail(400, "bad_request", "Malformed spaceId.");
     if (baseBranch !== undefined && !isBranch(baseBranch)) return fail(400, "bad_request", "Malformed branch.");
+    if (machine !== undefined && !machineSpec(machine)) {
+      return fail(400, "bad_request", `Expected machine: ${MACHINES.map((m) => m.id).join(" | ")}.`);
+    }
     const existing = this.sessions.get(chatId);
-    if (existing) return this.okSession(existing);
+    if (existing) {
+      if (parentChatId !== undefined && existing.parentChatId !== parentChatId) {
+        return fail(409, "conflict", "That chat already has a Cloud session.");
+      }
+      return this.okSession(existing);
+    }
     if (this.balance() <= 0) return this.outOfCredits();
     const live = [...this.sessions.values()].filter((x) => x.state !== "deleting").length;
     if (live >= this.maxSessions()) {
@@ -994,7 +1003,22 @@ export class CloudAccount extends DurableObject<Env> {
       return fail(503, "unavailable", "Cloud is not available on this server.");
     }
     if (!(await this.makeRoomFor(chatId))) return this.tooManyAwake();
-    if (this.sessions.has(chatId)) return this.okSession(this.sessions.get(chatId)!);
+    const existingAfterRoom = this.sessions.get(chatId);
+    if (existingAfterRoom) {
+      if (parentChatId !== undefined && existingAfterRoom.parentChatId !== parentChatId) {
+        return fail(409, "conflict", "That chat already has a Cloud session.");
+      }
+      return this.okSession(existingAfterRoom);
+    }
+    // Re-resolve the delegate's effective machine synchronously against the
+    // live parent right before reserving the child session so a parent resize
+    // during awaited admission checks cannot be bypassed.
+    let sessionMachine = machine;
+    if (parentChatId !== undefined) {
+      const resolved = this.resolveDelegateMachine(parentChatId, machine);
+      if (!resolved.ok) return resolved;
+      sessionMachine = resolved.value;
+    }
     const now = Date.now();
     const s: SessionRecord = {
       chatId,
@@ -1010,6 +1034,7 @@ export class CloudAccount extends DurableObject<Env> {
       clients: 0,
       lastTtlExtendAt: now,
       ...(parentChatId !== undefined ? { parentChatId } : {}),
+      ...(sessionMachine !== undefined ? { machine: sessionMachine } : {}),
       reach
     };
     this.sessions.set(chatId, s);
@@ -1080,6 +1105,31 @@ export class CloudAccount extends DurableObject<Env> {
     }
   }
 
+  private resolveDelegateMachine(
+    parentChatId: string,
+    requested?: SandboxMachine
+  ): CloudResult<SandboxMachine> {
+    const parent = this.sessions.get(parentChatId);
+    if (!parent) return fail(404, "unknown_session", "No Cloud session for the parent chat.");
+    if (parent.parentChatId !== undefined) {
+      return fail(403, "too_deep", "A delegated chat can't start chats of its own.");
+    }
+    const own = this.currentMachine(parent);
+    const ownMultiplier = machineSpec(own)?.creditMultiplier ?? 0;
+    if (requested !== undefined) {
+      if ((machineSpec(requested)?.creditMultiplier ?? Infinity) > ownMultiplier) {
+        return fail(403, "machine_too_big", `A Cloud machine starts delegates on its own size (${own}) or smaller.`, {
+          machine: own
+        });
+      }
+      return { ok: true, value: requested };
+    }
+    const accountDefault = this.defaultMachine();
+    const capped =
+      (machineSpec(accountDefault)?.creditMultiplier ?? Infinity) <= ownMultiplier ? accountDefault : own;
+    return { ok: true, value: capped };
+  }
+
   async createChildSession(
     caller: CloudCaller,
     chatId: string,
@@ -1087,6 +1137,7 @@ export class CloudAccount extends DurableObject<Env> {
     edgeUrl: string,
     branch?: string,
     config?: Record<string, unknown>,
+    machine?: SandboxMachine,
     childKind?: "side" | "subagent"
   ): Promise<CloudResult<CloudSessionView>> {
     const off = this.accountOf(caller);
@@ -1100,11 +1151,18 @@ export class CloudAccount extends DurableObject<Env> {
     if (parent.parentChatId !== undefined) {
       return fail(403, "too_deep", "A delegated chat can't start chats of its own.");
     }
+    // Check for an existing session BEFORE applying the parent machine cap so
+    // an idempotent retry for an already-created child returns the existing
+    // session even if the parent was later resized smaller.
     const existing = this.sessions.get(chatId);
     if (existing && existing.parentChatId !== parentChatId) {
       return fail(409, "conflict", "That chat already has a Cloud session.");
     }
     if (!existing) {
+      // Fast pre-check before awaiting registry checks; `createSession` re-resolves
+      // synchronously against the live parent right before reserving a new child row.
+      const pre = this.resolveDelegateMachine(parentChatId, machine);
+      if (!pre.ok) return pre;
       const taken = await this.chatIdTaken(chatId);
       if (taken === undefined) return fail(503, "unavailable", "Couldn't check the chat id; try again.");
       if (taken) return fail(409, "conflict", "That chat id is already in use.");
@@ -1119,6 +1177,7 @@ export class CloudAccount extends DurableObject<Env> {
           edgeUrl,
           branch ?? parent.baseBranch,
           parentChatId,
+          machine,
           parent.reach ?? "devices"
         );
     if (!started.ok) return started;

@@ -1043,6 +1043,12 @@ impl Agents {
         for harness in changed {
             crate::chat::accounts_changed(&key, &harness);
         }
+        // (A key replaced in place, or the same account signed in to again,
+        // changes no login: an agent signed in whose models failed or came
+        // empty is asked again all the same.)
+        let signed_in: std::collections::BTreeSet<String> =
+            accounts.iter().filter_map(|a| a["harness"].as_str().map(str::to_owned)).collect();
+        crate::chat::accounts_seen(&key, &signed_in.into_iter().collect::<Vec<_>>());
     }
 
     fn watch_device(self: &Rc<Self>, key: String) {
@@ -1912,6 +1918,12 @@ fn account_value(account: &Json, reset: Option<&Reset>, cloud: bool) -> Value {
             Value::Bool(account["authKind"].as_str() == Some("api-key") && account["displayName"].as_str().is_some()),
         ),
     ];
+    if invalid(account) {
+        fields.push(("invalid", Value::Bool(true)));
+        if let Some(why) = account["invalidReason"].as_str() {
+            fields.push(("invalid_reason", Value::from(why)));
+        }
+    }
     if account["codexResetCredits"].is_object() {
         let (count, list) = banked(&account["codexResetCredits"], spent);
         fields.push(("banked", Value::from(count as f64)));
@@ -2076,19 +2088,28 @@ fn device_accounts_value(accounts: &[Json], cloud: bool) -> Value {
             ("email", Value::from(account_name(account))),
             ("plan", Value::from(account["planLabel"].as_str().unwrap_or(""))),
             ("active", Value::Bool(account["active"].as_bool().unwrap_or(false))),
-            ("can_switch", Value::Bool(can_switch(account, cloud))),
+            // (Never to a key its provider rejected: the engine refuses that
+            // switch anyway.)
+            ("can_switch", Value::Bool(can_switch(account, cloud) && !invalid(account))),
             ("windows", Value::List(windows.into())),
         ];
         if let Some(provider) = account["provider"].as_str().filter(|_| zeron_proto::providers::groups_by_provider(id)) {
             fields.push(("provider", Value::from(provider)));
             fields.push(("group", Value::from(zeron_proto::providers::account_group_label(id, provider).as_str())));
         }
-        if let Some(error) = account["usageError"].as_str() {
+        if let Some(error) = account["invalidReason"].as_str().filter(|_| invalid(account)).or(account["usageError"].as_str()) {
             fields.push(("error", Value::from(error)));
+        }
+        if invalid(account) {
+            fields.push(("invalid", Value::Bool(true)));
         }
         by.entry(harness).or_default().push(Value::record(fields));
     }
     Value::record(by.into_iter().map(|(harness, rows)| (harness, Value::List(rows.into()))))
+}
+
+fn invalid(account: &Json) -> bool {
+    account["invalid"].as_bool().unwrap_or(false)
 }
 
 fn can_switch(account: &Json, cloud: bool) -> bool {
@@ -2335,6 +2356,28 @@ mod tests {
         assert_eq!(bare.field("week").and_then(Value::as_f64), Some(0.));
         assert_eq!(bare.field("banked"), None);
         assert_eq!(bare.field("resets"), None);
+    }
+
+    #[test]
+    fn a_rejected_key_is_shown_to_remove_never_to_switch_to() {
+        let dead = json!({
+            "id": "c1", "harness": "cursor", "email": "a@example.com", "active": false,
+            "switchable": true, "invalid": true, "invalidReason": "Key rejected — sign in again",
+            "usageError": "Key rejected — sign in again"
+        });
+        let value = account_value(&dead, None, false);
+        assert!(value.field("invalid").is_some_and(Value::truthy));
+        assert_eq!(value.field("invalid_reason").map(text).as_deref(), Some("Key rejected — sign in again"));
+        let live = json!({ "id": "c2", "harness": "cursor", "email": "b@example.com", "active": true, "switchable": true });
+        let value = account_value(&live, None, false);
+        assert_eq!(value.field("invalid"), None);
+        // The composer's rows alike: no switch to it.
+        let composer = device_accounts_value(&[dead, live], false);
+        let rows = composer.field("cursor").expect("cursor").list().to_vec();
+        assert!(!rows[0].field("can_switch").is_some_and(Value::truthy));
+        assert!(rows[0].field("invalid").is_some_and(Value::truthy));
+        assert_eq!(rows[0].field("error").map(text).as_deref(), Some("Key rejected — sign in again"));
+        assert!(rows[1].field("can_switch").is_some_and(Value::truthy));
     }
 
     fn ids(value: &Value) -> Vec<String> {

@@ -22,7 +22,7 @@ local locale = require("@self/locale")
 export type Tool = Activity.Tool
 export type Message = {
 	id: string,
-	role: "user" | "assistant" | "switch" | "wake",
+	role: "user" | "assistant" | "switch" | "crew_reports" | "injected" | "wake",
 	text: string,
 	attachments: { UserMessage.Attachment }?,
 	at: string?,
@@ -43,6 +43,12 @@ export type Message = {
 	from_mark: Mark.Name?,
 	to_mark: Mark.Name?,
 	sender: { chat: string, title: string }?,
+	-- Crew updates': each report (ds/orch_reports), in the order filed.
+	reports: { any }?,
+	-- An injected message's kind and ids (ds/orch_injected), and when it
+	-- was written (Unix seconds).
+	injected: any?,
+	created: number?,
 }
 
 export type Props = {
@@ -76,8 +82,31 @@ export type Props = {
 	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
 	find: TranscriptFind?,
 	on_open_subagent: ((sub: { ref: string, title: string?, status: string? }) -> ())?,
+	-- A message to go to (screens/shell/route's `open_session(id, { message })`:
+	-- an ask's turn): each new one (`seq` past the last taken) scrolls the view
+	-- to message `id`, near its top, and lights it a moment. One not in the
+	-- rows yet (a chat opening with its newest rows first) is gone to as it
+	-- comes, the latest showing meanwhile; one that never comes leaves the
+	-- view where it is. The reader scrolling first lets it go.
+	focus: State<Focus?>?,
+	-- Orchestrators' parts while it's on (its `injected` and `reports`:
+	-- ds/orch_injected, ds/orch_reports), read as a row is made: the
+	-- engine's words and crew updates drawn as theirs. Without it, they're
+	-- a person's bubbles.
+	orchestrators: (() -> any)?,
+	-- A crew ask said into an orchestrator's conversation: its ask as
+	-- orchestration has it now (by id), what opens it (the decision
+	-- overlay), and what opens a chat at a message (the thread that asked,
+	-- at its question).
+	ask_of: ((id: string) -> any?)?,
+	ask_by_question: ((question: string) -> any?)?,
+	open_ask: ((id: string) -> ())?,
+	open_at: ((chat: string, message: string?) -> ())?,
 }
 export type Anchor = { id: string, dy: number }
+export type Focus = { id: string, seq: number }
+-- A place to go back to, or one jumped to (`jump`: lit as it's reached).
+type Place = { id: string, dy: number, jump: boolean? }
 export type TranscriptFind = {
 	query: () -> string,
 	current: () -> { key: string, block: number, k: number, row: number }?,
@@ -246,6 +275,61 @@ local function switch_side(name: string?, mark: Mark.Name?): Node
 		min_w = 0,
 		if mark then ui.div { aria_hidden = true, Mark { name = mark, size = 14, bare = true } } else nil,
 		ui.text { name or "", literal = true, truncate = true, weight = "$font.weight.medium" },
+	}
+end
+
+-- An orchestrator's crew updates (the engine's `crewReports` message, its
+-- wake turn): a card of their reports, each opening its thread; never a
+-- bubble of the person's.
+local function crew_reports(state: State<Message>, props: Props, OrchReports: any): Node
+	return ui.column {
+		class = "message message-crew-reports",
+		provide = { message = state:peek().id },
+		w_full = true,
+		OrchReports {
+			reports = function(): { any }
+				return state:get().reports or {}
+			end,
+			title_of = function(chat: string): string?
+				local c = if props.chat_of then props.chat_of(chat) else nil
+				return if c then c.title else nil
+			end,
+			on_open = function(chat: string)
+				if props.open_link then
+					props.open_link(`zeron-chat:{chat}`)
+				end
+			end,
+		},
+	}
+end
+
+-- What the engine said into the conversation (ds/orch_injected): a quiet
+-- block, never the person's bubble; who sent it over it, as a bubble has.
+local function injected(m: Message, i: any, props: Props, sender: ((Message, Props) -> Node)?, OrchInjected: any): Node
+	return ui.column {
+		class = "message message-injected",
+		provide = { message = m.id },
+		w_full = true,
+		gap = "$space.1",
+		if m.sender and sender then sender(m, props) else nil,
+		OrchInjected.Block {
+			injected = i,
+			at = m.created,
+			title_of = function(chat: string): string?
+				local c = if props.chat_of then props.chat_of(chat) else nil
+				return if c then c.title else nil
+			end,
+			ask_of = props.ask_of,
+			ask_by_question = props.ask_by_question,
+			open_ask = props.open_ask,
+			open_chat = function(chat: string, message: string?)
+				if props.open_at then
+					props.open_at(chat, message)
+				elseif props.open_link then
+					props.open_link(`zeron-chat:{chat}`)
+				end
+			end,
+		},
 	}
 end
 
@@ -1190,6 +1274,14 @@ local PAST_END = 1e9
 local GLIDE_MS = 380
 local GLIDE_CLEAR = 1
 local LANDING_MS = 2000
+-- A jump to a message (`focus`): how far below the view's top it lands
+-- (clear of the title bar's fade), how long it waits for a message not in
+-- the rows yet, and its light: held, then fading out (about 2 s in all).
+local JUMP_DY = 56
+local JUMP_WAIT_MS = 8000
+local FLASH_HOLD_MS = 450
+local FLASH_IN_MS = 150
+local FLASH_FADE_MS = 1500
 local function to_end(list: Ref, offset: State<number>, rows: number)
 	local el = list:peek()
 	if el and rows > 0 then
@@ -1258,11 +1350,23 @@ local function Transcript(props: Props): Node
 		return if given ~= nil then given else at_end:peek()
 	end
 	local was_at_end = was_at_end_of(showing)
-	local restoring = props.keep ~= nil and props.keep:peek() ~= nil and not was_at_end
+	local focus_seen = ui.state(`transcript_focus_seen{kept}`, 0)
+	local function claim(): string?
+		local asked: Focus? = if props.focus then props.focus:peek() else nil
+		if not asked or asked.seq <= focus_seen:peek() then
+			return nil
+		end
+		focus_seen:set(asked.seq)
+		return asked.id
+	end
+	local mount_jump: string? = claim()
+	local restoring = mount_jump ~= nil or (props.keep ~= nil and props.keep:peek() ~= nil and not was_at_end)
 	at_end:set(not restoring)
 	local placing = ui.use_state(restoring)
 	local here: { id: string, dy: number, index: number }? = nil
-	local waiting: Anchor? = nil
+	local waiting: Place? = nil
+	local flash = ui.state(`transcript_flash{kept}`, nil :: Focus?)
+	local flashes = 0
 	local writing = ui.computed(function(): boolean
 		local n = messages:len()
 		local last = if n > 0 then messages:at(n) else nil
@@ -1655,7 +1759,7 @@ local function Transcript(props: Props): Node
 			end)
 		end)
 	end
-	local returning: { id: string, dy: number }? = nil
+	local returning: Place? = nil
 	local function hold_on(at: { id: string, dy: number }): boolean
 		local r = rows[at.id]
 		local row_el = r and r.outer:peek()
@@ -1676,19 +1780,32 @@ local function Transcript(props: Props): Node
 		end
 		return hold_on(back)
 	end
-	local function go_back(at: Anchor): boolean
+	local function go_back(at: Place): boolean
 		local index = messages:index_of("id", at.id)
 		local el = list:peek()
 		if not index or not el then
 			return false
 		end
 		if not el.height or el.height <= 0 then
-			waiting = { id = at.id, dy = at.dy }
+			waiting = { id = at.id, dy = at.dy, jump = at.jump }
 			return true
 		end
 		here = { id = at.id, dy = at.dy, index = index }
 		el:scroll_to_row(index, { align = "start" })
-		local back = { id = at.id, dy = at.dy }
+		local back: Place = { id = at.id, dy = at.dy, jump = at.jump }
+		-- A jump's message, lit as the view reaches it, then let fade.
+		if at.jump then
+			flashes += 1
+			local lit = { id = at.id, seq = flashes }
+			flash:set(lit)
+			ui.after(FLASH_HOLD_MS, function()
+				local now = flash:peek()
+				-- (By its lighting: a state holds a copy of the table.)
+				if now and now.id == lit.id and now.seq == lit.seq then
+					flash:set(nil)
+				end
+			end)
+		end
 		returning = back
 		local function correct()
 			if returning ~= back then
@@ -1717,7 +1834,7 @@ local function Transcript(props: Props): Node
 			return
 		end
 		if waiting then
-			local w = waiting :: Anchor
+			local w = waiting :: Place
 			waiting = nil
 			go_back(w)
 		elseif index ~= target.index and not at_end:peek() and not gliding:peek() then
@@ -1785,6 +1902,11 @@ local function Transcript(props: Props): Node
 	local function wheeled(): boolean?
 		wheeled_at = ui.now()
 		waiting = nil
+		local r = returning
+		if r and r.jump then
+			returning = nil
+			placing:set(false)
+		end
 		if gliding:peek() then
 			glides += 1
 			freeze_at = nil
@@ -1796,6 +1918,43 @@ local function Transcript(props: Props): Node
 			gliding:set(false)
 		end
 		return nil
+	end
+	local function jump_to(id: string): boolean
+		local at: Place = { id = id, dy = JUMP_DY, jump = true }
+		end_held = false
+		placing:set(true)
+		if go_back(at) then
+			return true
+		end
+		placing:set(false)
+		waiting = at
+		ui.after(JUMP_WAIT_MS, function()
+			if waiting == at then
+				waiting = nil
+			end
+		end)
+		return false
+	end
+	if props.focus then
+		local focus = props.focus
+		ui.effect(function()
+			local f = focus:get()
+			if not f or f.seq <= focus_seen:peek() then
+				return
+			end
+			ui.after(0, function()
+				local now = focus:peek()
+				if f.seq <= focus_seen:peek() or not now or now.seq ~= f.seq then
+					return
+				end
+				focus_seen:set(f.seq)
+				if list:peek() then
+					jump_to(f.id)
+				else
+					mount_jump = f.id
+				end
+			end)
+		end)
 	end
 	local focused_at = -math.huge
 	local resizing_until = 0
@@ -2082,9 +2241,61 @@ local function Transcript(props: Props): Node
 		end
 	end)
 
+	-- A message jumped to (`focus`), lit: the accent's tint and ring round it,
+	-- under its words, held a moment and then fading out. Its lane under it
+	-- (a prompt's, a reply's) is left out.
+	local function lit(m: Message): Node
+		local lane = m.role == "user" or m.role == "assistant"
+		return ui.presence(function(): string?
+			local f = flash:get()
+			return if f and f.id == m.id then `{f.seq}` else nil
+		end, function(): Node
+			return ui.div {
+				id = `transcript-flash-{m.id}`,
+				class = "message-flash",
+				aria_hidden = true,
+				w_full = true,
+				h_full = true,
+				rounded = "$radius.lg",
+				border = ui.raw(1.5, "a ring that reads, not a frame"),
+				border_color = "$accent",
+				ui.div {
+					absolute = true,
+					left = 0,
+					right = 0,
+					top = 0,
+					bottom = 0,
+					rounded = "$radius.lg",
+					bg = "$accent",
+					opacity = ui.raw(0.1, "the accent as a tint under the words"),
+				},
+			}
+		end, {
+			absolute = true,
+			left = ui.raw(-10, "clear of the words"),
+			right = ui.raw(-10, "clear of the words"),
+			top = ui.raw(-6, "clear of the words"),
+			bottom = ui.raw(if lane then LANE - 4 else -6, "to the words' foot, its lane left out"),
+			pointer_events = "none",
+			selectable = false,
+			enter = motion.transition({ opacity = { 0, 1 }, duration = FLASH_IN_MS }),
+			exit = motion.transition({ opacity = 0, duration = FLASH_FADE_MS, ease = "inOutQuad" }),
+		})
+	end
+
 	local function row(m: Message, index: State<number>, state: State<Message>): Node
-		local mine = m.role == "user"
+		local orch = if props.orchestrators then props.orchestrators() else nil
+		local OrchInjected = if orch then orch.injected else nil
+		local said = if OrchInjected and (m.role == "user" or m.role == "injected") then OrchInjected.known(OrchInjected.read(m.text, m.injected)) else nil
+		local over = if OrchInjected then OrchInjected.bubble(said) else nil
+		local reports = orch ~= nil and m.role == "crew_reports"
+		local block = if said and not over then said else nil
+		local mine = (m.role == "user" or m.role == "injected" or (m.role == "crew_reports" and not reports)) and not block
 		local function need(): number
+			-- (Crew updates are the engine's: they hold no prompt's runway.)
+			if reports or block then
+				return 0
+			end
 			local h = held:get()
 			if h.id == m.id then
 				return h.h
@@ -2196,7 +2407,9 @@ local function Transcript(props: Props): Node
 				w_full = true,
 				max_w = measure,
 				min_w = 0,
-				on_hover = if m.role == "switch"
+				relative = true,
+				lit(m),
+				on_hover = if m.role == "switch" or reports or block
 					then nil
 					else function(inside: boolean)
 						if inside then
@@ -2211,15 +2424,18 @@ local function Transcript(props: Props): Node
 						provide = { message = m.id },
 						waiting_line(state, nil, props.turn_state),
 					}
+					elseif reports then crew_reports(state, props, orch.reports)
+					elseif block then injected(m, block, props, sender_line, OrchInjected)
 					elseif mine then ui.column {
 						hook = "chat.message.prompt",
 						class = "message message-user",
 						provide = { message = m.id },
 						w_full = true,
 						if m.sender then sender_line(m, props) else nil,
+						if over then (OrchInjected :: any).Over { injected = over } else nil,
 						UserMessage {
 							id = m.id,
-							text = m.text,
+							text = if over then over.body or "" else m.text,
 							attachments = m.attachments,
 							now = function(): any
 								return state:get()
@@ -2251,8 +2467,18 @@ local function Transcript(props: Props): Node
 			end,
 			offset = offset,
 			on_mount = function(_el)
+				-- Opened at a message (`focus`): there, else (not come yet)
+				-- the latest until it comes.
+				local jump = mount_jump
+				mount_jump = nil
+				if jump then
+					if not jump_to(jump) then
+						to_end(list, offset, count:peek())
+					end
+					return
+				end
 				local at = if keep and not was_at_end then keep:peek() else nil
-				if at and go_back(at) then
+				if at and go_back({ id = at.id, dy = at.dy }) then
 					return
 				end
 				if at then
@@ -2353,7 +2579,11 @@ local function Transcript(props: Props): Node
 			list = ui.ref()
 		end
 		was_at_end = was_at_end_of(id)
-		restoring = props.keep ~= nil and props.keep:peek() ~= nil and not was_at_end
+		-- (Opened at a message (`focus`, asked of this chat): its list's
+		-- first place, as one made for it would take it; the last chat's
+		-- not taken yet goes with it.)
+		mount_jump = claim()
+		restoring = mount_jump ~= nil or (props.keep ~= nil and props.keep:peek() ~= nil and not was_at_end)
 		if glide then
 			glide:pause()
 			glide = nil
@@ -2373,6 +2603,7 @@ local function Transcript(props: Props): Node
 			pin:set { id = "", h = 0 }
 			hover:set("")
 			spot:set(nil)
+			flash:set(nil)
 			sized:set(sized:peek() + 1)
 		end)
 		ui.after(150, rested)

@@ -1129,22 +1129,21 @@ impl Normalizer {
                 }
                 if let Some(code) = &f.error {
                     self.turn_error_shown = true;
+                    // The account's own usage limit (never a server
+                    // throttle sharing `rate_limit`): the engine waits for
+                    // its reset and resumes the turn then.
+                    if f.usage_limit_reached() && f.limit_resets_itself() {
+                        out.push(AgentEvent::LimitReached {
+                            window: f.limit_window().map(|w| rate_window_label(w).to_owned()),
+                            resets_at: f.limit_resets_at(),
+                        });
+                    }
                     let message = if code == "rate_limit" {
                         let pending = self.pending_limit.take();
                         self.limit_shown = true;
-                        let text = f
-                            .message
-                            .blocks()
-                            .filter(|b| b.kind == "text")
-                            .map(|b| b.text.trim().to_owned())
-                            .filter(|t| !t.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        if !text.is_empty() {
-                            text
-                        } else {
-                            pending.unwrap_or_else(|| assistant_error_text(code))
-                        }
+                        f.text()
+                            .or(pending)
+                            .unwrap_or_else(|| assistant_error_text(code))
                     } else {
                         assistant_error_text(code)
                     };
@@ -1198,15 +1197,21 @@ impl Normalizer {
             }
 
             Frame::RateLimit(f) => {
-                if !f.rate_limit_info.blocks() || self.limit_shown {
+                if !f.rate_limit_info.blocks() {
                     return Vec::new();
                 }
                 let window =
                     rate_window_label(f.rate_limit_info.rate_limit_type.as_deref().unwrap_or(""));
-                self.pending_limit = Some(format!(
-                    "Claude {window} limit reached — the turn was blocked. Try again after it resets."
-                ));
-                Vec::new()
+                let resets_at = f
+                    .rate_limit_info
+                    .resets_at
+                    .and_then(|secs| chrono::DateTime::from_timestamp(secs as i64, 0));
+                if !self.limit_shown {
+                    self.pending_limit = Some(format!(
+                        "Claude {window} limit reached — the turn was blocked. Try again after it resets."
+                    ));
+                }
+                vec![AgentEvent::LimitReached { window: Some(window.to_owned()), resets_at }]
             }
 
             Frame::Result(f) => {
@@ -1585,6 +1590,14 @@ mod tests {
 
     #[test]
     fn a_rejected_window_carried_by_overage_is_not_an_error() {
+        let blocked = normalize_one(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","overageStatus":"rejected","resetsAt":1793620800}}"#,
+        );
+        assert!(matches!(
+            blocked.as_slice(),
+            [AgentEvent::LimitReached { window: Some(w), resets_at: Some(at) }]
+                if w == "5-hour" && at.timestamp() == 1_793_620_800
+        ), "{blocked:?}");
         let errors = |event: &str| {
             let mut norm = Normalizer::new();
             [
@@ -1620,6 +1633,31 @@ mod tests {
         events.into_iter().nth(1).expect("done event")
     }
 
+    #[test]
+    fn only_the_accounts_own_usage_limit_is_a_limit_stop() {
+        let quota = normalize_one(
+            r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 3pm (Europe/Berlin)"}]},"parent_tool_use_id":null,"error":"rate_limit","is_api_error_message":true,"api_error_status":429,"api_error":"usage_limit_reached","api_error_params":{"rate_limit_info":{"status":"rejected","resetsAt":1793620800,"rateLimitType":"seven_day"}}}"#,
+        );
+        assert!(
+            quota.iter().any(|e| matches!(e, AgentEvent::LimitReached { window: Some(w), resets_at: Some(at) }
+                if w == "weekly" && at.timestamp() == 1_793_620_800)),
+            "{quota:?}"
+        );
+        assert!(quota.contains(&AgentEvent::Error {
+            message: "You've hit your 5-hour limit · resets 3pm (Europe/Berlin)".into()
+        }));
+        // The same code and status for a server throttle: shown in its own
+        // words, never a limit stop.
+        let throttle = normalize_one(
+            r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"API Error: Server is temporarily limiting requests (not your usage limit)"}]},"parent_tool_use_id":null,"error":"rate_limit","is_api_error_message":true,"api_error_status":429}"#,
+        );
+        assert!(!throttle.iter().any(|e| matches!(e, AgentEvent::LimitReached { .. })), "{throttle:?}");
+        // Spent credits an admin must raise don't reset by themselves.
+        let spent = normalize_one(
+            r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"You're out of usage credits"}]},"parent_tool_use_id":null,"error":"rate_limit","api_error_status":429,"api_error":"usage_limit_reached","api_error_params":{"rate_limit_info":{"status":"rejected","rateLimitType":"overage","overageDisabledReason":"member_zero_credit_limit"}}}"#,
+        );
+        assert!(!spent.iter().any(|e| matches!(e, AgentEvent::LimitReached { .. })), "{spent:?}");
+    }
     #[test]
     fn stream_deltas_map_to_text_reasoning_and_heartbeats() {
         let ev = normalize_one(
@@ -2796,7 +2834,12 @@ mod tests {
         let mut norm = Normalizer::new();
         let mut events =
             norm.normalize(crate::claude::wire::parse_frame(frames[0]).unwrap(), false);
-        assert!(events.is_empty());
+        // Only the engine's limit signal so far: its text waits.
+        assert!(matches!(
+            events.as_slice(),
+            [AgentEvent::LimitReached { resets_at: Some(at), .. }] if at.timestamp() == 1_796_457_600
+        ), "{events:?}");
+        events.clear();
         events.extend(norm.normalize(
             crate::claude::wire::parse_frame(
                 r#"{"type":"result","subtype":"error_during_execution","errors":[],"session_id":"s"}"#,

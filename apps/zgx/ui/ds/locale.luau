@@ -240,6 +240,21 @@ function M.clock(at: number): string
 	})
 end
 
+function M.when(at: number, now: number?): string
+	local function day(t: number): number
+		local d = os.date("*t", math.floor(t)) :: any
+		d.hour, d.min, d.sec = 12, 0, 0
+		return os.time(d) // 86400
+	end
+	local apart = math.abs(day(at) - day(now or os.time()))
+	if apart == 0 then
+		return M.clock(at)
+	elseif apart < 7 then
+		return M.s("time.day_clock", { day = M.weekday(at), time = M.clock(at) })
+	end
+	return M.s("time.day_clock", { day = M.month_day(at), time = M.clock(at) })
+end
+
 function M.exact(at: number): string
 	local d = os.date("*t", math.floor(at)) :: any
 	return M.s("time.date_time", { date = M.date(at), time = string.format("%02d:%02d", d.hour, d.min) })

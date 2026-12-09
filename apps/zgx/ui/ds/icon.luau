@@ -1,5 +1,6 @@
 export type Name =
 	"plus"
+	| "cpu"
 	| "arrow-right"
 	| "arrow-up-right"
 	| "check"
@@ -42,6 +43,7 @@ export type Name =
 	| "status-failed"
 	| "status-done"
 	| "status-woke"
+	| "status-limited"
 	| "archive-minimalistic"
 	| "archive-up-minimalistic"
 	| "pin"
@@ -89,6 +91,7 @@ export type Name =
 	| "download"
 	| "alt-arrow-up"
 	| "stop"
+	| "action-pause"
 	| "action-play"
 	| "action-test"
 	| "action-lint"
@@ -132,7 +135,8 @@ export type Name =
 
 export type Props = {
 	name: Name | () -> Name,
-	size: number?,
+	-- Points, or a function it follows (drawn at the size it is each frame).
+	size: (number | () -> number)?,
 	glyph_stroke: boolean?,
 	absolute: boolean?,
 	left: number?,
@@ -154,14 +158,18 @@ local function in_glyph_stroke(src: string, size: number): string
 end
 
 return function(props: Props): Node
-	local size = props.size or 16
+	local given = props.size or 16
+	local function size_now(): number
+		return if type(given) == "function" then given() else given
+	end
+	local size: any = given
 	local name = props.name
 	local themed = props.glyph_stroke == true
 	return ui.svg {
 		src = if type(name) == "function" or themed
 			then function()
 				local src = file(if type(name) == "function" then name() else name)
-				return if themed then in_glyph_stroke(src, size) else src
+				return if themed then in_glyph_stroke(src, size_now()) else src
 			end
 			else file(name),
 		w = size,

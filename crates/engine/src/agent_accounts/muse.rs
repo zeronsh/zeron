@@ -344,6 +344,7 @@ impl AgentAccounts {
             saved_at: now_ms(),
             created_at: None,
             store_key: None,
+            user_id: None,
             credentials_verified: false,
             source_fingerprint: None,
         })?;

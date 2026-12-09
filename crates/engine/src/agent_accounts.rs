@@ -28,9 +28,14 @@ pub struct RelayedCallback {
     pub location: Option<String>,
 }
 
+mod codex_homes;
+mod limit_switch;
 mod api_keys;
 mod muse;
 mod pins;
+#[cfg(test)]
+pub(crate) use limit_switch::fixtures as limit_fixtures;
+pub use limit_switch::{FRESH_USAGE_MS, LimitSwitch, account_label, headroom, pick_switch_account};
 mod oauth;
 mod registry_login;
 #[cfg(test)]
@@ -265,6 +270,12 @@ struct Slot {
     created_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     store_key: Option<String>,
+    /// Cursor only: the Cursor user the slot's key belongs to, learned from
+    /// the session its usage probe exchanges the key for. Its account key
+    /// may be the key's own digest (a store that names no email), so this
+    /// is what tells a re-login of the same account from another account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_id: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     credentials_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -635,6 +646,12 @@ struct Inner {
     snapshots: tokio::sync::watch::Sender<Option<AgentAccountsSnapshot>>,
     pins: Mutex<pins::PinState>,
     pin_hook: Mutex<Option<PinHook>>,
+    /// Serializes seeding, retiring and removing the accounts' own Codex
+    /// dirs (see [`codex_homes`]).
+    homes: tokio::sync::Mutex<()>,
+    /// Chats running on another account while theirs is limited; mirrored to
+    /// disk (see [`limit_switch`]).
+    limit_switches: Mutex<limit_switch::SwitchState>,
     #[cfg(test)]
     antigravity_forget_before_lock_hook: Mutex<Option<AntigravityForgetTestHook>>,
     #[cfg(test)]
@@ -699,6 +716,8 @@ impl AgentAccounts {
             }
         }
         let pins = pins::PinState::load(&config.root_dir().join(pins::PINS_FILE));
+        let limit_switches =
+            limit_switch::SwitchState::load(&config.root_dir().join(limit_switch::SWITCHES_FILE));
         let http = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
             .build()
@@ -726,6 +745,8 @@ impl AgentAccounts {
                 snapshots: tokio::sync::watch::channel(None).0,
                 pins: Mutex::new(pins),
                 pin_hook: Mutex::new(None),
+                homes: tokio::sync::Mutex::new(()),
+                limit_switches: Mutex::new(limit_switches),
                 #[cfg(test)]
                 antigravity_forget_before_lock_hook: Mutex::new(None),
                 #[cfg(test)]
@@ -862,13 +883,16 @@ impl AgentAccounts {
             }
         }
         self.migrate_codex_slot_keys()?;
+        // Logins Codex refreshed in chats' account dirs (codex_homes).
+        self.sync_codex_homes();
         if let Some(detected) = self.detect_codex() {
             live(HarnessId::Codex, &detected);
             self.snapshot_detected(HarnessId::Codex, &detected)?;
         }
         if let Some(detected) = self.detect_cursor() {
-            live(HarnessId::Cursor, &detected);
             self.snapshot_detected(HarnessId::Cursor, &detected)?;
+            let detected = self.detect_cursor().unwrap_or(detected);
+            live(HarnessId::Cursor, &detected);
             if !self.cursor_live_usable() {
                 warnings.push(AgentAccountWarning {
                     harness: HarnessId::Cursor,
@@ -958,9 +982,15 @@ impl AgentAccounts {
                 .collect();
             self.refresh_usage(&targets).await;
             for (harness, slots) in providers.iter_mut() {
-                if *harness == HarnessId::Devin {
+                if matches!(*harness, HarnessId::Devin | HarnessId::Cursor) {
                     *slots = self.read_slots(*harness);
                 }
+            }
+            if let Some(detected) = self.detect_cursor() {
+                active_keys.insert(
+                    HarnessId::Cursor,
+                    std::iter::once(detected.account_key).collect(),
+                );
             }
         }
         let now = now_ms();
@@ -973,6 +1003,7 @@ impl AgentAccounts {
                 let active = active_set.is_some_and(|keys| keys.contains(&slot.account_key));
                 let entry = usage.get(&usage_key(harness, &slot.account_key));
                 let snapshot = entry.and_then(|entry| entry.usage.as_ref());
+                let invalid = invalid_reason(harness, slot, entry);
                 accounts.push(AgentAccount {
                     id: slot.id.clone(),
                     harness,
@@ -1003,6 +1034,8 @@ impl AgentAccounts {
                     switchable: harness != HarnessId::Hermes,
                     saved_at: (harness != HarnessId::Hermes).then_some(slot.saved_at),
                     provider: provider_group(harness, slot.store_key.as_deref()),
+                    invalid: invalid.is_some(),
+                    invalid_reason: invalid,
                 });
             }
             for (_, u) in unreadable.iter().filter(|(h, _)| *h == harness) {
@@ -1025,6 +1058,8 @@ impl AgentAccounts {
                     switchable: false,
                     saved_at: None,
                     provider: provider_group(harness, u.store_key.as_deref()),
+                    invalid: false,
+                    invalid_reason: None,
                 });
             }
         }
@@ -1039,14 +1074,24 @@ impl AgentAccounts {
         harness: HarnessId,
         account_id: &str,
     ) -> Result<AgentAccountsSnapshot, EngineError> {
+        self.activate_with(harness, account_id, false).await
+    }
+
+    /// [`Self::activate`], `force` installing a login known to be rejected.
+    pub async fn activate_with(
+        &self,
+        harness: HarnessId,
+        account_id: &str,
+        force: bool,
+    ) -> Result<AgentAccountsSnapshot, EngineError> {
         if harness != HarnessId::ClaudeCode {
-            let activated = self.activate_unpublished(harness, account_id).await;
+            let activated = self.activate_unpublished(harness, account_id, force).await;
             return self.published(activated);
         }
         let accounts = self.clone();
         let account_id = account_id.to_owned();
         tokio::spawn(async move {
-            let activated = accounts.activate_unpublished(harness, &account_id).await;
+            let activated = accounts.activate_unpublished(harness, &account_id, force).await;
             accounts.published(activated)
         })
         .await
@@ -1057,6 +1102,7 @@ impl AgentAccounts {
         &self,
         harness: HarnessId,
         account_id: &str,
+        force: bool,
     ) -> Result<AgentAccountsSnapshot, EngineError> {
         if harness == HarnessId::Hermes {
             return Err(EngineError::Other(
@@ -1071,7 +1117,19 @@ impl AgentAccounts {
             _ => None,
         };
         *lock(&self.inner.claude_credentials) = None;
-        self.list_locked(false).await?;
+        let listed = self.list_locked(false).await?;
+        if !force
+            && let Some(row) = listed
+                .accounts
+                .iter()
+                .find(|a| a.harness == harness && a.id == account_id && a.invalid && !a.active)
+        {
+            let who = row.email.as_deref().unwrap_or("that account");
+            let why = row.invalid_reason.as_deref().unwrap_or("Key rejected — sign in again");
+            return Err(EngineError::Other(format!(
+                "Can't switch to {who}: {why}, or remove it."
+            )));
+        }
         let slot = self
             .read_slots(harness)
             .into_iter()
@@ -1091,7 +1149,12 @@ impl AgentAccounts {
                     self.set_claude_key(None)?;
                 }
             }
-            HarnessId::Codex => self.activate_codex(&slot)?,
+            HarnessId::Codex => {
+                // (The list above copied its dir's newest login into the
+                // slot.) The machine holds it from now on: the dir lets go.
+                self.activate_codex(&slot)?;
+                self.retire_codex_home_login(&slot.id).await;
+            }
             HarnessId::Cursor => self.write_cursor_auth(&slot.credentials)?,
             HarnessId::Grok => {
                 self.write_grok_entry(slot.store_key.as_deref(), &slot.credentials)?
@@ -1402,7 +1465,8 @@ impl AgentAccounts {
         }
         let live = self.live_account_key(slot.harness, store_key).await;
         let usable = match slot.harness {
-            HarnessId::Cursor => self.cursor_live_usable(),
+            // (A live key Cursor already rejected is no login to keep.)
+            HarnessId::Cursor => self.cursor_live_usable() && !self.cursor_live_rejected(),
             _ => live.is_some() || self.has_live_entry(slot.harness, store_key),
         };
         if usable && live.as_deref() != Some(slot.account_key.as_str()) {
@@ -1632,6 +1696,9 @@ impl AgentAccounts {
         }
         if !slot_removed && file.exists() {
             std::fs::remove_file(&file)?;
+        }
+        if harness == HarnessId::Codex {
+            self.remove_codex_home(account_id).await;
         }
         let result = self.list_locked(false).await;
         drop(ops);
@@ -3286,6 +3353,7 @@ impl AgentAccounts {
             saved_at: now_ms(),
             created_at: None,
             store_key: None,
+            user_id: None,
             credentials_verified: true,
             source_fingerprint: None,
         };
@@ -4138,6 +4206,21 @@ impl AgentAccounts {
             .is_some_and(|auth| cursor_key_usable(&auth))
     }
 
+    /// Whether the live Cursor key is one its usage probe saw rejected.
+    fn cursor_live_rejected(&self) -> bool {
+        let Some(detected) = self.detect_cursor() else {
+            return false;
+        };
+        let Some(slot) =
+            self.read_slot(HarnessId::Cursor, &slot_id_for(HarnessId::Cursor, &detected.account_key))
+        else {
+            return false;
+        };
+        let usage = lock(&self.inner.usage);
+        let entry = usage.get(&usage_key(HarnessId::Cursor, &slot.account_key));
+        invalid_reason(HarnessId::Cursor, &slot, entry).is_some()
+    }
+
     fn write_cursor_auth(&self, credentials: &serde_json::Value) -> Result<(), EngineError> {
         let file = &self.inner.config.cursor_sdk_auth_file;
         if let Some(dir) = file.parent() {
@@ -4252,7 +4335,13 @@ impl AgentAccounts {
                 }
             }
         }
-        self.write_slot(&Slot {
+        // Who a Cursor key belongs to is learned from the key itself (its
+        // usage probe): kept while the key is, dropped with a new one.
+        let user_id = existing_slot
+            .as_ref()
+            .filter(|existing| existing.credentials == *credentials)
+            .and_then(|existing| existing.user_id.clone());
+        let slot = Slot {
             id,
             harness,
             account_key: d.account_key.clone(),
@@ -4264,14 +4353,84 @@ impl AgentAccounts {
             store_key: d.store_key.clone(),
             credentials_verified: d.credentials_verified,
             source_fingerprint,
-        })?;
+            user_id,
+        };
+        self.write_slot(&slot)?;
         if !stale_ids.is_empty() {
             let dir = self.slots_dir(harness)?;
             for old_id in stale_ids {
                 remove_if_exists(&dir.join(format!("{old_id}.json")))?;
             }
         }
+        if harness == HarnessId::Cursor {
+            self.supersede_cursor_slots(&slot)?;
+        }
         Ok(())
+    }
+
+    /// One Cursor account, one slot. A browser login mints a NEW key each
+    /// time (and Cursor revokes the one it replaces), and a store that names
+    /// no email keys its slot by the key's digest — so a re-login used to
+    /// leave the old slot behind, holding a dead key that broke Cursor again
+    /// when switched to. Every slot of `slot`'s account (same email, or the
+    /// same Cursor user once a probe has said) is folded into the one with
+    /// the newest key: the others are deleted, the survivor keeps the
+    /// oldest's place in the list, and if a superseded key was the live one
+    /// the newest goes live in its place.
+    fn supersede_cursor_slots(&self, slot: &Slot) -> Result<(), EngineError> {
+        let slots = self.read_slots(HarnessId::Cursor);
+        let same: Vec<&Slot> = slots
+            .iter()
+            .filter(|other| other.id == slot.id || same_cursor_account(other, slot))
+            .collect();
+        if same.len() < 2 {
+            return Ok(());
+        }
+        let Some(keep) = same.iter().copied().max_by_key(|s| cursor_key_age(s)) else {
+            return Ok(());
+        };
+        let live_key = read_json(&self.inner.config.cursor_sdk_auth_file)
+            .and_then(|auth| str_field(&auth, "apiKey"));
+        let mut place = keep.created_at.unwrap_or(keep.saved_at);
+        let mut was_live = false;
+        let dir = self.slots_dir(HarnessId::Cursor)?;
+        for old in same.iter().filter(|s| s.id != keep.id) {
+            place = place.min(old.created_at.unwrap_or(old.saved_at));
+            was_live |= live_key.is_some() && str_field(&old.credentials, "apiKey") == live_key;
+            tracing::info!(slot = %old.id, kept = %keep.id, "cursor: a re-login replaced an older key's slot");
+            remove_if_exists(&dir.join(format!("{}.json", old.id)))?;
+        }
+        if keep.created_at != Some(place) {
+            let mut moved = keep.clone();
+            moved.created_at = Some(place);
+            let json = serde_json::to_string_pretty(&moved)
+                .map_err(|e| EngineError::Other(format!("serialize slot: {e}")))?;
+            write_file_atomic(&dir.join(format!("{}.json", moved.id)), json.as_bytes(), true)?;
+        }
+        if was_live {
+            self.write_cursor_auth(&keep.credentials)?;
+        }
+        Ok(())
+    }
+
+    /// What a probe learned about who a Cursor key belongs to, saved into
+    /// its slot (which may then replace an older slot of the same account).
+    fn learn_cursor_user(&self, slot: &Slot, user_id: String) {
+        // (The slot as it is now: a list may have re-snapshotted it, or a
+        // re-login superseded it, since the probe started.)
+        let Some(mut current) = self.read_slot(HarnessId::Cursor, &slot.id) else {
+            return;
+        };
+        if current.credentials != slot.credentials || current.user_id.as_deref() == Some(&user_id) {
+            return;
+        }
+        current.user_id = Some(user_id);
+        let saved = self
+            .write_slot(&current)
+            .and_then(|()| self.supersede_cursor_slots(&current));
+        if let Err(err) = saved {
+            tracing::warn!(slot = %slot.id, error = %err, "cursor identity write-back failed");
+        }
     }
 
     fn read_slot(&self, harness: HarnessId, id: &str) -> Option<Slot> {
@@ -5102,6 +5261,11 @@ impl AgentAccounts {
         .await?;
         let access_token =
             str_field(&session, "accessToken").ok_or_else(|| schema_error("cursor", &session))?;
+        // The session names the Cursor user the key belongs to: what folds a
+        // re-login's slot into the account's earlier one.
+        if let Some(user_id) = jwt_claims(&access_token).and_then(|claims| str_field(&claims, "sub")) {
+            self.learn_cursor_user(slot, user_id);
+        }
         let body = probe_json(
             "cursor",
             "usage",
@@ -5987,6 +6151,8 @@ impl AntigravityLogin {
             switchable: false,
             saved_at: None,
             provider: None,
+            invalid: false,
+            invalid_reason: None,
         }
     }
 }
@@ -6861,6 +7027,38 @@ fn parse_cursor_auth(auth: serde_json::Value) -> Option<Detected> {
     })
 }
 
+fn same_cursor_account(a: &Slot, b: &Slot) -> bool {
+    let email = |slot: &Slot| {
+        str_field(&slot.credentials, "email")
+            .map(|email| email.trim().to_ascii_lowercase())
+            .filter(|email| !email.is_empty())
+    };
+    let same = |x: Option<String>, y: Option<String>| x.is_some() && x == y;
+    same(email(a), email(b)) || same(a.user_id.clone(), b.user_id.clone())
+}
+
+fn cursor_key_age(slot: &Slot) -> (i64, i64, i64) {
+    let field = |name: &str| slot.credentials.get(name).and_then(|v| v.as_i64()).unwrap_or(0);
+    (
+        field("createdAtMs"),
+        field("apiKeyExpiresAtMs"),
+        slot.created_at.unwrap_or(slot.saved_at),
+    )
+}
+
+fn invalid_reason(harness: HarnessId, slot: &Slot, entry: Option<&UsageEntry>) -> Option<String> {
+    if harness != HarnessId::Cursor {
+        return None;
+    }
+    if str_field(&slot.credentials, "apiKey").is_some() && !cursor_key_usable(&slot.credentials) {
+        return Some("Key expired — sign in again".into());
+    }
+    let entry = entry?;
+    let rejected = matches!(entry.error, Some(ProbeError::Unauthorized { .. }))
+        && entry.credentials.as_deref() == Some(credentials_fingerprint(&slot.credentials).as_str());
+    rejected.then(|| "Key rejected — sign in again".into())
+}
+
 fn cursor_key_usable(auth: &serde_json::Value) -> bool {
     str_field(auth, "apiKey").is_some()
         && auth
@@ -6996,6 +7194,10 @@ fn usage_error_message(
         ProbeError::RateLimited { .. } => format!("Rate limited by {provider}{retry}"),
         ProbeError::Unauthorized { .. } if harness == HarnessId::Devin => {
             "Signed out — sign in again".to_string()
+        }
+        // A Cursor key is never refreshed: rejected is revoked, live or not.
+        ProbeError::Unauthorized { .. } if harness == HarnessId::Cursor => {
+            "Key rejected — sign in again".to_string()
         }
         ProbeError::Unauthorized { .. } if active => {
             format!(
@@ -8285,6 +8487,7 @@ mod tests {
                 store_key: None,
                 credentials_verified: false,
                 source_fingerprint: None,
+                user_id: None,
             })
             .unwrap();
 
@@ -8328,6 +8531,7 @@ mod tests {
                 store_key: None,
                 credentials_verified: false,
                 source_fingerprint: None,
+                user_id: None,
             })
             .unwrap();
         let detected = antigravity_file_login(&token2, Some("bob@example.com".into())).unwrap();
@@ -8559,6 +8763,7 @@ mod tests {
                 store_key: None,
                 credentials_verified: false,
                 source_fingerprint: None,
+                user_id: None,
             })
             .unwrap();
         accounts
@@ -8574,6 +8779,7 @@ mod tests {
                 store_key: None,
                 credentials_verified: false,
                 source_fingerprint: Some("fp-working".into()),
+                user_id: None,
             })
             .unwrap();
 
@@ -8625,6 +8831,7 @@ mod tests {
                 store_key: None,
                 credentials_verified: false,
                 source_fingerprint: None,
+                user_id: None,
             })
             .unwrap();
         accounts
@@ -8640,6 +8847,7 @@ mod tests {
                 store_key: None,
                 credentials_verified: false,
                 source_fingerprint: None,
+                user_id: None,
             })
             .unwrap();
 
@@ -8717,6 +8925,7 @@ mod tests {
                 store_key: None,
                 credentials_verified: false,
                 source_fingerprint: Some(antigravity_credential_fingerprint(&original_live)),
+                user_id: None,
             })
             .unwrap();
 
@@ -8823,6 +9032,7 @@ mod tests {
                 store_key: None,
                 credentials_verified: false,
                 source_fingerprint: None,
+                user_id: None,
             })
             .unwrap();
         accounts
@@ -8838,6 +9048,7 @@ mod tests {
                 store_key: None,
                 credentials_verified: false,
                 source_fingerprint: None,
+                user_id: None,
             })
             .unwrap();
         accounts
@@ -8853,6 +9064,7 @@ mod tests {
                 store_key: None,
                 credentials_verified: false,
                 source_fingerprint: None,
+                user_id: None,
             })
             .unwrap();
 
@@ -10507,6 +10719,7 @@ sys.exit(0)
             store_key: None,
             credentials_verified: false,
             source_fingerprint: None,
+            user_id: None,
         };
         assert!(codex_slot_auth(&slot).is_err());
         slot.credentials["tokens"]["account_id"] = serde_json::json!("account-alice");
@@ -11395,6 +11608,7 @@ mod login_tests {
             store_key: None,
             credentials_verified: true,
             source_fingerprint: None,
+            user_id: None,
         }
     }
 
@@ -12472,6 +12686,7 @@ mod snapshot_watch_tests {
             store_key: None,
             credentials_verified: true,
             source_fingerprint: None,
+            user_id: None,
         };
         accounts.write_slot(&slot_a).unwrap();
 
@@ -12598,6 +12813,7 @@ mod snapshot_watch_tests {
             store_key: None,
             credentials_verified: true,
             source_fingerprint: None,
+            user_id: None,
         };
         accounts.activate_claude(&slot_b).await.unwrap();
         *lock(&BEFORE_CREATE_NEW_COMMIT) = None;
@@ -12650,6 +12866,7 @@ mod snapshot_watch_tests {
             store_key: None,
             credentials_verified: true,
             source_fingerprint: None,
+            user_id: None,
         };
         adopt_accounts.adopt_if_live(&slot_a).await.unwrap();
         *lock(&BEFORE_CREATE_NEW_COMMIT) = None;
@@ -13027,6 +13244,7 @@ mod snapshot_watch_tests {
                 store_key: None,
                 credentials_verified: true,
                 source_fingerprint: None,
+                user_id: None,
             })
             .unwrap();
 
@@ -13091,6 +13309,7 @@ mod snapshot_watch_tests {
             store_key: None,
             credentials_verified: true,
             source_fingerprint: None,
+            user_id: None,
         };
         let legacy_slot = Slot {
             id: slot_id_for(HarnessId::ClaudeCode, "restore-legacy-acct"),
@@ -13122,6 +13341,7 @@ mod snapshot_watch_tests {
             store_key: None,
             credentials_verified: false,
             source_fingerprint: None,
+            user_id: None,
         };
         let slot_b = Slot {
             id: slot_id_for(HarnessId::ClaudeCode, "restore-acct-b"),
@@ -13147,6 +13367,7 @@ mod snapshot_watch_tests {
             store_key: None,
             credentials_verified: true,
             source_fingerprint: None,
+            user_id: None,
         };
         let slot_c = Slot {
             id: slot_id_for(HarnessId::ClaudeCode, "restore-acct-c"),
@@ -13172,6 +13393,7 @@ mod snapshot_watch_tests {
             store_key: None,
             credentials_verified: true,
             source_fingerprint: None,
+            user_id: None,
         };
         first.write_slot(&slot_a).unwrap();
         first.write_slot(&legacy_slot).unwrap();

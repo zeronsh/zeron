@@ -4,7 +4,7 @@ use serde::Serialize;
 
 use super::capability;
 use super::files::hash_files_checked;
-use super::manifest::{MANIFEST_FILE, Manifest, McpSpec, ToolSpec, UiSpec, check_id};
+use super::manifest::{MANIFEST_FILE, Manifest, McpSpec, SwitchSpec, ToolSpec, UiSpec, check_id};
 use super::signing::{FileHashes, SigCheck, check, content_hash};
 use super::status::{Author, Decision, Facts, State, Status, Verdict, decide};
 
@@ -277,6 +277,10 @@ pub struct PluginItem {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub builtin: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub default_off: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<serde_json::Value>,
@@ -391,6 +395,8 @@ pub fn entry(inspected: Inspected, author: Author, state: &State) -> Entry {
         mcp: manifest.is_some_and(|m| m.mcp.is_some()),
         error: inspected.error.clone(),
         builtin: false,
+        scope: None,
+        default_off: false,
         source: None,
         update: None,
         icon_svg: inspected.icon_svg.clone(),
@@ -407,18 +413,26 @@ pub fn entry(inspected: Inspected, author: Author, state: &State) -> Entry {
     }
 }
 
-pub fn builtin_entry(inspected: Inspected, off: bool) -> Entry {
+pub fn builtin_entry(inspected: Inspected, chosen: Option<bool>) -> Entry {
+    let switch = builtin_switch(&inspected);
     let mut entry = entry(inspected, Author::Zeron, &State::default());
     entry.item.builtin = true;
     entry.item.own = false;
+    entry.item.scope = switch.account.then(|| "account".to_owned());
+    entry.item.default_off = switch.default_off;
     if entry.item.status != Status::Broken {
-        entry.item.status = if off { Status::Off } else { Status::On };
+        let on = chosen.unwrap_or(!switch.default_off);
+        entry.item.status = if on { Status::On } else { Status::Off };
         entry.item.allowed = entry.item.permissions.clone();
         entry.item.allowed.sort();
         entry.item.ask = Vec::new();
         entry.item.digest_diff = None;
     }
     entry
+}
+
+pub fn builtin_switch(inspected: &Inspected) -> SwitchSpec {
+    inspected.manifest.as_ref().map(|m| m.switch).unwrap_or_default()
 }
 
 /// The plugin folders under `plugins_dir` (dot entries are not plugins).

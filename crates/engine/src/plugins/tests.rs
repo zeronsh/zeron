@@ -1031,6 +1031,213 @@ async fn plugins_zeron_s_own_are_allowed_what_they_ask_turn_off_and_never_go() {
     assert_eq!((on["status"].as_str(), on["allowed"].as_array().map(Vec::len)), (Some("on"), Some(3)));
 }
 
+/// An engine scans as it starts, before any window has said where Zeron's
+/// own plugins are (`SetBuiltinPlugins`), and a headless one never hears it:
+/// a built-in's switch must outlive those scans, not be forgotten as a
+/// plugin that's gone.
+#[tokio::test]
+async fn plugins_a_builtin_s_switch_survives_scans_that_cant_see_it() {
+    let f = fixture();
+    let shipped = f.data.join("app-plugins");
+    std::fs::create_dir_all(&shipped).unwrap();
+    write_plugin(&shipped, "github", serde_json::json!({ "name": "GitHub", "permissions": ["ui.add"] }), None);
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true })).await.unwrap();
+    call(&f.plugins, methods::SET_PLUGIN_OFF, serde_json::json!({ "id": "github", "off": true })).await.unwrap();
+
+    // The engine restarts: a fresh service on the same data scans with no
+    // window yet.
+    let restarted = Plugins::new(&f.data, "dev-1");
+    restarted.rescan().await;
+    assert!(
+        State::load(f.plugins.plugins_dir()).builtin_off.contains("github"),
+        "the off switch is still saved"
+    );
+    // The window attaches: still off.
+    call(&restarted, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true })).await.unwrap();
+    assert_eq!(item(&restarted, "github").await["status"], "off");
+}
+
+fn workspace(data: &Path, device: &str, platform: &str) -> crate::WorkspaceHost {
+    let store = data.join(format!("ws-{device}"));
+    std::fs::create_dir_all(&store).unwrap();
+    crate::WorkspaceHost::open(
+        Arc::new(zeron_sync::DocsStore::open(&store).unwrap()),
+        crate::WorkspaceHostConfig {
+            device_id: device.into(),
+            device_name: device.into(),
+            platform: platform.into(),
+            org_id: "test-org".into(),
+            user_id: "test-user".into(),
+            edge: None,
+            local_only: false,
+        },
+    )
+    .unwrap()
+}
+
+/// `"switch": { "default": "off" }`: one of Zeron's own that's off until
+/// it's turned on, on this device, and stays as chosen through a restart.
+#[tokio::test]
+async fn plugins_a_builtin_can_be_off_until_turned_on() {
+    let f = fixture();
+    let shipped = f.data.join("app-plugins");
+    std::fs::create_dir_all(&shipped).unwrap();
+    write_plugin(&shipped, "quiet", serde_json::json!({ "name": "Quiet", "switch": { "default": "off" } }), None);
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true })).await.unwrap();
+    let quiet = item(&f.plugins, "quiet").await;
+    assert_eq!((quiet["status"].as_str(), quiet["default_off"].as_bool()), (Some("off"), Some(true)), "{quiet}");
+    assert!(quiet.get("scope").is_none(), "this device's switch: {quiet}");
+    assert!(!f.plugins.is_on("quiet"));
+
+    call(&f.plugins, methods::SET_PLUGIN_OFF, serde_json::json!({ "id": "quiet", "off": false })).await.unwrap();
+    assert_eq!(item(&f.plugins, "quiet").await["status"], "on");
+    assert!(f.plugins.is_on("quiet"));
+    let restarted = Plugins::new(&f.data, "dev-1");
+    restarted.rescan().await;
+    call(&restarted, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true })).await.unwrap();
+    assert_eq!(item(&restarted, "quiet").await["status"], "on", "turned on stays on");
+
+    // Anyone else's plugin saying so is on once allowed, as ever.
+    write_plugin(f.plugins.plugins_dir(), "mine", serde_json::json!({ "switch": { "default": "off", "scope": "account" } }), None);
+    f.plugins.rescan().await;
+    let mine = item(&f.plugins, "mine").await;
+    assert_eq!(mine["status"], "pending", "{mine}");
+    assert!(mine.get("scope").is_none() && mine.get("default_off").is_none(), "{mine}");
+}
+
+/// `"switch": { "scope": "account" }`: the switch is the account's (a
+/// synced registry row), never this device's `.state.json`; off by default
+/// on a fresh install and on an upgrade that finds a device decision.
+#[tokio::test]
+async fn plugins_an_account_switch_is_written_for_the_account_and_watched() {
+    let f = fixture();
+    let ws = workspace(&f.data, "dev-1", "linux");
+    f.plugins.set_workspace(ws.clone());
+    let shipped = f.data.join("app-plugins");
+    std::fs::create_dir_all(&shipped).unwrap();
+    write_plugin(
+        &shipped,
+        "orchestrators",
+        serde_json::json!({ "name": "Orchestrators", "switch": { "default": "off", "scope": "account" } }),
+        None,
+    );
+    // A device decision saying on (an older build's) counts for nothing.
+    f.plugins
+        .update_state(|state| {
+            let mut d = scan::builtin_entry(scan::inspect(&shipped.join("orchestrators"), true), None).facts().record(true);
+            d.off = false;
+            state.decisions.insert("orchestrators".into(), d);
+        })
+        .unwrap();
+    let mut watched = f.plugins.watch("orchestrators");
+    assert!(!*watched.borrow());
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true })).await.unwrap();
+    let orch = item(&f.plugins, "orchestrators").await;
+    assert_eq!(
+        (orch["status"].as_str(), orch["scope"].as_str(), orch["default_off"].as_bool()),
+        (Some("off"), Some("account"), Some(true)),
+        "{orch}"
+    );
+    assert!(!f.plugins.is_on("orchestrators"));
+
+    let on = call(&f.plugins, methods::SET_PLUGIN_OFF, serde_json::json!({ "id": "orchestrators", "off": false })).await.unwrap();
+    assert_eq!(on["status"], "on", "{on}");
+    assert_eq!(ws.plugin_switch("orchestrators"), Some(true), "written for the account");
+    assert!(f.plugins.is_on("orchestrators"));
+    tokio::time::timeout(Duration::from_secs(2), watched.changed()).await.unwrap().unwrap();
+    assert!(*watched.borrow_and_update());
+    let state = State::load(f.plugins.plugins_dir());
+    assert!(
+        !state.builtin_off.contains("orchestrators") && !state.decisions.contains_key("orchestrators"),
+        "this device's old choice is no consent and no switch of the account's: {state:?}"
+    );
+
+    // Changed by the account (another device): read at once, before a rescan.
+    ws.set_plugin_switch("orchestrators", false).unwrap();
+    assert!(!f.plugins.is_on("orchestrators"));
+    f.plugins.rescan().await;
+    assert_eq!(item(&f.plugins, "orchestrators").await["status"], "off");
+    assert!(!*watched.borrow_and_update());
+}
+
+/// A headless or Cloud engine never hears where Zeron's own plugins are:
+/// it follows the account's switch by id, with no files; and a Cloud
+/// machine can't set it.
+#[tokio::test]
+async fn plugins_an_engine_without_the_files_follows_the_account_switch() {
+    let f = fixture();
+    let ws = workspace(&f.data, "devbox", "linux");
+    f.plugins.set_workspace(ws.clone());
+    f.plugins.rescan().await;
+    assert!(!f.plugins.is_on("orchestrators"), "no files, no switch: off");
+    let mut watched = f.plugins.watch("orchestrators");
+    ws.set_plugin_switch("orchestrators", true).unwrap();
+    assert!(f.plugins.is_on("orchestrators"));
+    // (`start` follows the switches; here the rescan it kicks tells them.)
+    f.plugins.rescan().await;
+    tokio::time::timeout(Duration::from_secs(2), watched.changed()).await.unwrap().unwrap();
+    assert!(*watched.borrow());
+    assert!(!f.plugins.is_on("something-else"));
+
+    let cloud = fixture();
+    cloud.plugins.set_workspace(workspace(&cloud.data, "cloud-1", zeron_proto::CLOUD_PLATFORM));
+    let shipped = cloud.data.join("app-plugins");
+    std::fs::create_dir_all(&shipped).unwrap();
+    write_plugin(&shipped, "orchestrators", serde_json::json!({ "switch": { "default": "off", "scope": "account" } }), None);
+    call(&cloud.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true })).await.unwrap();
+    let refused = call(&cloud.plugins, methods::SET_PLUGIN_OFF, serde_json::json!({ "id": "orchestrators", "off": false }))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("whole account"), "{refused}");
+}
+
+/// What was allowed for a plugin whose folder went (by hand, not
+/// `RemovePlugin`) is never another plugin's under its id: not one made
+/// here before a rescan, not one copied in after scans that couldn't see
+/// Zeron's own (where only an on/off switch is kept, which allows nothing).
+#[tokio::test]
+async fn plugins_consent_for_a_gone_plugin_is_never_inherited_under_its_id() {
+    let f = fixture();
+    let allow = |id: &'static str| {
+        let plugins = f.plugins.clone();
+        async move {
+            plugins.rescan().await;
+            let hash = item(&plugins, id).await["hash"].as_str().unwrap().to_owned();
+            call(&plugins, methods::DECIDE_PLUGIN, serde_json::json!({ "id": id, "allow": true, "hash": hash }))
+                .await
+                .unwrap()
+        }
+    };
+    // X, someone's (unsigned), allowed `network` and `ui.add`.
+    write_plugin(f.plugins.plugins_dir(), "focus", serde_json::json!({ "permissions": ["ui.add", "network"] }), None);
+    assert_eq!(allow("focus").await["status"], "on");
+    // Its folder goes by hand, and a plugin is made here under its id
+    // before any rescan: it asks for what it wants, nothing inherited.
+    std::fs::remove_dir_all(f.plugins.plugins_dir().join("focus")).unwrap();
+    let made = call(
+        &f.plugins,
+        methods::NEW_PLUGIN,
+        serde_json::json!({ "id": "focus", "name": "Focus", "permissions": ["network"] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(made["status"], "pending", "{made}");
+    assert_eq!(made["allowed"], serde_json::json!([]), "{made}");
+
+    // Y allowed, gone by hand, scanned (no window: Zeron's own unknown),
+    // then a different plugin copied in as Y: asked again.
+    write_plugin(f.plugins.plugins_dir(), "notes", serde_json::json!({ "permissions": ["ui.add"] }), None);
+    assert_eq!(allow("notes").await["status"], "on");
+    std::fs::remove_dir_all(f.plugins.plugins_dir().join("notes")).unwrap();
+    f.plugins.rescan().await;
+    let state = State::load(f.plugins.plugins_dir());
+    assert!(!state.decisions.contains_key("notes"), "its consent went: {state:?}");
+    write_plugin(f.plugins.plugins_dir(), "notes", serde_json::json!({ "permissions": ["ui.add"], "description": "another" }), None);
+    f.plugins.rescan().await;
+    let other = item(&f.plugins, "notes").await;
+    assert_eq!((other["status"].as_str(), other["allowed"].clone()), (Some("pending"), serde_json::json!([])), "{other}");
+}
+
 #[tokio::test]
 async fn plugins_zeron_s_own_load_from_the_app_s_folder_with_none_of_yours_beside_it() {
     let f = fixture();
@@ -2236,7 +2443,13 @@ async fn plugins_set_builtin_enforces_packaged_verification_and_gates_dev_roots(
         .iter()
         .filter_map(|p| p["id"].as_str())
         .collect();
-    assert_eq!(ids, vec!["git", "github", "parallax-scenes"]);
+    assert_eq!(ids, vec!["git", "github", "orchestrators", "parallax-scenes"]);
+    let orch = list["plugins"].as_array().unwrap().iter().find(|p| p["id"] == "orchestrators").unwrap();
+    assert_eq!(
+        (orch["status"].as_str(), orch["scope"].as_str(), orch["default_off"].as_bool()),
+        (Some("off"), Some("account"), Some(true)),
+        "{orch}"
+    );
 
     // 2. Adding an unlisted folder or unlisted file causes packaged registration to FAIL.
     write_plugin(&builtins, "rogue", serde_json::json!({ "name": "Rogue", "permissions": ["ui.add"] }), None);
@@ -2331,8 +2544,8 @@ async fn plugins_set_builtin_enforces_packaged_verification_and_gates_dev_roots(
     )
     .unwrap();
     assert_eq!(
-        own_res.packaged.as_ref().map(|p| p.allowlist.len()),
-        Some(zeron_update::REQUIRED_BUILTIN_PLUGINS.len()),
+        own_res.packaged.as_ref().map(|p| p.allowlist.clone()),
+        Some(super::embedded_builtin_plugin_ids().collect::<HashSet<String>>()),
     );
     let own_install = super::BundledInstallSpec {
         resource_root: mac_own.join("Contents/Resources"),
@@ -2564,7 +2777,7 @@ async fn plugins_packaged_builtin_integrity_is_rechecked_on_every_rescan() {
         .unwrap();
     assert_eq!(ok_list["roots"]["builtin"], true);
     assert_eq!(ok_list["roots"]["builtin_integrity_failed"], false);
-    assert_eq!(ok_list["plugins"].as_array().unwrap().len(), 3);
+    assert_eq!(ok_list["plugins"].as_array().unwrap().len(), 4);
 
     // 1. Adding an unlisted file inside an existing built-in invalidates the packaged root on rescan.
     std::fs::write(builtins.join("git/unlisted.luau"), "return 'evil'").unwrap();
@@ -2586,7 +2799,7 @@ async fn plugins_packaged_builtin_integrity_is_rechecked_on_every_rescan() {
     let recovered = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
     assert_eq!(recovered["roots"]["builtin"], true);
     assert_eq!(recovered["roots"]["builtin_integrity_failed"], false);
-    assert_eq!(recovered["plugins"].as_array().unwrap().len(), 3);
+    assert_eq!(recovered["plugins"].as_array().unwrap().len(), 4);
 
     // 2. Editing an existing built-in file in place (same filename, same directory identity)
     //    fails SHA-256 verification on rescan AND signals builtin_integrity_failed.
@@ -2629,7 +2842,7 @@ async fn plugins_packaged_builtin_integrity_is_rechecked_on_every_rescan() {
     let restored = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
     assert_eq!(restored["roots"]["builtin"], true);
     assert_eq!(restored["roots"]["builtin_integrity_failed"], false);
-    assert_eq!(restored["plugins"].as_array().unwrap().len(), 3);
+    assert_eq!(restored["plugins"].as_array().unwrap().len(), 4);
 
     // 3. Replacing `plugins-builtin` with a symlink to a moved copy invalidates it on rescan.
     #[cfg(unix)]
@@ -3500,7 +3713,7 @@ async fn plugins_transient_child_read_error_does_not_trigger_builtin_integrity_f
     );
     assert_eq!(
         during["plugins"].as_array().unwrap().len(),
-        3,
+        4,
         "cached built-ins should stay preserved across transient child read errors: {during}"
     );
     assert_eq!(git_snapshot_during, git_snapshot_before);
@@ -3573,7 +3786,7 @@ async fn plugins_transient_macos_info_plist_read_error_preserves_cached_builtins
         during["roots"]["builtin_integrity_failed"], false,
         "transient Info.plist EACCES must NOT report builtin_integrity_failed: {during}"
     );
-    assert_eq!(during["plugins"].as_array().unwrap().len(), 3);
+    assert_eq!(during["plugins"].as_array().unwrap().len(), 4);
     assert_eq!(git_during["snapshot"].as_str(), Some(git_snapshot_before.as_str()));
     assert!(entry_exists_during);
 }
@@ -7775,7 +7988,7 @@ async fn plugins_forged_manifest_rejected_on_fresh_restart_against_embedded_dige
         .unwrap();
     assert_eq!(ok_list["roots"]["builtin"], true);
     assert_eq!(ok_list["roots"]["builtin_integrity_failed"], false);
-    assert_eq!(ok_list["plugins"].as_array().unwrap().len(), 3);
+    assert_eq!(ok_list["plugins"].as_array().unwrap().len(), 4);
 
     // 2. Attacker substitutes `plugins-builtin/git/init.luau` AND rewrites
     //    `package-manifest.json` with internally consistent digests & matching
@@ -8927,6 +9140,8 @@ fn plugins_annotate_discards_cached_update_when_source_changes_with_same_hash() 
         mcp: false,
         error: None,
         builtin: false,
+        scope: None,
+        default_off: false,
         source: None,
         source_indeterminate: false,
         update: None,

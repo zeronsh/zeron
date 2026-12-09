@@ -264,7 +264,7 @@ fn steer(rig: &Rig, prompt: &str, id: &str) {
         .doc_host
         .queue_command(
             CHAT,
-            SessionCommandPayload::Steer {
+            SessionCommandPayload::Steer { injected: None,
                 prompt: prompt.into(),
                 message_id: Some(id.into()),
             },
@@ -592,6 +592,7 @@ async fn steer_writes_user_message_first_and_unsolicited_interrupted_preserves_s
         .queue_command(
             CHAT,
             SessionCommandPayload::Run {
+                injected: None,
                 message_id: "opening".into(),
                 request: RunRequest {
                     mcp: None,
@@ -832,6 +833,7 @@ async fn background_tool_result_after_steer_persists_to_opening_segment_and_idle
         .queue_command(
             CHAT,
             SessionCommandPayload::Run {
+                injected: None,
                 message_id: "u1".into(),
                 request: RunRequest {
                     mcp: None,

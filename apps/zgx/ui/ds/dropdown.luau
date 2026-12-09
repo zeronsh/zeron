@@ -14,6 +14,7 @@ local Skeleton = require("@self/skeleton")
 local control = require("@self/control")
 local locale = require("@self/locale")
 local EditorMenu = require("@self/editor_menu")
+local Button = require("@self/button")
 
 export type Item = {
 	value: string,
@@ -31,6 +32,14 @@ export type Item = {
 	hint_when_found: boolean?,
 	private: boolean?,
 	tag: string?,
+	-- No tile at its start: a list whose rows are all one kind of thing,
+	-- told apart by their words alone (a machine's sizes). Its tag then
+	-- follows its name, a suffix to it, with what ends the row
+	-- (`trailing_item`) holding the right edge.
+	bare: boolean?,
+	-- More about it than its row says, under the pointer (a size's full
+	-- specs).
+	tooltip: string?,
 	warn: boolean?,
 	disabled: boolean?,
 }
@@ -43,7 +52,8 @@ export type Menu = {
 	on_click: (() -> ())?,
 }
 export type Action = { label: string | Message | () -> string, icon: Icon.Name, on_click: (() -> ())?, shown: (() -> boolean)? }
-export type Empty = { title: string | Message, hint: (string | Message)? }
+export type EmptyAction = { label: string | Message, on_click: () -> () }
+export type Empty = { title: string | Message, hint: (string | Message)?, action: EmptyAction?, loading: boolean? }
 export type Tone = "filled" | "ghost" | "chip"
 export type Props = {
 	value: State<string?>,
@@ -1161,7 +1171,11 @@ return ui.component(function(props: Props): Node
 							else nil,
 						opacity = if item.disabled then ui.raw(0.45, "a choice out of reach, dimmed") else nil,
 						cursor = if item.disabled then "default" else nil,
-						tile(item),
+						tooltip = item.tooltip,
+						-- (Beside the panel, never over the rows round it.)
+						tooltip_placement = if item.tooltip then { side = "right", align = "center", offset = 12 } else nil,
+						tooltip_delay = if item.tooltip then 500 else nil,
+						if item.bare then nil else tile(item),
 						if item.description
 							then ui.column {
 								grow = 1,
@@ -1194,11 +1208,33 @@ return ui.component(function(props: Props): Node
 									wrap = true,
 								},
 							}
+							elseif item.bare then ui.row {
+								grow = 1,
+								min_w = 0,
+								gap = "$space.2",
+								items = "center",
+								-- (Short of room, the tag gives way, never the name.)
+								ui.text {
+									item.label,
+									shrink = 0,
+									text_size = "$font.size.md",
+									color = "$text.primary",
+								},
+								if item.tag
+									then FadeText {
+										item.tag,
+										shrink = 1,
+										min_w = 0,
+										text_size = "$font.size.xs",
+										color = "$text.tertiary",
+									}
+									else nil,
+							}
 							elseif item.hint then named(item, function(): boolean
 								return hi:get() == item.value
 							end)
 							else text(item_label),
-						if item.tag
+						if item.tag and not item.bare
 							then ui.text {
 								item.tag,
 								literal = true,
@@ -1250,10 +1286,13 @@ return ui.component(function(props: Props): Node
 						hint = if q ~= "" then locale.s("ds.dropdown.nothing_matches", { query = q }) else nil,
 					}
 				end
+				local function waiting(): boolean
+					return (props.loading ~= nil and props.loading()) or (props.empty ~= nil and said().loading == true)
+				end
 				local function nothing(): { Node }
 					return {
 						ui.show(function()
-							return #shown:get() == 0 and props.loading ~= nil and props.loading()
+							return #shown:get() == 0 and waiting()
 						end, ui.column {
 							w_full = true,
 							gap = "$zeron.list.gap",
@@ -1262,7 +1301,7 @@ return ui.component(function(props: Props): Node
 							Skeleton.Bar { w_full = true, h = ROW, rounded = Menu.row_radius() },
 						}),
 						ui.show(function()
-							return #shown:get() == 0 and not (props.loading ~= nil and props.loading())
+							return #shown:get() == 0 and not waiting()
 						end, ui.column {
 							w_full = true,
 							h = if props.expanded
@@ -1313,6 +1352,31 @@ return ui.component(function(props: Props): Node
 								align = "center",
 								wrap = true,
 								w_full = true,
+							}),
+							-- What fills it, where there's a way ("Retry"), read as
+							-- it's pressed: the message is made again as it changes.
+							ui.show(function(): boolean
+								return said().action ~= nil
+							end, ui.div {
+								pt = "$zeron.space.tight",
+								Button {
+									tone = "secondary",
+									size = "xs",
+									label = function(): string
+										local a = said().action
+										return if a then control.text(a.label) or "" else ""
+									end,
+									on_click = function()
+										local a = said().action
+										if a then
+											a.on_click()
+										end
+									end,
+									function(): string
+										local a = said().action
+										return if a then control.text(a.label) or "" else ""
+									end,
+								},
 							}),
 						}),
 					}

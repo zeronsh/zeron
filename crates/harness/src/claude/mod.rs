@@ -36,6 +36,8 @@ use wire::{
     deny_response,
 };
 
+const ROUTER_DISALLOWED: &str = "Agent,Task,Workflow,Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,CronCreate,CronDelete";
+
 const WAIT_ON_BACKGROUND_NOTE: &str = "\
 When you start background work you will come back to once it finishes (a test run, a build, a \
 long check) and you end your turn before it finishes, call the Zeron tool wait_on_background \
@@ -525,22 +527,32 @@ impl ClaudeHarness {
                 }
                 cmd.env("ENABLE_CLAUDEAI_MCP_SERVERS", "false");
             }
+            let router = request.mcp.as_ref().is_some_and(McpServer::router_only);
+            let mut appended: Vec<&str> = Vec::new();
             if let Some(instr) = request
                 .system_instructions
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                cmd.args(["--append-system-prompt", instr]);
+                appended.push(instr);
             } else if !config.zeron_left_out
                 && request
                     .mcp
                     .as_ref()
                     .is_some_and(McpServer::waits_on_background)
             {
-                cmd.args(["--append-system-prompt", WAIT_ON_BACKGROUND_NOTE]);
+                appended.push(WAIT_ON_BACKGROUND_NOTE);
             }
-            if request.disable_native_subagents
+            if router {
+                appended.push(zeron_proto::orchestration::role_prompts::BRAIN_DUMP);
+            }
+            if !appended.is_empty() {
+                cmd.args(["--append-system-prompt", &appended.join("\n\n")]);
+            }
+            if router {
+                cmd.arg(format!("--disallowedTools={ROUTER_DISALLOWED}"));
+            } else if request.disable_native_subagents
                 || request
                     .mcp
                     .as_ref()
@@ -2490,6 +2502,12 @@ mod tests {
         assert_eq!(appended(Some(server(&[waits]))), None);
         assert_eq!(appended(Some(server(&[]))), None);
         assert_eq!(appended(None), None);
+        // The Brain dump: its routing rules in the system prompt, beside the
+        // waiting note when it has one.
+        let router = (McpServer::ROUTER_ONLY_ENV, "1");
+        let both = appended(Some(server(&[(McpServer::CHAT_ID_ENV, "c1"), router, waits]))).unwrap();
+        assert!(both.contains(WAIT_ON_BACKGROUND_NOTE));
+        assert!(both.contains(zeron_proto::orchestration::role_prompts::BRAIN_DUMP));
     }
 }
 

@@ -173,6 +173,7 @@ fn project(
             last_turn_outcome: None,
             terminal_activity: None,
             waiting: None,
+            live: Default::default(),
             blocked_on_wait: false,
         });
         row.terminal_activity = Some(activity.clone());
@@ -245,6 +246,7 @@ mod tests {
             last_turn_outcome: None,
             terminal_activity: None,
             waiting: None,
+            live: Default::default(),
             blocked_on_wait: false,
         };
         let activity = TerminalActivity {
