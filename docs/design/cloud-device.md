@@ -344,8 +344,11 @@ so a sandbox already up is stopped first. A size is always the user's call, and 
 machine's: runner bearers can't wake or resize on one. The one exception is a delegate's start:
 a machine may start a delegate on a size no bigger (by credit multiplier) than its own (`403
 machine_too_big` otherwise), so a stolen runner key spends no faster than the machine it came
-from. An unknown size is `400 bad_request` naming the valid ids; a client that sends no
-`machine` gets the default, as before.
+from. An agent on one of the person's own devices starts its Cloud chats with the person's
+credentials, so its engine holds its pick to the account's default size or smaller (by credit
+multiplier; a bigger one is refused, and one it can't compare falls back to the default). An
+unknown size is `400 bad_request` naming the valid ids; a client that sends no `machine` gets the
+default, as before.
 
 **A wake refused for want of disk.** The provider module turns its refusal into a typed
 `SandboxFailure` (`disk_too_small`, with `neededGiB` when it gave a figure); nothing above
