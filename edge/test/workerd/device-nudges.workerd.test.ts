@@ -461,8 +461,12 @@ it("lets the current host's ACK advance the queue after its heartbeat expires wh
   });
   expect(await liveStatus.json()).toMatchObject({ hostConnected: true, hostSockets: 1 });
 
-  // Alarm retry also sees the refreshed liveness and redelivers unacked chat-b.
+  // Alarm retry also sees the refreshed liveness and redelivers unacked chat-b once chat-b's
+  // own 5s ACK window elapses (the first alarm is chat-a's earlier deadline, which rearms for chat-b).
   await runDurableObjectAlarm(room);
+  if (receipts.length < 3) {
+    await runDurableObjectAlarm(room);
+  }
   await expect.poll(() => receipts.map((r) => r.chatId)).toEqual(["chat-a", "chat-b", "chat-b"]);
   ws1.close();
 });
@@ -1591,5 +1595,170 @@ it("reconciles the active host nudge window and alarm when a superseded host ret
       wsA.close();
       wsB.close();
     }
+  }
+
+  // 3. Stale-heartbeat replacement case: superseded Host A retires the receipt while B's heartbeat is stale ->
+  //    B's in-flight entry is STILL cleared so once B resumes heartbeats a new wake for that chat sends immediately.
+  {
+    const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+    const headers = { "x-zeron-auth-user": "owner" };
+    const resA = await room.fetch("https://test/ws?role=host&nudgeAck=1", {
+      headers: { ...headers, upgrade: "websocket" }
+    });
+    expect(resA.status).toBe(101);
+    const wsA = resA.webSocket!;
+    wsA.accept();
+
+    const post = await room.fetch("https://test/nudge", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ chatId: "stale-handoff-chat" })
+    });
+    expect(await post.json()).toEqual({ delivered: true, queued: true });
+
+    const resB = await room.fetch("https://test/ws?role=host&nudgeAck=1", {
+      headers: { ...headers, upgrade: "websocket" }
+    });
+    expect(resB.status).toBe(101);
+    const wsB = resB.webSocket!;
+    wsB.accept();
+    wsB.binaryType = "arraybuffer";
+    const receiptsB: Array<{ chatId: string; token: string }> = [];
+    let onPong: (() => void) | undefined;
+    wsB.addEventListener("message", (e) => {
+      if (typeof e.data === "string") {
+        if (e.data === "pong") onPong?.();
+        return;
+      }
+      const frame = decodeDeviceFrame(new Uint8Array(e.data as ArrayBuffer));
+      receiptsB.push(JSON.parse(new TextDecoder().decode(frame.payload)));
+    });
+
+    try {
+      await expect.poll(() => receiptsB.length).toBe(1);
+      const firstReceipt = receiptsB[0]!;
+      await runInDurableObject(room, async (instance, state) => {
+        // Age replacement host B past heartbeat cutoff so liveHost() returns undefined while B stays OPEN.
+        for (const h of state.getWebSockets("host")) {
+          h.serializeAttachment({ ...(h.deserializeAttachment() as object), joinedAt: Date.now() - 120_000 });
+        }
+        (instance as unknown as { hostLastSeenAt: Map<string, number> }).hostLastSeenAt.clear();
+
+        const fakeSupersededA = {
+          deserializeAttachment: () => ({
+            userId: "owner",
+            role: "host",
+            connId: "superseded-a3",
+            socketId: "superseded-a3-sock",
+            joinedAt: Date.now() - 130_000,
+            nudgeAck: true
+          }),
+          close: () => {}
+        } as unknown as WebSocket;
+        const ackFrame = encodeDeviceFrame(
+          { s: firstReceipt.chatId, k: "nudgeAck" },
+          new TextEncoder().encode(JSON.stringify(firstReceipt))
+        );
+        instance.webSocketMessage(
+          fakeSupersededA,
+          ackFrame.buffer.slice(ackFrame.byteOffset, ackFrame.byteOffset + ackFrame.byteLength)
+        );
+        const chain = (instance as unknown as { alarmChain?: Promise<void> }).alarmChain;
+        if (chain) await chain;
+        expect(pendingNudges(state.storage.sql).length).toBe(0);
+        expect(await state.storage.getAlarm()).toBeNull();
+      });
+
+      // Resume heartbeats on B, then enqueue a brand-new wake for the same chat: it must deliver immediately.
+      const pong = new Promise<void>((resolve) => {
+        onPong = resolve;
+      });
+      wsB.send("ping");
+      await pong;
+      const fresh = await room.fetch("https://test/nudge", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ chatId: "stale-handoff-chat" })
+      });
+      expect(await fresh.json()).toEqual({ delivered: true, queued: true });
+      await expect.poll(() => receiptsB.length).toBe(2);
+      expect(receiptsB[1]!.token).not.toBe(firstReceipt.token);
+    } finally {
+      wsA.close();
+      wsB.close();
+    }
+  }
+});
+
+it("does not expire fresh in-flight sends on an older wake's earlier alarm", async () => {
+  const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+  const headers = { "x-zeron-auth-user": "owner" };
+  const res = await room.fetch("https://test/ws?role=host&nudgeAck=1", {
+    headers: { ...headers, upgrade: "websocket" }
+  });
+  expect(res.status).toBe(101);
+  const ws = res.webSocket!;
+  ws.accept();
+  ws.binaryType = "arraybuffer";
+  const receipts: Array<{ chatId: string; token: string }> = [];
+  ws.addEventListener("message", (e) => {
+    const frame = decodeDeviceFrame(new Uint8Array(e.data as ArrayBuffer));
+    receipts.push(JSON.parse(new TextDecoder().decode(frame.payload)));
+  });
+
+  try {
+    // 1. Send Wake A, then age Wake A by 4.9s so its alarm is only 100ms away.
+    const postA = await room.fetch("https://test/nudge", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ chatId: "wake-a" })
+    });
+    expect(await postA.json()).toEqual({ delivered: true, queued: true });
+    await expect.poll(() => receipts.length).toBe(1);
+
+    await runInDurableObject(room, async (instance, state) => {
+      const now = Date.now();
+      const soonAlarm = now + 100;
+      const inflightMap = (
+        instance as unknown as { nudgeInflight: Map<string, Map<string, { token: string; sentAt: number }>> }
+      ).nudgeInflight;
+      for (const map of inflightMap.values()) {
+        const entry = map.get("wake-a");
+        if (entry) entry.sentAt = now - 4900;
+      }
+      await state.storage.setAlarm(soonAlarm);
+      (instance as unknown as { alarmAt?: number | null }).alarmAt = soonAlarm;
+    });
+
+    // 2. Wake B arrives 100ms before Wake A's alarm, then a second POST supersedes Wake B's durable token.
+    const postB1 = await room.fetch("https://test/nudge", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ chatId: "wake-b" })
+    });
+    expect(await postB1.json()).toEqual({ delivered: true, queued: true });
+    await expect.poll(() => receipts.length).toBe(2);
+    const postB2 = await room.fetch("https://test/nudge", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ chatId: "wake-b" })
+    });
+    expect(await postB2.json()).toEqual({ delivered: false, queued: true });
+    const replacementTokenB = await runInDurableObject(
+      room,
+      (_i, state) => pendingNudges(state.storage.sql).find((r) => r.chat_id === "wake-b")!.token
+    );
+
+    // 3. Wake A's alarm fires: Wake A expires and retries, but Wake B (only ~100ms old) MUST NOT expire yet.
+    expect(await runDurableObjectAlarm(room)).toBe(true);
+    await expect.poll(() => receipts.filter((r) => r.chatId === "wake-a").length).toBe(2);
+    expect(receipts.filter((r) => r.chatId === "wake-b").length).toBe(1);
+
+    // 4. On the next alarm (full 5s ACK window elapsed), Wake B expires and delivers its replacement token.
+    expect(await runDurableObjectAlarm(room)).toBe(true);
+    await expect.poll(() => receipts.filter((r) => r.chatId === "wake-b").length).toBe(2);
+    expect(receipts.filter((r) => r.chatId === "wake-b")[1]!.token).toBe(replacementTokenB);
+  } finally {
+    ws.close();
   }
 });

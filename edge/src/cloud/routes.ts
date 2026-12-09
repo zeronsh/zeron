@@ -4,7 +4,8 @@ import {
   CloudflareInternalDurableObjectError,
   isCloudflareInternalDurableObjectError,
   isOverloadedDurableObjectError,
-  OverloadedDurableObjectError
+  OverloadedDurableObjectError,
+  TransientDurableObjectError
 } from "../errors";
 import { callDurableObjectRpc } from "../forward";
 import { json, jsonError, readJsonBody } from "../http";
@@ -386,8 +387,19 @@ export const handleCloudRoute = async (
     if (!ns) return json({ models: cloudModels({}), catalogs: {} });
     let published: PublishedCatalogs = { latest: {}, byAccount: {} };
     try {
-      published = await accountStub(ns, orgId, auth.userId).publishedModels(caller);
+      published = await callDurableObjectRpc(
+        () => accountStub(ns, orgId, auth.userId),
+        (s) => s.publishedModels(caller),
+        { safeToRetry: true }
+      );
     } catch (e) {
+      if (
+        e instanceof OverloadedDurableObjectError ||
+        e instanceof CloudflareInternalDurableObjectError ||
+        e instanceof TransientDurableObjectError
+      ) {
+        throw e;
+      }
       console.error("cloud models: published catalogs unreadable", String(e));
     }
     return json({ models: cloudModels(published.latest), catalogs: accountCatalogs(published.byAccount) });

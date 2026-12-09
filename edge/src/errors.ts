@@ -327,6 +327,52 @@ export class TransientDurableObjectError extends Error {
   }
 }
 
+const LOADED_FRAME_EXT_RE = /\.(?:luau|[cm]?[jt]sx?):\d+/gi;
+const LUAU_FRAME_EXT_RE = /\.luau:\d+/g;
+const LOADED_TOKEN_STOP = new Set([" ", "\t", "\"", "'", "`", "<", ">", ":"]);
+const LUAU_PATH_CHAR_RE = /^[A-Za-z0-9_./\\-]$/;
+
+/** Linear-time extractor for `.loaded/<plugin>/<hash>/...:<line>` frames:
+ * locates each source extension + line suffix first, then scans backward once
+ * (stopping at delimiters including `:`) so malformed lines with repeated
+ * `.loaded` markers never backtrack super-linearly. */
+const extractLoadedFrame = (line: string): string | null => {
+  LOADED_FRAME_EXT_RE.lastIndex = 0;
+  for (let match = LOADED_FRAME_EXT_RE.exec(line); match; match = LOADED_FRAME_EXT_RE.exec(line)) {
+    const extStart = match.index;
+    const end = extStart + match[0].length;
+    let start = extStart;
+    while (start > 0 && !LOADED_TOKEN_STOP.has(line[start - 1]!)) {
+      start--;
+    }
+    const prefixLower = line.slice(start, extStart).toLowerCase();
+    const slashIdx = prefixLower.lastIndexOf(".loaded/");
+    const backslashIdx = prefixLower.lastIndexOf(".loaded\\");
+    const markerIdx = Math.max(slashIdx, backslashIdx);
+    if (markerIdx !== -1 && markerIdx + 8 < extStart - start) {
+      return line.slice(start + markerIdx, end);
+    }
+  }
+  return null;
+};
+
+/** Linear-time extractor for `<path>.luau:<line>` frames. */
+const extractLuauFrame = (line: string): string | null => {
+  LUAU_FRAME_EXT_RE.lastIndex = 0;
+  for (let match = LUAU_FRAME_EXT_RE.exec(line); match; match = LUAU_FRAME_EXT_RE.exec(line)) {
+    const extStart = match.index;
+    const end = extStart + match[0].length;
+    let start = extStart;
+    while (start > 0 && LUAU_PATH_CHAR_RE.test(line[start - 1]!)) {
+      start--;
+    }
+    if (start < extStart) {
+      return line.slice(start, end);
+    }
+  }
+  return null;
+};
+
 /** Extract the first meaningful application frame from a Rust or Luau stack trace
  * when no explicit `location` was supplied. */
 export const primaryLocationFromStack = (stack: string | null): string | null => {
@@ -338,10 +384,10 @@ export const primaryLocationFromStack = (stack: string | null): string | null =>
     if (rustAt) return rustAt[1]!;
     const zgxAt = line.match(/(crates\/zgx[^/\s]*\/src\/[^\s:]+\.rs:\d+)/);
     if (zgxAt) return zgxAt[1]!;
-    const loadedAt = line.match(/(\.loaded[/\\][^\s"'`<>:]+?\.(?:luau|[cm]?[jt]sx?):\d+)/i);
-    if (loadedAt) return loadedAt[1]!;
-    const luauAt = line.match(/([A-Za-z0-9_./\\-]+\.luau:\d+)/);
-    if (luauAt) return luauAt[1]!;
+    const loadedAt = extractLoadedFrame(line);
+    if (loadedAt) return loadedAt;
+    const luauAt = extractLuauFrame(line);
+    if (luauAt) return luauAt;
     const jsAt = line.match(/\bat\s+(?:[^(]+\()?(?:file:\/\/\/[^\s)]*\/)?([A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?):\d+)/);
     if (jsAt) return jsAt[1]!;
   }
@@ -871,73 +917,72 @@ export const runErrorRetentionCron = async (
   force = false
 ): Promise<{ deleted: number; deletedUsers: number; deletedIssues: number }> => {
   if (!env.ERRORS_DB) return { deleted: 0, deletedUsers: 0, deletedIssues: 0 };
-  if (!force && new Date(nowMs).getUTCHours() !== 0) {
-    return { deleted: 0, deletedUsers: 0, deletedIssues: 0 };
-  }
-  const days = Math.max(1, Number(env.ERROR_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS) || DEFAULT_RETENTION_DAYS);
-  const cutoff = nowMs - days * 86_400_000;
   let result = { deleted: 0, deletedUsers: 0, deletedIssues: 0 };
-  try {
-    const eventsRes = await env.ERRORS_DB.prepare(
-      `DELETE FROM error_events WHERE id IN (
-         SELECT id FROM error_events WHERE created_at < ? ORDER BY created_at ASC LIMIT 5000
-       ) RETURNING id, issue_id`
-    )
-      .bind(cutoff)
-      .all<{ id: string; issue_id: string }>();
-    const deletedEvents = eventsRes.results ?? [];
+  if (force || new Date(nowMs).getUTCHours() === 0) {
+    const days = Math.max(1, Number(env.ERROR_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS) || DEFAULT_RETENTION_DAYS);
+    const cutoff = nowMs - days * 86_400_000;
+    try {
+      const eventsRes = await env.ERRORS_DB.prepare(
+        `DELETE FROM error_events WHERE id IN (
+           SELECT id FROM error_events WHERE created_at < ? ORDER BY created_at ASC LIMIT 5000
+         ) RETURNING id, issue_id`
+      )
+        .bind(cutoff)
+        .all<{ id: string; issue_id: string }>();
+      const deletedEvents = eventsRes.results ?? [];
 
-    const usersRes = await env.ERRORS_DB.prepare(
-      `DELETE FROM error_issue_users WHERE rowid IN (
-         SELECT rowid FROM error_issue_users WHERE last_seen < ? ORDER BY last_seen ASC LIMIT 5000
-       ) RETURNING issue_id`
-    )
-      .bind(cutoff)
-      .all<{ issue_id: string }>();
-    const deletedUsers = usersRes.results ?? [];
+      const usersRes = await env.ERRORS_DB.prepare(
+        `DELETE FROM error_issue_users WHERE rowid IN (
+           SELECT rowid FROM error_issue_users WHERE last_seen < ? ORDER BY last_seen ASC LIMIT 5000
+         ) RETURNING issue_id`
+      )
+        .bind(cutoff)
+        .all<{ issue_id: string }>();
+      const deletedUsers = usersRes.results ?? [];
 
-    const issuesRes = await env.ERRORS_DB.prepare(
-      `DELETE FROM error_issues WHERE id IN (
-         SELECT i.id FROM error_issues i
-         WHERE i.last_seen < ?
-           AND NOT EXISTS (SELECT 1 FROM error_events e WHERE e.issue_id = i.id)
-           AND NOT EXISTS (SELECT 1 FROM error_issue_users u WHERE u.issue_id = i.id)
-         ORDER BY i.last_seen ASC
-         LIMIT 5000
-       ) RETURNING id`
-    )
-      .bind(cutoff)
-      .all<{ id: string }>();
-    const deletedIssues = issuesRes.results ?? [];
-    const deletedIssueSet = new Set(deletedIssues.map((r) => r.id));
+      const issuesRes = await env.ERRORS_DB.prepare(
+        `DELETE FROM error_issues WHERE id IN (
+           SELECT i.id FROM error_issues i
+           WHERE i.last_seen < ?
+             AND NOT EXISTS (SELECT 1 FROM error_events e WHERE e.issue_id = i.id)
+             AND NOT EXISTS (SELECT 1 FROM error_issue_users u WHERE u.issue_id = i.id)
+           ORDER BY i.last_seen ASC
+           LIMIT 5000
+         ) RETURNING id`
+      )
+        .bind(cutoff)
+        .all<{ id: string }>();
+      const deletedIssues = issuesRes.results ?? [];
+      const deletedIssueSet = new Set(deletedIssues.map((r) => r.id));
 
-    const survivingIssueIds = [
-      ...new Set([...deletedEvents.map((r) => r.issue_id), ...deletedUsers.map((r) => r.issue_id)])
-    ].filter((id) => !deletedIssueSet.has(id));
+      const survivingIssueIds = [
+        ...new Set([...deletedEvents.map((r) => r.issue_id), ...deletedUsers.map((r) => r.issue_id)])
+      ].filter((id) => !deletedIssueSet.has(id));
 
-    for (let i = 0; i < survivingIssueIds.length; i += 100) {
-      const chunk = survivingIssueIds.slice(i, i + 100);
-      await env.ERRORS_DB.batch(
-        chunk.map((issueId) =>
-          env.ERRORS_DB!
-            .prepare(
-              `UPDATE error_issues
-               SET affected_users = (SELECT COUNT(*) FROM error_issue_users WHERE issue_id = ?),
-                   event_count = (SELECT COUNT(*) FROM error_events WHERE issue_id = ?)
-               WHERE id = ?`
-            )
-            .bind(issueId, issueId, issueId)
-        )
-      );
+      for (let i = 0; i < survivingIssueIds.length; i += 100) {
+        const chunk = survivingIssueIds.slice(i, i + 100);
+        await env.ERRORS_DB.batch(
+          chunk.map((issueId) =>
+            env.ERRORS_DB!
+              .prepare(
+                `UPDATE error_issues
+                 SET affected_users = (SELECT COUNT(*) FROM error_issue_users WHERE issue_id = ?),
+                     event_count = (SELECT COUNT(*) FROM error_events WHERE issue_id = ?)
+                 WHERE id = ?`
+              )
+              .bind(issueId, issueId, issueId)
+          )
+        );
+      }
+
+      result = {
+        deleted: deletedEvents.length,
+        deletedUsers: deletedUsers.length,
+        deletedIssues: deletedIssues.length
+      };
+    } catch (e) {
+      console.error("telemetry/errors: retention prune failed", String(e));
     }
-
-    result = {
-      deleted: deletedEvents.length,
-      deletedUsers: deletedUsers.length,
-      deletedIssues: deletedIssues.length
-    };
-  } catch (e) {
-    console.error("telemetry/errors: retention prune failed", String(e));
   }
   try {
     await runPostCutoverDoBackfill(env.ERRORS_DB, nowMs);

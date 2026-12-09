@@ -1020,6 +1020,23 @@ describe("error scrubbing & fingerprinting", () => {
     expect(isPureDurableObjectOpaqueIssue(row("GET /releases/manifest.json"))).toBe(false);
     expect(isPureDurableObjectOpaqueIssue(row("GET /admin/errors/issues"))).toBe(false);
   });
+
+  it("parses long malformed Windows .loaded stack lines in bounded linear time", () => {
+    const repeatedNoExt = ".loaded\\".repeat(2000) + "a\\b\\c\\no_extension_here";
+    const startNoExt = performance.now();
+    expect(primaryLocationFromStack(repeatedNoExt)).toBeNull();
+    expect(performance.now() - startNoExt).toBeLessThan(50);
+
+    const repeatedWithExt = ".loaded\\".repeat(2000) + "greenlight\\0123456789abcdef\\init.luau:42";
+    const startWithExt = performance.now();
+    expect(primaryLocationFromStack(repeatedWithExt)).toBe(".loaded\\greenlight\\0123456789abcdef\\init.luau:42");
+    expect(performance.now() - startWithExt).toBeLessThan(50);
+
+    const repeatedLuauNoExt = "a\\b\\c\\".repeat(2000) + "tail_without_ext";
+    const startLuau = performance.now();
+    expect(primaryLocationFromStack(repeatedLuauNoExt)).toBeNull();
+    expect(performance.now() - startLuau).toBeLessThan(50);
+  });
 });
 
 describe("admin WorkOS authorization (ADMIN_ACCESS)", () => {

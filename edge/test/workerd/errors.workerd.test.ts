@@ -2615,4 +2615,114 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(pruned.deleted).toBe(1);
     expect(pruned.deletedIssues).toBe(1);
   });
+
+  it("runs the post-cutover DO backfill on non-midnight hourly cron ticks independently of daily retention", async () => {
+    await captureWorkerError(env, new Error("internal error; reference = hourly1234567890abcdef12"), {
+      handler: "fetch",
+      method: "GET",
+      path: "/device/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/ws"
+    });
+    // Seed old event that would be pruned at UTC hour 0, to confirm non-midnight ticks skip daily retention.
+    const hour14 = Date.UTC(2026, 11, 10, 14, 17, 0);
+    await env.ERRORS_DB.prepare("UPDATE error_events SET created_at = ?").bind(hour14 - 40 * 86_400_000).run();
+    await env.ERRORS_DB.prepare("DROP TABLE IF EXISTS error_backfills").run();
+    await applySqlScript(env.ERRORS_DB, reclassifyMigrationSql);
+    // Simulate an issue recorded after migration 0011 by an old Worker still draining during deploy:
+    await captureWorkerError(env, new Error("internal error; reference = race9999999999abcdef9999"), {
+      handler: "fetch",
+      method: "GET",
+      path: "/device/bbbbbbbb-cccc-4ddd-8eee-ffffffffffff/ws"
+    });
+
+    // Hour 14:17 UTC (force = false): skips midnight retention AND arms ready_after = 15:17 UTC.
+    const r1 = await runErrorRetentionCron({ ERRORS_DB: env.ERRORS_DB, ERROR_RETENTION_DAYS: "30" }, hour14, false);
+    expect(r1).toEqual({ deleted: 0, deletedUsers: 0, deletedIssues: 0 });
+    const armed = await env.ERRORS_DB.prepare(
+      "SELECT ready_after, done_at FROM error_backfills WHERE name = 'cf_do_internal_warnings_v1'"
+    ).first<{ ready_after: number | null; done_at: number | null }>();
+    expect(armed).toEqual({ ready_after: hour14 + CF_DO_BACKFILL_DRAIN_MS, done_at: null });
+
+    // Hour 15:17 UTC (force = false): still skips midnight retention, executes backfill, and marks done_at.
+    const hour15 = hour14 + CF_DO_BACKFILL_DRAIN_MS;
+    const r2 = await runErrorRetentionCron({ ERRORS_DB: env.ERRORS_DB, ERROR_RETENTION_DAYS: "30" }, hour15, false);
+    expect(r2).toEqual({ deleted: 0, deletedUsers: 0, deletedIssues: 0 });
+    const done = await env.ERRORS_DB.prepare(
+      "SELECT done_at FROM error_backfills WHERE name = 'cf_do_internal_warnings_v1'"
+    ).first<{ done_at: number | null }>();
+    expect(done?.done_at).toBe(hour15);
+    const issue = await env.ERRORS_DB.prepare(
+      "SELECT severity FROM error_issues WHERE fingerprint = 'worker_error|edge|GET /device/:id/ws|Error: internal error; reference = <ref>'"
+    ).first<{ severity: string }>();
+    expect(issue?.severity).toBe("warning");
+  });
+
+  it("surfaces DO overload on GET /cloud/:orgId/models as 503 Retry-After + grouped warning while preserving non-DO fallback", async () => {
+    const devAuthHeader = { authorization: "Bearer user_models@org_models_1" };
+    // 1. Overloaded CloudAccount RPC must NOT be swallowed into HTTP 200 empty catalogs:
+    {
+      const pending: Promise<unknown>[] = [];
+      const ctx = {
+        waitUntil: (p: Promise<unknown>) => pending.push(p),
+        passThroughOnException: () => {}
+      } as unknown as ExecutionContext;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        CLOUD_ACCOUNTS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            publishedModels: async () => {
+              throw new Error(
+                "Your account is generating too much load on Durable Objects. Please back off and try again later."
+              );
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/cloud/org_models_1/models", { headers: devAuthHeader }),
+        testEnv,
+        ctx
+      );
+      await Promise.all(pending);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBe("5");
+      const issue = await env.ERRORS_DB.prepare(
+        "SELECT severity, fingerprint FROM error_issues WHERE fingerprint LIKE '%GET /cloud/:orgId/models%'"
+      ).first<{ severity: string; fingerprint: string }>();
+      expect(issue?.severity).toBe("warning");
+    }
+
+    // 2. Non-DO application error still falls back to built-in catalog with HTTP 200:
+    {
+      const pending: Promise<unknown>[] = [];
+      const ctx = {
+        waitUntil: (p: Promise<unknown>) => pending.push(p),
+        passThroughOnException: () => {}
+      } as unknown as ExecutionContext;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        CLOUD_ACCOUNTS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            publishedModels: async () => {
+              throw new Error("corrupted catalog blob");
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/cloud/org_models_1/models", { headers: devAuthHeader }),
+        testEnv,
+        ctx
+      );
+      await Promise.all(pending);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { models: Record<string, unknown>; catalogs: Record<string, unknown> };
+      expect(body.models).toBeTypeOf("object");
+      expect(Object.keys(body.models).length).toBeGreaterThan(0);
+      expect(body.catalogs).toEqual({});
+    }
+  });
 });

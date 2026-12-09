@@ -75,6 +75,11 @@ interface RetryTailCursor {
   chatId: string;
 }
 
+interface InflightNudge {
+  token: string;
+  sentAt: number;
+}
+
 const compareTailCursor = (a: RetryTailCursor, b: RetryTailCursor): number =>
   a.queuedAt !== b.queuedAt ? a.queuedAt - b.queuedAt : a.chatId < b.chatId ? -1 : a.chatId > b.chatId ? 1 : 0;
 
@@ -91,7 +96,7 @@ export const nudgeRetryDelayMs = (retries: number): number => {
 export class DeviceRoom implements DurableObject {
   private readonly ctx: DurableObjectState;
   private readonly blobs: BlobStore;
-  private readonly nudgeInflight = new Map<string, Map<string, string>>();
+  private readonly nudgeInflight = new Map<string, Map<string, InflightNudge>>();
   private readonly hostLastSeenAt = new Map<string, number>();
   private currentHostSocketId?: string;
   private owner?: string | null;
@@ -272,9 +277,14 @@ export class DeviceRoom implements DurableObject {
     this.retryTailCursor = cursor;
   }
 
-  private ensureNudgeAlarm(respectRetryBudget = true, propagateError = false): Promise<void> {
+  private ensureNudgeAlarm(
+    respectRetryBudget = true,
+    propagateError = false,
+    targetOverride?: number
+  ): Promise<void> {
     const delayMs = respectRetryBudget ? nudgeRetryDelayMs(this.getNudgeRetries()) : NUDGE_RETRY_MS;
-    const target = Date.now() + delayMs;
+    const defaultTarget = Date.now() + delayMs;
+    const target = targetOverride !== undefined ? Math.min(defaultTarget, targetOverride) : defaultTarget;
     if (this.alarmAt !== undefined && this.alarmAt !== null && this.alarmAt <= target) {
       return Promise.resolve();
     }
@@ -503,8 +513,8 @@ export class DeviceRoom implements DurableObject {
           delivered = true;
         } else if (queued) {
           const key = socketKey(state);
-          const inflight = this.nudgeInflight.get(key) ?? new Map<string, string>();
-          if (inflight.get(chatId) === token) {
+          const inflight = this.nudgeInflight.get(key) ?? new Map<string, InflightNudge>();
+          if (inflight.get(chatId)?.token === token) {
             delivered = true;
           } else if (!inflight.has(chatId) && inflight.size < NUDGE_PAGE + FRESH_NUDGE_RESERVE) {
             // Bounded fresh-wake reserve (strictly at most 1 unacknowledged send
@@ -518,7 +528,7 @@ export class DeviceRoom implements DurableObject {
               { s: chatId, k: NUDGE_KIND },
               new TextEncoder().encode(JSON.stringify({ chatId, token }))
             );
-            inflight.set(chatId, token);
+            inflight.set(chatId, { token, sentAt: Date.now() });
             this.nudgeInflight.set(key, inflight);
             void this.ensureNudgeAlarm(true);
             delivered = true;
@@ -597,11 +607,12 @@ export class DeviceRoom implements DurableObject {
     preloadedState?: SocketState,
     alarmPolicy: "known" | "reconcile-if-pending" | "always-clear" = "known",
     isAlarmRetry = false,
-    propagateAlarmError = false
+    propagateAlarmError = false,
+    expiredAny = false
   ): Promise<void> {
     const state = preloadedState ?? (host.deserializeAttachment() as SocketState);
     const key = socketKey(state);
-    const inflight = this.nudgeInflight.get(key) ?? new Map<string, string>();
+    const inflight = this.nudgeInflight.get(key) ?? new Map<string, InflightNudge>();
     const pending = pendingNudges(this.ctx.storage.sql);
     const rows = isAlarmRetry && state.nudgeAck ? this.selectAlarmRetryRows(pending) : pending;
     if (!isAlarmRetry && pending.length <= NUDGE_PAGE && this.retryTailCursor) {
@@ -610,6 +621,7 @@ export class DeviceRoom implements DurableObject {
     let sawPending = pending.length > 0;
     let sent = 0;
     let moreLegacyPending = false;
+    const now = Date.now();
     for (const row of rows) {
       sawPending = true;
       if (state.nudgeAck && inflight.has(row.chat_id)) continue;
@@ -624,7 +636,7 @@ export class DeviceRoom implements DurableObject {
         new TextEncoder().encode(JSON.stringify({ chatId: row.chat_id, token: row.token }))
       );
       if (state.nudgeAck) {
-        inflight.set(row.chat_id, row.token);
+        inflight.set(row.chat_id, { token: row.token, sentAt: now });
       } else {
         acknowledgeNudge(this.ctx.storage.sql, row.chat_id, row.token);
       }
@@ -640,10 +652,23 @@ export class DeviceRoom implements DurableObject {
     }
     const needAlarm = state.nudgeAck ? inflight.size > 0 : moreLegacyPending;
     if (needAlarm) {
-      if (isAlarmRetry && state.nudgeAck) {
+      if (isAlarmRetry && state.nudgeAck && (sent > 0 || expiredAny)) {
         this.setNudgeRetries(this.getNudgeRetries() + 1);
       }
-      return this.ensureNudgeAlarm(Boolean(state.nudgeAck), propagateAlarmError);
+      let nextEligibleAt: number | undefined;
+      if (isAlarmRetry && state.nudgeAck) {
+        const delayMs = nudgeRetryDelayMs(this.getNudgeRetries());
+        for (const entry of inflight.values()) {
+          const eligibleAt = entry.sentAt + delayMs;
+          if (nextEligibleAt === undefined || eligibleAt < nextEligibleAt) {
+            nextEligibleAt = eligibleAt;
+          }
+        }
+        if (nextEligibleAt !== undefined) {
+          nextEligibleAt = Math.max(Date.now() + 100, nextEligibleAt);
+        }
+      }
+      return this.ensureNudgeAlarm(Boolean(state.nudgeAck), propagateAlarmError, nextEligibleAt);
     }
     if (
       alarmPolicy === "always-clear" ||
@@ -657,11 +682,12 @@ export class DeviceRoom implements DurableObject {
 
   async alarm(): Promise<void> {
     if (this.purgeFlight || this.checkPurged()) return;
+    const prevAlarmAt = this.alarmAt;
     this.alarmEpoch += 1;
     this.alarmAt = null;
-    this.nudgeInflight.clear();
     const host = this.liveHost();
     if (!host) {
+      this.nudgeInflight.clear();
       // If the current host socket is still OPEN (e.g., temporary heartbeat lapse)
       // and deliverable nudges remain, rearm at the bounded backoff interval
       // (regardless of ACK capability) so stale hosts never spin every 5s while
@@ -680,7 +706,26 @@ export class DeviceRoom implements DurableObject {
       return;
     }
     const state = host.deserializeAttachment() as SocketState;
-    await this.replayNudges(host, state, "known", Boolean(state.nudgeAck), true);
+    const activeKey = socketKey(state);
+    // Expire only in-flight receipts whose minimum ACK window (`NUDGE_RETRY_MS`)
+    // has elapsed; fresh wakes sent shortly before an older wake's alarm keep
+    // their slot until the next retry tick instead of resending prematurely.
+    const cutoff = prevAlarmAt != null ? Math.max(Date.now(), prevAlarmAt) : Date.now();
+    let expiredAny = false;
+    for (const [k, map] of this.nudgeInflight) {
+      if (k !== activeKey) {
+        this.nudgeInflight.delete(k);
+        continue;
+      }
+      for (const [chatId, entry] of map) {
+        if (cutoff - entry.sentAt >= NUDGE_RETRY_MS) {
+          map.delete(chatId);
+          expiredAny = true;
+        }
+      }
+      if (map.size === 0) this.nudgeInflight.delete(k);
+    }
+    await this.replayNudges(host, state, "known", Boolean(state.nudgeAck), true, expiredAny);
   }
 
   webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): void {
@@ -723,8 +768,9 @@ export class DeviceRoom implements DurableObject {
             const key = socketKey(state);
             const inflight = this.nudgeInflight.get(key);
             let freedInflight = false;
-            if (inflight?.get(ack.chatId) === ack.token) {
+            if (inflight?.get(ack.chatId)?.token === ack.token) {
               inflight.delete(ack.chatId);
+              if (inflight.size === 0) this.nudgeInflight.delete(key);
               freedInflight = true;
             }
             if (retired || freedInflight) {
@@ -736,7 +782,7 @@ export class DeviceRoom implements DurableObject {
                 // deliver the newer wake via the freed reserve slot immediately
                 // while still keeping at most 1 unacknowledged frame per chat.
                 const latest = pendingNudgeForChat(this.ctx.storage.sql, ack.chatId);
-                const activeInflight = this.nudgeInflight.get(key) ?? new Map<string, string>();
+                const activeInflight = this.nudgeInflight.get(key) ?? new Map<string, InflightNudge>();
                 if (
                   latest &&
                   !activeInflight.has(latest.chat_id) &&
@@ -747,27 +793,33 @@ export class DeviceRoom implements DurableObject {
                     { s: latest.chat_id, k: NUDGE_KIND },
                     new TextEncoder().encode(JSON.stringify({ chatId: latest.chat_id, token: latest.token }))
                   );
-                  activeInflight.set(latest.chat_id, latest.token);
+                  activeInflight.set(latest.chat_id, { token: latest.token, sentAt: Date.now() });
                   this.nudgeInflight.set(key, activeInflight);
                   void this.ensureNudgeAlarm(true);
                 }
               }
             }
           } else if (retired) {
-            // A superseded host's late ACK retired a durable wake: reconcile the
-            // active replacement host's in-flight window and alarm state so the
-            // retired receipt does not occupy a slot or keep a stale alarm armed.
+            // A superseded host's late ACK retired a durable wake: clear the
+            // matching receipt from the open replacement host's window (even if
+            // its heartbeat is currently stale) before deciding whether liveness
+            // permits immediate replay or alarm cleanup.
             this.resetNudgeRetries();
+            const openHost = this.openCurrentHost();
+            if (openHost) {
+              const openState = openHost.deserializeAttachment() as SocketState;
+              const openKey = socketKey(openState);
+              const openInflight = this.nudgeInflight.get(openKey);
+              if (openInflight?.get(ack.chatId)?.token === ack.token) {
+                openInflight.delete(ack.chatId);
+                if (openInflight.size === 0) this.nudgeInflight.delete(openKey);
+              }
+            }
             const activeHost = this.liveHost();
             if (activeHost) {
               const activeState = activeHost.deserializeAttachment() as SocketState;
-              const activeInflight = this.nudgeInflight.get(socketKey(activeState));
-              if (activeInflight?.get(ack.chatId) === ack.token) {
-                activeInflight.delete(ack.chatId);
-              }
               void this.replayNudges(activeHost, activeState, "always-clear");
             } else {
-              const openHost = this.openCurrentHost();
               const hasDeliverable = openHost
                 ? (() => {
                     const openState = openHost.deserializeAttachment() as SocketState;
