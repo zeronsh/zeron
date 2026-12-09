@@ -3,7 +3,7 @@ import { CARD_SCENES, HOLOS, cardFirstName, deriveCard, type CardFace, type Holo
 import { forgetCard } from "./card-cache";
 import { EARNED_BADGES, V3_BETA, earnsV3Beta, isEarnedBadge } from "./earned-badges";
 import type { Env } from "./env";
-import { TransientDurableObjectError } from "./errors";
+import { CloudflareInternalDurableObjectError, TransientDurableObjectError } from "./errors";
 import { callDurableObjectRpc } from "./forward";
 import { json, jsonError } from "./http";
 import { adminAuthorized } from "./cloud/billing";
@@ -1412,6 +1412,9 @@ const handleUsernameAdminRoute = async (
     } catch (err) {
       if (err instanceof TransientDurableObjectError) {
         throw new TransientDurableObjectError(err.cause, { safeToRetry: false, afterRetry: err.afterRetry });
+      }
+      if (err instanceof CloudflareInternalDurableObjectError) {
+        throw new CloudflareInternalDurableObjectError(err.cause, { safeToRetry: false, afterRetry: err.afterRetry });
       }
       throw err;
     }
