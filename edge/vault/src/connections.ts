@@ -17,6 +17,7 @@ import { loadKeyring, openJson, seal, sealJson, VaultUnavailable, type Keyring }
 import type { AuditEntry } from "./devices";
 import type { Env } from "./env";
 import { devicesStub } from "./names";
+import { isPurged, purgedFailure, wipe } from "./purge";
 import { fail, ok, type VaultFailure } from "./result";
 import { assertSafeHttpsUrl, UnsafeUrlError } from "./ssrf";
 import { isId } from "./validate";
@@ -1213,7 +1214,18 @@ export class VaultConnections extends DurableObject<Env> {
     }
   }
 
+  async purge(userId: string): Promise<VaultResult<null>> {
+    if (isPurged(this.sql)) return ok(null);
+    const owner = this.getMeta("owner");
+    if (owner !== undefined && owner !== userId) return fail("forbidden", "vault object belongs to another user");
+    await wipe(this.ctx);
+    this.refreshing.clear();
+    this.ownerId = undefined;
+    return ok(null);
+  }
+
   private claim(userId: string): VaultFailure | undefined {
+    if (isPurged(this.sql)) return purgedFailure();
     const owner = this.getMeta("owner");
     if (owner === undefined) {
       this.setMeta("owner", userId);

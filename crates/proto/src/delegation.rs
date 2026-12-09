@@ -1330,6 +1330,44 @@ fn parse_zeron_cli_call(
     }
 }
 
+pub fn is_delegation_tool_name(tool: &str) -> bool {
+    matches!(
+        tool,
+        "create_chat" | "create_chats" | "send_message" | "send_messages"
+    )
+}
+
+pub fn is_display_tool_name(tool: &str) -> bool {
+    matches!(tool, "show_visual" | "show_image")
+}
+
+/// Whether `call` invokes a Zeron delegation tool, either directly (MCP,
+/// compact bridge, or direct CLI — with or without inline JSON arguments) or
+/// wrapped inside a compound/nested shell command.
+pub fn is_delegating_command(call: &crate::ToolCall) -> bool {
+    if delegating(call).is_some() {
+        return true;
+    }
+    if let Some((tool, _)) = zeron_tool(call)
+        && is_delegation_tool_name(tool.as_ref())
+    {
+        return true;
+    }
+    let crate::ToolCall::Exec { command } = call else {
+        return false;
+    };
+    match parse_zeron_cli_command(command) {
+        Some(ZeronCliCommand::Direct(ZeronCliInvocation::ToolCall { tool, .. })) => {
+            is_delegation_tool_name(tool.as_str())
+        }
+        Some(ZeronCliCommand::Embedded(invs)) => invs.iter().any(|inv| match inv {
+            ZeronCliInvocation::ToolCall { tool, .. } => is_delegation_tool_name(tool.as_str()),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
 pub fn delegating(call: &crate::ToolCall) -> Option<(DelegatingKind, Vec<Delegating>)> {
     let (tool, input) = zeron_tool(call)?;
     let input = input.as_deref()?;

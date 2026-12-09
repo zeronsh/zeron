@@ -77,6 +77,7 @@ local Radio = ui.component(function(props: { option: Option, value: State<any>, 
 			grow = 1,
 			ui.text {
 				option.label,
+				literal = true,
 				text_size = "$font.size.md",
 				line_height = "$font.line.md",
 				color = "$text.primary",
@@ -85,6 +86,7 @@ local Radio = ui.component(function(props: { option: Option, value: State<any>, 
 			if option.description
 				then ui.text {
 					option.description,
+					literal = true,
 					text_size = "$font.size.sm",
 					line_height = "$font.line.sm",
 					color = "$text.tertiary",

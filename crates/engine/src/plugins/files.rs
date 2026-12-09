@@ -8,10 +8,17 @@ pub const MAX_BYTES: u64 = 50 * 1024 * 1024;
 pub const LINK_ERROR: &str = "Plugins can't contain links.";
 
 pub fn hash_files(root: &Path) -> Result<FileHashes, String> {
-    let meta =
-        std::fs::symlink_metadata(root).map_err(|_| "Its folder can't be read".to_string())?;
+    hash_files_checked(root).map_err(|(msg, _)| msg)
+}
+
+/// Same as [`hash_files`], returning `(error_message, is_transient_io)` so
+/// packaged built-in verification can distinguish transient OS read locks
+/// (e.g. Windows sharing violations) from confirmed tampering.
+pub fn hash_files_checked(root: &Path) -> Result<FileHashes, (String, bool)> {
+    let meta = std::fs::symlink_metadata(root)
+        .map_err(|e| ("Its folder can't be read".to_string(), zeron_update::is_transient_io_error(&e)))?;
     if meta.file_type().is_symlink() {
-        return Err(LINK_ERROR.into());
+        return Err((LINK_ERROR.into(), false));
     }
     let mut files = FileHashes::new();
     let mut total = 0u64;
@@ -19,13 +26,20 @@ pub fn hash_files(root: &Path) -> Result<FileHashes, String> {
     Ok(files)
 }
 
-fn walk(dir: &Path, prefix: &str, files: &mut FileHashes, total: &mut u64) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir).map_err(|_| "Its folder can't be read".to_string())?;
+fn walk(
+    dir: &Path,
+    prefix: &str,
+    files: &mut FileHashes,
+    total: &mut u64,
+) -> Result<(), (String, bool)> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| ("Its folder can't be read".to_string(), zeron_update::is_transient_io_error(&e)))?;
     for entry in entries {
-        let entry = entry.map_err(|_| "Its folder can't be read".to_string())?;
+        let entry = entry
+            .map_err(|e| ("Its folder can't be read".to_string(), zeron_update::is_transient_io_error(&e)))?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
-            return Err("It has a file whose name isn't valid text".into());
+            return Err(("It has a file whose name isn't valid text".into(), false));
         };
         if name.starts_with('.') {
             continue;
@@ -37,9 +51,9 @@ fn walk(dir: &Path, prefix: &str, files: &mut FileHashes, total: &mut u64) -> Re
         };
         let file_type = entry
             .file_type()
-            .map_err(|_| "Its folder can't be read".to_string())?;
+            .map_err(|e| ("Its folder can't be read".to_string(), zeron_update::is_transient_io_error(&e)))?;
         if file_type.is_symlink() {
-            return Err(LINK_ERROR.into());
+            return Err((LINK_ERROR.into(), false));
         }
         if file_type.is_dir() {
             walk(&entry.path(), &rel, files, total)?;
@@ -52,13 +66,17 @@ fn walk(dir: &Path, prefix: &str, files: &mut FileHashes, total: &mut u64) -> Re
             continue;
         }
         if files.len() >= MAX_FILES {
-            return Err(format!("It has more than {MAX_FILES} files"));
+            return Err((format!("It has more than {MAX_FILES} files"), false));
         }
-        let bytes =
-            std::fs::read(entry.path()).map_err(|_| format!("Its file {rel} can't be read"))?;
+        let bytes = std::fs::read(entry.path()).map_err(|e| {
+            (
+                format!("Its file {rel} can't be read"),
+                zeron_update::is_transient_io_error(&e),
+            )
+        })?;
         *total += bytes.len() as u64;
         if *total > MAX_BYTES {
-            return Err("It's bigger than 50 MB".into());
+            return Err(("It's bigger than 50 MB".into(), false));
         }
         files.insert(rel, sha256_hex(&bytes));
     }

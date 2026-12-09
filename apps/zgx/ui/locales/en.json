@@ -1016,7 +1016,6 @@
       "add_named_account": "Add {name} account",
       "add_api_key": "Add API key",
       "key_offline": "Zeron's engine isn't answering — try again in a moment.",
-      "key_remote": "API keys are added on the computer that runs {name}.",
       "key_failed": "The key couldn't be added — try again.",
       "key_title": "Add API key",
       "key_provider": "Provider",
@@ -1196,6 +1195,12 @@
         "description": "Stay signed in, but this device's chats, chat list and projects aren't synced to Zeron's servers. Your other devices won't see them, and this one won't see theirs. Zeron restarts its engine to switch.",
         "terms": "sync synced local only offline private privacy server cloud upload chats transcripts devices"
       },
+      "error_reporting": {
+        "label": "Send crash and error reports",
+        "description": "Automatically send scrubbed crash and error reports to Zeron to help fix bugs. Applies to this app and its engine, including when signed out.",
+        "env": "Disabled by ZERON_DISABLE_ERROR_REPORTING.",
+        "terms": "crash error reports telemetry diagnostics privacy bug logging"
+      },
       "links_in": {
         "external": "Your default browser.",
         "tab": "A browser tab beside the conversation."
@@ -1234,11 +1239,6 @@
         "on": "Chats keep working, and other devices can reach them.",
         "off": "When you quit, Zeron stops once its chats are done.",
         "terms": "background quit close engine agents running stop memory battery"
-      },
-      "async_delegation": {
-        "label": "Delegate in the background",
-        "description": "Agents hand work to subagents on any provider or device, end their turn, and are woken with the results. Off, they wait for each one. Applies to each chat's next turn.",
-        "terms": "subagents, orchestration, waiting, async"
       }
     },
     "engine": {
@@ -1697,6 +1697,8 @@
       "couldnt_switch": "Couldn't switch accounts",
       "cloud": "Cloud",
       "cloud_key_kept": "Kept in Zeron's vault for Cloud, never on this computer. Every Cloud machine uses it from its next turn, wherever no sign-in is in use.",
+      "that_device": "that device",
+      "remote_key_kept": "Stored on {device} in {agent}'s settings. It goes there over your devices' link and stays only on that computer.",
       "zeron_mcp_only": {
         "label": "Only Zeron's MCP servers",
         "description": "Hide {name}'s own MCP servers and connectors, so it uses the ones in Settings → MCP without duplicates or extra tokens.",

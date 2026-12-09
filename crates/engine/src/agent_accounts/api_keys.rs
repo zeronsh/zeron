@@ -113,7 +113,9 @@ pub(super) fn name_key_profile(
     profile.display_name = name.map(str::to_string);
 }
 
-pub(super) fn key_name(name: &str) -> Result<Option<String>, EngineError> {
+pub(crate) const HERMES_KEY_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub(crate) fn key_name(name: &str) -> Result<Option<String>, EngineError> {
     let name = name.trim();
     if name.is_empty() {
         return Ok(None);
@@ -129,6 +131,17 @@ pub(super) fn key_name(name: &str) -> Result<Option<String>, EngineError> {
         ));
     }
     Ok(Some(name.to_string()))
+}
+
+const KEY_FRAGMENT: usize = 8;
+
+pub(crate) fn name_holds_key(name: &str, key: &str) -> bool {
+    let squashed: Vec<char> = name.chars().filter(|c| !c.is_whitespace()).collect();
+    !key.is_empty()
+        && (squashed.iter().collect::<String>().contains(key)
+            || squashed
+                .windows(KEY_FRAGMENT)
+                .any(|run| key.contains(&run.iter().collect::<String>())))
 }
 
 fn looks_like_a_key(text: &str) -> bool {
@@ -266,6 +279,9 @@ impl AgentAccounts {
             )));
         }
         let name = key_name(name.unwrap_or_default())?;
+        if name.as_deref().is_some_and(|name| name_holds_key(name, key)) {
+            return Err(EngineError::Other("That looks like a key — give it a name instead.".into()));
+        }
         if harness == HarnessId::Opencode && self.opencode_keeps_its_own_store() {
             return Err(EngineError::Other(
                 "This OpenCode keeps its keys in its own database — add it with \
@@ -398,7 +414,7 @@ impl AgentAccounts {
             let _ = stdin.write_all(line.0.as_bytes()).await;
             let _ = stdin.shutdown().await;
         }
-        let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
+        let output = tokio::time::timeout(HERMES_KEY_TIMEOUT, child.wait_with_output())
             .await
             .map_err(|_| EngineError::Other("hermes didn't finish adding the key.".into()))?
             .map_err(|e| EngineError::Other(format!("hermes failed: {e}")))?;

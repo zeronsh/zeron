@@ -3,6 +3,10 @@
 use zeron_cli::{Engines, Launch};
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("--keychain-update-helper") {
+        std::process::exit(zeron_engine::agent_accounts::run_keychain_update_helper());
+    }
     if let Some(result) = zeron_mcp::cli::try_fast_path() {
         return result;
     }
@@ -15,6 +19,10 @@ fn main() -> anyhow::Result<()> {
         }
         Some("--build-id") => {
             println!("{}", zeron_engine::build_id());
+            Ok(())
+        }
+        Some("--builtin-plugins-digest") => {
+            println!("{}", zeron_engine::builtin_plugins_digest());
             Ok(())
         }
         None => zeron_app::background::run(),

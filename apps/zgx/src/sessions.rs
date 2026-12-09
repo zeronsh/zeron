@@ -1257,7 +1257,10 @@ impl Sessions {
                 None => return Err("offline"),
             }
         }
-        self.mutate(params.clone()).await?;
+        let reply = engine::get().call("Mutate", params.clone()).await.map_err(|error| fail(&error))?;
+        if let Some(device) = reply["deviceId"].as_str().filter(|d| !d.is_empty()) {
+            params["deviceId"] = Json::from(device);
+        }
         crate::chat::made(&params);
         if let Some(title) = field("title") {
             let _ = self.mutate(json!({ "op": "renameChat", "chatId": id, "title": title })).await;
@@ -1291,6 +1294,9 @@ impl Sessions {
             }
         })?;
         let cwd = made["cwd"].as_str().unwrap_or_default();
+        if let Some(device) = made["deviceId"].as_str().filter(|d| !d.is_empty()) {
+            crate::chat::made(&json!({ "chatId": id, "deviceId": device, "spaceId": project }));
+        }
         Ok(Value::record([("id", Value::from(id.as_str())), ("cwd", Value::from(cwd))]))
     }
 

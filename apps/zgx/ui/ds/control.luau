@@ -66,13 +66,22 @@ type Getter<T> = { get: (self: unknown) -> T }
 export type Live<T> = T | Readable<T> | (() -> T)
 
 local function is_state(v: unknown): boolean
-	return type(v) == "userdata" or (type(v) == "table" and getmetatable(v :: any) ~= nil and (v :: any).get ~= nil)
+	if type(v) == "userdata" then
+		local ok, getter = pcall(function()
+			return (v :: any).get
+		end)
+		return ok and type(getter) == "function"
+	end
+	return type(v) == "table" and getmetatable(v :: any) ~= nil and type((v :: any).get) == "function"
 end
+
+M.is_readable = is_state
 
 function M.value(v: unknown): unknown
 	if type(v) == "function" then
-		return (v :: () -> unknown)()
-	elseif is_state(v) then
+		v = (v :: () -> unknown)()
+	end
+	if is_state(v) then
 		return (v :: Getter<unknown>):get()
 	end
 	return v
@@ -102,7 +111,7 @@ function M.text(v: unknown): string?
 end
 
 function M.read(v: Props_error): string?
-	return M.value(v) :: string?
+	return M.text(v)
 end
 
 function M.follow<T>(v: T | Readable<T> | (() -> T)): T | (() -> T)

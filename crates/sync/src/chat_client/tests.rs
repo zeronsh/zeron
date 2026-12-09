@@ -3145,3 +3145,1041 @@ async fn relay_frames_go_out_before_the_backfill_finishes() {
     assert!(announced, "the announce waited for the backfill");
     client.unwrap().shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn permanent_rejection_parks_subsequent_durable_rows_and_rejects_stale_replay_prefix() {
+    let (pipe, mut end) = pipe_pair();
+    let sink = Arc::new(RecordingSink::default());
+    let (fetch, _) = fetcher(b"");
+    let empty_state = serde_json::json!({"headSeq": 0, "seqFloor": 0,
+        "checkpointSeq": 0, "checkpointSize": 0, "rowCount": 0, "rowBytes": 0});
+    let quota_sent = Arc::new(tokio::sync::Notify::new());
+    let quota_sent_srv = quota_sent.clone();
+    let batch_b_queued = Arc::new(tokio::sync::Notify::new());
+    let batch_b_queued_srv = batch_b_queued.clone();
+
+    let server = tokio::spawn(async move {
+        serve_join(&mut end, empty_state, &[], vec![], false).await;
+        let first = expect_kind(&mut end, frame_type::PUSH).await;
+        let first_id = first.header["batchId"].as_str().unwrap().to_string();
+        assert_eq!(first_id, "batch-a");
+        send(
+            &end,
+            frame_type::ERROR,
+            serde_json::json!({"code": "quota", "message": "wait", "batchId": first_id}),
+            &[],
+        )
+        .await;
+        quota_sent_srv.notify_one();
+        batch_b_queued_srv.notified().await;
+        let retry = expect_kind(&mut end, frame_type::PUSH).await;
+        assert_eq!(retry.header["batchId"].as_str().unwrap(), "batch-a");
+        send(
+            &end,
+            frame_type::ERROR,
+            serde_json::json!({"code": "too_large", "message": "too big", "batchId": "batch-a"}),
+            &[],
+        )
+        .await;
+        let unexpected = tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                let bytes = end.rx.recv().await?;
+                let frame = decode(&bytes)?;
+                if frame.kind == frame_type::PUSH {
+                    return Some(frame);
+                }
+            }
+        })
+        .await;
+        assert!(
+            unexpected.is_err(),
+            "dependent durable batch-b must be parked when batch-a is permanently rejected"
+        );
+        end
+    });
+
+    let client = ChatClient::connect_with_tuned(
+        connector(vec![pipe]),
+        sink.clone(),
+        fetch,
+        "dev-a",
+        0,
+        ChatTuning::default(),
+    )
+    .await
+    .expect("join succeeds");
+
+    let epoch_before = client.rejection_epoch();
+    let mut events = client.events();
+    client.enqueue_batch_with_durability("batch-a".into(), vec![0x01], true);
+    quota_sent.notified().await;
+    while client.stats().rejected == 0 {
+        tokio::task::yield_now().await;
+    }
+    client.enqueue_batch_with_durability("batch-b".into(), vec![0x02], true);
+    assert_eq!(client.stats().pending_pushes, 2);
+    batch_b_queued.notify_one();
+
+    loop {
+        if let Ok(ChatEvent::PushRejected) = events.recv().await {
+            break;
+        }
+    }
+    assert_eq!(
+        client.stats().pending_pushes,
+        0,
+        "permanent rejection must drop both rejected batch-a and durable successor batch-b"
+    );
+    assert!(
+        client.rejection_epoch() > epoch_before,
+        "rejection epoch must advance on permanent rejection"
+    );
+    assert_eq!(
+        client.enqueue_replay_prefix(
+            epoch_before,
+            vec![
+                ("batch-a".into(), vec![0x01]),
+                ("batch-b".into(), vec![0x02]),
+            ],
+        ),
+        EnqueueReplayResult::StaleEpoch,
+        "stale replay prefix captured before rejection must be rejected"
+    );
+    assert_eq!(client.stats().pending_pushes, 0);
+
+    let _keep = server.await.unwrap();
+    client.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn covering_frontier_during_rejection_cleanup_still_sends_dependent_batch() {
+    struct BarrierRaceSink {
+        rows: Mutex<Vec<(String, Vec<u8>, bool)>>,
+        client: Mutex<Option<Arc<ChatClient>>>,
+        rejected_written: (Mutex<bool>, std::sync::Condvar),
+        allow_cleanup: (Mutex<bool>, std::sync::Condvar),
+        resume_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BarrierRaceSink {
+        fn new() -> Self {
+            Self {
+                rows: Mutex::new(vec![
+                    ("batch-a".into(), vec![0x01], false),
+                    ("batch-b".into(), vec![0x02], false),
+                ]),
+                client: Mutex::new(None),
+                rejected_written: (Mutex::new(false), std::sync::Condvar::new()),
+                allow_cleanup: (Mutex::new(false), std::sync::Condvar::new()),
+                resume_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn release_barrier(&self) {
+            let client = lock(&self.client).clone();
+            let Some(client) = client else {
+                return;
+            };
+            loop {
+                let epoch_before = client.rejection_epoch();
+                let uploadable: Vec<(String, Vec<u8>)> = {
+                    let rows = lock(&self.rows);
+                    let mut out = Vec::new();
+                    for (id, bytes, rejected) in rows.iter() {
+                        if *rejected {
+                            break;
+                        }
+                        out.push((id.clone(), bytes.clone()));
+                    }
+                    out
+                };
+                match client.enqueue_replay_prefix(epoch_before, uploadable) {
+                    EnqueueReplayResult::Enqueued | EnqueueReplayResult::Deferred => return,
+                    EnqueueReplayResult::StaleEpoch => continue,
+                }
+            }
+        }
+    }
+
+    impl ChatDocSink for BarrierRaceSink {
+        fn reject_update(&self, batch_id: &str) -> Result<(), String> {
+            {
+                let mut rows = lock(&self.rows);
+                for (id, _, rejected) in rows.iter_mut() {
+                    if id == batch_id {
+                        *rejected = true;
+                    }
+                }
+            }
+            {
+                let mut written = lock(&self.rejected_written.0);
+                *written = true;
+                self.rejected_written.1.notify_all();
+            }
+            let mut allow = lock(&self.allow_cleanup.0);
+            while !*allow {
+                allow = self
+                    .allow_cleanup
+                    .1
+                    .wait(allow)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            Ok(())
+        }
+
+        fn observe_checkpoint_frontier(&self, frontier: &[u8]) {
+            if frontier != b"covering-a" {
+                return;
+            }
+            let retired = {
+                let mut rows = lock(&self.rows);
+                let before = rows.len();
+                rows.retain(|(id, _, rejected)| !(id == "batch-a" && *rejected));
+                rows.len() != before
+            };
+            if retired {
+                self.release_barrier();
+            }
+        }
+
+        fn resume_after_rejection(&self) {
+            self.resume_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.release_barrier();
+        }
+
+        fn apply_row(&self, _bytes: &[u8], _cursor: u64) -> RowImportOutcome {
+            RowImportOutcome::Applied
+        }
+        fn apply_checkpoint(&self, _bytes: &[u8], _cursor: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn contains_frontier(&self, _frontier: &[u8]) -> bool {
+            true
+        }
+        fn advance_cursor(&self, _cursor: u64) {}
+    }
+
+    let (pipe, mut end) = pipe_pair();
+    let sink = Arc::new(BarrierRaceSink::new());
+    let (fetch, _) = fetcher(b"");
+    let empty_state = serde_json::json!({"headSeq": 0, "seqFloor": 0,
+        "checkpointSeq": 0, "checkpointSize": 0, "rowCount": 0, "rowBytes": 0});
+    let quota_sent = Arc::new(tokio::sync::Notify::new());
+    let quota_sent_srv = quota_sent.clone();
+    let batch_b_queued = Arc::new(tokio::sync::Notify::new());
+    let batch_b_queued_srv = batch_b_queued.clone();
+
+    let server = tokio::spawn(async move {
+        serve_join(&mut end, empty_state, &[], vec![], false).await;
+        let first = expect_kind(&mut end, frame_type::PUSH).await;
+        assert_eq!(first.header["batchId"].as_str().unwrap(), "batch-a");
+        send(
+            &end,
+            frame_type::ERROR,
+            serde_json::json!({"code": "quota", "message": "wait", "batchId": "batch-a"}),
+            &[],
+        )
+        .await;
+        quota_sent_srv.notify_one();
+        batch_b_queued_srv.notified().await;
+        send(
+            &end,
+            frame_type::ERROR,
+            serde_json::json!({"code": "too_large", "message": "too big", "batchId": "batch-a"}),
+            &[],
+        )
+        .await;
+        let sent_b = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let bytes = end.rx.recv().await?;
+                let frame = decode(&bytes)?;
+                if frame.kind == frame_type::PUSH {
+                    return Some(frame);
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for batch-b after covering frontier")
+        .expect("pipe closed before batch-b arrived");
+        assert_eq!(sent_b.header["batchId"].as_str().unwrap(), "batch-b");
+        send(
+            &end,
+            frame_type::ACK,
+            serde_json::json!({"batchId": "batch-b", "seq": 1}),
+            &[],
+        )
+        .await;
+        end
+    });
+
+    let client = Arc::new(
+        ChatClient::connect_with_tuned(
+            connector(vec![pipe]),
+            sink.clone(),
+            fetch,
+            "dev-a",
+            0,
+            ChatTuning::default(),
+        )
+        .await
+        .expect("join succeeds"),
+    );
+    *lock(&sink.client) = Some(client.clone());
+
+    client.enqueue_batch_with_durability("batch-a".into(), vec![0x01], true);
+    quota_sent.notified().await;
+    while client.stats().rejected == 0 {
+        tokio::task::yield_now().await;
+    }
+    client.enqueue_batch_with_durability("batch-b".into(), vec![0x02], true);
+    assert_eq!(client.stats().pending_pushes, 2);
+    batch_b_queued.notify_one();
+
+    let sink_wait = sink.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut written = lock(&sink_wait.rejected_written.0);
+        while !*written {
+            written = sink_wait
+                .rejected_written
+                .1
+                .wait(written)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    })
+    .await
+    .unwrap();
+
+    sink.observe_checkpoint_frontier(b"covering-a");
+
+    {
+        let mut allow = lock(&sink.allow_cleanup.0);
+        *allow = true;
+        sink.allow_cleanup.1.notify_all();
+    }
+
+    let _keep = server.await.unwrap();
+    assert!(
+        sink.resume_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "deferred replay must resume once rejection cleanup completes"
+    );
+    *lock(&sink.client) = None;
+    if let Ok(client) = Arc::try_unwrap(client) {
+        client.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn permanent_rejection_parks_undurable_successor_and_never_sends_it() {
+    #[derive(Default)]
+    struct UndurableParkingSink {
+        persisted: Mutex<Vec<String>>,
+        parked: Mutex<Vec<(String, Vec<u8>)>>,
+    }
+
+    impl ChatDocSink for UndurableParkingSink {
+        fn persist_update(&self, batch_id: &str, _bytes: &[u8]) -> Result<(), String> {
+            lock(&self.persisted).push(batch_id.to_string());
+            Ok(())
+        }
+        fn park_undurable_updates(&self, updates: Vec<(String, Vec<u8>)>) {
+            lock(&self.parked).extend(updates);
+        }
+        fn apply_row(&self, _bytes: &[u8], _cursor: u64) -> RowImportOutcome {
+            RowImportOutcome::Applied
+        }
+        fn apply_checkpoint(&self, _bytes: &[u8], _cursor: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn contains_frontier(&self, _frontier: &[u8]) -> bool {
+            true
+        }
+        fn advance_cursor(&self, _cursor: u64) {}
+    }
+
+    let (pipe, mut end) = pipe_pair();
+    let sink = Arc::new(UndurableParkingSink::default());
+    let (fetch, _) = fetcher(b"");
+    let empty_state = serde_json::json!({"headSeq": 0, "seqFloor": 0,
+        "checkpointSeq": 0, "checkpointSize": 0, "rowCount": 0, "rowBytes": 0});
+    let quota_sent = Arc::new(tokio::sync::Notify::new());
+    let quota_sent_srv = quota_sent.clone();
+    let batch_b_queued = Arc::new(tokio::sync::Notify::new());
+    let batch_b_queued_srv = batch_b_queued.clone();
+    let release_b = Arc::new(tokio::sync::Notify::new());
+    let release_b_srv = release_b.clone();
+
+    let server = tokio::spawn(async move {
+        serve_join(&mut end, empty_state, &[], vec![], false).await;
+        let first = expect_kind(&mut end, frame_type::PUSH).await;
+        assert_eq!(first.header["batchId"].as_str().unwrap(), "batch-a");
+        send(
+            &end,
+            frame_type::ERROR,
+            serde_json::json!({"code": "quota", "message": "wait", "batchId": "batch-a"}),
+            &[],
+        )
+        .await;
+        quota_sent_srv.notify_one();
+        batch_b_queued_srv.notified().await;
+        send(
+            &end,
+            frame_type::ERROR,
+            serde_json::json!({"code": "too_large", "message": "too big", "batchId": "batch-a"}),
+            &[],
+        )
+        .await;
+        let unexpected = tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                let bytes = end.rx.recv().await?;
+                let frame = decode(&bytes)?;
+                if frame.kind == frame_type::PUSH {
+                    return Some(frame);
+                }
+            }
+        })
+        .await;
+        assert!(
+            unexpected.is_err(),
+            "undurable batch-b must not be persisted or pushed behind rejected batch-a"
+        );
+        release_b_srv.notify_one();
+        let restored = expect_kind(&mut end, frame_type::PUSH).await;
+        assert_eq!(restored.header["batchId"].as_str().unwrap(), "batch-b");
+        send(
+            &end,
+            frame_type::ACK,
+            serde_json::json!({"batchId": "batch-b", "seq": 1}),
+            &[],
+        )
+        .await;
+        end
+    });
+
+    let client = ChatClient::connect_with_tuned(
+        connector(vec![pipe]),
+        sink.clone(),
+        fetch,
+        "dev-a",
+        0,
+        ChatTuning::default(),
+    )
+    .await
+    .expect("join succeeds");
+
+    let mut events = client.events();
+    client.enqueue_batch_with_durability("batch-a".into(), vec![0x01], true);
+    quota_sent.notified().await;
+    while client.stats().rejected == 0 {
+        tokio::task::yield_now().await;
+    }
+    let epoch = client.rejection_epoch();
+    assert_eq!(
+        client.enqueue_live_undurable(epoch, "batch-b".into(), vec![0x02]),
+        EnqueueReplayResult::Enqueued
+    );
+    assert_eq!(client.stats().pending_pushes, 2);
+    batch_b_queued.notify_one();
+
+    loop {
+        if let Ok(ChatEvent::PushRejected) = events.recv().await {
+            break;
+        }
+    }
+    assert_eq!(client.stats().pending_pushes, 0);
+    assert!(
+        lock(&sink.persisted).is_empty(),
+        "ensure_durable must never persist parked undurable successor"
+    );
+    let parked = std::mem::take(&mut *lock(&sink.parked));
+    assert_eq!(parked, vec![("batch-b".to_string(), vec![0x02])]);
+
+    release_b.notified().await;
+    assert_eq!(
+        client.enqueue_replay_with_undurable(client.rejection_epoch(), Vec::new(), parked),
+        EnqueueReplayResult::Enqueued
+    );
+
+    let _keep = server.await.unwrap();
+    assert_eq!(lock(&sink.persisted).as_slice(), &["batch-b".to_string()]);
+    client.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn take_undurable_on_teardown_waits_for_in_flight_rejection_handoff() {
+    struct HandoffPauseSink {
+        parked: Mutex<Vec<(String, Vec<u8>)>>,
+        handoff_entered: (Mutex<bool>, Condvar),
+        allow_handoff: (Mutex<bool>, Condvar),
+    }
+
+    impl HandoffPauseSink {
+        fn new() -> Self {
+            Self {
+                parked: Mutex::new(vec![("oversized-c".into(), vec![0x03])]),
+                handoff_entered: (Mutex::new(false), Condvar::new()),
+                allow_handoff: (Mutex::new(false), Condvar::new()),
+            }
+        }
+    }
+
+    impl ChatDocSink for HandoffPauseSink {
+        fn park_undurable_updates(&self, updates: Vec<(String, Vec<u8>)>) {
+            {
+                let mut entered = lock(&self.handoff_entered.0);
+                *entered = true;
+                self.handoff_entered.1.notify_all();
+            }
+            {
+                let mut allow = lock(&self.allow_handoff.0);
+                while !*allow {
+                    allow = self
+                        .allow_handoff
+                        .1
+                        .wait(allow)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+            let mut parked = lock(&self.parked);
+            let mut merged = updates;
+            merged.append(&mut *parked);
+            *parked = merged;
+        }
+        fn apply_row(&self, _bytes: &[u8], _cursor: u64) -> RowImportOutcome {
+            RowImportOutcome::Applied
+        }
+        fn apply_checkpoint(&self, _bytes: &[u8], _cursor: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn contains_frontier(&self, _frontier: &[u8]) -> bool {
+            true
+        }
+        fn advance_cursor(&self, _cursor: u64) {}
+    }
+
+    let (pipe, mut end) = pipe_pair();
+    let sink = Arc::new(HandoffPauseSink::new());
+    let (fetch, _) = fetcher(b"");
+    let empty_state = serde_json::json!({"headSeq": 0, "seqFloor": 0,
+        "checkpointSeq": 0, "checkpointSize": 0, "rowCount": 0, "rowBytes": 0});
+    let quota_sent = Arc::new(tokio::sync::Notify::new());
+    let quota_sent_srv = quota_sent.clone();
+    let batch_b_queued = Arc::new(tokio::sync::Notify::new());
+    let batch_b_queued_srv = batch_b_queued.clone();
+
+    let server = tokio::spawn(async move {
+        serve_join(&mut end, empty_state, &[], vec![], false).await;
+        let first = expect_kind(&mut end, frame_type::PUSH).await;
+        assert_eq!(first.header["batchId"].as_str().unwrap(), "batch-a");
+        send(
+            &end,
+            frame_type::ERROR,
+            serde_json::json!({"code": "quota", "message": "wait", "batchId": "batch-a"}),
+            &[],
+        )
+        .await;
+        quota_sent_srv.notify_one();
+        batch_b_queued_srv.notified().await;
+        send(
+            &end,
+            frame_type::ERROR,
+            serde_json::json!({"code": "too_large", "message": "too big", "batchId": "batch-a"}),
+            &[],
+        )
+        .await;
+        end
+    });
+
+    let client = Arc::new(
+        ChatClient::connect_with_tuned(
+            connector(vec![pipe]),
+            sink.clone(),
+            fetch,
+            "dev-a",
+            0,
+            ChatTuning::default(),
+        )
+        .await
+        .expect("join succeeds"),
+    );
+
+    client.enqueue_batch_with_durability("batch-a".into(), vec![0x01], true);
+    quota_sent.notified().await;
+    while client.stats().rejected == 0 {
+        tokio::task::yield_now().await;
+    }
+    let epoch = client.rejection_epoch();
+    assert_eq!(
+        client.enqueue_live_undurable(epoch, "batch-b".into(), vec![0x02]),
+        EnqueueReplayResult::Enqueued
+    );
+    batch_b_queued.notify_one();
+
+    let sink_wait = sink.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut entered = lock(&sink_wait.handoff_entered.0);
+        while !*entered {
+            entered = sink_wait
+                .handoff_entered
+                .1
+                .wait(entered)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    })
+    .await
+    .unwrap();
+
+    let teardown_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let teardown_done_flag = teardown_done.clone();
+    let teardown_client = client.clone();
+    let teardown_task = tokio::task::spawn_blocking(move || {
+        let undurable = teardown_client.take_undurable_on_teardown();
+        teardown_done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        undurable
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !teardown_done.load(std::sync::atomic::Ordering::SeqCst),
+        "teardown must wait for in-flight rejection handoff before draining"
+    );
+
+    {
+        let mut allow = lock(&sink.allow_handoff.0);
+        *allow = true;
+        sink.allow_handoff.1.notify_all();
+    }
+
+    let remaining_undurable = tokio::time::timeout(Duration::from_secs(5), teardown_task)
+        .await
+        .expect("teardown should resume once rejection handoff finishes")
+        .unwrap();
+    assert!(remaining_undurable.is_empty());
+    assert_eq!(
+        *lock(&sink.parked),
+        vec![
+            ("batch-b".to_string(), vec![0x02]),
+            ("oversized-c".to_string(), vec![0x03]),
+        ]
+    );
+
+    let _keep = server.await.unwrap();
+    if let Ok(client) = Arc::try_unwrap(client) {
+        client.shutdown().await;
+    }
+}
+
+#[test]
+fn http_status_error_classifies_overload_and_rate_limit_with_retry_after() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::RETRY_AFTER, "5".parse().unwrap());
+    let err = crate::http_status_error(
+        "chat push",
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        &headers,
+    );
+    assert!(matches!(
+        err,
+        SyncError::Throttled {
+            retry_after: Some(d),
+            ..
+        } if d == Duration::from_secs(5)
+    ));
+
+    headers.insert(reqwest::header::RETRY_AFTER, " 12 ".parse().unwrap());
+    let rate = crate::http_status_error(
+        "chat push",
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        &headers,
+    );
+    assert!(matches!(
+        rate,
+        SyncError::Throttled {
+            retry_after: Some(d),
+            ..
+        } if d == Duration::from_secs(12)
+    ));
+
+    let empty = reqwest::header::HeaderMap::new();
+    let no_header = crate::http_status_error(
+        "chat push",
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        &empty,
+    );
+    assert!(matches!(
+        no_header,
+        SyncError::Throttled {
+            retry_after: None,
+            ..
+        }
+    ));
+
+    let internal = crate::http_status_error(
+        "chat push",
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        &headers,
+    );
+    assert!(matches!(internal, SyncError::Protocol(_)));
+}
+
+struct ThrottledPushTransport {
+    pushes: Arc<std::sync::atomic::AtomicUsize>,
+    pulls: Arc<std::sync::atomic::AtomicUsize>,
+    fail_times: usize,
+    retry_after: Option<Duration>,
+}
+
+impl ChatTransport for ThrottledPushTransport {
+    fn fetch_rows(&self, _after: u64) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
+        self.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn push(
+        &self,
+        batch_id: String,
+        _bytes: Vec<u8>,
+    ) -> BoxFuture<'static, Result<String, SyncError>> {
+        let attempt = self
+            .pushes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let fail = attempt < self.fail_times;
+        let retry_after = self.retry_after;
+        Box::pin(async move {
+            if fail {
+                Err(SyncError::Throttled {
+                    message: "chat push http 503 Service Unavailable".into(),
+                    retry_after,
+                })
+            } else {
+                Ok(serde_json::json!({ "batchId": batch_id, "seq": 1, "dup": false }).to_string())
+            }
+        })
+    }
+}
+
+struct SeededPushSink(Vec<(String, Vec<u8>)>);
+
+impl ChatDocSink for SeededPushSink {
+    fn pending_updates(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
+        Ok(self.0.clone())
+    }
+    fn apply_row(&self, _bytes: &[u8], _cursor: u64) -> RowImportOutcome {
+        RowImportOutcome::Applied
+    }
+    fn apply_checkpoint(&self, _bytes: &[u8], _cursor: u64) -> Result<(), String> {
+        Ok(())
+    }
+    fn contains_frontier(&self, _frontier: &[u8]) -> bool {
+        true
+    }
+    fn advance_cursor(&self, _cursor: u64) {}
+}
+
+#[tokio::test(start_paused = true)]
+async fn throttled_http_push_backs_off_exponentially_respecting_retry_after_and_skips_pull() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let sink = Arc::new(SeededPushSink(vec![("b1".into(), vec![1, 2, 3])]));
+    let (fetch, _) = fetcher(b"");
+    let pushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transport = Arc::new(ThrottledPushTransport {
+        pushes: pushes.clone(),
+        pulls: pulls.clone(),
+        fail_times: 2,
+        retry_after: Some(Duration::from_secs(5)),
+    });
+    let client = ChatClient::connect_full(
+        connector(Vec::new()),
+        sink,
+        fetch,
+        "dev-a",
+        0,
+        ChatTuning::default(),
+        Some(transport),
+        None,
+    )
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(pushes.load(SeqCst), 1);
+    assert_eq!(pulls.load(SeqCst), 0);
+
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(pushes.load(SeqCst), 2);
+    assert_eq!(pulls.load(SeqCst), 0);
+
+    tokio::time::sleep(Duration::from_secs(24)).await;
+    assert_eq!(pushes.load(SeqCst), 3);
+    assert!(pulls.load(SeqCst) >= 1);
+    assert_eq!(client.stats().pending_pushes, 0);
+
+    client.shutdown().await;
+}
+
+struct ThrottledConnector {
+    dials: Arc<std::sync::atomic::AtomicUsize>,
+    retry_after: Option<Duration>,
+}
+
+impl BinConnector for ThrottledConnector {
+    fn connect(&self) -> BoxFuture<'static, Result<BinPipe, SyncError>> {
+        self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let retry_after = self.retry_after;
+        Box::pin(async move {
+            Err(SyncError::Throttled {
+                message: "ws http 503".into(),
+                retry_after,
+            })
+        })
+    }
+}
+
+fn test_actor(
+    sink: Arc<dyn ChatDocSink>,
+    transport: Option<Arc<dyn ChatTransport>>,
+) -> (Actor, watch::Sender<bool>) {
+    let (events, _) = broadcast::channel(16);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (_nudge_tx, nudge_rx) = mpsc::channel(1);
+    let (_probe_tx, probe_rx) = mpsc::channel(1);
+    let (_redial_tx, redial_rx) = mpsc::channel(1);
+    let (_presence_tx, presence_rx) = mpsc::channel(4);
+    let (fetch, _) = fetcher(b"");
+    let pending = sink
+        .pending_updates()
+        .unwrap()
+        .into_iter()
+        .map(|(batch_id, bytes)| PendingPush {
+            batch_id,
+            bytes,
+            durable: true,
+        })
+        .collect();
+    let shared = Arc::new(Mutex::new(Shared {
+        pending,
+        ..Shared::default()
+    }));
+    let actor = Actor {
+        shared,
+        rejection_done: Arc::new(Condvar::new()),
+        sink,
+        fetcher: fetch,
+        device_id: "dev-a".to_string(),
+        connector: connector(Vec::new()),
+        tuning: ChatTuning::default(),
+        events,
+        shutdown: shutdown_rx,
+        nudge_rx,
+        probe_rx,
+        redial_rx,
+        presence_rx,
+        flags: Arc::new(Flags::default()),
+        cursor_amnesty_done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        transport,
+        offline_task: Arc::new(Mutex::new(None)),
+        sync_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        checkpoint_gate: Arc::new(tokio::sync::Mutex::new(())),
+        relay: None,
+        resumed: false,
+    };
+    (actor, shutdown_tx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn ws_throttle_does_not_block_http_fallback_drain() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ws = Arc::new(ThrottledConnector {
+        dials: dials.clone(),
+        retry_after: Some(Duration::from_secs(10)),
+    });
+    let transport = Arc::new(ThrottledPushTransport {
+        pushes: pushes.clone(),
+        pulls: pulls.clone(),
+        fail_times: 0,
+        retry_after: None,
+    });
+    let sink = Arc::new(SeededPushSink(Vec::new()));
+    let (fetch, _) = fetcher(b"");
+    let client = ChatClient::connect_full(
+        ws,
+        sink,
+        fetch,
+        "dev-a",
+        0,
+        ChatTuning::default(),
+        Some(transport),
+        None,
+    )
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(dials.load(SeqCst), 1);
+    assert_eq!(pushes.load(SeqCst), 0);
+
+    client.enqueue_batch("b-after-ws-throttle".into(), vec![7, 8, 9]);
+    assert_eq!(client.stats().pending_pushes, 1);
+
+    tokio::time::sleep(Duration::from_secs(14)).await;
+    assert!(dials.load(SeqCst) >= 2);
+    assert_eq!(pushes.load(SeqCst), 1);
+    assert!(pulls.load(SeqCst) >= 2);
+    assert_eq!(client.stats().pending_pushes, 0);
+
+    client.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_backoff_preserves_ws_retry_after_across_wake_and_online() {
+    let sink = Arc::new(SeededPushSink(Vec::new()));
+    let (mut actor, shutdown_tx) = test_actor(sink, None);
+    let (wake_tx, mut wake_rx) = broadcast::channel(4);
+    let (online_tx, mut online_rx) = broadcast::channel(4);
+
+    note_throttle(&actor.flags.ws_backoff, Some(Duration::from_secs(10)));
+    let started = tokio::time::Instant::now();
+    let online_signal = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let _ = online_tx.send(());
+    });
+    let waited = actor
+        .wait_backoff(&mut wake_rx, &mut online_rx, Duration::from_secs(30))
+        .await;
+    online_signal.await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(matches!(waited, Waited::Woke));
+    assert!(
+        elapsed >= Duration::from_secs(10),
+        "expected online wake to preserve 10s ws Retry-After, got {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "expected online wake to beat 30s ordinary backoff, got {elapsed:?}"
+    );
+
+    clear_throttle(&actor.flags.ws_backoff);
+    note_throttle(&actor.flags.ws_backoff, Some(Duration::from_secs(8)));
+    let started = tokio::time::Instant::now();
+    let wake_signal = tokio::spawn({
+        let wake_tx = wake_tx.clone();
+        async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let _ = wake_tx.send(());
+        }
+    });
+    let waited = actor
+        .wait_backoff(&mut wake_rx, &mut online_rx, Duration::from_secs(30))
+        .await;
+    wake_signal.await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(matches!(waited, Waited::Woke));
+    assert!(
+        elapsed >= Duration::from_secs(8),
+        "expected wake to preserve 8s ws Retry-After, got {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "expected wake to beat 30s ordinary backoff, got {elapsed:?}"
+    );
+
+    clear_throttle(&actor.flags.ws_backoff);
+    note_throttle(&actor.flags.ws_backoff, Some(Duration::from_secs(20)));
+    let started = tokio::time::Instant::now();
+    let stop_signal = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let _ = wake_tx.send(());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let _ = shutdown_tx.send(true);
+    });
+    let waited = actor
+        .wait_backoff(&mut wake_rx, &mut online_rx, Duration::from_secs(30))
+        .await;
+    stop_signal.await.unwrap();
+    assert!(matches!(waited, Waited::Shutdown));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+struct GatedThrottledTransport {
+    pushes: Arc<std::sync::atomic::AtomicUsize>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    retry_after: Option<Duration>,
+}
+
+impl ChatTransport for GatedThrottledTransport {
+    fn fetch_rows(&self, _after: u64) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn push(
+        &self,
+        _batch_id: String,
+        _bytes: Vec<u8>,
+    ) -> BoxFuture<'static, Result<String, SyncError>> {
+        self.pushes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let entered = self.entered.clone();
+        let release = self.release.clone();
+        let retry_after = self.retry_after;
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+            Err(SyncError::Throttled {
+                message: "chat push http 503 Service Unavailable".into(),
+                retry_after,
+            })
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn spawn_offline_sync_checks_cooldown_after_claiming_sync_slot() {
+    use std::sync::atomic::Ordering::{Acquire, SeqCst};
+
+    let pushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let transport = Arc::new(GatedThrottledTransport {
+        pushes: pushes.clone(),
+        entered: entered.clone(),
+        release: release.clone(),
+        retry_after: Some(Duration::from_secs(5)),
+    });
+    let sink = Arc::new(SeededPushSink(vec![("b1".into(), vec![1, 2, 3])]));
+    let (actor, _shutdown_tx) = test_actor(sink, Some(transport));
+
+    actor.spawn_offline_sync();
+    entered.notified().await;
+    assert_eq!(pushes.load(SeqCst), 1);
+    assert!(actor.sync_busy.load(Acquire));
+
+    actor.spawn_offline_sync();
+    tokio::task::yield_now().await;
+    assert_eq!(pushes.load(SeqCst), 1);
+
+    let first_task = lock(&actor.offline_task).take().expect("offline task");
+    release.notify_one();
+    first_task.await.unwrap();
+
+    actor.spawn_offline_sync();
+    assert!(!actor.sync_busy.load(Acquire));
+    assert!(lock(&actor.offline_task).is_none());
+    assert_eq!(pushes.load(SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    actor.spawn_offline_sync();
+    entered.notified().await;
+    assert_eq!(pushes.load(SeqCst), 2);
+    release.notify_one();
+    let second_task = lock(&actor.offline_task).take();
+    if let Some(task) = second_task {
+        task.await.unwrap();
+    }
+}

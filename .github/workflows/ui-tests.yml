@@ -22,6 +22,7 @@ jobs:
   core-tests:
     if: inputs.core
     runs-on: ubuntu-24.04
+    environment: ${{ github.ref == 'refs/heads/main' && 'ci-cache' || '' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -30,9 +31,16 @@ jobs:
           rust-cache: core
           save-rust-cache: 'true'
           apt-cache: core
-          apt-packages: libasound2-dev pkg-config cmake
+          apt-packages: libasound2-dev libfontconfig1-dev libfreetype-dev pkg-config cmake
+          sccache-write-token: ${{ secrets.CI_CACHE_WRITE_TOKEN }}
       - name: Harness, engine, sync, update, doc, preview, MCP and voice tests
         run: scripts/ci/test-core.sh
+      - name: Seed full workspace check cache
+        if: github.ref == 'refs/heads/main'
+        run: cargo check --locked --workspace --features zeron-harness/native-fixture
+      - name: Compiler cache stats
+        if: always()
+        run: sccache --show-stats || true
       - name: Record the pass (CI skips this job while its inputs stay the same)
         if: inputs.pass-key != ''
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

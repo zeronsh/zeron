@@ -1737,6 +1737,22 @@ export class CloudAccount extends DurableObject<Env> {
     return { ok: true, value: { ok: true } };
   }
 
+  /**
+   * Account deletion, after `destroy` has torn every session down: drop the
+   * agent account usage reports and model catalogs (keyed by agent account
+   * identity). Metering, credits and billing state stay, since billing records
+   * are kept as long as tax and accounting law requires.
+   */
+  async forgetPersonalData(caller: CloudCaller): Promise<{ readonly sessionsLeft: number; readonly forgotten: number }> {
+    if (this.acct.orgId !== undefined && !this.matches(caller)) return { sessionsLeft: 0, forgotten: 0 };
+    const keys: string[] = [];
+    for (const prefix of [USAGE_PREFIX, MODELS_PREFIX, ACCOUNT_CATALOG_PREFIX]) {
+      keys.push(...(await this.ctx.storage.list({ prefix })).keys());
+    }
+    for (let i = 0; i < keys.length; i += 128) await this.ctx.storage.delete(keys.slice(i, i + 128));
+    return { sessionsLeft: this.sessions.size, forgotten: keys.length };
+  }
+
   async reportedUsage(caller: CloudCaller): Promise<Record<string, ReportedUsage>> {
     const out: Record<string, ReportedUsage> = {};
     if (!this.matches(caller)) return out;

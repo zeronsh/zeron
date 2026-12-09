@@ -622,7 +622,11 @@ async fn legacy_admission_rechecks_owner_and_retires_only_the_captured_wake() {
         .insert(0, "keep this edit")
         .unwrap();
     handle.doc.doc().commit();
-    let updates = crate::chat2_host::publication_updates(handle.doc.doc()).unwrap();
+    let crate::chat2_host::CappedExport::Chunks(updates) =
+        crate::chat2_host::publication_updates(handle.doc.doc()).unwrap()
+    else {
+        panic!("expected small publication chunks");
+    };
     store
         .enqueue_chat_update("reassigned", "local-batch", &updates[0])
         .unwrap();

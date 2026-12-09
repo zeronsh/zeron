@@ -24,6 +24,9 @@ inputs:
   apt-recommends:
     description: Install recommended packages too ('true' or 'false').
     default: 'false'
+  sccache-write-token:
+    description: Optional Bearer token (CI_CACHE_WRITE_TOKEN) to enable R2 sccache writes on trusted branches.
+    default: ''
 
 runs:
   using: composite
@@ -38,7 +41,7 @@ runs:
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ~/apt-debs/*.deb
-        key: apt-debs-v1-${{ inputs.apt-cache }}-${{ hashFiles('scripts/ci/apt-install.sh') }}
+        key: apt-debs-v2-${{ inputs.apt-cache }}-${{ hashFiles('scripts/ci/apt-install.sh') }}
     - name: Install system packages
       if: inputs.apt-packages != ''
       shell: bash
@@ -47,17 +50,26 @@ runs:
         APT_PACKAGES: ${{ inputs.apt-packages }}
       run: |
         # shellcheck disable=SC2086
-        bash scripts/ci/apt-install.sh $APT_PACKAGES
+        bash scripts/ci/apt-install.sh $APT_PACKAGES mold
     - name: Save apt packages
       if: inputs.apt-packages != '' && github.ref == 'refs/heads/main' && steps.apt-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ~/apt-debs/*.deb
-        key: apt-debs-v1-${{ inputs.apt-cache }}-${{ hashFiles('scripts/ci/apt-install.sh') }}
+        key: apt-debs-v2-${{ inputs.apt-cache }}-${{ hashFiles('scripts/ci/apt-install.sh') }}
 
-    - name: Build settings
+    - name: Build settings and fast linker
       shell: bash
-      run: echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
+      run: |
+        echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
+        if command -v mold >/dev/null 2>&1; then
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+        fi
+
+    - uses: ./.github/actions/setup-sccache
+      with:
+        write-token: ${{ inputs.sccache-write-token }}
 
     - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       with:

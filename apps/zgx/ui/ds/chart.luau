@@ -311,7 +311,7 @@ return ui.component(function(props: Props): Node
 					return if hovered:get() > 0 and h > 0 then h else nil
 				end,
 				on_resize = function(size: { w: number, h: number })
-					if hovered:peek() == 0 then
+					if hovered:peek() == 0 and math.abs(resting:peek() - size.h) >= 0.5 then
 						resting:set(size.h)
 					end
 				end,

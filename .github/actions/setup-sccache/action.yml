@@ -1,0 +1,171 @@
+name: Setup sccache on Cloudflare R2
+description: >-
+  Install pinned sccache v0.21.0 and configure it against https://ci-cache.zeron.sh/sccache
+  (backed by Cloudflare R2). Read-only without write-token (safe for PRs and forks);
+  read-write when write-token is supplied on main/release builds.
+
+inputs:
+  write-token:
+    description: Optional Bearer token (CI_CACHE_WRITE_TOKEN) enabling cache writes on trusted branches.
+    default: ''
+  endpoint:
+    description: WebDAV sccache endpoint URL.
+    default: https://ci-cache.zeron.sh/sccache
+  key-prefix:
+    description: Prefix inside the R2 cache bucket.
+    default: v1
+
+runs:
+  using: composite
+  steps:
+    - name: Install and configure sccache (Unix)
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        SCCACHE_ENDPOINT_URL: ${{ inputs.endpoint }}
+        SCCACHE_KEY_PREFIX: ${{ inputs.key-prefix }}
+        SCCACHE_WRITE_TOKEN: ${{ inputs.write-token }}
+      run: |
+        set -euo pipefail
+        version=0.21.0
+        case "$RUNNER_OS:$RUNNER_ARCH" in
+          Linux:X64)
+            asset="sccache-v${version}-x86_64-unknown-linux-musl.tar.gz"
+            sha256="178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80"
+            ;;
+          Linux:ARM64)
+            asset="sccache-v${version}-aarch64-unknown-linux-musl.tar.gz"
+            sha256="3665b29aa28a6bf40eb13cbc559a0597822d3cf6c868015de1dacd8372266918"
+            ;;
+          macOS:ARM64)
+            asset="sccache-v${version}-aarch64-apple-darwin.tar.gz"
+            sha256="64d017986906adbec6cadbae46d3c43ede9ce9a330c5a79fc4f00aaa80abecb1"
+            ;;
+          *)
+            echo "::warning::Unsupported runner for sccache ($RUNNER_OS/$RUNNER_ARCH); continuing without sccache"
+            exit 0
+            ;;
+        esac
+
+        bin_dir="$RUNNER_TEMP/sccache-bin"
+        if [ ! -x "$bin_dir/sccache" ]; then
+          mkdir -p "$bin_dir"
+          archive="$RUNNER_TEMP/$asset"
+          if ! curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 60 --retry 3 -o "$archive" \
+            "https://github.com/mozilla/sccache/releases/download/v${version}/${asset}"; then
+            rm -f "$archive"
+            echo "::warning::Failed to download sccache v${version}; continuing without remote compiler cache"
+            exit 0
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${sha256}  ${archive}" | sha256sum -c -
+          else
+            echo "${sha256}  ${archive}" | shasum -a 256 -c -
+          fi
+          if ! tar -xzf "$archive" --strip-components=1 -C "$bin_dir" "${asset%.tar.gz}/sccache"; then
+            rm -f "$archive"
+            echo "::warning::Failed to extract sccache; continuing without remote compiler cache"
+            exit 0
+          fi
+          chmod +x "$bin_dir/sccache"
+          rm -f "$archive"
+        fi
+        echo "$bin_dir" >> "$GITHUB_PATH"
+
+        conf="$RUNNER_TEMP/sccache.toml"
+        umask 077
+        {
+          echo "[cache.webdav]"
+          echo "endpoint = \"${SCCACHE_ENDPOINT_URL}\""
+          echo "key_prefix = \"${SCCACHE_KEY_PREFIX}\""
+          echo "disable_create_dir = true"
+          if [ -n "${SCCACHE_WRITE_TOKEN:-}" ]; then
+            printf 'token = "%s"\n' "$SCCACHE_WRITE_TOKEN"
+          fi
+        } > "$conf"
+
+        if SCCACHE_CONF="$conf" SCCACHE_IDLE_TIMEOUT=0 "$bin_dir/sccache" --start-server; then
+          {
+            echo "RUSTC_WRAPPER=sccache"
+            echo "CARGO_INCREMENTAL=0"
+            echo "SCCACHE_CONF=$conf"
+            echo "SCCACHE_IDLE_TIMEOUT=0"
+            echo "SCCACHE_IGNORE_SERVER_IO_ERROR=1"
+            echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
+          } >> "$GITHUB_ENV"
+        else
+          echo "::warning::sccache server failed to start; continuing without remote compiler cache"
+        fi
+
+    - name: Install and configure sccache (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        SCCACHE_ENDPOINT_URL: ${{ inputs.endpoint }}
+        SCCACHE_KEY_PREFIX: ${{ inputs.key-prefix }}
+        SCCACHE_WRITE_TOKEN: ${{ inputs.write-token }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $version = '0.21.0'
+        $asset = "sccache-v$version-x86_64-pc-windows-msvc.zip"
+        $sha256 = '1a2b19e68170ce500784a9d252c2a63eeca37fe5649bccb6a6bc681072241a34'
+        $binDir = Join-Path $env:RUNNER_TEMP 'sccache-bin'
+        $exe = Join-Path $binDir 'sccache.exe'
+        if (-not (Test-Path -LiteralPath $exe)) {
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP $asset
+          try {
+            Invoke-WebRequest -Uri "https://github.com/mozilla/sccache/releases/download/v$version/$asset" `
+              -OutFile $zip -MaximumRetryCount 5 -RetryIntervalSec 5
+          } catch {
+            Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+            Write-Warning "Failed to download sccache v${version}: $_; continuing without remote compiler cache"
+            exit 0
+          }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant() -ne $sha256) {
+            Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+            throw 'sccache checksum mismatch'
+          }
+          $extract = Join-Path $env:RUNNER_TEMP 'sccache-extract'
+          try {
+            Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+            Copy-Item -LiteralPath (Join-Path $extract "$($asset -replace '\.zip$','')/sccache.exe") -Destination $exe -Force
+          } catch {
+            Write-Warning "Failed to extract sccache: $_; continuing without remote compiler cache"
+            exit 0
+          } finally {
+            Remove-Item -LiteralPath $zip, $extract -Recurse -Force -ErrorAction SilentlyContinue
+          }
+        }
+        $binDir >> $env:GITHUB_PATH
+
+        $conf = Join-Path $env:RUNNER_TEMP 'sccache.toml'
+        $lines = @(
+          '[cache.webdav]'
+          "endpoint = `"$($env:SCCACHE_ENDPOINT_URL)`""
+          "key_prefix = `"$($env:SCCACHE_KEY_PREFIX)`""
+          'disable_create_dir = true'
+        )
+        if ($env:SCCACHE_WRITE_TOKEN) {
+          $lines += "token = `"$($env:SCCACHE_WRITE_TOKEN)`""
+        }
+        Set-Content -Encoding utf8NoBOM -LiteralPath $conf -Value $lines
+
+        $env:SCCACHE_CONF = $conf
+        $env:SCCACHE_IDLE_TIMEOUT = '0'
+        & $exe --start-server
+        if ($LASTEXITCODE -eq 0) {
+          @(
+            'RUSTC_WRAPPER=sccache'
+            'CARGO_INCREMENTAL=0'
+            "SCCACHE_CONF=$conf"
+            'SCCACHE_IDLE_TIMEOUT=0'
+            'SCCACHE_IGNORE_SERVER_IO_ERROR=1'
+            'CMAKE_C_COMPILER_LAUNCHER=sccache'
+            'CMAKE_CXX_COMPILER_LAUNCHER=sccache'
+          ) >> $env:GITHUB_ENV
+        } else {
+          Write-Warning "sccache server failed to start (exit $LASTEXITCODE); continuing without remote compiler cache"
+          exit 0
+        }

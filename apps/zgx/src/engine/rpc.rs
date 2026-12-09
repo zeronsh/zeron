@@ -410,6 +410,26 @@ struct Inner {
 #[derive(Clone)]
 pub struct Rpc(Rc<Inner>);
 
+struct PendingCallGuard(Option<(Rc<Inner>, u64)>);
+
+impl PendingCallGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn cancel(&mut self) {
+        if let Some((inner, id)) = self.0.take() {
+            inner.pending.borrow_mut().remove(&id);
+        }
+    }
+}
+
+impl Drop for PendingCallGuard {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 impl Rpc {
     pub fn same(&self, other: &Rpc) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
@@ -452,6 +472,42 @@ impl Rpc {
                     Poll::Pending
                 }
             }
+        }))
+    }
+
+    pub fn call_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>>>> {
+        let reply: Reply = Rc::default();
+        let mut guard = if self.is_closed() {
+            reply.borrow_mut().0 = Some(Err("closed".into()));
+            PendingCallGuard(None)
+        } else {
+            let id = self.send(method, params);
+            self.0
+                .pending
+                .borrow_mut()
+                .insert(id, Pending::Call(reply.clone()));
+            PendingCallGuard(Some((self.0.clone(), id)))
+        };
+        let mut sleep: Option<Pin<Box<dyn Future<Output = ()>>>> = None;
+        Box::pin(std::future::poll_fn(move |cx| {
+            let mut slot = reply.borrow_mut();
+            if let Some(result) = slot.0.take() {
+                guard.disarm();
+                return Poll::Ready(result);
+            }
+            let timer = sleep.get_or_insert_with(|| Box::pin(zgx::timer::sleep(timeout)));
+            if timer.as_mut().poll(cx).is_ready() {
+                drop(slot);
+                guard.cancel();
+                return Poll::Ready(Err("timed out".into()));
+            }
+            slot.1 = Some(cx.waker().clone());
+            Poll::Pending
         }))
     }
 
@@ -746,5 +802,32 @@ mod tests {
         let before = rpc.0.next_id.get();
         again();
         assert_eq!(rpc.0.next_id.get(), before, "nothing asked");
+    }
+
+    #[test]
+    fn call_with_timeout_unregisters_pending_call_on_expiry_and_drop() {
+        let (rpc, _frames, _heard) = loopback();
+
+        // Dropping a pending future before completion cleans up `pending`.
+        let dropped = rpc.call_with_timeout("ListPlugins", json!({}), Duration::from_secs(10));
+        assert_eq!(rpc.0.pending.borrow().len(), 1);
+        drop(dropped);
+        assert!(rpc.0.pending.borrow().is_empty(), "dropping call_with_timeout must unregister pending id");
+
+        // Expiring a stalled call returns `Err("timed out")` and unregisters `pending`.
+        let mut stalled = rpc.call_with_timeout("ListPlugins", json!({}), Duration::from_millis(5));
+        assert_eq!(rpc.0.pending.borrow().len(), 1);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let outcome = loop {
+            if let Poll::Ready(res) = stalled.as_mut().poll(&mut cx) {
+                break res;
+            }
+            assert!(std::time::Instant::now() < deadline, "timeout did not fire");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(outcome, Err("timed out".into()));
+        assert!(rpc.0.pending.borrow().is_empty(), "timed-out call must unregister pending id");
     }
 }

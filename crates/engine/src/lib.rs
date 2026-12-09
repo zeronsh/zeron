@@ -23,6 +23,12 @@ pub fn build_id() -> &'static str {
         format!("{}.{built}", env!("ZERON_GIT_COMMIT"))
     })
 }
+
+/// Canonical SHA-256 digest of the built-in plugins and SDK inventory embedded
+/// into this engine binary at compile time (`crates/engine/build.rs`).
+pub fn builtin_plugins_digest() -> &'static str {
+    plugins::EMBEDDED_BUILTIN_PLUGINS_DIGEST
+}
 pub mod auth;
 mod change_request_store;
 pub mod change_requests;
@@ -35,7 +41,6 @@ pub mod cloud_disk;
 pub mod commands;
 pub mod commit_credit;
 pub mod delegation;
-pub mod orchestration;
 pub mod credentials;
 pub mod deferred;
 pub mod desktop_notify;
@@ -245,7 +250,6 @@ impl EngineCore {
         let legacy_uploads_root = profile.claim_legacy_uploads_root()?;
         let device_id = load_or_create_device_id(data_dir)?;
         registry.load_prefs(data_dir);
-        let async_delegation = Arc::new(orchestration::AsyncDelegation::open(data_dir));
         let store = Arc::new(DocsStore::open(profile.store_root())?);
         if store.recovery().is_some() {
             runner::note_store_recovered(chrono::Utc::now().timestamp_millis());
@@ -253,7 +257,6 @@ impl EngineCore {
         let store_for_import = store.clone();
         let journal = Arc::new(RunJournal::open(profile.store_root().join("journals"))?);
         let sessions = SessionsEngine::new(device_id.clone(), journal, registry.clone());
-        sessions.set_async_delegation(async_delegation.clone());
         sessions.set_delegations(delegation::Delegations::open(profile.store_root()));
         let doc_host = DocHost::new(
             store.clone(),
@@ -280,7 +283,6 @@ impl EngineCore {
             },
         )?;
         doc_host.set_workspace(workspace.clone());
-        async_delegation.set_workspace(workspace.clone());
         if runner::is_cloud_platform() {
             let workspace = workspace.clone();
             registry.follow_cloud_choices(move |harness| workspace.cloud_agent_choices(harness));
@@ -678,7 +680,7 @@ impl EngineCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        self.plugins.shutdown();
+        self.plugins.shutdown().await;
         self.mcp_servers.shutdown();
         self.previews.shutdown().await;
         self.harness_updates.shutdown().await;
@@ -1117,7 +1119,8 @@ impl Engine {
             org_id: preview_org,
             tokens: Arc::new(auth.clone()),
         });
-        core.previews.start(projects, preview_signaling).await;
+        tokio::task::yield_now().await;
+        core.previews.start(projects, preview_signaling).await?;
         let quiescent = core.update_quiescence(runner::is_cloud_platform());
         core.harness_updates.set_compatibility_feed(format!(
             "{}/releases/harness-compatibility.json",
