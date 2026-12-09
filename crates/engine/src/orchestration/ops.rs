@@ -1400,6 +1400,11 @@ fn authorize_upsert_in_doc(
     let Who::Agent { chat, .. } = who else {
         return Ok(());
     };
+    // The board's rule on what it is now: a card paused (or made a flow
+    // step) since `permitted` looked keeps its threads.
+    let live = item.id.as_deref().filter(|id| !id.trim().is_empty()).and_then(|id| doc.work_item(id)).filter(|i| !i.removed);
+    let threads_changed = item.threads.as_ref().is_some_and(|t| live.as_ref().is_none_or(|c| &c.threads != t));
+    super::board_checks::agent_edit_allowed(live.as_ref(), threads_changed).map_err(failed)?;
     let refuse = || Err(failed("An orchestrator keeps only its own board"));
     let Some(orch) = doc.orchestrator(chat) else {
         return refuse();
@@ -1759,4 +1764,47 @@ pub(crate) fn deliver_with(
         rpc.work_sent_on(chat_id, about.as_deref(), Utc::now());
     }
     Ok(delivered)
+}
+
+#[cfg(test)]
+mod upsert_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_agents_edit_is_held_to_the_board_rule_inside_its_write() {
+        use zeron_rpc::{Caller, RpcReply, RpcService, methods, with_caller};
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(crate::registry::HarnessRegistry::new()),
+            zeron_proto::HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        core.set_orchestrators(true).await;
+        let rpc = core.rpc_service();
+        let RpcReply::Value(v) = with_caller(
+            Caller::Local,
+            rpc.handle(methods::ORCHESTRATE, json!({"op":"createOrchestrator","name":"Ops","goal":"g","deviceId":"dev-remote"})),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected value")
+        };
+        let o = v["id"].as_str().unwrap().to_owned();
+        let mut card = super::super::derive::tests::item();
+        card.id = "c-paused".into();
+        card.orchestrator_id = Some(o.clone());
+        card.threads = vec!["t1".into()];
+        // Paused by the person after the agent's call was let through.
+        card.paused_at = Some(Utc::now());
+        core.workspace.write_orchestration(|doc| doc.upsert_work_item(&card));
+        let who = Who::Agent { chat: o.clone(), role: ChatRole::Orchestrator { id: o.clone() } };
+        let patch = WorkItemPatch { id: Some(card.id.clone()), threads: Some(Vec::new()), ..Default::default() };
+        let refused = core.workspace.read_orchestration_with(|doc| authorize_upsert_in_doc(doc, &who, &patch)).unwrap_err();
+        assert!(refused.to_string().contains("paused by the person"), "{refused}");
+        let notes = WorkItemPatch { id: Some(card.id.clone()), detail: Some("notes".into()), ..Default::default() };
+        assert!(core.workspace.read_orchestration_with(|doc| authorize_upsert_in_doc(doc, &who, &notes)).is_ok());
+        core.shutdown().await;
+    }
 }
