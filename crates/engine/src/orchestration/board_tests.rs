@@ -531,3 +531,105 @@ async fn a_cloud_hosts_crash_recovery_keeps_a_paused_cards_queue_held() {
     assert_eq!(handle.doc().read_queue().unwrap().len(), 1, "nothing dispatched");
     core.shutdown().await;
 }
+
+/// A message held for a paused card's thread, on a core whose harness runs:
+/// the core, the thread, the card.
+async fn paused_with_a_held_message(temp: &std::path::Path) -> (crate::EngineCore, String, String) {
+    let registry = crate::registry::HarnessRegistry::new();
+    registry.register(std::sync::Arc::new(zeron_harness::mock::MockHarness { script: Vec::new() }));
+    let core = crate::EngineCore::assemble_with_profile(
+        crate::EngineProfile::local(temp).unwrap(),
+        std::sync::Arc::new(registry),
+        zeron_proto::HarnessId::Mock,
+        None,
+    )
+    .unwrap();
+    core.set_orchestrators(true).await;
+    let here = core.doc_host.device_id().to_owned();
+    let chat_id = "person-turn-thread".to_owned();
+    core.workspace.create_chat(&chat_id, None, Some(&here), None, None).unwrap();
+    let mut card = item();
+    card.id = "card-person-turn".into();
+    card.orchestrator_id = None;
+    card.threads = vec![chat_id.clone()];
+    card.paused_at = Some(Utc::now() - TimeDelta::minutes(1));
+    core.workspace.write_orchestration(|doc| doc.upsert_work_item(&card));
+    assert!(core.doc_host.hold_queue(&chat_id));
+    core.doc_host
+        .open(&chat_id)
+        .unwrap()
+        .doc()
+        .insert_queued(
+            0,
+            &zeron_doc::QueuedMessage {
+                id: "q-agent".into(),
+                text: "from the orchestrator".into(),
+                attachments: Vec::new(),
+                hold_for_turn_end: false,
+                issued_by: here,
+                issued_at: Utc::now().timestamp_millis(),
+                edited_at: None,
+                delivery_gate: None,
+                injected: None,
+                config: None,
+            },
+        )
+        .unwrap();
+    (core, chat_id, card.id)
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("never: {what}");
+}
+
+#[tokio::test]
+async fn the_boards_unpause_never_interrupts_the_persons_own_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let (core, chat_id, card) = paused_with_a_held_message(temp.path()).await;
+    let rpc = core.rpc_service();
+    // The person starts a turn on the paused card's thread.
+    core.sessions.seed_status(&chat_id, zeron_proto::SessionStatus::Working);
+    let watch = core.sessions.watch_sessions();
+    let shows = |status| {
+        let (watch, chat_id) = (watch.clone(), chat_id.clone());
+        move || watch.borrow().iter().any(|s| s.chat_id == chat_id && s.status == status)
+    };
+    until("its row says it works", shows(zeron_proto::SessionStatus::Working)).await;
+    rpc.derive_all(std::slice::from_ref(&card), Utc::now());
+    assert!(core.orchestration.item(&card).unwrap().paused_at.is_none(), "unpaused");
+    until("the hold is cleared", || !core.doc_host.queue_held(&chat_id)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(core.sessions.turn_in_flight(&chat_id), "the person's turn goes on");
+    let handle = core.doc_host.open(&chat_id).unwrap();
+    assert_eq!(handle.doc().read_queue().unwrap().len(), 1, "held till the turn ends");
+    // Its turn ends: the held message goes.
+    core.sessions.seed_status(&chat_id, zeron_proto::SessionStatus::Idle);
+    until("the held message is sent", || handle.doc().read_queue().unwrap().is_empty()).await;
+    drop(rpc);
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn switching_orchestrators_off_never_interrupts_the_persons_own_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let (core, chat_id, _card) = paused_with_a_held_message(temp.path()).await;
+    // (What the switch-off cleanup releases through.)
+    let rpc = core.rpc_service();
+    core.sessions.seed_status(&chat_id, zeron_proto::SessionStatus::Working);
+    core.set_orchestrators(false).await;
+    until("the hold is cleared", || !core.doc_host.queue_held(&chat_id)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(core.sessions.turn_in_flight(&chat_id), "the person's turn goes on");
+    let handle = core.doc_host.open(&chat_id).unwrap();
+    assert_eq!(handle.doc().read_queue().unwrap().len(), 1, "held till the turn ends");
+    core.sessions.seed_status(&chat_id, zeron_proto::SessionStatus::Idle);
+    until("the held message is sent", || handle.doc().read_queue().unwrap().is_empty()).await;
+    drop(rpc);
+    core.shutdown().await;
+}

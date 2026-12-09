@@ -1020,9 +1020,11 @@ impl EngineRpc {
                         let orch_check = orch_task.clone();
                         let card_check = card_id.clone();
                         let thread_check = t.clone();
+                        // (Its hold only: a turn the person started on it
+                        // goes on, and the held messages follow it.)
                         if let Err(error) = rpc
                             .doc_host_ref()
-                            .release_queue_for_hold_gen(&t, expected_gen, move || {
+                            .unhold_queue_for_hold_gen(&t, expected_gen, move || {
                                 !orch_check.is_shutting_down()
                                     && orch_check.is_on()
                                     && orch_check

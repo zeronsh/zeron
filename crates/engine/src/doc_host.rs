@@ -2256,6 +2256,48 @@ impl DocHost {
         self.release_queue_for_hold_gen(chat_id, None, allow).await
     }
 
+    /// Lets `chat_id`'s held queue go without stopping anything: the hold is
+    /// cleared (while `allow()` holds and `hold_gen` still matches
+    /// `pinned_hold_gen`, under the queue gate and the Orchestrators gate),
+    /// and the queue drains as usual, at once when no turn runs, else when
+    /// the turn under way ends. For releases nobody asked for now (the
+    /// board's own unpause, Orchestrators switched off), so a turn the person
+    /// started is never cut short; `true` when the hold was cleared.
+    pub(crate) async fn unhold_queue_for_hold_gen(
+        &self,
+        chat_id: &str,
+        pinned_hold_gen: Option<u64>,
+        allow: impl FnOnce() -> bool,
+    ) -> Result<bool, EngineError> {
+        if !self.is_host(chat_id) {
+            return Ok(false);
+        }
+        let handle = self.open(chat_id)?;
+        let cleared = {
+            let _drain = handle.drain_lock.lock().await;
+            let _gate = lock(&handle.queue_gate);
+            let run = || {
+                if pinned_hold_gen.is_some_and(|pinned| handle.hold_gen.load(Ordering::Acquire) != pinned) || !allow() {
+                    return false;
+                }
+                handle.queue_frozen_by_recovery.store(false, Ordering::Release);
+                if handle.queue_paused.swap(false, Ordering::AcqRel) {
+                    handle.publish_queue();
+                }
+                true
+            };
+            match self.inner.orchestration.get() {
+                Some(sw) => sw.with_gate(run),
+                None => run(),
+            }
+        };
+        if cleared {
+            let host = self.clone();
+            self.spawn_worker(async move { host.drain_queue(&handle).await });
+        }
+        Ok(cleared)
+    }
+
     /// Like [`Self::release_queue_if`], optionally pinning the expected
     /// `hold_gen` captured when a Resume cleared a card's pause so an earlier
     /// Resume can never release a later Pause.

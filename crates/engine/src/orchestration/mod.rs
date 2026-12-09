@@ -535,7 +535,8 @@ impl Orchestration {
                                 orch.current_run_gen() == stopped_gen
                             }
                         };
-                        if let Err(error) = rpc.doc_host_ref().release_queue_if(&t, allow).await {
+                        // (Its hold only: never a turn the person runs.)
+                        if let Err(error) = rpc.doc_host_ref().unhold_queue_for_hold_gen(&t, None, allow).await {
                             tracing::warn!(%error, thread = %t, "orchestration off: held messages weren't released");
                         }
                     }
