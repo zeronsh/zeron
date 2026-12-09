@@ -265,12 +265,18 @@ return ui.component(function(props: Props): Node
 					w_full = true,
 					name = locale.t("ds.orch.ask.answer"),
 					placeholder = locale.t("ds.orch.ask.answer"),
-					on_commit = function(text: string)
-						local a = props.ask()
+					-- Sent on Enter alone: zgx's input commits on blur too, and
+					-- a half-typed answer left to read the question stays a draft.
+					on_key = function(e: any): boolean?
+						if e.key ~= "Enter" or e.shift or e.cmd or e.alt or e.ctrl or e.meta then
+							return false
+						end
+						local a, text = props.ask(), draft:peek()
 						if a and string.match(text, "%S") then
 							decide.pick(a, { text = text }, props.on_answer)
 							draft:set("")
 						end
+						return true
 					end,
 				},
 			},

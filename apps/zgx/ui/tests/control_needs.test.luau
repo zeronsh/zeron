@@ -130,6 +130,30 @@ test("Undo takes a pick back: nothing is sent, and the chips and counts come bac
 	expect(app:count("#control-needs-float >> .orch-need")).to_be(3)
 end)
 
+test("a typed answer goes on Enter, never when its field loses focus", function()
+	local app = open()
+	app:command("fixture.open_question")
+	app:frames(30)
+	local field = `{FLOAT} >> role:textbox "Answer"`
+	expect(app:wait(field, { timeout_ms = 2000 })).to_be(true)
+	app:type(field, "use the staging db but")
+	-- Leaving the field (to read the question, another card) keeps the
+	-- draft as it is.
+	app:key("Tab")
+	app:frames(4)
+	expect(app:has(`{FLOAT} >> role:button "Undo"`)).to_be(false)
+	app:frames(400)
+	expect(calls(app)).never.to_contain("answer:ak-words")
+	-- Back in it, Enter sends it, after its Undo.
+	app:key("shift+Tab")
+	app:frames(4)
+	app:key("Enter")
+	app:frames(4)
+	expect(app:has(`{FLOAT} >> role:button "Undo"`)).to_be(true)
+	expect(app:wait(`{FLOAT} >> role:button "Undo"`, { gone = true, timeout_ms = 8000 })).to_be(true)
+	expect(calls(app)).to_contain("answer:ak-words::use the staging db but")
+end)
+
 test("an answer the engine turns down comes back with why, and Retry sends it again", function()
 	local app = open()
 	app:command("fixture.answers_refuse")

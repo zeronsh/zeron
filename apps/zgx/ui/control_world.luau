@@ -540,6 +540,19 @@ return function()
 			o.asks = asks
 		end)
 	end }
+	-- An orchestrator's question with no options: answered in words.
+	ui.command { id = "fixture.open_question", title = "Fixture: a question to answer in words", run = function()
+		local t = os.time()
+		republish(function(o)
+			local asks = table.clone(o.asks)
+			table.insert(asks, {
+				id = "ak-words", from_chat = "orc-orch", orchestrator_id = "orc-orch", kind = "question",
+				question = "Which database should the migration run against?", options = {},
+				urgent = true, state = "open", created = t - 60,
+			})
+			o.asks = asks
+		end)
+	end }
 	-- That ask gone stale unanswered: escalated, urgent.
 	ui.command { id = "fixture.turn_end_escalate", title = "Fixture: the thread's ask goes stale", run = function()
 		republish(function(o)
