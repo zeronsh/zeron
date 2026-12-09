@@ -1179,3 +1179,19 @@ async fn a_released_threads_progress_is_closed_to_its_former_orchestrator() {
     assert_eq!(ids, ["ops"], "a plain chat now");
     core.sessions.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_progress_check_is_zerons_to_queue_never_an_agents() {
+    let (_temp, core, rpc) = core().await;
+    chat(&rpc, "anyone", &core.device_id, None).await;
+    let refused = call(
+        &rpc,
+        agent("nosy"),
+        methods::QUEUE_COMMAND,
+        json!({"chatId":"anyone","command":{"kind":"progressCheck"}}),
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("Only Zeron"), "{refused}");
+    core.sessions.shutdown().await;
+}
