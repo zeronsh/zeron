@@ -2089,6 +2089,8 @@ impl DocHost {
         let Ok(handle) = self.open(chat_id) else { return false };
         let _gate = lock(&handle.queue_gate);
         handle.hold_gen.fetch_add(1, Ordering::AcqRel);
+        // This hold is now what keeps it: never thawed by crash recovery.
+        handle.queue_frozen_by_recovery.store(false, Ordering::Release);
         if !handle.queue_paused.swap(true, Ordering::AcqRel) {
             handle.publish_queue();
         }
@@ -2123,6 +2125,7 @@ impl DocHost {
                 let sessions = self.sessions();
                 for handle in &handles {
                     let new_gen = handle.hold_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    handle.queue_frozen_by_recovery.store(false, Ordering::Release);
                     if !handle.queue_paused.swap(true, Ordering::AcqRel) {
                         handle.publish_queue();
                     }
@@ -2515,6 +2518,9 @@ impl DocHost {
             || !zeron_proto::is_cloud_device(&self.inner.config.device_id, "")
             || !self.inner.boot_recovery_finished.load(Ordering::Acquire)
             || sessions.revival_pending(&handle.chat_id)
+            // The person paused its card: its queue waits for them (a hold
+            // lives in memory, so a restart left only this freeze to keep it).
+            || self.thread_of_paused_card(&handle.chat_id)
         {
             return;
         }
@@ -2549,6 +2555,18 @@ impl DocHost {
 
     fn orchestration_on(&self) -> bool {
         self.inner.orchestration.get().is_some_and(crate::orchestration::OrchestrationSwitch::is_on)
+    }
+
+    /// Whether `chat_id` is a thread of a card the person paused, while
+    /// Orchestrators is on.
+    fn thread_of_paused_card(&self, chat_id: &str) -> bool {
+        self.orchestration_on()
+            && self.workspace().is_some_and(|ws| {
+                ws.read_orchestration_with(|doc| {
+                    !doc.work_items_where(|i| !i.removed && i.paused() && i.threads.iter().any(|t| t == chat_id))
+                        .is_empty()
+                })
+            })
     }
 
     fn taken_by_orchestration(&self, chat_id: &str, prompt: &str) -> bool {
@@ -7685,6 +7703,7 @@ impl DocHost {
                         still_same_pause.then_some(bound.run_id)
                     } else if live_pause_matches() {
                         handle.hold_gen.fetch_add(1, Ordering::AcqRel);
+                        handle.queue_frozen_by_recovery.store(false, Ordering::Release);
                         if !handle.queue_paused.swap(true, Ordering::AcqRel) {
                             handle.publish_queue();
                         }

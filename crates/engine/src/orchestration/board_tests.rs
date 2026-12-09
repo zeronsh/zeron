@@ -466,3 +466,68 @@ async fn stale_automatic_unpause_does_not_clear_newer_user_pause() {
     drop(rpc);
     core.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_cloud_hosts_crash_recovery_keeps_a_paused_cards_queue_held() {
+    let temp = tempfile::tempdir().unwrap();
+    // A Cloud host.
+    std::fs::write(temp.path().join("device-id"), "cloud-recovery-test").unwrap();
+    // (A harness that runs: a row let out is gone from the queue.)
+    let assemble = || {
+        let registry = crate::registry::HarnessRegistry::new();
+        registry.register(std::sync::Arc::new(zeron_harness::mock::MockHarness { script: Vec::new() }));
+        crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(registry),
+            zeron_proto::HarnessId::Mock,
+            None,
+        )
+        .unwrap()
+    };
+    let chat_id = "paused-on-cloud";
+    // Before the crash: a paused card's thread with a message held for it.
+    {
+        let core = assemble();
+        core.set_orchestrators(true).await;
+        let here = core.doc_host.device_id().to_owned();
+        assert!(zeron_proto::is_cloud_device(&here, ""));
+        core.workspace.create_chat(chat_id, None, Some(&here), None, None).unwrap();
+        let mut card = item();
+        card.id = "card-paused-on-cloud".into();
+        card.threads = vec![chat_id.into()];
+        card.paused_at = Some(Utc::now());
+        core.workspace.write_orchestration(|doc| doc.upsert_work_item(&card));
+        assert!(core.doc_host.hold_queue(chat_id));
+        let handle = core.doc_host.open(chat_id).unwrap();
+        handle
+            .doc()
+            .insert_queued(
+                0,
+                &zeron_doc::QueuedMessage {
+                    id: "q-held".into(),
+                    text: "wait for the person".into(),
+                    attachments: Vec::new(),
+                    hold_for_turn_end: false,
+                    issued_by: here.clone(),
+                    issued_at: Utc::now().timestamp_millis(),
+                    edited_at: None,
+                    delivery_gate: None,
+                    injected: None,
+                    config: None,
+                },
+            )
+            .unwrap();
+        drop(handle);
+        core.shutdown().await;
+    }
+    // Booted again: recovery is over, and the doc opens with its queue.
+    let core = assemble();
+    core.set_orchestrators(true).await;
+    core.doc_host.boot_recovery_finished();
+    let handle = core.doc_host.open(chat_id).unwrap();
+    assert_eq!(handle.doc().read_queue().unwrap().len(), 1);
+    core.doc_host.drain_queue(&handle).await;
+    assert!(core.doc_host.queue_held(chat_id), "the card is still paused");
+    assert_eq!(handle.doc().read_queue().unwrap().len(), 1, "nothing dispatched");
+    core.shutdown().await;
+}
