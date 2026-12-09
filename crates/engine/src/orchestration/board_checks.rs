@@ -399,16 +399,18 @@ impl EngineRpc {
             // Locally hosted threads already had pause-bound interrupts queued
             // atomically under `queue_gate`; forward a pause-bound request to
             // remote threads so the host validates this exact pause under its
-            // own queue gate and ignores delayed/superseded pauses.
-            if !self.doc_host_ref().is_host(t)
-                && let Err(error) = self.doc_host_ref().queue_command(
-                    t,
-                    zeron_doc::SessionCommandPayload::PauseInterrupt {
-                        item_id: id.to_owned(),
-                        paused_at: now,
-                    },
-                )
-            {
+            // own queue gate and ignores delayed/superseded pauses. A host
+            // that can't (an older engine drops the command, a Cloud machine
+            // can't read the card) is sent the plain stop it always took.
+            if self.doc_host_ref().is_host(t) {
+                continue;
+            }
+            let stop = if self.validates_pause(t) {
+                zeron_doc::SessionCommandPayload::PauseInterrupt { item_id: id.to_owned(), paused_at: now }
+            } else {
+                zeron_doc::SessionCommandPayload::Interrupt {}
+            };
+            if let Err(error) = self.doc_host_ref().queue_command(t, stop) {
                 tracing::warn!(%error, thread = %t, "board: a paused card's thread wasn't stopped");
             }
         }
@@ -416,6 +418,20 @@ impl EngineRpc {
         tracing::info!(card = %id, title = %card.title, threads = ?card.threads, "board: the person paused a card");
         self.derive_cards(&[id.to_owned()], Mover::You, now);
         Ok(json!({ "id": id }))
+    }
+
+    /// Whether `chat`'s host checks a `PauseInterrupt` against its card
+    /// (`ORCHESTRATION_PAUSE_V1`, never a Cloud machine: it can't read the
+    /// cards).
+    fn validates_pause(&self, chat: &str) -> bool {
+        let Some(host) = self.workspace_host().chat(chat).ok().flatten().map(|c| c.device_id) else {
+            return false;
+        };
+        self.orchestration().workspace().read_devices().unwrap_or_default().iter().any(|d| {
+            d.id == host
+                && !zeron_proto::is_cloud_device(&d.id, &d.platform)
+                && d.supports(zeron_proto::capabilities::ORCHESTRATION_PAUSE_V1)
+        })
     }
 
     /// The person resumes paused card `id`: its threads' held messages

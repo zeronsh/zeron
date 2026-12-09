@@ -2861,11 +2861,67 @@ async fn an_agents_state_is_ignored_and_its_ask_puts_the_card_in_needs_you() {
     assert_eq!(core.orchestration.item(&card).unwrap().state, WorkState::Blocked, "what an older reader sees");
 }
 
+/// A device row for `id`, its host checking a pause against the card
+/// (`ORCHESTRATION_PAUSE_V1`) or not.
+fn pause_host(core: &crate::EngineCore, id: &str, checks_pauses: bool) {
+    let mut capabilities = vec![zeron_proto::capabilities::ORCHESTRATION_PLACES_V1.to_owned()];
+    if checks_pauses {
+        capabilities.push(zeron_proto::capabilities::ORCHESTRATION_PAUSE_V1.to_owned());
+    }
+    core.workspace.upsert_device_row(&zeron_proto::Device {
+        id: id.into(),
+        name: id.into(),
+        platform: if zeron_proto::is_cloud_device(id, "") { zeron_proto::CLOUD_PLATFORM } else { "linux" }.into(),
+        last_seen_at: Some(chrono::Utc::now()),
+        created_at: None,
+        version: Some("0.3.28".into()),
+        cursor_sdk_version: None,
+        capabilities,
+    });
+}
+
+/// The stop commands queued to `chat`: pause-bound, and plain.
+fn stops_of(core: &crate::EngineCore, chat: &str) -> (usize, usize) {
+    let commands = core.doc_host.open(chat).unwrap().doc().read_commands().unwrap();
+    let bound = commands.iter().filter(|c| matches!(c.payload, SessionCommandPayload::PauseInterrupt { .. })).count();
+    let plain = commands.iter().filter(|c| matches!(c.payload, SessionCommandPayload::Interrupt {})).count();
+    (bound, plain)
+}
+
+#[tokio::test]
+async fn pausing_stops_a_thread_on_an_older_engine_or_a_cloud_machine_plainly() {
+    let (_temp, core) = core().await;
+    let o = orchestrator(&core, "Mixed").await;
+    let hosts = [("older-host", false), ("cloud-machine-1", true), (REMOTE, true)];
+    let mut threads = Vec::new();
+    for (i, (device, checks)) in hosts.iter().enumerate() {
+        pause_host(&core, device, *checks);
+        let t = format!("mixed-t{i}");
+        call(&core, Caller::Local, methods::MUTATE, json!({"op":"createChat","chatId":t,"deviceId":device,
+            "config":{"harness":"codex","sandbox":"workspace-write"}}))
+            .await
+            .unwrap();
+        op(&core, Caller::Local, json!({"op":"addToCrew","orchestratorId":o,"chatId":t})).await.unwrap();
+        threads.push(t);
+    }
+    let card = op(&core, agent(&o), json!({"op":"upsertItem","item":{"title":"Across hosts","state":"active","threads":threads}}))
+        .await
+        .unwrap();
+    op(&core, Caller::Local, json!({"op":"pauseItem","id":card})).await.unwrap();
+    // An engine from before drops a PauseInterrupt; a Cloud machine can't
+    // read the card it names: both are stopped as they always were.
+    assert_eq!(stops_of(&core, &threads[0]), (0, 1), "an older engine");
+    assert_eq!(stops_of(&core, &threads[1]), (0, 1), "a Cloud machine, whatever it says");
+    assert_eq!(stops_of(&core, &threads[2]), (1, 0), "a host that checks the pause");
+}
+
 #[tokio::test]
 async fn pausing_stops_the_thread_and_holds_it_for_the_person() {
     use zeron_proto::orchestration::{CardStatus, Mover, Place};
     let (_temp, core) = core().await;
     let (o, card) = geese(&core).await;
+    // Its thread's host checks a pause against the card itself.
+    pause_host(&core, REMOTE, true);
     // Agents can't pause or resume.
     for params in [json!({"op":"pauseItem","id":card}), json!({"op":"resumeItem","id":card})] {
         let refused = op(&core, agent(&o), params).await.unwrap_err();

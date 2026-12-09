@@ -36,6 +36,13 @@ pub mod capabilities {
     /// with none, its cards show by their old column.
     pub const ORCHESTRATION_PLACES_V1: &str = "orchestration-places-v1";
 
+    /// The host checks a `PauseInterrupt` against the card it names (still
+    /// paused at that time, the chat still its thread) before it stops the
+    /// thread and holds its queue. A thread on a host without it (an older
+    /// engine, a Cloud machine, which can't read the cards) is sent a plain
+    /// `Interrupt` instead.
+    pub const ORCHESTRATION_PAUSE_V1: &str = "orchestration-pause-v1";
+
     /// The engine writes `injected` on the commands and queue rows it
     /// delivers itself (a crew ask, an answer…): a host trusts a row's
     /// `injected` only from a device that says so.
@@ -61,6 +68,7 @@ pub mod capabilities {
         ORCHESTRATION_PROGRESS_V1,
         ORCHESTRATION_ROUTES_V1,
         ORCHESTRATION_PLACES_V1,
+        ORCHESTRATION_PAUSE_V1,
         INJECTED_MESSAGES_V1,
         ASYNC_DELEGATION_V1,
         crate::voice::remote::CAPABILITY,
@@ -201,6 +209,7 @@ mod tests {
                     "orchestration-progress-v1",
                     "orchestration-routes-v1",
                     "orchestration-places-v1",
+                    "orchestration-pause-v1",
                     "injected-messages-v1",
                     "async-delegation-v1",
                     "voice-client-media-v1"

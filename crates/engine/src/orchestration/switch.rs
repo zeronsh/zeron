@@ -39,6 +39,7 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     zeron_proto::capabilities::ORCHESTRATION_PROGRESS_V1,
     zeron_proto::capabilities::ORCHESTRATION_ROUTES_V1,
     zeron_proto::capabilities::ORCHESTRATION_PLACES_V1,
+    zeron_proto::capabilities::ORCHESTRATION_PAUSE_V1,
 ];
 
 /// `capabilities` with orchestration's dropped while it's off.
