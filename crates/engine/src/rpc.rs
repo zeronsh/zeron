@@ -1408,6 +1408,18 @@ impl EngineRpc {
             RpcError::Failed("This project has no GitHub repository for Cloud to clone.".into())
         })?;
         let cloud_client = self.cloud();
+        // Here the session starts on the person's own account, at their
+        // cost: an agent's pick is held to the account's default size (a
+        // Cloud machine's delegates are held to its own size by the edge).
+        let agent_machine;
+        let machine = match machine {
+            Some(wanted) if matches!(zeron_rpc::caller(), zeron_rpc::Caller::Agent { .. }) => {
+                let status = cloud_client.status().await.map_err(failed)?;
+                agent_machine = agent_cloud_machine(&status, wanted).map_err(RpcError::Failed)?;
+                agent_machine.as_deref()
+            }
+            other => other,
+        };
         let repo = cloud_client
             .github_repos(Some(&full_name))
             .await
@@ -6321,9 +6333,46 @@ impl RpcService for EngineRpc {
     }
 }
 
+/// The Cloud machine an agent's new chat starts on when it asked for
+/// `wanted`, on the person's account: `wanted` when it costs no more than the
+/// account's default, `None` (the default) when the sizes can't be compared,
+/// refused when it costs more.
+fn agent_cloud_machine(status: &zeron_proto::CloudStatus, wanted: &str) -> Result<Option<String>, String> {
+    let cost = |id: &str| status.machines.iter().find(|m| m.id == id).map(|m| m.credit_multiplier);
+    let Some(default) = status.machine.as_deref() else { return Ok(None) };
+    match (cost(wanted), cost(default)) {
+        (Some(asked), Some(most)) if asked <= most => Ok(Some(wanted.to_owned())),
+        (Some(_), Some(_)) => Err(format!(
+            "An agent starts Cloud chats on the account's default machine ({default}) or smaller: only the person picks a bigger one."
+        )),
+        _ => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_picks_a_cloud_machine_no_bigger_than_the_accounts_default() {
+        let status: zeron_proto::CloudStatus = serde_json::from_value(serde_json::json!({
+            "state": "ready",
+            "machine": "medium",
+            "machines": [
+                {"id": "small", "creditMultiplier": 0.5},
+                {"id": "medium", "creditMultiplier": 1.0},
+                {"id": "xlarge", "creditMultiplier": 4.0},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(agent_cloud_machine(&status, "small").unwrap().as_deref(), Some("small"));
+        assert_eq!(agent_cloud_machine(&status, "medium").unwrap().as_deref(), Some("medium"));
+        let refused = agent_cloud_machine(&status, "xlarge").unwrap_err();
+        assert!(refused.contains("default machine (medium)"), "{refused}");
+        // Sizes it can't compare: the account's default.
+        assert_eq!(agent_cloud_machine(&status, "huge").unwrap(), None);
+        assert_eq!(agent_cloud_machine(&zeron_proto::CloudStatus::default(), "xlarge").unwrap(), None);
+    }
 
     #[test]
     fn a_new_chat_starts_early_only_for_an_agent_not_known_signed_out() {
