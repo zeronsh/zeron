@@ -4581,6 +4581,7 @@
       "pause": "Pause",
       "resume": "Resume",
       "tabs": "Tasks shown",
+      "needs_of": "{n} of {total}",
       "tab": {
         "all": "All tasks"
       },

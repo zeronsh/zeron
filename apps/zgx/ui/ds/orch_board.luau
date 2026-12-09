@@ -574,9 +574,21 @@ local OrchBoard = ui.component(function(props: Props): Node
 				-- (Done's: archive every closed card, Earlier's too.)
 				if place == "done" then Actions.archive_button(act) else nil,
 				ui.text {
-					-- (Needs you's: its shared asks' rows too.)
+					-- (Needs you's: the one list's count, ds/orch_board_ctx; a
+					-- filter showing part of it says so, "6 of 16". Else its
+					-- shared asks' rows too.)
 					function(): string
-						return tostring(count() + (if place == "needs_you" then #ctx.board().shared else 0))
+						if place ~= "needs_you" then
+							return tostring(count())
+						end
+						local fig = ctx.needs_figure()
+						if not fig then
+							return tostring(count() + #ctx.board().shared)
+						end
+						if fig.total > fig.shown then
+							return locale.s("orch.board.needs_of", { n = fig.shown, total = fig.total })
+						end
+						return tostring(fig.shown)
 					end,
 					class = "orch-column-count",
 					tabular = true,
@@ -585,13 +597,13 @@ local OrchBoard = ui.component(function(props: Props): Node
 				},
 			},
 			-- (Needs you's shared asks first, each once: ds/orch_board_list.)
-			if place == "needs_you" then List.SharedRows(ctx, act) else nil,
+			if place == "needs_you" then List.NeedRows(ctx, act) else nil,
 			cards(place, false),
 			-- (Once the last card has left, not under it: then in.)
 			-- (Its room taken as the last card leaves, so the drawer settles
 			-- once; its words come in once that card has gone.)
 			ui.show(function(): boolean
-				return count() == 0
+				return count() == 0 and (place ~= "needs_you" or #ctx.loose_needs() == 0)
 			end, function(): Node
 				return ui.row {
 					class = "orch-column-empty",

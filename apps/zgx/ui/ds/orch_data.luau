@@ -28,6 +28,11 @@
 --                                     `input` set, when it has one), urgent
 --                                     first, then the newest (the column's
 --                                     order)
+--   data.needs_of(now, needs, id?)     those of `needs` that are orchestrator
+--                                     `id`'s: its cards, its asks, and its
+--                                     own chat or a crew thread waiting on an
+--                                     answer (nil: all of them). Needs you's
+--                                     and the board's filter, one
 --   data.waiting_for_you(now, sessions_now, qa?, counted?)
 --                                     the one count of what waits on the
 --                                     person: { count, urgent, needs }
@@ -486,6 +491,31 @@ function M.needs(now: any, sessions_now: any): { Need }
 	local made = needs_now(now, sessions_now, board, at)
 	inner[kb] = { board = board, needs = made }
 	return made
+end
+
+function M.needs_of(now: any, needs: { Need }, id: string?): { Need }
+	if id == nil then
+		return needs
+	end
+	local crew = M.crew_by_chat(now)
+	local out: { Need } = {}
+	-- (A chat waiting on its own ask is that ask, once, and a card's asks
+	-- and threads are its row: needs_now.)
+	for _, n in needs do
+		local ask = n.ask
+		if n.kind == "card" then
+			if n.orchestrator == id or (n.orchestrator == nil and ask and ask.orchestrator_id == id) then
+				table.insert(out, n)
+			end
+		elseif ask then
+			if ask.orchestrator_id == id then
+				table.insert(out, n)
+			end
+		elseif n.from == id or (crew[n.from or ""] and crew[n.from or ""].orchestrator_id == id) then
+			table.insert(out, n)
+		end
+	end
+	return out
 end
 
 -- What waits on the person, counted once for every place that says how

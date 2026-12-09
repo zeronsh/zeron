@@ -43,29 +43,7 @@ end
 -- `id`'s: its cards, its asks, and its own chat or a crew thread waiting on
 -- an answer.
 function M.of(now: any, sessions_now: any, id: string?): { any }
-	local all = data.needs(now, sessions_now)
-	if id == nil then
-		return all
-	end
-	local crew = data.crew_by_chat(now)
-	local out = {}
-	-- (A chat waiting on its own ask is that ask, once, and a card's asks
-	-- and threads are its row: data.needs.)
-	for _, n in all do
-		local ask = n.ask
-		if n.kind == "card" then
-			if n.orchestrator == id or (n.orchestrator == nil and ask and ask.orchestrator_id == id) then
-				table.insert(out, n)
-			end
-		elseif ask then
-			if ask.orchestrator_id == id then
-				table.insert(out, n)
-			end
-		elseif n.from == id or (crew[n.from or ""] and crew[n.from or ""].orchestrator_id == id) then
-			table.insert(out, n)
-		end
-	end
-	return out
+	return data.needs_of(now, data.needs(now, sessions_now), id)
 end
 
 -- The latest answers (decide.recent); with `id`, only to orchestrator
@@ -95,6 +73,25 @@ end
 -- (ds/orch_decide), with Retry.
 function M.answer(ask: any, choice: any): any
 	return orchestration.answer(ask.id, choice, ask)
+end
+
+-- An ask dismissed (from Needs you, or its row in the Board's Needs you);
+-- refused, a toast says so.
+function M.dismiss(ask: any)
+	orchestration.dismiss(ask.id):after(function() end, function(_err: any)
+		ds.toast.show { title = locale.s("control.needs.failed"), tone = "danger" }
+	end)
+end
+
+-- What waits on the person and how many, for orchestrator `id` (nil:
+-- everyone's): the rows Needs you shows, and its count (data.waiting_for_you:
+-- an answer on its way isn't counted). The Board's Needs you column reads
+-- these, so it and every other Needs-you figure count one list.
+function M.rows(now: any, sessions_now: any, id: string?): { any }
+	return M.of(now, sessions_now, id)
+end
+function M.count(now: any, sessions_now: any, id: string?): number
+	return #data.needs_of(now, data.waiting_for_you(now, sessions_now, nil, decide.counted).needs, id)
 end
 
 -- A Board card waiting on a decision answers and opens as Needs you's rows
@@ -134,11 +131,7 @@ function M.Asks(props: AsksProps): Node
 		end,
 		name_of = props.name_of,
 		on_answer = M.answer,
-		on_dismiss = function(ask: any)
-			orchestration.dismiss(ask.id):after(function() end, function(_err: any)
-				ds.toast.show { title = locale.s("control.needs.failed"), tone = "danger" }
-			end)
-		end,
+		on_dismiss = M.dismiss,
 		on_open = props.on_open or M.open_chat,
 		on_expand = function(ask: any)
 			decide.show(ask.id)

@@ -76,8 +76,9 @@ test("the head counts what the page shows, no glyphs between", function()
 	local working = string.match(app:tree("#control-notes-progress >> .orch-block-head"), '"(%d+) working"')
 	expect(working ~= nil).to_be(true)
 	expect(head).to_contain(`"{working} working"`)
-	-- Needing you: Needs you's count and the Q&A's answers not read yet
-	-- (its block's "new" figure), counted once (data.waiting_for_you).
+	-- Needing you: Needs you's count, the one list (data.waiting_for_you)
+	-- the Board's Needs you counts too. The Q&A's answers not read yet are
+	-- its block's "new" figure, not a need.
 	local new = tonumber(string.match(app:tree("#control-notes-qa"), '"(%d+) new"')) or 0
 	expect(new > 0).to_be(true)
 	-- (Needs you's rows, floating over Notes, its rest opened: the board's
@@ -87,7 +88,7 @@ test("the head counts what the page shows, no glyphs between", function()
 		app:frames(20)
 	end
 	expect(app:count("#control-needs-float >> .orch-need")).to_be(3)
-	expect(head).to_contain(`"{3 + new} need you"`)
+	expect(head).to_contain('"3 need you"')
 	-- Orchestrators: each of yours not archived (the Brain dump isn't one).
 	expect(head).to_contain('"3 orchestrators"')
 	expect(head).never.to_contain("·")

@@ -48,6 +48,7 @@ local Card = require("@self/orch_board_card")
 local trace = require("@self/orch_perf_trace")
 local reduce = require("@self/motion")
 local Motion = require("@self/orch_board_motion")
+local Asks = require("@self/orch_asks")
 
 local M = {}
 
@@ -435,6 +436,65 @@ local Row = ui.component(function(props: RowProps): Node
 	}
 end)
 
+-- Needs you's rows that are no card, at its head (the list's section, the
+-- board's column). With the host's `needs` (ds/orch_board_ctx): the one
+-- list's, the same rows Needs you shows (an ask of no Needs-you card, a
+-- shared one among them, a chat awaiting input), with Needs you's own
+-- answers, dismiss, expand and way into the thread (ds/orch_asks). Without
+-- it: the shared asks alone (`SharedRows`).
+function M.NeedRows(ctx: Ctx.Ctx, act: Actions.Actions): Node
+	local props = ctx.props
+	if not props.needs then
+		return M.SharedRows(ctx, act)
+	end
+	local rows = ui.computed(function(): { any }
+		return ctx.loose_needs()
+	end)
+	local rest = material.pick("$zeron.settings.note", "$zeron.settings.card")
+	return ui.show(function(): boolean
+		return #rows:get() > 0
+	end, ui.column {
+		id = "orch-needs-loose",
+		class = "orch-needs-loose",
+		w_full = true,
+		min_w = 0,
+		px = "$space.3",
+		rounded = Card.RADIUS,
+		bg = rest,
+		Asks {
+			needs = function(): { any }
+				return rows:get()
+			end,
+			-- (Recent answers are Needs you's alone.)
+			recent = function(): { any }
+				return {}
+			end,
+			name_of = function(chat: string?): string?
+				if props.name_of then
+					return props.name_of(chat)
+				end
+				local t = ctx.thread(chat)
+				return t and t.title
+			end,
+			on_answer = function(ask: any, choice: any): any
+				return if props.on_answer then props.on_answer(ask, choice) else nil
+			end,
+			on_dismiss = function(ask: any)
+				if props.on_dismiss_ask then
+					props.on_dismiss_ask(ask)
+				end
+			end,
+			on_open = function(chat: string, message: string?)
+				if props.on_open_thread then
+					props.on_open_thread(chat, message)
+				end
+			end,
+			on_expand = props.on_expand_ask,
+			limit = 4,
+		},
+	})
+end
+
 -- Needs you's shared asks (ds/orch_board_model's `shared`), each once, at
 -- its head (the list's section, the board's column): what stands on many
 -- cards said apart from them. Its head line opens it whole; its buttons, if
@@ -802,9 +862,14 @@ M.Sections = ui.component(function(props: SectionsProps): Node
 			Fold {
 				id = `orch-list-{place}`,
 				title = locale.t(`orch.board.place.{place}`),
-				-- (Needs you's: its shared asks' rows too.)
+				-- (Needs you's: the one list's count, ds/orch_board_ctx; else
+				-- its shared asks' rows too.)
 				count = function(): number
-					return count(place) + (if place == "needs_you" then #ctx.board().shared else 0)
+					if place ~= "needs_you" then
+						return count(place)
+					end
+					local fig = ctx.needs_figure()
+					return if fig then fig.shown else count(place) + #ctx.board().shared
 				end,
 				icon = Card.Glyph {
 					status = function(): string
@@ -827,12 +892,14 @@ M.Sections = ui.component(function(props: SectionsProps): Node
 						return is_open(place)
 					end, function(): Node
 						if place == "needs_you" then
-							return ui.column { w_full = true, min_w = 0, M.SharedRows(ctx, act), rows(place) }
+							return ui.column { w_full = true, min_w = 0, M.NeedRows(ctx, act), rows(place) }
 						end
 						return rows(place)
 					end),
 					ui.show(function(): boolean
-						return count(place) == 0 and (sub == nil or count(sub) == 0)
+						return count(place) == 0
+							and (sub == nil or count(sub) == 0)
+							and (place ~= "needs_you" or #ctx.loose_needs() == 0)
 					end, ui.row {
 						class = "orch-list-empty",
 						w_full = true,

@@ -954,6 +954,18 @@ local function board(card_build: ((make: () -> Node, i: number) -> Node)?): Node
 		-- whole of it in the overlay.
 		on_answer = NeedsYou.on_answer,
 		on_expand_ask = NeedsYou.on_expand,
+		-- Its Needs you: the one list every Needs-you figure counts (the
+		-- head's, the widget's, the sidebar's), filtered as Needs you
+		-- filters it; its asks of no card and chats awaiting input as
+		-- Needs you's own rows.
+		needs = function(id: string?): { any }
+			return NeedsYou.rows(orchestration.now:get(), sessions.now:get(), id)
+		end,
+		needs_count = function(id: string?): number
+			return NeedsYou.count(orchestration.now:get(), sessions.now:get(), id)
+		end,
+		on_dismiss_ask = NeedsYou.dismiss,
+		name_of = name_of,
 	}
 end
 
@@ -1267,19 +1279,17 @@ function tally.working(): number
 	local w = Progress.counts()
 	return w
 end
--- What waits on the person (data.waiting_for_you): Needs you's rows alone
--- (`needs`), or with the Q&A answers not read yet (`waiting`).
--- (An ask answered here, waiting out its Undo, on its way or taken, isn't
--- counted: it comes back if it's undone or turned down.)
+-- What waits on the person (data.waiting_for_you): Needs you's rows, the
+-- one list the head, the widget, the sidebar and the Board's Needs you all
+-- count. (The Q&A answers not read yet are its block's "new" figure, not a
+-- need.) (An ask answered here, waiting out its Undo, on its way or taken,
+-- isn't counted: it comes back if it's undone or turned down.)
 local function waiting(): data.Waiting
-	return data.waiting_for_you(orchestration.now:get(), sessions.now:get(), QA.counts(qa_entries:get()), decide.counted)
+	return data.waiting_for_you(orchestration.now:get(), sessions.now:get(), nil, decide.counted)
 end
 function tally.needs(urgent: boolean?): number
 	local w = waiting()
 	return if urgent then w.urgent else #w.needs
-end
-function tally.waiting(): number
-	return waiting().count
 end
 M.tally = tally
 
@@ -1463,12 +1473,12 @@ local function head(): Node
 			},
 			ui.text {
 				function(): string
-					return locale.s("control.head.needs", { n = tally.waiting() })
+					return locale.s("control.head.needs", { n = tally.needs() })
 				end,
 				tabular = true,
 				text_size = "$font.size.sm",
 				color = function(): string
-					return if tally.waiting() > 0 then "$zeron.status.input" else "$text.tertiary"
+					return if tally.needs() > 0 then "$zeron.status.input" else "$text.tertiary"
 				end,
 			},
 		},

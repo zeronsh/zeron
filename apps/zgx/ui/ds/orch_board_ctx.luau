@@ -117,6 +117,17 @@ export type Props = {
 	board_menu: (() -> { any })?,
 	-- A new task for an orchestrator (nil: whoever takes it), as a dump.
 	on_new_task: ((text: string, orchestrator_id: string?) -> any)?,
+	-- What waits on the person, the one list every Needs-you figure counts
+	-- (ds/orch_data `needs`, as Needs you filters it for orchestrator
+	-- `filter`; nil: everyone's), and its count (data.waiting_for_you's:
+	-- an answer on its way isn't counted). Given, Needs you's column shows
+	-- the rows of it that are no card (an ask of no Needs-you card, a chat
+	-- awaiting input) with Needs you's own controls (ds/orch_asks), and its
+	-- figures are that count. Dismissed and named as Needs you does.
+	needs: ((filter: string?) -> { any })?,
+	needs_count: ((filter: string?) -> number)?,
+	on_dismiss_ask: ((ask: any) -> ())?,
+	name_of: ((chat: string?) -> string?)?,
 	[string]: any,
 }
 
@@ -131,6 +142,10 @@ export type Ctx = {
 	entry: (id: string?) -> Entry?,
 	ids: (place: string) -> { string },
 	counts: () -> Counts,
+	-- Needs you's rows that are no card (none without `needs`), and its
+	-- figure: shown under the filter, and everyone's (nil without `needs`).
+	loose_needs: () -> { any },
+	needs_figure: () -> { shown: number, total: number }?,
 	filter: () -> string?,
 	set_filter: (id: string?) -> (),
 	orchestrators: () -> { any },
@@ -499,6 +514,31 @@ function M.make(props: Props): Ctx
 		owners = props.filter == nil or props.show_filter == true
 	end
 
+	-- (Needs you: the one list, ds/orch_data.)
+	local function loose_needs(): { any }
+		local out = {}
+		if props.needs then
+			for _, n in props.needs(filter()) do
+				if n.kind ~= "card" then
+					table.insert(out, n)
+				end
+			end
+		end
+		return out
+	end
+	local function needs_figure(): { shown: number, total: number }?
+		local list = props.needs
+		if not list then
+			return nil
+		end
+		local count = props.needs_count or function(f: string?): number
+			return #list(f)
+		end
+		local f = filter()
+		local shown = count(f)
+		return { shown = shown, total = if f == nil then shown else count(nil) }
+	end
+
 	return {
 		props = props,
 		compact = compact,
@@ -524,8 +564,16 @@ function M.make(props: Props): Ctx
 			return st:get()
 		end,
 		counts = function(): Counts
-			return counts:get()
+			local c = counts:get()
+			local fig = needs_figure()
+			if not fig then
+				return c
+			end
+			-- (Needs you's: the one list's.)
+			return { all = c.all - c.needs_you + fig.shown, needs_you = fig.shown, running = c.running, done = c.done }
 		end,
+		loose_needs = loose_needs,
+		needs_figure = needs_figure,
 		filter = filter,
 		set_filter = set_filter,
 		orchestrators = orchestrators,

@@ -4616,6 +4616,7 @@
       "pause": "暂停",
       "resume": "继续",
       "tabs": "Tasks shown",
+      "needs_of": "{total} 项中的 {n} 项",
       "tab": {
         "all": "All tasks"
       },
