@@ -6,7 +6,7 @@ import { cardImage } from "./card-image";
 import type { Env } from "./env";
 import { json, jsonError, readJsonBody } from "./http";
 import { foldUsername, isReservedUsername } from "./username";
-import { userDirectoryStub, type PublicCard } from "./user-directory";
+import { callUserDirectory, type PublicCard } from "./user-directory";
 
 const MAX_CLAIM_BODY = 1024;
 
@@ -96,9 +96,8 @@ export const handlePublicCardRoute = async (
     if (cached !== undefined) {
       card = cached;
     } else {
-      const directory = userDirectoryStub(env);
-      if (!directory) return unavailable();
-      card = (await directory.card(username)) ?? null;
+      if (!env.USER_DIRECTORY) return unavailable();
+      card = (await callUserDirectory(env, (d) => d.card(username), { safeToRetry: true })) ?? null;
       ctx.waitUntil(cacheCard(username, card));
     }
   }
@@ -116,21 +115,26 @@ export const handleUsernameRoute = async (
 ): Promise<Response | undefined> => {
   const parts = url.pathname.split("/").filter(Boolean);
   if (parts[0] !== "username") return undefined;
-  const directory = userDirectoryStub(env);
-  if (!directory) return unavailable();
+  if (!env.USER_DIRECTORY) return unavailable();
 
   if (parts[1] === "check" && parts.length === 2) {
     if (request.method !== "GET") return jsonError(405, "method_not_allowed", "GET only.");
     const username = foldUsername(url.searchParams.get("username"));
     if (!username) return json({ available: false, reason: "invalid" });
     if (isReservedUsername(username)) return json({ available: false, reason: "reserved" });
-    const available = await directory.checkUsername(auth.userId, username);
+    // `checkUsername` increments the per-user attempt counter before checking
+    // availability, so a lost reply must not be retried automatically.
+    const available = await callUserDirectory(env, (d) => d.checkUsername(auth.userId, username), {
+      safeToRetry: false
+    });
     if (available === undefined) return tooManyAttempts();
     return json(available ? { available } : { available, reason: "taken" });
   }
 
   if (parts.length !== 1) return undefined;
-  if (request.method === "GET") return json({ username: await directory.username(auth.userId) });
+  if (request.method === "GET") {
+    return json({ username: await callUserDirectory(env, (d) => d.username(auth.userId), { safeToRetry: true }) });
+  }
   if (request.method !== "POST") return jsonError(405, "method_not_allowed", "GET or POST only.");
 
   const body = await readJsonBody(request, MAX_CLAIM_BODY);
@@ -139,7 +143,9 @@ export const handleUsernameRoute = async (
     return jsonError(400, "invalid_username", "Use 3–20 letters, digits, _ or -, starting with a letter or digit.");
   }
   if (isReservedUsername(username)) return jsonError(403, "reserved_username", "That username is reserved.");
-  const claimed = await directory.claimUsername(auth.userId, username, CARD_SCENES);
+  const claimed = await callUserDirectory(env, (d) => d.claimUsername(auth.userId, username, CARD_SCENES), {
+    safeToRetry: false
+  });
   switch (claimed.error) {
     case undefined:
       await forgetCard(username);

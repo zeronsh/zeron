@@ -37,7 +37,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.24"
+version = "0.3.28"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -158,3 +158,6 @@ inherits = "release"
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
+
+[profile.mobile-dist.package."*"]
+codegen-units = 16

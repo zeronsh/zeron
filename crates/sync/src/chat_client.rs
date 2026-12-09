@@ -1,5 +1,5 @@
 use std::collections::{HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -20,6 +20,9 @@ const OFFLINE_PARK_RECHECK: Duration = Duration::from_secs(30);
 const PROBE_QUIET_DEFAULT: Duration = Duration::from_secs(900);
 const CHECKPOINT_FETCH_DEADLINE: Duration = Duration::from_secs(300);
 const QUOTA_RETRY: Duration = Duration::from_secs(5);
+const HTTP_THROTTLE_BASE: Duration = Duration::from_secs(5);
+const HTTP_THROTTLE_MIN: Duration = Duration::from_secs(1);
+const HTTP_THROTTLE_CAP: Duration = Duration::from_secs(60);
 pub const MAX_PUSH_BYTES: usize = 1024 * 1024 - 4096;
 
 #[derive(Clone, Copy, Debug)]
@@ -64,12 +67,15 @@ pub trait ChatDocSink: Send + Sync + 'static {
     fn persist_update(&self, _batch_id: &str, _bytes: &[u8]) -> Result<(), String> {
         Ok(())
     }
+    fn on_update_persisted(&self) {}
     fn acknowledge_update(&self, _batch_id: &str) -> Result<(), String> {
         Ok(())
     }
     fn reject_update(&self, _batch_id: &str) -> Result<(), String> {
         Ok(())
     }
+    fn park_undurable_updates(&self, _updates: Vec<(String, Vec<u8>)>) {}
+    fn resume_after_rejection(&self) {}
 
     fn apply_row(&self, bytes: &[u8], cursor: u64) -> RowImportOutcome;
     fn apply_replay_row(&self, bytes: &[u8], cursor: u64) -> RowImportOutcome {
@@ -77,6 +83,7 @@ pub trait ChatDocSink: Send + Sync + 'static {
     }
     fn apply_checkpoint(&self, bytes: &[u8], cursor: u64) -> Result<(), String>;
     fn contains_frontier(&self, frontier: &[u8]) -> bool;
+    fn observe_checkpoint_frontier(&self, _frontier: &[u8]) {}
     fn advance_cursor(&self, cursor: u64);
 
     fn relay_version(&self) -> Option<Vec<u8>> {
@@ -170,6 +177,20 @@ impl BinConnector for WsBinConnector {
             tracing::debug!("chat2 dial: connecting");
             let ws = crate::dial::connect_ws(&url).await.map_err(|e| {
                 crate::budget::shared().observe_error(&e);
+                if let tokio_tungstenite::tungstenite::Error::Http(resp) = &e {
+                    let code = resp.status().as_u16();
+                    if code == 429 || code == 503 {
+                        let retry_after = resp
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(crate::types::parse_retry_after);
+                        return SyncError::Throttled {
+                            message: format!("ws http {code}"),
+                            retry_after,
+                        };
+                    }
+                }
                 SyncError::WebSocket(e.to_string())
             })?;
             drop(dial_permit);
@@ -224,31 +245,131 @@ struct Shared {
     room_frontier: Vec<u8>,
     park_wait: Option<Duration>,
     checkpoint_deferred: bool,
+    rejection_epoch: u64,
+    rejecting: usize,
+    replay_requested: bool,
+    closed: bool,
 }
 
-fn ensure_durable(shared: &Mutex<Shared>, sink: &dyn ChatDocSink, push: &PendingPush) -> bool {
-    if push.durable {
-        return true;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnqueueReplayResult {
+    Enqueued,
+    Deferred,
+    StaleEpoch,
+}
+
+enum DurablePush {
+    Ready,
+    Skip,
+    Failed,
+}
+
+struct RejectionScope<'a> {
+    shared: &'a Mutex<Shared>,
+    done: &'a Condvar,
+    sink: &'a dyn ChatDocSink,
+    active: bool,
+}
+
+impl<'a> RejectionScope<'a> {
+    fn enter(
+        shared: &'a Mutex<Shared>,
+        done: &'a Condvar,
+        sink: &'a dyn ChatDocSink,
+    ) -> Option<Self> {
+        let mut sh = lock(shared);
+        if sh.closed {
+            return None;
+        }
+        sh.rejecting += 1;
+        sh.rejection_epoch = sh.rejection_epoch.wrapping_add(1);
+        drop(sh);
+        Some(Self {
+            shared,
+            done,
+            sink,
+            active: true,
+        })
     }
+
+    fn finish(mut self, check_frontier: bool) {
+        self.active = false;
+        let (replay, frontier) = {
+            let mut sh = lock(self.shared);
+            sh.rejecting = sh.rejecting.saturating_sub(1);
+            if sh.rejecting == 0 {
+                self.done.notify_all();
+                if sh.closed {
+                    sh.replay_requested = false;
+                    (false, None)
+                } else {
+                    let replay = std::mem::take(&mut sh.replay_requested);
+                    let frontier = (check_frontier && !sh.room_frontier.is_empty())
+                        .then(|| sh.room_frontier.clone());
+                    (replay, frontier)
+                }
+            } else {
+                (false, None)
+            }
+        };
+        if let Some(frontier) = frontier {
+            self.sink.observe_checkpoint_frontier(&frontier);
+        }
+        if replay {
+            self.sink.resume_after_rejection();
+        }
+    }
+}
+
+impl Drop for RejectionScope<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let replay = {
+            let mut sh = lock(self.shared);
+            sh.rejecting = sh.rejecting.saturating_sub(1);
+            if sh.rejecting == 0 {
+                self.done.notify_all();
+            }
+            !sh.closed && sh.rejecting == 0 && std::mem::take(&mut sh.replay_requested)
+        };
+        if replay {
+            self.sink.resume_after_rejection();
+        }
+    }
+}
+
+fn ensure_durable(
+    shared: &Mutex<Shared>,
+    sink: &dyn ChatDocSink,
+    push: &PendingPush,
+) -> DurablePush {
     let mut shared = lock(shared);
+    if shared.rejecting > 0 || shared.closed {
+        return DurablePush::Skip;
+    }
     let Some(pending) = shared
         .pending
         .iter_mut()
         .find(|p| p.batch_id == push.batch_id)
     else {
-        return true;
+        return DurablePush::Skip;
     };
     if pending.durable {
-        return true;
+        return DurablePush::Ready;
     }
     match sink.persist_update(&pending.batch_id, &pending.bytes) {
         Ok(()) => {
             pending.durable = true;
-            true
+            drop(shared);
+            sink.on_update_persisted();
+            DurablePush::Ready
         }
         Err(err) => {
             tracing::error!(%err, "chat2: outbox retry failed");
-            false
+            DurablePush::Failed
         }
     }
 }
@@ -363,6 +484,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct ChatClient {
     sink: Arc<dyn ChatDocSink>,
     shared: Arc<Mutex<Shared>>,
+    rejection_done: Arc<Condvar>,
     events: broadcast::Sender<ChatEvent>,
     shutdown: watch::Sender<bool>,
     nudge: mpsc::Sender<()>,
@@ -376,6 +498,20 @@ pub struct ChatClient {
 }
 
 #[derive(Default)]
+struct ThrottleBackoff {
+    until: Option<tokio::time::Instant>,
+    streak: u32,
+}
+
+struct SyncBusyGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for SyncBusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[derive(Default)]
 struct Flags {
     connected: std::sync::atomic::AtomicBool,
     rejoins: std::sync::atomic::AtomicU64,
@@ -385,9 +521,54 @@ struct Flags {
     dial_seq: std::sync::atomic::AtomicU64,
     failed_dials: std::sync::atomic::AtomicU64,
     failing_since: Mutex<Option<tokio::time::Instant>>,
+    ws_backoff: Mutex<ThrottleBackoff>,
+    http_backoff: Mutex<ThrottleBackoff>,
     room_answer: std::sync::atomic::AtomicU8,
     socketless: std::sync::atomic::AtomicBool,
     room_relay_dirty: std::sync::atomic::AtomicBool,
+}
+
+fn note_throttle(backoff: &Mutex<ThrottleBackoff>, retry_after: Option<Duration>) -> Duration {
+    let mut state = lock(backoff);
+    let base = retry_after
+        .map(|d| d.clamp(HTTP_THROTTLE_MIN, HTTP_THROTTLE_CAP))
+        .unwrap_or(HTTP_THROTTLE_BASE);
+    let factor = 1u32.checked_shl(state.streak.min(4)).unwrap_or(u32::MAX);
+    let wait = base
+        .checked_mul(factor)
+        .unwrap_or(HTTP_THROTTLE_CAP)
+        .min(HTTP_THROTTLE_CAP);
+    state.streak = state.streak.saturating_add(1);
+    state.until = Some(tokio::time::Instant::now() + wait);
+    wait
+}
+
+fn clear_throttle(backoff: &Mutex<ThrottleBackoff>) {
+    let mut state = lock(backoff);
+    state.streak = 0;
+    state.until = None;
+}
+
+fn throttle_remaining(backoff: &Mutex<ThrottleBackoff>) -> Duration {
+    lock(backoff)
+        .until
+        .map(|until| until.saturating_duration_since(tokio::time::Instant::now()))
+        .unwrap_or(Duration::ZERO)
+}
+
+fn try_claim_offline_sync(
+    sync_busy: &Arc<std::sync::atomic::AtomicBool>,
+    flags: &Flags,
+) -> Option<SyncBusyGuard> {
+    use std::sync::atomic::Ordering::AcqRel;
+    if sync_busy.swap(true, AcqRel) {
+        return None;
+    }
+    let guard = SyncBusyGuard(sync_busy.clone());
+    if throttle_remaining(&flags.http_backoff) > Duration::ZERO {
+        return None;
+    }
+    Some(guard)
 }
 
 const FALLBACK_AFTER_FAILED_DIALS: u64 = 3;
@@ -539,9 +720,11 @@ impl ChatClient {
         }));
         let flags = Arc::new(Flags::default());
         let offline_task = Arc::new(Mutex::new(None));
+        let rejection_done = Arc::new(Condvar::new());
 
         let actor = Actor {
             shared: shared.clone(),
+            rejection_done: rejection_done.clone(),
             sink: sink.clone(),
             fetcher,
             device_id: device_id.to_string(),
@@ -567,6 +750,7 @@ impl ChatClient {
         let client = Self {
             sink,
             shared,
+            rejection_done,
             events,
             shutdown: shutdown_tx,
             nudge: nudge_tx,
@@ -655,6 +839,10 @@ impl ChatClient {
                 false
             }
         };
+        self.enqueue_batch_with_durability(batch_id, bytes, durable);
+    }
+
+    pub fn enqueue_batch_with_durability(&self, batch_id: String, bytes: Vec<u8>, durable: bool) {
         if bytes.len() > MAX_PUSH_BYTES {
             use std::sync::atomic::Ordering::Relaxed;
             tracing::error!(
@@ -663,7 +851,19 @@ impl ChatClient {
                  updates are KB-scale — this is an upstream bug)"
             );
             self.flags.rejected.fetch_add(1, Relaxed);
+            let Some(scope) = RejectionScope::enter(
+                &self.shared,
+                &self.rejection_done,
+                self.sink.as_ref(),
+            ) else {
+                return;
+            };
             let _ = self.sink.reject_update(&batch_id);
+            {
+                let mut shared = lock(&self.shared);
+                shared.rejection_epoch = shared.rejection_epoch.wrapping_add(1);
+            }
+            scope.finish(true);
             let _ = self.events.send(ChatEvent::PushRejected);
             return;
         }
@@ -678,6 +878,131 @@ impl ChatClient {
             }
         }
         let _ = self.nudge.try_send(());
+    }
+
+    pub fn rejection_epoch(&self) -> u64 {
+        lock(&self.shared).rejection_epoch
+    }
+
+    pub fn flush_undurable(&self) -> bool {
+        let mut shared = lock(&self.shared);
+        if shared.closed {
+            return false;
+        }
+        if shared.rejecting > 0 {
+            shared.replay_requested = true;
+            return false;
+        }
+        for pending in &mut shared.pending {
+            if pending.durable {
+                continue;
+            }
+            match self.sink.persist_update(&pending.batch_id, &pending.bytes) {
+                Ok(()) => pending.durable = true,
+                Err(err) => {
+                    tracing::error!(%err, "chat2: outbox retry failed");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn take_undurable_on_teardown(&self) -> Vec<(String, Vec<u8>)> {
+        let _ = self.shutdown.send(true);
+        let mut shared = lock(&self.shared);
+        shared.closed = true;
+        while shared.rejecting > 0 {
+            shared = self
+                .rejection_done
+                .wait(shared)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        let mut undurable = Vec::new();
+        let mut idx = 0;
+        while idx < shared.pending.len() {
+            if !shared.pending[idx].durable {
+                if let Some(item) = shared.pending.remove(idx) {
+                    undurable.push((item.batch_id, item.bytes));
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        undurable
+    }
+
+    pub fn enqueue_replay_prefix(
+        &self,
+        expected_epoch: u64,
+        updates: Vec<(String, Vec<u8>)>,
+    ) -> EnqueueReplayResult {
+        self.enqueue_replay_with_undurable(expected_epoch, updates, Vec::new())
+    }
+
+    pub fn enqueue_live_undurable(
+        &self,
+        expected_epoch: u64,
+        batch_id: String,
+        bytes: Vec<u8>,
+    ) -> EnqueueReplayResult {
+        self.enqueue_replay_with_undurable(expected_epoch, Vec::new(), vec![(batch_id, bytes)])
+    }
+
+    pub fn enqueue_replay_with_undurable(
+        &self,
+        expected_epoch: u64,
+        durable_updates: Vec<(String, Vec<u8>)>,
+        undurable_updates: Vec<(String, Vec<u8>)>,
+    ) -> EnqueueReplayResult {
+        let mut shared = lock(&self.shared);
+        if shared.closed {
+            return EnqueueReplayResult::Deferred;
+        }
+        if shared.rejecting > 0 {
+            shared.replay_requested = true;
+            return EnqueueReplayResult::Deferred;
+        }
+        if shared.rejection_epoch != expected_epoch {
+            return EnqueueReplayResult::StaleEpoch;
+        }
+        if durable_updates.iter().any(|(_, b)| b.len() > MAX_PUSH_BYTES)
+            || undurable_updates
+                .iter()
+                .any(|(_, b)| b.len() > MAX_PUSH_BYTES)
+        {
+            return EnqueueReplayResult::StaleEpoch;
+        }
+        let mut added = false;
+        for (batch_id, bytes) in durable_updates {
+            if !shared.pending.iter().any(|p| p.batch_id == batch_id) {
+                shared.pending.push_back(PendingPush {
+                    batch_id,
+                    bytes,
+                    durable: true,
+                });
+                added = true;
+            }
+        }
+        for (batch_id, bytes) in undurable_updates {
+            if !shared.pending.iter().any(|p| p.batch_id == batch_id) {
+                shared.pending.push_back(PendingPush {
+                    batch_id,
+                    bytes,
+                    durable: false,
+                });
+                added = true;
+            }
+        }
+        drop(shared);
+        if added {
+            let _ = self.nudge.try_send(());
+        }
+        EnqueueReplayResult::Enqueued
+    }
+
+    pub fn notify_checkpoint_needed(&self) {
+        let _ = self.events.send(ChatEvent::PushRejected);
     }
 
     pub fn send_presence(&self, at: i64, payload: Vec<u8>) {
@@ -714,6 +1039,14 @@ impl ChatClient {
 
     pub fn redial(&self) {
         let _ = self.redial.try_send(());
+    }
+
+    pub fn refresh_checkpoint(&self) {
+        let mut shared = lock(&self.shared);
+        shared.needs_checkpoint = true;
+        shared.causal_gap_generation = shared.causal_gap_generation.wrapping_add(1);
+        drop(shared);
+        self.redial();
     }
 
     pub fn note_checkpoint(&self, seq_covered: u64, size: u64) {
@@ -804,6 +1137,7 @@ impl Drop for ChatClient {
 
 struct Actor {
     shared: Arc<Mutex<Shared>>,
+    rejection_done: Arc<Condvar>,
     sink: Arc<dyn ChatDocSink>,
     fetcher: Arc<dyn CheckpointFetcher>,
     device_id: String,
@@ -880,7 +1214,17 @@ impl Actor {
                         let _ = ready.send(Err(err));
                         return;
                     }
-                    tracing::warn!(error = %err, attempt, "chat2 dial failed; backing off");
+                    if let SyncError::Throttled { retry_after, .. } = &err {
+                        let wait = note_throttle(&self.flags.ws_backoff, *retry_after);
+                        tracing::warn!(
+                            error = %err,
+                            wait_ms = wait.as_millis() as u64,
+                            attempt,
+                            "chat2 dial throttled; backing off"
+                        );
+                    } else {
+                        tracing::warn!(error = %err, attempt, "chat2 dial failed; backing off");
+                    }
                     self.flags.failed_dials.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.spawn_offline_sync();
                     match self.wait_backoff(&mut wake, &mut online, backoff).await {
@@ -956,6 +1300,16 @@ impl Actor {
         }
     }
 
+    async fn wait_after_wake(&mut self) -> Waited {
+        let remaining = throttle_remaining(&self.flags.ws_backoff);
+        let delay = remaining.max(retry_jitter(BACKOFF_BASE));
+        tokio::select! {
+            biased;
+            _ = self.shutdown.wait_for(|stop| *stop) => Waited::Shutdown,
+            _ = tokio::time::sleep(delay) => Waited::Woke,
+        }
+    }
+
     async fn wait_backoff(
         &mut self,
         wake: &mut tokio::sync::broadcast::Receiver<()>,
@@ -964,6 +1318,7 @@ impl Actor {
     ) -> Waited {
         while wake.try_recv().is_ok() {}
         while online.try_recv().is_ok() {}
+        let wait = wait.max(throttle_remaining(&self.flags.ws_backoff));
         let offline = crate::wake::path_is_offline();
         let wait = if offline {
             wait.max(OFFLINE_PARK_RECHECK)
@@ -973,15 +1328,13 @@ impl Actor {
         tracing::debug!(wait_ms = wait.as_millis() as u64, offline, "chat2 backing off");
         let waited = tokio::select! {
             _ = tokio::time::sleep(wait + retry_jitter(wait / 4)) => Waited::Elapsed,
-            _ = wake.recv() => { tokio::time::sleep(retry_jitter(BACKOFF_BASE)).await; Waited::Woke },
-            _ = online.recv() => { tokio::time::sleep(retry_jitter(BACKOFF_BASE)).await; Waited::Woke },
-            _ = self.shutdown.changed() => {
-                if *self.shutdown.borrow() {
-                    Waited::Shutdown
-                } else {
-                    Waited::Elapsed
-                }
-            }
+            _ = wake.recv() => Waited::Woke,
+            _ = online.recv() => Waited::Woke,
+            _ = self.shutdown.wait_for(|stop| *stop) => Waited::Shutdown,
+        };
+        let waited = match waited {
+            Waited::Woke => self.wait_after_wake().await,
+            other => other,
         };
         tracing::debug!(woke = matches!(waited, Waited::Woke), stopped = matches!(waited, Waited::Shutdown), "chat2 backoff over");
         waited
@@ -1045,12 +1398,16 @@ impl Actor {
         }
         self.flags.failed_dials.store(0, Relaxed);
         self.flags.socketless.store(false, Relaxed);
+        clear_throttle(&self.flags.ws_backoff);
         {
             let mut shared = lock(&self.shared);
             if shared.room_frontier != state_frame.payload {
                 shared.room_frontier = state_frame.payload.to_vec();
                 shared.parked_checkpoint_tried = false;
             }
+        }
+        if !state_frame.payload.is_empty() {
+            self.sink.observe_checkpoint_frontier(&state_frame.payload);
         }
         self.flags.room_relay_dirty.store(
             state_frame.header["relayDirty"].as_u64() == Some(1),
@@ -1491,10 +1848,18 @@ impl Actor {
     }
 
     async fn push_head(&self, pipe: &mut BinPipe) -> bool {
-        let push = lock(&self.shared).pending.front().cloned();
+        let push = {
+            let shared = lock(&self.shared);
+            if shared.rejecting > 0 || shared.closed {
+                return true;
+            }
+            shared.pending.front().cloned()
+        };
         let Some(push) = push else { return true };
-        if !ensure_durable(&self.shared, self.sink.as_ref(), &push) {
-            return false;
+        match ensure_durable(&self.shared, self.sink.as_ref(), &push) {
+            DurablePush::Ready => {}
+            DurablePush::Skip => return true,
+            DurablePush::Failed => return false,
         }
         let frame = wire::encode(
             self.push_kind(),
@@ -1524,16 +1889,15 @@ impl Actor {
         let Some(transport) = self.transport.clone() else {
             return;
         };
-        if self.sync_busy.swap(true, Relaxed) {
+        let Some(busy_guard) = try_claim_offline_sync(&self.sync_busy, &self.flags) else {
             return;
-        }
+        };
         let shared = self.shared.clone();
         let sink = self.sink.clone();
         let fetcher = self.fetcher.clone();
         let checkpoint_gate = self.checkpoint_gate.clone();
         let relay_client = self.relay.is_some();
         let events = self.events.clone();
-        let busy = self.sync_busy.clone();
         let amnesty = self.cursor_amnesty_done.clone();
         let failed_dials = self.flags.failed_dials.load(Relaxed);
         let failing_for = {
@@ -1554,17 +1918,25 @@ impl Actor {
             && self.relay.as_ref().is_some_and(|relay| relay.queue_pushes());
         let flags = self.flags.clone();
         let task = tokio::spawn(async move {
+            let _busy_guard = busy_guard;
             let batches: Vec<PendingPush> = if hold_for_queue {
                 Vec::new()
             } else {
-                lock(&shared).pending.iter().cloned().collect()
+                let sh = lock(&shared);
+                if sh.rejecting > 0 || sh.closed {
+                    Vec::new()
+                } else {
+                    sh.pending.iter().cloned().collect()
+                }
             };
             for push in batches {
-                if !ensure_durable(&shared, sink.as_ref(), &push) {
-                    break;
+                match ensure_durable(&shared, sink.as_ref(), &push) {
+                    DurablePush::Ready => {}
+                    DurablePush::Skip | DurablePush::Failed => break,
                 }
                 match transport.push(push.batch_id, push.bytes).await {
                     Ok(ack) => {
+                        clear_throttle(&flags.http_backoff);
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ack) {
                             if let (Some(b), Some(seq)) = (v["batchId"].as_str(), v["seq"].as_u64())
                             {
@@ -1581,6 +1953,18 @@ impl Actor {
                                 let _ = events.send(ChatEvent::Applied);
                             }
                         }
+                    }
+                    Err(SyncError::Throttled {
+                        message,
+                        retry_after,
+                    }) => {
+                        let wait = note_throttle(&flags.http_backoff, retry_after);
+                        tracing::warn!(
+                            error = %message,
+                            wait_ms = wait.as_millis() as u64,
+                            "chat2: http push throttled; backing off"
+                        );
+                        return;
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "chat2: http push failed; will retry");
@@ -1606,16 +1990,30 @@ impl Actor {
             };
             let body = match pull.await {
                 Ok(body) => {
+                    clear_throttle(&flags.http_backoff);
                     if dials_failing && !flags.connected.load(Relaxed) {
                         flags.socketless.store(true, Relaxed);
                     }
                     body
                 }
+                Err(SyncError::Throttled {
+                    message,
+                    retry_after,
+                }) => {
+                    let wait = note_throttle(&flags.http_backoff, retry_after);
+                    tracing::warn!(
+                        error = %message,
+                        wait_ms = wait.as_millis() as u64,
+                        "chat2: http pull throttled; backing off"
+                    );
+                    let mut sh = lock(&shared);
+                    sh.http_replay_epoch = sh.http_replay_epoch.wrapping_add(1);
+                    return;
+                }
                 Err(err) => {
                     tracing::warn!(error = %err, "chat2: http pull failed; will retry");
                     let mut sh = lock(&shared);
                     sh.http_replay_epoch = sh.http_replay_epoch.wrapping_add(1);
-                    busy.store(false, Relaxed);
                     return;
                 }
             };
@@ -1636,18 +2034,28 @@ impl Actor {
             }
             let mut iter = frames.into_iter();
             let Some(state_frame) = iter.next() else {
-                busy.store(false, Relaxed);
                 return;
             };
             if state_frame.kind == frame_type::STATE {
                 if let Ok(state) =
                     serde_json::from_value::<wire::StateHeader>(state_frame.header.clone())
                 {
-                    lock(&shared).server = Some(state);
+                    {
+                        let mut sh = lock(&shared);
+                        sh.server = Some(state);
+                        if !state_frame.payload.is_empty()
+                            && sh.room_frontier != state_frame.payload
+                        {
+                            sh.room_frontier = state_frame.payload.to_vec();
+                            sh.parked_checkpoint_tried = false;
+                        }
+                    }
+                    if !state_frame.payload.is_empty() {
+                        sink.observe_checkpoint_frontier(&state_frame.payload);
+                    }
                     apply_cursor_amnesty(&shared, sink.as_ref(), &state, &amnesty);
                     let repaired_cursor = lock(&shared).cursor;
                     if repaired_cursor < cursor && cursor <= state.head_seq {
-                        busy.store(false, Relaxed);
                         return;
                     }
                     let (repair_causal_history, repair_generation) = {
@@ -1662,6 +2070,9 @@ impl Actor {
                         sh.checkpoint_deferred = deferred;
                         if deferred {
                             sh.room_frontier = state_frame.payload.to_vec();
+                        }
+                        if relay_client && contained && state.checkpoint_size > 0 {
+                            sh.parked_checkpoint_tried = true;
                         }
                     }
                     let plan = plan_catch_up(cursor, &state, contained || deferred);
@@ -1689,7 +2100,6 @@ impl Actor {
                                 if let Some(bytes) = bytes
                                     && sink.apply_checkpoint(&bytes, state.checkpoint_seq).is_err()
                                 {
-                                    busy.store(false, Relaxed);
                                     return;
                                 }
                                 if relay_client {
@@ -1700,7 +2110,6 @@ impl Actor {
                                 let _ = events.send(ChatEvent::Applied);
                             }
                             _ => {
-                                busy.store(false, Relaxed);
                                 return;
                             }
                         }
@@ -1739,6 +2148,7 @@ impl Actor {
                         if let Ok(done) =
                             serde_json::from_value::<wire::RowsDoneHeader>(frame.header)
                         {
+                            let mut caught_up_head = None;
                             let mut sh = lock(&shared);
                             if sh.http_replay_epoch == replay_epoch
                                 && (sh.cursor >= done.head_seq || sh.relay_parked)
@@ -1751,7 +2161,12 @@ impl Actor {
                                 }
                                 if !sh.gap_repair {
                                     sh.refresh_completed = sh.refresh_completed.max(refresh_ticket);
+                                    caught_up_head = Some(done.head_seq);
                                 }
+                            }
+                            drop(sh);
+                            if let Some(head_seq) = caught_up_head {
+                                let _ = events.send(ChatEvent::CaughtUp { head_seq });
                             }
                         }
                     }
@@ -1761,7 +2176,6 @@ impl Actor {
             if applied {
                 let _ = events.send(ChatEvent::Applied);
             }
-            busy.store(false, Relaxed);
         });
         *lock(&self.offline_task) = Some(task);
     }
@@ -1811,7 +2225,7 @@ impl Actor {
         let batches: Vec<PendingPush> = {
             let shared = lock(&self.shared);
             in_flight.retain(|id| shared.pending.iter().any(|p| &p.batch_id == id));
-            if shared.quota_blocked {
+            if shared.quota_blocked || shared.rejecting > 0 || shared.closed {
                 return true;
             }
             shared
@@ -1822,8 +2236,10 @@ impl Actor {
                 .collect()
         };
         for push in batches {
-            if !ensure_durable(&self.shared, self.sink.as_ref(), &push) {
-                return false;
+            match ensure_durable(&self.shared, self.sink.as_ref(), &push) {
+                DurablePush::Ready => {}
+                DurablePush::Skip => break,
+                DurablePush::Failed => return false,
             }
             let frame = wire::encode(
                 self.push_kind(),
@@ -1942,7 +2358,15 @@ impl Actor {
             }
             frame_type::STATE => {
                 if let Ok(state) = serde_json::from_value::<wire::StateHeader>(frame.header) {
-                    lock(&self.shared).server = Some(state);
+                    let mut shared = lock(&self.shared);
+                    shared.server = Some(state);
+                    if !frame.payload.is_empty() && shared.room_frontier != frame.payload {
+                        shared.room_frontier = frame.payload.to_vec();
+                        shared.parked_checkpoint_tried = false;
+                    }
+                }
+                if !frame.payload.is_empty() {
+                    self.sink.observe_checkpoint_frontier(&frame.payload);
                 }
             }
             frame_type::ERROR => {
@@ -1952,15 +2376,51 @@ impl Actor {
                 let batch_id = frame.header["batchId"].as_str().unwrap_or("");
                 match code.as_str() {
                     "too_large" | "empty" | "bad_push" if !batch_id.is_empty() => {
+                        let Some(scope) = RejectionScope::enter(
+                            &self.shared,
+                            &self.rejection_done,
+                            self.sink.as_ref(),
+                        ) else {
+                            return false;
+                        };
                         if let Err(err) = self.sink.reject_update(batch_id) {
                             tracing::error!(%err, "chat2: cannot persist checkpoint obligation");
                             return false;
                         }
-                        let mut shared = lock(&self.shared);
-                        let before = shared.pending.len();
-                        shared.pending.retain(|p| p.batch_id != batch_id);
-                        let dropped = before != shared.pending.len();
-                        drop(shared);
+                        let (dropped, parked_undurable) = {
+                            let mut shared = lock(&self.shared);
+                            shared.rejection_epoch = shared.rejection_epoch.wrapping_add(1);
+                            let result = if let Some(pos) = shared
+                                .pending
+                                .iter()
+                                .position(|p| p.batch_id == batch_id)
+                            {
+                                shared.pending.remove(pos);
+                                let mut parked = Vec::new();
+                                while pos < shared.pending.len() {
+                                    if let Some(item) = shared.pending.remove(pos)
+                                        && !item.durable
+                                    {
+                                        parked.push((item.batch_id, item.bytes));
+                                    }
+                                }
+                                (true, parked)
+                            } else {
+                                (false, Vec::new())
+                            };
+                            if shared.quota_blocked {
+                                if shared.pending.is_empty() {
+                                    shared.quota_blocked = false;
+                                } else {
+                                    shared.retry_at = Some(tokio::time::Instant::now());
+                                }
+                            }
+                            result
+                        };
+                        if !parked_undurable.is_empty() {
+                            self.sink.park_undurable_updates(parked_undurable);
+                        }
+                        scope.finish(true);
                         if dropped {
                             tracing::error!(
                                 code,

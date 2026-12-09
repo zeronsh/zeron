@@ -377,3 +377,236 @@ describe("rolling back past this release", () => {
     });
   });
 });
+
+describe("synchronous row acceptance and cached alarm scheduling", () => {
+  it("avoids async storage transactions and repeated getAlarm/setAlarm on rapid POST /rows while preserving wake, post-alarm, and reset scheduling", async () => {
+    const name = crypto.randomUUID();
+    const stub = room(name);
+    const counters = {
+      getAlarm: 0,
+      setAlarm: 0,
+      asyncTx: 0,
+      syncTx: 0,
+      lastAlarm: null as number | null
+    };
+    await runInDurableObject(stub, (_instance, state) => {
+      const getAlarm = state.storage.getAlarm.bind(state.storage);
+      state.storage.getAlarm = ((...args: Parameters<typeof getAlarm>) => {
+        counters.getAlarm += 1;
+        return getAlarm(...args);
+      }) as typeof state.storage.getAlarm;
+      const setAlarm = state.storage.setAlarm.bind(state.storage);
+      state.storage.setAlarm = ((...args: Parameters<typeof setAlarm>) => {
+        counters.setAlarm += 1;
+        const when = args[0];
+        counters.lastAlarm = typeof when === "number" ? when : when.getTime();
+        return setAlarm(...args);
+      }) as typeof state.storage.setAlarm;
+      const tx = state.storage.transaction.bind(state.storage);
+      state.storage.transaction = ((...args: Parameters<typeof tx>) => {
+        counters.asyncTx += 1;
+        return tx(...args);
+      }) as typeof state.storage.transaction;
+      const txSync = state.storage.transactionSync.bind(state.storage);
+      state.storage.transactionSync = ((...args: Parameters<typeof txSync>) => {
+        counters.syncTx += 1;
+        return txSync(...args);
+      }) as typeof state.storage.transactionSync;
+    });
+
+    const postRow = async (batchId: string, extra = "") => {
+      const res = await stub.fetch(
+        `https://chat/rows?device=viewer&batchId=${batchId}&chatId=${name}${extra}`,
+        { method: "POST", headers: { [AUTH_USER_HEADER]: user }, body: new Uint8Array([1, 2, 3]) }
+      );
+      expect(res.status).toBe(200);
+      return (await res.json()) as { seq: number; dup: boolean };
+    };
+
+    expect((await postRow("row-0")).seq).toBe(1);
+    expect(counters.asyncTx).toBe(0);
+    expect(counters.syncTx).toBe(1);
+    expect(counters.setAlarm).toBe(1);
+    const initialAlarm = counters.lastAlarm!;
+    expect(initialAlarm).toBeGreaterThan(Date.now() + 60_000);
+
+    counters.getAlarm = 0;
+    counters.setAlarm = 0;
+    counters.asyncTx = 0;
+    counters.syncTx = 0;
+    for (let i = 1; i <= 25; i++) {
+      expect((await postRow(`row-${i}`)).seq).toBe(i + 1);
+    }
+    expect(counters.asyncTx).toBe(0);
+    expect(counters.syncTx).toBe(25);
+    expect(counters.getAlarm).toBe(0);
+    expect(counters.setAlarm).toBe(0);
+
+    counters.getAlarm = 0;
+    counters.setAlarm = 0;
+    counters.asyncTx = 0;
+    counters.lastAlarm = null;
+    expect((await postRow("wake-row", "&hostDevice=host-1")).seq).toBe(27);
+    expect(counters.asyncTx).toBe(0);
+    expect(counters.getAlarm).toBe(0);
+    expect(counters.setAlarm).toBe(1);
+    expect(counters.lastAlarm).not.toBeNull();
+    expect(counters.lastAlarm!).toBeLessThan(initialAlarm);
+    expect(counters.lastAlarm!).toBeLessThanOrEqual(Date.now() + 2000);
+
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM chat_wake");
+    });
+    await runDurableObjectAlarm(stub);
+    const backupAlarm = await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+    expect(backupAlarm).not.toBeNull();
+    expect(backupAlarm!).toBeGreaterThan(Date.now() + 60_000);
+
+    counters.setAlarm = 0;
+    counters.asyncTx = 0;
+    expect((await postRow("after-alarm")).seq).toBe(28);
+    expect(counters.asyncTx).toBe(0);
+    expect(counters.setAlarm).toBe(1);
+
+    const reset = await stub.fetch("https://chat/reset", {
+      method: "POST",
+      headers: { [AUTH_USER_HEADER]: user }
+    });
+    expect(reset.status).toBe(200);
+    await reset.arrayBuffer();
+    expect(await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm())).toBeNull();
+
+    counters.setAlarm = 0;
+    counters.asyncTx = 0;
+    expect((await postRow("after-reset")).seq).toBe(1);
+    expect(counters.asyncTx).toBe(0);
+    expect(counters.setAlarm).toBe(1);
+    expect(await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm())).not.toBeNull();
+  });
+
+  it("ignores stale R2 backup failure and completion after /reset so post-reset rows still mark backupDirty", async () => {
+    const name = crypto.randomUUID();
+    const stub = room(name);
+    const post = async (batchId: string) => {
+      const res = await stub.fetch(`https://chat/rows?device=viewer&batchId=${batchId}&chatId=${name}`, {
+        method: "POST",
+        headers: { [AUTH_USER_HEADER]: user },
+        body: new Uint8Array([1, 2, 3])
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as { seq: number };
+    };
+
+    expect((await post("before-reset-fail")).seq).toBe(1);
+    await runInDurableObject(stub, async (instance, state) => {
+      const chatRoom = instance as unknown as {
+        env: { BLOBS: R2Bucket };
+        alarm: () => Promise<void>;
+        fetch: (request: Request) => Promise<Response>;
+      };
+      setMeta(state.storage.sql, "backupDue", String(Date.now() - 1000));
+      const origEnv = chatRoom.env;
+      let startedPut!: () => void;
+      const putStarted = new Promise<void>((resolve) => {
+        startedPut = resolve;
+      });
+      let failPut!: (err: Error) => void;
+      const putFailed = new Promise<never>((_resolve, reject) => {
+        failPut = reject;
+      });
+      chatRoom.env = {
+        ...origEnv,
+        BLOBS: {
+          put: () => {
+            startedPut();
+            return putFailed;
+          },
+          delete: (...args: Parameters<R2Bucket["delete"]>) => origEnv.BLOBS.delete(...args)
+        } as unknown as R2Bucket
+      };
+
+      const alarmRun = chatRoom.alarm();
+      await putStarted;
+
+      const resetRes = await chatRoom.fetch(
+        new Request("https://chat/reset", {
+          method: "POST",
+          headers: { [AUTH_USER_HEADER]: user }
+        })
+      );
+      expect(resetRes.status).toBe(200);
+      await resetRes.arrayBuffer();
+
+      failPut(new Error("simulated r2 outage"));
+      await alarmRun;
+      chatRoom.env = origEnv;
+
+      expect(getMeta(state.storage.sql, "backupDirty")).toBeUndefined();
+      expect(getMeta(state.storage.sql, "backupDue")).toBeUndefined();
+      expect(await state.storage.getAlarm()).toBeNull();
+    });
+
+    expect((await post("after-reset-fail")).seq).toBe(1);
+    await runInDurableObject(stub, async (_instance, state) => {
+      expect(getMeta(state.storage.sql, "backupDirty")).toBe("1");
+      expect(getMeta(state.storage.sql, "backupDue")).toBeDefined();
+      expect(await state.storage.getAlarm()).not.toBeNull();
+    });
+
+    await runInDurableObject(stub, async (instance, state) => {
+      const chatRoom = instance as unknown as {
+        env: { BLOBS: R2Bucket };
+        alarm: () => Promise<void>;
+        fetch: (request: Request) => Promise<Response>;
+      };
+      setMeta(state.storage.sql, "backupDue", String(Date.now() - 1000));
+      const origEnv = chatRoom.env;
+      let startedPut!: () => void;
+      const putStarted = new Promise<void>((resolve) => {
+        startedPut = resolve;
+      });
+      let finishPut!: () => void;
+      const putFinished = new Promise<null>((resolve) => {
+        finishPut = () => resolve(null);
+      });
+      chatRoom.env = {
+        ...origEnv,
+        BLOBS: {
+          put: () => {
+            startedPut();
+            return putFinished;
+          },
+          delete: (...args: Parameters<R2Bucket["delete"]>) => origEnv.BLOBS.delete(...args)
+        } as unknown as R2Bucket
+      };
+
+      const alarmRun = chatRoom.alarm();
+      await putStarted;
+
+      const resetRes = await chatRoom.fetch(
+        new Request("https://chat/reset", {
+          method: "POST",
+          headers: { [AUTH_USER_HEADER]: user }
+        })
+      );
+      expect(resetRes.status).toBe(200);
+      await resetRes.arrayBuffer();
+
+      finishPut();
+      await alarmRun;
+      chatRoom.env = origEnv;
+
+      expect(getMeta(state.storage.sql, "backupSeq")).toBeUndefined();
+      expect(getMeta(state.storage.sql, "backupDirty")).toBeUndefined();
+      expect(getMeta(state.storage.sql, "backupDue")).toBeUndefined();
+      expect(await state.storage.getAlarm()).toBeNull();
+    });
+
+    expect((await post("after-reset-success")).seq).toBe(1);
+    await runInDurableObject(stub, async (_instance, state) => {
+      expect(getMeta(state.storage.sql, "backupDirty")).toBe("1");
+      expect(getMeta(state.storage.sql, "backupDue")).toBeDefined();
+      expect(await state.storage.getAlarm()).not.toBeNull();
+    });
+  });
+});

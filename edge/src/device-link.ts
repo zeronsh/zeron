@@ -49,6 +49,7 @@ export const dialDeviceRoom = async (
 ): Promise<Response> => {
   const role = url.searchParams.get("role") === "host" ? "host" : "client";
   const connId = url.searchParams.get("connId") ?? crypto.randomUUID();
+  const nudgeAck = role === "host" && url.searchParams.get("nudgeAck") === "1" ? "&nudgeAck=1" : "";
   const caller = role === "client" ? await callerDevice(env, auth, url, deviceId, connId) : undefined;
   return forward(
     env.DEVICE_ROOMS,
@@ -56,7 +57,7 @@ export const dialDeviceRoom = async (
     request,
     auth,
     "/ws",
-    `?role=${role}&connId=${encodeURIComponent(connId)}`,
+    `?role=${role}&connId=${encodeURIComponent(connId)}${nudgeAck}`,
     undefined,
     caller,
     runnerEpoch

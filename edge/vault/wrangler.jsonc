@@ -3,6 +3,7 @@
   "name": "zeron-vault",
   "main": "src/index.ts",
   "compatibility_date": "2026-07-01",
+  "compatibility_flags": ["global_fetch_strictly_public"],
   "account_id": "b57dde68ee5964dccc025437b5478a5b",
   "workers_dev": false,
   "preview_urls": false,

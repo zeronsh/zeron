@@ -253,21 +253,65 @@ end
 
 local TEXT = lex.C.text
 
+local function utf8_floor(s: string, pos: number): number
+	local n = #s
+	if pos <= 0 then
+		return 0
+	end
+	if pos >= n then
+		return n
+	end
+	local i = pos
+	while i > 0 do
+		local b = string.byte(s, i + 1)
+		if not b or bit32.band(b, 0xC0) ~= 0x80 then
+			break
+		end
+		i -= 1
+	end
+	return i
+end
+
+local function utf8_ceil(s: string, pos: number): number
+	local n = #s
+	if pos <= 0 then
+		return 0
+	end
+	if pos >= n then
+		return n
+	end
+	local i = pos
+	while i < n do
+		local b = string.byte(s, i + 1)
+		if not b or bit32.band(b, 0xC0) ~= 0x80 then
+			break
+		end
+		i += 1
+	end
+	return i
+end
+
 local function runs(line: string, spans: { Span }): { Run }
 	local out: { Run } = {}
-	local at = 1
+	local n = #line
+	local cur = 0
 	for _, s in spans do
-		local from, to = math.max(s[1], at), math.min(s[2], #line)
-		if from > at then
-			table.insert(out, { text = string.sub(line, at, from - 1), color = TEXT })
+		if s[2] < s[1] or s[2] < 1 or s[1] > n then
+			continue
 		end
-		if to >= from then
-			table.insert(out, { text = string.sub(line, from, to), color = s[3] })
-			at = to + 1
+		local lo = math.max(utf8_floor(line, s[1] - 1), cur)
+		local hi = utf8_ceil(line, math.min(s[2], n))
+		if lo > cur then
+			table.insert(out, { text = string.sub(line, cur + 1, lo), color = TEXT })
+			cur = lo
+		end
+		if hi > cur then
+			table.insert(out, { text = string.sub(line, cur + 1, hi), color = s[3] })
+			cur = hi
 		end
 	end
-	if at <= #line then
-		table.insert(out, { text = string.sub(line, at), color = TEXT })
+	if cur < n then
+		table.insert(out, { text = string.sub(line, cur + 1), color = TEXT })
 	end
 	return out
 end

@@ -125,8 +125,13 @@ end
 local Row = ui.component(function(props: { now: State<any> }): Node
 	local now = props.now
 	local over = ui.use_state(false)
+	local last: sessions.Chat = now:peek() :: sessions.Chat
 	local function c(): sessions.Chat
-		return now:get() :: sessions.Chat
+		local cur = now:get()
+		if type(cur) == "table" then
+			last = cur :: sessions.Chat
+		end
+		return last
 	end
 	local function cur(): SessionRow.Session
 		local x = c()

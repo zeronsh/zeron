@@ -18,9 +18,11 @@ export function ensureChatWakes(sql: SqlStorage): void {
   sql.exec("CREATE TABLE IF NOT EXISTS chat_wake (id INTEGER PRIMARY KEY CHECK(id=1), chat_id TEXT NOT NULL, host_device TEXT NOT NULL, user_id TEXT NOT NULL, token TEXT NOT NULL, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL)");
 }
 
-export function queueChatWake(sql: SqlStorage, chat: string, host: string, user: string): void {
+export function queueChatWake(sql: SqlStorage, chat: string, host: string, user: string, now = Date.now()): number {
+  const nextAt = now + 1000;
   sql.exec("INSERT INTO chat_wake VALUES (1,?,?,?,?,0,?) ON CONFLICT(id) DO UPDATE SET chat_id=excluded.chat_id,host_device=excluded.host_device,user_id=excluded.user_id,token=excluded.token,attempts=0,next_at=excluded.next_at",
-    chat, host, user, crypto.randomUUID(), Date.now() + 1000);
+    chat, host, user, crypto.randomUUID(), nextAt);
+  return nextAt;
 }
 
 export function pendingChatWake(sql: SqlStorage): ChatWake | undefined {

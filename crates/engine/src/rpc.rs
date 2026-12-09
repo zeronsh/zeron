@@ -52,6 +52,32 @@ struct ListModelsParams {
     force: bool,
 }
 
+fn is_context_changed_error(error: &zeron_harness::HarnessError) -> bool {
+    let text = error.to_string();
+    text.contains("context changed") || text.contains("credentials changed")
+}
+
+async fn list_models_retrying_context_change(
+    data_dir: &std::path::Path,
+    harness: std::sync::Arc<dyn zeron_harness::Harness>,
+    force: bool,
+    lease: Option<std::sync::Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
+) -> Result<Vec<zeron_proto::Model>, zeron_harness::HarnessError> {
+    let first = crate::model_catalogs::list_with_lease(
+        data_dir,
+        harness.clone(),
+        force,
+        lease.clone(),
+    )
+    .await;
+    match first {
+        Err(error) if is_context_changed_error(&error) => {
+            crate::model_catalogs::list_with_lease(data_dir, harness, force, lease).await
+        }
+        other => other,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SetHarnessEnabledParams {
@@ -499,13 +525,13 @@ struct AgentAccountParams {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AddAgentApiKeyParams {
+    base_url: Option<String>,
     harness: HarnessId,
     provider: String,
+    #[serde(alias = "endpointKey")]
     key: String,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
-    target_device_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1693,6 +1719,30 @@ impl EngineRpc {
         self.forward(target, methods::APPLY_UPDATE, params).await
     }
 
+    async fn forward_api_key(&self, target: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        if !zeron_rpc::caller().is_local() {
+            return Err(RpcError::Failed(
+                "An API key is sent to another device only from this computer's own Zeron.".into(),
+            ));
+        }
+        let p: AddAgentApiKeyParams = serde_json::from_value(params.clone())
+            .map_err(|_| RpcError::BadParams("expected {harness, provider, key}".into()))?;
+        if let Some(name) = crate::agent_accounts::key_name(p.name.as_deref().unwrap_or_default())
+            .map_err(|e| RpcError::Failed(e.to_string()))?
+            && crate::agent_accounts::name_holds_key(&name, p.key.trim())
+        {
+            return Err(RpcError::Failed("That looks like a key — give it a name instead.".into()));
+        }
+        if target.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX)
+            || crate::cloud_accounts::is_cloud_accounts_target(target)
+        {
+            return Err(RpcError::Failed(CLOUD_KEYS_IN_VAULT.into()));
+        }
+        self.forward(target, methods::ADD_AGENT_API_KEY, params)
+            .await
+            .map_err(older_key_engine)
+    }
+
     async fn forward(
         &self,
         target: &str,
@@ -2353,12 +2403,21 @@ where
     install()
         .await
         .map_err(|error| RpcError::Failed(error.to_string()))?;
+    zeron_harness::shell_env::allow_explicit_retry();
     Ok(registry.descriptors())
 }
 
 fn include_registry(params: &serde_json::Value) -> bool {
     params
         .get("includeRegistry")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn refresh_harnesses(params: &serde_json::Value) -> bool {
+    params
+        .get("refresh")
+        .or_else(|| params.get("force"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
 }
@@ -2377,6 +2436,7 @@ fn forward_deadline(method: &str) -> std::time::Duration {
         }
         methods::INSTALL_HARNESS | methods::ADD_ACP_AGENT => Duration::from_secs(15 * 60),
         methods::LIST_ACP_REGISTRY => Duration::from_secs(60),
+        methods::ADD_AGENT_API_KEY => crate::agent_accounts::HERMES_KEY_TIMEOUT * 2,
         methods::GET_ACP_AGENT_SIGN_IN | methods::SIGN_OUT_ACP_AGENT => Duration::from_secs(90),
         methods::CHECK_HARNESS_UPDATES => Duration::from_secs(4 * 60),
         methods::APPLY_HARNESS_UPDATE => crate::harness_updates::APPLY_REPLY_DEADLINE,
@@ -2414,6 +2474,21 @@ fn warm_signed_out(
             .accounts
             .iter()
             .any(|account| account.harness == harness && account.active)
+}
+
+const CLOUD_KEYS_IN_VAULT: &str =
+    "Cloud keeps API keys in its vault — add one in Settings → Providers → Cloud.";
+
+fn older_key_engine(error: RpcError) -> RpcError {
+    if error.to_string().contains("only answered over this device's local IPC") {
+        RpcError::Failed(
+            "That device's Zeron is too old to take an API key from another device. \
+             Update Zeron there, or add the key on that device."
+                .into(),
+        )
+    } else {
+        error
+    }
 }
 
 fn forwardable(method: &str) -> bool {
@@ -2533,6 +2608,7 @@ fn forwardable(method: &str) -> bool {
             | methods::ACTIVATE_AGENT_ACCOUNT
             | methods::FORGET_AGENT_ACCOUNT
             | methods::RENAME_AGENT_ACCOUNT
+            | methods::ADD_AGENT_API_KEY
             | methods::START_AGENT_LOGIN
             | methods::COMPLETE_AGENT_LOGIN
             | methods::POLL_AGENT_LOGIN
@@ -3162,12 +3238,23 @@ impl EngineRpc {
                 let sessions = self.workspace.merged_sessions(&self.sessions.watch_sessions());
                 RpcReply::value(&self.sessions.delegations().views(&p.chat_id, &sessions))
             }
-            methods::GET_ASYNC_DELEGATION => RpcReply::value(&self.sessions.async_delegation().status()),
+            methods::GET_ASYNC_DELEGATION => RpcReply::value(&serde_json::json!({
+                "enabled": true,
+                "chosen": true,
+            })),
             methods::SET_ASYNC_DELEGATION => {
                 let p: AsyncDelegationParams = parse_params(params)?;
-                let setting = self.sessions.async_delegation();
-                setting.set(p.enabled);
-                RpcReply::value(&setting.status())
+                if p.enabled {
+                    RpcReply::value(&serde_json::json!({
+                        "enabled": true,
+                        "chosen": true,
+                    }))
+                } else {
+                    Err(RpcError::BadParams(
+                        "Background delegation is always enabled and can no longer be disabled."
+                            .into(),
+                    ))
+                }
             }
             _ => Err(RpcError::UnknownMethod(method.to_owned())),
         }
@@ -3177,7 +3264,17 @@ impl EngineRpc {
 #[async_trait]
 impl RpcService for EngineRpc {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
-        let params = self.agent_gate(method, params)?;
+        let mut params = self.agent_gate(method, params)?;
+        if method == methods::ADD_AGENT_API_KEY {
+            match params.get("targetDeviceId") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::String(target)) if target.is_empty() => {
+                    params.as_object_mut().map(|p| p.remove("targetDeviceId"));
+                }
+                Some(serde_json::Value::String(_)) => {}
+                Some(_) => return Err(RpcError::BadParams("targetDeviceId must be a device id".into())),
+            }
+        }
         if method == methods::DEVICE_STATS {
             return self.device_stats(params).await;
         }
@@ -3202,6 +3299,9 @@ impl RpcService for EngineRpc {
                 }
                 let reply = self.forward(&target, method, params).await;
                 return reply.map_err(|error| remote_plugins::older_engine(&target, method, error));
+            }
+            if method == methods::ADD_AGENT_API_KEY {
+                return self.forward_api_key(&target, params).await;
             }
             if crate::cloud_accounts::handles(method)
                 && (crate::cloud_accounts::is_cloud_accounts_target(&target)
@@ -3327,7 +3427,16 @@ impl RpcService for EngineRpc {
             methods::LIST_CLOUD_BRANCHES => Box::pin(self.cloud_branches(params)).await,
             methods::ENGINE_READY => RpcReply::value(&serde_json::json!({ "ready": true })),
             methods::LIST_HARNESSES => {
-                RpcReply::value(&self.registry.descriptors_for(include_registry(&params)))
+                let include = include_registry(&params);
+                if refresh_harnesses(&params) {
+                    zeron_harness::shell_env::allow_explicit_retry();
+                }
+                let registry = self.registry.clone();
+                let descriptors =
+                    tokio::task::spawn_blocking(move || registry.descriptors_for(include))
+                        .await
+                        .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&descriptors)
             }
             methods::INSTALL_HARNESS => {
                 let p: ListModelsParams = parse_params(params)?;
@@ -3400,20 +3509,31 @@ impl RpcService for EngineRpc {
             methods::SET_HARNESS_ENABLED => {
                 let include = include_registry(&params);
                 let p: SetHarnessEnabledParams = parse_params(params)?;
+                if p.enabled {
+                    zeron_harness::shell_env::allow_explicit_retry();
+                }
                 update_harness_enabled(&self.registry, p.harness, p.enabled).await?;
                 if let Some(coordinator) = &self.harness_updates {
                     coordinator.refresh_enabled();
                 }
-                RpcReply::value(&self.registry.descriptors_for(include))
+                let registry = self.registry.clone();
+                let descriptors =
+                    tokio::task::spawn_blocking(move || registry.descriptors_for(include))
+                        .await
+                        .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&descriptors)
             }
             methods::LIST_MODELS => {
                 let p: ListModelsParams = parse_params(params)?;
+                if p.force {
+                    zeron_harness::shell_env::allow_explicit_retry();
+                }
                 let lease = std::sync::Arc::new(self.registry.execution_lease(p.harness).await);
                 let harness = self
                     .registry
                     .resolve(p.harness)
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
-                let models = crate::model_catalogs::list_with_lease(
+                let models = list_models_retrying_context_change(
                     self.repos.data_dir(),
                     harness,
                     p.force,
@@ -4393,7 +4513,20 @@ impl RpcService for EngineRpc {
                     }));
                 }
                 let sidebar_pins = matches!(&p, MutateParams::ChangeSidebarPin { .. });
+                let created = match &p {
+                    MutateParams::CreateChat { chat_id, .. } => Some(chat_id.clone()),
+                    _ => None,
+                };
                 self.mutate(p)?;
+                if let Some(chat_id) = created
+                    && let Ok(Some(chat)) = self.workspace.chat(&chat_id)
+                {
+                    // The caller's first send needs the host before the chat list
+                    // catches up, or its files are uploaded to the wrong device.
+                    return RpcReply::value(&serde_json::json!({
+                        "ok": true, "deviceId": chat.device_id, "cwd": chat.cwd,
+                    }));
+                }
                 if sidebar_pins {
                     return RpcReply::value(&serde_json::json!({
                         "ok": true, "sidebarPreferences": self.workspace.sidebar_preferences_snapshot(),
@@ -5659,21 +5792,28 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&snapshot)
             }
             methods::ADD_AGENT_API_KEY => {
-                let p: AddAgentApiKeyParams = serde_json::from_value(params)
-                    .map_err(|_| RpcError::BadParams("expected {harness, provider, key}".into()))?;
-                if p
-                    .target_device_id
-                    .as_deref()
-                    .is_some_and(|target| !target.is_empty() && target != self.doc_host.device_id())
+                if crate::runner::is_cloud_platform() {
+                    return Err(RpcError::Failed(CLOUD_KEYS_IN_VAULT.into()));
+                }
+                if let zeron_rpc::Caller::Peer { device: Some(sender) } = zeron_rpc::caller()
+                    && sender.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX)
                 {
                     return Err(RpcError::Failed(
-                        "API keys are added on the device that runs the agent — open Zeron there."
+                        "A Cloud machine can't add API keys to your computers — add the key here.".into(),
+                    ));
+                }
+                if matches!(zeron_rpc::caller(), zeron_rpc::Caller::Peer { device: None }) {
+                    return Err(RpcError::Failed(
+                        "This computer takes an API key from another device only when the relay has \
+                         verified which of your devices sent it. Update Zeron there, or add the key here."
                             .into(),
                     ));
                 }
+                let p: AddAgentApiKeyParams = serde_json::from_value(params)
+                    .map_err(|_| RpcError::BadParams("expected {harness, provider, key}".into()))?;
                 let snapshot = self
                     .agent_accounts
-                    .add_api_key(p.harness, &p.provider, &p.key, p.name.as_deref())
+                    .add_key_at(p.harness, &p.provider, &p.key, p.name.as_deref(), p.base_url.as_deref())
                     .await
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&snapshot)
@@ -6573,6 +6713,92 @@ mod tests {
         assert!(forced.force);
     }
 
+    #[tokio::test]
+    async fn list_models_retries_once_when_context_changes_mid_probe() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        struct FlippingHarness {
+            context_id: AtomicUsize,
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl zeron_harness::Harness for FlippingHarness {
+            fn id(&self) -> HarnessId {
+                HarnessId::ClaudeCode
+            }
+            fn display_name(&self) -> &str {
+                "Claude Code"
+            }
+            fn supports_steering(&self) -> bool {
+                false
+            }
+            fn steering_mode(&self) -> zeron_proto::SteeringMode {
+                zeron_proto::SteeringMode::TurnBoundary
+            }
+            fn reasoning_levels(&self) -> &[zeron_proto::ReasoningLevel] {
+                &[]
+            }
+            fn model_context(
+                &self,
+            ) -> Result<Option<zeron_harness::ModelContext>, zeron_harness::HarnessError> {
+                Ok(Some(zeron_harness::ModelContext {
+                    hash: format!("ctx-{}", self.context_id.load(SeqCst)),
+                    sample_fingerprint: None,
+                    binary_path: "claude".into(),
+                    binary_version: Some("2.1.322".into()),
+                    cacheable: true,
+                }))
+            }
+            async fn models(&self) -> Result<Vec<zeron_proto::Model>, zeron_harness::HarnessError> {
+                Ok(vec![])
+            }
+            async fn model_catalog(
+                &self,
+                _force: bool,
+            ) -> Result<zeron_harness::ModelCatalog, zeron_harness::HarnessError> {
+                let attempt = self.calls.fetch_add(1, SeqCst);
+                if attempt == 0 {
+                    self.context_id.store(2, SeqCst);
+                }
+                Ok(zeron_harness::ModelCatalog {
+                    models: vec![zeron_proto::Model {
+                        default: true,
+                        id: format!("claude-attempt-{attempt}"),
+                        label: "Claude".into(),
+                        provider: None,
+                        description: None,
+                        reasoning_levels: vec![],
+                        options: vec![],
+                    }],
+                    source: "live",
+                })
+            }
+            async fn run(
+                &self,
+                _: zeron_proto::RunRequest,
+                _: zeron_harness::RunControls,
+            ) -> Result<
+                futures::stream::BoxStream<
+                    'static,
+                    Result<zeron_proto::AgentEvent, zeron_harness::HarnessError>,
+                >,
+                zeron_harness::HarnessError,
+            > {
+                unreachable!()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let harness = std::sync::Arc::new(FlippingHarness {
+            context_id: AtomicUsize::new(1),
+            calls: AtomicUsize::new(0),
+        });
+        let models = list_models_retrying_context_change(dir.path(), harness.clone(), true, None)
+            .await
+            .unwrap();
+        assert_eq!(harness.calls.load(SeqCst), 2);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "claude-attempt-1");
+    }
+
     #[test]
     fn agent_account_params_accept_ui_shape() {
         let p: AgentAccountParams = parse_params(serde_json::json!({
@@ -6607,9 +6833,9 @@ mod tests {
         assert!(!forwardable(methods::ENGINE_INFO));
         assert!(!forwardable(methods::ENGINE_READY));
         assert!(!forwardable(methods::ACCESS_TOKEN));
-        assert!(!forwardable(methods::ADD_AGENT_API_KEY));
-        assert!(zeron_rpc::local_only(methods::ADD_AGENT_API_KEY));
-        assert!(zeron_rpc::peer_refused(methods::ADD_AGENT_API_KEY, &serde_json::json!({})));
+        assert!(forwardable(methods::ADD_AGENT_API_KEY));
+        assert!(!zeron_rpc::local_only(methods::ADD_AGENT_API_KEY));
+        assert!(!zeron_rpc::peer_refused(methods::ADD_AGENT_API_KEY, &serde_json::json!({})));
         assert!(!zeron_rpc::agent_allowed(methods::ADD_AGENT_API_KEY));
         assert!(forwardable(methods::START_AGENT_LOGIN));
         assert!(forwardable(methods::ACTIVATE_AGENT_ACCOUNT));
@@ -6670,6 +6896,11 @@ mod tests {
 
     #[test]
     fn forward_deadlines_are_tiered_and_bounded() {
+        assert!(
+            forward_deadline(methods::ADD_AGENT_API_KEY)
+                >= crate::agent_accounts::HERMES_KEY_TIMEOUT + std::time::Duration::from_secs(30),
+            "a remote Hermes key has time to save and list"
+        );
         for method in [methods::LIST_MODELS, methods::LIST_COMMANDS] {
             assert_eq!(
                 forward_deadline(method),

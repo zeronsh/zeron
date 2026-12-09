@@ -7,6 +7,7 @@ import {
   RUNNER_EPOCH_HEADER,
   type Env
 } from "./env";
+import { fetchDurableObject } from "./forward";
 import type { RunnerDrop } from "./runner-revocation";
 
 export function chatRoute(
@@ -34,7 +35,11 @@ export function chatRoute(
     if (host !== null) url.searchParams.set("hostDevice", host);
   } else {
     const routes: Record<string, string[]> = {
-      checkpoint: ["GET", "POST"], "checkpoint-part": ["POST"], rows: ["GET", "POST"],
+      checkpoint: ["GET", "POST"],
+      "checkpoint-part": ["POST"],
+      "checkpoint-upload-part": ["POST"],
+      "checkpoint-upload-commit": ["POST"],
+      rows: ["GET", "POST"],
       tail: ["GET", "PUT"], diff: ["GET", "PUT"], stats: ["GET"], reset: ["POST"]
     };
     if (!routes[route]?.includes(request.method)) return new Response("not found", { status: 404 });
@@ -53,6 +58,18 @@ export function chatRoute(
   headers.set(AUTH_USER_HEADER, userId);
   headers.delete(AUTH_ORG_HEADER);
   if (orgId) headers.set(AUTH_ORG_HEADER, orgId);
-  const room = env.CHAT_ROOMS.get(env.CHAT_ROOMS.idFromName(`chat2/${chat}`));
-  return room.fetch(new Request(url, { method: request.method, body: request.body, headers }));
+  const target = url.toString();
+  const isRead =
+    (request.method === "GET" || request.method === "HEAD") &&
+    request.headers.get("upgrade")?.toLowerCase() !== "websocket";
+  return fetchDurableObject(
+    env.CHAT_ROOMS,
+    `chat2/${chat}`,
+    request,
+    () =>
+      isRead
+        ? new Request(target, { method: request.method, headers })
+        : new Request(target, { method: request.method, body: request.body, headers }),
+    route === "rows" ? { safeToRetry: false } : undefined
+  );
 }

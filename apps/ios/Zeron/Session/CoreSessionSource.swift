@@ -338,10 +338,11 @@ final class CoreSessionSource: SessionSource {
         return defaultModels[key]
     }
 
-    private func providers(cloud: Bool) -> [HarnessInfo] {
-        cloud
-            ? fallbackHarnesses().filter { AppModel.cloudHarnesses.contains($0.id) }
-            : hostHarnesses.filter(\.offered)
+    private func providers(cloud: Bool) -> [(id: String, label: String)] {
+        if cloud {
+            return AppModel.cloudHarnesses.map { (id: $0, label: HarnessNames.label($0)) }
+        }
+        return hostHarnesses.filter(\.offered).map { (id: $0.id, label: $0.label) }
     }
 
     private func setConfig(_ change: (inout ChatConfig) -> Void) {

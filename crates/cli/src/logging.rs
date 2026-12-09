@@ -38,8 +38,13 @@ pub fn set_error_log_sink(sink: ErrorLogSink) {
 struct ErrorCaptureLayer;
 
 struct ErrorFieldVisitor {
+    is_log: bool,
     message: String,
     extra: String,
+    log_target: Option<String>,
+    log_module_path: Option<String>,
+    log_file: Option<String>,
+    log_line: Option<u32>,
 }
 
 impl ErrorFieldVisitor {
@@ -56,10 +61,28 @@ impl ErrorFieldVisitor {
 }
 
 impl tracing::field::Visit for ErrorFieldVisitor {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if self.is_log && field.name() == "log.line" {
+            self.log_line = u32::try_from(value).ok();
+        } else {
+            self.push_extra(field.name(), format_args!("{value}"));
+        }
+    }
+
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" {
             use std::fmt::Write as _;
             let _ = write!(self.message, "{value:?}");
+        } else if self.is_log && matches!(field.name(), "log.target" | "log.module_path" | "log.file" | "log.line") {
+            let formatted = format!("{value:?}");
+            let unquoted = formatted.trim_matches('"').to_string();
+            match field.name() {
+                "log.target" => self.log_target = Some(unquoted),
+                "log.module_path" => self.log_module_path = Some(unquoted),
+                "log.file" => self.log_file = Some(unquoted),
+                "log.line" => self.log_line = unquoted.parse().ok(),
+                _ => {}
+            }
         } else {
             self.push_extra(field.name(), format_args!("{value:?}"));
         }
@@ -68,6 +91,12 @@ impl tracing::field::Visit for ErrorFieldVisitor {
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
         if field.name() == "message" {
             self.message.push_str(value);
+        } else if self.is_log && field.name() == "log.target" {
+            self.log_target = Some(value.to_string());
+        } else if self.is_log && field.name() == "log.module_path" {
+            self.log_module_path = Some(value.to_string());
+        } else if self.is_log && field.name() == "log.file" {
+            self.log_file = Some(value.to_string());
         } else {
             self.push_extra(field.name(), format_args!("{value}"));
         }
@@ -82,39 +111,82 @@ impl tracing::field::Visit for ErrorFieldVisitor {
     }
 }
 
+fn matches_target_prefix(target: &str, prefix: &str) -> bool {
+    target == prefix
+        || target
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with("::"))
+}
+
+pub fn should_capture_error_log(target: &str) -> bool {
+    if matches_target_prefix(target, "zeron_cli::logging") {
+        return false;
+    }
+    if matches_target_prefix(target, "webrtc::peer_connection")
+        || matches_target_prefix(target, "rtc::peer_connection")
+        || matches_target_prefix(target, "rtc_ice")
+        || matches_target_prefix(target, "rtc_sctp")
+        || matches_target_prefix(target, "rtc_mdns")
+        || matches_target_prefix(target, "rtc_dtls")
+        || matches_target_prefix(target, "rtc_stun")
+        || matches_target_prefix(target, "rtc_turn")
+    {
+        return false;
+    }
+    true
+}
+
+fn capture_error_event(event: &tracing::Event<'_>, sink: impl FnOnce(&ErrorLogRecord<'_>)) {
+    let meta = event.metadata();
+    if *meta.level() != tracing::Level::ERROR {
+        return;
+    }
+    let is_log = meta.target() == "log";
+    if !is_log && !should_capture_error_log(meta.target()) {
+        return;
+    }
+    let mut visitor = ErrorFieldVisitor {
+        is_log,
+        message: String::new(),
+        extra: String::new(),
+        log_target: None,
+        log_module_path: None,
+        log_file: None,
+        log_line: None,
+    };
+    event.record(&mut visitor);
+    let target = visitor
+        .log_target
+        .as_deref()
+        .or(visitor.log_module_path.as_deref())
+        .unwrap_or_else(|| meta.target());
+    if !should_capture_error_log(target) {
+        return;
+    }
+    let combined = match (visitor.message.trim(), visitor.extra.trim()) {
+        ("", "") => return,
+        (msg, "") => msg.to_string(),
+        ("", extra) => extra.to_string(),
+        (msg, extra) => format!("{msg} ({extra})"),
+    };
+    sink(&ErrorLogRecord {
+        target,
+        file: visitor.log_file.as_deref().or_else(|| meta.file()),
+        line: visitor.log_line.or_else(|| meta.line()),
+        message: &combined,
+    });
+}
+
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorCaptureLayer {
     fn on_event(
         &self,
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        let meta = event.metadata();
-        if *meta.level() != tracing::Level::ERROR {
-            return;
-        }
         let Some(sink) = ERROR_LOG_SINK.get() else {
             return;
         };
-        if meta.target().starts_with("zeron_cli::logging") {
-            return;
-        }
-        let mut visitor = ErrorFieldVisitor {
-            message: String::new(),
-            extra: String::new(),
-        };
-        event.record(&mut visitor);
-        let combined = match (visitor.message.trim(), visitor.extra.trim()) {
-            ("", "") => return,
-            (msg, "") => msg.to_string(),
-            ("", extra) => extra.to_string(),
-            (msg, extra) => format!("{msg} ({extra})"),
-        };
-        sink(&ErrorLogRecord {
-            target: meta.target(),
-            file: meta.file(),
-            line: meta.line(),
-            message: &combined,
-        });
+        capture_error_event(event, sink);
     }
 }
 
@@ -474,6 +546,129 @@ mod log_file_tests {
         assert_eq!(read("zeron-headless.log"), "launch 3\n");
         assert_eq!(read("zeron-headless.log.old"), "launch 2\n");
         assert_eq!(read("zeron-headless.log.old.2"), "launch 1\n");
+    }
+}
+
+#[cfg(test)]
+mod error_capture_filter_tests {
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use super::{capture_error_event, should_capture_error_log};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Captured {
+        target: String,
+        file: Option<String>,
+        line: Option<u32>,
+        message: String,
+    }
+
+    struct RecordingLayer(Arc<Mutex<Vec<Captured>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RecordingLayer {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            capture_error_event(event, |record| {
+                self.0.lock().unwrap().push(Captured {
+                    target: record.target.to_string(),
+                    file: record.file.map(str::to_string),
+                    line: record.line,
+                    message: record.message.to_string(),
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn suppresses_transient_webrtc_and_rtc_transport_targets() {
+        for target in [
+            "webrtc::peer_connection::driver",
+            "webrtc::peer_connection::transports::stun_gatherer",
+            "webrtc::peer_connection::transports::turn_relayer",
+            "webrtc::peer_connection::transports::tcp_transport",
+            "rtc::peer_connection::handler::demuxer",
+            "rtc_ice::agent::agent_selector",
+            "rtc_sctp::association::stream",
+            "rtc_mdns::proto",
+            "rtc_dtls::handshake",
+            "rtc_stun::client",
+            "rtc_turn::client",
+            "zeron_cli::logging",
+        ] {
+            assert!(
+                !should_capture_error_log(target),
+                "expected {target} to be filtered from engine_error telemetry"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_real_zeron_engine_and_preview_error_targets() {
+        for target in [
+            "zeron_engine::doc_host",
+            "zeron_sync::chat_client",
+            "zeron_preview::peer",
+            "zeron_preview::service",
+            "zeron_engine::workspace_search",
+            "webrtc::runtime::tokio",
+            "webrtc_other::module",
+        ] {
+            assert!(
+                should_capture_error_log(target),
+                "expected {target} to remain captured in engine_error telemetry"
+            );
+        }
+    }
+
+    #[test]
+    fn captures_real_errors_and_filters_bridged_log_webrtc_events() {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(RecordingLayer(recorded.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::event!(
+                target: "log",
+                tracing::Level::ERROR,
+                { "log.target" } = "webrtc::peer_connection::driver",
+                { "log.module_path" } = "webrtc::peer_connection::driver",
+                { "log.file" } = "driver.rs",
+                { "log.line" } = 1476u64,
+                "Failed to send UDP: No route to host"
+            );
+            tracing::event!(
+                target: "log",
+                tracing::Level::ERROR,
+                { "log.target" } = "webrtc::peer_connection::transports::stun_gatherer",
+                { "log.file" } = "stun_gatherer.rs",
+                { "log.line" } = 112u64,
+                "STUN transaction failed: TransactionTimeOut"
+            );
+            tracing::event!(
+                target: "log",
+                tracing::Level::ERROR,
+                { "log.target" } = "some_real_crate::storage",
+                { "log.file" } = "storage.rs",
+                { "log.line" } = 42u64,
+                "disk quota exceeded"
+            );
+            tracing::error!(target: "zeron_engine::doc_host", "real engine error");
+        });
+        let captured = recorded.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(
+            captured[0],
+            Captured {
+                target: "some_real_crate::storage".into(),
+                file: Some("storage.rs".into()),
+                line: Some(42),
+                message: "disk quota exceeded".into(),
+            }
+        );
+        assert_eq!(captured[1].target, "zeron_engine::doc_host");
+        assert_eq!(captured[1].message, "real engine error");
     }
 }
 

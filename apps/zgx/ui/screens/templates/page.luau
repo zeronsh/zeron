@@ -266,7 +266,7 @@ local function slot_w(): number
 	return slot:get()
 end
 local function grow(size: any)
-	if type(size) == "table" and type(size.w) == "number" and size.w > slot:peek() then
+	if type(size) == "table" and type(size.w) == "number" and size.w > slot:peek() + 0.5 then
 		slot:set(size.w)
 	end
 end

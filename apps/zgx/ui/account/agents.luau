@@ -30,6 +30,7 @@ export type Agent = {
 	id: string,
 	name: string,
 	mark: string?,
+	icon: string?,
 	installed: boolean,
 	can_install: boolean,
 	enabled: boolean,
@@ -66,8 +67,8 @@ function M.sign_in_to(id: string, provider: string)
 	ui.call("agents.sign_in", { id = id, provider = provider }):after(function() end, quietly())
 end
 
-function M.add_key(id: string, provider: string, key: string, name: string?): any
-	return ui.call("agents.add_key", { id = id, provider = provider, key = key, name = name or "" })
+function M.add_key(id: string, provider: string, key: string, name: string?, base_url: string?): any
+	return ui.call("agents.add_key", { id = id, provider = provider, key = key, name = name or "", baseUrl = base_url or "" })
 end
 
 function M.rename(id: string, account: string, name: string): any

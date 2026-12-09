@@ -161,7 +161,10 @@ fn host(
     generation: Rc<Cell<u64>>,
     last: Last,
 ) -> ScriptHost {
-    let host = ScriptHost::new(&cx.ui.runtime, crate::ui_dir().join("template_consent.luau")).app_id(crate::APP_ID);
+    let host = ScriptHost::new(&cx.ui.runtime, crate::ui_dir().join("template_consent.luau"))
+        .app_id(crate::APP_ID)
+        .large_heap_goal(150)
+        .limits(crate::script_limits());
     host.window_chrome(cx.window_info.titlebar_area.clone(), cx.window_info.controls.clone());
     host.window_zoom(&cx.ui);
     crate::transparency::install(cx, &host);

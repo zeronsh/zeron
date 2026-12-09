@@ -51,8 +51,9 @@ local function sh_double(line: string, j: number, out: { Span }): number?
 		local b = byte(line, j)
 		if b == 92 then
 			push(out, from, j - 1, C.string)
-			push(out, j, math.min(j + 1, n), C.escape)
-			j += 2
+			local e = if j < n then lex.char_end(line, j + 1) else n
+			push(out, j, e, C.escape)
+			j = e + 1
 			from = j
 		elseif b == 36 then
 			push(out, from, j - 1, C.string)
@@ -137,8 +138,9 @@ function M.shell(line: string, state: any): ({ Span }, any)
 				while j <= n and byte(line, j) ~= 39 do
 					if byte(line, j) == 92 then
 						push(out, from, j - 1, C.string)
-						push(out, j, j + 1, C.escape)
-						j += 2
+						local e = if j < n then lex.char_end(line, j + 1) else n
+						push(out, j, e, C.escape)
+						j = e + 1
 						from = j
 					else
 						j += 1
@@ -526,7 +528,7 @@ local function yaml_value(line: string, i: number, out: { Span })
 			while q <= n do
 				local c = byte(line, q)
 				if c == 92 and b == 34 then
-					q += 2
+					q = lex.char_end(line, q + 1) + 1
 				elseif c == b then
 					break
 				else

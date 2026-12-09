@@ -1174,7 +1174,7 @@ M.Page = ui.component(function(props: Props): Node
 		fade_overflow = true,
 		provide = { session = sid, panel_key = passed },
 		on_resize = function(size: { w: number, h: number })
-			if room:peek() ~= size.h then
+			if math.abs(room:peek() - size.h) >= 0.5 then
 				room:set(size.h)
 			end
 		end,

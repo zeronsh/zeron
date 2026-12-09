@@ -44,7 +44,23 @@ local function row(key: string, props: any): Node
 	return search.anchor(key, ds.Settings.Row(props))
 end
 
-local later = ds.Settings.Later
+local function settings_rule(): Node
+	if ds.Settings.Rule then
+		return ds.Settings.Rule()
+	end
+	return ui.div {
+		class = "settings-rule",
+		h = 1,
+		w_full = true,
+		shrink = 0,
+		bg = "$zeron.settings.rule",
+		aria_hidden = true,
+	}
+end
+
+local later = ds.Settings.Later or function(on: () -> boolean, row: Node): Node
+	return ui.show(on, ui.column { w_full = true, settings_rule(), row })
+end
 
 local installed = ui.state("settings_installed_fonts", nil :: { { family: string, mono: boolean } }?)
 local asked = false
@@ -77,8 +93,10 @@ local function font_picker(kind: "interface" | "code", value: State<string>, lab
 				{ value = "", label = ui.t("settings.appearance.font_default", { name = if type(own) == "string" and own ~= "" then own else fallback }):get() },
 			}
 			local listed = chosen == ""
+			local seen: { [string]: boolean } = { [""] = true }
 			for _, font in installed:get() or {} do
-				if kind == "interface" or font.mono then
+				if (kind == "interface" or font.mono) and type(font.family) == "string" and not seen[font.family] then
+					seen[font.family] = true
 					table.insert(out, { value = font.family, label = font.family })
 					listed = listed or font.family == chosen
 				end
@@ -279,11 +297,11 @@ local function theme_rows(): Node
 		end, theme_row("light")),
 		ui.show(function(): boolean
 			return scheme:get() == "system"
-		end, ds.Settings.Rule()),
+		end, settings_rule()),
 		ui.show(function(): boolean
 			return scheme:get() ~= "light"
 		end, theme_row("dark")),
-		ds.Settings.Rule(),
+		settings_rule(),
 		row("themes", {
 			label = ui.t("settings.appearance.theme.more"),
 			description = ui.t("settings.appearance.theme.more_description"),
