@@ -1,18 +1,26 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { isAdminAllowed, isSuperadmin, signCookiePayload, verifyCookiePayload } from "./admin-auth";
 import {
   buildFtsQuery,
+  CloudflareInternalDurableObjectError,
   computeFingerprint,
+  isCloudflareInternalDurableObjectError,
   isOverloadedDurableObjectError,
+  isPureDurableObjectOpaqueIssue,
   isTransientDurableObjectError,
+  normalizeEvent,
   normalizeLocationForFingerprint,
   normalizeMessageForFingerprint,
   OverloadedDurableObjectError,
   primaryLocationFromStack,
+  RECLASSIFY_CF_DO_INTERNAL_SQL,
   scrubText,
   TransientDurableObjectError
 } from "./errors";
-import { callDurableObjectRpc, forward } from "./forward";
+import { callDurableObjectRpc, fetchDurableObject, forward } from "./forward";
 
 describe("error scrubbing & fingerprinting", () => {
   it("scrubs home directory usernames and bearer/api tokens", () => {
@@ -42,8 +50,78 @@ describe("error scrubbing & fingerprinting", () => {
 
     const refA = normalizeMessageForFingerprint("Error: internal error; reference = 9f8e7d6c5b4a3210");
     const refB = normalizeMessageForFingerprint("Error: internal error; reference = 1122334455667788");
+    const refBase36A = normalizeMessageForFingerprint("Error: internal error; reference = 5gv4ugs0g21fothdr04lt3ll");
+    const refBase36B = normalizeMessageForFingerprint("Error: internal error; reference = lur0uquc26t47jp96fnqec4j");
+    const refBase36C = normalizeMessageForFingerprint("Error: internal error; reference = fsm4902qo7ine53f5pq3kg4t");
     expect(refA).toBe(refB);
+    expect(refA).toBe(refBase36A);
+    expect(refA).toBe(refBase36B);
+    expect(refA).toBe(refBase36C);
     expect(refA).toBe("Error: internal error; reference = <ref>");
+
+    // Subagent composite chat IDs (<uuid>--sub--<toolCallId>) collapse with root UUIDs in messages:
+    const subA = normalizeMessageForFingerprint(
+      "chat2: durable outbox write failed (chat=c0efd061-f914-4c73-a10d-fcdda477f1d5--sub--toolu_01VrpPLgNfXkppgphT1Q3Ffp, err=sqlite: database is locked)"
+    );
+    const subB = normalizeMessageForFingerprint(
+      "chat2: durable outbox write failed (chat=b28c8740-aa09-48c1-b506-3a602cc3bdda--sub--toolu_012NRN7xLg97Kj9CYMRNGbm6, err=sqlite: database is locked)"
+    );
+    const subRoot = normalizeMessageForFingerprint(
+      "chat2: durable outbox write failed (chat=4478a633-c924-478f-8629-17254dc659d6, err=sqlite: database is locked)"
+    );
+    expect(subA).toBe(subB);
+    expect(subA).toBe(subRoot);
+    expect(subA).toBe("chat2: durable outbox write failed (chat=<uuid>, err=sqlite: database is locked)");
+
+    // 64-pass layout oscillation node ID lists collapse into ONE issue while distinct causes remain separate:
+    const layoutA = normalizeMessageForFingerprint(
+      "layout allocation did not settle after 64 passes; check size-dependent view mutations (still moving: @163 @256 @298 @433 @441 @575 @859 @968); the layout stays as it is until something changes it"
+    );
+    const layoutB = normalizeMessageForFingerprint(
+      "layout allocation did not settle after 64 passes; check size-dependent view mutations (still moving: @340 @1765 @3855 @3869 @3876 @4574); the layout stays as it is until something changes it"
+    );
+    const layoutOther = normalizeMessageForFingerprint(
+      "layout allocation did not settle after 64 passes; check size-dependent view mutations (layout callbacks kept asking for more layout); the layout stays as it is until something changes it"
+    );
+    expect(layoutA).toBe(layoutB);
+    expect(layoutA).toBe(
+      "layout allocation did not settle after 64 passes; check size-dependent view mutations (still moving: <nodes>); the layout stays as it is until something changes it"
+    );
+    expect(layoutOther).not.toBe(layoutA);
+
+    // Malformed unterminated "(still moving: ..." diagnostic stays bounded in linear time (no ReDoS backtracking):
+    const malformedStillMoving = `layout allocation did not settle after 64 passes (still moving:${" ".repeat(3500)}@123 @456`;
+    const started = performance.now();
+    const malformedNorm = normalizeMessageForFingerprint(malformedStillMoving);
+    expect(performance.now() - started).toBeLessThan(100);
+    expect(malformedNorm).toContain("(still moving:");
+
+    // Plugin .loaded/<plugin>/<hex-hash>/ paths normalize across Unix and Windows (including all-digit hex hashes):
+    const pluginUnixA = normalizeMessageForFingerprint(
+      "/home/<redacted>/.zeron/plugins/.loaded/greenlight/9c46d4d7adcf05ba/init.luau: No such file or directory (os error 2)"
+    );
+    const pluginUnixB = normalizeMessageForFingerprint(
+      "/home/<redacted>/.zeron/plugins/.loaded/greenlight/1234567890123456/init.luau: No such file or directory (os error 2)"
+    );
+    const pluginOther = normalizeMessageForFingerprint(
+      "/home/<redacted>/.zeron/plugins/.loaded/other-plugin/9c46d4d7adcf05ba/init.luau: No such file or directory (os error 2)"
+    );
+    expect(pluginUnixA).toBe(pluginUnixB);
+    expect(pluginUnixA).toBe(
+      "/home/<redacted>/.zeron/plugins/.loaded/greenlight/<hash>/init.luau: No such file or directory (os error 2)"
+    );
+    expect(pluginOther).not.toBe(pluginUnixA);
+
+    const pluginWinA = normalizeMessageForFingerprint(
+      "C:\\Users\\<redacted>\\AppData\\Local\\Zeron\\plugins\\.loaded\\git\\c93beb96069425cf\\init.luau: os error 3"
+    );
+    const pluginWinB = normalizeMessageForFingerprint(
+      "C:\\Users\\<redacted>\\AppData\\Local\\Zeron\\plugins\\.loaded\\git\\abcdef0123456789\\init.luau: os error 3"
+    );
+    expect(pluginWinA).toBe(pluginWinB);
+    expect(pluginWinA).toBe(
+      "C:\\Users\\<redacted>\\AppData\\Local\\Zeron\\plugins\\.loaded\\git\\<hash>\\init.luau: os error 3"
+    );
 
     const doResetA = normalizeMessageForFingerprint(
       "Error: Internal error in Durable Object storage caused object to be reset; reference = 9aejfa3bhph00pk3qjlgp587"
@@ -78,6 +156,54 @@ describe("error scrubbing & fingerprinting", () => {
 
     const luau = `ui/screens/chat/transcript.luau:412: attempt to index nil with 'id'`;
     expect(primaryLocationFromStack(luau)).toBe("ui/screens/chat/transcript.luau:412");
+
+    // Windows and Unix plugin snapshot stacks preserve `.loaded/<plugin>/<hash>/...`
+    const winPlugin = `stack traceback:\n\tC:\\Users\\alice\\.zeron\\plugins\\.loaded\\greenlight\\0123456789abcdef\\ui\\init.luau:11: in function 'render'`;
+    const unixPlugin = `stack traceback:\n\t/Users/bob/.zeron/plugins/.loaded/greenlight/fedcba9876543210/ui/init.luau:11: in function 'render'`;
+    const otherWinPlugin = `stack traceback:\n\tC:\\Users\\bob\\.zeron\\plugins\\.loaded\\other-plugin\\fedcba9876543210\\ui\\init.luau:11: in function 'render'`;
+    expect(primaryLocationFromStack(winPlugin)).toBe(".loaded\\greenlight\\0123456789abcdef\\ui\\init.luau:11");
+    expect(primaryLocationFromStack(unixPlugin)).toBe(".loaded/greenlight/fedcba9876543210/ui/init.luau:11");
+    expect(primaryLocationFromStack(otherWinPlugin)).toBe(".loaded\\other-plugin\\fedcba9876543210\\ui\\init.luau:11");
+  });
+
+  it("preserves plugin identity across Windows and Unix stack-only Luau error events", async () => {
+    const emptyId = { userId: null, userEmail: null, orgId: null, runnerDeviceId: null };
+    const now = Date.now();
+    const evWinA = await normalizeEvent(
+      {
+        kind: "luau_error",
+        source: "desktop",
+        message: "attempt to index nil",
+        stack: "stack traceback:\n\tC:\\Users\\alice\\.zeron\\plugins\\.loaded\\greenlight\\0123456789abcdef\\ui\\init.luau:11: in function 'render'"
+      },
+      emptyId,
+      now
+    );
+    const evUnixA = await normalizeEvent(
+      {
+        kind: "luau_error",
+        source: "desktop",
+        message: "attempt to index nil",
+        stack: "stack traceback:\n\t/Users/bob/.zeron/plugins/.loaded/greenlight/fedcba9876543210/ui/init.luau:11: in function 'render'"
+      },
+      emptyId,
+      now
+    );
+    const evWinB = await normalizeEvent(
+      {
+        kind: "luau_error",
+        source: "desktop",
+        message: "attempt to index nil",
+        stack: "stack traceback:\n\tC:\\Users\\bob\\.zeron\\plugins\\.loaded\\other-plugin\\fedcba9876543210\\ui\\init.luau:11: in function 'render'"
+      },
+      emptyId,
+      now
+    );
+    expect(evWinA?.fingerprint).toBe("luau_error|desktop|.loaded/greenlight/<hash>/ui/init.luau:11|attempt to index nil");
+    expect(evUnixA?.fingerprint).toBe(evWinA?.fingerprint);
+    expect(evUnixA?.issueId).toBe(evWinA?.issueId);
+    expect(evWinB?.fingerprint).toBe("luau_error|desktop|.loaded/other-plugin/<hash>/ui/init.luau:11|attempt to index nil");
+    expect(evWinB?.issueId).not.toBe(evWinA?.issueId);
   });
 
   it("groups same panic across column variations and checkout prefixes", () => {
@@ -109,6 +235,97 @@ describe("error scrubbing & fingerprinting", () => {
       "POST /cloud/:orgId/sessions/:id/sleep"
     );
     expect(normalizeLocationForFingerprint("GET /chat2/abc123/tail")).toBe("GET /chat2/:id/tail");
+    expect(
+      normalizeLocationForFingerprint(
+        "GET /chat2/c0efd061-f914-4c73-a10d-fcdda477f1d5--sub--toolu_01WqKXj6NKLMR5twWDMqBbEH/rows"
+      )
+    ).toBe("GET /chat2/:id/rows");
+    expect(
+      normalizeLocationForFingerprint(
+        "GET /chat2/c0efd061-f914-4c73-a10d-fcdda477f1d5--sub--toolu_01WqKXj6NKLMR5twWDMqBbEH/rows?after=42&device=mac"
+      )
+    ).toBe("GET /chat2/:id/rows");
+    expect(
+      normalizeLocationForFingerprint(
+        "PUT /blob/b28c8740-aa09-48c1-b506-3a602cc3bdda/b28c8740-aa09-48c1-b506-3a602cc3bdda--sub--toolu_01Y8iZVMqAxRTZEpeDgV1e9X"
+      )
+    ).toBe("PUT /blob/:id/:partId");
+    expect(
+      normalizeLocationForFingerprint(
+        "GET /custom/c0efd061-f914-4c73-a10d-fcdda477f1d5--sub--toolu_01WqKXj6NKLMR5twWDMqBbEH/items"
+      )
+    ).toBe("GET /custom/<uuid>/items");
+    expect(
+      normalizeLocationForFingerprint(
+        "/Users/<redacted>/.zeron/plugins/.loaded/working-accordion/689007b5412ca272/screens/chat/working/accordion.luau:11:4"
+      )
+    ).toBe(".loaded/working-accordion/<hash>/screens/chat/working/accordion.luau:11");
+    expect(
+      normalizeLocationForFingerprint(
+        "/home/<redacted>/.zeron/plugins/.loaded/greenlight/9c46d4d7adcf05ba/init.luau"
+      )
+    ).toBe(".loaded/greenlight/<hash>/init.luau");
+    // Distinct plugins sharing repo-like directories (ui/, apps/, crates/, edge/) MUST preserve plugin identity:
+    expect(
+      normalizeLocationForFingerprint(
+        "/Users/<redacted>/.zeron/plugins/.loaded/greenlight/0123456789abcdef/ui/init.luau:11:4"
+      )
+    ).toBe(".loaded/greenlight/<hash>/ui/init.luau:11");
+    expect(
+      normalizeLocationForFingerprint(
+        "/Users/<redacted>/.zeron/plugins/.loaded/other-plugin/fedcba9876543210/ui/init.luau:11:4"
+      )
+    ).toBe(".loaded/other-plugin/<hash>/ui/init.luau:11");
+    expect(
+      normalizeLocationForFingerprint(
+        "C:\\Users\\<redacted>\\.zeron\\plugins\\.loaded\\greenlight\\fedcba9876543210\\ui\\init.luau:11"
+      )
+    ).toBe(".loaded/greenlight/<hash>/ui/init.luau:11");
+    expect(
+      computeFingerprint(
+        "luau_error",
+        "desktop",
+        "attempt to index nil",
+        "/Users/<redacted>/.zeron/plugins/.loaded/greenlight/0123456789abcdef/ui/init.luau:11"
+      )
+    ).not.toBe(
+      computeFingerprint(
+        "luau_error",
+        "desktop",
+        "attempt to index nil",
+        "/Users/<redacted>/.zeron/plugins/.loaded/other-plugin/fedcba9876543210/ui/init.luau:11"
+      )
+    );
+    expect(
+      computeFingerprint(
+        "luau_error",
+        "desktop",
+        "attempt to index nil",
+        "/Users/<redacted>/.zeron/plugins/.loaded/greenlight/0123456789abcdef/ui/init.luau:11"
+      )
+    ).toBe(
+      computeFingerprint(
+        "luau_error",
+        "desktop",
+        "attempt to index nil",
+        "C:\\Users\\<redacted>\\.zeron\\plugins\\.loaded\\greenlight\\fedcba9876543210\\ui\\init.luau:11"
+      )
+    );
+    expect(
+      computeFingerprint(
+        "worker_error",
+        "edge",
+        "Error: internal error; reference = 5gv4ugs0g21fothdr04lt3ll",
+        "GET /chat2/4478a633-c924-478f-8629-17254dc659d6/rows"
+      )
+    ).toBe(
+      computeFingerprint(
+        "worker_error",
+        "edge",
+        "Error: internal error; reference = lur0uquc26t47jp96fnqec4j",
+        "GET /chat2/c0efd061-f914-4c73-a10d-fcdda477f1d5--sub--toolu_01WqKXj6NKLMR5twWDMqBbEH/rows"
+      )
+    );
     expect(normalizeLocationForFingerprint("GET /registry/org_abc/rows")).toBe("GET /registry/:orgId/rows");
     expect(normalizeLocationForFingerprint("GET /vault/org_abc/devices/cloud-1/token")).toBe(
       "GET /vault/:orgId/devices/:id/token"
@@ -277,12 +494,48 @@ describe("error scrubbing & fingerprinting", () => {
       isOverloadedDurableObjectError(new Error("Durable Object is overloaded. Requests queued for too long."))
     ).toBe(true);
     expect(
+      isOverloadedDurableObjectError(
+        new Error("Your account is generating too much load on Durable Objects. Please back off and try again later.")
+      )
+    ).toBe(true);
+    expect(
+      isTransientDurableObjectError(
+        new Error("Your account is generating too much load on Durable Objects. Please back off and try again later.")
+      )
+    ).toBe(false);
+    expect(
+      isCloudflareInternalDurableObjectError(
+        new Error("Your account is generating too much load on Durable Objects. Please back off and try again later.")
+      )
+    ).toBe(false);
+    expect(
       isOverloadedDurableObjectError(Object.assign(new Error("Network connection lost."), { overloaded: true }))
     ).toBe(true);
     expect(isOverloadedDurableObjectError(new Error("Network connection lost."))).toBe(false);
     expect(isOverloadedDurableObjectError(new Error("internal error; reference = kkq31m69kpt8cqtu254t4qv7"))).toBe(
       false
     );
+
+    // Cloudflare opaque DO internal platform errors: strict match only, never overloaded or generic JS errors.
+    expect(
+      isCloudflareInternalDurableObjectError(new Error("internal error; reference = lur0uquc26t47jp96fnqec4j"))
+    ).toBe(true);
+    expect(
+      isCloudflareInternalDurableObjectError(new Error("internal error; reference = fsm4902qo7ine53f5pq3kg4t"))
+    ).toBe(true);
+    expect(
+      isCloudflareInternalDurableObjectError(
+        Object.assign(new Error("internal error; reference = lur0uquc26t47jp96fnqec4j"), { overloaded: true })
+      )
+    ).toBe(false);
+    expect(isCloudflareInternalDurableObjectError(new Error("Internal error"))).toBe(false);
+    expect(
+      isCloudflareInternalDurableObjectError(Object.assign(new Error("Internal error"), { retryable: true }))
+    ).toBe(false);
+    expect(isCloudflareInternalDurableObjectError(new Error("internal error; reference = short"))).toBe(false);
+    expect(isCloudflareInternalDurableObjectError(new TypeError("Cannot read properties of undefined"))).toBe(false);
+    expect(isCloudflareInternalDurableObjectError(new Error("D1_ERROR: no such table"))).toBe(false);
+    expect(isCloudflareInternalDurableObjectError(new Error("Network connection lost."))).toBe(false);
   });
 
   it("retries safe idempotent GET DO forwards once, tags exhausted retries, and marks failed POST non-retryable", async () => {
@@ -467,6 +720,266 @@ describe("error scrubbing & fingerprinting", () => {
     }
     expect(overloadedForwardCalls).toBe(1);
     expect(overloadedForwardErr).toBeInstanceOf(OverloadedDurableObjectError);
+
+    // Account-level DO load-shedding error is also NEVER retried even without `.overloaded = true`
+    let acctOverloadCalls = 0;
+    let acctOverloadErr: unknown;
+    try {
+      await callDurableObjectRpc(
+        () => ({
+          read: async () => {
+            acctOverloadCalls += 1;
+            throw new Error(
+              "Your account is generating too much load on Durable Objects. Please back off and try again later."
+            );
+          }
+        }),
+        (stub) => stub.read(),
+        { safeToRetry: true }
+      );
+    } catch (e) {
+      acctOverloadErr = e;
+    }
+    expect(acctOverloadCalls).toBe(1);
+    expect(acctOverloadErr).toBeInstanceOf(OverloadedDurableObjectError);
+
+    // Cloudflare internal DO error on safe read retries ONCE with a fresh stub and bounded delay
+    let cfInternalReadCalls = 0;
+    let cfInternalStubs = 0;
+    const cfRecovered = await callDurableObjectRpc(
+      () => {
+        cfInternalStubs += 1;
+        return {
+          read: async () => {
+            cfInternalReadCalls += 1;
+            if (cfInternalReadCalls === 1) throw new Error("internal error; reference = lur0uquc26t47jp96fnqec4j");
+            return "ok-after-internal";
+          }
+        };
+      },
+      (stub) => stub.read(),
+      { safeToRetry: true, internalRetryDelayMs: 1 }
+    );
+    expect(cfRecovered).toBe("ok-after-internal");
+    expect(cfInternalReadCalls).toBe(2);
+    expect(cfInternalStubs).toBe(2);
+
+    // Prolonged Cloudflare internal DO error on safe read tags afterRetry=true
+    let cfExhaustedCalls = 0;
+    let cfExhaustedErr: unknown;
+    try {
+      await callDurableObjectRpc(
+        () => ({
+          read: async () => {
+            cfExhaustedCalls += 1;
+            throw new Error("internal error; reference = lur0uquc26t47jp96fnqec4j");
+          }
+        }),
+        (stub) => stub.read(),
+        { safeToRetry: true, internalRetryDelayMs: 1 }
+      );
+    } catch (e) {
+      cfExhaustedErr = e;
+    }
+    expect(cfExhaustedCalls).toBe(2);
+    expect(cfExhaustedErr).toBeInstanceOf(CloudflareInternalDurableObjectError);
+    expect((cfExhaustedErr as CloudflareInternalDurableObjectError).safeToRetry).toBe(true);
+    expect((cfExhaustedErr as CloudflareInternalDurableObjectError).afterRetry).toBe(true);
+
+    // Explicitly non-retryable (retryable: false) known transient DO error is NOT retried and carries safeToRetry=false
+    let transientNonRetryRpcCalls = 0;
+    let transientNonRetryRpcErr: unknown;
+    try {
+      await callDurableObjectRpc(
+        () => ({
+          read: async () => {
+            transientNonRetryRpcCalls += 1;
+            throw Object.assign(new Error("Network connection lost."), { retryable: false });
+          }
+        }),
+        (stub) => stub.read(),
+        { safeToRetry: true }
+      );
+    } catch (e) {
+      transientNonRetryRpcErr = e;
+    }
+    expect(transientNonRetryRpcCalls).toBe(1);
+    expect(transientNonRetryRpcErr).toBeInstanceOf(TransientDurableObjectError);
+    expect((transientNonRetryRpcErr as TransientDurableObjectError).safeToRetry).toBe(false);
+    expect((transientNonRetryRpcErr as TransientDurableObjectError).afterRetry).toBe(false);
+
+    let transientNonRetryForwardCalls = 0;
+    let transientNonRetryForwardErr: unknown;
+    try {
+      await forward(
+        {
+          idFromName: (name: string) => name as unknown as DurableObjectId,
+          get: () =>
+            ({
+              fetch: async () => {
+                transientNonRetryForwardCalls += 1;
+                throw Object.assign(new Error("Network connection lost."), { retryable: false });
+              }
+            }) as unknown as DurableObjectStub
+        } as unknown as DurableObjectNamespace,
+        "d2/cloud-1",
+        new Request("https://edge.zeron.sh/device/cloud-1/status", { method: "GET" }),
+        { userId: "user_1", orgId: "org_1", kind: "user" as const },
+        "/status",
+        ""
+      );
+    } catch (e) {
+      transientNonRetryForwardErr = e;
+    }
+    expect(transientNonRetryForwardCalls).toBe(1);
+    expect(transientNonRetryForwardErr).toBeInstanceOf(TransientDurableObjectError);
+    expect((transientNonRetryForwardErr as TransientDurableObjectError).safeToRetry).toBe(false);
+    expect((transientNonRetryForwardErr as TransientDurableObjectError).afterRetry).toBe(false);
+
+    // Retry attempt failing with transient retryable: false suppresses client retry advice (safeToRetry=false, afterRetry=true)
+    let transientRetryOptOutCalls = 0;
+    let transientRetryOptOutErr: unknown;
+    try {
+      await callDurableObjectRpc(
+        () => ({
+          read: async () => {
+            transientRetryOptOutCalls += 1;
+            if (transientRetryOptOutCalls === 1) throw new Error("Network connection lost.");
+            throw Object.assign(new Error("Network connection lost."), { retryable: false });
+          }
+        }),
+        (stub) => stub.read(),
+        { safeToRetry: true }
+      );
+    } catch (e) {
+      transientRetryOptOutErr = e;
+    }
+    expect(transientRetryOptOutCalls).toBe(2);
+    expect(transientRetryOptOutErr).toBeInstanceOf(TransientDurableObjectError);
+    expect((transientRetryOptOutErr as TransientDurableObjectError).safeToRetry).toBe(false);
+    expect((transientRetryOptOutErr as TransientDurableObjectError).afterRetry).toBe(true);
+
+    // Explicitly non-retryable (retryable: false) Cloudflare internal DO error is NOT retried
+    let cfNonRetryCalls = 0;
+    let cfNonRetryErr: unknown;
+    try {
+      await callDurableObjectRpc(
+        () => ({
+          read: async () => {
+            cfNonRetryCalls += 1;
+            throw Object.assign(new Error("internal error; reference = lur0uquc26t47jp96fnqec4j"), {
+              retryable: false
+            });
+          }
+        }),
+        (stub) => stub.read(),
+        { safeToRetry: true, internalRetryDelayMs: 1 }
+      );
+    } catch (e) {
+      cfNonRetryErr = e;
+    }
+    expect(cfNonRetryCalls).toBe(1);
+    expect(cfNonRetryErr).toBeInstanceOf(CloudflareInternalDurableObjectError);
+    expect((cfNonRetryErr as CloudflareInternalDurableObjectError).safeToRetry).toBe(false);
+    expect((cfNonRetryErr as CloudflareInternalDurableObjectError).afterRetry).toBe(false);
+
+    // Overloaded Cloudflare internal DO error is classified as OverloadedDurableObjectError and never retried
+    let cfOverloadCalls = 0;
+    let cfOverloadErr: unknown;
+    try {
+      await callDurableObjectRpc(
+        () => ({
+          read: async () => {
+            cfOverloadCalls += 1;
+            throw Object.assign(new Error("internal error; reference = s6mhe3s9t5sa97svnejd4a88"), {
+              overloaded: true
+            });
+          }
+        }),
+        (stub) => stub.read(),
+        { safeToRetry: true, internalRetryDelayMs: 1 }
+      );
+    } catch (e) {
+      cfOverloadErr = e;
+    }
+    expect(cfOverloadCalls).toBe(1);
+    expect(cfOverloadErr).toBeInstanceOf(OverloadedDurableObjectError);
+
+    // Genuine non-CF JS Error is never retried and never wrapped
+    let genericCalls = 0;
+    let genericErr: unknown;
+    try {
+      await callDurableObjectRpc(
+        () => ({
+          read: async () => {
+            genericCalls += 1;
+            throw new Error("Internal error");
+          }
+        }),
+        (stub) => stub.read(),
+        { safeToRetry: true, internalRetryDelayMs: 1 }
+      );
+    } catch (e) {
+      genericErr = e;
+    }
+    expect(genericCalls).toBe(1);
+    expect(genericErr).toBeInstanceOf(Error);
+    expect(genericErr).not.toBeInstanceOf(CloudflareInternalDurableObjectError);
+    expect(genericErr).not.toBeInstanceOf(TransientDurableObjectError);
+    expect(genericErr).not.toBeInstanceOf(OverloadedDurableObjectError);
+
+    // WebSocket upgrade and non-GET/HEAD requests NEVER retry even if caller passes safeToRetry: true
+    let wsExplicitCalls = 0;
+    const wsNs = {
+      idFromName: (name: string) => name as unknown as DurableObjectId,
+      get: () => ({
+        fetch: async () => {
+          wsExplicitCalls += 1;
+          throw new Error("internal error; reference = wsu9grade0001234567890ab");
+        }
+      })
+    } as unknown as DurableObjectNamespace;
+    let wsExplicitErr: unknown;
+    try {
+      const wsReq = new Request("https://edge.test/registry/org_1/rows", {
+        headers: { upgrade: "websocket" }
+      });
+      await fetchDurableObject(wsNs, "reg-1", wsReq, () => wsReq, {
+        safeToRetry: true,
+        internalRetryDelayMs: 1
+      });
+    } catch (e) {
+      wsExplicitErr = e;
+    }
+    expect(wsExplicitCalls).toBe(1);
+    expect(wsExplicitErr).toBeInstanceOf(CloudflareInternalDurableObjectError);
+    expect((wsExplicitErr as CloudflareInternalDurableObjectError).safeToRetry).toBe(false);
+    expect((wsExplicitErr as CloudflareInternalDurableObjectError).afterRetry).toBe(false);
+
+    let postExplicitCalls = 0;
+    const postNs = {
+      idFromName: (name: string) => name as unknown as DurableObjectId,
+      get: () => ({
+        fetch: async () => {
+          postExplicitCalls += 1;
+          throw new Error("internal error; reference = pst9write0001234567890ab");
+        }
+      })
+    } as unknown as DurableObjectNamespace;
+    let postExplicitErr: unknown;
+    try {
+      const postReq = new Request("https://edge.test/device/d1/nudge", { method: "POST" });
+      await fetchDurableObject(postNs, "d-1", postReq, () => postReq, {
+        safeToRetry: true,
+        internalRetryDelayMs: 1
+      });
+    } catch (e) {
+      postExplicitErr = e;
+    }
+    expect(postExplicitCalls).toBe(1);
+    expect(postExplicitErr).toBeInstanceOf(CloudflareInternalDurableObjectError);
+    expect((postExplicitErr as CloudflareInternalDurableObjectError).safeToRetry).toBe(false);
+    expect((postExplicitErr as CloudflareInternalDurableObjectError).afterRetry).toBe(false);
   });
 
   it("builds safe FTS5 queries from punctuation-heavy input", () => {
@@ -474,6 +987,55 @@ describe("error scrubbing & fingerprinting", () => {
     expect(buildFtsQuery("   ")).toBeNull();
     expect(buildFtsQuery("duplicate virtual list")).toBe('"duplicate"* AND "virtual"* AND "list"*');
     expect(buildFtsQuery('compose.rs:4715 "alice@zeron.sh"')).toBe('"compose.rs:4715"* AND "alice@zeron.sh"*');
+  });
+
+  it("keeps migration 0011 in sync with RECLASSIFY_CF_DO_INTERNAL_SQL and matches only pure-DO opaque issues", () => {
+    const migrationPath = join(
+      dirname(fileURLToPath(import.meta.url)),
+      "../migrations/0011_reclassify_cf_do_internal_warnings.sql"
+    );
+    const migration = readFileSync(migrationPath, "utf8");
+    const sqlOnly = migration
+      .split(/\r?\n/)
+      .filter((line) => !line.trimStart().startsWith("--"))
+      .join("\n")
+      .trim();
+    expect(sqlOnly).toBe(RECLASSIFY_CF_DO_INTERNAL_SQL.trim());
+
+    const row = (loc: string) => ({
+      kind: "worker_error",
+      source: "edge",
+      severity: "error",
+      fingerprint: `worker_error|edge|${loc}|Error: internal error; reference = <ref>`
+    });
+    expect(isPureDurableObjectOpaqueIssue(row("GET /chat2/:id/rows"))).toBe(true);
+    expect(isPureDurableObjectOpaqueIssue(row("GET /device/:id/ws"))).toBe(true);
+    expect(isPureDurableObjectOpaqueIssue(row("GET /admin/badges"))).toBe(true);
+    expect(isPureDurableObjectOpaqueIssue(row("POST /stripe/webhook"))).toBe(true);
+    // Vault service-binding routes, mixed-binding routes, and non-DO routes MUST be excluded:
+    expect(isPureDurableObjectOpaqueIssue(row("GET /vault/:orgId"))).toBe(false);
+    expect(isPureDurableObjectOpaqueIssue(row("POST /vault/:orgId/grant"))).toBe(false);
+    expect(isPureDurableObjectOpaqueIssue(row("PUT /auth/me/photo"))).toBe(false);
+    expect(isPureDurableObjectOpaqueIssue(row("GET /cards/:username"))).toBe(false);
+    expect(isPureDurableObjectOpaqueIssue(row("GET /releases/manifest.json"))).toBe(false);
+    expect(isPureDurableObjectOpaqueIssue(row("GET /admin/errors/issues"))).toBe(false);
+  });
+
+  it("parses long malformed Windows .loaded stack lines in bounded linear time", () => {
+    const repeatedNoExt = ".loaded\\".repeat(2000) + "a\\b\\c\\no_extension_here";
+    const startNoExt = performance.now();
+    expect(primaryLocationFromStack(repeatedNoExt)).toBeNull();
+    expect(performance.now() - startNoExt).toBeLessThan(50);
+
+    const repeatedWithExt = ".loaded\\".repeat(2000) + "greenlight\\0123456789abcdef\\init.luau:42";
+    const startWithExt = performance.now();
+    expect(primaryLocationFromStack(repeatedWithExt)).toBe(".loaded\\greenlight\\0123456789abcdef\\init.luau:42");
+    expect(performance.now() - startWithExt).toBeLessThan(50);
+
+    const repeatedLuauNoExt = "a\\b\\c\\".repeat(2000) + "tail_without_ext";
+    const startLuau = performance.now();
+    expect(primaryLocationFromStack(repeatedLuauNoExt)).toBeNull();
+    expect(performance.now() - startLuau).toBeLessThan(50);
   });
 });
 

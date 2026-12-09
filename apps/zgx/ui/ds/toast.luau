@@ -196,9 +196,9 @@ local Card = ui.component(function(props: { toast: any }): Node
 			grow = 1,
 			min_w = 0,
 			gap = "$zeron.space.hair",
-			ui.text { t.title, text_size = "$font.size.md", line_height = "$font.line.md", weight = "$font.weight.medium", color = "$text.primary", wrap = true },
+			ui.text { t.title, literal = true, text_size = "$font.size.md", line_height = "$font.line.md", weight = "$font.weight.medium", color = "$text.primary", wrap = true },
 			if t.body
-				then ui.text { t.body, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary", wrap = true }
+				then ui.text { t.body, literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary", wrap = true }
 				else nil,
 			if t.action
 				then ui.row {

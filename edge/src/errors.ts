@@ -126,14 +126,23 @@ export const scrubText = (input: string): string =>
     .replace(/\b(sk_(?:live|test)_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{10,})\b/g, "<redacted>");
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+const SUBAGENT_UUID_RE =
+  /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:--sub--[A-Za-z0-9_-]+)+/gi;
+const STILL_MOVING_NODES_RE = /\(still moving:[ \t]*@\d+(?:[ \t]+@\d+)*[ \t]*\)/gi;
+const LOADED_PLUGIN_HASH_RE =
+  /((?:^|[/\\])\.loaded[/\\][^/\\\s:"'`<>]+[/\\])[0-9a-f]{8,64}(?=[/\\:\s"'`<>)]|$)/gi;
 
-/** Normalize volatile tokens (UUIDs, hex pointers, timestamps, Cloudflare
- * reference ids, large ints, temp paths) so recurring instances of the same
- * crash group into one issue. */
+/** Normalize volatile tokens (UUIDs, subagent chat IDs, hex pointers,
+ * timestamps, Cloudflare reference ids, plugin snapshot hashes, layout node
+ * lists, large ints, temp paths) so recurring instances of the same crash
+ * group into one issue. */
 export const normalizeMessageForFingerprint = (message: string): string => {
   const firstLine = message.split(/\r?\n/, 1)[0] ?? "";
   return firstLine
     .replace(/;\s*reference\s*=\s*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/gi, "; reference = <ref>")
+    .replace(STILL_MOVING_NODES_RE, "(still moving: <nodes>)")
+    .replace(LOADED_PLUGIN_HASH_RE, "$1<hash>")
+    .replace(SUBAGENT_UUID_RE, "<uuid>")
     .replace(UUID_RE, "<uuid>")
     .replace(/\b0x[0-9a-f]+\b/gi, "<hex>")
     .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<ts>")
@@ -176,14 +185,15 @@ const ROUTE_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
  * errors on `/device/cloud-<uuid>/status`, `/preview/<orgId>/ws`, etc. group
  * into a single issue per route template. */
 export const normalizeRoutePathForFingerprint = (path: string): string => {
-  const segments = path.split("/").filter(Boolean);
+  const clean = path.split(/[?#]/, 1)[0] ?? "";
+  const segments = clean.split("/").filter(Boolean);
   const canonical = segments.length === 0 ? "/" : `/${segments.join("/")}`;
   for (const [pattern, replacement] of ROUTE_PATTERNS) {
     if (pattern.test(canonical)) {
-      return canonical.replace(pattern, replacement).replace(UUID_RE, "<uuid>");
+      return canonical.replace(pattern, replacement).replace(SUBAGENT_UUID_RE, "<uuid>").replace(UUID_RE, "<uuid>");
     }
   }
-  return canonical.replace(UUID_RE, "<uuid>");
+  return canonical.replace(SUBAGENT_UUID_RE, "<uuid>").replace(UUID_RE, "<uuid>");
 };
 
 /** Normalize a source frame or HTTP route location for issue fingerprinting. */
@@ -194,14 +204,26 @@ export const normalizeLocationForFingerprint = (location: string): string => {
   if (methodPath) {
     return `${methodPath[1]!.toUpperCase()} ${normalizeRoutePathForFingerprint(methodPath[2]!)}`;
   }
+  const loadedIdx = trimmed.search(/(?:^|[/\\])\.loaded[/\\]/i);
+  if (loadedIdx !== -1) {
+    const fromLoaded = trimmed.slice(loadedIdx).replace(/^[/\\]+/, "").replace(/\\/g, "/");
+    return fromLoaded
+      .replace(LOADED_PLUGIN_HASH_RE, "$1<hash>")
+      .replace(/:\d+:\d+$/, (m) => m.replace(/:\d+$/, ""))
+      .replace(SUBAGENT_UUID_RE, "<uuid>")
+      .replace(UUID_RE, "<uuid>")
+      .trim();
+  }
   const looksLikeSourceFrame =
-    /^.*\/(apps|crates|ui|edge)\//.test(trimmed) || /\.(?:rs|luau|[cm]?[jt]sx?):\d+(?::\d+)?$/.test(trimmed);
+    /^.*\/(apps|crates|ui|edge)\//.test(trimmed) ||
+    /\.(?:rs|luau|[cm]?[jt]sx?)(?::\d+(?::\d+)?)?$/.test(trimmed);
   if (!looksLikeSourceFrame && /^\/\S*$/.test(trimmed)) {
     return normalizeRoutePathForFingerprint(trimmed);
   }
   return trimmed
     .replace(/^.*\/(apps|crates|ui|edge)\//, "$1/")
     .replace(/:\d+:\d+$/, (m) => m.replace(/:\d+$/, ""))
+    .replace(SUBAGENT_UUID_RE, "<uuid>")
     .replace(UUID_RE, "<uuid>")
     .trim();
 };
@@ -212,7 +234,7 @@ export const normalizeLocationForFingerprint = (location: string): string => {
  * only be consulted at a Durable Object call boundary (never as a blanket
  * top-level router catch). */
 export const isTransientDurableObjectError = (err: unknown): boolean => {
-  if (err && typeof err === "object" && (err as { overloaded?: unknown }).overloaded === true) {
+  if (isOverloadedDurableObjectError(err)) {
     return false;
   }
   const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
@@ -229,17 +251,31 @@ export const isTransientDurableObjectError = (err: unknown): boolean => {
 };
 
 /** Tagged error thrown strictly at a Durable Object call boundary when a
- * Cloudflare DO disconnect / deploy reset occurs. `safeToRetry` is true ONLY
- * for operations with defined idempotent replay semantics (e.g. GET/HEAD),
- * never for writes whose commit state is unknown. `afterRetry` is true when
- * our own fresh-stub retry also failed (indicating a prolonged outage). */
+ * Cloudflare DO overload error occurs (either per-DO or account-level DO load
+ * shedding). Never retried; always returns 503 with `Retry-After`. */
 export const isOverloadedDurableObjectError = (err: unknown): boolean => {
   if (err && typeof err === "object" && (err as { overloaded?: unknown }).overloaded === true) {
     return true;
   }
   const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
-  return /Durable Object is overloaded/i.test(raw);
+  return /Durable Object is overloaded/i.test(raw) || /too much load on Durable Objects/i.test(raw);
 };
+
+const CLOUDFLARE_INTERNAL_DO_ERROR_RE = /^internal error;\s*reference\s*=\s*[a-z0-9]{12,64}$/i;
+
+/** True ONLY for Cloudflare's opaque platform internal error
+ * (`internal error; reference = <alnum>`) observed at a Durable Object call
+ * boundary when NOT flagged as overloaded. Never matches generic JS `Error`s. */
+export const isCloudflareInternalDurableObjectError = (err: unknown): boolean => {
+  if (isOverloadedDurableObjectError(err)) {
+    return false;
+  }
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  return CLOUDFLARE_INTERNAL_DO_ERROR_RE.test(raw.trim());
+};
+
+export const isExplicitlyNonRetryableDurableObjectError = (err: unknown): boolean =>
+  Boolean(err && typeof err === "object" && (err as { retryable?: unknown }).retryable === false);
 
 export class OverloadedDurableObjectError extends Error {
   override readonly cause: unknown;
@@ -248,6 +284,24 @@ export class OverloadedDurableObjectError extends Error {
     const msg = cause instanceof Error ? cause.message : String(cause);
     super(msg);
     this.name = "OverloadedDurableObjectError";
+    this.cause = cause;
+    if (cause instanceof Error && cause.stack) {
+      this.stack = cause.stack;
+    }
+  }
+}
+
+export class CloudflareInternalDurableObjectError extends Error {
+  readonly safeToRetry: boolean;
+  readonly afterRetry: boolean;
+  override readonly cause: unknown;
+
+  constructor(cause: unknown, opts: { safeToRetry: boolean; afterRetry: boolean }) {
+    const msg = cause instanceof Error ? cause.message : String(cause);
+    super(msg);
+    this.name = "CloudflareInternalDurableObjectError";
+    this.safeToRetry = opts.safeToRetry;
+    this.afterRetry = opts.afterRetry;
     this.cause = cause;
     if (cause instanceof Error && cause.stack) {
       this.stack = cause.stack;
@@ -273,6 +327,52 @@ export class TransientDurableObjectError extends Error {
   }
 }
 
+const LOADED_FRAME_EXT_RE = /\.(?:luau|[cm]?[jt]sx?):\d+/gi;
+const LUAU_FRAME_EXT_RE = /\.luau:\d+/g;
+const LOADED_TOKEN_STOP = new Set([" ", "\t", "\"", "'", "`", "<", ">", ":"]);
+const LUAU_PATH_CHAR_RE = /^[A-Za-z0-9_./\\-]$/;
+
+/** Linear-time extractor for `.loaded/<plugin>/<hash>/...:<line>` frames:
+ * locates each source extension + line suffix first, then scans backward once
+ * (stopping at delimiters including `:`) so malformed lines with repeated
+ * `.loaded` markers never backtrack super-linearly. */
+const extractLoadedFrame = (line: string): string | null => {
+  LOADED_FRAME_EXT_RE.lastIndex = 0;
+  for (let match = LOADED_FRAME_EXT_RE.exec(line); match; match = LOADED_FRAME_EXT_RE.exec(line)) {
+    const extStart = match.index;
+    const end = extStart + match[0].length;
+    let start = extStart;
+    while (start > 0 && !LOADED_TOKEN_STOP.has(line[start - 1]!)) {
+      start--;
+    }
+    const prefixLower = line.slice(start, extStart).toLowerCase();
+    const slashIdx = prefixLower.lastIndexOf(".loaded/");
+    const backslashIdx = prefixLower.lastIndexOf(".loaded\\");
+    const markerIdx = Math.max(slashIdx, backslashIdx);
+    if (markerIdx !== -1 && markerIdx + 8 < extStart - start) {
+      return line.slice(start + markerIdx, end);
+    }
+  }
+  return null;
+};
+
+/** Linear-time extractor for `<path>.luau:<line>` frames. */
+const extractLuauFrame = (line: string): string | null => {
+  LUAU_FRAME_EXT_RE.lastIndex = 0;
+  for (let match = LUAU_FRAME_EXT_RE.exec(line); match; match = LUAU_FRAME_EXT_RE.exec(line)) {
+    const extStart = match.index;
+    const end = extStart + match[0].length;
+    let start = extStart;
+    while (start > 0 && LUAU_PATH_CHAR_RE.test(line[start - 1]!)) {
+      start--;
+    }
+    if (start < extStart) {
+      return line.slice(start, end);
+    }
+  }
+  return null;
+};
+
 /** Extract the first meaningful application frame from a Rust or Luau stack trace
  * when no explicit `location` was supplied. */
 export const primaryLocationFromStack = (stack: string | null): string | null => {
@@ -284,8 +384,10 @@ export const primaryLocationFromStack = (stack: string | null): string | null =>
     if (rustAt) return rustAt[1]!;
     const zgxAt = line.match(/(crates\/zgx[^/\s]*\/src\/[^\s:]+\.rs:\d+)/);
     if (zgxAt) return zgxAt[1]!;
-    const luauAt = line.match(/([A-Za-z0-9_./-]+\.luau:\d+)/);
-    if (luauAt) return luauAt[1]!;
+    const loadedAt = extractLoadedFrame(line);
+    if (loadedAt) return loadedAt;
+    const luauAt = extractLuauFrame(line);
+    if (luauAt) return luauAt;
     const jsAt = line.match(/\bat\s+(?:[^(]+\()?(?:file:\/\/\/[^\s)]*\/)?([A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?):\d+)/);
     if (jsAt) return jsAt[1]!;
   }
@@ -627,80 +729,269 @@ export const handleErrorIngest = async (
   );
 };
 
+const CF_DO_BACKFILL_NAME = "cf_do_internal_warnings_v1";
+const CF_DO_BACKFILL_SCAN_LIMIT = 500;
+export const CF_DO_BACKFILL_DRAIN_MS = 3_600_000;
+const CF_DO_FP_PREFIX = "worker_error|edge|";
+const CF_DO_FP_SUFFIX = "|Error: internal error; reference = <ref>";
+
+const PURE_DO_EXACT_LOCATIONS = new Set<string>([
+  "GET /admin/users",
+  "GET /admin/organizations",
+  "GET /admin/badges",
+  "POST /admin/badges",
+  "POST /admin/badges/grant",
+  "POST /admin/badges/revoke",
+  "GET /username",
+  "GET /username/check",
+  "POST /stripe/webhook"
+]);
+
+const PURE_DO_EXACT_PATHS = new Set<string>([
+  "/plugin-keys",
+  "/plugin-keys/:key",
+  "/onboarding",
+  "/tail/:id",
+  "/stats/:id",
+  "/diff/:id",
+  "/snapshot/:id",
+  "/append/:id",
+  "/cloud/:orgId"
+]);
+
+const PURE_DO_PATH_PREFIXES: readonly string[] = [
+  "/chat2/:id/",
+  "/device/:id/",
+  "/device/cloud-:id/",
+  "/registry/:orgId/",
+  "/session/:id/",
+  "/workspace/:orgId/",
+  "/preview/:orgId/",
+  "/cloud/:orgId/",
+  "/runner/"
+];
+
+/** True iff an `error_issues` row is an elevated pre-deploy opaque Cloudflare
+ * internal error on a strictly DO-only Edge route (excluding Vault service
+ * bindings and mixed-binding routes). */
+export const isPureDurableObjectOpaqueIssue = (row: {
+  readonly kind: string;
+  readonly source: string;
+  readonly severity: string;
+  readonly fingerprint: string;
+}): boolean => {
+  if (row.kind !== "worker_error" || row.source !== "edge" || row.severity !== "error") return false;
+  const fp = row.fingerprint;
+  if (fp.length <= CF_DO_FP_PREFIX.length + CF_DO_FP_SUFFIX.length) return false;
+  if (!fp.startsWith(CF_DO_FP_PREFIX) || !fp.endsWith(CF_DO_FP_SUFFIX)) return false;
+  const loc = fp.slice(CF_DO_FP_PREFIX.length, fp.length - CF_DO_FP_SUFFIX.length);
+  const sp = loc.indexOf(" ");
+  if (sp <= 0) return false;
+  if (PURE_DO_EXACT_LOCATIONS.has(loc)) return true;
+  const path = loc.slice(sp + 1);
+  if (PURE_DO_EXACT_PATHS.has(path)) return true;
+  return PURE_DO_PATH_PREFIXES.some((prefix) => path.startsWith(prefix));
+};
+
+/** Idempotent D1 backfill shared with `0011_reclassify_cf_do_internal_warnings.sql`.
+ * Strictly scoped to pure Durable Object routes (excluding Vault service
+ * bindings and mixed-binding routes that also call R2, Cache API, WorkOS,
+ * Browser Rendering, or D1). */
+export const RECLASSIFY_CF_DO_INTERNAL_SQL = `CREATE TABLE IF NOT EXISTS error_backfills (
+  name TEXT PRIMARY KEY,
+  cursor_id TEXT NOT NULL DEFAULT '',
+  ready_after INTEGER,
+  done_at INTEGER
+);
+
+INSERT INTO error_backfills (name, cursor_id, ready_after, done_at)
+VALUES ('cf_do_internal_warnings_v1', '', NULL, NULL)
+ON CONFLICT(name) DO NOTHING;
+
+UPDATE error_issues
+SET severity = 'warning'
+WHERE id IN (
+  SELECT id FROM (
+    SELECT
+      id,
+      substr(fingerprint, 19, length(fingerprint) - 59) AS loc
+    FROM error_issues
+    WHERE kind = 'worker_error'
+      AND source = 'edge'
+      AND severity = 'error'
+      AND length(fingerprint) > 59
+      AND substr(fingerprint, 1, 18) = 'worker_error|edge|'
+      AND substr(fingerprint, -41) = '|Error: internal error; reference = <ref>'
+  )
+  WHERE instr(loc, ' ') > 0
+    AND (
+      loc IN (
+        'GET /admin/users',
+        'GET /admin/organizations',
+        'GET /admin/badges',
+        'POST /admin/badges',
+        'POST /admin/badges/grant',
+        'POST /admin/badges/revoke',
+        'GET /username',
+        'GET /username/check',
+        'POST /stripe/webhook'
+      )
+      OR substr(loc, instr(loc, ' ') + 1) IN (
+        '/plugin-keys',
+        '/plugin-keys/:key',
+        '/onboarding',
+        '/tail/:id',
+        '/stats/:id',
+        '/diff/:id',
+        '/snapshot/:id',
+        '/append/:id',
+        '/cloud/:orgId'
+      )
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/chat2/:id/*'
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/device/:id/*'
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/device/cloud-:id/*'
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/registry/:orgId/*'
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/session/:id/*'
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/workspace/:orgId/*'
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/preview/:orgId/*'
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/cloud/:orgId/*'
+      OR substr(loc, instr(loc, ' ') + 1) GLOB '/runner/*'
+    )
+);`;
+
+/** Bounded, cursored post-cutover backfill pass: examines at most
+ * `CF_DO_BACKFILL_SCAN_LIMIT` primary-key-ordered `error_issues` rows per run
+ * and stops permanently once `done_at` is recorded, so steady-state daily
+ * retention incurs zero scans on `error_issues`. */
+const runPostCutoverDoBackfill = async (db: D1Database, nowMs: number): Promise<void> => {
+  const state = await db
+    .prepare("SELECT cursor_id, ready_after, done_at FROM error_backfills WHERE name = ?")
+    .bind(CF_DO_BACKFILL_NAME)
+    .first<{ cursor_id: string; ready_after: number | null; done_at: number | null }>();
+  if (!state || state.done_at !== null) return;
+  if (state.ready_after === null) {
+    // Migration 0011 seeds `ready_after = NULL` before `wrangler deploy`. Start
+    // the drain grace period only once the new Worker has actually cut over and
+    // is running scheduled triggers, so a failed or delayed deploy never
+    // consumes the grace window or lets the scan finish before old Workers drain.
+    await db
+      .prepare("UPDATE error_backfills SET ready_after = ? WHERE name = ? AND ready_after IS NULL")
+      .bind(nowMs + CF_DO_BACKFILL_DRAIN_MS, CF_DO_BACKFILL_NAME)
+      .run();
+    return;
+  }
+  if (nowMs < state.ready_after) return;
+
+  const pageRes = await db
+    .prepare(
+      `SELECT id, fingerprint, kind, source, severity
+       FROM error_issues
+       WHERE id > ?
+       ORDER BY id ASC
+       LIMIT ?`
+    )
+    .bind(state.cursor_id, CF_DO_BACKFILL_SCAN_LIMIT)
+    .all<{ id: string; fingerprint: string; kind: string; source: string; severity: string }>();
+  const rows = pageRes.results ?? [];
+  const matchingIds = rows.filter(isPureDurableObjectOpaqueIssue).map((r) => r.id);
+  const nextCursor = rows.length > 0 ? rows[rows.length - 1]!.id : state.cursor_id;
+  const doneAt = rows.length < CF_DO_BACKFILL_SCAN_LIMIT ? nowMs : null;
+
+  for (let i = 0; i < matchingIds.length; i += 100) {
+    const chunk = matchingIds.slice(i, i + 100);
+    await db.batch(
+      chunk.map((id) =>
+        db.prepare("UPDATE error_issues SET severity = 'warning' WHERE id = ? AND severity = 'error'").bind(id)
+      )
+    );
+  }
+  await db
+    .prepare("UPDATE error_backfills SET cursor_id = ?, done_at = ? WHERE name = ?")
+    .bind(nextCursor, doneAt, CF_DO_BACKFILL_NAME)
+    .run();
+};
+
 export const runErrorRetentionCron = async (
   env: Pick<Env, "ERRORS_DB" | "ERROR_RETENTION_DAYS">,
   nowMs: number,
   force = false
 ): Promise<{ deleted: number; deletedUsers: number; deletedIssues: number }> => {
   if (!env.ERRORS_DB) return { deleted: 0, deletedUsers: 0, deletedIssues: 0 };
-  if (!force && new Date(nowMs).getUTCHours() !== 0) {
-    return { deleted: 0, deletedUsers: 0, deletedIssues: 0 };
-  }
-  const days = Math.max(1, Number(env.ERROR_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS) || DEFAULT_RETENTION_DAYS);
-  const cutoff = nowMs - days * 86_400_000;
-  try {
-    const eventsRes = await env.ERRORS_DB.prepare(
-      `DELETE FROM error_events WHERE id IN (
-         SELECT id FROM error_events WHERE created_at < ? ORDER BY created_at ASC LIMIT 5000
-       ) RETURNING id, issue_id`
-    )
-      .bind(cutoff)
-      .all<{ id: string; issue_id: string }>();
-    const deletedEvents = eventsRes.results ?? [];
+  let result = { deleted: 0, deletedUsers: 0, deletedIssues: 0 };
+  if (force || new Date(nowMs).getUTCHours() === 0) {
+    const days = Math.max(1, Number(env.ERROR_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS) || DEFAULT_RETENTION_DAYS);
+    const cutoff = nowMs - days * 86_400_000;
+    try {
+      const eventsRes = await env.ERRORS_DB.prepare(
+        `DELETE FROM error_events WHERE id IN (
+           SELECT id FROM error_events WHERE created_at < ? ORDER BY created_at ASC LIMIT 5000
+         ) RETURNING id, issue_id`
+      )
+        .bind(cutoff)
+        .all<{ id: string; issue_id: string }>();
+      const deletedEvents = eventsRes.results ?? [];
 
-    const usersRes = await env.ERRORS_DB.prepare(
-      `DELETE FROM error_issue_users WHERE rowid IN (
-         SELECT rowid FROM error_issue_users WHERE last_seen < ? ORDER BY last_seen ASC LIMIT 5000
-       ) RETURNING issue_id`
-    )
-      .bind(cutoff)
-      .all<{ issue_id: string }>();
-    const deletedUsers = usersRes.results ?? [];
+      const usersRes = await env.ERRORS_DB.prepare(
+        `DELETE FROM error_issue_users WHERE rowid IN (
+           SELECT rowid FROM error_issue_users WHERE last_seen < ? ORDER BY last_seen ASC LIMIT 5000
+         ) RETURNING issue_id`
+      )
+        .bind(cutoff)
+        .all<{ issue_id: string }>();
+      const deletedUsers = usersRes.results ?? [];
 
-    const issuesRes = await env.ERRORS_DB.prepare(
-      `DELETE FROM error_issues WHERE id IN (
-         SELECT i.id FROM error_issues i
-         WHERE i.last_seen < ?
-           AND NOT EXISTS (SELECT 1 FROM error_events e WHERE e.issue_id = i.id)
-           AND NOT EXISTS (SELECT 1 FROM error_issue_users u WHERE u.issue_id = i.id)
-         ORDER BY i.last_seen ASC
-         LIMIT 5000
-       ) RETURNING id`
-    )
-      .bind(cutoff)
-      .all<{ id: string }>();
-    const deletedIssues = issuesRes.results ?? [];
-    const deletedIssueSet = new Set(deletedIssues.map((r) => r.id));
+      const issuesRes = await env.ERRORS_DB.prepare(
+        `DELETE FROM error_issues WHERE id IN (
+           SELECT i.id FROM error_issues i
+           WHERE i.last_seen < ?
+             AND NOT EXISTS (SELECT 1 FROM error_events e WHERE e.issue_id = i.id)
+             AND NOT EXISTS (SELECT 1 FROM error_issue_users u WHERE u.issue_id = i.id)
+           ORDER BY i.last_seen ASC
+           LIMIT 5000
+         ) RETURNING id`
+      )
+        .bind(cutoff)
+        .all<{ id: string }>();
+      const deletedIssues = issuesRes.results ?? [];
+      const deletedIssueSet = new Set(deletedIssues.map((r) => r.id));
 
-    const survivingIssueIds = [
-      ...new Set([...deletedEvents.map((r) => r.issue_id), ...deletedUsers.map((r) => r.issue_id)])
-    ].filter((id) => !deletedIssueSet.has(id));
+      const survivingIssueIds = [
+        ...new Set([...deletedEvents.map((r) => r.issue_id), ...deletedUsers.map((r) => r.issue_id)])
+      ].filter((id) => !deletedIssueSet.has(id));
 
-    for (let i = 0; i < survivingIssueIds.length; i += 100) {
-      const chunk = survivingIssueIds.slice(i, i + 100);
-      await env.ERRORS_DB.batch(
-        chunk.map((issueId) =>
-          env.ERRORS_DB!
-            .prepare(
-              `UPDATE error_issues
-               SET affected_users = (SELECT COUNT(*) FROM error_issue_users WHERE issue_id = ?),
-                   event_count = (SELECT COUNT(*) FROM error_events WHERE issue_id = ?)
-               WHERE id = ?`
-            )
-            .bind(issueId, issueId, issueId)
-        )
-      );
+      for (let i = 0; i < survivingIssueIds.length; i += 100) {
+        const chunk = survivingIssueIds.slice(i, i + 100);
+        await env.ERRORS_DB.batch(
+          chunk.map((issueId) =>
+            env.ERRORS_DB!
+              .prepare(
+                `UPDATE error_issues
+                 SET affected_users = (SELECT COUNT(*) FROM error_issue_users WHERE issue_id = ?),
+                     event_count = (SELECT COUNT(*) FROM error_events WHERE issue_id = ?)
+                 WHERE id = ?`
+              )
+              .bind(issueId, issueId, issueId)
+          )
+        );
+      }
+
+      result = {
+        deleted: deletedEvents.length,
+        deletedUsers: deletedUsers.length,
+        deletedIssues: deletedIssues.length
+      };
+    } catch (e) {
+      console.error("telemetry/errors: retention prune failed", String(e));
     }
-
-    return {
-      deleted: deletedEvents.length,
-      deletedUsers: deletedUsers.length,
-      deletedIssues: deletedIssues.length
-    };
-  } catch (e) {
-    console.error("telemetry/errors: retention prune failed", String(e));
-    return { deleted: 0, deletedUsers: 0, deletedIssues: 0 };
   }
+  try {
+    await runPostCutoverDoBackfill(env.ERRORS_DB, nowMs);
+  } catch (e) {
+    if (!String(e).includes("no such table: error_backfills")) {
+      console.error("telemetry/errors: DO warning reclassification failed", String(e));
+    }
+  }
+  return result;
 };
 
 export const purgeUserErrors = async (
@@ -758,18 +1049,25 @@ export interface WorkerErrorContext {
   readonly path?: string;
   readonly host?: string;
   readonly severity?: ErrorSeverity;
+  readonly retryable?: boolean;
+  readonly overloaded?: boolean;
 }
 
 /** Production fetch error boundary shared by `index.ts` and the workerd
  * routing fixture:
- * - Only `TransientDurableObjectError` (thrown strictly at a DO call boundary)
- *   gets `503 unavailable`. Retry advice (`retryable: true`, `Retry-After: 1`)
- *   is emitted ONLY when `err.safeToRetry` is true (never for unknown-outcome
- *   writes). Exhausted safe-read retries and failed writes still record a
- *   grouped `warning` so prolonged outages remain visible.
- * - All other errors (R2, auth, billing, admin, D1, non-transient DO logic
- *   errors, generic `{ retryable: true }` throws) return `500 internal_error`
- *   and are captured as `severity: "error"`. */
+ * - `OverloadedDurableObjectError` (thrown strictly at a DO call boundary)
+ *   gets `503 overloaded` with `Retry-After: 5` and a grouped `warning`.
+ * - `TransientDurableObjectError` and `CloudflareInternalDurableObjectError`
+ *   (thrown strictly at a DO call boundary) get `503 unavailable`. Retry
+ *   advice (`retryable: true`, `Retry-After: 1`) is emitted ONLY when
+ *   `err.safeToRetry` is true on a non-WebSocket `GET`/`HEAD` request (never
+ *   for unknown-outcome writes, WebSocket upgrades, or `retryable: false`).
+ *   Exhausted safe-read retries, opaque Cloudflare DO internal errors, and
+ *   failed writes still record a grouped `warning` so prolonged outages remain
+ *   visible.
+ * - All other errors (R2, auth, billing, admin, D1, genuine DO logic errors,
+ *   generic `{ retryable: true }` throws) return `500 internal_error` and are
+ *   captured as `severity: "error"`. */
 export const withEdgeFetchErrorHandling = async (
   request: Request,
   env: Pick<Env, "ERRORS_DB">,
@@ -788,12 +1086,41 @@ export const withEdgeFetchErrorHandling = async (
           method: request.method,
           path: url.pathname,
           host: url.hostname,
-          severity: "warning"
+          severity: "warning",
+          overloaded: true,
+          retryable: false
         })
       );
       return new Response(JSON.stringify({ error: "overloaded" }), {
         status: 503,
         headers: { "content-type": "application/json", "retry-after": "5" }
+      });
+    }
+    if (err instanceof CloudflareInternalDurableObjectError) {
+      console.warn("edge: Cloudflare internal Durable Object error", request.method, url.pathname, String(err));
+      const isWebSocketUpgrade = request.headers.get("upgrade")?.toLowerCase() === "websocket";
+      const clientSafeToRetry =
+        err.safeToRetry && (request.method === "GET" || request.method === "HEAD") && !isWebSocketUpgrade;
+      ctx.waitUntil(
+        captureWorkerError(env, err, {
+          handler: "fetch",
+          method: request.method,
+          path: url.pathname,
+          host: url.hostname,
+          severity: "warning",
+          overloaded: false,
+          retryable: clientSafeToRetry
+        })
+      );
+      if (clientSafeToRetry) {
+        return new Response(JSON.stringify({ error: "unavailable", retryable: true }), {
+          status: 503,
+          headers: { "content-type": "application/json", "retry-after": "1" }
+        });
+      }
+      return new Response(JSON.stringify({ error: "unavailable" }), {
+        status: 503,
+        headers: { "content-type": "application/json" }
       });
     }
     if (err instanceof TransientDurableObjectError) {
@@ -812,7 +1139,9 @@ export const withEdgeFetchErrorHandling = async (
             method: request.method,
             path: url.pathname,
             host: url.hostname,
-            severity: "warning"
+            severity: "warning",
+            overloaded: false,
+            retryable: clientSafeToRetry
           })
         );
       }
@@ -854,13 +1183,47 @@ export const captureWorkerError = async (
   if (!env.ERRORS_DB) return;
   try {
     const root =
-      err instanceof TransientDurableObjectError || err instanceof OverloadedDurableObjectError
+      err instanceof TransientDurableObjectError ||
+      err instanceof OverloadedDurableObjectError ||
+      err instanceof CloudflareInternalDurableObjectError
         ? err.cause
         : err;
-    const name = root instanceof Error && root.name ? root.name : "Error";
+    // Preserve DO provenance in the recorded message/fingerprint for classified
+    // opaque Cloudflare DO errors so mixed-binding routes (e.g. R2 + DO) keep
+    // separate issues for DO warnings vs unclassified non-DO errors.
+    const name =
+      err instanceof CloudflareInternalDurableObjectError
+        ? err.name
+        : root instanceof Error && root.name
+          ? root.name
+          : "Error";
     const rawMsg = root instanceof Error ? root.message : String(root);
     const message = rawMsg ? `${name}: ${rawMsg}` : name;
     const stack = root instanceof Error ? (root.stack ?? null) : null;
+    const rawRetryable =
+      root && typeof root === "object" && typeof (root as { retryable?: unknown }).retryable === "boolean"
+        ? (root as { retryable: boolean }).retryable
+        : undefined;
+    const rawOverloaded =
+      root && typeof root === "object" && typeof (root as { overloaded?: unknown }).overloaded === "boolean"
+        ? (root as { overloaded: boolean }).overloaded
+        : undefined;
+    const effectiveOverloaded =
+      context.overloaded !== undefined
+        ? context.overloaded
+        : err instanceof OverloadedDurableObjectError
+          ? true
+          : err instanceof CloudflareInternalDurableObjectError || err instanceof TransientDurableObjectError
+            ? false
+            : undefined;
+    const effectiveRetryable =
+      context.retryable !== undefined
+        ? context.retryable
+        : err instanceof OverloadedDurableObjectError
+          ? false
+          : err instanceof CloudflareInternalDurableObjectError || err instanceof TransientDurableObjectError
+            ? err.safeToRetry
+            : undefined;
     const cleanPath = context.path ? context.path.split("?", 1)[0] : undefined;
     const location = cleanPath
       ? `${context.method ? `${context.method.toUpperCase()} ` : ""}${cleanPath}`
@@ -878,7 +1241,11 @@ export const captureWorkerError = async (
           handler: context.handler,
           ...(context.method ? { method: context.method } : {}),
           ...(cleanPath ? { path: cleanPath } : {}),
-          ...(context.host ? { host: context.host } : {})
+          ...(context.host ? { host: context.host } : {}),
+          ...(effectiveRetryable !== undefined ? { retryable: effectiveRetryable } : {}),
+          ...(effectiveOverloaded !== undefined ? { overloaded: effectiveOverloaded } : {}),
+          ...(rawRetryable !== undefined ? { rawRetryable } : {}),
+          ...(rawOverloaded !== undefined ? { rawOverloaded } : {})
         }
       },
       { userId: null, userEmail: null, orgId: null, runnerDeviceId: null },

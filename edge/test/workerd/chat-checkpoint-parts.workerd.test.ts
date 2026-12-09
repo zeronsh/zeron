@@ -88,6 +88,7 @@ it("keeps a checkpoint sent in parts whole: out of order, cut short or too large
   expect((await post("/checkpoint-part?offset=0", new Uint8Array(MAX_CHECKPOINT_PART_BYTES + 1))).status).toBe(413);
 });
 
+// (Moves a few large checkpoints through R2: over 30 s on a busy CI runner.)
 it("backs a large checkpoint up as an object of its own, streamed", async () => {
   const stub = env.CHAT_ROOMS.get(env.CHAT_ROOMS.idFromName("parts-backup"));
   await runInDurableObject(stub, (_instance, state) => {
@@ -145,7 +146,7 @@ it("backs a large checkpoint up as an object of its own, streamed", async () => 
   expect(await env.BLOBS.get(obj1Key)).toBeNull();
   const object2 = await env.BLOBS.get(obj2Key);
   expect(new Uint8Array(await object2!.arrayBuffer())).toEqual(rev2Bytes);
-});
+}, 120_000);
 
 it("isolates interleaved multipart uploads by upload id and drops stale staged blobs", async () => {
   const stub = env.CHAT_ROOMS.get(env.CHAT_ROOMS.idFromName("parts-isolated"));

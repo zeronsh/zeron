@@ -1,6 +1,9 @@
 import type { Verified } from "./auth";
 import { AUTH_USER_HEADER, CALLER_DEVICE_HEADER, ROOM_KIND_HEADER, RUNNER_ACCOUNT_HEADER, RUNNER_DEVICE_HEADER, RUNNER_EPOCH_HEADER } from "./env";
 import {
+  CloudflareInternalDurableObjectError,
+  isCloudflareInternalDurableObjectError,
+  isExplicitlyNonRetryableDurableObjectError,
   isOverloadedDurableObjectError,
   isTransientDurableObjectError,
   OverloadedDurableObjectError,
@@ -8,36 +11,58 @@ import {
 } from "./errors";
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const CLOUDFLARE_INTERNAL_RETRY_DELAY_MS = 50;
 
 const isSafeIdempotentRead = (request: Request): boolean =>
   (request.method === "GET" || request.method === "HEAD") &&
   request.headers.get("upgrade")?.toLowerCase() !== "websocket";
 
-/** Call a Durable Object RPC method with DO-boundary transient error handling:
+const waitRetryDelay = (ms: number): Promise<void> =>
+  ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
+
+const classifyDurableObjectError = (
+  err: unknown,
+  opts: { readonly safeToRetry: boolean; readonly afterRetry: boolean }
+): unknown => {
+  if (isOverloadedDurableObjectError(err)) {
+    return new OverloadedDurableObjectError(err);
+  }
+  const allowRetryAdvice = opts.safeToRetry && !isExplicitlyNonRetryableDurableObjectError(err);
+  if (isTransientDurableObjectError(err)) {
+    return new TransientDurableObjectError(err, {
+      safeToRetry: allowRetryAdvice,
+      afterRetry: opts.afterRetry
+    });
+  }
+  if (isCloudflareInternalDurableObjectError(err)) {
+    return new CloudflareInternalDurableObjectError(err, {
+      safeToRetry: allowRetryAdvice,
+      afterRetry: opts.afterRetry
+    });
+  }
+  return err;
+};
+
+/** Call a Durable Object RPC method with DO-boundary error handling:
+ * - Overloaded DO errors (`err.overloaded === true`, per-DO or account-level
+ *   overload messages) are NEVER retried and throw `OverloadedDurableObjectError`.
  * - Safe idempotent reads (`safeToRetry: true`) retry once with a fresh stub
- *   on a known transient Cloudflare DO disconnect/reset; if the retry also
- *   fails transiently, throws `TransientDurableObjectError({ safeToRetry: true, afterRetry: true })`.
- * - Non-idempotent writes (`safeToRetry: false`) run once; on a transient DO
- *   disconnect/reset, throws `TransientDurableObjectError({ safeToRetry: false, afterRetry: false })`
- *   so the outer Worker boundary returns 503 without `retryable: true` / `Retry-After`
- *   and records a grouped `warning`.
- * - Non-transient errors (including Cloudflare overload errors) are rethrown untouched. */
+ *   on known transient Cloudflare DO disconnects/resets (immediately) or
+ *   opaque Cloudflare internal DO errors (`internal error; reference = ...`,
+ *   after a short bounded backoff), unless explicitly flagged `retryable: false`.
+ * - Non-idempotent writes (`safeToRetry: false`) run once and never advertise
+ *   client-side replay.
+ * - Genuine non-DO / application errors are rethrown untouched. */
 export const callDurableObjectRpc = async <Stub, R>(
   getStub: () => Stub,
   call: (stub: Stub) => R,
-  options: { readonly safeToRetry: boolean }
+  options: { readonly safeToRetry: boolean; readonly internalRetryDelayMs?: number }
 ): Promise<Awaited<R>> => {
   if (!options.safeToRetry) {
     try {
       return await call(getStub());
     } catch (err) {
-      if (isOverloadedDurableObjectError(err)) {
-        throw new OverloadedDurableObjectError(err);
-      }
-      if (isTransientDurableObjectError(err)) {
-        throw new TransientDurableObjectError(err, { safeToRetry: false, afterRetry: false });
-      }
-      throw err;
+      throw classifyDurableObjectError(err, { safeToRetry: false, afterRetry: false });
     }
   }
   try {
@@ -46,51 +71,46 @@ export const callDurableObjectRpc = async <Stub, R>(
     if (isOverloadedDurableObjectError(err)) {
       throw new OverloadedDurableObjectError(err);
     }
-    if (!isTransientDurableObjectError(err)) throw err;
+    const isTransient = isTransientDurableObjectError(err);
+    const isCfInternal = !isTransient && isCloudflareInternalDurableObjectError(err);
+    if (!isTransient && !isCfInternal) throw err;
+    if (isExplicitlyNonRetryableDurableObjectError(err)) {
+      throw classifyDurableObjectError(err, { safeToRetry: false, afterRetry: false });
+    }
+    if (isCfInternal) {
+      await waitRetryDelay(options.internalRetryDelayMs ?? CLOUDFLARE_INTERNAL_RETRY_DELAY_MS);
+    }
     try {
       return await call(getStub());
     } catch (retryErr) {
-      if (isOverloadedDurableObjectError(retryErr)) {
-        throw new OverloadedDurableObjectError(retryErr);
-      }
-      if (isTransientDurableObjectError(retryErr)) {
-        throw new TransientDurableObjectError(retryErr, { safeToRetry: true, afterRetry: true });
-      }
-      throw retryErr;
+      throw classifyDurableObjectError(retryErr, { safeToRetry: true, afterRetry: true });
     }
   }
 };
 
-/** Fetch a Durable Object stub with DO-boundary transient error classification:
+/** Fetch a Durable Object stub with DO-boundary error classification:
+ * - Overloaded DO errors are NEVER retried and throw `OverloadedDurableObjectError`.
  * - Safe idempotent non-WebSocket reads (`GET`/`HEAD`) retry once with a fresh
- *   stub on a known transient Cloudflare DO disconnect/reset; if the retry also
- *   fails transiently, throws `TransientDurableObjectError({ safeToRetry: true, afterRetry: true })`.
- * - Non-idempotent writes (`POST`/`PUT`/`DELETE`) and WebSocket upgrades run
- *   once; on a transient DO disconnect/reset, throws
- *   `TransientDurableObjectError({ safeToRetry: false, afterRetry: false })`
- *   so neither the Worker nor the client replays a potentially state-changing
- *   write or WebSocket handshake.
- * - Non-transient errors are rethrown untouched. */
+ *   stub on known transient Cloudflare DO disconnects/resets or opaque
+ *   Cloudflare internal DO errors (with short bounded backoff), unless flagged
+ *   `retryable: false`.
+ * - Non-idempotent writes (`POST`/`PUT`/`DELETE`), WebSocket upgrades, and
+ *   explicitly non-retryable reads run once and never advertise replay.
+ * - Genuine non-DO / application errors are rethrown untouched. */
 export const fetchDurableObject = async (
   ns: DurableObjectNamespace,
   name: string,
   request: Request,
   makeRequest: () => Request,
-  options?: { readonly safeToRetry?: boolean }
+  options?: { readonly safeToRetry?: boolean; readonly internalRetryDelayMs?: number }
 ): Promise<Response> => {
   const stub = ns.get(ns.idFromName(name));
-  const safeToRetry = options?.safeToRetry ?? isSafeIdempotentRead(request);
+  const safeToRetry = isSafeIdempotentRead(request) && options?.safeToRetry !== false;
   if (!safeToRetry) {
     try {
       return await stub.fetch(makeRequest());
     } catch (err) {
-      if (isOverloadedDurableObjectError(err)) {
-        throw new OverloadedDurableObjectError(err);
-      }
-      if (isTransientDurableObjectError(err)) {
-        throw new TransientDurableObjectError(err, { safeToRetry: false, afterRetry: false });
-      }
-      throw err;
+      throw classifyDurableObjectError(err, { safeToRetry: false, afterRetry: false });
     }
   }
   try {
@@ -99,17 +119,19 @@ export const fetchDurableObject = async (
     if (isOverloadedDurableObjectError(err)) {
       throw new OverloadedDurableObjectError(err);
     }
-    if (!isTransientDurableObjectError(err)) throw err;
+    const isTransient = isTransientDurableObjectError(err);
+    const isCfInternal = !isTransient && isCloudflareInternalDurableObjectError(err);
+    if (!isTransient && !isCfInternal) throw err;
+    if (isExplicitlyNonRetryableDurableObjectError(err)) {
+      throw classifyDurableObjectError(err, { safeToRetry: false, afterRetry: false });
+    }
+    if (isCfInternal) {
+      await waitRetryDelay(options?.internalRetryDelayMs ?? CLOUDFLARE_INTERNAL_RETRY_DELAY_MS);
+    }
     try {
       return await ns.get(ns.idFromName(name)).fetch(makeRequest());
     } catch (retryErr) {
-      if (isOverloadedDurableObjectError(retryErr)) {
-        throw new OverloadedDurableObjectError(retryErr);
-      }
-      if (isTransientDurableObjectError(retryErr)) {
-        throw new TransientDurableObjectError(retryErr, { safeToRetry: true, afterRetry: true });
-      }
-      throw retryErr;
+      throw classifyDurableObjectError(retryErr, { safeToRetry: true, afterRetry: true });
     }
   }
 };

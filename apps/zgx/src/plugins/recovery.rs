@@ -18,10 +18,26 @@ use std::path::{Path, PathBuf};
 use zgx_script::Plugin;
 
 /// Normalize a path string for exact entry-path comparison across macOS
-/// `/private` aliases and Windows/Unix path separators.
+/// `/private` aliases and Windows verbatim (`\\?\`) / separator differences.
 fn normalized_entry_key(path: &str) -> String {
     let slashes = path.replace('\\', "/");
-    slashes.strip_prefix("/private").unwrap_or(&slashes).to_owned()
+    let unprefixed = if let Some(unc) = slashes.strip_prefix("//?/UNC/") {
+        format!("//{unc}")
+    } else if let Some(rest) = slashes.strip_prefix("//?/") {
+        rest.to_owned()
+    } else {
+        slashes
+    };
+    let unpriv = unprefixed.strip_prefix("/private").unwrap_or(&unprefixed);
+    if cfg!(windows) {
+        unpriv.to_ascii_lowercase()
+    } else {
+        unpriv.to_owned()
+    }
+}
+
+pub fn same_entry_path(a: &Path, b: &Path) -> bool {
+    normalized_entry_key(&a.to_string_lossy()) == normalized_entry_key(&b.to_string_lossy())
 }
 
 /// Match a direct file-open error line emitted by zgx-script's loader
@@ -100,8 +116,13 @@ fn within(file: &std::path::Path, dir: &std::path::Path) -> bool {
     if dir.as_os_str().is_empty() {
         return false;
     }
-    let bare = |p: &std::path::Path| p.strip_prefix("/private").map(|rest| std::path::Path::new("/").join(rest)).unwrap_or_else(|_| p.to_path_buf());
-    bare(file).starts_with(bare(dir))
+    let f = normalized_entry_key(&file.to_string_lossy());
+    let d = normalized_entry_key(&dir.to_string_lossy());
+    let d = d.trim_end_matches('/');
+    !d.is_empty()
+        && f.strip_prefix(d).is_some_and(|rest| {
+            (rest.is_empty() || rest.starts_with('/')) && !rest.split('/').any(|s| s == "..")
+        })
 }
 
 #[derive(Default)]
@@ -322,5 +343,19 @@ mod tests {
         );
         assert!(missing_entry_failures(app_msg, &plugins).is_empty());
         assert_eq!(blame(app_msg, &plugins), None);
+
+        // Windows verbatim `\\?\` prefix emitted by canonicalize() still matches.
+        let verbatim = r"\\?\C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau: The system cannot find the file specified. (os error 2)";
+        assert_eq!(
+            missing_entry_failures(verbatim, &plugins),
+            vec![(
+                "git".to_string(),
+                PathBuf::from(r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau"),
+            )]
+        );
+        assert!(same_entry_path(
+            Path::new(r"\\?\C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau"),
+            Path::new(r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau"),
+        ));
     }
 }
