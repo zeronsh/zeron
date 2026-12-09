@@ -28,6 +28,8 @@ The desktop app (`apps/zgx`) draws Mermaid with [Merman](https://github.com/Lati
 - **Safety.** Sources come from agents and are untrusted: `<image>` hrefs are never resolved, Merman escapes `style` values (the old engine wrote them out unescaped), rendering runs under a 4 s deadline and Merman's interactive resource policy, and the SVG layer budget refuses pathological output.
 - **Licences.** Merman is MIT OR Apache-2.0, except `merman-elk-layered` (the ELK port), which is EPL-2.0; see `THIRD_PARTY_NOTICES.md`.
 
+The lightbox shows a diagram on a panel of its own fill, rounded as Zeron's dialogs, where it zooms and pans; it can be saved as PNG or SVG. Save writes only where the user picked in the save dialog (`ui.write_file`), and only what the host drew: `mermaid.export` takes the same request as `mermaid.render` (source and theme), not a path or a document, and draws it again if its files were pruned.
+
 ## Limits and lifecycle
 
 Preview parsing is debounced by 120ms and limited to the first 2 MiB of Markdown, with a visible truncation notice. Text rows are virtualized and their derived render caches retain only the previous viewport. A document admits at most 32 distinct images and 32 distinct Mermaid sources, with a combined 64 MiB media retention budget including estimated decoded texture memory. Excess media displays a limit message; its Markdown/source remains available. Image reads have a 30-second deadline and at most three concurrent jobs. Mermaid layouts are serialized.

@@ -47,20 +47,46 @@ impl Drop for MeasureDeadline {
 pub fn install(host: &ScriptHost) {
     host.async_action("mermaid.render", |arg| async move {
         let request = Request::from_value(&arg)?;
+        let plate_color = request.plate().hex();
         let dir = diagrams_dir();
         let drawn = off_thread(move || draw_cached(&request, &dir)).await.ok_or("Diagram could not be rendered")??;
         Ok(Value::record([
             ("svg", Value::from(drawn.svg.as_str())),
             ("plate_svg", Value::from(drawn.plate_svg.as_str())),
             ("plate", Value::from(drawn.plate.to_string_lossy().as_ref())),
+            ("plate_color", Value::from(plate_color.as_str())),
             ("w", Value::from(drawn.w as f64)),
             ("h", Value::from(drawn.h as f64)),
         ]))
+    });
+    host.async_action("mermaid.export", |arg| async move {
+        let request = Request::from_value(&arg)?;
+        let format = arg.field("format").map(crate::auth::text).unwrap_or_default();
+        let svg = match format.as_str() {
+            "svg" => true,
+            "png" => false,
+            _ => return Err("A diagram is saved as PNG or SVG".into()),
+        };
+        let dir = diagrams_dir();
+        let bytes = off_thread(move || export(&request, svg, &dir)).await.ok_or("Diagram could not be saved")??;
+        use base64::Engine as _;
+        Ok(Value::from(base64::engine::general_purpose::STANDARD.encode(bytes).as_str()))
     });
 }
 
 fn diagrams_dir() -> PathBuf {
     crate::engine::data_dir().map(|d| d.join("mermaid")).unwrap_or_else(cache_dir)
+}
+
+fn export(request: &Request, svg: bool, dir: &Path) -> Result<Vec<u8>, String> {
+    let drawn = draw_cached(request, dir)?;
+    if svg {
+        return Ok(drawn.plate_svg.into_bytes());
+    }
+    match std::fs::read(&drawn.plate) {
+        Ok(bytes) => Ok(bytes),
+        Err(_) => std::fs::read(draw_cached(request, dir)?.plate).map_err(|_| "The diagram's picture is gone".into()),
+    }
 }
 
 fn cache_dir() -> PathBuf {
@@ -1385,6 +1411,19 @@ mod tests {
         assert_eq!(label_size("<g class=\"label\" transform=\"translate(-18.5,-10.5)\">"), Some((37., 21.)));
         assert_eq!(label_size("<g class=\"label\" transform=\"translate(0,0)\">"), None);
         assert!(draw(&svg, &palette).is_ok());
+    }
+
+    #[test]
+    fn export_gives_only_what_the_host_drew() {
+        let dir = scratch("export");
+        let request = request(FLOWCHART, true);
+        draw_cached(&request, &dir).unwrap();
+        let svg = String::from_utf8(export(&request, true, &dir).unwrap()).unwrap();
+        assert!(svg.starts_with("<svg"));
+        assert!(export(&request, false, &dir).unwrap().starts_with(b"\x89PNG"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(export(&request, false, &dir).unwrap().starts_with(b"\x89PNG"), "a diagram pruned from the disk is drawn again");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
