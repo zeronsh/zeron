@@ -49,6 +49,8 @@ use crate::engine::{
 const TEMPLATES_LOOK: Duration = Duration::from_secs(2);
 const MISSING_ENTRY_RESCAN_TIMEOUT: Duration = Duration::from_secs(10);
 const MISSING_SNAPSHOT_PROBLEM: &str = "Its snapshot files are missing on disk; it wasn't loaded.";
+const OFFLINE_MISSING_SNAPSHOT_PROBLEM: &str =
+    "Its snapshot files are missing on disk; it will reload when the engine reconnects.";
 const LAUNCH_SETTLES: Duration = Duration::from_secs(20);
 const INBOX: usize = 256;
 const REQUESTS: usize = 32;
@@ -427,8 +429,9 @@ struct MissingEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MissingEntryState {
-    /// Failed while an earlier `ListPlugins` rescan was already in flight;
-    /// withheld until a rescan started *after* this failure completes.
+    /// Failed while an earlier `ListPlugins` rescan was already in flight (or
+    /// during preload / offline TOCTOU); withheld until a rescan started *after*
+    /// this failure completes or the engine reconnects.
     Pending { conn_gen: u64, hash: String, entry: PathBuf },
     /// A `ListPlugins` rescan started after this entry was seen missing is in flight.
     Rescanning { conn_gen: u64, hash: String, entry: PathBuf },
@@ -436,6 +439,9 @@ enum MissingEntryState {
     /// already completed; allow one reload if the file is now on disk, and
     /// never spin on further rescans for the same `(conn_gen, hash, entry)`.
     Exhausted { conn_gen: u64, hash: String, entry: PathBuf },
+    /// Withdrawn by preflight while no live `Rpc` was available; not withheld so
+    /// an explicit reload can load it if the files return before reconnect.
+    OfflineWithdrawn { conn_gen: u64, hash: String, entry: PathBuf },
 }
 
 impl MissingEntryState {
@@ -443,7 +449,8 @@ impl MissingEntryState {
         match self {
             Self::Pending { conn_gen: g, hash: h, entry: e }
             | Self::Rescanning { conn_gen: g, hash: h, entry: e }
-            | Self::Exhausted { conn_gen: g, hash: h, entry: e } => {
+            | Self::Exhausted { conn_gen: g, hash: h, entry: e }
+            | Self::OfflineWithdrawn { conn_gen: g, hash: h, entry: e } => {
                 *g == conn_gen && h == hash && recovery::same_entry_path(e, entry)
             }
         }
@@ -457,6 +464,10 @@ struct MissingEntryRecovery {
 }
 
 impl MissingEntryRecovery {
+    fn has_unloaded(&self, loaded: &[Plugin]) -> bool {
+        self.by_id.keys().any(|id| !loaded.iter().any(|p| p.name == *id))
+    }
+
     fn clear(&mut self) {
         self.by_id.clear();
         self.rescan_inflight_gen = None;
@@ -464,6 +475,13 @@ impl MissingEntryRecovery {
 
     fn forget(&mut self, id: &str) {
         self.by_id.remove(id);
+    }
+
+    fn clear_offline_loaded(&mut self, loaded: &[Plugin]) {
+        self.by_id.retain(|id, state| {
+            !(matches!(state, MissingEntryState::OfflineWithdrawn { .. })
+                && loaded.iter().any(|p| p.name == *id))
+        });
     }
 
     fn retain_active(&mut self, items: &[Item]) {
@@ -474,7 +492,8 @@ impl MissingEntryRecovery {
                     && i.plugin().is_some_and(|p| match state {
                         MissingEntryState::Pending { hash, entry, .. }
                         | MissingEntryState::Rescanning { hash, entry, .. }
-                        | MissingEntryState::Exhausted { hash, entry, .. } => {
+                        | MissingEntryState::Exhausted { hash, entry, .. }
+                        | MissingEntryState::OfflineWithdrawn { hash, entry, .. } => {
                             i.hash() == hash && recovery::same_entry_path(&p.entry, entry)
                         }
                     })
@@ -495,6 +514,50 @@ impl MissingEntryRecovery {
             self.by_id.get(id),
             Some(state @ MissingEntryState::Exhausted { .. }) if state.matches(conn_gen, hash, entry)
         )
+    }
+
+    fn record_offline_missing(&mut self, missing: &[MissingEntry], conn_gen: u64) {
+        if conn_gen == 0 {
+            return;
+        }
+        for m in missing {
+            let keep_existing = matches!(
+                self.by_id.get(&m.id),
+                Some(state @ (MissingEntryState::Pending { .. } | MissingEntryState::Rescanning { .. } | MissingEntryState::Exhausted { .. }))
+                    if state.matches(conn_gen, &m.hash, &m.entry)
+            );
+            if !keep_existing {
+                self.by_id.insert(
+                    m.id.clone(),
+                    MissingEntryState::OfflineWithdrawn {
+                        conn_gen,
+                        hash: m.hash.clone(),
+                        entry: m.entry.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn problem_for(&self, id: &str, conn_gen: u64, hash: &str, entry: &Path) -> Option<&'static str> {
+        match self.by_id.get(id)? {
+            state @ MissingEntryState::Exhausted { .. } if state.matches(conn_gen, hash, entry) => {
+                Some(MISSING_SNAPSHOT_PROBLEM)
+            }
+            state @ MissingEntryState::OfflineWithdrawn { .. }
+                if conn_gen > 0 && state.matches(conn_gen, hash, entry) =>
+            {
+                Some(OFFLINE_MISSING_SNAPSHOT_PROBLEM)
+            }
+            state @ MissingEntryState::Pending { .. }
+                if conn_gen > 0
+                    && self.rescan_inflight_gen != Some(conn_gen)
+                    && state.matches(conn_gen, hash, entry) =>
+            {
+                Some(OFFLINE_MISSING_SNAPSHOT_PROBLEM)
+            }
+            _ => None,
+        }
     }
 
     fn begin_rescan_if_needed(&mut self, missing: &[MissingEntry], conn_gen: u64) -> bool {
@@ -579,7 +642,7 @@ impl MissingEntryRecovery {
     }
 }
 
-fn exhausted_missing_snapshot_problem(
+fn missing_snapshot_problem(
     item: &Item,
     loaded: &[Plugin],
     missing_recovery: &MissingEntryRecovery,
@@ -589,9 +652,7 @@ fn exhausted_missing_snapshot_problem(
         return None;
     }
     let plugin = item.plugin()?;
-    missing_recovery
-        .is_exhausted(item.id(), conn_gen, item.hash(), &plugin.entry)
-        .then_some(MISSING_SNAPSHOT_PROBLEM)
+    missing_recovery.problem_for(item.id(), conn_gen, item.hash(), &plugin.entry)
 }
 
 fn entry_is_file(path: &Path) -> bool {
@@ -2149,8 +2210,11 @@ impl Bridge {
     }
 
     fn prune_missing_for_reload(&self) {
-        let any_missing = self.loaded.borrow().iter().any(|p| !entry_is_file(&p.entry));
-        if any_missing {
+        let loaded = self.loaded.borrow();
+        let any_missing = loaded.iter().any(|p| !entry_is_file(&p.entry));
+        let any_unloaded_missing = self.missing_entries.borrow().has_unloaded(&loaded);
+        drop(loaded);
+        if any_missing || any_unloaded_missing {
             self.apply_inner(false);
         }
     }
@@ -2162,7 +2226,10 @@ impl Bridge {
             let mut failed = self.failed_plugins.borrow_mut();
             let mut recovery = self.missing_entries.borrow_mut();
             recovery.retain_active(&items);
-            partition_ready_plugins(&items, &mut failed, &recovery, conn_gen, entry_is_file)
+            let (want, missing) =
+                partition_ready_plugins(&items, &mut failed, &recovery, conn_gen, entry_is_file);
+            recovery.clear_offline_loaded(&want);
+            (want, missing)
         };
         if let Some(rpc) = self.current_rpc() {
             let should_rescan = self
@@ -2172,6 +2239,10 @@ impl Bridge {
             if should_rescan {
                 self.spawn_missing_entry_rescan(rpc, conn_gen);
             }
+        } else if !missing.is_empty() {
+            self.missing_entries
+                .borrow_mut()
+                .record_offline_missing(&missing, conn_gen);
         }
         for plugin in &want {
             self.expose(&plugin.name);
@@ -2743,7 +2814,7 @@ impl Bridge {
                         if i.json["problem"].is_null()
                             && i.json["failed"].is_null()
                             && let Some(why) =
-                                exhausted_missing_snapshot_problem(&i, &loaded, &missing_entries, conn_gen)
+                                missing_snapshot_problem(&i, &loaded, &missing_entries, conn_gen)
                         {
                             i.json["problem"] = Json::String(why.to_string());
                         }
@@ -5418,20 +5489,45 @@ mod tests {
         assert_eq!(want2.len(), 1);
         assert_eq!(missing2.len(), 1);
         assert!(!rec.begin_rescan_if_needed(&missing2, 1), "exhausted entry must not spin rescans");
+        assert!(rec.has_unloaded(&want2), "unloaded missing entry triggers reconsideration on explicit reload");
         assert_eq!(
-            exhausted_missing_snapshot_problem(&items[1], &want2, &rec, 1),
+            missing_snapshot_problem(&items[1], &want2, &rec, 1),
             Some(MISSING_SNAPSHOT_PROBLEM)
         );
-        assert_eq!(exhausted_missing_snapshot_problem(&items[0], &want2, &rec, 1), None);
+        assert_eq!(missing_snapshot_problem(&items[0], &want2, &rec, 1), None);
 
         // Snapshot reappears on disk -> Exhausted is NOT withheld, so greenlight loads cleanly
-        // and the recoverable missing-snapshot problem clears immediately.
+        // on explicit reload, clears the Settings diagnostic, and keeps Exhausted as the
+        // single-rescan fence for this (conn_gen, hash, entry).
         std::fs::create_dir_all(&snap_vanished).unwrap();
         std::fs::write(snap_vanished.join("init.luau"), "-- restored").unwrap();
         let (want3, missing3) = partition_ready_plugins(&items, &mut failed, &rec, 1, entry_is_file);
+        rec.clear_offline_loaded(&want3);
         assert_eq!(want3.len(), 2);
         assert!(missing3.is_empty());
-        assert_eq!(exhausted_missing_snapshot_problem(&items[1], &want3, &rec, 1), None);
+        assert!(!rec.has_unloaded(&want3));
+        assert!(rec.is_exhausted("greenlight", 1, "9c46d4d7adcf05ba", &snap_vanished.join("init.luau")));
+        assert_eq!(missing_snapshot_problem(&items[1], &want3, &rec, 1), None);
+
+        // Offline preflight withdrawal records OfflineWithdrawn so Settings surfaces an
+        // offline diagnostic and an explicit reload reconsiders it once files return.
+        rec.clear();
+        std::fs::remove_file(snap_vanished.join("init.luau")).unwrap();
+        let (want_off, missing_off) = partition_ready_plugins(&items, &mut failed, &rec, 1, entry_is_file);
+        rec.record_offline_missing(&missing_off, 1);
+        assert!(rec.has_unloaded(&want_off));
+        assert_eq!(
+            missing_snapshot_problem(&items[1], &want_off, &rec, 1),
+            Some(OFFLINE_MISSING_SNAPSHOT_PROBLEM)
+        );
+        std::fs::write(snap_vanished.join("init.luau"), "-- back offline").unwrap();
+        let (want_off_restored, missing_off_restored) =
+            partition_ready_plugins(&items, &mut failed, &rec, 1, entry_is_file);
+        rec.clear_offline_loaded(&want_off_restored);
+        assert_eq!(want_off_restored.len(), 2);
+        assert!(missing_off_restored.is_empty());
+        assert!(!rec.has_unloaded(&want_off_restored));
+        assert_eq!(missing_snapshot_problem(&items[1], &want_off_restored, &rec, 1), None);
 
         // A TOCTOU failure while another rescan is in flight queues as Pending so the
         // earlier rescan does not falsely exhaust it.
