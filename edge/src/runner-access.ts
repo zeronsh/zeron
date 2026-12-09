@@ -1,6 +1,11 @@
 import type { Verified } from "./auth";
 import { AUTH_USER_HEADER, type Env } from "./env";
-import { isOverloadedDurableObjectError, OverloadedDurableObjectError } from "./errors";
+import {
+  CloudflareInternalDurableObjectError,
+  isCloudflareInternalDurableObjectError,
+  isOverloadedDurableObjectError,
+  OverloadedDurableObjectError
+} from "./errors";
 import { json } from "./http";
 
 const OWN_TTL_MS = 5 * 60_000;
@@ -39,6 +44,9 @@ const admit = async (
   } catch (e) {
     if (isOverloadedDurableObjectError(e)) {
       throw new OverloadedDurableObjectError(e);
+    }
+    if (isCloudflareInternalDurableObjectError(e)) {
+      throw new CloudflareInternalDurableObjectError(e, { safeToRetry: false, afterRetry: false });
     }
     console.warn("runner gate: registry unavailable", String(e));
     return {

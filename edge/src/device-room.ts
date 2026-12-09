@@ -58,9 +58,11 @@ export class DeviceRoom implements DurableObject {
   private readonly ctx: DurableObjectState;
   private readonly blobs: BlobStore;
   private readonly nudgeInflight = new Map<string, Set<string>>();
+  private readonly hostLastSeenAt = new Map<string, number>();
+  private currentHostSocketId?: string;
   private owner?: string | null;
   private purged?: boolean;
-  private purging = false;
+  private purgeFlight?: Promise<void>;
   private alarmAt?: number | null;
   private alarmEpoch = 0;
   private alarmChain?: Promise<void>;
@@ -109,11 +111,11 @@ export class DeviceRoom implements DurableObject {
   }
 
   private enqueueAlarmOp(target: number | null): void {
-    if (this.purged || this.purging) return;
+    if (this.purged || this.purgeFlight) return;
     const epoch = ++this.alarmEpoch;
     this.alarmAt = target;
     const run = async (): Promise<void> => {
-      if (this.alarmEpoch !== epoch || this.purged || this.purging) return;
+      if (this.alarmEpoch !== epoch || this.purged || this.purgeFlight) return;
       try {
         if (target === null) await this.ctx.storage.deleteAlarm();
         else await this.ctx.storage.setAlarm(target);
@@ -143,46 +145,78 @@ export class DeviceRoom implements DurableObject {
 
   private liveHost(exclude?: WebSocket): WebSocket | undefined {
     return pickLiveHost(
-      this.ctx.getWebSockets(HOST_TAG).map((ws) => ({
-        ws,
-        lastSeenAt: Math.max(
-          this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? 0,
-          (ws.deserializeAttachment() as SocketState | null)?.joinedAt ?? 0
-        )
-      })),
+      this.ctx.getWebSockets(HOST_TAG).map((ws) => {
+        const state = ws.deserializeAttachment() as SocketState | null;
+        return {
+          ws,
+          lastSeenAt: Math.max(
+            this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? 0,
+            state?.joinedAt ?? 0,
+            state ? (this.hostLastSeenAt.get(socketKey(state)) ?? 0) : 0
+          )
+        };
+      }),
       Date.now(),
       exclude
     );
+  }
+
+  /** Identify the non-superseded open host socket independently of heartbeat age. */
+  private isCurrentHost(ws: WebSocket, state: SocketState): boolean {
+    if (this.currentHostSocketId !== undefined) {
+      return socketKey(state) === this.currentHostSocketId;
+    }
+    let latest: WebSocket | undefined;
+    let latestJoinedAt = -1;
+    for (const host of this.ctx.getWebSockets(HOST_TAG)) {
+      const joinedAt = (host.deserializeAttachment() as SocketState | null)?.joinedAt ?? 0;
+      if (latest === undefined || joinedAt >= latestJoinedAt) {
+        latest = host;
+        latestJoinedAt = joinedAt;
+      }
+    }
+    return latest === ws;
   }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const userId = request.headers.get(AUTH_USER_HEADER);
     if (!userId) return new Response("unauthenticated", { status: 401 });
-    if (this.purging || this.checkPurged()) return url.pathname === PURGE_PATH ? json({ ok: true }) : purgedResponse();
-    const owner = this.getOwner();
+    if (this.checkPurged()) {
+      return url.pathname === PURGE_PATH && request.method === "POST" ? json({ ok: true }) : purgedResponse();
+    }
 
     if (url.pathname === PURGE_PATH && request.method === "POST") {
+      const owner = this.getOwner();
       if (owner && owner !== userId) return new Response("forbidden", { status: 403 });
-      this.purging = true;
-      this.alarmEpoch += 1;
-      this.alarmAt = null;
-      try {
-        while (this.alarmChain) await this.alarmChain;
-        await wipeRoom(this.ctx);
-        this.nudgeInflight.clear();
-        this.purged = true;
-        this.owner = null;
-      } catch (err) {
-        this.purged = undefined;
-        this.owner = undefined;
-        this.alarmAt = undefined;
-        throw err;
-      } finally {
-        this.purging = false;
+      if (!this.purgeFlight) {
+        this.alarmEpoch += 1;
+        this.alarmAt = null;
+        this.purgeFlight = (async () => {
+          try {
+            while (this.alarmChain) await this.alarmChain;
+            await wipeRoom(this.ctx);
+            this.nudgeInflight.clear();
+            this.hostLastSeenAt.clear();
+            this.currentHostSocketId = undefined;
+            this.purged = true;
+            this.owner = null;
+          } catch (err) {
+            this.purged = undefined;
+            this.owner = undefined;
+            this.alarmAt = undefined;
+            throw err;
+          } finally {
+            this.purgeFlight = undefined;
+          }
+        })();
       }
+      await this.purgeFlight;
       return json({ ok: true });
     }
+
+    if (this.purgeFlight) return purgedResponse();
+    const owner = this.getOwner();
 
     if (url.pathname === "/ws") {
       const role = url.searchParams.get("role") === "host" ? "host" : "client";
@@ -198,33 +232,37 @@ export class DeviceRoom implements DurableObject {
       }
       const connId = url.searchParams.get("connId") ?? crypto.randomUUID();
       const pair = new WebSocketPair();
+      let replacedHost = false;
       if (role === "host") {
         this.nudgeInflight.clear();
+        this.hostLastSeenAt.clear();
         for (const stale of this.ctx.getWebSockets(HOST_TAG)) {
+          replacedHost = true;
           try {
             stale.close(4409, "superseded by new host connection");
           } catch {
           }
         }
         this.ctx.acceptWebSocket(pair[1], [HOST_TAG]);
-
       } else {
         this.ctx.acceptWebSocket(pair[1], [clientTag(connId)]);
       }
       const callerDevice = role === "client" ? request.headers.get(CALLER_DEVICE_HEADER) ?? undefined : undefined;
+      const socketId = crypto.randomUUID();
       const state: SocketState = {
         userId,
         role,
         connId,
-        socketId: crypto.randomUUID(),
+        socketId,
         ...(callerDevice ? { callerDevice } : {}),
         ...(runner ? { runner } : {}),
         joinedAt: Date.now(),
-        nudgeAck: url.searchParams.get("nudgeAck") === "1"
+        nudgeAck: role === "host" && url.searchParams.get("nudgeAck") === "1"
       };
       pair[1].serializeAttachment(state);
       if (role === "host") {
-        this.replayNudges(pair[1], state);
+        this.currentHostSocketId = socketId;
+        this.replayNudges(pair[1], state, replacedHost ? "always-clear" : "reconcile-if-pending");
       }
       const headers = callerDevice ? { [CALLER_DEVICE_HEADER]: callerDevice } : undefined;
       return new Response(null, { status: 101, webSocket: pair[0], headers });
@@ -289,14 +327,16 @@ export class DeviceRoom implements DurableObject {
   private replayNudges(
     host: WebSocket,
     preloadedState?: SocketState,
-    clearAlarmIfEmpty = false
+    alarmPolicy: "known" | "reconcile-if-pending" | "always-clear" = "known"
   ): void {
     const state = preloadedState ?? (host.deserializeAttachment() as SocketState);
     const key = socketKey(state);
     const inflight = this.nudgeInflight.get(key) ?? new Set<string>();
+    let sawPending = false;
     let sent = 0;
     let moreLegacyPending = false;
     for (const row of pendingNudges(this.ctx.storage.sql)) {
+      sawPending = true;
       if (state.nudgeAck && inflight.has(row.token)) continue;
       if (row.chat_id === "*" && !state.nudgeAck) continue;
       if (state.nudgeAck ? inflight.size >= NUDGE_PAGE : sent >= NUDGE_PAGE) {
@@ -323,13 +363,17 @@ export class DeviceRoom implements DurableObject {
     const needAlarm = state.nudgeAck ? inflight.size > 0 : moreLegacyPending;
     if (needAlarm) {
       this.ensureNudgeAlarm();
-    } else if (clearAlarmIfEmpty || (this.alarmAt !== undefined && this.alarmAt !== null)) {
+    } else if (
+      alarmPolicy === "always-clear" ||
+      (alarmPolicy === "reconcile-if-pending" && sawPending) ||
+      (this.alarmAt !== undefined && this.alarmAt !== null)
+    ) {
       this.clearNudgeAlarm();
     }
   }
 
   async alarm(): Promise<void> {
-    if (this.purging || this.checkPurged()) return;
+    if (this.purgeFlight || this.checkPurged()) return;
     this.alarmEpoch += 1;
     this.alarmAt = null;
     this.nudgeInflight.clear();
@@ -339,7 +383,7 @@ export class DeviceRoom implements DurableObject {
   }
 
   webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): void {
-    if (this.purging || this.checkPurged()) {
+    if (this.purgeFlight || this.checkPurged()) {
       ws.close(PURGED_CLOSE_CODE, "account deleted");
       return;
     }
@@ -365,14 +409,18 @@ export class DeviceRoom implements DurableObject {
       );
       return;
     }
+    const currentHost = this.isCurrentHost(ws, state);
+    if (currentHost) {
+      this.hostLastSeenAt.set(socketKey(state), Date.now());
+    }
     if (frame.header.k === NUDGE_ACK_KIND && state.nudgeAck) {
       try {
         const ack = JSON.parse(new TextDecoder().decode(frame.payload)) as { chatId?: string; token?: string };
         if (typeof ack.chatId === "string" && typeof ack.token === "string") {
           acknowledgeNudge(this.ctx.storage.sql, ack.chatId, ack.token);
           this.nudgeInflight.get(socketKey(state))?.delete(ack.token);
-          if (this.liveHost() === ws) {
-            this.replayNudges(ws, state, true);
+          if (currentHost) {
+            this.replayNudges(ws, state, "always-clear");
           }
         }
       } catch { }
@@ -392,8 +440,11 @@ export class DeviceRoom implements DurableObject {
     const state = ws.deserializeAttachment() as SocketState | null;
     if (!state) return;
     if (state.role === "host") {
-      this.nudgeInflight.delete(socketKey(state));
+      const key = socketKey(state);
+      this.nudgeInflight.delete(key);
+      this.hostLastSeenAt.delete(key);
     }
+    if (this.purgeFlight || this.checkPurged()) return;
     if (state.role === "client") {
       const host = this.liveHost();
       if (host) {

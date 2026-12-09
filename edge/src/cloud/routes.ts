@@ -1,6 +1,11 @@
 import type { Verified } from "../auth";
 import type { Env } from "../env";
-import { isOverloadedDurableObjectError, OverloadedDurableObjectError } from "../errors";
+import {
+  CloudflareInternalDurableObjectError,
+  isCloudflareInternalDurableObjectError,
+  isOverloadedDurableObjectError,
+  OverloadedDurableObjectError
+} from "../errors";
 import { callDurableObjectRpc } from "../forward";
 import { json, jsonError, readJsonBody } from "../http";
 import { isRunnerReach } from "../registry-runner";
@@ -102,6 +107,9 @@ const rpc = async <T>(run: () => Promise<CloudResult<T>>): Promise<Response> => 
     if (isOverloadedDurableObjectError(e)) {
       throw new OverloadedDurableObjectError(e);
     }
+    if (isCloudflareInternalDurableObjectError(e)) {
+      throw new CloudflareInternalDurableObjectError(e, { safeToRetry: false, afterRetry: false });
+    }
     console.error("cloud rpc failed", String(e));
     return jsonError(503, "unavailable", "Cloud is temporarily unavailable; try again.");
   }
@@ -140,6 +148,9 @@ export const handleBillingPublicRoute = async (
   } catch (e) {
     if (isOverloadedDurableObjectError(e)) {
       throw new OverloadedDurableObjectError(e);
+    }
+    if (isCloudflareInternalDurableObjectError(e)) {
+      throw new CloudflareInternalDurableObjectError(e, { safeToRetry: false, afterRetry: false });
     }
     console.error("billing: applying a webhook failed", event.eventId, String(e));
     return jsonError(503, "unavailable", "Try again.");

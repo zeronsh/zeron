@@ -14,7 +14,7 @@ import {
   scrubText,
   TransientDurableObjectError
 } from "./errors";
-import { callDurableObjectRpc, forward } from "./forward";
+import { callDurableObjectRpc, fetchDurableObject, forward } from "./forward";
 
 describe("error scrubbing & fingerprinting", () => {
   it("scrubs home directory usernames and bearer/api tokens", () => {
@@ -827,6 +827,59 @@ describe("error scrubbing & fingerprinting", () => {
     expect(genericErr).not.toBeInstanceOf(CloudflareInternalDurableObjectError);
     expect(genericErr).not.toBeInstanceOf(TransientDurableObjectError);
     expect(genericErr).not.toBeInstanceOf(OverloadedDurableObjectError);
+
+    // WebSocket upgrade and non-GET/HEAD requests NEVER retry even if caller passes safeToRetry: true
+    let wsExplicitCalls = 0;
+    const wsNs = {
+      idFromName: (name: string) => name as unknown as DurableObjectId,
+      get: () => ({
+        fetch: async () => {
+          wsExplicitCalls += 1;
+          throw new Error("internal error; reference = wsu9grade0001234567890ab");
+        }
+      })
+    } as unknown as DurableObjectNamespace;
+    let wsExplicitErr: unknown;
+    try {
+      const wsReq = new Request("https://edge.test/registry/org_1/rows", {
+        headers: { upgrade: "websocket" }
+      });
+      await fetchDurableObject(wsNs, "reg-1", wsReq, () => wsReq, {
+        safeToRetry: true,
+        internalRetryDelayMs: 1
+      });
+    } catch (e) {
+      wsExplicitErr = e;
+    }
+    expect(wsExplicitCalls).toBe(1);
+    expect(wsExplicitErr).toBeInstanceOf(CloudflareInternalDurableObjectError);
+    expect((wsExplicitErr as CloudflareInternalDurableObjectError).safeToRetry).toBe(false);
+    expect((wsExplicitErr as CloudflareInternalDurableObjectError).afterRetry).toBe(false);
+
+    let postExplicitCalls = 0;
+    const postNs = {
+      idFromName: (name: string) => name as unknown as DurableObjectId,
+      get: () => ({
+        fetch: async () => {
+          postExplicitCalls += 1;
+          throw new Error("internal error; reference = pst9write0001234567890ab");
+        }
+      })
+    } as unknown as DurableObjectNamespace;
+    let postExplicitErr: unknown;
+    try {
+      const postReq = new Request("https://edge.test/device/d1/nudge", { method: "POST" });
+      await fetchDurableObject(postNs, "d-1", postReq, () => postReq, {
+        safeToRetry: true,
+        internalRetryDelayMs: 1
+      });
+    } catch (e) {
+      postExplicitErr = e;
+    }
+    expect(postExplicitCalls).toBe(1);
+    expect(postExplicitErr).toBeInstanceOf(CloudflareInternalDurableObjectError);
+    expect((postExplicitErr as CloudflareInternalDurableObjectError).safeToRetry).toBe(false);
+    expect((postExplicitErr as CloudflareInternalDurableObjectError).afterRetry).toBe(false);
   });
 
   it("builds safe FTS5 queries from punctuation-heavy input", () => {

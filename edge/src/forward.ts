@@ -105,7 +105,7 @@ export const fetchDurableObject = async (
   options?: { readonly safeToRetry?: boolean; readonly internalRetryDelayMs?: number }
 ): Promise<Response> => {
   const stub = ns.get(ns.idFromName(name));
-  const safeToRetry = options?.safeToRetry ?? isSafeIdempotentRead(request);
+  const safeToRetry = isSafeIdempotentRead(request) && options?.safeToRetry !== false;
   if (!safeToRetry) {
     try {
       return await stub.fetch(makeRequest());

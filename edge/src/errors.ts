@@ -86,6 +86,7 @@ export interface NormalizedErrorEvent {
   readonly breadcrumbsJson: string | null;
   readonly contextJson: string | null;
   readonly createdAt: number;
+  readonly allowSeverityDowngrade?: boolean;
 }
 
 const MAX_INGEST_BODY_BYTES = 128 * 1024;
@@ -492,6 +493,7 @@ export const recordErrorEvents = async (db: D1Database, events: readonly Normali
              event_count = error_issues.event_count + 1,
              severity = CASE
                WHEN excluded.severity = 'fatal' OR error_issues.severity = 'fatal' THEN 'fatal'
+               WHEN excluded.severity = 'warning' AND ? = 1 THEN 'warning'
                WHEN excluded.severity = 'error' OR error_issues.severity = 'error' THEN 'error'
                ELSE 'warning'
              END,
@@ -522,7 +524,8 @@ export const recordErrorEvents = async (db: D1Database, events: readonly Normali
           ev.platform,
           ev.message,
           ev.location,
-          ev.stack
+          ev.stack,
+          ev.allowSeverityDowngrade ? 1 : 0
         )
     );
 
@@ -804,6 +807,9 @@ export interface WorkerErrorContext {
   readonly path?: string;
   readonly host?: string;
   readonly severity?: ErrorSeverity;
+  readonly retryable?: boolean;
+  readonly overloaded?: boolean;
+  readonly allowSeverityDowngrade?: boolean;
 }
 
 /** Production fetch error boundary shared by `index.ts` and the workerd
@@ -839,7 +845,9 @@ export const withEdgeFetchErrorHandling = async (
           method: request.method,
           path: url.pathname,
           host: url.hostname,
-          severity: "warning"
+          severity: "warning",
+          overloaded: true,
+          retryable: false
         })
       );
       return new Response(JSON.stringify({ error: "overloaded" }), {
@@ -858,7 +866,10 @@ export const withEdgeFetchErrorHandling = async (
           method: request.method,
           path: url.pathname,
           host: url.hostname,
-          severity: "warning"
+          severity: "warning",
+          overloaded: false,
+          retryable: clientSafeToRetry,
+          allowSeverityDowngrade: true
         })
       );
       if (clientSafeToRetry) {
@@ -888,7 +899,9 @@ export const withEdgeFetchErrorHandling = async (
             method: request.method,
             path: url.pathname,
             host: url.hostname,
-            severity: "warning"
+            severity: "warning",
+            overloaded: false,
+            retryable: clientSafeToRetry
           })
         );
       }
@@ -939,14 +952,30 @@ export const captureWorkerError = async (
     const rawMsg = root instanceof Error ? root.message : String(root);
     const message = rawMsg ? `${name}: ${rawMsg}` : name;
     const stack = root instanceof Error ? (root.stack ?? null) : null;
-    const retryableFlag =
+    const rawRetryable =
       root && typeof root === "object" && typeof (root as { retryable?: unknown }).retryable === "boolean"
         ? (root as { retryable: boolean }).retryable
         : undefined;
-    const overloadedFlag =
+    const rawOverloaded =
       root && typeof root === "object" && typeof (root as { overloaded?: unknown }).overloaded === "boolean"
         ? (root as { overloaded: boolean }).overloaded
         : undefined;
+    const effectiveOverloaded =
+      context.overloaded !== undefined
+        ? context.overloaded
+        : err instanceof OverloadedDurableObjectError
+          ? true
+          : err instanceof CloudflareInternalDurableObjectError || err instanceof TransientDurableObjectError
+            ? false
+            : undefined;
+    const effectiveRetryable =
+      context.retryable !== undefined
+        ? context.retryable
+        : err instanceof OverloadedDurableObjectError
+          ? false
+          : err instanceof CloudflareInternalDurableObjectError || err instanceof TransientDurableObjectError
+            ? err.safeToRetry
+            : undefined;
     const cleanPath = context.path ? context.path.split("?", 1)[0] : undefined;
     const location = cleanPath
       ? `${context.method ? `${context.method.toUpperCase()} ` : ""}${cleanPath}`
@@ -965,15 +994,19 @@ export const captureWorkerError = async (
           ...(context.method ? { method: context.method } : {}),
           ...(cleanPath ? { path: cleanPath } : {}),
           ...(context.host ? { host: context.host } : {}),
-          ...(retryableFlag !== undefined ? { retryable: retryableFlag } : {}),
-          ...(overloadedFlag !== undefined ? { overloaded: overloadedFlag } : {})
+          ...(effectiveRetryable !== undefined ? { retryable: effectiveRetryable } : {}),
+          ...(effectiveOverloaded !== undefined ? { overloaded: effectiveOverloaded } : {}),
+          ...(rawRetryable !== undefined ? { rawRetryable } : {}),
+          ...(rawOverloaded !== undefined ? { rawOverloaded } : {})
         }
       },
       { userId: null, userEmail: null, orgId: null, runnerDeviceId: null },
       Date.now()
     );
     if (ev) {
-      await recordErrorEvents(env.ERRORS_DB, [ev]);
+      await recordErrorEvents(env.ERRORS_DB, [
+        context.allowSeverityDowngrade ? { ...ev, allowSeverityDowngrade: true } : ev
+      ]);
     }
   } catch (captureErr) {
     console.error("telemetry/errors: worker self-capture failed", String(captureErr));
