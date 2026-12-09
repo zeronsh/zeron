@@ -446,6 +446,10 @@ local function by_device(list: { any }): { { name: string, rows: { any } } }
 		end
 		table.insert(out[i].rows, r)
 	end
+	local here = at[""]
+	if here and here > 1 then
+		table.insert(out, 1, table.remove(out, here))
+	end
 	return out
 end
 
