@@ -62,6 +62,13 @@ local TABLES: { [string]: string } = {
 | Scroll | `application.rs::ScrollResampler::push_wheel_with_a_very_long_name_that_cannot_wrap::and_goes_on_past_any_reply_width::as_generated_code_does` |
 | Theme | `ds/tokens.luau` |
 ]],
+	overflow_prose = [[
+| Change summary and scope | Pull request and review state | Outstanding checks before merge | Recommended next step now |
+| --- | --- | --- | --- |
+| **LAYOUT-1040** (Earlier cleanup) | `#12461` (`main`) — merged cleanly | Short note ending cleanly. | Approved by reviewer. |
+| **LAYOUT-1041** (Fix grid cache min-content reuse + add tests) | `#12462` (`main`) — already **APPROVED**, 44/44 green on `1519734` | 1. **Pre-merge verification pending:** the 14-day soak window opened Dec 1, but PR #12462 explicitly warns **do not merge before** re-checking telemetry (`@metric:layout_taffy_cache_min_content_hit` `env:staging` <= 4 frames/day, 0 outside known tables) and running `verify-table-heights.ts --apply` on staging (otherwise tall rows keep extra blank space and trip `table_row_overflow`). 2. 2-file conflict against `main` in `crates/zgx/src/scene_layout.rs` and `grid_tracks.rs`. | Not ready yet: soak check and height verification needed before a 2-file rebase. |
+| **LAYOUT-1042** (Follow-up) | `#12463` | Short note. | Merge it. |
+]],
 }
 
 local DATA = {
@@ -141,6 +148,7 @@ return ui.column {
 			shown("code"),
 			shown("said"),
 			shown("loose"),
+			shown("overflow_prose"),
 			ui.show(function(): boolean
 				return only:get() == "all" or only:get() == "data"
 			end, ui.column {
