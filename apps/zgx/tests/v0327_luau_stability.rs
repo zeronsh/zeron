@@ -69,13 +69,24 @@ fn literal_braces_and_long_roll_text_never_crash() {
 fn userdata_messages_and_function_tooltips_mount_cleanly() {
     let mut app = mount_fixture();
 
-    // Open Dropdown containing MessageUd fields in items computed state
+    // Open Dropdown containing MessageUd fields in items computed state and search it
     app.host.set_state("v0327_dropdown_open", Value::Num(1.)).unwrap();
     app.frames(20);
     assert_eq!(app.error(), None, "Dropdown with MessageUd item fields errored");
     let tree = app.tree();
+    assert!(tree.contains("English"), "Dropdown localized label missing:\n{tree}");
     assert!(tree.contains("Choice {k}"), "Dropdown literal brace item missing:\n{tree}");
     assert!(tree.contains("Desc ${var}"), "Dropdown literal brace description missing:\n{tree}");
+
+    // Typing a query must normalize localized items before string.lower / key generation
+    app.type_text(r#"role:textbox "Filter messages…""#, "eng");
+    app.frames(20);
+    assert_eq!(app.error(), None, "searching Dropdown with MessageUd items errored");
+    let filtered = app.tree();
+    assert!(filtered.contains("English"), "filtered Dropdown should keep matching localized item:\n{filtered}");
+    assert!(!filtered.contains("Choice {k}"), "filtered Dropdown should exclude non-matching item:\n{filtered}");
+    app.keys("Escape");
+    app.frames(15);
 
     // Open CommandPalette with MessageUd title in breadcrumb computed state
     app.host.set_state("v0327_palette_open", Value::Bool(true)).unwrap();
@@ -98,34 +109,87 @@ fn file_tree_survives_deleted_and_detached_nodes() {
 
 #[test]
 fn composer_transcript_and_markdown_do_not_oscillate_across_resizes() {
-    let app = mount_fixture();
+    let mut app = mount_fixture();
 
-    // Sweep Composer width across tight fold/unfold boundaries in both directions
-    let widths = [640., 480., 420., 380., 350., 330., 310., 280., 320., 360., 410., 500., 640.];
+    // Verify Composer starts unfolded at wide width
+    let wide_access_w = app.bounds(r#"#sec-composer >> role:button "Access""#).width;
+    assert!(
+        wide_access_w > 60.0,
+        "Composer Access chip should start unfolded at 640px (got {wide_access_w})"
+    );
+
+    // Sweep Composer width across all fold/unfold boundaries (level 0 -> 5 -> 0)
+    let widths = [640., 480., 420., 380., 350., 330., 310., 280., 240., 180., 240., 320., 360., 410., 500., 640.];
+    let mut saw_access_folded = false;
+    let mut saw_model_folded = false;
     for w in widths {
         app.host.set_state("v0327_composer_w", Value::Num(w)).unwrap();
         app.frames(12);
         assert_eq!(app.error(), None, "Composer layout oscillated at width {w}");
+        if w <= 260. {
+            if app.bounds(r#"#sec-composer >> role:button "Access""#).width <= 36.0 {
+                saw_access_folded = true;
+            }
+        }
+        if w <= 190. {
+            if app.bounds(r#"#sec-composer >> role:button "Model""#).width <= 36.0 {
+                saw_model_folded = true;
+            }
+        }
     }
+    assert!(saw_access_folded, "Composer sweep never crossed the Access chip fold boundary");
+    assert!(saw_model_folded, "Composer sweep never crossed the Model chip fold boundary");
+    let restored_access_w = app.bounds(r#"#sec-composer >> role:button "Access""#).width;
+    let restored_model_w = app.bounds(r#"#sec-composer >> role:button "Model""#).width;
+    assert!(
+        restored_access_w > 60.0 && restored_model_w > 60.0,
+        "Composer chips did not unfold back at 640px (access={restored_access_w}, model={restored_model_w})"
+    );
 
-    // Fine-grained sweep across the exact fold threshold (340..440)
-    for w in (340..=440).step_by(5) {
+    // Fine-grained sweep across the exact fold thresholds (180..440)
+    for w in (180..=440).step_by(4) {
         app.host.set_state("v0327_composer_w", Value::Num(w as f64)).unwrap();
-        app.frames(8);
+        app.frames(6);
         assert_eq!(app.error(), None, "Composer layout oscillated during fine sweep at width {w}");
     }
 
-    // Scroll Transcript & Markdown across virtualized chunk boundaries while resizing window
-    for (i, offset) in [0., 120., 360., 720., 1100., 480., 90., 0.].into_iter().enumerate() {
-        let win_w = if i % 2 == 0 { 420. } else { 960. };
-        app.ui.scene.borrow_mut().resize(win_w, 720.);
+    // Drive actual Transcript & Markdown content viewport widths across narrow/wide reflows and scroll boundaries
+    let steps = [
+        (480., 0.),
+        (260., 360.),
+        (640., 900.),
+        (280., 1600.),
+        (560., 2200.),
+        (300., 800.),
+        (480., 0.),
+    ];
+    let mut saw_deep_section = false;
+    for (content_w, offset) in steps {
+        app.host.set_state("v0327_content_w", Value::Num(content_w)).unwrap();
         app.host.set_state("v0327_transcript_offset", Value::Num(offset)).unwrap();
         app.host.set_state("v0327_markdown_offset", Value::Num(offset)).unwrap();
-        app.frames(12);
+        app.frames(15);
         assert_eq!(
             app.error(),
             None,
-            "Transcript/Markdown layout oscillated at win_w={win_w}, offset={offset}"
+            "Transcript/Markdown layout oscillated at content_w={content_w}, offset={offset}"
         );
+        let md_w = app.bounds("#sec-markdown").width;
+        let tr_w = app.bounds("#sec-transcript").width;
+        assert!(
+            (md_w - content_w as f32).abs() <= 2.0 && (tr_w - content_w as f32).abs() <= 2.0,
+            "content viewports did not resize to {content_w} (markdown={md_w}, transcript={tr_w})"
+        );
+        if offset >= 1600. {
+            let tree = app.tree();
+            if tree.contains("Section 12") || tree.contains("Section 15") || tree.contains("Section 20") {
+                saw_deep_section = true;
+            }
+        }
     }
+    assert!(saw_deep_section, "Markdown scroll sweep never mounted deeper virtualized chunks");
+    assert!(
+        app.tree().contains("Section 1"),
+        "Markdown did not return to Section 1 at offset 0"
+    );
 }

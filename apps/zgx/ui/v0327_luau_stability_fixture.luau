@@ -69,11 +69,14 @@ end)
 
 -- 4. Layout oscillation states: Composer + Transcript + Markdown
 local composer_w = ui.state("v0327_composer_w", 640)
+local content_w = ui.state("v0327_content_w", 480)
 local transcript_offset = ui.state("v0327_transcript_offset", 0)
 local markdown_offset = ui.state("v0327_markdown_offset", 0)
 
 local HARNESSES: { ds.Harness } = { { id = "claude", label = "Claude", mark = "claude" } }
-local MODELS: { ds.Model } = { { value = "opus", label = "Opus 5.5", harness = "claude" } }
+local MODELS: { ds.Model } = {
+	{ value = "opus", label = "Opus 5.5", harness = "claude", efforts = { "low", "medium", "high" } },
+}
 local PROJECTS: { Composer.Project } = {
 	{ value = "zeron", label = "zeron-desktop-monorepo", hue = "violet" },
 }
@@ -213,6 +216,7 @@ local Root = ui.component(function(): Node
 			label = "Msg Dropdown",
 			value = dropdown_value,
 			open_with = dropdown_open,
+			search = "Filter messages…",
 			items = function(): { Dropdown.Item }
 				return {
 					{
@@ -339,7 +343,9 @@ local Root = ui.component(function(): Node
 
 	ui.div {
 		id = "sec-transcript",
-		w = 480,
+		w = function(): number
+			return content_w:get()
+		end :: any,
 		h = 220,
 		Transcript.Transcript {
 			messages = transcript_messages,
@@ -350,7 +356,9 @@ local Root = ui.component(function(): Node
 	ui.scroll {
 		id = "sec-markdown",
 		ref = md_view,
-		w = 480,
+		w = function(): number
+			return content_w:get()
+		end :: any,
 		h = 220,
 		offset = markdown_offset,
 		Markdown {

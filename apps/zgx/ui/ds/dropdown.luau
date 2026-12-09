@@ -260,6 +260,25 @@ return ui.component(function(props: Props): Node
 	local up = props.placement ~= nil and props.placement.side == "top"
 	local bottom_up = props.bottom_up == true
 
+	local function normalize_item(item: Item): Item
+		if control.is_message(item.label) or control.is_message(item.description) or control.is_message(item.hint) or control.is_message(item.tag) then
+			local copy = table.clone(item) :: any
+			if control.is_message(copy.label) then
+				copy.label = control.text(copy.label) or ""
+			end
+			if control.is_message(copy.description) then
+				copy.description = control.text(copy.description)
+			end
+			if control.is_message(copy.hint) then
+				copy.hint = control.text(copy.hint)
+			end
+			if control.is_message(copy.tag) then
+				copy.tag = control.text(copy.tag)
+			end
+			return copy
+		end
+		return item
+	end
 	local function chosen(): string
 		if props.say then
 			local said = control.text(props.say())
@@ -270,7 +289,7 @@ return ui.component(function(props: Props): Node
 		local v = value:get()
 		for _, item in items() do
 			if type(item) == "table" and item.value == v then
-				return item.label or ""
+				return control.text(item.label) or ""
 			end
 		end
 		return control.text(props.placeholder) or locale.s("ds.dropdown.placeholder")
@@ -407,27 +426,13 @@ return ui.component(function(props: Props): Node
 		local out: { Item } = {}
 		local seen: { [string]: boolean } = {}
 		local keep = props.filter
-		for _, item in items() do
-			if type(item) == "table" and (keep == nil or keep(item)) and found(item, q) then
-				local k = key_of(item)
-				if not seen[k] then
-					seen[k] = true
-					if control.is_message(item.label) or control.is_message(item.description) or control.is_message(item.hint) or control.is_message(item.tag) then
-						local copy = table.clone(item) :: any
-						if control.is_message(copy.label) then
-							copy.label = control.text(copy.label) or ""
-						end
-						if control.is_message(copy.description) then
-							copy.description = control.text(copy.description)
-						end
-						if control.is_message(copy.hint) then
-							copy.hint = control.text(copy.hint)
-						end
-						if control.is_message(copy.tag) then
-							copy.tag = control.text(copy.tag)
-						end
-						table.insert(out, copy)
-					else
+		for _, raw in items() do
+			if type(raw) == "table" then
+				local item = normalize_item(raw)
+				if (keep == nil or keep(item)) and found(item, q) then
+					local k = key_of(item)
+					if not seen[k] then
+						seen[k] = true
 						table.insert(out, item)
 					end
 				end
@@ -673,7 +678,7 @@ return ui.component(function(props: Props): Node
 		local v = value:get()
 		for _, item in items() do
 			if type(item) == "table" and item.value == v then
-				return if item.svg then `{item.svg_seed or item.label or ""}\0{item.svg}` else ""
+				return if item.svg then `{item.svg_seed or control.text(item.label) or ""}\0{item.svg}` else ""
 			end
 		end
 		return ""
