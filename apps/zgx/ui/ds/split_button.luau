@@ -90,7 +90,7 @@ return ui.component(function(props: Props): Node
 					min_w = 0,
 					gap = "$zeron.space.hair",
 					FadeText { item.label, text_size = "$font.size.md", color = ink },
-					ui.text { item.description, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary", wrap = true },
+					ui.text { item.description, literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary", wrap = true },
 				}
 				else FadeText { item.label, grow = 1, text_size = "$font.size.md", color = ink },
 			if item.shortcut then Kbd { keys = item.shortcut, look = "plain", size = "md", tone = "quiet" } else nil,

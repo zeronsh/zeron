@@ -592,7 +592,15 @@ fn sidebar_backsteps(steps: usize) -> (Vec<(usize, f32)>, TestApp) {
         let _ = app;
     };
     let rows = |app: &mut TestApp| -> Vec<(String, f32)> {
-        (1..=1500)
+        let mut ids: Vec<usize> = app
+            .texts()
+            .into_iter()
+            .filter_map(|t| t.strip_prefix("Session ")?.parse::<usize>().ok())
+            .filter(|n| (1..=1500).contains(n))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter()
             .filter_map(|n| {
                 let t = format!("#shell-sidebar >> role:button \"Session {n}\"");
                 app.find(&t)?;

@@ -1,0 +1,16 @@
+{
+  "name": "zeron-ci-cache",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "bun alchemy.run.ts",
+    "destroy": "bun alchemy.run.ts --destroy",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260701.0",
+    "@types/bun": "latest",
+    "alchemy": "0.94.0",
+    "typescript": "^5.9.0"
+  }
+}

@@ -12,6 +12,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   plan:
@@ -73,6 +74,7 @@ jobs:
     needs: [plan, admit]
     if: fromJSON(needs.plan.outputs.suites).core
     uses: ./.github/workflows/ui-tests.yml
+    secrets: inherit
     with:
       core: true
       pass-key: ${{ fromJSON(needs.plan.outputs.keys).core || '' }}
@@ -103,6 +105,7 @@ jobs:
     needs: [plan, admit]
     if: fromJSON(needs.plan.outputs.suites).voice
     uses: ./.github/workflows/voice-tests.yml
+    secrets: inherit
     with:
       pass-key: ${{ fromJSON(needs.plan.outputs.keys).voice || '' }}
       skip: ${{ toJSON(fromJSON(needs.plan.outputs.skip).voice || fromJSON('[]')) }}
@@ -111,6 +114,7 @@ jobs:
     needs: [plan, admit]
     if: fromJSON(needs.plan.outputs.suites).windows
     uses: ./.github/workflows/windows.yml
+    secrets: inherit
     with:
       pass-key: ${{ fromJSON(needs.plan.outputs.keys).windows || '' }}
       skip: ${{ toJSON(fromJSON(needs.plan.outputs.skip).windows || fromJSON('[]')) }}
@@ -119,6 +123,7 @@ jobs:
     needs: [plan, admit]
     if: fromJSON(needs.plan.outputs.suites).macos
     uses: ./.github/workflows/macos.yml
+    secrets: inherit
     with:
       native: true
       ios: false
@@ -128,6 +133,7 @@ jobs:
     needs: [plan, admit]
     if: fromJSON(needs.plan.outputs.suites).ios
     uses: ./.github/workflows/macos.yml
+    secrets: inherit
     with:
       native: false
       ios: true
@@ -151,6 +157,7 @@ jobs:
     needs: [plan, admit]
     if: fromJSON(needs.plan.outputs.suites).zgx
     uses: ./.github/workflows/zgx-tests.yml
+    secrets: inherit
     with:
       pass-key: ${{ fromJSON(needs.plan.outputs.keys).zgx || '' }}
 

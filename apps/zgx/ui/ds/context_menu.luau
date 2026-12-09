@@ -418,8 +418,8 @@ local function build_panel(props: PanelProps): Node
 				grow = 1,
 				min_w = 0,
 				gap = "$zeron.space.hair",
-				ui.text { e.label or "", text_size = "$font.size.md", line_height = "$font.line.md", color = ink },
-				ui.text { reason, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary", wrap = true },
+				ui.text { e.label or "", literal = true, text_size = "$font.size.md", line_height = "$font.line.md", color = ink },
+				ui.text { reason, literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary", wrap = true },
 			}
 		end
 		local trail: { Node } = {}

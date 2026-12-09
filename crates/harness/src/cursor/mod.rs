@@ -265,8 +265,10 @@ impl Harness for CursorHarness {
         }
         Ok(Some(crate::ModelContext {
             hash: format!("{:x}", hash.finalize()),
+            sample_fingerprint: None,
             binary_path: binary,
             binary_version: Some(Self::sdk_version().into()),
+            cacheable: true,
         }))
     }
     async fn model_catalog(&self, force: bool) -> Result<crate::ModelCatalog, HarnessError> {

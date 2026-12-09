@@ -394,7 +394,9 @@ local function image_panel(): Node
 		role = "img",
 		label = ui.t("shell.sidebar.project.edit.crop"),
 		on_resize = function(size)
-			stage_w:set(size.w)
+			if math.abs(stage_w:peek() - size.w) >= 0.5 then
+				stage_w:set(size.w)
+			end
 		end,
 		on_press = function(e: PointerEvent)
 			local c = centre:peek()

@@ -62,6 +62,7 @@ return function(props: Props): Node
 			max_w = 340,
 			ui.text {
 				props.title,
+				literal = true,
 				align = "center",
 				text_size = if sm then "$font.size.md" else "$font.size.lg",
 				line_height = if sm then "$font.line.md" else "$font.line.lg",
@@ -72,6 +73,7 @@ return function(props: Props): Node
 			if props.body
 				then ui.text {
 					props.body,
+					literal = true,
 					align = "center",
 					text_size = if sm then "$font.size.sm" else "$font.size.md",
 					line_height = if sm then "$font.line.sm" else 20,

@@ -421,9 +421,16 @@ impl AsyncWrite for Stream {
     }
 }
 
-pub fn local(connector: Arc<dyn Connector>, stop: CancellationToken) -> Mux {
+pub fn local(connector: Arc<dyn Connector>, stop: CancellationToken) -> io::Result<Mux> {
+    if stop.is_cancelled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "local preview stopped",
+        ));
+    }
+    let _handle = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
     #[cfg(unix)]
-    let (a, b) = tokio::net::UnixStream::pair().expect("local preview socket pair");
+    let (a, b) = tokio::net::UnixStream::pair()?;
     #[cfg(not(unix))]
     let (a, b) = tokio::io::duplex(WINDOW);
     let (ar, aw) = tokio::io::split(a);
@@ -440,5 +447,54 @@ pub fn local(connector: Arc<dyn Connector>, stop: CancellationToken) -> Mux {
         false,
         stop.child_token(),
     );
-    client
+    Ok(client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoopConnector;
+    #[async_trait::async_trait]
+    impl Connector for NoopConnector {
+        async fn connect(&self, _service: &str) -> anyhow::Result<BoxIo> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    #[test]
+    fn local_returns_error_when_stop_is_already_cancelled() {
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let err = match local(Arc::new(NoopConnector), stop) {
+            Ok(_) => panic!("expected error for cancelled token"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn local_returns_error_without_panicking_outside_runtime() {
+        let stop = CancellationToken::new();
+        assert!(local(Arc::new(NoopConnector), stop).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_returns_error_without_panicking_while_runtime_is_shutting_down() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        drop(rt);
+        let _guard = handle.enter();
+        let stop = CancellationToken::new();
+        let err = match local(Arc::new(NoopConnector), stop) {
+            Ok(_) => panic!("expected error while runtime is shut down"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+    }
 }

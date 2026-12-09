@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { EnrollDeviceRequest, VaultDeviceView, VaultProviderId, VaultResult } from "./api";
 import { fromBase64Url, utf8 } from "./encoding";
 import type { Env } from "./env";
+import { isPurged, purgedFailure, wipe } from "./purge";
 import { fail, ok, type VaultFailure } from "./result";
 
 export const GRANT_WINDOW_MS = 120_000;
@@ -318,7 +319,17 @@ export class VaultDevices extends DurableObject<Env> {
     );
   }
 
+  async purge(userId: string): Promise<VaultResult<null>> {
+    if (isPurged(this.sql)) return ok(null);
+    const owner = this.getMeta("owner");
+    if (owner !== undefined && owner !== userId) return fail("forbidden", "vault object belongs to another user");
+    await wipe(this.ctx);
+    this.keys.clear();
+    return ok(null);
+  }
+
   private claim(userId: string): VaultFailure | undefined {
+    if (isPurged(this.sql)) return purgedFailure();
     const owner = this.getMeta("owner");
     if (owner === undefined) this.setMeta("owner", userId);
     else if (owner !== userId) return fail("forbidden", "vault object belongs to another user");

@@ -969,9 +969,11 @@ M.Panel = ui.component(function(props: Props): Node
 			by[t.id] = t
 		end
 		local out: { Tab } = {}
+		local seen: { [string]: boolean } = {}
 		for _, id in strip.order:get() do
 			local t = by[id]
-			if t then
+			if t and not seen[id] then
+				seen[id] = true
 				table.insert(out, t)
 			end
 		end
@@ -1054,7 +1056,8 @@ M.Panel = ui.component(function(props: Props): Node
 		local one = (ui.theme.get("space.1") :: number?) or 4
 		local needs = content + (if pinned_now then CHIP_H + hair else 0)
 		local room = view + (if pinned_now then CHIP_H + one else 0)
-		pinned_now = needs > room + 0.5
+		local threshold = if pinned_now then -2 else 0.5
+		pinned_now = needs > room + threshold
 		return pinned_now
 	end)
 	local strip_row = ui.row(strip.zone {

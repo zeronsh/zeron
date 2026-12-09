@@ -12,6 +12,7 @@ VERSION = "v1"
 
 COMMON = [
     "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**", ".github/workflows/ci.yml",
+    ".github/actions/setup-sccache/**",
 ]
 LINUX_SETUP = [".github/actions/linux-ci/**", "scripts/ci/apt-install.sh", "scripts/ci/install-nextest.sh"]
 NEXTEST = ["scripts/ci/nextest.toml"]
@@ -32,7 +33,7 @@ SUITE_INPUTS: dict[str, list[str]] = {
     "android": [".github/workflows/android.yml", "apps/android/**", "scripts/android/**",
                 "apps/ios/Zeron/Fonts/**", "apps/ios/Zeron/Assets.xcassets/**"],
     "zgx": [".github/workflows/zgx-tests.yml", "scripts/ci/test-zgx.sh", "scripts/ci/zgx-known-failures.txt",
-            "apps/zgx/**"] + NEXTEST,
+            "scripts/ci/fetch-zgx-cli.sh", "scripts/ci/ghostty-cache.sh", "apps/zgx/**"] + NEXTEST,
 }
 
 SUITE_PACKAGES: dict[str, list[str]] = {

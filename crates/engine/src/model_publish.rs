@@ -102,6 +102,10 @@ pub fn credential_env(
         .collect();
     if harness == HarnessId::Antigravity {
         names.insert("GEMINI_API_KEY");
+        names.insert("AGY_ACP_CCPA_BASE_URL");
+        names.insert("CLOUD_CODE_URL");
+        names.insert("SSH_CONNECTION");
+        names.insert(zeron_harness::acp::ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV);
     }
     env.iter()
         .filter(|(key, _)| names.contains(key.as_str()))
@@ -497,14 +501,33 @@ mod tests {
             ("OPENROUTER_API_KEY".to_string(), "or".to_string()),
             ("GIT_AUTHOR_NAME".to_string(), "Ada".to_string()),
             ("GEMINI_API_KEY".to_string(), "g".to_string()),
+            (
+                "AGY_ACP_CCPA_BASE_URL".to_string(),
+                "http://127.0.0.1:9999/sec".to_string(),
+            ),
+            (
+                "CLOUD_CODE_URL".to_string(),
+                "http://127.0.0.1:9999/sec".to_string(),
+            ),
+            (
+                "SSH_CONNECTION".to_string(),
+                "127.0.0.1 0 127.0.0.1 0".to_string(),
+            ),
         ]);
         assert_eq!(
             credential_env(HarnessId::Pi, &env).keys().collect::<Vec<_>>(),
             ["GEMINI_API_KEY", "OPENROUTER_API_KEY"]
         );
         assert_eq!(
-            credential_env(HarnessId::Antigravity, &env).keys().collect::<Vec<_>>(),
-            ["GEMINI_API_KEY"]
+            credential_env(HarnessId::Antigravity, &env)
+                .keys()
+                .collect::<Vec<_>>(),
+            [
+                "AGY_ACP_CCPA_BASE_URL",
+                "CLOUD_CODE_URL",
+                "GEMINI_API_KEY",
+                "SSH_CONNECTION",
+            ]
         );
         let mut env = env;
         env.insert(

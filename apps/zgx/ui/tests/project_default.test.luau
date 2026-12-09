@@ -58,6 +58,30 @@ test("project default: artwork is looked for in the repository's copies, oldest 
 	expect(ids(default.copies({ id = "f" }, all))).to_be("f")
 end)
 
+test("project default: group_copies matches copies for shared repos, local repos, and folders", function()
+	local all: { default.Copy } = {}
+	for i = 1, 200 do
+		if i % 5 == 0 then
+			table.insert(all, { id = `folder-{i}` })
+		elseif i % 5 == 1 then
+			table.insert(all, { id = `local-{i}`, repository = `local:{i % 7}`, created = i })
+		else
+			table.insert(all, { id = `repo-{i}`, repository = `commit:r{i % 13}`, created = if i % 4 == 0 then nil else (250 - i) })
+		end
+	end
+	local function ids(list: { any }): string
+		local out = {}
+		for _, q in list do
+			table.insert(out, q.id)
+		end
+		return table.concat(out, ",")
+	end
+	local grouped = default.group_copies(all)
+	for _, p in all do
+		expect(ids(grouped[p.id])).to_be(ids(default.copies(p, all)))
+	end
+end)
+
 local DIALOG = `role:dialog "Edit project"`
 local function own_colour(app: any, command: string): string?
 	app:command(command)

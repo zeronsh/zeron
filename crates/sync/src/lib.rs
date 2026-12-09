@@ -1,6 +1,7 @@
 pub mod attachment_store;
 pub mod budget;
 pub mod chat_client;
+pub mod chat_export;
 pub mod chat_relay;
 pub mod chat_frames;
 pub mod dial;
@@ -22,4 +23,6 @@ pub use registry::{
 };
 pub use store::{DocsStore, PendingSidecarCorrection, StoreError};
 pub use store_recovery::{Recovery as StoreRecovery, corruption_seen, marker_path as store_check_marker, request_check as request_store_check};
-pub use types::{RoomStatsSnapshot, StaticUrl, SyncError, UrlProvider};
+pub use types::{
+    RoomStatsSnapshot, StaticUrl, SyncError, UrlProvider, http_status_error, parse_retry_after,
+};

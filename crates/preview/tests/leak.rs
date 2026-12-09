@@ -202,7 +202,7 @@ async fn remote_preview_churn_does_not_accumulate_tasks_or_memory() {
             let _ = peer_a.signal("b", message.signal).await;
         }
     });
-    let local = mux::local(Arc::new(NoLocal), stop.clone());
+    let local = mux::local(Arc::new(NoLocal), stop.clone()).unwrap();
     let (port, _listeners) = proxy::serve(
         Router {
             catalog: viewer_catalog.clone(),

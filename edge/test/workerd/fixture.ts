@@ -13,7 +13,7 @@ import {
 } from "../../src/cloud/routes";
 import type { Env } from "../../src/env";
 import { dialDeviceRoom } from "../../src/device-link";
-import { deviceParam, forward } from "../../src/forward";
+import { deviceParam, forward, isRegistryRowsSafeToRetry } from "../../src/forward";
 import { runnerChatGate, runnerDeviceGate } from "../../src/runner-access";
 import type { RunnerDrop } from "../../src/runner-revocation";
 import { previewRoute } from "../../src/preview-route";
@@ -25,7 +25,8 @@ import { handleUserDirectoryRoute } from "../../src/user-directory";
 import { handleOnboardingRoute } from "../../src/onboarding-routes";
 import { handlePluginKeyRoute } from "../../src/plugin-keys";
 import { handleAdminDashboard, isAdminHost } from "../../src/admin-ui";
-import { handleErrorIngest } from "../../src/errors";
+import { handleAuthRoute } from "../../src/auth-routes";
+import { handleErrorIngest, withEdgeFetchErrorHandling } from "../../src/errors";
 export { DeviceRoom } from "../../src/device-room";
 export { ChatRoom } from "../../src/chat-room";
 export { PreviewRoom } from "../../src/preview-room";
@@ -33,7 +34,9 @@ export { RegistryRoom } from "../../src/registry-room";
 export { CloudAccount } from "../../src/cloud/cloud-account";
 export { CloudIndex } from "../../src/cloud/cloud-index";
 export { UserDirectory } from "../../src/user-directory";
+export { PrReviewer } from "../../src/pr-reviewer-do";
 export { DeleteWorkflow, ProvisionWorkflow, SleepWorkflow, WakeWorkflow } from "../../src/cloud/workflows";
+export { AccountPurgeWorkflow } from "../../src/account-purge";
 
 export class TestLogRoom extends DurableObject {}
 
@@ -74,6 +77,10 @@ export class VaultStub extends WorkerEntrypoint {
     return this.answer("authorize", [caller, provider, devices], this.connections(caller));
   }
   disconnect(caller: Caller, provider: string) { return this.answer("disconnect", [caller, provider], STATUS); }
+  purgeUser(userId: string) {
+    vaultCalls.push({ method: "purgeUser", args: [userId] });
+    return { ok: true, value: { pendingRevocations: 0 } };
+  }
   enrollDevice(caller: Caller, req: unknown) { return this.answer("enrollDevice", [caller, req], STATUS); }
   revokeDevice(caller: Caller, deviceId: string) { return this.answer("revokeDevice", [caller, deviceId], STATUS); }
   setDisabled(caller: Caller, disabled: boolean) { return this.answer("setDisabled", [caller, disabled], STATUS); }
@@ -111,6 +118,9 @@ export class VaultStub extends WorkerEntrypoint {
     return this.answer("activateAccount", [caller, provider, slot], ACCOUNTS);
   }
   forgetAccount(caller: Caller, provider: string, slot: string) { return this.answer("forgetAccount", [caller, provider, slot], []); }
+  renameAccount(caller: Caller, provider: string, slot: string, displayName: string | null) {
+    return this.answer("renameAccount", [caller, provider, slot, displayName], ACCOUNTS);
+  }
   accountUsage(caller: Caller, provider: string, slot: string) {
     return this.answer("accountUsage", [caller, provider, slot], { body: { five_hour: { utilization: 10 } }, fetchedAt: 1 });
   }
@@ -192,6 +202,152 @@ export class VaultStub extends WorkerEntrypoint {
       missing: []
     });
   }
+  adminGithubAppInfo() {
+    vaultCalls.push({ method: "adminGithubAppInfo", args: [] });
+    return {
+      ok: true,
+      value: {
+        configured: true,
+        slug: "zeronsh",
+        installUrl: "https://github.com/apps/zeronsh/installations/new",
+        installations: [
+          {
+            id: 174087877,
+            target: "zeronsh",
+            targetType: "Organization",
+            repos: [
+              { fullName: "zeronsh/zeron", defaultBranch: "main", private: true, pushedAt: Date.now() }
+            ]
+          },
+          {
+            id: 999999999,
+            target: "external-customer",
+            targetType: "Organization",
+            repos: [
+              { fullName: "external-customer/private-app", defaultBranch: "main", private: true, pushedAt: Date.now() }
+            ]
+          }
+        ]
+      }
+    };
+  }
+  adminGithubBotToken(request: {
+    repo?: string;
+    owner?: string;
+    permissions?: "read" | "write";
+    ownerProofToken?: string;
+    expectedRepoId?: number;
+  }) {
+    vaultCalls.push({ method: "adminGithubBotToken", args: [request] });
+    const owner = (request.owner ?? request.repo?.split("/")[0] ?? "zeronsh").toLowerCase();
+    if (owner !== "zeronsh") {
+      const hasValidRepoId =
+        typeof request.expectedRepoId === "number" &&
+        Number.isSafeInteger(request.expectedRepoId) &&
+        request.expectedRepoId > 0;
+      if (!hasValidRepoId) {
+        return {
+          ok: false,
+          error: "forbidden",
+          message: `External repo "${request.repo ?? owner}" requires expectedRepoId.`,
+          status: 403
+        };
+      }
+      if (request.ownerProofToken && owner === "alice-work" && request.repo && request.ownerProofToken.includes("alice_work")) {
+        return {
+          ok: false,
+          error: "not_found",
+          message: `Zeron GitHub App is not installed on "${owner}"`,
+          status: 404
+        };
+      }
+      if (request.ownerProofToken && owner === "alice-gh" && request.repo) {
+        if (request.repo.toLowerCase() === "alice-gh/no-bot-app") {
+          return {
+            ok: false,
+            error: "not_found",
+            message: `Zeron GitHub App is not installed on "${owner}"`,
+            status: 404
+          };
+        }
+        if (request.repo.toLowerCase() === "alice-gh/personal-app" && request.expectedRepoId !== 5001) {
+          return {
+            ok: false,
+            error: "forbidden",
+            message: `Repository ID mismatch for "${request.repo}" (expected ${request.expectedRepoId}, live 5001).`,
+            status: 403
+          };
+        }
+        return {
+          ok: true,
+          value: {
+            token: "ghs_alice_bot_token",
+            expiresAt: Date.now() + 3600_000,
+            installationId: 7030001,
+            owner: "alice-gh",
+            appSlug: "zeronsh"
+          }
+        };
+      }
+      return {
+        ok: false,
+        error: "forbidden",
+        message: `Zeron Admin bot access is restricted to first-party Zeron organizations (blocked '${owner}').`,
+        status: 403
+      };
+    }
+    return {
+      ok: true,
+      value: {
+        token: "ghs_test_bot_token",
+        expiresAt: Date.now() + 3600_000,
+        installationId: 174087877,
+        owner: "zeronsh",
+        appSlug: "zeronsh"
+      }
+    };
+  }
+  adminGithubDeviceStart() {
+    vaultCalls.push({ method: "adminGithubDeviceStart", args: [] });
+    return {
+      ok: true,
+      value: {
+        deviceCode: "dev_code_123",
+        userCode: "ZRN1-2345",
+        verificationUri: "https://github.com/login/device",
+        expiresInSecs: 900,
+        intervalSecs: 5
+      }
+    };
+  }
+  adminGithubDevicePoll(deviceCode: string, intervalSecs: number) {
+    vaultCalls.push({ method: "adminGithubDevicePoll", args: [deviceCode, intervalSecs] });
+    if (deviceCode === "dev_code_done") {
+      return {
+        ok: true,
+        value: {
+          state: "connected",
+          tokens: {
+            accessToken: "ghu_test_admin_user",
+            login: "admin-gh",
+            avatarUrl: "https://avatars.githubusercontent.com/u/1?v=4"
+          }
+        }
+      };
+    }
+    return { ok: true, value: { state: "pending" } };
+  }
+  adminGithubRefreshUserToken(refreshToken: string) {
+    vaultCalls.push({ method: "adminGithubRefreshUserToken", args: [refreshToken] });
+    return {
+      ok: true,
+      value: {
+        accessToken: "ghu_refreshed_user",
+        expiresAt: Date.now() + 8 * 3600_000,
+        refreshToken: "ghr_new_refresh"
+      }
+    };
+  }
   calls() { return vaultCalls; }
 }
 
@@ -201,6 +357,11 @@ const json = (value: unknown, status = 200) =>
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    return withEdgeFetchErrorHandling(request, env, ctx, url, () => routeFixture(request, env, ctx, url));
+  }
+};
+
+const routeFixture = async (request: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> => {
     if (isAdminHost(url)) return handleAdminDashboard(request, env, url);
     const release = await releaseRoute(request, env, url);
     if (release) return release;
@@ -208,6 +369,8 @@ export default {
     if (modelList) return modelList;
     const errorIngest = await handleErrorIngest(request, env, url);
     if (errorIngest) return errorIngest;
+    const authRouted = await handleAuthRoute(request, env, url, ctx);
+    if (authRouted) return authRouted;
     const admin = await handleAdminRoute(request, env, url);
     if (admin) return admin;
     const billing = await handleBillingPublicRoute(request, env, url);
@@ -259,7 +422,20 @@ export default {
       const room = `reg1/${parts[1]}/${auth.userId}`;
       if (parts[2] === "ws") return forward(env.REGISTRY_ROOMS, room, request, auth, "/ws", `?${deviceParam(url).replace(/^&/, "")}`);
       if (parts[2] === "rows" || parts[2] === "push" || parts[2] === "stats") {
-        return forward(env.REGISTRY_ROOMS, room, request, auth, `/${parts[2]}`, url.search);
+        return forward(
+          env.REGISTRY_ROOMS,
+          room,
+          request,
+          auth,
+          `/${parts[2]}`,
+          url.search,
+          undefined,
+          undefined,
+          undefined,
+          parts[2] === "rows" && request.method === "GET"
+            ? { safeToRetry: isRegistryRowsSafeToRetry(url, auth) }
+            : undefined
+        );
       }
     }
     let chatRunner: RunnerDrop | undefined;
@@ -277,5 +453,4 @@ export default {
       return handleToolSidecarBlob(request, env, auth, parts[1], parts[2], 1024 * 1024);
     }
     return new Response("test fixture", { status: 404 });
-  }
 };

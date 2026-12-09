@@ -82,9 +82,10 @@ end
 type Source = { key: string, copies: { sessions.Project } }
 local sources = ui.computed(function(): { [string]: Source }
 	local all = sessions.projects:get()
+	local grouped = default.group_copies(all)
 	local out: { [string]: Source } = {}
 	for _, p in all do
-		local copies = default.copies(p, all)
+		local copies = grouped[p.id] or { p }
 		out[p.id] = { key = `{default.key(p)}@{copies[1].id}`, copies = copies }
 	end
 	return out

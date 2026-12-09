@@ -33,6 +33,7 @@ local function literal(list: { string }?): Node?
 	for _, v in list do
 		table.insert(rows, ui.text {
 			v,
+			literal = true,
 			font = "$font.mono",
 			text_size = "$font.size.sm",
 			line_height = "$font.line.sm",
@@ -52,9 +53,9 @@ local function named(list: { words.Item }?): Node?
 		table.insert(rows, ui.column {
 			w_full = true,
 			gap = "$zeron.space.hair",
-			ui.text { t.name, font = "$font.mono", text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.primary", wrap = true },
+			ui.text { t.name, literal = true, font = "$font.mono", text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.primary", wrap = true },
 			if t.description
-				then ui.text { t.description, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary", wrap = true }
+				then ui.text { t.description, literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary", wrap = true }
 				else nil,
 		})
 	end
@@ -307,7 +308,7 @@ local Sheet = ui.component(function(props: { it: any, elsewhere: string? }): Nod
 							items = "center",
 							flex_wrap = true,
 							author(it),
-							if v then ui.text { v, font = "$font.mono", text_size = "$font.size.sm", color = "$text.secondary" } else nil,
+							if v then ui.text { v, literal = true, font = "$font.mono", text_size = "$font.size.sm", color = "$text.secondary" } else nil,
 							if elsewhere then ds.Badge { ui.t("plugins.consent.on_device", { device = elsewhere }), icon = "laptop" } else nil,
 						},
 					},
@@ -352,7 +353,7 @@ local Sheet = ui.component(function(props: { it: any, elsewhere: string? }): Nod
 										table.insert(out, ui.column {
 											w_full = true,
 											gap = "$zeron.space.hair",
-											ui.text { d.title, text_size = "$font.size.sm", color = "$text.secondary" },
+											ui.text { d.title, literal = true, text_size = "$font.size.sm", color = "$text.secondary" },
 											literal(d.list),
 										})
 									end

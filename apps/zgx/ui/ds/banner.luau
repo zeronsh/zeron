@@ -79,6 +79,7 @@ function M.Callout(props: Props): Node
 		gap = "$zeron.space.hair",
 		ui.text {
 			props.title,
+			literal = true,
 			text_size = "$font.size.md",
 			line_height = "$font.line.md",
 			weight = "$font.weight.medium",
@@ -88,6 +89,7 @@ function M.Callout(props: Props): Node
 		if props.body
 			then ui.text {
 				props.body,
+				literal = true,
 				text_size = "$font.size.md",
 				line_height = "$font.line.md",
 				color = "$text.secondary",
@@ -140,7 +142,7 @@ function M.Banner(props: Props): Node
 			min_w = 0,
 			gap = "$space.2",
 			items = "center",
-			ui.text { props.title, shrink = 0, text_size = "$font.size.md", weight = "$font.weight.medium", color = "$text.primary" },
+			ui.text { props.title, literal = true, shrink = 0, text_size = "$font.size.md", weight = "$font.weight.medium", color = "$text.primary" },
 			if props.body
 				then FadeText { props.body, grow = 1, text_size = "$font.size.md", color = "$text.secondary" }
 				else nil,

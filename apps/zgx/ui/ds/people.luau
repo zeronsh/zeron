@@ -157,7 +157,7 @@ function M.Person(props: PersonProps): Node
 			color = "$text.primary",
 		},
 		if type(detail) == "string"
-			then ui.text { detail, text_size = "$font.size.sm", color = "$text.tertiary", shrink = 0 }
+			then ui.text { detail, literal = true, text_size = "$font.size.sm", color = "$text.tertiary", shrink = 0 }
 			else detail,
 	}
 end

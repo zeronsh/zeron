@@ -104,6 +104,32 @@ local function veil_tick(v: Veil)
 		end,
 	})
 end
+local function utf8_floor(s: string, k: number): number
+	local len = #s
+	if k <= 0 then
+		return 0
+	end
+	if k >= len then
+		return len
+	end
+	while k > 0 and bit32.band(string.byte(s, k + 1), 0xC0) == 0x80 do
+		k -= 1
+	end
+	return k
+end
+local function utf8_ceil(s: string, k: number): number
+	local len = #s
+	if k <= 0 then
+		return 0
+	end
+	if k >= len then
+		return len
+	end
+	while k < len and bit32.band(string.byte(s, k + 1), 0xC0) == 0x80 do
+		k += 1
+	end
+	return k
+end
 local function is_md_syntax(b: number): boolean
 	return b == 42 or b == 95 or b == 126 or b == 96 or b == 91 or b == 93 or b == 92
 end
@@ -140,11 +166,7 @@ local function syntax_covered(old: string, new: string, p: number): number?
 	if i <= olen then
 		return nil
 	end
-	local covered = j - 1
-	while covered > 0 and covered < nlen and bit32.band(string.byte(new, covered + 1), 0xC0) == 0x80 do
-		covered -= 1
-	end
-	return covered
+	return utf8_floor(new, j - 1)
 end
 local function veil_chunks(v: Veil, id: string, text: string, seed: boolean?): { VeilChunk }
 	local e = v.elems[id]
@@ -159,42 +181,45 @@ local function veil_chunks(v: Veil, id: string, text: string, seed: boolean?): {
 		while p < most and string.byte(text, p + 1) == string.byte(e.text, p + 1) do
 			p += 1
 		end
-		while p > 0 and p < #text and bit32.band(string.byte(text, p + 1), 0xC0) == 0x80 do
-			p -= 1
-		end
+		p = utf8_floor(text, p)
 		local covered = p
 		local shifted = false
 		if p < #e.text then
 			local repaired = syntax_covered(e.text, text, p)
 			if repaired then
-				covered = repaired
+				covered = utf8_floor(text, repaired)
 				shifted = true
 			end
 		end
 		local kept: { VeilChunk } = {}
+		local prev_to = 0
 		if shifted then
 			local delta = covered - #e.text
 			for _, c in e.chunks do
 				if c.to <= p then
-					table.insert(kept, c)
+					c.from = math.max(utf8_floor(text, c.from), prev_to)
+					c.to = utf8_floor(text, c.to)
 				elseif c.from < p then
-					c.to = math.clamp(c.to + delta, p, covered)
-					if c.from < c.to then
-						table.insert(kept, c)
-					end
+					c.from = math.max(utf8_floor(text, c.from), prev_to)
+					c.to = utf8_floor(text, math.clamp(c.to + delta, p, covered))
 				else
-					c.from = math.clamp(c.from + delta, p, covered)
-					c.to = math.clamp(c.to + delta, p, covered)
-					if c.from < c.to then
-						table.insert(kept, c)
-					end
+					c.from = math.max(utf8_floor(text, math.clamp(c.from + delta, p, covered)), prev_to)
+					c.to = utf8_floor(text, math.clamp(c.to + delta, p, covered))
+				end
+				if c.from < c.to then
+					prev_to = c.to
+					table.insert(kept, c)
 				end
 			end
 		else
 			for _, c in e.chunks do
 				if c.from < p then
-					c.to = math.min(c.to, p)
-					table.insert(kept, c)
+					c.from = math.max(utf8_floor(text, c.from), prev_to)
+					c.to = utf8_floor(text, math.min(c.to, p))
+					if c.from < c.to then
+						prev_to = c.to
+						table.insert(kept, c)
+					end
 				end
 			end
 		end
@@ -257,7 +282,7 @@ end
 local function veil_pieces(fading: { VeilChunk }, from: number, to: number, piece: (s: number, e: number, c: VeilChunk?) -> ())
 	local at = from
 	for _, c in fading do
-		local s, e = math.max(c.from + 1, from), math.min(c.to, to)
+		local s, e = math.max(c.from + 1, at), math.min(c.to, to)
 		if s <= e then
 			if s > at then
 				piece(at, s - 1, nil)
@@ -601,40 +626,67 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 			table.insert(props, ui.span(span))
 			return
 		end
+		if #fading > 0 and #marks == 0 and span[1] == text and veil and span.padding then
+			local newest: VeilChunk? = nil
+			veil_pieces(fading, from, to, function(_s: number, _e: number, c: VeilChunk?)
+				newest = c or newest
+			end)
+			if newest then
+				span.color = veil_color(veil, span.color or props.color, newest)
+			end
+			table.insert(props, ui.span(span))
+			return
+		end
 		if #fading > 0 and #marks == 0 and span[1] == text and veil then
-			veil_pieces(fading, from, to, function(s: number, e: number, c: VeilChunk?)
+			local cur_b = 0
+			veil_pieces(fading, from, to, function(_s: number, e: number, c: VeilChunk?)
+				local hi = if e >= to then #text else utf8_floor(text, e - from + 1)
+				if hi <= cur_b then
+					return
+				end
 				local piece = table.clone(span)
-				piece[1] = string.sub(text, s - from + 1, e - from + 1)
+				piece[1] = string.sub(text, cur_b + 1, hi)
+				cur_b = hi
 				if c then
 					piece.color = veil_color(veil, span.color or props.color, c)
 				end
 				table.insert(props, ui.span(piece))
 			end)
+			if cur_b < #text then
+				local rest = table.clone(span)
+				rest[1] = string.sub(text, cur_b + 1)
+				table.insert(props, ui.span(rest))
+			end
 			return
 		end
 		if #marks == 0 or span[1] ~= text then
 			table.insert(props, ui.span(span))
 			return
 		end
-		local at = from
+		local cur_b = 0
 		for i, m in marks do
 			local s, e = math.max(m[1], from), math.min(m[2], to)
 			if s <= e then
-				if s > at then
+				local lo = math.max(utf8_floor(text, s - from), cur_b)
+				local hi = utf8_ceil(text, e - from + 1)
+				if lo > cur_b then
 					local before = table.clone(span)
-					before[1] = string.sub(text, at - from + 1, s - from)
+					before[1] = string.sub(text, cur_b + 1, lo)
 					table.insert(props, ui.span(before))
+					cur_b = lo
 				end
-				local hit = table.clone(span)
-				hit[1] = string.sub(text, s - from + 1, e - from + 1)
-				hit.bg = if base + i == cur then "$zeron.editor.match_current" else "$zeron.editor.match"
-				table.insert(props, ui.span(hit))
-				at = e + 1
+				if hi > cur_b then
+					local hit = table.clone(span)
+					hit[1] = string.sub(text, cur_b + 1, hi)
+					hit.bg = if base + i == cur then "$zeron.editor.match_current" else "$zeron.editor.match"
+					table.insert(props, ui.span(hit))
+					cur_b = hi
+				end
 			end
 		end
-		if at <= to then
+		if cur_b < #text then
 			local rest = table.clone(span)
-			rest[1] = string.sub(text, at - from + 1)
+			rest[1] = string.sub(text, cur_b + 1)
 			table.insert(props, ui.span(rest))
 		end
 	end
@@ -946,24 +998,29 @@ local function code_text(text: string, lang: string, wrap: boolean?, find: CodeF
 	local function cut(t: string, color: any)
 		local from, to = pos + 1, pos + #t
 		pos = to
-		local at = from
+		local cur_b = 0
 		for i, m in marks do
 			local s, e = math.max(m[1], from), math.min(m[2], to)
 			if s <= e then
-				if s > at then
-					table.insert(props, ui.span { string.sub(t, at - from + 1, s - from), color = color, literal = true })
+				local lo = math.max(utf8_floor(t, s - from), cur_b)
+				local hi = utf8_ceil(t, e - from + 1)
+				if lo > cur_b then
+					table.insert(props, ui.span { string.sub(t, cur_b + 1, lo), color = color, literal = true })
+					cur_b = lo
 				end
-				table.insert(props, ui.span {
-					string.sub(t, s - from + 1, e - from + 1),
-					color = color,
-					literal = true,
-					bg = if base + i == cur then "$zeron.editor.match_current" else "$zeron.editor.match",
-				})
-				at = e + 1
+				if hi > cur_b then
+					table.insert(props, ui.span {
+						string.sub(t, cur_b + 1, hi),
+						color = color,
+						literal = true,
+						bg = if base + i == cur then "$zeron.editor.match_current" else "$zeron.editor.match",
+					})
+					cur_b = hi
+				end
 			end
 		end
-		if at <= to then
-			table.insert(props, ui.span { string.sub(t, at - from + 1), color = color, literal = true })
+		if cur_b < #t then
+			table.insert(props, ui.span { string.sub(t, cur_b + 1), color = color, literal = true })
 		end
 	end
 	local function piece(t: string, color: string?)
@@ -971,10 +1028,19 @@ local function code_text(text: string, lang: string, wrap: boolean?, find: CodeF
 			cut(t, color)
 			return
 		end
-		local from = pos + 1
-		veil_pieces(fading, from, pos + #t, function(s: number, e: number, c: VeilChunk?)
-			cut(string.sub(t, s - from + 1, e - from + 1), if c then veil_color(veil.veil, color or props.color, c) else color)
+		local from, to = pos + 1, pos + #t
+		local cur_b = 0
+		veil_pieces(fading, from, to, function(_s: number, e: number, c: VeilChunk?)
+			local hi = if e >= to then #t else utf8_floor(t, e - from + 1)
+			if hi <= cur_b then
+				return
+			end
+			cut(string.sub(t, cur_b + 1, hi), if c then veil_color(veil.veil, color or props.color, c) else color)
+			cur_b = hi
 		end)
+		if cur_b < #t then
+			cut(string.sub(t, cur_b + 1), color)
+		end
 	end
 	if Syntax.highlighter(lang) == nil then
 		piece(text)
@@ -1509,6 +1575,7 @@ local function kept<T>(key: string): { get: (string) -> T?, set: (string, T) -> 
 end
 local HEIGHTS = kept("markdown_window_heights") :: { get: (string) -> number?, set: (string, number) -> () }
 local NEAR = kept("markdown_window_near") :: { get: (string) -> boolean?, set: (string, boolean) -> () }
+local EMPTY_BLOCKS: { MarkdownBlock } = {}
 local OVERSCAN = 600
 local CHUNK = 16
 
@@ -1719,6 +1786,11 @@ return function(props: Props): Node
 		local r = ui.ref()
 		local returning = false
 		local seen: boolean? = nil
+		local flips = 0
+		local flip_reset = false
+		local latched = ui.use_state(false)
+		local latched_off, latched_vw, latched_vh = 0, 0, 0
+		local viewport_moved = false
 		local function judge(): boolean
 			if seen == nil then
 				return near:peek()
@@ -1726,7 +1798,47 @@ return function(props: Props): Node
 			local live = w.live
 			local c = if find then find.current() else nil
 			local holds = c ~= nil and find ~= nil and c.key == w.key and (c.block - 1) // CHUNK + 1 == at
-			local shows = (live ~= nil and live() and last()) or holds or seen :: boolean
+			local raw_shows = (live ~= nil and live() and last()) or holds or seen :: boolean
+			local shows = raw_shows
+			if near:peek() ~= shows then
+				flips += 1
+				if not flip_reset then
+					flip_reset = true
+					ui.after(0, function()
+						flips = 0
+						flip_reset = false
+						if latched:peek() then
+							local recheck = viewport_moved
+							viewport_moved = false
+							latched_off = w.offset:peek()
+							latched_vw = w.view.width or 0
+							latched_vh = w.view.height or 0
+							if recheck and seen == false then
+								latched:set(false)
+								judge()
+							end
+						else
+							viewport_moved = false
+						end
+					end)
+				end
+				if flips >= 6 then
+					shows = true
+					if not raw_shows then
+						latched_off = w.offset:peek()
+						latched_vw = w.view.width or 0
+						latched_vh = w.view.height or 0
+						viewport_moved = false
+						if not latched:peek() then
+							latched:set(true)
+						end
+					end
+				end
+			end
+			if raw_shows and latched:peek() then
+				viewport_moved = false
+				latched:set(false)
+			end
 			if NEAR.get(k) ~= shows then
 				NEAR.set(k, shows)
 			end
@@ -1736,6 +1848,24 @@ return function(props: Props): Node
 			end
 			return shows
 		end
+		ui.effect(function()
+			if not latched:get() then
+				return
+			end
+			local off = w.offset:get()
+			local vw, vh = w.view.width or 0, w.view.height or 0
+			local resized = math.abs(vw - latched_vw) >= 0.5 or math.abs(vh - latched_vh) >= 0.5
+			local scrolled = math.abs(off - latched_off) >= 0.5
+			if resized or scrolled then
+				if flips == 0 then
+					viewport_moved = false
+					latched:set(false)
+					judge()
+				elseif resized then
+					viewport_moved = true
+				end
+			end
+		end)
 		judges[at] = judge
 		return ui.div {
 			ref = r,
@@ -1785,7 +1915,7 @@ return function(props: Props): Node
 						min_w = 0,
 						gap = "$space.4",
 						ui.each(ui.computed(function(): { MarkdownBlock }
-							return run:get()
+							return run:get() or EMPTY_BLOCKS
 						end), function(b: MarkdownBlock, i: number)
 							local n = (at - 1) * CHUNK + i
 							return marked(b, n, q, if n == cur_block then cur_k else 0, settled_run)
@@ -1883,7 +2013,8 @@ return function(props: Props): Node
 			end)
 			column[1] = ui.each(runs, function(run: any, _i: any, row: State<any>)
 				return windowed(ui.computed(function(): { MarkdownBlock }
-					return row:get().blocks
+					local r = row:get()
+					return if r then r.blocks else EMPTY_BLOCKS
 				end) :: any, run.at, function(): number
 					return runs:len() - run.at
 				end)

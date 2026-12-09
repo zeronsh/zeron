@@ -16,6 +16,7 @@ export interface ExchangeResult {
   readonly user: {
     readonly id: string;
     readonly email: string;
+    readonly emailVerified: boolean;
     readonly firstName: string | null;
     readonly lastName: string | null;
   };
@@ -38,6 +39,7 @@ export interface OrgMembership {
 interface WireUser {
   id: string;
   email: string;
+  email_verified?: boolean;
   first_name: string | null;
   last_name: string | null;
 }
@@ -94,6 +96,7 @@ export const exchange = async (env: Env, apiKey: string, code: string): Promise<
     user: {
       id: r.user.id,
       email: r.user.email,
+      emailVerified: r.user.email_verified === true,
       firstName: r.user.first_name,
       lastName: r.user.last_name
     },
@@ -205,6 +208,7 @@ const errorCode = async (res: Response): Promise<string | undefined> => {
 export interface WireProfile {
   readonly id: string;
   readonly email: string;
+  readonly email_verified?: boolean;
   readonly first_name: string | null;
   readonly last_name: string | null;
   readonly profile_picture_url: string | null;
@@ -267,6 +271,7 @@ const listAll = async <T>(apiKey: string, path: string, params: Record<string, s
 const profileOf = (u: WireProfile): WireProfile => ({
   id: u.id,
   email: u.email,
+  email_verified: u.email_verified === true,
   first_name: u.first_name ?? null,
   last_name: u.last_name ?? null,
   profile_picture_url: u.profile_picture_url ?? null,
@@ -291,6 +296,13 @@ export const updateUserName = async (
       })
     )
   );
+
+export const findUserByEmail = async (apiKey: string, email: string): Promise<WireProfile | undefined> => {
+  const query = new URLSearchParams({ email: email.trim().toLowerCase(), limit: "1" });
+  const page = await ok<{ data: WireProfile[] }>(await call(apiKey, "GET", `/user_management/users?${query}`));
+  const found = page.data[0];
+  return found ? profileOf(found) : undefined;
+};
 
 export const deleteUser = async (apiKey: string, userId: string): Promise<void> => {
   const res = await call(apiKey, "DELETE", `/user_management/users/${encodeURIComponent(userId)}`);

@@ -15,3 +15,24 @@ if (process.env.GITHUB_ACTIONS === "true" && process.env.SKIP_ADMIN_BUILD !== "1
     stdio: "inherit",
   });
 }
+
+// Apply pending remote D1 migrations (ERRORS_DB) before `npx wrangler deploy`
+// runs in `.github/workflows/deploy.yml` (`name: deploy`). Exits non-zero on
+// failure so Worker deployment aborts if migration fails.
+if (
+  process.env.GITHUB_ACTIONS === "true" &&
+  process.env.GITHUB_WORKFLOW === "deploy" &&
+  process.env.CLOUDFLARE_API_TOKEN &&
+  process.env.SKIP_D1_MIGRATIONS !== "1"
+) {
+  const envFlag = process.env.CLOUDFLARE_ENV ? `--env=${process.env.CLOUDFLARE_ENV}` : "--env=";
+  execFileSync(
+    process.platform === "win32" ? "npx.cmd" : "npx",
+    ["wrangler", "d1", "migrations", "apply", "ERRORS_DB", "--remote", envFlag],
+    {
+      cwd: join(here, ".."),
+      stdio: "inherit",
+      env: { ...process.env, CI: "true" },
+    }
+  );
+}

@@ -19,6 +19,7 @@ env:
 jobs:
   zgx-macos:
     runs-on: macos-latest
+    environment: ${{ github.ref == 'refs/heads/main' && 'ci-cache' || '' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -29,7 +30,14 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: ./.github/actions/setup-sccache
+        with:
+          write-token: ${{ secrets.CI_CACHE_WRITE_TOKEN }}
+      - id: ghostty-r2
+        name: Restore zgx-ghostty cache from R2
+        run: bash scripts/ci/ghostty-cache.sh restore
+      - if: steps.ghostty-r2.outputs.hit != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/Library/Caches/zgx-ghostty
           key: zgx-ghostty-${{ hashFiles('apps/zgx/Cargo.lock') }}
@@ -53,24 +61,17 @@ jobs:
           mkdir -p "$bin"
           tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$bin" cargo-nextest
           echo "$bin" >> "$GITHUB_PATH"
-      - id: zgx-rev
-        name: The zgx rev apps/zgx pins
-        run: echo "rev=$(sed -n 's/^zgx = .*rev = "\([0-9a-f]*\)".*/\1/p' apps/zgx/Cargo.toml)" >> "$GITHUB_OUTPUT"
-      - id: zgx-cli
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ~/zgx-cli
-          key: zgx-cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.zgx-rev.outputs.rev }}
-      - name: zgx CLI
-        if: steps.zgx-cli.outputs.cache-hit != 'true'
+      - name: Fetch prebuilt zgx CLI
         env:
-          REV: ${{ steps.zgx-rev.outputs.rev }}
-        run: |
-          test -n "$REV"
-          CARGO_TARGET_DIR="$RUNNER_TEMP/zgx-cli-target" cargo install --locked \
-            --git https://github.com/zeronsh/zgx --rev "$REV" zgx-script --bin zgx --features inspect --root ~/zgx-cli
+          CI_CACHE_WRITE_TOKEN: ${{ secrets.CI_CACHE_WRITE_TOKEN }}
+        run: bash scripts/ci/fetch-zgx-cli.sh
       - name: apps/zgx unit tests
         run: scripts/ci/test-zgx.sh rust
+      - name: Save zgx-ghostty cache to R2
+        if: github.ref == 'refs/heads/main'
+        env:
+          CI_CACHE_WRITE_TOKEN: ${{ secrets.CI_CACHE_WRITE_TOKEN }}
+        run: bash scripts/ci/ghostty-cache.sh save
       - name: apps/zgx integration tests
         if: ${{ !cancelled() }}
         run: scripts/ci/test-zgx.sh tests
@@ -83,6 +84,9 @@ jobs:
           cargo nextest run --config-file scripts/ci/nextest.toml --locked --no-fail-fast \
             -p zeron-engine --lib --test plugin_services \
             -E 'binary(plugin_services) | test(/plugins::/)'
+      - name: Compiler cache stats
+        if: always()
+        run: sccache --show-stats || true
       - name: Record the pass (CI skips this job while its inputs stay the same)
         if: inputs.pass-key != ''
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -92,40 +96,48 @@ jobs:
 
   zgx-linux:
     runs-on: ubuntu-24.04
+    environment: ${{ github.ref == 'refs/heads/main' && 'ci-cache' || '' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Restore apt packages
+        id: apt-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/apt-debs/*.deb
+          key: apt-debs-v2-desktop-${{ hashFiles('scripts/ci/apt-install.sh') }}
       - name: System packages (zgx-beta.yml's)
         run: >-
           bash scripts/ci/apt-install.sh
           libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev
           libx11-xcb-dev libfontconfig1-dev libfreetype-dev libasound2-dev libvulkan-dev
           pkg-config cmake libwebkit2gtk-4.1-dev libjson-glib-dev
-          mesa-vulkan-drivers
-      - name: Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+          mesa-vulkan-drivers mold
+      - name: Save apt packages
+        if: github.ref == 'refs/heads/main' && steps.apt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/apt-debs/*.deb
+          key: apt-debs-v2-desktop-${{ hashFiles('scripts/ci/apt-install.sh') }}
+      - name: Rust toolchain and fast linker
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          if command -v mold >/dev/null 2>&1; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
+      - uses: ./.github/actions/setup-sccache
+        with:
+          write-token: ${{ secrets.CI_CACHE_WRITE_TOKEN }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: zgx-tests
           workspaces: apps/zgx -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-      - id: zgx-rev
-        name: The zgx rev apps/zgx pins
-        run: echo "rev=$(sed -n 's/^zgx = .*rev = "\([0-9a-f]*\)".*/\1/p' apps/zgx/Cargo.toml)" >> "$GITHUB_OUTPUT"
-      - id: zgx-cli
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ~/zgx-cli
-          key: zgx-cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.zgx-rev.outputs.rev }}
-      - name: zgx CLI
-        if: steps.zgx-cli.outputs.cache-hit != 'true'
+      - name: Fetch prebuilt zgx CLI
         env:
-          REV: ${{ steps.zgx-rev.outputs.rev }}
-        run: |
-          test -n "$REV"
-          CARGO_TARGET_DIR="$RUNNER_TEMP/zgx-cli-target" cargo install --locked \
-            --git https://github.com/zeronsh/zgx --rev "$REV" zgx-script --bin zgx --features inspect --root ~/zgx-cli
+          CI_CACHE_WRITE_TOKEN: ${{ secrets.CI_CACHE_WRITE_TOKEN }}
+        run: bash scripts/ci/fetch-zgx-cli.sh
       - name: apps/zgx unit tests
         run: scripts/ci/test-zgx.sh rust
       - name: apps/zgx integration tests
@@ -134,6 +146,9 @@ jobs:
       - name: apps/zgx Luau UI tests
         if: ${{ !cancelled() }}
         run: scripts/ci/test-zgx.sh ui ~/zgx-cli/bin/zgx
+      - name: Compiler cache stats
+        if: always()
+        run: sccache --show-stats || true
       - name: Record the pass (CI skips this job while its inputs stay the same)
         if: inputs.pass-key != ''
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
