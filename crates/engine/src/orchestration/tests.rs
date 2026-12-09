@@ -4149,3 +4149,33 @@ async fn a_thread_that_reports_itself_onto_a_card_never_speaks_for_it() {
     let word = placed(&core, &card).word.expect("its word");
     assert_eq!((word.from.as_str(), word.state), ("geese-t2", ReportState::Done));
 }
+
+#[tokio::test]
+async fn a_stopped_orchestrator_with_its_queue_held_is_told_of_not_nudged() {
+    let (_temp, core) = core().await;
+    // On this device: its queue is held here.
+    let o = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Here","goal":"g","deviceId":core.device_id}))
+        .await
+        .unwrap();
+    chat(&core, "here-t1", "Phase 1 thread", None).await;
+    op(&core, Caller::Local, json!({"op":"addToCrew","orchestratorId":o,"chatId":"here-t1"})).await.unwrap();
+    let card = op(&core, agent(&o), json!({"op":"upsertItem","item":{"title":"Phase 1: ship","state":"active","threads":["here-t1"]}}))
+        .await
+        .unwrap();
+    chat_row(&core, "here-t1", zeron_proto::SessionStatus::Idle, Some(zeron_proto::DoneStatus::Completed)).await;
+    let ids = vec![card];
+    let rpc = core.rpc_service();
+    // The person stopped it: its turn ended interrupted, its queue held.
+    chat_row(&core, &o, zeron_proto::SessionStatus::Idle, Some(zeron_proto::DoneStatus::Interrupted)).await;
+    assert!(core.doc_host.hold_queue(&o));
+    let t0 = chrono::Utc::now() + chrono::Duration::minutes(5);
+    let at = |mins: i64| t0 + chrono::Duration::minutes(mins);
+    for t in [t0, at(3), at(11)] {
+        rpc.derive_all(&ids, t);
+    }
+    assert!(nudges_to(&core, &o).is_empty(), "nothing queued for a stopped orchestrator");
+    assert!(core.doc_host.queue_held(&o), "its queue stays held");
+    let open = open_stall_asks(&core);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert!(open[0].context.as_deref().is_some_and(|c| c.starts_with("It was stopped, and its queue is paused.")), "{:?}", open[0].context);
+}

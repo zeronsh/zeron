@@ -916,6 +916,13 @@ impl EngineRpc {
                 let standing = Thread::of(chat, session, rows.progress.get(&o.id), local.contains(&o.id), now);
                 let turn = session.is_some_and(|s| matches!(s.status, SessionStatus::Working | SessionStatus::AwaitingInput));
                 let archived = o.archived || chat.is_none_or(|c| c.archived);
+                // (Held only on its host: `queue_held` asks that, and holds
+                // outlive the run its session row came from.)
+                let queue_held = self.doc_host_ref().queue_held(&o.id);
+                // Stopped by the person with its queue held: a nudge would
+                // run it and let its queue go, so the notice tells of it
+                // instead (`CantAct::Stopped`).
+                let stopped = matches!(standing, Thread::Stopped { .. }) && queue_held;
                 owner_state = Some(OwnerState {
                     name: o.name.clone(),
                     paused: o.paused,
@@ -923,10 +930,10 @@ impl EngineRpc {
                     standing: standing.clone(),
                     limited: session.and_then(|s| s.limited.as_ref()).filter(|l| l.waiting()).map(|l| l.until),
                     started_at: session.and_then(|s| s.started_at),
-                    queue_held: local.contains(&o.id) && self.doc_host_ref().queue_held(&o.id),
+                    queue_held,
                 });
                 Owner {
-                    wakeable: o.kind == OrchestratorKind::Standard && !o.paused && !archived,
+                    wakeable: o.kind == OrchestratorKind::Standard && !o.paused && !archived && !stopped,
                     live: standing.live(),
                     started_at: session.and_then(|s| s.started_at),
                     ended_at: session.filter(|_| !turn).and_then(|s| s.last_turn_outcome.map(|o| o.finished_at)),
