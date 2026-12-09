@@ -212,12 +212,14 @@ impl CoreClient {
     }
 
     pub fn set_session_config(&self, chat_id: String, config: ChatConfig) -> CoreResult<()> {
-        let mut config: zc::ChatConfig = config.try_into()?;
-        if let Some(current) = self.client.session_config(&chat_id) {
-            config.access = current.access;
-            config.plan = current.plan;
-        }
-        Ok(self.client.set_session_config(&chat_id, &config)?)
+        let config: zc::ChatConfig = config.try_into()?;
+        Ok(self.client.update_session_config_fields(
+            &chat_id,
+            config.harness,
+            config.model,
+            config.reasoning,
+            config.model_options,
+        )?)
     }
 
     pub fn delete_session(&self, chat_id: String) -> CoreResult<()> {

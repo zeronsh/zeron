@@ -3599,3 +3599,133 @@ fn a_cloud_agent_choice_made_elsewhere_keeps_the_others() {
     assert_eq!(choices.zeron_mcp_only, Some(true));
     assert_eq!(choices.code_mode, Some(false));
 }
+
+#[test]
+fn update_chat_config_fields_preserves_policy_and_refuses_unparseable_policy() {
+    let mut doc = RegistryDoc::new("phone");
+
+    // 1. Existing valid config: keeps live access, plan, sandbox, and typed modelOptions.
+    let mut valid = chat("chat-valid", "desktop");
+    let mut opts = serde_json::Map::new();
+    opts.insert("fast".into(), json!(true));
+    valid.config = Some(ChatConfig {
+        harness: zeron_proto::HarnessId::Codex,
+        model: Some("gpt-5.4".into()),
+        reasoning: Some(zeron_proto::ReasoningLevel::Medium),
+        model_options: opts.clone(),
+        sandbox: zeron_proto::SandboxLevel::ReadOnly,
+        access: zeron_proto::AccessMode::Auto,
+        plan: true,
+    });
+    doc.upsert_chat(&valid).unwrap();
+
+    let mut stringified = serde_json::Map::new();
+    stringified.insert("fast".into(), json!("true"));
+    assert!(
+        doc.update_chat_config_fields(
+            "chat-valid",
+            zeron_proto::HarnessId::Codex,
+            Some("gpt-5.4-mini".into()),
+            Some(zeron_proto::ReasoningLevel::High),
+            stringified,
+        )
+        .unwrap()
+    );
+    let after = doc.chat("chat-valid").unwrap().unwrap().config.unwrap();
+    assert_eq!(after.harness, zeron_proto::HarnessId::Codex);
+    assert_eq!(after.model.as_deref(), Some("gpt-5.4-mini"));
+    assert_eq!(after.reasoning, Some(zeron_proto::ReasoningLevel::High));
+    assert_eq!(after.model_options, opts);
+    assert_eq!(after.sandbox, zeron_proto::SandboxLevel::ReadOnly);
+    assert_eq!(after.access, zeron_proto::AccessMode::Auto);
+    assert!(after.plan);
+
+    // 2. Provider switch clears modelOptions while still preserving policy.
+    assert!(
+        doc.update_chat_config_fields(
+            "chat-valid",
+            zeron_proto::HarnessId::ClaudeCode,
+            Some("claude-opus-4-6".into()),
+            None,
+            serde_json::Map::new(),
+        )
+        .unwrap()
+    );
+    let switched = doc.chat("chat-valid").unwrap().unwrap().config.unwrap();
+    assert_eq!(switched.harness, zeron_proto::HarnessId::ClaudeCode);
+    assert!(switched.model_options.is_empty());
+    assert_eq!(switched.access, zeron_proto::AccessMode::Auto);
+    assert_eq!(switched.sandbox, zeron_proto::SandboxLevel::ReadOnly);
+    assert!(switched.plan);
+
+    // 3. Unparseable future access policy: refuses to overwrite the raw CRDT value.
+    let mut future = chat("chat-future", "desktop");
+    future.config = None;
+    doc.upsert_chat(&future).unwrap();
+    doc.write(
+        KIND_CHATS,
+        "chat-future",
+        OpKind::Update,
+        fields([(
+            "config",
+            json!({
+                "harness": "codex",
+                "model": "gpt-5.4",
+                "sandbox": "workspace-write",
+                "access": "future-access",
+                "plan": true
+            }),
+        )]),
+    );
+    assert!(
+        !doc.update_chat_config_fields(
+            "chat-future",
+            zeron_proto::HarnessId::Codex,
+            Some("gpt-5.4-mini".into()),
+            None,
+            serde_json::Map::new(),
+        )
+        .unwrap()
+    );
+    let row = doc.overlay_row(KIND_CHATS, "chat-future").unwrap();
+    let stored = row.fields.get("config").unwrap();
+    assert_eq!(stored["model"], "gpt-5.4");
+    assert_eq!(stored["access"], "future-access");
+
+    // 4. Same-provider model edit preserves an unknown future reasoning string verbatim.
+    let mut future_reasoning = chat("chat-future-reasoning", "desktop");
+    future_reasoning.config = None;
+    doc.upsert_chat(&future_reasoning).unwrap();
+    doc.write(
+        KIND_CHATS,
+        "chat-future-reasoning",
+        OpKind::Update,
+        fields([(
+            "config",
+            json!({
+                "harness": "codex",
+                "model": "gpt-5.4",
+                "reasoning": "future-reasoning-tier",
+                "sandbox": "workspace-write",
+                "access": "auto"
+            }),
+        )]),
+    );
+    assert!(
+        doc.update_chat_config_fields(
+            "chat-future-reasoning",
+            zeron_proto::HarnessId::Codex,
+            Some("gpt-5.4-mini".into()),
+            None,
+            serde_json::Map::new(),
+        )
+        .unwrap()
+    );
+    let row = doc
+        .overlay_row(KIND_CHATS, "chat-future-reasoning")
+        .unwrap();
+    let stored = row.fields.get("config").unwrap();
+    assert_eq!(stored["model"], "gpt-5.4-mini");
+    assert_eq!(stored["reasoning"], "future-reasoning-tier");
+    assert_eq!(stored["access"], "auto");
+}

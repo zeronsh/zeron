@@ -6,7 +6,9 @@ use std::time::Duration;
 use chrono::{TimeZone, Utc};
 use tokio_util::sync::CancellationToken;
 use zeron_doc::RegistryDoc;
-use zeron_proto::{Chat, ChatConfig, SidebarPinChange, SidebarSectionChange};
+use zeron_proto::{
+    Chat, ChatConfig, HarnessId, ReasoningLevel, SidebarPinChange, SidebarSectionChange,
+};
 
 use crate::attachments::{self, AttachmentCache};
 use crate::auth::TokenProvider;
@@ -1029,6 +1031,42 @@ impl Client {
             ));
         }
         self.chat_write(chat_id, |doc| doc.set_chat_config(chat_id, config))
+    }
+
+    pub fn update_session_config_fields(
+        &self,
+        chat_id: &str,
+        harness: HarnessId,
+        model: Option<String>,
+        reasoning: Option<ReasoningLevel>,
+        model_options: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<()> {
+        let can_switch = self.inner.workspace.chat(chat_id).is_some_and(|chat| {
+            self.inner
+                .host_capabilities(&chat.device_id, None)
+                .provider_switch
+        });
+        let mut switch_blocked = false;
+        let updated = self.inner.registry_write(|doc| {
+            let Some(current) = doc.chat(chat_id)?.and_then(|chat| chat.config) else {
+                return Ok(false);
+            };
+            if current.harness != harness && !can_switch {
+                switch_blocked = true;
+                return Ok(false);
+            }
+            doc.update_chat_config_fields(chat_id, harness, model, reasoning, model_options)
+        })?;
+        if switch_blocked {
+            return Err(ClientError::Unsupported(
+                "This chat's computer needs a newer Zeron to switch provider.".into(),
+            ));
+        }
+        if updated {
+            Ok(())
+        } else {
+            Err(ClientError::NotFound(chat_id.to_owned()))
+        }
     }
 
     pub fn delete_session(&self, chat_id: &str) -> Result<()> {

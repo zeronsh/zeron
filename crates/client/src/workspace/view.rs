@@ -454,12 +454,20 @@ fn build_row(chat: &Chat, rc: &RowContext<'_>, cx: &DeriveContext<'_>) -> Arc<Se
         });
     let device = rc.devices.get(chat.device_id.as_str());
     let config = chat.config.as_ref();
-    let harness = config.and_then(|c| {
-        serde_json::to_value(c.harness)
-            .ok()?
-            .as_str()
-            .map(str::to_owned)
-    });
+    let harness = config
+        .and_then(|c| {
+            serde_json::to_value(c.harness)
+                .ok()?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            chat.harness_session_harness
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .map(str::to_owned)
+        });
     let model = config.and_then(|c| c.model.clone());
     let reasoning = config
         .and_then(|c| c.reasoning)
@@ -985,5 +993,41 @@ mod tests {
         let row = snapshot.session("parent").unwrap();
         assert_eq!(row.indicator, ChatIndicator::Waiting);
         assert!(row.waiting_on.is_empty() && row.waiting_since_ms.is_some());
+    }
+
+    #[test]
+    fn row_falls_back_to_harness_session_harness_when_config_is_missing() {
+        let now = chrono::Utc::now();
+        let chat: Chat = serde_json::from_value(serde_json::json!({
+            "id": "codex-chat",
+            "deviceId": "mac",
+            "archived": false,
+            "createdAt": now,
+            "config": null,
+            "harnessSessionHarness": "codex",
+        }))
+        .unwrap();
+        let state = WorkspaceState {
+            chats: vec![chat],
+            devices: Vec::new(),
+            sessions: Vec::new(),
+            spaces: Vec::new(),
+        };
+        let snapshot = super::derive(
+            &state,
+            None,
+            &DeriveContext {
+                self_device_id: "phone",
+                now,
+                presence: &HashMap::new(),
+                change_requests: &[],
+                send_states: &HashMap::new(),
+                synced: true,
+                previous: None,
+            },
+        );
+        let row = snapshot.session("codex-chat").unwrap();
+        assert_eq!(row.harness.as_deref(), Some("codex"));
+        assert_eq!(row.harness_label.as_deref(), Some("Codex"));
     }
 }

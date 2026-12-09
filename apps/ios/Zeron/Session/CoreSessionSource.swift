@@ -88,8 +88,9 @@ final class CoreSessionSource: SessionSource {
         next.canSteer = c.host.capabilities.midTurnSteering ?? false
         next.placeholder = "Message \(row?.harnessLabel ?? "the agent")"
         var chips: [ComposerChip] = []
-        if let model = row?.modelLabel ?? row.flatMap({ defaultModel(for: $0)?.label }) ?? row?.harnessLabel {
-            chips.append(ComposerChip(id: "model", title: model, symbol: nil, icon: BrandMarks.image(for: row?.harness ?? "claude-code", side: 13)))
+        if let harness = row?.harness,
+           let model = row?.modelLabel ?? row.flatMap({ defaultModel(for: $0)?.label }) ?? row?.harnessLabel {
+            chips.append(ComposerChip(id: "model", title: model, symbol: nil, icon: BrandMarks.image(for: harness, side: 13)))
         }
         if let r = row?.reasoning, !r.isEmpty {
             chips.append(ComposerChip(id: "effort", title: reasoningLabel(level: r), symbol: "gauge.with.dots.needle.67percent"))
@@ -240,11 +241,11 @@ final class CoreSessionSource: SessionSource {
 
     func chipMenu(_ id: String) -> UIMenu? {
         guard let row = app?.row(chatId) else { return nil }
-        let harness = row.harness ?? "claude-code"
         switch id {
         case "model":
             return nil
         case "effort":
+            guard let harness = row.harness else { return nil }
             return UIMenu(title: "Reasoning effort", children: [UIDeferredMenuElement { [weak self] done in
                 guard let self else { return done([]) }
                 Task { @MainActor in
@@ -252,7 +253,10 @@ final class CoreSessionSource: SessionSource {
                     let levels = models.first { $0.id == row.model }?.reasoningLevels ?? models.first?.reasoningLevels ?? []
                     done(levels.map { l in
                         UIAction(title: reasoningLabel(level: l), state: l == row.reasoning ? .on : .off) { [weak self] _ in
-                            self?.setConfig { $0.reasoning = l }
+                            self?.setConfig(expectingHarness: harness) {
+                                $0.reasoning = l
+                                return true
+                            }
                         }
                     })
                 }
@@ -269,8 +273,10 @@ final class CoreSessionSource: SessionSource {
     }
 
     func modelPicker() -> UIViewController? {
-        guard let row = app?.row(chatId) else { return nil }
-        let harness = row.harness ?? "claude-code"
+        guard let row = app?.row(chatId),
+              let currentConfig = client.sessionConfig(chatId: chatId)
+        else { return nil }
+        let harness = currentConfig.harness
         let rows: (String) async -> [ModelPickerRow] = { [weak self] id in
             guard let self else { return [] }
             let models = (try? await self.client.listModels(deviceId: self.hostDevice, harness: id)) ?? fallbackModels(harness: id)
@@ -297,21 +303,21 @@ final class CoreSessionSource: SessionSource {
         let current = row.model ?? defaultModel(for: row)?.id
         return ModelPickerViewController.sheet(tabs: tabs, harness: harness, model: current, host: host, note: note) { [weak self] pickedHarness, model in
             guard let self else { return }
-            if pickedHarness != (self.app?.row(self.chatId)?.harness ?? harness), !self.canSwitchProvider { return }
-            self.setConfig {
+            self.setConfig(expectingHarness: harness) {
                 if pickedHarness != $0.harness {
+                    guard self.canSwitchProvider else { return false }
                     $0.harness = pickedHarness
                     $0.reasoning = nil
                     $0.modelOptions = [:]
                 }
                 $0.model = model.id
+                return true
             }
         }
     }
 
     func signInTarget() -> AgentAccountsViewController.Target? {
-        guard let row = app?.row(chatId) else { return nil }
-        let harness = row.harness ?? "claude-code"
+        guard let row = app?.row(chatId), let harness = row.harness else { return nil }
         if row.isCloud {
             return CloudStore.agents.first { $0.harness == harness }.map { .cloud($0) }
         }
@@ -320,7 +326,7 @@ final class CoreSessionSource: SessionSource {
     }
 
     private func defaultModel(for row: SessionRow) -> ModelPickerRow? {
-        let harness = row.harness ?? "claude-code"
+        guard let harness = row.harness else { return nil }
         let key = "\(hostDevice)|\(harness)"
         if defaultModels[key] == nil, let first = fallbackModels(harness: harness).first {
             defaultModels[key] = ModelPickerRow(id: first.id, label: first.label, detail: first.description)
@@ -345,9 +351,10 @@ final class CoreSessionSource: SessionSource {
         return hostHarnesses.filter(\.offered).map { (id: $0.id, label: $0.label) }
     }
 
-    private func setConfig(_ change: (inout ChatConfig) -> Void) {
-        var config = client.sessionConfig(chatId: chatId) ?? ChatConfig(harness: app?.row(chatId)?.harness ?? "claude-code", model: nil, reasoning: nil, modelOptions: [:], sandbox: .workspaceWrite)
-        change(&config)
+    private func setConfig(expectingHarness: String? = nil, _ change: (inout ChatConfig) -> Bool) {
+        guard var config = client.sessionConfig(chatId: chatId) else { return }
+        if let expectingHarness, config.harness != expectingHarness { return }
+        guard change(&config) else { return }
         try? client.setSessionConfig(chatId: chatId, config: config)
     }
 
