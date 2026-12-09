@@ -7,7 +7,9 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 
-use zeron_doc::{MessageRole, MessageStatus, SessionCommandPayload, SessionMessageEntry};
+use zeron_doc::{
+    MessageRole, MessageStatus, SessionCommandPayload, SessionCommandStatus, SessionMessageEntry,
+};
 use zeron_engine::{EngineCore, HarnessRegistry};
 use zeron_harness::{Harness, HarnessError, RunControls};
 use zeron_proto::{
@@ -127,6 +129,32 @@ fn run_payload(message_id: &str, repo_path: &str, space_id: Option<&str>) -> Ses
         },
         message_id: message_id.into(),
     }
+}
+
+fn plain_run_payload(message_id: &str, cwd: &str) -> SessionCommandPayload {
+    let mut payload = run_payload(message_id, cwd, None);
+    if let SessionCommandPayload::Run { request, .. } = &mut payload {
+        request.worktree = None;
+    }
+    payload
+}
+
+fn command_state(
+    core: &EngineCore,
+    chat_id: &str,
+    command_id: &str,
+) -> Option<(SessionCommandStatus, Option<String>)> {
+    let commands = core
+        .doc_host
+        .open(chat_id)
+        .ok()?
+        .doc()
+        .read_commands()
+        .ok()?;
+    commands
+        .iter()
+        .find(|command| command.id == command_id)
+        .map(|command| (command.status, command.resolution.clone()))
 }
 
 fn git(cwd: &std::path::Path, args: &[&str]) {
@@ -495,6 +523,279 @@ async fn a_spec_pointing_at_a_linked_worktree_is_named_after_the_repository() {
     let parent_name = PathBuf::from(&first_cwd).file_name().unwrap().to_owned();
     assert!(!second.starts_with(worktrees_root.join(parent_name)), "{second_cwd}");
     assert_ne!(second_cwd, first_cwd);
+
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_space_path_is_not_reused_as_the_chats_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp_path = tmp.path().canonicalize().unwrap();
+    let worktrees_root = tmp_path.join("worktrees");
+    let repo_dir = tmp_path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    git(&repo_dir, &["init", "-b", "main"]);
+    git(&repo_dir, &["config", "user.email", "t@example.com"]);
+    git(&repo_dir, &["config", "user.name", "Test"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+    git(&repo_dir, &["add", "."]);
+    git(&repo_dir, &["commit", "-m", "init"]);
+    let linked_dir = tmp_path.join("space-checkout");
+    git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "space-checkout",
+            &linked_dir.to_string_lossy(),
+        ],
+    );
+    let repo_path = repo_dir.to_string_lossy().to_string();
+
+    let cwds: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(RecordingHarness { cwds: cwds.clone() }));
+    let core = EngineCore::assemble(
+        &tmp_path.join("data"),
+        Arc::new(registry),
+        HarnessId::Mock,
+        None,
+    )
+    .expect("engine core assembles");
+    core.workspace
+        .create_space(
+            "space-linked-checkout",
+            &core.device_id,
+            &linked_dir.to_string_lossy(),
+            Some("Linked".into()),
+            true,
+        )
+        .expect("create linked project");
+    let client = zeron_rpc::memory_client(core.rpc_service());
+    client
+        .call(
+            zeron_rpc::methods::SET_WORKTREE_SETTINGS,
+            serde_json::json!({
+                "useCustomDirectory": true,
+                "customDirectory": worktrees_root,
+            }),
+        )
+        .await
+        .expect("choose worktree directory");
+    client
+        .call(
+            zeron_rpc::methods::MUTATE,
+            serde_json::json!({
+                "op": "createChat",
+                "chatId": CHAT,
+                "deviceId": core.device_id,
+                "spaceId": "space-linked-checkout",
+            }),
+        )
+        .await
+        .expect("createChat");
+    assert_eq!(
+        core.workspace.chat(CHAT).unwrap().unwrap().cwd.as_deref(),
+        Some(linked_dir.to_string_lossy().as_ref())
+    );
+
+    core.doc_host
+        .queue_command(CHAT, run_payload("msg-linked-space-1", &repo_path, None))
+        .expect("queue first worktree run");
+    wait_for(|| cwds.lock().unwrap().len() == 1, "first worktree run").await;
+    let first_cwd = cwds.lock().unwrap()[0].clone();
+    assert_ne!(
+        PathBuf::from(&first_cwd).canonicalize().unwrap(),
+        linked_dir.canonicalize().unwrap(),
+        "the inherited project checkout is not the chat's allocated worktree"
+    );
+    assert!(
+        PathBuf::from(&first_cwd).starts_with(worktrees_root.join("repo")),
+        "{first_cwd}"
+    );
+
+    core.doc_host
+        .queue_command(CHAT, run_payload("msg-linked-space-2", &repo_path, None))
+        .expect("queue second worktree run");
+    wait_for(|| cwds.lock().unwrap().len() == 2, "second worktree run").await;
+    assert_eq!(
+        cwds.lock().unwrap()[1],
+        first_cwd,
+        "the allocated worktree is reused"
+    );
+
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegated_children_are_checked_again_on_the_host() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp_path = tmp.path().canonicalize().unwrap();
+    let repo_dir = tmp_path.join("repo");
+    let foreign_dir = tmp_path.join("foreign");
+    for dir in [&repo_dir, &foreign_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-b", "main"]);
+        git(dir, &["config", "user.email", "t@example.com"]);
+        git(dir, &["config", "user.name", "Test"]);
+        std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "init"]);
+    }
+    let repo_path = repo_dir.to_string_lossy().to_string();
+    let foreign_path = foreign_dir.to_string_lossy().to_string();
+
+    let cwds: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(RecordingHarness { cwds: cwds.clone() }));
+    let core = EngineCore::assemble(
+        &tmp_path.join("data"),
+        Arc::new(registry),
+        HarnessId::Mock,
+        None,
+    )
+    .expect("engine core assembles");
+    core.workspace
+        .create_space(
+            "space-host-gate",
+            &core.device_id,
+            &repo_path,
+            Some("Repo".into()),
+            true,
+        )
+        .expect("create project");
+    let client = zeron_rpc::memory_client(core.rpc_service());
+    client
+        .call(
+            zeron_rpc::methods::MUTATE,
+            serde_json::json!({
+                "op": "createChat",
+                "chatId": "parent-host-gate",
+                "deviceId": core.device_id,
+                "spaceId": "space-host-gate",
+            }),
+        )
+        .await
+        .expect("create parent");
+    for (chat_id, cwd) in [
+        ("child-foreign-cwd", foreign_path.as_str()),
+        ("child-foreign-worktree", repo_path.as_str()),
+        ("child-foreign-queued", foreign_path.as_str()),
+        ("child-allowed", repo_path.as_str()),
+    ] {
+        client
+            .call(
+                zeron_rpc::methods::MUTATE,
+                serde_json::json!({
+                    "op": "createChat",
+                    "chatId": chat_id,
+                    "deviceId": core.device_id,
+                    "spaceId": "space-host-gate",
+                    "cwd": cwd,
+                    "parentChatId": "parent-host-gate",
+                    "childKind": "subagent",
+                }),
+            )
+            .await
+            .expect("create child");
+    }
+
+    let foreign_cwd_command = core
+        .doc_host
+        .queue_command(
+            "child-foreign-cwd",
+            plain_run_payload("msg-foreign-cwd", &foreign_path),
+        )
+        .expect("queue foreign cwd run");
+    let mut foreign_spec_payload = run_payload("msg-foreign-spec", &foreign_path, None);
+    if let SessionCommandPayload::Run { request, .. } = &mut foreign_spec_payload {
+        request.cwd = repo_path.clone();
+    }
+    let foreign_spec_command = core
+        .doc_host
+        .queue_command("child-foreign-worktree", foreign_spec_payload)
+        .expect("queue foreign worktree run");
+    core.doc_host
+        .queue_command(
+            "child-allowed",
+            plain_run_payload("msg-allowed-child", &repo_path),
+        )
+        .expect("queue allowed child run");
+    let queued_row = core
+        .doc_host
+        .queue_message("child-foreign-queued", "run from the synced row", Vec::new())
+        .expect("queue a message row");
+    let queued_handle = core
+        .doc_host
+        .open("child-foreign-queued")
+        .expect("open queued child");
+    core.doc_host.drain_queue(&queued_handle).await;
+
+    wait_for(
+        || {
+            command_state(&core, "child-foreign-cwd", &foreign_cwd_command)
+                .is_some_and(|(status, _)| status == SessionCommandStatus::Rejected)
+        },
+        "foreign cwd rejection",
+    )
+    .await;
+    wait_for(
+        || {
+            command_state(&core, "child-foreign-worktree", &foreign_spec_command)
+                .is_some_and(|(status, _)| status == SessionCommandStatus::Rejected)
+        },
+        "foreign worktree rejection",
+    )
+    .await;
+    wait_for(|| cwds.lock().unwrap().len() == 1, "allowed child run").await;
+    wait_for(
+        || {
+            core.doc_host
+                .open("child-foreign-queued")
+                .ok()
+                .and_then(|handle| handle.doc().read_commands().ok())
+                .unwrap_or_default()
+                .iter()
+                .any(|command| {
+                    command.status == SessionCommandStatus::Rejected
+                        && matches!(
+                            &command.payload,
+                            SessionCommandPayload::Run { message_id, .. }
+                                if message_id == &queued_row
+                        )
+                })
+        },
+        "queued row rejection",
+    )
+    .await;
+    assert!(
+        queued_handle
+            .doc()
+            .read_queue()
+            .expect("read queue")
+            .is_empty(),
+        "a refused queued row must not be retried forever"
+    );
+
+    let (_, cwd_resolution) =
+        command_state(&core, "child-foreign-cwd", &foreign_cwd_command).unwrap();
+    assert!(
+        cwd_resolution.as_deref().is_some_and(|message| {
+            message.contains("cwd must be its project's checkout")
+        }),
+        "{cwd_resolution:?}"
+    );
+    let (_, spec_resolution) =
+        command_state(&core, "child-foreign-worktree", &foreign_spec_command).unwrap();
+    assert!(
+        spec_resolution.as_deref().is_some_and(|message| {
+            message.contains("worktree must belong to its project's repository")
+        }),
+        "{spec_resolution:?}"
+    );
+    assert_eq!(cwds.lock().unwrap()[0], repo_path);
 
     core.shutdown().await;
 }

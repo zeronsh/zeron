@@ -1536,26 +1536,219 @@ impl WorkspaceHostInner {
     }
 }
 
-pub(crate) fn linked_worktree_root(path: &std::path::Path) -> Option<String> {
-    let gitfile = path.join(".git");
-    if !std::fs::metadata(&gitfile).ok()?.is_file() {
-        return None;
-    }
-    let content = std::fs::read_to_string(&gitfile).ok()?;
+pub(crate) const DELEGATED_CWD_ALTERNATIVES: &str = "read other directories by absolute path; use `project` for another repository; use isolation \"worktree\" for a separate checkout";
+
+fn canonicalized(path: std::path::PathBuf) -> std::path::PathBuf {
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
+fn expanded_absolute_path(cwd: &str) -> Option<std::path::PathBuf> {
+    let expanded = crate::repos::expand_home(cwd).ok()?;
+    let path = std::path::PathBuf::from(expanded);
+    path.is_absolute().then_some(path)
+}
+
+fn gitfile_target(checkout: &std::path::Path) -> Option<(std::path::PathBuf, bool)> {
+    let content = std::fs::read_to_string(checkout.join(".git")).ok()?;
     let target = content
         .lines()
         .find_map(|line| line.strip_prefix("gitdir:"))?
         .trim();
-    let mut target = std::path::PathBuf::from(target);
-    if target.is_relative() {
-        target = std::fs::canonicalize(path.join(target)).ok()?;
+    if target.is_empty() {
+        return None;
     }
+    let mut target = std::path::PathBuf::from(target);
+    let relative = target.is_relative();
+    if relative {
+        target = checkout.join(target);
+    }
+    Some((target, relative))
+}
+
+fn gitdir_backlink_matches(checkout: &std::path::Path, git_dir: &std::path::Path) -> bool {
+    let Ok(backlink) = std::fs::read_to_string(git_dir.join("gitdir")) else {
+        return false;
+    };
+    let Some(backlink) = backlink.lines().next().map(str::trim).filter(|line| !line.is_empty())
+    else {
+        return false;
+    };
+    let mut backlink = std::path::PathBuf::from(backlink);
+    if backlink.is_relative() {
+        backlink = git_dir.join(backlink);
+    }
+    let expected = checkout.join(".git");
+    match (std::fs::canonicalize(backlink), std::fs::canonicalize(&expected)) {
+        (Ok(actual), Ok(expected)) => actual == expected,
+        _ => false,
+    }
+}
+
+fn verified_gitfile_target(checkout: &std::path::Path) -> Option<std::path::PathBuf> {
+    let (target, relative) = gitfile_target(checkout)?;
+    let target = if relative {
+        std::fs::canonicalize(target).ok()?
+    } else {
+        target
+    };
+    (target.is_dir() && gitdir_backlink_matches(checkout, &target)).then_some(target)
+}
+
+fn common_git_dir(git_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let git_dir = canonicalized(git_dir.to_path_buf());
+    if !git_dir.is_dir() {
+        return None;
+    }
+    let common = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(common) => {
+            let common = std::path::PathBuf::from(common.trim());
+            if common.is_absolute() {
+                common
+            } else {
+                git_dir.join(common)
+            }
+        }
+        Err(_) => git_dir,
+    };
+    let common = canonicalized(common);
+    common.is_dir().then_some(common)
+}
+
+// Repository identity is read from checkout metadata because the agent RPC
+// gate is synchronous; a linked checkout is trusted only when git's back-link
+// names the same `.git` file.
+pub(crate) fn git_common_dir(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !cwd.is_absolute() {
+        return None;
+    }
+    let cwd = std::fs::canonicalize(cwd).ok()?;
+    for dir in cwd.ancestors() {
+        let dot_git = dir.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        if meta.is_dir() {
+            if dot_git.join("commondir").exists() {
+                return None;
+            }
+            return common_git_dir(&dot_git);
+        }
+        if !meta.is_file() {
+            return None;
+        }
+        let git_dir = verified_gitfile_target(dir)?;
+        let common = common_git_dir(&git_dir)?;
+        let worktrees = git_dir.parent()?;
+        if canonicalized(worktrees.to_path_buf()) != canonicalized(common.join("worktrees")) {
+            return None;
+        }
+        return Some(common);
+    }
+    None
+}
+
+pub(crate) fn linked_worktree_root(path: &std::path::Path) -> Option<String> {
+    let gitfile = path.join(".git");
+    let meta = std::fs::symlink_metadata(&gitfile).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let target = verified_gitfile_target(path)?;
     let worktrees = target.parent()?;
     let dot_git = worktrees.parent()?;
     if worktrees.file_name()? != "worktrees" || dot_git.file_name()? != ".git" {
         return None;
     }
     Some(dot_git.parent()?.to_string_lossy().into_owned())
+}
+
+fn same_filesystem_path(left: &std::path::Path, right: &std::path::Path) -> bool {
+    canonicalized(left.to_path_buf()) == canonicalized(right.to_path_buf())
+}
+
+fn scratch_path(cwd: &str, scratch_root: &std::path::Path) -> Option<std::path::PathBuf> {
+    if zeron_proto::projectless::is_scratch_cwd(cwd) {
+        let name = cwd.trim().rsplit('/').next().unwrap_or_default();
+        return Some(scratch_root.join(name));
+    }
+    expanded_absolute_path(cwd)
+}
+
+fn assigned_scratch_path(
+    cwd: &str,
+    scratch_root: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let path = scratch_path(cwd, scratch_root)?;
+    let root = canonicalized(scratch_root.to_path_buf());
+    let path = canonicalized(path);
+    (path.parent() == Some(root.as_path())).then_some(path)
+}
+
+fn same_scratch_folder(cwd: &str, assigned: &str, scratch_root: &std::path::Path) -> bool {
+    if zeron_proto::projectless::is_scratch_cwd(cwd) && cwd.trim() == assigned.trim() {
+        return true;
+    }
+    let Some(assigned) = assigned_scratch_path(assigned, scratch_root) else {
+        return false;
+    };
+    let Some(cwd) = scratch_path(cwd, scratch_root) else {
+        return false;
+    };
+    canonicalized(cwd) == assigned
+}
+
+fn space_cwd_allowed(cwd: &str, space_path: &str) -> bool {
+    let Some(cwd) = expanded_absolute_path(cwd) else {
+        return false;
+    };
+    let Some(space) = expanded_absolute_path(space_path) else {
+        return false;
+    };
+    if same_filesystem_path(&cwd, &space) {
+        return true;
+    }
+    let Some(space_common) = git_common_dir(&space) else {
+        return false;
+    };
+    let Some(cwd_common) = git_common_dir(&cwd) else {
+        return false;
+    };
+    cwd_common == space_common
+}
+
+pub(crate) fn delegated_child_cwd_allowed(
+    cwd: &str,
+    space: Option<&Space>,
+    assigned_scratch: Option<&str>,
+    scratch_root: &std::path::Path,
+) -> bool {
+    match space {
+        Some(space) => space_cwd_allowed(cwd, &space.path),
+        None => assigned_scratch
+            .is_some_and(|assigned| same_scratch_folder(cwd, assigned, scratch_root)),
+    }
+}
+
+pub(crate) fn delegated_child_repo_allowed(repo_path: &str, space: Option<&Space>) -> bool {
+    let Some(space) = space else {
+        return false;
+    };
+    let Some(repo_path) = expanded_absolute_path(repo_path) else {
+        return false;
+    };
+    let Some(space_path) = expanded_absolute_path(&space.path) else {
+        return false;
+    };
+    let Some(repo_common) = git_common_dir(&repo_path) else {
+        return false;
+    };
+    let Some(space_common) = git_common_dir(&space_path) else {
+        return false;
+    };
+    repo_common == space_common
 }
 
 fn merge_sessions(device_id: &str, rows: &[Session], local: &[Session]) -> Vec<Session> {
@@ -2523,10 +2716,85 @@ mod tests {
             ),
         )
         .unwrap();
+        assert_eq!(linked_worktree_root(&wt), None);
+        std::fs::write(
+            root.join(".git/worktrees/clever-ember/gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(root.join(".git/worktrees/clever-ember/commondir"), "../..\n").unwrap();
         assert_eq!(
             linked_worktree_root(&wt).as_deref(),
             Some(root.to_str().unwrap())
         );
+        assert_eq!(
+            super::git_common_dir(&wt),
+            Some(std::fs::canonicalize(root.join(".git")).unwrap())
+        );
+    }
+
+    #[test]
+    fn a_gitfile_needs_a_registered_worktree_backlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let forged = dir.path().join("forged");
+        std::fs::create_dir_all(&forged).unwrap();
+        std::fs::write(
+            forged.join(".git"),
+            format!("gitdir: {}\n", root.join(".git").display()),
+        )
+        .unwrap();
+        assert_eq!(super::git_common_dir(&forged), None);
+
+        let forged_dir = dir.path().join("forged-dir");
+        std::fs::create_dir_all(forged_dir.join(".git")).unwrap();
+        std::fs::write(
+            forged_dir.join(".git/commondir"),
+            format!("{}\n", root.join(".git").display()),
+        )
+        .unwrap();
+        assert_eq!(super::git_common_dir(&forged_dir), None);
+
+        let outside_git = dir.path().join("outside-git");
+        let redirected = dir.path().join("redirected");
+        std::fs::create_dir_all(&outside_git).unwrap();
+        std::fs::create_dir_all(&redirected).unwrap();
+        std::fs::write(
+            redirected.join(".git"),
+            format!("gitdir: {}\n", outside_git.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            outside_git.join("gitdir"),
+            format!("{}\n", redirected.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(
+            outside_git.join("commondir"),
+            format!("{}\n", root.join(".git").display()),
+        )
+        .unwrap();
+        assert_eq!(super::git_common_dir(&redirected), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_dot_git_is_not_a_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        let wt = dir.path().join("linked");
+        let git_dir = root.join(".git/worktrees/linked");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::os::unix::fs::symlink(&git_dir, wt.join(".git")).unwrap();
+        std::fs::write(
+            git_dir.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
+        assert_eq!(linked_worktree_root(&wt), None);
+        assert_eq!(super::git_common_dir(&wt), None);
     }
 
     #[test]
