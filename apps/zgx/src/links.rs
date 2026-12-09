@@ -1,20 +1,34 @@
 use std::cell::{Cell, RefCell};
 
+use zeron_proto::links::resolve::{resolve, Candidate, Ctx, Resolution};
+use zeron_proto::links::{chat as chat_link, web, Doc, Source};
 use zgx_script::{ScriptHost, Shared, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Chat(String),
-    Settings(&'static str),
+    Settings(String),
+}
+
+fn settings_page(rest: &str) -> String {
+    let page = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if !page.is_empty() && page.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        page.to_ascii_lowercase()
+    } else {
+        String::new()
+    }
 }
 
 pub fn parse(url: &str) -> Option<(Target, Option<String>)> {
     if let Some(target) = zeron_notify::link_target(url) {
         return Some(if target == zeron_notify::AGENT_UPDATES_TARGET {
-            (Target::Settings("providers"), None)
+            (Target::Settings("providers".into()), None)
         } else {
             (Target::Chat(target.to_owned()), None)
         });
+    }
+    if let Some(rest) = url.strip_prefix("zeron://settings/") {
+        return Some((Target::Settings(settings_page(rest)), None));
     }
     let link = zeron_notify::links::parse_conversation_link(url).ok()?;
     Some((Target::Chat(link.chat_id), Some(link.workspace)))
@@ -27,6 +41,7 @@ thread_local! {
 }
 
 pub fn install(host: &ScriptHost) {
+    install_calls(host);
     let last = LAST.with(|l| l.borrow().clone());
     WINDOWS.with(|w| w.borrow_mut().push(host.shared("app.link", last)));
 }
@@ -41,12 +56,84 @@ pub fn open(url: &str) {
         return;
     };
     crate::engine::get().spawn(async move {
-        match crate::sessions::current_locator().await {
-            Some(current) if current == workspace => tell(target),
-            Some(_) => eprintln!("zeron-zgx: links: this conversation link belongs to another workspace"),
-            None => eprintln!("zeron-zgx: links: the workspace isn't known yet; the link wasn't opened"),
+        match go(target, Some(workspace)).await {
+            ChatOpen::Opened | ChatOpen::Unknown => {}
+            ChatOpen::OtherWorkspace => eprintln!("zeron-zgx: links: this conversation link belongs to another workspace"),
+            ChatOpen::NotReady => eprintln!("zeron-zgx: links: the workspace isn't known yet; the link wasn't opened"),
         }
     });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatOpen {
+    Opened,
+    OtherWorkspace,
+    Unknown,
+    NotReady,
+}
+
+impl ChatOpen {
+    fn word(self) -> &'static str {
+        match self {
+            ChatOpen::Opened => "opened",
+            ChatOpen::OtherWorkspace => "other_workspace",
+            ChatOpen::Unknown => "unknown",
+            ChatOpen::NotReady => "not_ready",
+        }
+    }
+}
+
+fn outcome(workspace: Option<&str>, current: Option<&str>) -> ChatOpen {
+    match (workspace, current) {
+        (None, _) => ChatOpen::Opened,
+        (Some(workspace), Some(current)) if workspace == current => ChatOpen::Opened,
+        (Some(_), Some(_)) => ChatOpen::OtherWorkspace,
+        (Some(_), None) => ChatOpen::NotReady,
+    }
+}
+
+async fn go(target: Target, workspace: Option<String>) -> ChatOpen {
+    let current = match workspace {
+        Some(_) => crate::sessions::current_locator().await,
+        None => None,
+    };
+    let opened = outcome(workspace.as_deref(), current.as_deref());
+    if opened == ChatOpen::Opened {
+        tell(target);
+    }
+    opened
+}
+
+fn chat_target(url: &str) -> Option<(Target, Option<String>)> {
+    if let Some((id, workspace)) = chat_link::chat_id_of(url.trim()) {
+        return Some((Target::Chat(id), workspace));
+    }
+    parse(url).filter(|(target, _)| matches!(target, Target::Chat(_)))
+}
+
+async fn open_chat(url: &str) -> ChatOpen {
+    match chat_target(url) {
+        Some((target, workspace)) => go(target, workspace).await,
+        None => ChatOpen::Unknown,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UrlRoute {
+    Browser,
+    App,
+    Refused,
+}
+
+pub(crate) fn url_route(url: &str) -> UrlRoute {
+    if !web::validate(url) {
+        return UrlRoute::Refused;
+    }
+    match web::classify(url) {
+        web::WebClass::Web | web::WebClass::Mail => UrlRoute::Browser,
+        web::WebClass::ZeronRoute => UrlRoute::App,
+        web::WebClass::EditorFile | web::WebClass::Unknown => UrlRoute::Refused,
+    }
 }
 
 pub fn take_banner_clicks() {
@@ -82,7 +169,7 @@ fn tell(target: Target) {
     let mut fields = vec![("seq", Value::from(seq as f64))];
     match target {
         Target::Chat(id) => fields.push(("chat", Value::from(id.as_str()))),
-        Target::Settings(page) => fields.push(("settings", Value::from(page))),
+        Target::Settings(page) => fields.push(("settings", Value::from(page.as_str()))),
     }
     let value = Value::record(fields);
     LAST.with(|l| *l.borrow_mut() = value.clone());
@@ -93,9 +180,133 @@ fn tell(target: Target) {
     });
 }
 
+
+trait ToValue {
+    fn to_value(&self) -> Value;
+}
+
+impl ToValue for Resolution {
+    fn to_value(&self) -> Value {
+        let mut fields = vec![("kind", Value::from(self.kind.word()))];
+        if let Some(path) = &self.path {
+            fields.push(("path", Value::from(path.as_str())));
+        }
+        for (key, n) in [("line", self.line), ("column", self.column), ("end_line", self.end_line)] {
+            if let Some(n) = n {
+                fields.push((key, Value::Num(f64::from(n))));
+            }
+        }
+        if let Some(how) = self.how {
+            fields.push(("how", Value::from(how.word())));
+        }
+        if let Some((id, workspace)) = &self.chat {
+            let mut chat = vec![("id", Value::from(id.as_str()))];
+            if let Some(workspace) = workspace {
+                chat.push(("workspace", Value::from(workspace.as_str())));
+            }
+            fields.push(("chat", Value::record(chat)));
+        }
+        if let Some(url) = &self.url {
+            fields.push(("url", Value::from(url.as_str())));
+        }
+        if let Some(port) = self.loopback_port {
+            fields.push(("loopback_port", Value::Num(f64::from(port))));
+        }
+        if let Some(candidates) = &self.candidates {
+            let items = candidates
+                .iter()
+                .map(|place| {
+                    let mut fields = vec![("path", Value::from(place.path.as_str())), ("outside", Value::Bool(place.outside))];
+                    if place.dir {
+                        fields.push(("dir", Value::Bool(true)));
+                    }
+                    Value::record(fields)
+                })
+                .collect::<Vec<_>>();
+            fields.push(("candidates", Value::List(items.into())));
+        }
+        if self.pending {
+            fields.push(("pending", Value::Bool(true)));
+        }
+        Value::record(fields)
+    }
+}
+
+
+fn field_text(value: &Value, key: &str) -> Option<String> {
+    value.field(key).map(crate::auth::text).filter(|t| !t.is_empty())
+}
+
+fn read_request(arg: &Value) -> Result<(Ctx, Option<String>, Value, Vec<Candidate>), String> {
+    let ctx = arg.field("ctx").ok_or("no ctx")?;
+    let owner = field_text(ctx, "owner").ok_or("no owner")?;
+    let device = field_text(ctx, "device");
+    let root = field_text(ctx, "root");
+    let doc = match field_text(ctx, "doc").as_deref() {
+        Some("preview") => Doc::Preview,
+        Some("chat") | None => Doc::Chat,
+        Some(other) => return Err(format!("unknown doc {other}")),
+    };
+    let agent_cmds = match ctx.field("agent_cmds") {
+        Some(Value::List(items)) => items.iter().map(crate::auth::text).collect(),
+        _ => Vec::new(),
+    };
+    let mut target = vec![("chat", Value::from(owner.as_str()))];
+    if let Some(device) = &device {
+        target.push(("device", Value::from(device.as_str())));
+    }
+    if let Some(root) = &root {
+        target.push(("root", Value::from(root.as_str())));
+    }
+    let candidates = match arg.field("candidates") {
+        Some(Value::List(items)) => items
+            .iter()
+            .map(|c| {
+                let source = match field_text(c, "source").as_deref() {
+                    Some("href") => Source::Href,
+                    Some("code") => Source::Code,
+                    Some("tool") => Source::Tool,
+                    other => return Err(format!("unknown source {}", other.unwrap_or(""))),
+                };
+                Ok(Candidate { id: field_text(c, "id").ok_or("a candidate has no id")?, text: field_text(c, "text").unwrap_or_default(), source })
+            })
+            .collect::<Result<Vec<_>, String>>()?,
+        _ => return Err("no candidates".into()),
+    };
+    let ctx = Ctx { root, base_dir: field_text(ctx, "base_dir"), doc, agent_cmds, remote: false };
+    Ok((ctx, device, Value::record(target), candidates))
+}
+
+async fn resolve_action(arg: Value) -> Result<Value, String> {
+    let (mut ctx, device, target, candidates) = read_request(&arg)?;
+    ctx.remote = crate::files::route_to(device).await.is_some();
+    let target_ref = &target;
+    let answers = resolve(
+        &ctx,
+        &candidates,
+        |paths| async move { crate::files::paths_metadata(target_ref, &paths).await },
+        |names| async move { crate::files::search_names(target_ref, &names).await },
+    )
+    .await?;
+    Ok(Value::record(answers.into_iter().map(|(id, resolution)| (id, resolution.to_value()))))
+}
+
+pub fn install_calls(host: &ScriptHost) {
+    host.async_action("links.resolve", |arg| async move { resolve_action(arg).await });
+    host.async_action("links.open_chat", |arg| async move {
+        let url = field_text(&arg, "url").unwrap_or_else(|| crate::auth::text(&arg));
+        Ok(Value::from(open_chat(&url).await.word()))
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::future::Future;
+    use zeron_proto::links::resolve::{
+        basename, strip_root_tail, HostMeta, How, Kind, NameHit, Place, Searched,
+    };
 
     fn last() -> (Option<String>, Option<String>) {
         LAST.with(|l| {
@@ -118,15 +329,868 @@ mod tests {
     }
 
     #[test]
+    fn a_settings_link_opens_its_page() {
+        for (url, page) in [
+            ("zeron://settings/providers", "providers"),
+            ("zeron://settings/Providers/anthropic?x=1#y", "providers"),
+            ("zeron://settings/general/", "general"),
+            ("zeron://settings/dev-tools_2#top", "dev-tools_2"),
+            ("zeron://settings/", ""),
+            ("zeron://settings//x", ""),
+            ("zeron://settings/a%20b", ""),
+            ("zeron://settings/a.b", ""),
+        ] {
+            assert_eq!(parse(url), Some((Target::Settings(page.into()), None)), "{url}");
+        }
+        assert_eq!(parse("zeron://settings"), None, "not a route without its slash");
+        assert_eq!(parse("zeron://settings-x/a"), None);
+        assert_eq!(chat_target("zeron://settings/providers"), None);
+        open("zeron://settings/providers");
+        assert_eq!(last(), (None, Some("providers".into())));
+        open("zeron://settings/");
+        assert_eq!(last(), (None, Some(String::new())));
+        open(&zeron_notify::link("chat-9"));
+        assert_eq!(last(), (Some("chat-9".into()), None));
+    }
+
+    #[test]
     fn banners_and_chat_links_open_where_zeron_s_do() {
         assert_eq!(parse(&zeron_notify::link("chat-1")), Some((Target::Chat("chat-1".into()), None)));
         assert_eq!(
             parse(&zeron_notify::link(zeron_notify::AGENT_UPDATES_TARGET)),
-            Some((Target::Settings("providers"), None))
+            Some((Target::Settings("providers".into()), None))
         );
         let link = zeron_notify::links::conversation_link("c 1", "abc");
         assert_eq!(parse(&link), Some((Target::Chat("c 1".into()), Some("abc".into()))));
         assert_eq!(parse("https://example.com"), None);
         assert_eq!(parse("zeron://open/chat/id"), None);
+    }
+
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        use std::task::{Context, Poll, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut pinned = Box::pin(future);
+        loop {
+            if let Poll::Ready(out) = pinned.as_mut().poll(&mut cx) {
+                return out;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    struct Disk {
+        has: Vec<(&'static str, &'static str)>,
+        asks: Rc<RefCell<Vec<Vec<String>>>>,
+        index: Vec<(&'static str, &'static str)>,
+        building: bool,
+        broken: bool,
+        searches: Rc<RefCell<Vec<Vec<String>>>>,
+    }
+
+    impl Disk {
+        fn new(has: &[(&'static str, &'static str)]) -> Disk {
+            Disk { has: has.to_vec(), asks: Rc::default(), index: vec![], building: false, broken: false, searches: Rc::default() }
+        }
+
+        fn indexed(files: &[&'static str]) -> Disk {
+            let mut disk = Disk::new(&[]);
+            disk.index = files.iter().map(|p| (*p, "file")).collect();
+            disk
+        }
+
+        fn building(mut self) -> Disk {
+            self.building = true;
+            self
+        }
+
+        fn searched(&self) -> Vec<Vec<String>> {
+            self.searches.borrow().clone()
+        }
+
+        fn find(&self, name: &str) -> Vec<NameHit> {
+            let name = name.to_lowercase();
+            self.index
+                .iter()
+                .filter(|(path, _)| basename(path).to_lowercase().contains(&name))
+                .map(|(path, kind)| NameHit { path: path.to_string(), kind })
+                .collect()
+        }
+
+        fn meta(&self, path: &str) -> Option<HostMeta> {
+            self.has
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, kind)| HostMeta { kind, size: None, mime: None })
+        }
+
+        fn run(&self, ctx: &Ctx, candidates: &[(&str, &str, Source)]) -> Result<HashMap<String, Resolution>, String> {
+            let candidates: Vec<Candidate> = candidates
+                .iter()
+                .map(|(id, text, source)| Candidate { id: id.to_string(), text: text.to_string(), source: *source })
+                .collect();
+            let asks = self.asks.clone();
+            let answer = block_on(resolve(
+                ctx,
+                &candidates,
+                |paths| {
+                    let out = paths.iter().map(|p| self.meta(p)).collect();
+                    asks.borrow_mut().push(paths);
+                    std::future::ready(Ok(out))
+                },
+                |names| {
+                    let hits = names.iter().map(|n| if self.broken || self.building { Vec::new() } else { self.find(n) }).collect();
+                    self.searches.borrow_mut().push(names);
+                    std::future::ready(Searched { building: self.building && !self.broken, hits })
+                },
+            ))?;
+            Ok(answer.into_iter().collect())
+        }
+
+        fn asked(&self) -> Vec<Vec<String>> {
+            self.asks.borrow().clone()
+        }
+    }
+
+    fn no_search(names: Vec<String>) -> std::future::Ready<Searched> {
+        std::future::ready(Searched { building: false, hits: vec![Vec::new(); names.len()] })
+    }
+
+    fn ctx(root: &str) -> Ctx {
+        Ctx { root: Some(root.into()), base_dir: None, doc: Doc::Chat, agent_cmds: vec![], remote: false }
+    }
+
+    fn one(disk: &Disk, ctx: &Ctx, text: &str, source: Source) -> Resolution {
+        disk.run(ctx, &[("x", text, source)]).unwrap().remove("x").unwrap()
+    }
+
+    fn file(path: &str, how: How) -> Resolution {
+        let mut r = Resolution::of(Kind::WorkspaceFile);
+        r.path = Some(path.into());
+        r.how = Some(how);
+        r
+    }
+
+    fn outside(path: &str) -> Resolution {
+        let mut r = Resolution::of(Kind::OutsideFile);
+        r.path = Some(path.into());
+        r
+    }
+
+    #[test]
+    fn a_path_in_the_root_is_found_as_written() {
+        let disk = Disk::new(&[("/work/proj/src/a.rs", "file")]);
+        for source in [Source::Href, Source::Code, Source::Tool] {
+            assert_eq!(one(&disk, &ctx("/work/proj"), "src/a.rs", source), file("src/a.rs", How::Literal), "{source:?}");
+        }
+        assert_eq!(
+            one(&disk, &ctx("/work/proj"), "/work/proj/src/a.rs", Source::Href),
+            file("src/a.rs", How::Literal)
+        );
+    }
+
+    #[test]
+    fn a_head_that_repeats_the_root_is_stripped() {
+        let disk = Disk::new(&[("/w/apps/zgx/src/x.rs", "file")]);
+        assert_eq!(
+            one(&disk, &ctx("/w/apps/zgx"), "apps/zgx/src/x.rs", Source::Href),
+            file("src/x.rs", How::Stripped)
+        );
+        let both = Disk::new(&[("/w/apps/zgx/src/x.rs", "file"), ("/w/apps/zgx/apps/zgx/src/x.rs", "file")]);
+        assert_eq!(
+            one(&both, &ctx("/w/apps/zgx"), "apps/zgx/src/x.rs", Source::Href),
+            file("apps/zgx/src/x.rs", How::Literal)
+        );
+        assert_eq!(strip_root_tail("/w/apps/zgx", "zgx/src/x.rs").as_deref(), Some("src/x.rs"));
+        assert_eq!(strip_root_tail("/w/apps/zgx", "apps/zgx"), None, "nothing would be left");
+        assert_eq!(strip_root_tail("/w/apps/zgx", "src/x.rs"), None);
+    }
+
+    #[test]
+    fn dot_paths_go_from_the_documents_folder() {
+        let disk = Disk::new(&[
+            ("/w/proj/docs/a.rs", "file"),
+            ("/w/proj/b/c.rs", "file"),
+            ("/w/proj/c.rs", "file"),
+        ]);
+        let mut preview = ctx("/w/proj");
+        preview.doc = Doc::Preview;
+        preview.base_dir = Some("/w/proj/docs".into());
+        assert_eq!(one(&disk, &preview, "./a.rs", Source::Href), file("docs/a.rs", How::Literal));
+        assert_eq!(one(&disk, &preview, "../b/c.rs", Source::Href), file("b/c.rs", How::Literal));
+        assert_eq!(one(&disk, &preview, "./c.rs", Source::Href), Resolution::of(Kind::Missing));
+        assert_eq!(one(&disk, &preview, "a.rs", Source::Href), file("docs/a.rs", How::Literal));
+    }
+
+    #[test]
+    fn outside_the_root_it_is_where_it_is_with_no_lookup() {
+        let disk = Disk::new(&[]);
+        for source in [Source::Href, Source::Tool] {
+            assert_eq!(one(&disk, &ctx("/Users/me/proj"), "/tmp/x.log", source), outside("/tmp/x.log"));
+            assert_eq!(one(&disk, &ctx("/Users/me/proj"), "~/notes.md", source), outside("/Users/me/notes.md"));
+        }
+        assert!(disk.asked().is_empty(), "L2 asks the disk nothing for a link or a tool row");
+        let mut remote = ctx("/home/dev/proj");
+        remote.remote = true;
+        let mut expected = Resolution::of(Kind::RemoteOutside);
+        expected.path = Some("/tmp/x.log".into());
+        assert_eq!(one(&disk, &remote, "/tmp/x.log", Source::Href), expected);
+        let mut rootless = ctx("");
+        rootless.root = None;
+        assert_eq!(one(&disk, &rootless, "/tmp/x.log", Source::Href), outside("/tmp/x.log"));
+        assert_eq!(one(&disk, &rootless, "src/a.rs", Source::Href), Resolution::of(Kind::Missing));
+        assert!(disk.asked().is_empty());
+    }
+
+    #[test]
+    fn code_outside_the_root_is_a_link_only_if_it_is_there() {
+        let disk = Disk::new(&[
+            ("/tmp/x.log", "file"),
+            ("/Users/me/notes.md", "file"),
+            ("/Users/me/x/a.rs", "file"),
+            ("/tmp/dir", "dir"),
+        ]);
+        let c = ctx("/Users/me/proj");
+        assert_eq!(one(&disk, &c, "/tmp/x.log", Source::Code), outside("/tmp/x.log"));
+        assert_eq!(one(&disk, &c, "~/notes.md", Source::Code), outside("/Users/me/notes.md"));
+        let mut line3 = outside("/Users/me/x/a.rs");
+        line3.line = Some(3);
+        assert_eq!(one(&disk, &c, "sandbox:/Users/me/x/a.rs#L3", Source::Code), line3);
+        assert_eq!(one(&disk, &c, "/tmp/nope.log", Source::Code), Resolution::of(Kind::Missing));
+        assert_eq!(one(&disk, &c, "/tmp/dir", Source::Code), Resolution::of(Kind::Missing));
+        let mut remote = c.clone();
+        remote.remote = true;
+        let mut expected = Resolution::of(Kind::RemoteOutside);
+        expected.path = Some("/tmp/x.log".into());
+        assert_eq!(one(&disk, &remote, "/tmp/x.log", Source::Code), expected);
+        assert_eq!(one(&disk, &remote, "/tmp/nope.log", Source::Code), Resolution::of(Kind::Missing));
+        let mut rootless = c.clone();
+        rootless.root = None;
+        assert_eq!(one(&disk, &rootless, "/tmp/x.log", Source::Code), outside("/tmp/x.log"));
+        assert_eq!(one(&disk, &rootless, "/tmp/nope.log", Source::Code), Resolution::of(Kind::Missing));
+        let reply = Disk::new(&[("/tmp/x.log", "file"), ("/Users/me/proj/a.rs", "file")]);
+        let answers = reply
+            .run(
+                &c,
+                &[("1", "a.rs", Source::Code), ("2", "/tmp/x.log", Source::Code), ("3", "/tmp/x.log", Source::Href), ("4", "/tmp/y", Source::Code)],
+            )
+            .unwrap();
+        assert_eq!(reply.asked().len(), 1);
+        assert_eq!(answers["1"].kind, Kind::WorkspaceFile);
+        assert_eq!(answers["2"], outside("/tmp/x.log"));
+        assert_eq!(answers["3"], outside("/tmp/x.log"));
+        assert_eq!(answers["4"].kind, Kind::Missing);
+        let asked = &reply.asked()[0];
+        assert_eq!(asked.iter().filter(|p| *p == "/tmp/x.log").count(), 1, "{asked:?}");
+    }
+
+    #[test]
+    fn what_is_not_there_is_missing() {
+        let disk = Disk::new(&[("/w/proj/src/a.rs", "file")]);
+        assert_eq!(one(&disk, &ctx("/w/proj"), "src/nope.rs", Source::Href), Resolution::of(Kind::Missing));
+        let odd = Disk::new(&[("/w/proj/s", "other")]);
+        assert_eq!(one(&odd, &ctx("/w/proj"), "s", Source::Href), Resolution::of(Kind::Missing));
+    }
+
+    #[test]
+    fn a_sandbox_path_outside_the_root_opens_at_its_line() {
+        let disk = Disk::new(&[]);
+        let mut expected = outside("/Users/me/x/a.rs");
+        expected.line = Some(3);
+        assert_eq!(one(&disk, &ctx("/w/proj"), "sandbox:/Users/me/x/a.rs#L3", Source::Href), expected);
+        let mut editor = outside("/Users/me/x/a.rs");
+        editor.line = Some(12);
+        assert_eq!(one(&disk, &ctx("/w/proj"), "vscode://file/Users/me/x/a.rs:12", Source::Href), editor);
+    }
+
+    #[test]
+    fn a_link_and_a_position_say_the_line() {
+        let disk = Disk::new(&[("/w/proj/src/a.rs", "file")]);
+        let mut expected = file("src/a.rs", How::Literal);
+        expected.line = Some(12);
+        assert_eq!(one(&disk, &ctx("/w/proj"), "src/a.rs#L12", Source::Href), expected);
+        expected.line = Some(42);
+        expected.column = Some(5);
+        assert_eq!(one(&disk, &ctx("/w/proj"), "src/a.rs:42:5", Source::Code), expected);
+        expected.line = Some(3);
+        expected.column = None;
+        expected.end_line = Some(9);
+        assert_eq!(one(&disk, &ctx("/w/proj"), "src/a.rs:3-9", Source::Tool), expected);
+    }
+
+    #[test]
+    fn a_folder_is_a_workspace_dir() {
+        let disk = Disk::new(&[("/w/proj/src", "dir"), ("/w/proj", "dir")]);
+        let mut dir = Resolution::of(Kind::WorkspaceDir);
+        dir.path = Some("src".into());
+        dir.how = Some(How::Literal);
+        assert_eq!(one(&disk, &ctx("/w/proj"), "src/", Source::Href), dir);
+        dir.path = Some(String::new());
+        assert_eq!(one(&disk, &ctx("/w/proj"), "/w/proj", Source::Href), dir);
+    }
+
+    #[test]
+    fn code_that_is_not_a_path_is_not_a_link_and_costs_no_lookup() {
+        let disk = Disk::new(&[("/w/proj/a.rs", "file")]);
+        let not = Resolution::not_link();
+        for text in ["Vec<a.rs>", "self.state", "Node.js", "v1.2.3", "example.com/a", "localhost:3000", "src/", "a/…/b.rs"] {
+            assert_eq!(one(&disk, &ctx("/w/proj"), text, Source::Code), not, "{text}");
+        }
+        assert!(disk.asked().is_empty());
+        assert_eq!(one(&disk, &ctx("/w/proj"), "self.state", Source::Href), Resolution::of(Kind::Missing));
+    }
+
+    #[test]
+    fn chat_links_are_chats() {
+        let disk = Disk::new(&[]);
+        let mut expected = Resolution::of(Kind::Chat);
+        expected.chat = Some(("abc-1".into(), Some("ws9".into())));
+        for source in [Source::Href, Source::Code] {
+            assert_eq!(one(&disk, &ctx("/w"), "zeron://open/chat/abc-1?workspace=ws9", source), expected);
+        }
+        expected.chat = Some(("c1".into(), None));
+        assert_eq!(one(&disk, &ctx("/w"), "zeron-chat:c%31", Source::Href), expected);
+        assert_eq!(one(&disk, &ctx("/w"), "zeron-chat:../x", Source::Href), Resolution::not_link());
+        assert!(disk.asked().is_empty());
+    }
+
+    #[test]
+    fn web_links_carry_their_url_and_port() {
+        let disk = Disk::new(&[]);
+        let web_of = |text: &str| one(&disk, &ctx("/w"), text, Source::Href);
+        let mut expected = Resolution::of(Kind::Web);
+        expected.url = Some("https://example.com/a".into());
+        assert_eq!(web_of("https://example.com/a"), expected);
+        expected.url = Some("http://localhost:3000/x?y=1".into());
+        expected.loopback_port = Some(3000);
+        assert_eq!(web_of("http://localhost:3000/x?y=1"), expected);
+        let mut route = Resolution::of(Kind::Web);
+        route.url = Some("zeron://settings/providers".into());
+        assert_eq!(web_of("zeron://settings/providers"), route);
+        for bad in [
+            "https://user:pw@example.com/",
+            "https://exa mple.com",
+            "slack://open",
+            "tel:123",
+            "https://a.com/%zz",
+            "zeron://settings/a%zz",
+            "zeron://settings/a b",
+            "zeron://notification/a\\b",
+        ] {
+            assert_eq!(web_of(bad), Resolution::not_link(), "{bad}");
+        }
+        assert!(disk.asked().is_empty());
+    }
+
+    #[test]
+    fn a_path_is_looked_for_where_the_agent_went() {
+        let disk = Disk::new(&[("/w/apps/zgx/src/chat.rs", "file"), ("/other/lib/q.rs", "file")]);
+        let mut with_cd = ctx("/w");
+        with_cd.agent_cmds = vec!["cd apps/zgx && cargo test".into()];
+        assert_eq!(one(&disk, &with_cd, "src/chat.rs", Source::Code), file("apps/zgx/src/chat.rs", How::AgentDir));
+        let bare = Disk::new(&[("/w/apps/zgx/Cargo.toml", "file")]);
+        assert_eq!(one(&bare, &with_cd, "Cargo.toml", Source::Href), file("apps/zgx/Cargo.toml", How::AgentDir));
+        with_cd.agent_cmds = vec!["cd /other/lib".into()];
+        let mut expected = outside("/other/lib/q.rs");
+        expected.how = Some(How::AgentDir);
+        assert_eq!(one(&disk, &with_cd, "q.rs", Source::Href), expected);
+        with_cd.agent_cmds = vec!["cd apps/zgx".into()];
+        let asked = Disk::new(&[]);
+        one(&asked, &with_cd, "apps/zgx/src/a.rs", Source::Href);
+        assert_eq!(
+            asked.asked(),
+            vec![vec![
+                "/w/apps/zgx/src/a.rs".to_string(),
+                "/w/apps/zgx/apps/zgx/src/a.rs".to_string()
+            ]]
+        );
+    }
+
+    #[test]
+    fn an_agent_directory_inside_the_root_under_its_private_name() {
+        let disk = Disk::new(&[("/var/x/proj/sub/a.rs", "file")]);
+        let mut c = ctx("/var/x/proj");
+        c.agent_cmds = vec!["cd /private/var/x/proj/sub".into()];
+        assert_eq!(one(&disk, &c, "a.rs", Source::Href), file("sub/a.rs", How::AgentDir));
+        c.agent_cmds = vec!["cd /private/var/x/proj".into()];
+        let asked = Disk::new(&[]);
+        one(&asked, &c, "a.rs", Source::Href);
+        assert_eq!(asked.asked(), vec![vec!["/var/x/proj/a.rs".to_string()]]);
+        let disk = Disk::new(&[("/private/var/x/proj/sub/a.rs", "file")]);
+        let mut c = ctx("/private/var/x/proj");
+        c.agent_cmds = vec!["cd /var/x/proj/sub".into()];
+        assert_eq!(one(&disk, &c, "a.rs", Source::Href), file("sub/a.rs", How::AgentDir));
+    }
+
+    #[test]
+    fn the_agent_s_directories_are_four_newest_first() {
+        let disk = Disk::new(&[("/w/d1/a.rs", "file"), ("/w/d5/a.rs", "file")]);
+        let mut c = ctx("/w");
+        c.agent_cmds = (1..=5).map(|n| format!("cd /w/d{n}")).collect();
+        assert_eq!(one(&disk, &c, "a.rs", Source::Href), file("d5/a.rs", How::AgentDir));
+        assert_eq!(
+            disk.asked()[0],
+            vec!["/w/a.rs", "/w/d5/a.rs", "/w/d4/a.rs", "/w/d3/a.rs", "/w/d2/a.rs"]
+        );
+    }
+
+    #[test]
+    fn a_tool_path_is_exact() {
+        let disk = Disk::new(&[("/w/apps/zgx/lexer.rs", "file")]);
+        let mut c = ctx("/w");
+        c.agent_cmds = vec!["cd apps/zgx".into()];
+        assert_eq!(one(&disk, &c, "lexer.rs", Source::Tool), Resolution::of(Kind::Missing));
+        assert_eq!(disk.asked(), vec![vec!["/w/lexer.rs".to_string()]]);
+        let there = Disk::new(&[("/w/Makefile", "file")]);
+        assert_eq!(one(&there, &c, "Makefile", Source::Tool), file("Makefile", How::Literal));
+        assert_ne!(one(&there, &c, "x y.rs", Source::Tool).kind, Kind::NotLink);
+    }
+
+    #[test]
+    fn a_reply_asks_the_disk_once() {
+        let disk = Disk::new(&[("/w/src/a.rs", "file"), ("/w/b.rs", "file"), ("/w/src", "dir")]);
+        let mut c = ctx("/w");
+        c.agent_cmds = vec!["cd /w/src".into()];
+        let answers = disk
+            .run(
+                &c,
+                &[
+                    ("1", "src/a.rs", Source::Code),
+                    ("2", "src/a.rs:7", Source::Href),
+                    ("3", "b.rs", Source::Code),
+                    ("4", "gone.rs", Source::Code),
+                    ("5", "self.state", Source::Code),
+                    ("6", "/tmp/x", Source::Href),
+                    ("7", "src/", Source::Href),
+                    ("8", "a.rs", Source::Tool),
+                ],
+            )
+            .unwrap();
+        assert_eq!(disk.asked().len(), 1, "one ask: {:?}", disk.asked());
+        let asked = &disk.asked()[0];
+        let mut unique = asked.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), asked.len(), "a path asked twice: {asked:?}");
+        assert!(asked.contains(&"/w/src/a.rs".to_string()) && asked.contains(&"/w/b.rs".to_string()));
+        assert_eq!(answers["1"], file("src/a.rs", How::Literal));
+        assert_eq!(answers["2"].line, Some(7));
+        assert_eq!(answers["3"], file("b.rs", How::Literal));
+        assert_eq!(answers["4"], Resolution::of(Kind::Missing));
+        assert_eq!(answers["5"], Resolution::not_link());
+        assert_eq!(answers["6"], outside("/tmp/x"));
+        assert_eq!(answers["7"].kind, Kind::WorkspaceDir);
+        assert_eq!(answers["8"], Resolution::of(Kind::Missing));
+        let none = Disk::new(&[]);
+        none.run(&ctx("/w"), &[("a", "self.state", Source::Code), ("b", "/tmp/x", Source::Href)]).unwrap();
+        assert!(none.asked().is_empty());
+    }
+
+
+    fn found_by_search(path: &str) -> Resolution {
+        file(path, How::Search)
+    }
+
+    fn ambiguous(places: &[(&str, bool)]) -> Resolution {
+        let mut r = Resolution::of(Kind::Ambiguous);
+        r.candidates = Some(places.iter().map(|(p, outside)| Place { path: p.to_string(), outside: *outside, dir: false }).collect());
+        r
+    }
+
+    #[test]
+    fn a_name_only_one_file_has_is_found_by_search() {
+        let disk = Disk::indexed(&["crates/proto/src/links/parse.rs", "crates/proto/src/links/reparse.rs", "crates/x/parse.rs.bak"]);
+        for source in [Source::Href, Source::Code] {
+            assert_eq!(
+                one(&disk, &ctx("/w"), "parse.rs", source),
+                found_by_search("crates/proto/src/links/parse.rs"),
+                "{source:?}"
+            );
+        }
+        let mut at = found_by_search("crates/proto/src/links/parse.rs");
+        at.line = Some(42);
+        at.column = Some(7);
+        assert_eq!(one(&disk, &ctx("/w"), "parse.rs:42:7", Source::Code), at);
+        assert_eq!(
+            one(&disk, &ctx("/w"), "links/parse.rs", Source::Code),
+            found_by_search("crates/proto/src/links/parse.rs")
+        );
+        assert_eq!(one(&disk, &ctx("/w"), "inks/parse.rs", Source::Href), Resolution::of(Kind::Missing));
+        assert_eq!(one(&disk, &ctx("/w"), "proto/parse.rs", Source::Href), Resolution::of(Kind::Missing));
+        let there = Disk::new(&[("/w/parse.rs", "file")]);
+        assert_eq!(one(&there, &ctx("/w"), "parse.rs", Source::Code), file("parse.rs", How::Literal));
+        assert!(there.searched().is_empty());
+    }
+
+    #[test]
+    fn a_name_in_two_places_is_ambiguous() {
+        let disk = Disk::indexed(&[
+            "apps/zgx/ui/screens/chat/lane_tab.luau",
+            "apps/zgx/templates/zeron-v2/screens/chat/lane_tab.luau",
+            "apps/zgx/ui/screens/chat/lane_tab_test.luau",
+        ]);
+        let expected = ambiguous(&[
+            ("apps/zgx/ui/screens/chat/lane_tab.luau", false),
+            ("apps/zgx/templates/zeron-v2/screens/chat/lane_tab.luau", false),
+        ]);
+        assert_eq!(one(&disk, &ctx("/w"), "lane_tab.luau", Source::Code), expected);
+        let mut at = expected.clone();
+        at.line = Some(9);
+        assert_eq!(one(&disk, &ctx("/w"), "lane_tab.luau:9", Source::Href), at);
+        assert_eq!(
+            one(&disk, &ctx("/w"), "templates/zeron-v2/screens/chat/lane_tab.luau", Source::Href),
+            found_by_search("apps/zgx/templates/zeron-v2/screens/chat/lane_tab.luau")
+        );
+        let answers = disk.run(&ctx("/w"), &[("1", "lane_tab.luau", Source::Code), ("2", "chat/lane_tab.luau", Source::Code)]).unwrap();
+        assert_eq!(answers["1"].kind, Kind::Ambiguous);
+        assert_eq!(answers["2"].kind, Kind::Ambiguous);
+        assert_eq!(disk.searched().last().unwrap(), &vec!["lane_tab.luau".to_string()]);
+        assert!(!expected.pending);
+    }
+
+    #[test]
+    fn the_name_as_written_wins_over_the_name_in_another_case() {
+        let disk = Disk::indexed(&["docs/readme.md", "README.md", "sub/Readme.MD"]);
+        assert_eq!(one(&disk, &ctx("/w"), "README.md", Source::Href), found_by_search("README.md"));
+        let only_other_case = Disk::indexed(&["docs/readme.md"]);
+        assert_eq!(one(&only_other_case, &ctx("/w"), "README.md", Source::Href), found_by_search("docs/readme.md"));
+        let two = Disk::indexed(&["docs/readme.md", "sub/Readme.md"]);
+        assert_eq!(
+            one(&two, &ctx("/w"), "README.md", Source::Href),
+            ambiguous(&[("docs/readme.md", false), ("sub/Readme.md", false)])
+        );
+    }
+
+    #[test]
+    fn a_folder_link_is_searched_among_folders() {
+        let mut disk = Disk::indexed(&["a/lib.rs"]);
+        disk.index.push(("crates/lib", "dir"));
+        let mut dir = Resolution::of(Kind::WorkspaceDir);
+        dir.path = Some("crates/lib".into());
+        dir.how = Some(How::Search);
+        assert_eq!(one(&disk, &ctx("/w"), "lib/", Source::Href), dir);
+        assert_eq!(one(&disk, &ctx("/w"), "lib.rs", Source::Href), found_by_search("a/lib.rs"));
+    }
+
+    #[test]
+    fn the_agent_s_directory_comes_before_a_search() {
+        let mut disk = Disk::new(&[("/w/apps/zgx/src/chat.rs", "file")]);
+        disk.index = vec![("apps/zgx/src/chat.rs", "file"), ("crates/ui/src/chat.rs", "file")];
+        let mut c = ctx("/w");
+        c.agent_cmds = vec!["cd apps/zgx && cargo test".into()];
+        assert_eq!(one(&disk, &c, "src/chat.rs", Source::Code), file("apps/zgx/src/chat.rs", How::AgentDir));
+        assert!(disk.searched().is_empty());
+        assert_eq!(
+            one(&disk, &ctx("/w"), "src/chat.rs", Source::Code),
+            ambiguous(&[("apps/zgx/src/chat.rs", false), ("crates/ui/src/chat.rs", false)])
+        );
+        c.agent_cmds = vec!["cd crates".into()];
+        let elsewhere = Disk::indexed(&["crates/ui/src/chat.rs"]);
+        assert_eq!(one(&elsewhere, &c, "ui/src/chat.rs", Source::Code), file("crates/ui/src/chat.rs", How::Search));
+    }
+
+    #[test]
+    fn two_agent_directories_with_it_are_ambiguous() {
+        let disk = Disk::new(&[("/w/a/x.rs", "file"), ("/w/b/x.rs", "file")]);
+        let mut c = ctx("/w");
+        c.agent_cmds = vec!["cd /w/a".into(), "cd /w/b".into()];
+        assert_eq!(one(&disk, &c, "x.rs", Source::Href), ambiguous(&[("b/x.rs", false), ("a/x.rs", false)]));
+        let away = Disk::new(&[("/o1/x.rs", "file"), ("/o2/x.rs", "file")]);
+        c.agent_cmds = vec!["cd /o1".into(), "cd /o2".into()];
+        assert_eq!(one(&away, &c, "x.rs", Source::Href), ambiguous(&[("/o2/x.rs", true), ("/o1/x.rs", true)]));
+        let private = Disk::new(&[("/var/p/sub/x.rs", "file"), ("/private/var/p/sub/x.rs", "file")]);
+        let mut c = ctx("/var/p");
+        c.agent_cmds = vec!["cd /var/p/sub".into(), "cd /private/var/p/sub".into()];
+        assert_eq!(one(&private, &c, "x.rs", Source::Href), file("sub/x.rs", How::AgentDir));
+        let tmp = Disk::new(&[("/tmp/q/x.rs", "file"), ("/private/tmp/q/x.rs", "file")]);
+        let mut c = ctx("/w");
+        c.agent_cmds = vec!["cd /tmp/q".into(), "cd /private/tmp/q".into()];
+        let mut expected = outside("/private/tmp/q/x.rs");
+        expected.how = Some(How::AgentDir);
+        assert_eq!(one(&tmp, &c, "x.rs", Source::Href), expected, "the newest spelling");
+        let own = Disk::new(&[("/privateer/x.rs", "file"), ("/er/x.rs", "file")]);
+        c.agent_cmds = vec!["cd /privateer".into(), "cd /er".into()];
+        assert_eq!(one(&own, &c, "x.rs", Source::Href), ambiguous(&[("/er/x.rs", true), ("/privateer/x.rs", true)]));
+        let both = Disk::new(&[("/w/x.rs", "file"), ("/w/a/x.rs", "file")]);
+        let mut c = ctx("/w");
+        c.agent_cmds = vec!["cd /w/a".into()];
+        assert_eq!(one(&both, &c, "x.rs", Source::Href), file("x.rs", How::Literal));
+    }
+
+    #[test]
+    fn a_building_index_is_pending_not_missing() {
+        let building = Disk::indexed(&["src/other.rs", "deep/parse.rs"]).building();
+        let mut pending = Resolution::of(Kind::Missing);
+        pending.pending = true;
+        assert_eq!(one(&building, &ctx("/w"), "nope.rs", Source::Code), pending);
+        assert_eq!(one(&building, &ctx("/w"), "parse.rs", Source::Code), pending);
+        let ready = Disk::indexed(&["src/other.rs", "deep/parse.rs"]);
+        assert_eq!(one(&ready, &ctx("/w"), "nope.rs", Source::Code), Resolution::of(Kind::Missing));
+        assert_eq!(one(&ready, &ctx("/w"), "parse.rs", Source::Code), found_by_search("deep/parse.rs"));
+        let there = Disk::new(&[("/w/a.rs", "file")]).building();
+        assert_eq!(one(&there, &ctx("/w"), "a.rs", Source::Code), file("a.rs", How::Literal));
+        assert_eq!(one(&there, &ctx("/w"), "/tmp/x", Source::Href), outside("/tmp/x"));
+        assert!(there.searched().is_empty());
+        let mixed = Disk::new(&[("/w/a.rs", "file")]).building();
+        let answers = mixed.run(&ctx("/w"), &[("1", "a.rs", Source::Code), ("2", "b.rs", Source::Code)]).unwrap();
+        assert_eq!(answers["1"], file("a.rs", How::Literal));
+        assert_eq!(answers["2"], pending);
+        assert!(matches!(pending.to_value().field("pending"), Some(Value::Bool(true))));
+        assert!(Resolution::of(Kind::Missing).to_value().field("pending").is_none());
+    }
+
+    #[test]
+    fn a_home_folder_is_never_searched() {
+        for home in ["/Users/me", "/Users/me/", "/home/dev", "~"] {
+            let disk = Disk::indexed(&["Documents/parse.rs"]);
+            assert_eq!(one(&disk, &ctx(home), "parse.rs", Source::Code), Resolution::of(Kind::Missing), "{home}");
+            assert_eq!(one(&disk, &ctx(home), "Documents/parse.rs", Source::Href), Resolution::of(Kind::Missing), "{home}");
+            assert!(disk.searched().is_empty(), "{home}");
+        }
+        let there = Disk::new(&[("/Users/me/a.rs", "file")]);
+        assert_eq!(one(&there, &ctx("/Users/me"), "a.rs", Source::Code), file("a.rs", How::Literal));
+        let disk = Disk::indexed(&["sub/parse.rs"]);
+        assert_eq!(one(&disk, &ctx("/Users/me/proj"), "parse.rs", Source::Code), found_by_search("sub/parse.rs"));
+        let both = Disk::indexed(&["x/b.rs"]);
+        let answers = both.run(&ctx("/Users/me"), &[("1", "a.rs", Source::Code), ("2", "b.rs", Source::Code)]).unwrap();
+        assert_eq!(answers["2"], Resolution::of(Kind::Missing));
+        assert!(both.searched().is_empty());
+    }
+
+    #[test]
+    fn a_search_that_fails_finds_nothing() {
+        let mut disk = Disk::indexed(&["deep/parse.rs"]);
+        disk.broken = true;
+        disk.has = vec![("/w/a.rs", "file")];
+        let answers = disk
+            .run(&ctx("/w"), &[("1", "a.rs", Source::Code), ("2", "parse.rs", Source::Code), ("3", "parse.rs", Source::Href)])
+            .unwrap();
+        assert_eq!(answers["1"], file("a.rs", How::Literal));
+        assert_eq!(answers["2"], Resolution::of(Kind::Missing));
+        assert_eq!(answers["3"], Resolution::of(Kind::Missing));
+        let candidates = [Candidate { id: "a".into(), text: "parse.rs".into(), source: Source::Code }];
+        let answer = block_on(resolve(
+            &ctx("/w"),
+            &candidates,
+            |p| std::future::ready(Ok(vec![None; p.len()])),
+            |_| std::future::ready(Searched::default()),
+        ))
+        .unwrap();
+        assert_eq!(answer[0].1, Resolution::of(Kind::Missing));
+    }
+
+    #[test]
+    fn a_call_makes_at_most_eight_searches_for_distinct_names() {
+        let mut disk = Disk::indexed(&["n0.rs", "d/n1.rs", "d/n8.rs", "d/n9.rs"]);
+        disk.has = vec![("/w/here.rs", "file")];
+        let mut candidates: Vec<(String, String, Source)> = (0..10).map(|n| (format!("c{n}"), format!("n{n}.rs"), Source::Code)).collect();
+        candidates.push(("twice".into(), "d/n1.rs".into(), Source::Href));
+        candidates.push(("again".into(), "n0.rs:3".into(), Source::Code));
+        candidates.push(("tool".into(), "n2.rs".into(), Source::Tool));
+        candidates.push(("dot".into(), "./n3.rs".into(), Source::Href));
+        candidates.push(("here".into(), "here.rs".into(), Source::Code));
+        let refs: Vec<(&str, &str, Source)> = candidates.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), *c)).collect();
+        let answers = disk.run(&ctx("/w"), &refs).unwrap();
+        assert_eq!(disk.searched().len(), 1);
+        assert_eq!(disk.searched()[0], (0..8).map(|n| format!("n{n}.rs")).collect::<Vec<_>>());
+        assert_eq!(answers["c0"], found_by_search("n0.rs"));
+        assert_eq!(answers["c1"], found_by_search("d/n1.rs"));
+        assert_eq!(answers["twice"], found_by_search("d/n1.rs"));
+        let mut at = found_by_search("n0.rs");
+        at.line = Some(3);
+        assert_eq!(answers["again"], at);
+        assert_eq!(answers["c8"], Resolution::of(Kind::Missing));
+        assert_eq!(answers["c9"], Resolution::of(Kind::Missing));
+        assert_eq!(answers["tool"], Resolution::of(Kind::Missing));
+        assert_eq!(answers["dot"], Resolution::of(Kind::Missing));
+        assert_eq!(answers["here"], file("here.rs", How::Literal));
+        let quiet = Disk::indexed(&["a.rs"]);
+        quiet.run(&ctx("/w"), &[("a", "a.rs", Source::Tool), ("b", "./a.rs", Source::Href), ("c", "/tmp/a.rs", Source::Href), ("d", "self.state", Source::Code)]).unwrap();
+        assert!(quiet.searched().is_empty());
+        let mut rootless = ctx("");
+        rootless.root = None;
+        assert_eq!(one(&quiet, &rootless, "a.rs", Source::Href), Resolution::of(Kind::Missing));
+        assert!(quiet.searched().is_empty());
+    }
+
+    #[test]
+    fn a_search_offers_twenty_five_places_at_most() {
+        let paths: Vec<&'static str> = (0..40).map(|n| &*Box::leak(format!("d{n}/mod.rs").into_boxed_str())).collect();
+        let disk = Disk::indexed(&paths);
+        let answer = one(&disk, &ctx("/w"), "mod.rs", Source::Href);
+        assert_eq!(answer.kind, Kind::Ambiguous);
+        let places = answer.candidates.unwrap();
+        assert_eq!(places.len(), 25);
+        assert_eq!(places[0].path, "d0/mod.rs");
+        assert_eq!(places[24].path, "d24/mod.rs");
+    }
+
+    #[test]
+    fn a_folder_among_the_places_says_so() {
+        let mut disk = Disk::indexed(&[]);
+        disk.index = vec![("crates/lib", "dir"), ("apps/lib", "dir"), ("lib", "file")];
+        let answer = one(&disk, &ctx("/w"), "lib", Source::Href);
+        assert_eq!(answer.kind, Kind::Ambiguous);
+        let places = answer.candidates.clone().unwrap();
+        assert_eq!(
+            places,
+            vec![
+                Place { path: "crates/lib".into(), outside: false, dir: true },
+                Place { path: "apps/lib".into(), outside: false, dir: true },
+                Place { path: "lib".into(), outside: false, dir: false },
+            ]
+        );
+        let v = answer.to_value();
+        let Some(Value::List(items)) = v.field("candidates") else { panic!("no candidates") };
+        assert!(matches!(items[0].field("dir"), Some(Value::Bool(true))));
+        assert!(items[2].field("dir").is_none(), "only said when it is one");
+    }
+
+    #[test]
+    fn an_ambiguous_answer_goes_to_the_scripts_with_its_places() {
+        let mut r = ambiguous(&[("a/x.rs", false), ("/o/x.rs", true)]);
+        r.line = Some(4);
+        let v = r.to_value();
+        assert_eq!(field_text(&v, "kind").as_deref(), Some("ambiguous"));
+        assert!(matches!(v.field("line"), Some(Value::Num(n)) if *n == 4.0));
+        assert!(v.field("path").is_none() && v.field("pending").is_none());
+        let Some(Value::List(places)) = v.field("candidates") else { panic!("no candidates") };
+        assert_eq!(places.len(), 2);
+        assert_eq!(field_text(&places[0], "path").as_deref(), Some("a/x.rs"));
+        assert!(matches!(places[0].field("outside"), Some(Value::Bool(false))));
+        assert!(matches!(places[1].field("outside"), Some(Value::Bool(true))));
+        assert_eq!(field_text(&found_by_search("a.rs").to_value(), "how").as_deref(), Some("search"));
+    }
+
+    #[test]
+    fn offline_fails_the_whole_call() {
+        let candidates = [Candidate { id: "a".into(), text: "src/a.rs".into(), source: Source::Code }];
+        let answer = block_on(resolve(&ctx("/w"), &candidates, |_| std::future::ready(Err("offline".to_string())), no_search));
+        assert_eq!(answer.err().as_deref(), Some("offline"));
+    }
+
+    #[test]
+    fn sixty_five_candidates_are_too_many() {
+        let candidates: Vec<Candidate> =
+            (0..65).map(|n| Candidate { id: n.to_string(), text: "a.rs".into(), source: Source::Href }).collect();
+        let answer = block_on(resolve(&ctx("/w"), &candidates, |_| std::future::ready(Ok(vec![])), no_search));
+        assert!(answer.is_err());
+        let answer = block_on(resolve(&ctx("/w"), &candidates[..64], |p| std::future::ready(Ok(vec![None; p.len()])), no_search));
+        assert_eq!(answer.unwrap().len(), 64);
+    }
+
+    #[test]
+    fn the_request_is_read_as_the_scripts_say_it() {
+        let arg = Value::record([
+            (
+                "ctx",
+                Value::record([
+                    ("owner", Value::from("c1")),
+                    ("device", Value::from("d2")),
+                    ("root", Value::from("/w")),
+                    ("base_dir", Value::from("/w/docs")),
+                    ("doc", Value::from("preview")),
+                    ("agent_cmds", Value::List(vec![Value::from("cd a")].into())),
+                ]),
+            ),
+            (
+                "candidates",
+                Value::List(
+                    vec![Value::record([("id", Value::from("k")), ("text", Value::from("a.rs")), ("source", Value::from("code"))])].into(),
+                ),
+            ),
+        ]);
+        let (c, device, target, candidates) = read_request(&arg).unwrap();
+        assert_eq!((c.root.as_deref(), c.base_dir.as_deref(), c.doc), (Some("/w"), Some("/w/docs"), Doc::Preview));
+        assert_eq!(c.agent_cmds, vec!["cd a".to_string()]);
+        assert_eq!(device.as_deref(), Some("d2"));
+        assert_eq!(field_text(&target, "chat").as_deref(), Some("c1"));
+        assert_eq!(field_text(&target, "device").as_deref(), Some("d2"));
+        assert_eq!(field_text(&target, "root").as_deref(), Some("/w"));
+        assert_eq!((candidates[0].id.as_str(), candidates[0].source), ("k", Source::Code));
+        assert!(read_request(&Value::record([("candidates", Value::List(vec![].into()))])).is_err());
+        let bad = Value::record([
+            ("ctx", Value::record([("owner", Value::from("c1"))])),
+            ("candidates", Value::List(vec![Value::record([("id", Value::from("k")), ("source", Value::from("x"))])].into())),
+        ]);
+        assert!(read_request(&bad).is_err());
+    }
+
+    #[test]
+    fn a_resolution_goes_to_the_scripts_without_what_it_lacks() {
+        let mut r = file("src/a.rs", How::AgentDir);
+        r.line = Some(3);
+        let v = r.to_value();
+        assert_eq!(field_text(&v, "kind").as_deref(), Some("workspace_file"));
+        assert_eq!(field_text(&v, "how").as_deref(), Some("agent_dir"));
+        assert!(matches!(v.field("line"), Some(Value::Num(n)) if *n == 3.0));
+        assert!(v.field("column").is_none() && v.field("chat").is_none() && v.field("url").is_none());
+        let mut chat = Resolution::of(Kind::Chat);
+        chat.chat = Some(("c".into(), None));
+        let chat = chat.to_value();
+        assert_eq!(field_text(chat.field("chat").unwrap(), "id").as_deref(), Some("c"));
+        assert!(chat.field("chat").unwrap().field("workspace").is_none());
+    }
+
+
+    #[test]
+    fn a_chat_link_opens_only_in_its_workspace() {
+        assert_eq!(outcome(None, None), ChatOpen::Opened);
+        assert_eq!(outcome(None, Some("w1")), ChatOpen::Opened);
+        assert_eq!(outcome(Some("w1"), Some("w1")), ChatOpen::Opened);
+        assert_eq!(outcome(Some("w2"), Some("w1")), ChatOpen::OtherWorkspace);
+        assert_eq!(outcome(Some("w1"), None), ChatOpen::NotReady);
+        assert_eq!(
+            [ChatOpen::Opened, ChatOpen::OtherWorkspace, ChatOpen::Unknown, ChatOpen::NotReady].map(ChatOpen::word),
+            ["opened", "other_workspace", "unknown", "not_ready"]
+        );
+    }
+
+    #[test]
+    fn open_chat_reads_the_links_a_reply_writes() {
+        assert_eq!(chat_target("zeron-chat:c-1"), Some((Target::Chat("c-1".into()), None)));
+        assert_eq!(
+            chat_target("zeron://open/chat/c%2D1?workspace=w%201"),
+            Some((Target::Chat("c-1".into()), Some("w 1".into())))
+        );
+        assert_eq!(chat_target(&zeron_notify::link("chat-1")), Some((Target::Chat("chat-1".into()), None)));
+        assert_eq!(chat_target(&zeron_notify::link(zeron_notify::AGENT_UPDATES_TARGET)), None);
+        assert_eq!(chat_target("https://example.com"), None);
+        assert_eq!(chat_target("zeron://open/chat/a%2Fb"), None);
+        assert_eq!(block_on(open_chat("src/a.rs")), ChatOpen::Unknown);
+    }
+
+
+    #[test]
+    fn open_url_refuses_what_is_not_a_sound_url() {
+        for ok in ["https://example.com/a?b=1#c", "http://localhost:3000", "mailto:me@example.com", "HTTPS://Example.com"] {
+            assert_eq!(url_route(ok), UrlRoute::Browser, "{ok}");
+        }
+        for bad in [
+            "https://user:pass@example.com/",
+            "https://example.com/a b",
+            "https://example.com/a\\b",
+            "https://example.com/%zz",
+            "https://example.com/%4",
+            "https:",
+            "http:12",
+            "https://",
+            "https:example.com",
+            "https://example.com/\n",
+            "https://example.com/\u{202e}x",
+            "",
+            "mailto:",
+            "file:///etc/passwd",
+            "vscode://file/Users/me/a.rs",
+            "slack://open",
+        ] {
+            assert_eq!(url_route(bad), UrlRoute::Refused, "{bad:?}");
+        }
+        assert_eq!(url_route("zeron://settings/providers"), UrlRoute::App);
+        assert_eq!(url_route("zeron://notification/chat-1"), UrlRoute::App);
+        assert_eq!(url_route("zeron://open/chat/c1?workspace=w"), UrlRoute::Refused);
     }
 }

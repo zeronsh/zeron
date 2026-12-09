@@ -256,7 +256,8 @@
       },
       "large": {
         "title": "{name} is too big to show here",
-        "body": "It's {size}. Files up to {limit} open here; open it in an editor instead."
+        "body": "It's {size}. Files up to {limit} open here; open it in an editor instead.",
+        "body_unknown": "Files up to {limit} open here; open it in an editor instead."
       },
       "gone": {
         "title": "{name} was deleted",
@@ -672,6 +673,7 @@
       }
     },
     "markdown": {
+      "chat_link": "Chat",
       "fit_content": "Fit content",
       "copy_code": "Copy code",
       "copied": "Copied",
@@ -1086,7 +1088,12 @@
       "copy_path": "Copy path",
       "reveal": "Reveal in {platform, select, linux {File Manager} windows {Explorer} other {Finder}}",
       "copied_link": "Link copied",
-      "link_not_ready": "This chat's link isn't ready yet"
+      "link_not_ready": "This chat's link isn't ready yet",
+      "looking": "Looking…",
+      "nothing": "Nothing to open",
+      "open_preview": "Open preview",
+      "preview_of": "{host} → preview {name}",
+      "elsewhere": "{host} · on {device}"
     },
     "emoji_picker": {
       "search": "Search emoji",
@@ -3179,6 +3186,42 @@
     "chat_links": {
       "untitled": "Untitled chat"
     },
+    "links": {
+      "other_workspace": "This chat belongs to another workspace",
+      "chat_unavailable": "This chat can't be opened",
+      "not_found": "Couldn't find {name}",
+      "not_link": "This link can't be opened",
+      "too_slow": "Looking took too long",
+      "find": "Find in files",
+      "indexing": "Still looking through {root} — try again in a moment",
+      "offline": "Couldn't look for {name}: its device can't be reached right now",
+      "copy_path": "Copy path",
+      "no_host_tab": "{name} is outside this chat's folder and can't be shown here",
+      "folder_here": "{name} is a folder of this chat's project",
+      "menu": {
+        "open_default": "Open in default app",
+        "reveal_in_files": "Reveal in files",
+        "copy_relative": "Copy relative path",
+        "copy_written": "Copy as written",
+        "find": "Find in files",
+        "download": "Download…"
+      },
+      "tip": {
+        "by_name": "Found by its name",
+        "agent_dir": "In {dir}, the folder the agent moved to",
+        "stripped": "Without the folder it repeated",
+        "outside": "Outside this chat's folder · opens in its default app",
+        "ambiguous": "{n} files match · click to choose",
+        "missing": "Not found in {root}",
+        "indexing": "Still looking through {root}…",
+        "chat_gone": "This chat isn't here any more, or can't be reached from this workspace",
+        "outside_remote": "Outside this chat's folder",
+        "preview": "→ preview {name}",
+        "elsewhere": "On {device}, not this computer"
+      },
+      "localhost_elsewhere": "localhost:{port} is on {device}",
+      "another_device": "another device"
+    },
     "invocations": {
       "couldnt_list": "Commands couldn't be listed"
     },
@@ -3575,6 +3618,18 @@
       "port_copied": "URL copied",
       "port_closed": "Closed",
       "previews_unavailable": "Local previews aren't available right now"
+    },
+    "host_file": {
+      "outside": "Outside the chat's folder",
+      "other_device": "On another device",
+      "not_found": "That file isn't there any more.",
+      "blocked": "That's one of Zeron's own files, so it isn't shown.",
+      "network_path": "That's a network path, which Zeron doesn't open.",
+      "not_file": "It isn't a regular file, so there's nothing here to read.",
+      "changed": "The file kept changing while it was being read. Try again.",
+      "garbled": "The file came back garbled.",
+      "no_root": "This chat's folder isn't known, so that file can't be found.",
+      "download": "Download"
     }
   },
   "files": {
@@ -3622,6 +3677,15 @@
       "not_deleted": "{name} couldn't be deleted",
       "not_revealed": "{name} couldn't be shown in {platform, select, linux {File Manager} windows {Explorer} other {Finder}}",
       "not_opened": "{name} couldn't be opened"
+    },
+    "download": {
+      "title": "Save file",
+      "saved": "Saved {name}",
+      "failed": "Couldn't download {name}",
+      "not_text": "It isn't a text file, and Zeron on that device is too old to send anything else. Update it there to download this.",
+      "too_large": "It's too big to download from another device (the limit is 10 MB).",
+      "too_large_text": "It's too big for Zeron on that device to send (it sends text of 8 MB at most). Update it there to download this.",
+      "unsupported_encoding": "Its text isn't in an encoding Zeron can read (UTF-8), so it can't be downloaded from another device."
     }
   },
   "engine": {

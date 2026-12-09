@@ -7,6 +7,7 @@ use std::{
 };
 
 use serde_json::{Map, Value as Json, json};
+use zeron_proto::links::resolve::{HostMeta, NameHit, Searched};
 use zgx_desktop::WindowContext;
 use zgx_script::{ScriptHost, Shared, Value};
 
@@ -120,6 +121,26 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     host.async_action("files.delete", move |arg| {
         let f = f.clone();
         { let allowed = crate::plugins::preview::refuse("files.delete"); async move { allowed?; f.delete(arg).await } }
+    });
+    let f = files.clone();
+    host.async_action("files.metadata", move |arg| {
+        let f = f.clone();
+        async move { f.metadata(arg).await }
+    });
+    let f = files.clone();
+    host.async_action("files.read_host", move |arg| {
+        let f = f.clone();
+        async move { f.read_host(arg).await }
+    });
+    let f = files.clone();
+    host.async_action("files.read_bytes", move |arg| {
+        let f = f.clone();
+        async move { f.read_bytes(arg).await }
+    });
+    let f = files.clone();
+    host.async_action("files.read_cached", move |arg| {
+        let f = f.clone();
+        async move { f.read_cached(arg).await }
     });
     let f = files.clone();
     host.async_action("files.search", move |arg| {
@@ -300,6 +321,121 @@ impl PictureRead {
         self.offset = next;
         Ok(false)
     }
+}
+
+fn bytes_hash(bytes: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("r{:016x}{:x}", hasher.finish(), bytes.len())
+}
+
+fn is_image_mime(mime: &str) -> bool {
+    matches!(mime, "image/png" | "image/jpeg" | "image/webp" | "image/gif")
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct HostBytes {
+    bytes: Vec<u8>,
+    mime: String,
+    name: String,
+    size: u64,
+}
+
+enum Pass {
+    Changed,
+    Failed(String),
+}
+
+const CHANGED: &str = "changed";
+
+fn host_bytes_error(error: &str) -> String {
+    if error.to_ascii_lowercase().contains("unknown method") {
+        return "unsupported".into();
+    }
+    host_file_error(error)
+}
+
+async fn read_host_bytes(
+    call: &dyn Fn(&str, Json) -> EngineCall,
+    device: Option<&str>,
+    path: &str,
+    images_only: bool,
+) -> Result<HostBytes, String> {
+    for attempt in 0..2 {
+        match read_host_bytes_once(call, device, path, images_only).await {
+            Ok(file) => return Ok(file),
+            Err(Pass::Failed(error)) => return Err(error),
+            Err(Pass::Changed) if attempt == 1 => return Err(CHANGED.into()),
+            Err(Pass::Changed) => {}
+        }
+    }
+    Err(CHANGED.into())
+}
+
+async fn read_host_bytes_once(
+    call: &dyn Fn(&str, Json) -> EngineCall,
+    device: Option<&str>,
+    path: &str,
+    images_only: bool,
+) -> Result<HostBytes, Pass> {
+    use base64::Engine as _;
+    let mut file = HostBytes::default();
+    let mut revision: Option<String> = None;
+    loop {
+        let mut params = json!({ "path": path, "offset": file.bytes.len() });
+        if let Some(device) = device {
+            params["targetDeviceId"] = json!(device);
+        }
+        let chunk = call("ReadHostFileChunk", params).await.map_err(|e| Pass::Failed(host_bytes_error(&e)))?;
+        let this_revision = chunk["revision"].as_str().unwrap_or("");
+        let size = chunk["size"].as_u64().unwrap_or(0);
+        let mime = chunk["mimeType"].as_str().unwrap_or("");
+        if size > zeron_proto::HOST_FILE_BYTES_MAX as u64 {
+            return Err(Pass::Failed("too_large".into()));
+        }
+        if let Some(first) = &revision
+            && (first != this_revision || size != file.size || mime != file.mime)
+        {
+            return Err(Pass::Changed);
+        }
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(chunk["data"].as_str().unwrap_or(""))
+            .ok()
+            .filter(|d| d.len() <= zeron_proto::HOST_FILE_CHUNK_BYTES)
+            .ok_or_else(|| Pass::Failed("garbled".into()))?;
+        file.bytes.extend_from_slice(&data);
+        if file.bytes.len() as u64 > size {
+            return Err(Pass::Changed);
+        }
+        revision = Some(this_revision.to_owned());
+        file.size = size;
+        mime.clone_into(&mut file.mime);
+        chunk["name"].as_str().unwrap_or("").clone_into(&mut file.name);
+        if images_only && !is_image_mime(mime) {
+            return Ok(file);
+        }
+        if chunk["done"].as_bool().unwrap_or(false) {
+            return if file.bytes.len() as u64 == size { Ok(file) } else { Err(Pass::Changed) };
+        }
+        if data.is_empty() || chunk["nextOffset"].as_u64() != Some(file.bytes.len() as u64) {
+            return Err(Pass::Changed);
+        }
+    }
+}
+
+fn cached_bytes(dir: &Path, src: &str) -> Result<Vec<u8>, String> {
+    let gone = || "gone".to_string();
+    let dir = dir.canonicalize().map_err(|_| gone())?;
+    let file = PathBuf::from(src).canonicalize().map_err(|_| gone())?;
+    if file.parent() != Some(dir.as_path()) || std::fs::metadata(&file).map_or(true, |m| !m.is_file()) {
+        return Err(gone());
+    }
+    let bytes = std::fs::read(&file).map_err(|_| gone())?;
+    if bytes.len() > zeron_proto::HOST_FILE_BYTES_MAX {
+        return Err(gone());
+    }
+    Ok(bytes)
 }
 
 fn keep_image(hash: &str, mime: &str, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
@@ -578,18 +714,73 @@ impl Files {
             Some(target) => self.is_local(target).await,
             None => false,
         };
-        Ok(Value::record([
-            ("here", Value::Bool(here)),
-            ("checkout", json_text(&file, "checkoutId")),
-            ("path", json_text(&file, "path")),
-            ("text", json_text(&file, "text")),
-            ("hash", json_text(&file, "contentHash")),
-            ("size", num(file["size"].as_u64())),
-            ("encoding", json_text(&file, "encoding")),
-            ("line_ending", json_text(&file, "lineEnding")),
-            ("readonly", json_text(&file, "readOnlyReason")),
-            ("truncated", Value::Bool(file["truncated"].as_bool().unwrap_or(false))),
-        ]))
+        Ok(file_value(&file, here, None))
+    }
+
+    async fn metadata(&self, arg: Value) -> Result<Value, String> {
+        let target = arg.field("target").ok_or("no target")?;
+        let paths: Vec<String> = match arg.field("paths") {
+            Some(Value::List(items)) => items.iter().map(crate::auth::text).collect(),
+            _ => return Err("no paths".into()),
+        };
+        Ok(metadata_value(&paths_metadata(target, &paths).await?))
+    }
+
+    async fn read_host(&self, arg: Value) -> Result<Value, String> {
+        let target = arg.field("target").ok_or("no target")?;
+        let path = text(arg.field("path"));
+        if !host_absolute(&path) && !path.starts_with("~/") {
+            return Err("That isn't a whole path on its device.".into());
+        }
+        let mut params = Map::new();
+        if let Some(device) = route_to(opt_text(target.field("device"))).await {
+            params.insert("targetDeviceId".into(), Json::String(device));
+        }
+        params.insert("path".into(), Json::String(path.clone()));
+        let file = engine::get()
+            .call("ReadHostFile", Json::Object(params))
+            .await
+            .map_err(|e| host_file_error(&e))?;
+        let here = self.is_local(target).await;
+        Ok(file_value(&file, here, Some(&path)))
+    }
+
+    async fn read_bytes(&self, arg: Value) -> Result<Value, String> {
+        use base64::Engine as _;
+        let target = arg.field("target").ok_or("no target")?;
+        let root = opt_text(target.field("root"));
+        let path = absolutize(root.as_deref(), &text(arg.field("path")))
+            .ok_or_else(|| "no_root".to_string())?;
+        let device = route_to(opt_text(target.field("device"))).await;
+        let data = matches!(arg.field("data"), Some(Value::Bool(true)));
+        let engine = engine::get();
+        let call = move |method: &str, params: Json| {
+            let engine = engine.clone();
+            let method = method.to_owned();
+            Box::pin(async move { engine.call(&method, params).await }) as EngineCall
+        };
+        let file = read_host_bytes(&call, device.as_deref(), &path, !data).await?;
+        let mut fields = vec![
+            ("name", Value::from(file.name.as_str())),
+            ("mime", Value::from(file.mime.as_str())),
+            ("size", num(Some(file.size))),
+            ("image", Value::Bool(is_image_mime(&file.mime))),
+        ];
+        if data {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&file.bytes);
+            fields.push(("base64", Value::from(encoded.as_str())));
+        } else if is_image_mime(&file.mime) {
+            let kept = keep_image(&bytes_hash(&file.bytes), &file.mime, &file.bytes)?;
+            fields.push(("src", Value::from(kept.to_string_lossy().as_ref())));
+        }
+        Ok(Value::record(fields))
+    }
+
+    async fn read_cached(&self, arg: Value) -> Result<Value, String> {
+        use base64::Engine as _;
+        let bytes = cached_bytes(&image_dir()?, &text(arg.field("src")))?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok(Value::record([("base64", Value::from(encoded.as_str()))]))
     }
 
     async fn image(&self, arg: Value) -> Result<Value, String> {
@@ -690,7 +881,6 @@ impl Files {
     }
 
     async fn picture(&self, arg: Value, method: &str) -> Result<Value, String> {
-        use std::hash::{Hash, Hasher};
         let mut params = self.params(arg.field("target")).await?;
         if !params.contains_key("chatId") {
             return Err("no chat".into());
@@ -711,10 +901,7 @@ impl Files {
                 break;
             }
         }
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        read.bytes.hash(&mut hasher);
-        let hash = format!("r{:016x}{:x}", hasher.finish(), read.bytes.len());
-        let file = keep_image(&hash, &read.mime, &read.bytes)?;
+        let file = keep_image(&bytes_hash(&read.bytes), &read.mime, &read.bytes)?;
         Ok(Value::record([
             ("src", Value::from(file.to_string_lossy().as_ref())),
             ("size", num(Some(read.bytes.len() as u64))),
@@ -855,12 +1042,10 @@ impl Files {
 
     async fn show(&self, arg: Value, reveal: bool) -> Result<Value, String> {
         let target = arg.field("target").ok_or("no target")?;
-        if !self.is_local(target).await {
-            return Err("That file is on another device".into());
-        }
-        let root = opt_text(target.field("root")).ok_or("This session's folder isn't known")?;
-        let path = inside(Path::new(&root), &text(arg.field("path")))?;
-        let opened = if reveal { reveal_in_finder(&path) } else { open::that_detached(&path) };
+        let local = self.is_local(target).await;
+        let absolute = arg.field("absolute").is_some_and(Value::truthy);
+        let full = show_path(local, absolute, opt_text(target.field("root")).as_deref(), &text(arg.field("path")))?;
+        let opened = if reveal { reveal_in_finder(&full) } else { open::that_detached(&full) };
         opened.map_err(|error| error.to_string())?;
         Ok(Value::Nil)
     }
@@ -1024,6 +1209,276 @@ fn inside(root: &Path, relative: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+fn show_path(local: bool, absolute: bool, root: Option<&str>, path: &str) -> Result<PathBuf, String> {
+    if !local {
+        return Err("That file is on another device".into());
+    }
+    if !absolute {
+        let root = root.filter(|r| !r.is_empty()).ok_or("This session's folder isn't known")?;
+        return inside(Path::new(root), path);
+    }
+    const NETWORK: &str = "That's a network path, which isn't opened from here";
+    if ["//", "\\\\", "\\/", "/\\"].iter().any(|prefix| path.starts_with(prefix)) {
+        return Err(NETWORK.into());
+    }
+    if !host_absolute(path) {
+        return Err("That isn't a whole path on this Mac".into());
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|_| "That file isn't there".to_string())?;
+    if canonical.to_string_lossy().to_ascii_uppercase().starts_with("\\\\?\\UNC\\") {
+        return Err(NETWORK.into());
+    }
+    Ok(canonical)
+}
+
+fn file_value(file: &Json, here: bool, asked: Option<&str>) -> Value {
+    Value::record([
+        ("here", Value::Bool(here)),
+        ("checkout", json_text(file, "checkoutId")),
+        ("path", json_text(file, "path")),
+        ("absolute", asked.map_or(Value::Nil, |asked| Value::from(file["path"].as_str().unwrap_or(asked)))),
+        ("text", json_text(file, "text")),
+        ("hash", json_text(file, "contentHash")),
+        ("size", num(file["size"].as_u64())),
+        ("encoding", json_text(file, "encoding")),
+        ("line_ending", json_text(file, "lineEnding")),
+        ("readonly", json_text(file, "readOnlyReason")),
+        ("truncated", Value::Bool(file["truncated"].as_bool().unwrap_or(false))),
+    ])
+}
+
+fn host_meta(entry: &Json) -> Option<HostMeta> {
+    if entry.is_null() {
+        return None;
+    }
+    let kind = match entry["kind"].as_str() {
+        Some("file") => "file",
+        Some("directory") => "dir",
+        _ => "other",
+    };
+    Some(HostMeta { kind, size: entry["size"].as_u64(), mime: entry["mime"].as_str().map(str::to_owned) })
+}
+
+fn meta_value(meta: &HostMeta) -> Value {
+    let mut fields = vec![("kind", Value::from(meta.kind))];
+    if let Some(size) = meta.size {
+        fields.push(("size", Value::Num(size as f64)));
+    }
+    if let Some(mime) = &meta.mime {
+        fields.push(("mime", Value::from(mime.as_str())));
+    }
+    Value::record(fields)
+}
+
+fn metadata_value(entries: &[Option<HostMeta>]) -> Value {
+    list(entries.iter().map(|entry| entry.as_ref().map_or(Value::Bool(false), meta_value)).collect())
+}
+
+fn host_file_error(error: &str) -> String {
+    if engine::outcome(error) == "offline" {
+        return "offline".into();
+    }
+    if let Some(code) = error.strip_prefix("capability error: ") {
+        return code.trim().to_string();
+    }
+    said(error.to_string())
+}
+
+fn absolutize(root: Option<&str>, path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    if host_absolute(path) || path.starts_with("~/") {
+        return Some(path.to_string());
+    }
+    let root = root.filter(|r| !r.is_empty())?;
+    Some(format!("{}/{path}", root.trim_end_matches('/')))
+}
+
+pub(crate) async fn paths_metadata(target: &Value, paths: &[String]) -> Result<Vec<Option<HostMeta>>, String> {
+    let files = FILES.with(Rc::clone);
+    let device = route_to(opt_text(target.field("device"))).await;
+    let workspace = files.params(Some(target)).await.ok();
+    let root = opt_text(target.field("root"));
+    let engine = engine::get();
+    let call = move |method: &str, params: Json| {
+        let engine = engine.clone();
+        let method = method.to_owned();
+        Box::pin(async move { engine.call(&method, params).await }) as EngineCall
+    };
+    metadata_entries(&call, device.as_deref(), workspace.as_ref(), root.as_deref(), paths).await
+}
+
+type EngineCall = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Json, String>>>>;
+
+async fn metadata_entries(
+    call: &dyn Fn(&str, Json) -> EngineCall,
+    device: Option<&str>,
+    workspace: Option<&Map<String, Json>>,
+    root: Option<&str>,
+    paths: &[String],
+) -> Result<Vec<Option<HostMeta>>, String> {
+    let whole: Vec<Option<String>> = paths.iter().map(|p| absolutize(root, p)).collect();
+    let mut entries: Vec<Option<HostMeta>> = vec![None; paths.len()];
+    let asked: Vec<(usize, &String)> = whole.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|p| (i, p))).collect();
+    for chunk in asked.chunks(zeron_proto::MAX_GET_PATHS_METADATA) {
+        let mut params = Map::new();
+        if let Some(device) = device {
+            params.insert("targetDeviceId".into(), Json::String(device.to_string()));
+        }
+        params.insert("paths".into(), Json::Array(chunk.iter().map(|(_, p)| Json::String((*p).clone())).collect()));
+        match call("GetPathsMetadata", Json::Object(params)).await {
+            Ok(reply) => {
+                let got = reply["entries"].as_array();
+                for (k, (i, _)) in chunk.iter().enumerate() {
+                    entries[*i] = got.and_then(|e| e.get(k)).and_then(host_meta);
+                }
+            }
+            Err(error) if error.to_ascii_lowercase().contains("unknown method") => {
+                return legacy_metadata(call, workspace, root, &whole).await;
+            }
+            Err(error) => return Err(said(error)),
+        }
+    }
+    Ok(entries)
+}
+
+const MAX_LEGACY_SEARCHES: usize = 8;
+
+async fn legacy_metadata(
+    call: &dyn Fn(&str, Json) -> EngineCall,
+    workspace: Option<&Map<String, Json>>,
+    root: Option<&str>,
+    whole: &[Option<String>],
+) -> Result<Vec<Option<HostMeta>>, String> {
+    let root = root.filter(|r| !r.is_empty()).map(|r| r.trim_end_matches('/'));
+    let mut out: Vec<Option<HostMeta>> = vec![None; whole.len()];
+    let mut inside_root: Vec<(usize, &str)> = Vec::new();
+    for (i, path) in whole.iter().enumerate() {
+        let (Some(root), Some(path)) = (root, path.as_deref()) else { continue };
+        let Some(rest) = path.strip_prefix(root) else { continue };
+        if rest.is_empty() {
+            out[i] = Some(HostMeta { kind: "dir", size: None, mime: None });
+        } else if let Some(relative) = rest.strip_prefix('/').filter(|r| !r.is_empty()) {
+            inside_root.push((i, relative));
+        }
+    }
+    let Some(workspace) = workspace else { return Ok(out) };
+    let name_of = |relative: &str| relative.rsplit('/').next().unwrap_or(relative).to_string();
+    let mut names: Vec<String> = Vec::new();
+    for (_, relative) in &inside_root {
+        let name = name_of(relative);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names.truncate(MAX_LEGACY_SEARCHES);
+    let mut found: std::collections::HashMap<String, Json> = std::collections::HashMap::new();
+    for name in names {
+        let mut params = workspace.clone();
+        params.insert("query".into(), Json::String(name.clone()));
+        params.insert("includeIgnored".into(), Json::Bool(false));
+        params.insert("limit".into(), json!(200));
+        found.insert(name, call("SearchWorkspaceFiles", Json::Object(params)).await.map_err(said)?);
+    }
+    for (i, relative) in inside_root {
+        out[i] = found
+            .get(&name_of(relative))
+            .and_then(Json::as_array)
+            .and_then(|matches| matches.iter().find(|m| m["path"].as_str() == Some(relative)))
+            .map(|m| HostMeta {
+                kind: match m["kind"].as_str() {
+                    Some("file") => "file",
+                    Some("directory") => "dir",
+                    _ => "other",
+                },
+                size: None,
+                mime: None,
+            });
+    }
+    Ok(out)
+}
+
+pub(crate) async fn search_names(target: &Value, names: &[String]) -> Searched {
+    let files = FILES.with(Rc::clone);
+    let workspace = files.params(Some(target)).await.ok();
+    let engine = engine::get();
+    let call = move |method: &str, params: Json| {
+        let engine = engine.clone();
+        let method = method.to_owned();
+        Box::pin(async move { engine.call(&method, params).await }) as EngineCall
+    };
+    search_entries(&call, workspace.as_ref(), names).await
+}
+
+async fn search_entries(
+    call: &dyn Fn(&str, Json) -> EngineCall,
+    workspace: Option<&Map<String, Json>>,
+    names: &[String],
+) -> Searched {
+    use std::task::Poll;
+    let Some(workspace) = workspace else {
+        return Searched { building: false, hits: vec![Vec::new(); names.len()] };
+    };
+    let mut warm = call("WarmWorkspaceSearch", Json::Object(workspace.clone()));
+    let mut searches: Vec<EngineCall> = names
+        .iter()
+        .map(|name| {
+            let mut params = workspace.clone();
+            params.insert("query".into(), Json::String(name.clone()));
+            params.insert("includeIgnored".into(), Json::Bool(false));
+            params.insert("limit".into(), json!(200));
+            call("SearchWorkspaceFiles", Json::Object(params))
+        })
+        .collect();
+    let mut building: Option<bool> = None;
+    let mut found: Vec<Option<Result<Json, String>>> = names.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        if building.is_none()
+            && let Poll::Ready(reply) = warm.as_mut().poll(cx)
+        {
+            building = Some(reply.is_ok_and(|r| r["state"].as_str() == Some("building")));
+        }
+        if building == Some(true) {
+            return Poll::Ready(());
+        }
+        let mut all = building.is_some();
+        for (search, slot) in searches.iter_mut().zip(found.iter_mut()) {
+            if slot.is_none() {
+                match search.as_mut().poll(cx) {
+                    Poll::Ready(reply) => *slot = Some(reply),
+                    Poll::Pending => all = false,
+                }
+            }
+        }
+        if all { Poll::Ready(()) } else { Poll::Pending }
+    })
+    .await;
+    if building == Some(true) {
+        return Searched { building: true, hits: vec![Vec::new(); names.len()] };
+    }
+    let hits = found
+        .into_iter()
+        .map(|reply| {
+            let Some(Ok(found)) = reply else { return Vec::new() };
+            found
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| {
+                    let kind = match m["kind"].as_str() {
+                        Some("file") => "file",
+                        Some("directory") => "dir",
+                        _ => return None,
+                    };
+                    Some(NameHit { path: m["path"].as_str()?.to_string(), kind })
+                })
+                .collect()
+        })
+        .collect();
+    Searched { building: false, hits }
+}
+
 #[cfg(target_os = "macos")]
 fn reveal_in_finder(path: &Path) -> std::io::Result<()> {
     spawn_reaped(std::process::Command::new("/usr/bin/open").arg("-R").arg(path)).map(|_| ())
@@ -1080,6 +1535,595 @@ fn make(root: &Path, relative: &str, dir: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::make;
+
+    use serde_json::{json, Value as Json};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Clone)]
+    struct Fake {
+        calls: Rc<RefCell<Vec<(String, Json)>>>,
+        handler: Rc<dyn Fn(&str, &Json) -> Result<Json, String>>,
+    }
+
+    impl Fake {
+        fn of(handler: impl Fn(&str, &Json) -> Result<Json, String> + 'static) -> Fake {
+            Fake { calls: Rc::default(), handler: Rc::new(handler) }
+        }
+        fn handle(&self, method: &str, params: &Json) -> Result<Json, String> {
+            self.calls.borrow_mut().push((method.to_string(), params.clone()));
+            (self.handler)(method, params)
+        }
+        fn caller(&self) -> impl Fn(&str, Json) -> super::EngineCall {
+            let fake = self.clone();
+            move |method, params| {
+                let answer = fake.handle(method, &params);
+                Box::pin(std::future::ready(answer))
+            }
+        }
+    }
+
+    fn workspace() -> serde_json::Map<String, Json> {
+        let mut map = serde_json::Map::new();
+        map.insert("chatId".into(), Json::String("c1".into()));
+        map.insert("targetDeviceId".into(), Json::String("d2".into()));
+        map
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        use std::task::{Context, Poll, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut pinned = Box::pin(future);
+        loop {
+            if let Poll::Ready(out) = pinned.as_mut().poll(&mut cx) {
+                return out;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn metadata_reads_shapes_order_and_kinds() {
+        let fake = Fake::of(|_, _| {
+            Ok(json!({ "entries": [
+                { "kind": "file", "size": 10, "mime": "text/plain" },
+                { "kind": "directory" },
+                { "kind": "other" },
+                null,
+            ] }))
+        });
+        let call = fake.caller();
+        let paths = vec!["a.rs".to_string(), "src".to_string(), "/dev/null".to_string(), "missing.rs".to_string()];
+        let out = block_on(super::metadata_entries(&call, Some("d2"), Some(&workspace()), Some("/work"), &paths)).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                Some(super::HostMeta { kind: "file", size: Some(10), mime: Some("text/plain".into()) }),
+                Some(super::HostMeta { kind: "dir", size: None, mime: None }),
+                Some(super::HostMeta { kind: "other", size: None, mime: None }),
+                None,
+            ]
+        );
+        let (method, params) = &fake.calls.borrow()[0];
+        assert_eq!(method, "GetPathsMetadata");
+        assert_eq!(params["paths"], json!(["/work/a.rs", "/work/src", "/dev/null", "/work/missing.rs"]));
+        assert_eq!(params["targetDeviceId"], json!("d2"), "routed to its device");
+        assert!(params.get("chatId").is_none() && params.get("spaceId").is_none(), "no workspace's: {params}");
+    }
+
+    #[test]
+    fn metadata_over_sixty_four_paths_goes_in_batches() {
+        let fake = Fake::of(|_, params| {
+            let n = params["paths"].as_array().unwrap().len();
+            Ok(json!({ "entries": vec![serde_json::Value::Null; n] }))
+        });
+        let call = fake.caller();
+        let paths: Vec<String> = (0..150).map(|i| format!("f{i}.rs")).collect();
+        let out = block_on(super::metadata_entries(&call, Some("d2"), Some(&workspace()), Some("/w"), &paths)).unwrap();
+        assert_eq!(out.len(), 150);
+        let counts: Vec<usize> = fake.calls.borrow().iter().map(|(_, p)| p["paths"].as_array().unwrap().len()).collect();
+        assert_eq!(counts, vec![64, 64, 22]);
+    }
+
+    #[test]
+    fn an_old_engine_falls_back_to_search_inside_the_root_only() {
+        let fake = Fake::of(|method, params| {
+            if method == "GetPathsMetadata" {
+                return Err("unknown method: GetPathsMetadata".into());
+            }
+            assert_eq!(method, "SearchWorkspaceFiles");
+            match params["query"].as_str().unwrap() {
+                "a.rs" => Ok(json!([{ "path": "src/a.rs", "kind": "file" }])),
+                "src" => Ok(json!([{ "path": "src", "kind": "directory" }])),
+                _ => Ok(json!([])),
+            }
+        });
+        let call = fake.caller();
+        let paths = vec![
+            "src/a.rs".to_string(),
+            "src".to_string(),
+            "/etc/hosts".to_string(),
+            "missing.rs".to_string(),
+        ];
+        let out = block_on(super::metadata_entries(&call, Some("d2"), Some(&workspace()), Some("/w"), &paths)).unwrap();
+        assert_eq!(out[0].as_ref().map(|m| m.kind), Some("file"));
+        assert_eq!(out[1].as_ref().map(|m| m.kind), Some("dir"));
+        assert_eq!(out[2], None, "outside the root is never searched");
+        assert_eq!(out[3], None, "not found");
+        let queries: Vec<String> = fake
+            .calls
+            .borrow()
+            .iter()
+            .filter(|(m, _)| m == "SearchWorkspaceFiles")
+            .map(|(_, p)| p["query"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(queries, vec!["a.rs", "src", "missing.rs"]);
+    }
+
+    #[test]
+    fn the_old_engine_fallback_batches_names_caps_searches_and_needs_a_workspace() {
+        let old = |method: &str, params: &Json| -> Result<Json, String> {
+            if method == "GetPathsMetadata" {
+                return Err("unknown method: GetPathsMetadata".into());
+            }
+            match params["query"].as_str().unwrap() {
+                "a.rs" => Ok(json!([
+                    { "path": "src/a.rs", "kind": "file" },
+                    { "path": "lib/a.rs", "kind": "symlink" },
+                ])),
+                _ => Ok(json!([])),
+            }
+        };
+        let fake = Fake::of(old);
+        let call = fake.caller();
+        let mut paths = vec!["src/a.rs".to_string(), "lib/a.rs".to_string(), "other/a.rs".to_string()];
+        paths.extend((0..10).map(|i| format!("d/n{i}.rs")));
+        let out = block_on(super::metadata_entries(&call, Some("d2"), Some(&workspace()), Some("/w"), &paths)).unwrap();
+        assert_eq!(out[0].as_ref().map(|m| m.kind), Some("file"));
+        assert_eq!(out[1].as_ref().map(|m| m.kind), Some("other"), "a symlink");
+        assert_eq!(out[2], None, "same name, not that path");
+        let queries: Vec<String> = fake
+            .calls
+            .borrow()
+            .iter()
+            .filter(|(m, _)| m == "SearchWorkspaceFiles")
+            .map(|(_, p)| p["query"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(queries, vec!["a.rs", "n0.rs", "n1.rs", "n2.rs", "n3.rs", "n4.rs", "n5.rs", "n6.rs"]);
+        assert!(out[3..].iter().all(Option::is_none));
+
+        let fake = Fake::of(old);
+        let call = fake.caller();
+        let out = block_on(super::metadata_entries(&call, None, None, Some("/w"), &["src/a.rs".to_string(), "/w".to_string()])).unwrap();
+        assert_eq!(out[0], None);
+        assert_eq!(out[1].as_ref().map(|m| m.kind), Some("dir"));
+        assert!(fake.calls.borrow().iter().all(|(m, _)| m != "SearchWorkspaceFiles"));
+    }
+
+    #[test]
+    fn the_root_itself_is_a_directory_and_its_prefix_twins_are_outside() {
+        let fake = Fake::of(|method, _| {
+            if method == "GetPathsMetadata" {
+                return Err("unknown method: GetPathsMetadata".into());
+            }
+            Ok(json!([]))
+        });
+        let call = fake.caller();
+        let paths = vec!["/w".to_string(), "/w2/a.rs".to_string()];
+        let out = block_on(super::metadata_entries(&call, Some("d2"), Some(&workspace()), Some("/w"), &paths)).unwrap();
+        assert_eq!(out[0].as_ref().map(|m| m.kind), Some("dir"));
+        assert_eq!(out[1], None);
+    }
+
+    #[test]
+    fn metadata_offline_is_said_offline() {
+        let fake = Fake::of(|_, _| Err("offline".into()));
+        let call = fake.caller();
+        let paths = vec!["a.rs".to_string()];
+        assert_eq!(block_on(super::metadata_entries(&call, Some("d2"), Some(&workspace()), Some("/w"), &paths)).err().as_deref(), Some("offline"));
+    }
+
+    fn chunk_of(bytes: &[u8], mime: &str, revision: &str, step: usize, offset: u64) -> Json {
+        use base64::Engine as _;
+        let from = (offset as usize).min(bytes.len());
+        let to = (from + step).min(bytes.len());
+        json!({
+            "name": "shot.png",
+            "mimeType": mime,
+            "data": base64::engine::general_purpose::STANDARD.encode(&bytes[from..to]),
+            "size": bytes.len(),
+            "revision": revision,
+            "nextOffset": to,
+            "done": to == bytes.len(),
+        })
+    }
+
+    fn bytes_fake(bytes: Vec<u8>, mime: &'static str, step: usize) -> Fake {
+        Fake::of(move |method, params| {
+            assert_eq!(method, "ReadHostFileChunk");
+            Ok(chunk_of(&bytes, mime, "7-abc", step, params["offset"].as_u64().unwrap_or(0)))
+        })
+    }
+
+    fn read_bytes(fake: &Fake, device: Option<&str>, images_only: bool) -> Result<super::HostBytes, String> {
+        block_on(super::read_host_bytes(&fake.caller(), device, "/tmp/shot.png", images_only))
+    }
+
+    #[test]
+    fn a_files_bytes_come_in_chunks_to_the_device_asked() {
+        let bytes: Vec<u8> = (0..1000u32).map(|n| (n % 251) as u8).collect();
+        let fake = bytes_fake(bytes.clone(), "image/png", 300);
+        let got = read_bytes(&fake, Some("d2"), true).unwrap();
+        assert_eq!(got.bytes, bytes);
+        assert_eq!((got.mime.as_str(), got.name.as_str(), got.size), ("image/png", "shot.png", 1000));
+        let calls = fake.calls.borrow();
+        let offsets: Vec<u64> = calls.iter().map(|(_, p)| p["offset"].as_u64().unwrap()).collect();
+        assert_eq!(offsets, [0, 300, 600, 900]);
+        assert!(calls.iter().all(|(_, p)| p["targetDeviceId"] == "d2" && p["path"] == "/tmp/shot.png"));
+        let fake = bytes_fake(bytes, "image/png", 1000);
+        read_bytes(&fake, None, true).unwrap();
+        assert!(fake.calls.borrow()[0].1.get("targetDeviceId").is_none());
+    }
+
+    #[test]
+    fn an_empty_file_is_one_empty_chunk() {
+        let fake = bytes_fake(Vec::new(), "application/octet-stream", 100);
+        let got = read_bytes(&fake, None, false).unwrap();
+        assert!(got.bytes.is_empty());
+        assert_eq!(fake.calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_picture_stops_at_its_first_chunk_when_only_pictures_are_wanted() {
+        let bytes = vec![0u8; 1000];
+        let fake = bytes_fake(bytes.clone(), "application/octet-stream", 300);
+        let got = read_bytes(&fake, None, true).unwrap();
+        assert_eq!((got.mime.as_str(), got.size, got.bytes.len()), ("application/octet-stream", 1000, 300));
+        assert_eq!(fake.calls.borrow().len(), 1);
+        let fake = bytes_fake(bytes.clone(), "application/octet-stream", 300);
+        assert_eq!(read_bytes(&fake, None, false).unwrap().bytes, bytes);
+        assert_eq!(fake.calls.borrow().len(), 4);
+    }
+
+    #[test]
+    fn a_file_that_changes_while_it_is_read_is_read_again_once() {
+        let first: Vec<u8> = vec![1; 500];
+        let second: Vec<u8> = vec![2; 500];
+        let reads = Rc::new(RefCell::new(0));
+        let n = reads.clone();
+        let (a, b) = (first.clone(), second.clone());
+        let fake = Fake::of(move |_, params| {
+            let offset = params["offset"].as_u64().unwrap_or(0);
+            *n.borrow_mut() += 1;
+            let (bytes, revision) = if *n.borrow() == 1 { (&a, "1-a") } else { (&b, "1-b") };
+            Ok(chunk_of(bytes, "image/png", revision, 300, offset))
+        });
+        let got = read_bytes(&fake, None, true).unwrap();
+        assert_eq!(got.bytes, second, "the second pass is whole and of one revision");
+        let offsets: Vec<u64> = fake.calls.borrow().iter().map(|(_, p)| p["offset"].as_u64().unwrap()).collect();
+        assert_eq!(offsets, [0, 300, 0, 300]);
+
+        let n = Rc::new(RefCell::new(0));
+        let fake = Fake::of({
+            let n = n.clone();
+            move |_, params| {
+                *n.borrow_mut() += 1;
+                let revision = format!("r{}", *n.borrow());
+                Ok(chunk_of(&[9; 500], "image/png", &revision, 300, params["offset"].as_u64().unwrap_or(0)))
+            }
+        });
+        assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some(super::CHANGED));
+        assert_eq!(fake.calls.borrow().len(), 4, "two chunks, twice: never a third pass");
+    }
+
+    #[test]
+    fn a_file_that_grows_or_shrinks_under_the_read_is_a_change() {
+        let n = Rc::new(RefCell::new(0));
+        let fake = Fake::of({
+            let n = n.clone();
+            move |_, params| {
+                *n.borrow_mut() += 1;
+                let len = if *n.borrow() % 2 == 1 { 500 } else { 400 };
+                Ok(chunk_of(&vec![3; len], "image/png", "same", 300, params["offset"].as_u64().unwrap_or(0)))
+            }
+        });
+        assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some(super::CHANGED));
+        let fake = Fake::of(|_, _| {
+            let mut chunk = chunk_of(&[1; 100], "image/png", "r", 100, 0);
+            chunk["size"] = json!(500);
+            Ok(chunk)
+        });
+        assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some(super::CHANGED));
+    }
+
+    #[test]
+    fn chunks_that_do_not_move_on_end_the_read() {
+        let stuck = Fake::of(|_, _| {
+            let mut chunk = chunk_of(&[1; 600], "image/png", "r", 300, 0);
+            chunk["nextOffset"] = json!(0);
+            Ok(chunk)
+        });
+        assert_eq!(read_bytes(&stuck, None, true).err().as_deref(), Some(super::CHANGED));
+        let empty = Fake::of(|_, _| {
+            let mut chunk = chunk_of(&[1; 600], "image/png", "r", 300, 0);
+            chunk["data"] = json!("");
+            Ok(chunk)
+        });
+        assert_eq!(read_bytes(&empty, None, true).err().as_deref(), Some(super::CHANGED));
+    }
+
+    #[test]
+    fn a_file_over_the_cap_is_too_large_from_its_first_chunk() {
+        let over = zeron_proto::HOST_FILE_BYTES_MAX as u64 + 1;
+        let fake = Fake::of(move |_, _| {
+            let mut chunk = chunk_of(&[1; 100], "image/png", "r", 100, 0);
+            chunk["size"] = json!(over);
+            chunk["done"] = json!(false);
+            Ok(chunk)
+        });
+        assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some("too_large"));
+        assert_eq!(fake.calls.borrow().len(), 1);
+        let cap = zeron_proto::HOST_FILE_BYTES_MAX;
+        let fake = bytes_fake(vec![7; cap], "image/png", zeron_proto::HOST_FILE_CHUNK_BYTES);
+        assert_eq!(read_bytes(&fake, None, true).unwrap().bytes.len(), cap);
+    }
+
+    #[test]
+    fn a_chunk_bigger_than_the_engine_sends_or_not_base64_is_refused() {
+        let big = zeron_proto::HOST_FILE_CHUNK_BYTES + 3;
+        let fake = bytes_fake(vec![1; big], "image/png", big);
+        assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some("garbled"));
+        let fake = Fake::of(|_, _| {
+            let mut chunk = chunk_of(&[1; 10], "image/png", "r", 10, 0);
+            chunk["data"] = json!("not base64!");
+            Ok(chunk)
+        });
+        assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some("garbled"));
+    }
+
+    #[test]
+    fn the_bytes_of_a_file_fail_by_stable_codes() {
+        for (error, code) in [
+            ("capability error: not_found", "not_found"),
+            ("capability error: too_large", "too_large"),
+            ("capability error: blocked", "blocked"),
+            ("capability error: network_path", "network_path"),
+            ("capability error: not_a_file", "not_a_file"),
+            ("offline", "offline"),
+            ("relay: device unreachable", "offline"),
+            ("unknown method: ReadHostFileChunk", "unsupported"),
+            ("Unknown method ReadHostFileChunk", "unsupported"),
+        ] {
+            let fake = Fake::of(move |_, _| Err(error.to_string()));
+            assert_eq!(read_bytes(&fake, Some("d2"), true).err().as_deref(), Some(code), "{error}");
+            assert_eq!(fake.calls.borrow().len(), 1, "{error}: asked once, never again");
+        }
+    }
+
+    #[test]
+    fn only_a_file_of_the_picture_cache_is_read_back() {
+        let root = std::env::temp_dir().join(format!("zgx-cached-{}", std::process::id()));
+        let cache = root.join("picture-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("a.png"), [1, 2, 3]).unwrap();
+        std::fs::write(root.join("secret.txt"), "no").unwrap();
+        let src = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+        assert_eq!(super::cached_bytes(&cache, &src(cache.join("a.png"))), Ok(vec![1, 2, 3]));
+        for other in [root.join("secret.txt"), cache.join("../secret.txt"), cache.clone(), cache.join("b.png")] {
+            assert_eq!(super::cached_bytes(&cache, &src(other.clone())), Err("gone".into()), "{other:?}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("secret.txt"), cache.join("link.png")).unwrap();
+            assert_eq!(super::cached_bytes(&cache, &src(cache.join("link.png"))), Err("gone".into()));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_picture_kept_here_is_named_by_its_bytes() {
+        let a = super::bytes_hash(&[1, 2, 3]);
+        assert_eq!(a, super::bytes_hash(&[1, 2, 3]));
+        assert_ne!(a, super::bytes_hash(&[1, 2, 4]));
+        assert!(super::is_image_mime("image/png") && super::is_image_mime("image/webp"));
+        assert!(!super::is_image_mime("image/svg+xml") && !super::is_image_mime("application/octet-stream"));
+    }
+
+    #[test]
+    fn host_file_errors_keep_their_codes() {
+        for (error, code) in [
+            ("capability error: not_found", "not_found"),
+            ("capability error: too_large", "too_large"),
+            ("capability error: blocked", "blocked"),
+            ("capability error: network_path", "network_path"),
+            ("capability error: not_a_file", "not_a_file"),
+            ("offline", "offline"),
+            ("relay: device unreachable", "offline"),
+        ] {
+            assert_eq!(super::host_file_error(error), code, "{error}");
+        }
+    }
+
+    #[test]
+    fn whole_paths_and_roots() {
+        use super::absolutize;
+        let some = |p: &str| Some(p.to_string());
+        assert_eq!(absolutize(Some("/w"), "src/a.rs"), some("/w/src/a.rs"));
+        assert_eq!(absolutize(Some("/w/"), "a.rs"), some("/w/a.rs"));
+        assert_eq!(absolutize(Some("/w"), "/tmp/x"), some("/tmp/x"));
+        assert_eq!(absolutize(Some("/w"), "~/notes.md"), some("~/notes.md"));
+        assert_eq!(absolutize(None, "/tmp/x"), some("/tmp/x"), "a whole path needs no root");
+        assert_eq!(absolutize(None, "a.rs"), None, "a relative one has nothing to go from");
+        assert_eq!(absolutize(Some(""), "a.rs"), None);
+        assert_eq!(absolutize(Some("/w"), ""), None);
+        assert!(super::host_absolute("/tmp/x"));
+        assert!(!super::host_absolute("src/a.rs"));
+    }
+
+    #[test]
+    fn metadata_without_a_root_asks_only_whole_paths() {
+        let fake = Fake::of(|_, _| Ok(json!({ "entries": [{ "kind": "file" }] })));
+        let call = fake.caller();
+        let paths = vec!["a.rs".to_string(), "/etc/hosts".to_string()];
+        let out = block_on(super::metadata_entries(&call, None, None, None, &paths)).unwrap();
+        assert_eq!(out[0], None);
+        assert_eq!(out[1].as_ref().map(|m| m.kind), Some("file"));
+        let (_, params) = &fake.calls.borrow()[0];
+        assert_eq!(params["paths"], json!(["/etc/hosts"]));
+        assert!(params.get("targetDeviceId").is_none(), "this Mac's engine isn't routed");
+
+        let none = Fake::of(|_, _| panic!("nothing to ask"));
+        let call = none.caller();
+        assert_eq!(block_on(super::metadata_entries(&call, None, None, None, &["a.rs".to_string()])).unwrap(), vec![None]);
+        assert!(block_on(super::metadata_entries(&call, None, None, Some("/w"), &[])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_name_search_asks_the_index_and_each_name() {
+        let fake = Fake::of(|method, params| match method {
+            "WarmWorkspaceSearch" => Ok(json!({ "state": "ready" })),
+            "SearchWorkspaceFiles" => match params["query"].as_str().unwrap() {
+                "a.rs" => Ok(json!([
+                    { "path": "src/a.rs", "name": "a.rs", "kind": "file", "score": 9 },
+                    { "path": "lib", "name": "lib", "kind": "directory", "score": 5 },
+                    { "path": "ln/a.rs", "name": "a.rs", "kind": "symlink", "score": 4 },
+                ])),
+                "bad.rs" => Err("search failed".into()),
+                _ => Ok(json!([])),
+            },
+            other => panic!("{other}"),
+        });
+        let call = fake.caller();
+        let names = vec!["a.rs".to_string(), "bad.rs".to_string(), "c.rs".to_string()];
+        let out = block_on(super::search_entries(&call, Some(&workspace()), &names));
+        assert!(!out.building);
+        assert_eq!(
+            out.hits,
+            vec![
+                vec![
+                    super::NameHit { path: "src/a.rs".into(), kind: "file" },
+                    super::NameHit { path: "lib".into(), kind: "dir" },
+                ],
+                vec![],
+                vec![],
+            ]
+        );
+        let calls = fake.calls.borrow();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].0, "WarmWorkspaceSearch");
+        assert_eq!(calls[0].1["chatId"], json!("c1"));
+        for (method, params) in &calls[1..] {
+            assert_eq!(method, "SearchWorkspaceFiles");
+            assert_eq!(params["includeIgnored"], json!(false));
+            assert_eq!(params["limit"], json!(200));
+            assert_eq!(params["chatId"], json!("c1"));
+            assert_eq!(params["targetDeviceId"], json!("d2"));
+        }
+        assert_eq!(calls.iter().skip(1).map(|(_, p)| p["query"].as_str().unwrap()).collect::<Vec<_>>(), ["a.rs", "bad.rs", "c.rs"]);
+    }
+
+    #[test]
+    fn a_building_index_answers_without_waiting_for_the_searches() {
+        let call = |method: &str, _params: Json| -> super::EngineCall {
+            if method == "WarmWorkspaceSearch" {
+                Box::pin(std::future::ready(Ok(json!({ "state": "building" }))))
+            } else {
+                Box::pin(std::future::pending())
+            }
+        };
+        let names = vec!["a.rs".to_string(), "b.rs".to_string()];
+        let out = block_on(super::search_entries(&call, Some(&workspace()), &names));
+        assert_eq!(out, super::Searched { building: true, hits: vec![vec![], vec![]] });
+        let quick = |method: &str, _params: Json| -> super::EngineCall {
+            if method == "WarmWorkspaceSearch" {
+                Box::pin(std::future::ready(Ok(json!({ "state": "building" }))))
+            } else {
+                Box::pin(std::future::ready(Ok(json!([{ "path": "a.rs", "kind": "file" }]))))
+            }
+        };
+        let out = block_on(super::search_entries(&quick, Some(&workspace()), &names));
+        assert_eq!(out, super::Searched { building: true, hits: vec![vec![], vec![]] });
+    }
+
+    #[test]
+    fn a_name_search_without_a_warm_call_or_a_workspace() {
+        let old = Fake::of(|method, _| match method {
+            "WarmWorkspaceSearch" => Err("unknown method: WarmWorkspaceSearch".into()),
+            _ => Ok(json!([{ "path": "a.rs", "kind": "file" }])),
+        });
+        let call = old.caller();
+        let out = block_on(super::search_entries(&call, Some(&workspace()), &["a.rs".to_string()]));
+        assert!(!out.building);
+        assert_eq!(out.hits, vec![vec![super::NameHit { path: "a.rs".into(), kind: "file" }]]);
+
+        let none = Fake::of(|_, _| panic!("no workspace to search in"));
+        let call = none.caller();
+        let out = block_on(super::search_entries(&call, None, &["a.rs".to_string(), "b.rs".to_string()]));
+        assert_eq!((out.building, out.hits), (false, vec![vec![], vec![]]));
+    }
+
+    #[test]
+    fn metadata_value_is_the_scripts_list() {
+        use super::{HostMeta, metadata_value};
+        use zgx_script::Value;
+        let value = metadata_value(&[
+            Some(HostMeta { kind: "file", size: Some(10), mime: Some("text/plain".into()) }),
+            None,
+            Some(HostMeta { kind: "dir", size: None, mime: None }),
+        ]);
+        assert_eq!(
+            value,
+            Value::List(
+                vec![
+                    Value::record([("kind", Value::from("file")), ("size", Value::Num(10.0)), ("mime", Value::from("text/plain"))]),
+                    Value::Bool(false),
+                    Value::record([("kind", Value::from("dir"))]),
+                ]
+                .into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_host_file_reply_is_the_scripts_file() {
+        use super::file_value;
+        use zgx_script::Value;
+        let dir = json!({ "path": "/Users/me/notes", "text": null, "readOnlyReason": "notRegularFile", "size": 0 });
+        let value = file_value(&dir, true, Some("~/notes"));
+        assert_eq!(value.field("absolute"), Some(&Value::from("/Users/me/notes")));
+        assert_eq!(value.field("readonly"), Some(&Value::from("notRegularFile")));
+        assert_eq!(value.field("text").unwrap_or(&Value::Nil), &Value::Nil);
+        assert_eq!(value.field("here"), Some(&Value::Bool(true)));
+
+        let bare = json!({ "text": "hi", "readOnlyReason": "outsideWorkspace" });
+        assert_eq!(file_value(&bare, false, Some("~/a.md")).field("absolute"), Some(&Value::from("~/a.md")));
+        assert_eq!(file_value(&bare, false, None).field("absolute").unwrap_or(&Value::Nil), &Value::Nil, "a workspace read has none");
+    }
+
+    #[test]
+    fn showing_a_whole_path_refuses_what_isnt_this_macs_own_file() {
+        use super::show_path;
+        let dir = std::env::temp_dir().join(format!("zgx-show-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let name = file.to_string_lossy().into_owned();
+
+        for network in [r"\\server\share\a.txt", "//host/share/a.txt", r"\/host/a.txt", r"/\host/a.txt"] {
+            let error = show_path(true, true, Some("/w"), network).unwrap_err();
+            assert!(error.contains("network"), "{network}: {error}");
+        }
+        assert!(show_path(true, true, Some("/w"), "src/a.rs").unwrap_err().contains("whole path"));
+        assert!(show_path(true, true, Some("/w"), "").unwrap_err().contains("whole path"));
+        assert!(show_path(true, true, None, &dir.join("missing").to_string_lossy()).unwrap_err().contains("isn't there"));
+        assert!(show_path(false, true, None, &name).unwrap_err().contains("another device"));
+        assert!(show_path(false, false, Some("/w"), "a.rs").unwrap_err().contains("another device"));
+        assert_eq!(show_path(true, true, None, &name).unwrap(), std::fs::canonicalize(&file).unwrap());
+        assert_eq!(show_path(true, false, Some(&dir.to_string_lossy()), "a.txt").unwrap(), file);
+        assert!(show_path(true, false, None, "a.txt").is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn host_absolute_takes_every_devices_whole_paths() {

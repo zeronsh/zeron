@@ -10,6 +10,7 @@ local ReplyPicture = require("@self/reply_picture")
 local FoldButton = require("@self/fold_button")
 local Tooltip = require("@self/tooltip")
 local motion = require("@self/motion")
+local Links = require("@ds/links")
 
 export type Kind = "exec" | "read" | "edit" | "write" | "search" | "glob" | "web" | "todo" | "agent" | "thought" | "cloud" | "git"
 export type Tool = {
@@ -18,6 +19,7 @@ export type Tool = {
 	verb: string,
 	subagent: { ref: string, title: string?, status: string? }?,
 	target: string?,
+	path: string?,
 	call: string?,
 	call_raw: string?,
 	copy_command: string?,
@@ -47,6 +49,9 @@ export type Props = {
 	key: string?,
 	body: (() -> Node)?,
 	open_subagent: ((sub: any) -> ())?,
+	open_path: ((target: string, mods: Links.Mods?) -> ())?,
+	path_menu: ((target: string) -> Links.Menu?)?,
+	path_tip: ((target: string) -> any?)?,
 	pictures: ReplyPicture.Pictures?,
 	thought: Writing?,
 	window: Window?,
@@ -195,8 +200,51 @@ local function copy_command_text(t: Tool): string
 	return ""
 end
 
-local function target_line(now: () -> Tool): Node
+local function path_link(path: string): string
+	return if string.sub(path, 1, 1) == "/" then "file://" .. path else path
+end
+
+local PATH_TIP = ui.state("activity_path_tip", { id = "", text = nil :: string? })
+local TIP_DELAY = 250
+local tip_turn = 0
+
+local function ask_tip(id: string, target: string, path_tip: (target: string) -> any?)
+	tip_turn += 1
+	local mine = tip_turn
+	PATH_TIP:set({ id = "", text = nil })
+	local function said(text: any)
+		if mine == tip_turn and type(text) == "string" and text ~= "" then
+			PATH_TIP:set({ id = id, text = text })
+		end
+	end
+	ui.after(TIP_DELAY, function()
+		if mine ~= tip_turn then
+			return
+		end
+		local ok, got = pcall(path_tip, target)
+		if not ok then
+			return
+		end
+		if type(got) == "table" and type((got :: any).after) == "function" then
+			(got :: any):after(said, function() end)
+		else
+			said(got)
+		end
+	end)
+end
+
+local function drop_tip()
+	tip_turn += 1
+end
+
+local function target_line(
+	now: () -> Tool,
+	open_path: ((target: string, mods: Links.Mods?) -> ())?,
+	path_menu: ((target: string) -> Links.Menu?)?,
+	path_tip: ((target: string) -> any?)?
+): Node
 	local clip, text = ui.ref(), ui.ref()
+	local opens_file = open_path ~= nil and now().path ~= nil
 	return ui.row {
 		ref = clip,
 		shrink = 1,
@@ -217,6 +265,60 @@ local function target_line(now: () -> Tool): Node
 			font = "$font.mono",
 			text_size = "$font.size.sm",
 			color = "$text.primary",
+			cursor = if opens_file then "pointer" else nil,
+			hover = if opens_file then { underline = true, color = "$accent" } else nil,
+			underline_offset = if opens_file then 3 else nil,
+			tooltip = if not opens_file
+				then nil
+				elseif path_tip then Tooltip {
+					function(): string
+						local said = PATH_TIP:get()
+						local t = now()
+						return if said.id == t.id and said.text then said.text else (t.path or "")
+					end,
+				}
+				else now().path,
+			on_hover = if opens_file and path_tip
+				then function(inside: boolean)
+					local t = now()
+					if inside and t.path then
+						ask_tip(t.id, path_link(t.path), path_tip)
+					elseif not inside then
+						drop_tip()
+					end
+				end
+				else nil,
+			on_click = if opens_file
+				then function(e: ClickEvent)
+					local path = now().path
+					if path and open_path then
+						open_path(path_link(path), Links.mods(e))
+					end
+				end
+				else nil,
+			context_menu = if opens_file
+				then function(e: PointerEvent): { Node }?
+					local path = now().path
+					if not path then
+						return nil
+					end
+					local target = path_link(path)
+					return Links.menu_for(target, function(): { Links.Entry }?
+						local own = if path_menu then path_menu(target) else nil
+						if own ~= nil and (Links.later(own) or #(own :: { Links.Entry }) > 0) then
+							return own
+						end
+						return Links.file {
+							open = function()
+								if open_path then
+									open_path(target)
+								end
+							end,
+							path = path,
+						}
+					end)(e)
+				end
+				else nil,
 		},
 	}
 end
@@ -523,7 +625,10 @@ local function row(
 	group: string?,
 	resized: ((size: { w: number, h: number }) -> ())?,
 	settled: boolean?,
-	pictures: ReplyPicture.Pictures?
+	pictures: ReplyPicture.Pictures?,
+	open_path: ((target: string, mods: Links.Mods?) -> ())?,
+	path_menu: ((target: string) -> Links.Menu?)?,
+	path_tip: ((target: string) -> any?)?
 ): Node
 	local t = now()
 	if t.kind == "thought" then
@@ -656,7 +761,7 @@ local function row(
 					color = "$text.secondary",
 				},
 				if t.target
-					then target_line(now)
+					then target_line(now, open_path, path_menu, path_tip)
 					else ui.show(
 					function(): boolean
 						return now().target ~= nil
@@ -1194,7 +1299,7 @@ return ui.component(function(props: Props): Node
 					return place() < last_branch:get()
 				end, function(): boolean
 					return live() and place() == count:get()
-				end, props.open_subagent, props.thought, props.key, resized, place() < count:peek(), props.pictures)
+				end, props.open_subagent, props.thought, props.key, resized, place() < count:peek(), props.pictures, props.open_path, props.path_menu, props.path_tip)
 			end
 			if arriving[id] then
 				arriving[id] = nil

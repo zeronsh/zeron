@@ -239,9 +239,18 @@ function M.open(session: string, lane: { kind: string, id: string, title: string
 	end
 end
 
-function M.open_subagent(session: string, sub: any)
+function M.open_subagent(session: string, sub: any, owner: { id: string, cwd: string?, device: string? }?)
 	local frozen = sub.status == "done" or sub.status == "failed"
-	M.open(session, { kind = "subagent", id = sub.ref, title = sub.title or locale.s("chat.lanes.subagent"), data = { frozen = frozen, parent = session } })
+	local parent: { id: string, cwd: string?, device: string? }? = nil
+	if owner and type(owner.id) == "string" and owner.id ~= "" and owner.id ~= session then
+		parent = { id = owner.id, cwd = owner.cwd, device = owner.device }
+	end
+	M.open(session, {
+		kind = "subagent",
+		id = sub.ref,
+		title = sub.title or locale.s("chat.lanes.subagent"),
+		data = { frozen = frozen, parent = if parent then parent.id else session, parent_session = parent },
+	})
 end
 
 M.unsent = ui.state("chat_lanes_unsent", {} :: { [string]: string })

@@ -53,6 +53,11 @@ function M.services(chat: string?): { any }
 	return if p and type(p.services) == "table" then p.services else {}
 end
 
+function M.known(chat: string?): boolean
+	local p = of(chat)
+	return p ~= nil and p.ready == true
+end
+
 function M.looking(chat: string?): boolean
 	local p = of(chat)
 	return p ~= nil and p.ready ~= true

@@ -256,7 +256,8 @@
       },
       "large": {
         "title": "{name} 太大，无法在此显示",
-        "body": "文件大小为 {size}。此处可打开不超过 {limit} 的文件；请改用编辑器打开。"
+        "body": "文件大小为 {size}。此处可打开不超过 {limit} 的文件；请改用编辑器打开。",
+        "body_unknown": "{limit} 以内的文件可在此打开；请改用编辑器打开。"
       },
       "gone": {
         "title": "{name} 已删除",
@@ -672,6 +673,7 @@
       }
     },
     "markdown": {
+      "chat_link": "对话",
       "fit_content": "适合内容",
       "copy_code": "拷贝代码",
       "copied": "已拷贝",
@@ -1086,7 +1088,12 @@
       "copy_path": "拷贝路径",
       "reveal": "在{platform, select, linux {文件管理器} windows {资源管理器} other {访达}}中显示",
       "copied_link": "已拷贝链接",
-      "link_not_ready": "此聊天的链接尚未就绪"
+      "link_not_ready": "此聊天的链接尚未就绪",
+      "looking": "正在查找…",
+      "nothing": "没有可打开的内容",
+      "open_preview": "打开预览",
+      "preview_of": "{host} → 预览 {name}",
+      "elsewhere": "{host} · 位于 {device}"
     },
     "emoji_picker": {
       "search": "搜索表情",
@@ -3179,6 +3186,42 @@
     "chat_links": {
       "untitled": "未命名对话"
     },
+    "links": {
+      "other_workspace": "此对话属于另一个工作区",
+      "chat_unavailable": "无法打开此对话",
+      "not_found": "找不到 {name}",
+      "not_link": "无法打开此链接",
+      "too_slow": "查找时间过长",
+      "find": "在文件中查找",
+      "indexing": "仍在为 {root} 建立索引 — 请稍后再试",
+      "offline": "无法查找 {name}：暂时无法连接到它所在的设备",
+      "copy_path": "复制路径",
+      "no_host_tab": "{name} 在此对话的文件夹之外，无法在此显示",
+      "folder_here": "{name} 是此对话所在项目中的文件夹",
+      "menu": {
+        "open_default": "用默认应用打开",
+        "reveal_in_files": "在文件中显示",
+        "copy_relative": "复制相对路径",
+        "copy_written": "按原文复制",
+        "find": "在文件中查找",
+        "download": "下载…"
+      },
+      "tip": {
+        "by_name": "按文件名找到",
+        "agent_dir": "在 {dir} 中，即智能体切换到的文件夹",
+        "stripped": "去掉了重复的文件夹",
+        "outside": "位于此对话的文件夹之外 · 用默认应用打开",
+        "ambiguous": "{n} 个文件匹配 · 点按以选择",
+        "missing": "在 {root} 中未找到",
+        "indexing": "仍在为 {root} 建立索引…",
+        "chat_gone": "此对话已不存在，或无法从当前工作区访问",
+        "outside_remote": "位于此对话的文件夹之外",
+        "preview": "→ 预览 {name}",
+        "elsewhere": "在 {device} 上，不在此电脑"
+      },
+      "localhost_elsewhere": "localhost:{port} 在 {device} 上",
+      "another_device": "另一台设备"
+    },
     "invocations": {
       "couldnt_list": "无法列出命令"
     },
@@ -3575,6 +3618,18 @@
       "port_copied": "网址已复制",
       "port_closed": "已关闭",
       "previews_unavailable": "本地预览暂时不可用"
+    },
+    "host_file": {
+      "outside": "不在聊天文件夹内",
+      "other_device": "在另一台设备上",
+      "not_found": "该文件已不存在。",
+      "blocked": "这是 Zeron 自己的文件，因此不予显示。",
+      "network_path": "这是网络路径，Zeron 不会打开。",
+      "not_file": "它不是普通文件，没有可读的内容。",
+      "changed": "读取期间文件一直在变化。请重试。",
+      "garbled": "文件内容读取有误。",
+      "no_root": "不知道此聊天的文件夹，因此找不到该文件。",
+      "download": "下载"
     }
   },
   "files": {
@@ -3622,6 +3677,15 @@
       "not_deleted": "无法删除 {name}",
       "not_revealed": "无法在{platform, select, linux {文件管理器} windows {资源管理器} other {访达}}中显示 {name}",
       "not_opened": "无法打开 {name}"
+    },
+    "download": {
+      "title": "保存文件",
+      "saved": "已保存 {name}",
+      "failed": "无法下载 {name}",
+      "not_text": "它不是文本文件，而那台设备上的 Zeron 版本过旧，只能发送文本。请在那台设备上更新后再下载。",
+      "too_large": "文件太大，无法从其他设备下载（上限为 10 MB）。",
+      "too_large_text": "文件太大，那台设备上的 Zeron 无法发送（它最多只能发送 8 MB 的文本）。请在那台设备上更新后再下载。",
+      "unsupported_encoding": "其文本的编码 Zeron 无法读取（仅支持 UTF-8），因此无法从其他设备下载。"
     }
   },
   "engine": {

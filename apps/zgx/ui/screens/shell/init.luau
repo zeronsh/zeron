@@ -9,6 +9,7 @@ local route = require("@app/screens/shell/route")
 local boundary = require("@app/screens/shell/boundary")
 local view = require("@app/screens/shell/view")
 local Links = require("@ds/links")
+local Loopback = require("@app/screens/chat/links/loopback")
 local plugin_links = require("@app/screens/shell/plugin_links")
 local MenuAt = require("@ds/menu_at")
 local prefs = require("@app/screens/settings/prefs")
@@ -138,9 +139,9 @@ return function(): Node
 	runs["shell.previous_session"] = function()
 		step(-1)
 	end
-	Links.panel = function(url: string): boolean
+	Links.panel = function(url: string, owner: string?): boolean
 		local panel: any = boundary.load("@app/screens/panel")
-		local session = route.session:peek()
+		local session = owner or route.session:peek()
 		local page = if session then nil else route.page:peek()
 		if not panel or not panel.open_url or not (session or page) then
 			return false
@@ -150,18 +151,19 @@ return function(): Node
 	Links.in_app = function(): boolean
 		return prefs.open_links:peek() == "zeron"
 	end
-	Links.panel_ready = function(): boolean
-		return route.session:peek() ~= nil or route.page:peek() ~= nil
+	Links.panel_ready = function(owner: string?): boolean
+		return owner ~= nil or route.session:peek() ~= nil or route.page:peek() ~= nil
 	end
-	Links.opener = function(url: string): boolean
-		if plugin_links.take(route.session:peek(), url) then
+	Links.opener = function(url: string, owner: string?): boolean
+		if plugin_links.take(owner or route.session:peek(), url) then
 			return true
 		end
 		if prefs.open_links:peek() ~= "zeron" then
 			return false
 		end
-		return (Links.panel :: (string) -> boolean)(url)
+		return (Links.panel :: (string, string?) -> boolean)(url, owner)
 	end
+	Loopback.install()
 	local function panel_call(name: string): () -> ()
 		return function()
 			local panel: any = boundary.load("@app/screens/panel")
