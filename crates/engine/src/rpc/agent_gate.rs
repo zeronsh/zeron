@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use zeron_proto::{AccessMode, Chat, SandboxLevel, agent_messages, cap_access};
+use zeron_proto::{AccessMode, Chat, SandboxLevel, agent_messages, cap_access, projectless};
 use zeron_rpc::{Caller, RpcError, methods};
 
 use super::EngineRpc;
@@ -22,7 +22,167 @@ fn refused(message: impl Into<String>) -> RpcError {
     RpcError::Failed(message.into())
 }
 
+const CWD_ALTERNATIVES: &str = "read other directories by absolute path; use `project` for another repository; use isolation \"worktree\" for a separate checkout";
+
+fn canonicalized(path: std::path::PathBuf) -> std::path::PathBuf {
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
+fn canonical_cwd(cwd: &str) -> std::path::PathBuf {
+    let expanded = crate::repos::expand_home(cwd).unwrap_or_else(|_| cwd.to_owned());
+    canonicalized(std::path::PathBuf::from(expanded))
+}
+
+fn same_cwd(left: &str, right: &str) -> bool {
+    left.trim() == right.trim() || canonical_cwd(left) == canonical_cwd(right)
+}
+
+// The gate is synchronous, so repository identity comes from git's checkout
+// metadata rather than a subprocess on the RPC path.
+fn git_common_dir(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !cwd.is_absolute() {
+        return None;
+    }
+    let cwd = std::fs::canonicalize(cwd).ok()?;
+    for dir in cwd.ancestors() {
+        let dot_git = dir.join(".git");
+        let Ok(meta) = std::fs::metadata(&dot_git) else {
+            continue;
+        };
+        if meta.is_dir() {
+            return common_git_dir(&dot_git);
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let pointer = std::fs::read_to_string(&dot_git).ok()?;
+        let target = pointer
+            .lines()
+            .find_map(|line| line.strip_prefix("gitdir:"))?
+            .trim();
+        let mut target = std::path::PathBuf::from(target);
+        if target.is_relative() {
+            target = dir.join(target);
+        }
+        return common_git_dir(&target);
+    }
+    None
+}
+
+fn common_git_dir(git_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let git_dir = canonicalized(git_dir.to_path_buf());
+    if !git_dir.is_dir() {
+        return None;
+    }
+    let common = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(common) => {
+            let common = std::path::PathBuf::from(common.trim());
+            if common.is_absolute() {
+                common
+            } else {
+                git_dir.join(common)
+            }
+        }
+        Err(_) => git_dir,
+    };
+    let common = canonicalized(common);
+    common.is_dir().then_some(common)
+}
+
+fn refused_cwd(parent_is_git: bool) -> RpcError {
+    if parent_is_git {
+        refused(format!(
+            "A delegated child's cwd must be the parent chat's checkout or a worktree of the same repository; {CWD_ALTERNATIVES}"
+        ))
+    } else {
+        refused(format!(
+            "The parent chat's cwd is not a git repository, so a delegated child can only share it; {CWD_ALTERNATIVES}"
+        ))
+    }
+}
+
 impl EngineRpc {
+    fn check_child_cwd(&self, params: &Value, chats: &[Chat]) -> Result<(), RpcError> {
+        let Some(parent_id) = params["parentChatId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(());
+        };
+        let Some(cwd) = params["cwd"]
+            .as_str()
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+        else {
+            return Ok(());
+        };
+        if params["cloud"].as_bool().unwrap_or(false) {
+            return Ok(());
+        }
+        let device_id = params["deviceId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                params["spaceId"].as_str().and_then(|space_id| {
+                    self.workspace
+                        .space(space_id)
+                        .ok()
+                        .flatten()
+                        .map(|space| space.device_id)
+                })
+            });
+        if device_id
+            .as_deref()
+            .is_some_and(|id| id != self.workspace.device_id())
+        {
+            // The path exists on the hosting engine, which is the authority for it.
+            return Ok(());
+        }
+        let Some(parent) = chats.iter().find(|chat| chat.id == parent_id) else {
+            return Ok(());
+        };
+        // MCP's `project` argument reaches the engine as a space. A different
+        // project is the explicit escape to another repository.
+        if params["spaceId"]
+            .as_str()
+            .is_some_and(|space_id| parent.space_id.as_deref() != Some(space_id))
+        {
+            return Ok(());
+        }
+        if parent
+            .cwd
+            .as_deref()
+            .is_some_and(|parent_cwd| same_cwd(cwd, parent_cwd))
+        {
+            return Ok(());
+        }
+        if projectless::is_projectless_cwd(parent.cwd.as_deref()) {
+            if projectless::is_scratch_cwd(cwd) {
+                return Ok(());
+            }
+            return Err(refused_cwd(false));
+        }
+        let Some(parent_cwd) = parent.cwd.as_deref() else {
+            return Err(refused_cwd(false));
+        };
+        let parent_cwd = canonical_cwd(parent_cwd);
+        let Some(parent_common) = git_common_dir(&parent_cwd) else {
+            return Err(refused_cwd(false));
+        };
+        let child_cwd = canonical_cwd(cwd);
+        let Some(child_common) = git_common_dir(&child_cwd) else {
+            return Err(refused_cwd(true));
+        };
+        if child_common == parent_common {
+            Ok(())
+        } else {
+            Err(refused_cwd(true))
+        }
+    }
+
     fn calling(&self, chat_id: &str, chats: &[Chat]) -> Calling {
         let chat = chats.iter().find(|c| c.id == chat_id);
         let ceiling = if zeron_proto::voice::is_orchestrator_chat(chat_id) {
@@ -117,6 +277,7 @@ impl EngineRpc {
                         config["sandbox"] = json!(sandbox);
                         config["access"] = json!(access);
                     }
+                    self.check_child_cwd(&params, &chats)?;
                     Ok(params)
                 }
                 "renameChat" | "setChatArchived" | "markChatSeen" => Ok(params),
@@ -232,6 +393,58 @@ mod tests {
         Caller::Agent { chat: Some(chat.into()) }
     }
 
+    fn git(cwd: &std::path::Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn repo_fixture(
+        base: &std::path::Path,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let repo = base.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("README"), "initial\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "initial"]);
+        let linked = base.join("linked");
+        let linked_arg = linked.to_string_lossy().into_owned();
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "linked", &linked_arg],
+        );
+        let sibling = base.join("sibling");
+        std::fs::create_dir(&sibling).unwrap();
+        git(&sibling, &["init", "-b", "main"]);
+        (repo, linked, sibling)
+    }
+
+    async fn chat_at(core: &crate::EngineCore, id: &str, cwd: &std::path::Path) {
+        let rpc = core.rpc_service();
+        rpc.handle(
+            methods::MUTATE,
+            json!({"op":"createChat", "chatId":id, "deviceId":core.device_id, "cwd":cwd.to_string_lossy(),
+                "config":{"harness":"codex","sandbox":"workspace-write","access":"supervised"}}),
+        )
+        .await
+        .unwrap();
+    }
+
+    fn create_child(device_id: &str, child: &str, parent: &str, cwd: &str) -> Value {
+        json!({"op":"createChat", "chatId":child, "deviceId":device_id, "parentChatId":parent, "cwd":cwd,
+            "config":{"harness":"codex","sandbox":"read-only","access":"supervised"}})
+    }
+
     #[tokio::test]
     async fn an_agents_new_chat_never_has_more_access_than_its_own() {
         let (_temp, core) = core().await;
@@ -282,6 +495,168 @@ mod tests {
         .unwrap();
         let theirs = core.workspace.chat("theirs").unwrap().unwrap().config.unwrap();
         assert_eq!(theirs.sandbox, zeron_proto::SandboxLevel::DangerFullAccess);
+        core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_delegated_chats_cwd_stays_in_the_parents_repository() {
+        let (_temp, core) = core().await;
+        let dirs = tempfile::tempdir().unwrap();
+        let (repo, linked, sibling) = repo_fixture(dirs.path());
+        let unrelated = dirs.path().join("unrelated");
+        std::fs::create_dir(&unrelated).unwrap();
+        chat_at(&core, "parent", &repo).await;
+        let rpc = core.rpc_service();
+        let params = |parent: &str, cwd: &std::path::Path| {
+            create_child(&core.device_id, "child", parent, &cwd.to_string_lossy())
+        };
+
+        for cwd in [&repo, &linked] {
+            let gated = with_caller(agent("parent"), async {
+                rpc.agent_gate(methods::MUTATE, params("parent", cwd))
+            })
+            .await;
+            assert!(gated.is_ok(), "{}: {gated:?}", cwd.display());
+        }
+
+        chat_at(&core, "linked-parent", &linked).await;
+        let gated = with_caller(agent("linked-parent"), async {
+            rpc.agent_gate(methods::MUTATE, params("linked-parent", &repo))
+        })
+        .await;
+        assert!(
+            gated.is_ok(),
+            "parent in a linked worktree, child in the main checkout: {gated:?}"
+        );
+
+        for cwd in [&unrelated, &sibling] {
+            let refused = with_caller(agent("parent"), async {
+                rpc.agent_gate(methods::MUTATE, params("parent", cwd))
+            })
+            .await;
+            let Err(zeron_rpc::RpcError::Failed(message)) = refused else {
+                panic!("{} was not refused: {refused:?}", cwd.display())
+            };
+            assert!(
+                message.contains("worktree of the same repository"),
+                "{message}"
+            );
+            assert!(
+                message.contains("read other directories by absolute path"),
+                "{message}"
+            );
+            assert!(
+                message.contains("use `project` for another repository"),
+                "{message}"
+            );
+            assert!(
+                message.contains("use isolation \"worktree\" for a separate checkout"),
+                "{message}"
+            );
+        }
+        core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_cwd_gate_leaves_unparented_cloud_remote_and_project_children_alone() {
+        let (_temp, core) = core().await;
+        let dirs = tempfile::tempdir().unwrap();
+        let (repo, _, sibling) = repo_fixture(dirs.path());
+        let unrelated = dirs.path().join("unrelated");
+        std::fs::create_dir(&unrelated).unwrap();
+        chat_at(&core, "parent", &repo).await;
+        let rpc = core.rpc_service();
+        let cwd = unrelated.to_string_lossy().into_owned();
+        let mut standalone = create_child(&core.device_id, "standalone", "parent", &cwd);
+        standalone.as_object_mut().unwrap().remove("parentChatId");
+        let mut cloud = create_child(&core.device_id, "cloud", "parent", &cwd);
+        cloud["cloud"] = json!(true);
+        let remote = create_child("another-device", "remote", "parent", &cwd);
+        rpc.handle(
+            methods::MUTATE,
+            json!({"op":"createSpace", "spaceId":"other-space", "deviceId":core.device_id,
+                "path":sibling.to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+        let mut other_project = create_child(&core.device_id, "other-project", "parent", &cwd);
+        other_project["spaceId"] = json!("other-space");
+        for params in [standalone, cloud, remote, other_project] {
+            let gated = with_caller(agent("parent"), async {
+                rpc.agent_gate(methods::MUTATE, params)
+            })
+            .await;
+            assert!(gated.is_ok(), "{gated:?}");
+        }
+        core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_projectless_parent_may_use_its_scratch_folder() {
+        let (_temp, core) = core().await;
+        chat(
+            &core,
+            "projectless",
+            "Projectless",
+            "workspace-write",
+            "supervised",
+        )
+        .await;
+        let parent = core.workspace.chat("projectless").unwrap().unwrap();
+        assert!(zeron_proto::projectless::is_projectless_cwd(
+            parent.cwd.as_deref()
+        ));
+        let rpc = core.rpc_service();
+        let child_id = "child-123";
+        let scratch = zeron_proto::projectless::scratch_cwd(child_id, chrono::Utc::now());
+        for cwd in [scratch, parent.cwd.clone().unwrap()] {
+            let params = create_child(&core.device_id, child_id, "projectless", &cwd);
+            let gated = with_caller(agent("projectless"), async {
+                rpc.agent_gate(methods::MUTATE, params)
+            })
+            .await;
+            assert!(gated.is_ok(), "{cwd}: {gated:?}");
+        }
+        let foreign = tempfile::tempdir().unwrap();
+        let cwd = foreign.path().to_string_lossy().into_owned();
+        let params = create_child(&core.device_id, child_id, "projectless", &cwd);
+        let refused = with_caller(agent("projectless"), async {
+            rpc.agent_gate(methods::MUTATE, params)
+        })
+        .await;
+        let Err(zeron_rpc::RpcError::Failed(message)) = refused else {
+            panic!("foreign projectless cwd was not refused: {refused:?}")
+        };
+        assert!(message.contains("not a git repository"), "{message}");
+        core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_non_git_parent_only_shares_its_exact_cwd() {
+        let (_temp, core) = core().await;
+        let dirs = tempfile::tempdir().unwrap();
+        let plain = dirs.path().join("plain");
+        let nested = plain.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        chat_at(&core, "plain", &plain).await;
+        let rpc = core.rpc_service();
+        let params = |cwd: &std::path::Path| {
+            create_child(&core.device_id, "child", "plain", &cwd.to_string_lossy())
+        };
+        let gated = with_caller(agent("plain"), async {
+            rpc.agent_gate(methods::MUTATE, params(&plain))
+        })
+        .await;
+        assert!(gated.is_ok(), "{gated:?}");
+        let refused = with_caller(agent("plain"), async {
+            rpc.agent_gate(methods::MUTATE, params(&nested))
+        })
+        .await;
+        let Err(zeron_rpc::RpcError::Failed(message)) = refused else {
+            panic!("a nested non-git cwd was not refused: {refused:?}")
+        };
+        assert!(message.contains("not a git repository"), "{message}");
+        assert!(message.contains("can only share it"), "{message}");
         core.sessions.shutdown().await;
     }
 
