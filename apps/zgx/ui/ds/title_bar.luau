@@ -370,7 +370,7 @@ local TitleBar = ui.component(function(props: Props): Node
 			ui.row {
 				ref = row_ref,
 				on_resize = function(size)
-					if kept_w:peek() ~= size.w then
+					if math.abs(kept_w:peek() - size.w) >= 0.5 then
 						kept_w:set(size.w)
 					end
 				end,

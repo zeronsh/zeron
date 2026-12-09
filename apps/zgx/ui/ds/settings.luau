@@ -95,9 +95,9 @@ function M.Page(props: PageProps): Node
 				basis = 0,
 				min_w = MIN_TEXT,
 				gap = "$space.1",
-				ui.text { props.title, heading = 1, text_size = "$font.size.xl", line_height = "$font.line.xl", weight = "$font.weight.semibold", color = "$text.primary" },
+				ui.text { props.title, literal = true, heading = 1, text_size = "$font.size.xl", line_height = "$font.line.xl", weight = "$font.weight.semibold", color = "$text.primary" },
 				if props.description
-					then ui.text { props.description, text_size = "$font.size.md", line_height = 20, color = "$text.secondary", wrap = true }
+					then ui.text { props.description, literal = true, text_size = "$font.size.md", line_height = 20, color = "$text.secondary", wrap = true }
 					else nil,
 			},
 			if props.trail and props.trail_top
@@ -402,6 +402,7 @@ function M.Row(props: RowProps): Node
 				}
 				else ui.text {
 					props.label,
+					literal = true,
 					text_size = "$font.size.md",
 					line_height = "$font.line.md",
 					weight = "$font.weight.medium",
@@ -413,7 +414,7 @@ function M.Row(props: RowProps): Node
 		if props.byline and props.truncate
 			then FadeText { props.byline, min_w = 0, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary" }
 			elseif props.byline
-			then ui.text { props.byline, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary", wrap = true }
+			then ui.text { props.byline, literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary", wrap = true }
 			else nil,
 		if props.description and props.private_description
 			then PrivateText {
@@ -426,20 +427,21 @@ function M.Row(props: RowProps): Node
 			elseif props.description and props.truncate
 			then FadeText { props.description, min_w = 0, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary" }
 			elseif props.description
-			then ui.text { props.description, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary", wrap = true }
+			then ui.text { props.description, literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary", wrap = true }
 			else nil,
 		if props.detail
 			then ui.show(function(): boolean
-				local d = control.value(props.detail)
-				return type(d) == "string" and d ~= ""
+				local d = control.text(props.detail)
+				return d ~= nil and d ~= ""
 			end, ui.row {
 				w_full = true,
 				gap = "$space.3",
 				items = "start",
 				ui.text {
 					function(): string
-						return control.value(props.detail) or ""
+						return control.text(props.detail) or ""
 					end,
+					literal = true,
 					grow = 1,
 					min_w = 0,
 					text_size = "$font.size.sm",
@@ -472,7 +474,7 @@ function M.Row(props: RowProps): Node
 			items = "center",
 			shrink = 0,
 			color = "$text.tertiary",
-			if props.value then ui.text { props.value, text_size = "$font.size.md", color = "$text.secondary" } else nil,
+			if props.value then ui.text { props.value, literal = true, text_size = "$font.size.md", color = "$text.secondary" } else nil,
 			ui.div { y = -0.5, x = CHEVRON * (1 - 15 / 24), Icon { name = "alt-arrow-right", size = CHEVRON } },
 		}
 	end
@@ -563,7 +565,7 @@ function M.Nav(props: NavProps): Node
 				px = "$space.2",
 				pt = "$space.2",
 				items = "center",
-				ui.text { item.heading, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.tertiary" },
+				ui.text { item.heading, literal = true, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.tertiary" },
 			}
 		else
 			local function on(): boolean
@@ -608,7 +610,7 @@ function M.Nav(props: NavProps): Node
 					}
 					elseif item.icon then ui.div { shrink = 0, y = -0.5, Icon { name = item.icon, size = 16 } }
 					else nil,
-				ui.text { item.label or "", text_size = "$font.size.md" },
+				ui.text { item.label or "", literal = true, text_size = "$font.size.md" },
 			}
 		end
 	end
@@ -623,7 +625,27 @@ function M.Nav(props: NavProps): Node
 			table.insert(rows, row(item, false))
 		end
 	else
-		local list = if type(items) == "function" then ui.computed(items :: () -> { NavItem }) else items
+		local list = if type(items) == "function"
+			then ui.computed(function(): { NavItem }
+				local raw = (items :: () -> { NavItem })()
+				local out: { NavItem } = {}
+				for i, item in raw do
+					if type(item) == "table" and (control.is_message(item.label) or control.is_message(item.heading)) then
+						local copy = table.clone(item)
+						if control.is_message(copy.label) then
+							copy.label = control.text(copy.label)
+						end
+						if control.is_message(copy.heading) then
+							copy.heading = control.text(copy.heading)
+						end
+						out[i] = copy
+					else
+						out[i] = item
+					end
+				end
+				return out
+			end)
+			else items
 		table.insert(
 			rows,
 			ui.each(list :: any, function(item: NavItem): Node

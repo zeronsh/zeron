@@ -82,11 +82,19 @@ local INK: { [string]: string } = {
 local SPIN: { [string]: number } = { sm = 12, md = 14, lg = 16 }
 
 local status = require("@self/status")
+local Tooltip = require("@self/tooltip")
+local icon_button = require("@self/icon_button")
 
 return function(props: Props): Node
 	local p = table.clone(props) :: any
 	p.variants = recipe { tone = props.tone, size = props.size, shape = props.shape, icon = props.icon }
-	p.tone, p.size, p.shape, p.icon, p.busy = nil, nil, nil, nil, nil
+	p.tone, p.size, p.shape, p.icon, p.busy, p.tooltip_side = nil, nil, nil, nil, nil, nil
+	if props.tooltip ~= nil then
+		p.tooltip = Tooltip.of(props.tooltip)
+	end
+	if p.tooltip and (props :: any).tooltip_side ~= nil and p.tooltip_placement == nil then
+		p.tooltip_placement = icon_button.placement((props :: any).tooltip_side)
+	end
 	local given = props.busy
 	if given == nil then
 		return ui.button(p)

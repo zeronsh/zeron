@@ -68,7 +68,7 @@ function M.label(text: string | () -> string, strong: (() -> boolean)?, weight: 
 end
 
 function M.hint(text: string | () -> string): Node
-	return ui.text { text, shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary", tabular = true }
+	return ui.text { text, literal = true, shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary", tabular = true }
 end
 
 function M.mark(cur: () -> Session, strong: () -> boolean): Node

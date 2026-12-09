@@ -113,6 +113,7 @@ return ui.component(function(props: Props): Node
 				if o.icon then ui.div { y = -0.5, Icon { name = o.icon, size = if size == "sm" then 14 else 16 } } else nil,
 				ui.text {
 					o.label,
+					literal = true,
 					text_size = if size == "sm" then "$font.size.sm" else "$font.size.md",
 					weight = "$font.weight.medium",
 				},

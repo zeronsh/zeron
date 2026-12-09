@@ -482,7 +482,10 @@ local Frame = ui.component(function(props: FrameProps): Node
 			focus(false)
 		end,
 		on_resize = function(s: { w: number, h: number })
-			box:set({ w = s.w, h = s.h })
+			local prev = box:peek()
+			if math.abs(prev.w - s.w) >= 0.5 or math.abs(prev.h - s.h) >= 0.5 then
+				box:set({ w = s.w, h = s.h })
+			end
 		end,
 		picture,
 		ui.show(

@@ -21,7 +21,7 @@ function M.Divider(props: DividerProps?): Node
 			gap = "$space.3",
 			items = "center",
 			ui.div { h = 1, grow = 1, bg = ink },
-			ui.text { p.label, shrink = 0, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.tertiary" },
+			ui.text { p.label, literal = true, shrink = 0, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.tertiary" },
 			ui.div { h = 1, grow = 1, bg = ink },
 		}
 	end
@@ -59,7 +59,7 @@ function M.Link(props: LinkProps): Node
 				return href
 			end, props.on_click)
 			else nil,
-		ui.text { props[1], text_size = if props.size == "sm" then "$font.size.sm" else "$font.size.md" },
+		ui.text { props[1], literal = true, text_size = if props.size == "sm" then "$font.size.sm" else "$font.size.md" },
 		if props.external then ui.div { y = -0.5, Icon { name = "arrow-up-right", size = 12 } } else nil,
 	}
 end
@@ -126,7 +126,7 @@ local Pair = ui.component(function(props: { pair: Pair, key_width: number, dense
 		on_hover = function(inside: boolean)
 			over:set(inside)
 		end,
-		ui.text { pair.key, w = props.key_width, shrink = 0, text_size = "$font.size.md", color = "$text.tertiary" },
+		ui.text { pair.key, literal = true, w = props.key_width, shrink = 0, text_size = "$font.size.md", color = "$text.tertiary" },
 		value,
 		if pair.copy and type(pair.value) == "string"
 			then ui.div {

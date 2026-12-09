@@ -34,6 +34,9 @@ return ui.component(function(props: { [any]: any }): Node
 	style.ref = text
 	style.shrink = 0
 	style.wrap = nil
+	if style.literal == nil then
+		style.literal = true
+	end
 	local inner = if props.roll then RollText(style) else ui.text(style)
 	box.ref = clip
 	box.min_w = box.min_w or 0

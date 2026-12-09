@@ -4207,7 +4207,7 @@ fn layer(input:LayerInput)->vec4<f32> {
 								grip(function(): boolean
 									return true
 								end),
-								ui.text { name(), grow = 1, text_size = "$font.size.md" },
+								ui.text { name(), literal = true, grow = 1, text_size = "$font.size.md" },
 								Menu.check(function(): boolean
 									return table.find(levels(), level) ~= nil
 								end),

@@ -372,8 +372,11 @@ local function image_view(doc: Doc, zoom_label: State<string>, commands: { [stri
 			pointer_events = "none",
 			on_resize = function(size)
 				if size.w > 0 and size.h > 0 then
-					natural:set({ w = size.w, h = size.h })
-					ui.after(0, relayout)
+					local prev = natural:peek()
+					if not prev or math.abs(prev.w - size.w) >= 0.5 or math.abs(prev.h - size.h) >= 0.5 then
+						natural:set({ w = size.w, h = size.h })
+						ui.after(0, relayout)
+					end
 				end
 			end,
 		}
@@ -874,6 +877,7 @@ local function component(props: Props): Node
 								ui.presence(status, function(st: string): Node
 									return ui.text {
 										if SAID[st] then locale.t(SAID[st]) else st,
+										literal = true,
 										shrink = 0,
 										text_size = "$font.size.xs",
 										color = if st == "ignored" then "$text.tertiary" else `$zeron.git.{st}`,
@@ -908,6 +912,7 @@ local function component(props: Props): Node
 					ui.show(nested, folders(path, "$font.size.md", true, 8)),
 					ui.text {
 						name,
+						literal = true,
 						ref = words,
 						shrink = 0,
 						ml = function(): any

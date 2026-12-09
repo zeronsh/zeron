@@ -50,9 +50,9 @@ local function fact(icon: string, title: string | Message, detail: (string | Mes
 			grow = 1,
 			min_w = 0,
 			gap = "$zeron.space.hair",
-			ui.text { title, text_size = "$font.size.md", line_height = "$font.line.md", color = "$text.primary", wrap = true },
+			ui.text { title, literal = true, text_size = "$font.size.md", line_height = "$font.line.md", color = "$text.primary", wrap = true },
 			if detail
-				then ui.text { detail, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary", wrap = true }
+				then ui.text { detail, literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary", wrap = true }
 				else nil,
 		},
 	}

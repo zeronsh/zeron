@@ -1786,6 +1786,11 @@ return function(props: Props): Node
 		local r = ui.ref()
 		local returning = false
 		local seen: boolean? = nil
+		local flips = 0
+		local flip_reset = false
+		local latched = ui.use_state(false)
+		local latched_off, latched_vw, latched_vh = 0, 0, 0
+		local viewport_moved = false
 		local function judge(): boolean
 			if seen == nil then
 				return near:peek()
@@ -1793,7 +1798,47 @@ return function(props: Props): Node
 			local live = w.live
 			local c = if find then find.current() else nil
 			local holds = c ~= nil and find ~= nil and c.key == w.key and (c.block - 1) // CHUNK + 1 == at
-			local shows = (live ~= nil and live() and last()) or holds or seen :: boolean
+			local raw_shows = (live ~= nil and live() and last()) or holds or seen :: boolean
+			local shows = raw_shows
+			if near:peek() ~= shows then
+				flips += 1
+				if not flip_reset then
+					flip_reset = true
+					ui.after(0, function()
+						flips = 0
+						flip_reset = false
+						if latched:peek() then
+							local recheck = viewport_moved
+							viewport_moved = false
+							latched_off = w.offset:peek()
+							latched_vw = w.view.width or 0
+							latched_vh = w.view.height or 0
+							if recheck and seen == false then
+								latched:set(false)
+								judge()
+							end
+						else
+							viewport_moved = false
+						end
+					end)
+				end
+				if flips >= 6 then
+					shows = true
+					if not raw_shows then
+						latched_off = w.offset:peek()
+						latched_vw = w.view.width or 0
+						latched_vh = w.view.height or 0
+						viewport_moved = false
+						if not latched:peek() then
+							latched:set(true)
+						end
+					end
+				end
+			end
+			if raw_shows and latched:peek() then
+				viewport_moved = false
+				latched:set(false)
+			end
 			if NEAR.get(k) ~= shows then
 				NEAR.set(k, shows)
 			end
@@ -1803,6 +1848,24 @@ return function(props: Props): Node
 			end
 			return shows
 		end
+		ui.effect(function()
+			if not latched:get() then
+				return
+			end
+			local off = w.offset:get()
+			local vw, vh = w.view.width or 0, w.view.height or 0
+			local resized = math.abs(vw - latched_vw) >= 0.5 or math.abs(vh - latched_vh) >= 0.5
+			local scrolled = math.abs(off - latched_off) >= 0.5
+			if resized or scrolled then
+				if flips == 0 then
+					viewport_moved = false
+					latched:set(false)
+					judge()
+				elseif resized then
+					viewport_moved = true
+				end
+			end
+		end)
 		judges[at] = judge
 		return ui.div {
 			ref = r,

@@ -231,7 +231,7 @@ local made = ui.component(function(props: Props): Node
 	box.relative = true
 	box.overflow = "hidden"
 	box.on_resize = function(size: { w: number, h: number })
-		if room:peek() ~= size.w then
+		if math.abs(room:peek() - size.w) >= 0.5 then
 			room:set(size.w)
 		end
 		if not settled then

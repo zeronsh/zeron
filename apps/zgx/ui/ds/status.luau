@@ -236,7 +236,7 @@ M.Status = ui.component(function(props: { kind: Kind, label: string?, since: num
 		text_size = "$font.size.sm",
 		weight = "$font.weight.medium",
 		glyph(props.kind, 16),
-		ui.text { props.label or locale.t(NAMES[props.kind][1]) },
+		ui.text { props.label or locale.t(NAMES[props.kind][1]), literal = true },
 		if props.since and props.kind == "working"
 			then ui.text {
 				function(): string
