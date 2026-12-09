@@ -39,6 +39,13 @@ export function pendingNudges(sql: SqlStorage): PendingNudge[] {
   return [...reconcile, ...rows] as PendingNudge[];
 }
 
+export function pendingTailNudges(sql: SqlStorage, offset: number, limit: number): PendingNudge[] {
+  if (limit <= 0) return [];
+  return [
+    ...sql.exec("SELECT chat_id,token FROM pending_nudges ORDER BY queued_at,chat_id LIMIT ? OFFSET ?", limit, offset)
+  ] as PendingNudge[];
+}
+
 export function acknowledgeNudge(sql: SqlStorage, chatId: string, token: string): boolean {
   const cursor =
     chatId === "*"

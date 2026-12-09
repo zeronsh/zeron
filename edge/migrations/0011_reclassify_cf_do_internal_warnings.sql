@@ -10,18 +10,20 @@
 -- `CloudflareInternalDurableObjectError` message prefix (so they never collide
 -- with unclassified non-DO errors on mixed-binding routes). `error_backfills`
 -- tracks a single bounded, PK-cursored post-cutover pass in
--- `runErrorRetentionCron` (<= 500 rows examined per invocation, stopping
--- permanently once `done_at` is set) so any pure-DO issue recorded by an older
--- Worker during the deploy window is repaired automatically with zero
--- recurring scan cost afterward.
+-- `runErrorRetentionCron` (gated by `ready_after` = migration time + 1 hour so
+-- all in-flight old Worker requests have drained before scanning, <= 500 rows
+-- examined per invocation, stopping permanently once `done_at` is set) so any
+-- pure-DO issue recorded by an older Worker during the deploy window is
+-- repaired automatically with zero recurring scan cost afterward.
 CREATE TABLE IF NOT EXISTS error_backfills (
   name TEXT PRIMARY KEY,
   cursor_id TEXT NOT NULL DEFAULT '',
+  ready_after INTEGER NOT NULL DEFAULT 0,
   done_at INTEGER
 );
 
-INSERT INTO error_backfills (name, cursor_id, done_at)
-VALUES ('cf_do_internal_warnings_v1', '', NULL)
+INSERT INTO error_backfills (name, cursor_id, ready_after, done_at)
+VALUES ('cf_do_internal_warnings_v1', '', (CAST(strftime('%s', 'now') AS INTEGER) + 3600) * 1000, NULL)
 ON CONFLICT(name) DO NOTHING;
 
 UPDATE error_issues

@@ -1020,10 +1020,41 @@ it("delivers fresh wakes via a bounded reserve when the 64-slot ACK page is stal
       body: JSON.stringify({ chatId: "fresh-wake" })
     });
     expect(await freshRes.json()).toEqual({ delivered: true, queued: true });
-    await expect.poll(() => receipts.some((r) => r.chatId === "fresh-wake")).toBe(true);
+    await expect.poll(() => receipts.filter((r) => r.chatId === "fresh-wake").length).toBe(1);
     expect(await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm())).toBe(slowAlarm);
 
+    // If the fresh reserve wake's first ACK is missed while all 64 oldest wakes stay stalled,
+    // bounded rotating tail retries in alarm() must still redeliver it without exceeding 64 frames/alarm.
+    const beforeTailRetries = receipts.length;
+    expect(await runDurableObjectAlarm(room)).toBe(true);
+    expect(await runDurableObjectAlarm(room)).toBe(true);
+    await expect.poll(() => receipts.filter((r) => r.chatId === "fresh-wake").length).toBe(2);
+    expect(receipts.length - beforeTailRetries).toBeLessThanOrEqual(NUDGE_PAGE * 2);
+
+    // Preserve an already-due alarm until alarm() actually starts: a new POST /nudge arriving
+    // after the deadline must NOT postpone the due alarm by another full backoff interval.
+    // Store a sentinel timestamp in storage (a past timestamp would auto-fire in workerd before
+    // POST /nudge runs) while caching a past `alarmAt` to verify ensureNudgeAlarm skips setAlarm.
+    const dueTime = Date.now() - 500;
+    const sentinelAlarm = Date.now() + 120_000;
+    await runInDurableObject(room, async (instance, state) => {
+      await state.storage.setAlarm(sentinelAlarm);
+      (instance as unknown as { alarmAt?: number | null }).alarmAt = dueTime;
+    });
+    const duringDueRes = await room.fetch("https://test/nudge", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ chatId: "during-due" })
+    });
+    expect(await duringDueRes.json()).toEqual({ delivered: true, queued: true });
+    const afterDue = await runInDurableObject(room, async (instance, state) => ({
+      storageAlarm: await state.storage.getAlarm(),
+      cachedAlarmAt: (instance as unknown as { alarmAt?: number | null }).alarmAt
+    }));
+    expect(afterDue).toEqual({ storageAlarm: sentinelAlarm, cachedAlarmAt: dueTime });
+
     // Exhaust the rest of the fresh reserve: once full, an extra wake reports delivered: false (still durably queued).
+    // (Note: `fresh-wake` is already in the 64-slot page after the tail retry; `during-due` took 1 reserve slot.)
     for (let i = 1; i < FRESH_NUDGE_RESERVE; i++) {
       const r = await room.fetch("https://test/nudge", {
         method: "POST",
@@ -1040,6 +1071,12 @@ it("delivers fresh wakes via a bounded reserve when the 64-slot ACK page is stal
     expect(await overflowReserve.json()).toEqual({ delivered: false, queued: true });
 
     // ACKing the fresh wake proves host recovery, resets backoff, and tightens the retry alarm back to ~5s.
+    // Re-arm a slow alarm first so we observe tightening from slow backoff down to ~5s.
+    await runInDurableObject(room, async (instance, state) => {
+      const far = Date.now() + NUDGE_MAX_BACKOFF_MS;
+      await state.storage.setAlarm(far);
+      (instance as unknown as { alarmAt?: number | null }).alarmAt = far;
+    });
     const freshReceipt = receipts.find((r) => r.chatId === "fresh-wake")!;
     ws.send(
       encodeDeviceFrame(
@@ -1110,5 +1147,134 @@ it("propagates failed retry-alarm storage writes from alarm() so Cloudflare retr
     });
   } finally {
     ws.close();
+  }
+});
+
+it("arms a recovery alarm when a wake is first queued during a heartbeat lapse and delivers once pings resume", async () => {
+  const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+  const headers = { "x-zeron-auth-user": "owner" };
+  const res = await room.fetch("https://test/ws?role=host&nudgeAck=1", {
+    headers: { ...headers, upgrade: "websocket" }
+  });
+  expect(res.status).toBe(101);
+  const ws = res.webSocket!;
+  ws.accept();
+  ws.binaryType = "arraybuffer";
+  const receipts: Array<{ chatId: string; token: string }> = [];
+  let onPong: (() => void) | undefined;
+  ws.addEventListener("message", (e) => {
+    if (e.data === "pong") {
+      onPong?.();
+      return;
+    }
+    const frame = decodeDeviceFrame(new Uint8Array(e.data as ArrayBuffer));
+    receipts.push(JSON.parse(new TextDecoder().decode(frame.payload)));
+  });
+
+  try {
+    // Queue is empty and no alarm is armed. Expire host heartbeat while socket stays OPEN.
+    await runInDurableObject(room, async (instance, state) => {
+      expect(await state.storage.getAlarm()).toBeNull();
+      const host = state.getWebSockets("host")[0]!;
+      host.serializeAttachment({ ...(host.deserializeAttachment() as object), joinedAt: Date.now() - 120_000 });
+      (instance as unknown as { hostLastSeenAt: Map<string, number> }).hostLastSeenAt.clear();
+    });
+
+    // Enqueue during heartbeat lapse: must arm a recovery alarm even though liveHost() is undefined.
+    const posted = await room.fetch("https://test/nudge", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ chatId: "queued-during-lapse" })
+    });
+    expect(await posted.json()).toEqual({ delivered: false, queued: true });
+    expect(receipts.length).toBe(0);
+    await expect
+      .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()))
+      .not.toBeNull();
+
+    // Resume pings via auto-response without reconnecting or posting another nudge, then run alarm.
+    const pong = new Promise<void>((resolve) => {
+      onPong = resolve;
+    });
+    ws.send("ping");
+    await pong;
+    expect(await runDurableObjectAlarm(room)).toBe(true);
+    await expect.poll(() => receipts.map((r) => r.chatId)).toEqual(["queued-during-lapse"]);
+
+    const ack = receipts[0]!;
+    ws.send(encodeDeviceFrame({ s: ack.chatId, k: "nudgeAck" }, new TextEncoder().encode(JSON.stringify(ack))));
+    await expect
+      .poll(() => runInDurableObject(room, async (_i, state) => await state.storage.getAlarm()), { timeout: 5000 })
+      .toBeNull();
+  } finally {
+    ws.close();
+  }
+});
+
+it("backs off recovery alarms for stale open legacy hosts and keeps superseded tokens in a single per-chat slot", async () => {
+  // 1. Stale legacy host with remaining queued pages backs off instead of spinning every 5s.
+  {
+    const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+    const headers = { "x-zeron-auth-user": "owner" };
+    const res = await room.fetch("https://test/ws?role=host", {
+      headers: { ...headers, upgrade: "websocket" }
+    });
+    expect(res.status).toBe(101);
+    const ws = res.webSocket!;
+    ws.accept();
+    try {
+      await runInDurableObject(room, async (instance, state) => {
+        for (let i = 0; i < NUDGE_PAGE + 5; i++) enqueueNudge(state.storage.sql, `legacy-stale-${i}`);
+        const host = state.getWebSockets("host")[0]!;
+        host.serializeAttachment({ ...(host.deserializeAttachment() as object), joinedAt: Date.now() - 120_000 });
+        (instance as unknown as { hostLastSeenAt: Map<string, number> }).hostLastSeenAt.clear();
+        await state.storage.setAlarm(Date.now() + 5000);
+      });
+      for (let i = 0; i < MAX_FAST_NUDGE_RETRIES; i++) {
+        expect(await runDurableObjectAlarm(room)).toBe(true);
+      }
+      const backedOff = await runInDurableObject(room, async (_i, state) => await state.storage.getAlarm());
+      expect(backedOff).not.toBeNull();
+      expect(backedOff! - Date.now()).toBeGreaterThan(20_000);
+    } finally {
+      ws.close();
+    }
+  }
+
+  // 2. Repeated updates to one chat reuse its single inflight slot and never starve other chats.
+  {
+    const room = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+    const headers = { "x-zeron-auth-user": "owner" };
+    const res = await room.fetch("https://test/ws?role=host&nudgeAck=1", {
+      headers: { ...headers, upgrade: "websocket" }
+    });
+    expect(res.status).toBe(101);
+    const ws = res.webSocket!;
+    ws.accept();
+    ws.binaryType = "arraybuffer";
+    const receipts: Array<{ chatId: string; token: string }> = [];
+    ws.addEventListener("message", (e) => {
+      const frame = decodeDeviceFrame(new Uint8Array(e.data as ArrayBuffer));
+      receipts.push(JSON.parse(new TextDecoder().decode(frame.payload)));
+    });
+    try {
+      for (let i = 0; i < NUDGE_PAGE + FRESH_NUDGE_RESERVE + 5; i++) {
+        const r = await room.fetch("https://test/nudge", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ chatId: "noisy-chat" })
+        });
+        expect(await r.json()).toEqual({ delivered: true, queued: true });
+      }
+      const other = await room.fetch("https://test/nudge", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ chatId: "other-chat" })
+      });
+      expect(await other.json()).toEqual({ delivered: true, queued: true });
+      await expect.poll(() => receipts.some((r) => r.chatId === "other-chat")).toBe(true);
+    } finally {
+      ws.close();
+    }
   }
 });

@@ -2450,9 +2450,18 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     await Promise.all(pending);
     expect(res.status).toBe(503);
 
-    // 3. Non-recurring rollout-race issue (GET /device/:id/ws) is repaired automatically after cutover
-    //    by the bounded post-retention backfill in `runErrorRetentionCron`, leaving mixed-binding and non-DO issues untouched:
+    // 3. Running retention BEFORE the post-deploy drain window (`ready_after`) MUST NOT prematurely mark
+    //    the one-pass backfill done while older Worker instances could still be finishing requests:
     await runErrorRetentionCron(env, Date.now(), true);
+    const earlyState = await env.ERRORS_DB.prepare(
+      "SELECT done_at FROM error_backfills WHERE name = 'cf_do_internal_warnings_v1'"
+    ).first<{ done_at: number | null }>();
+    expect(earlyState?.done_at).toBeNull();
+
+    // Once past `ready_after` (old Workers drained), the bounded PK-cursored pass repairs the rollout-race
+    // issue (GET /device/:id/ws) and leaves mixed-binding, Vault, and non-DO issues untouched:
+    const postDrainNow = Date.now() + 2 * 3_600_000;
+    await runErrorRetentionCron(env, postDrainNow, true);
 
     const issuesRes = await env.ERRORS_DB.prepare(
       "SELECT fingerprint, severity, event_count FROM error_issues"
@@ -2545,7 +2554,7 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
         return typeof value === "function" ? value.bind(target) : value;
       }
     });
-    await runErrorRetentionCron({ ERRORS_DB: countingDb, ERROR_RETENTION_DAYS: "90" }, Date.now(), true);
+    await runErrorRetentionCron({ ERRORS_DB: countingDb, ERROR_RETENTION_DAYS: "90" }, postDrainNow + 86_400_000, true);
     expect(backfillIssueScans).toBe(0);
 
     // 5. Verify retention pruning succeeds even if the post-retention backfill fails:

@@ -753,11 +753,12 @@ export const isPureDurableObjectOpaqueIssue = (row: {
 export const RECLASSIFY_CF_DO_INTERNAL_SQL = `CREATE TABLE IF NOT EXISTS error_backfills (
   name TEXT PRIMARY KEY,
   cursor_id TEXT NOT NULL DEFAULT '',
+  ready_after INTEGER NOT NULL DEFAULT 0,
   done_at INTEGER
 );
 
-INSERT INTO error_backfills (name, cursor_id, done_at)
-VALUES ('cf_do_internal_warnings_v1', '', NULL)
+INSERT INTO error_backfills (name, cursor_id, ready_after, done_at)
+VALUES ('cf_do_internal_warnings_v1', '', (CAST(strftime('%s', 'now') AS INTEGER) + 3600) * 1000, NULL)
 ON CONFLICT(name) DO NOTHING;
 
 UPDATE error_issues
@@ -817,10 +818,10 @@ WHERE id IN (
  * retention incurs zero scans on `error_issues`. */
 const runPostCutoverDoBackfill = async (db: D1Database, nowMs: number): Promise<void> => {
   const state = await db
-    .prepare("SELECT cursor_id, done_at FROM error_backfills WHERE name = ?")
+    .prepare("SELECT cursor_id, ready_after, done_at FROM error_backfills WHERE name = ?")
     .bind(CF_DO_BACKFILL_NAME)
-    .first<{ cursor_id: string; done_at: number | null }>();
-  if (!state || state.done_at !== null) return;
+    .first<{ cursor_id: string; ready_after: number; done_at: number | null }>();
+  if (!state || state.done_at !== null || nowMs < state.ready_after) return;
 
   const pageRes = await db
     .prepare(
