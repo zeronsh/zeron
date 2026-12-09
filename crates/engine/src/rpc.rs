@@ -5802,13 +5802,6 @@ impl RpcService for EngineRpc {
                         "A Cloud machine can't add API keys to your computers — add the key here.".into(),
                     ));
                 }
-                if matches!(zeron_rpc::caller(), zeron_rpc::Caller::Peer { device: None }) {
-                    return Err(RpcError::Failed(
-                        "This computer takes an API key from another device only when the relay has \
-                         verified which of your devices sent it. Update Zeron there, or add the key here."
-                            .into(),
-                    ));
-                }
                 let p: AddAgentApiKeyParams = serde_json::from_value(params)
                     .map_err(|_| RpcError::BadParams("expected {harness, provider, key}".into()))?;
                 let snapshot = self
