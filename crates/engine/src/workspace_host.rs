@@ -1136,6 +1136,21 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.rename_chat(chat_id, title))?)
     }
 
+    pub(crate) fn rename_chat_from(
+        &self,
+        chat_id: &str,
+        expected: &str,
+        title: &str,
+    ) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| {
+            let Some(chat) = doc.chat(chat_id)? else { return Ok(false) };
+            if chat.title.as_deref().unwrap_or_default().trim() != expected {
+                return Ok(false);
+            }
+            doc.rename_chat(chat_id, title)
+        })?)
+    }
+
     pub fn set_chat_activity(
         &self,
         chat_id: &str,
@@ -2253,6 +2268,40 @@ mod tests {
         chat.parent_chat_id = None;
         host.mutate(|doc| doc.upsert_chat(&chat)).unwrap();
         assert!(!host.parent_unknown("claimed"));
+    }
+
+    /// An agent title only replaces the title it was read against: a rename
+    /// that lands in between wins.
+    #[tokio::test]
+    async fn agent_title_follow_skips_a_chat_renamed_meanwhile() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = WorkspaceHost::open(
+            Arc::new(DocsStore::open(dir.path()).unwrap()),
+            WorkspaceHostConfig {
+                device_id: "test-device".into(),
+                device_name: "Test device".into(),
+                platform: "macos".into(),
+                org_id: "test-org".into(),
+                user_id: "test-user".into(),
+                edge: None,
+                local_only: false,
+            },
+        )
+        .unwrap();
+        host.create_chat("c", None, Some("test-device"), None, None)
+            .unwrap();
+        assert!(host.rename_chat_from("c", "", "Agent title").unwrap());
+        assert!(!host.rename_chat_from("c", "", "Late fallback").unwrap());
+
+        assert!(host.rename_chat_from("c", "Agent title", "Newer agent title").unwrap());
+        assert_eq!(host.chat("c").unwrap().unwrap().title.as_deref(), Some("Newer agent title"));
+
+        host.rename_chat("c", "Mine").unwrap();
+        assert!(!host.rename_chat_from("c", "Newer agent title", "Latest agent title").unwrap());
+        assert_eq!(host.chat("c").unwrap().unwrap().title.as_deref(), Some("Mine"));
+        assert!(!host.rename_chat_from("missing", "Mine", "x").unwrap());
     }
 
     #[tokio::test]

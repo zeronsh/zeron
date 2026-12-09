@@ -96,7 +96,7 @@ local engine: { [string]: any } = {
 		defaultDirectory = "~/.zeron/worktrees",
 		effectiveDirectory = "~/.zeron/worktrees",
 	},
-	GetTitleSettings = {},
+	GetTitleSettings = { useAgentTitles = true },
 	GetNativeSubagents = { switchable = { "claude-code" }, off = {} },
 	GetCodeMode = { supported = { "codex", "muse" }, enabled = {} },
 	GetZeronMcpOnly = { supported = { "claude-code", "codex", "pi" }, on = {} },

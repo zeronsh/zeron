@@ -2741,3 +2741,18 @@ async fn a_discarded_warm_start_is_ended() {
     harness.discard_warm("chat-y#1").await;
     assert!(!warm_alive(launches(log.path())[0]));
 }
+
+#[tokio::test]
+async fn session_naming_writes_only_unnamed_threads_without_starting_a_turn() {
+    for thread in ["unnamed-thread", "named-thread", "concurrently-named-thread"] {
+        harness()
+            .name_session_if_unnamed(thread, "适配 Codex 会话名称")
+            .await
+            .unwrap();
+    }
+    let error = harness()
+        .name_session_if_unnamed("missing-thread", "适配 Codex 会话名称")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("thread missing"));
+}
