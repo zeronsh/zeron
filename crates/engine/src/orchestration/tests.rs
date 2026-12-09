@@ -4235,3 +4235,94 @@ async fn a_stopped_orchestrator_with_its_queue_held_is_told_of_not_nudged() {
     assert_eq!(open.len(), 1, "{open:?}");
     assert!(open[0].context.as_deref().is_some_and(|c| c.starts_with("It was stopped, and its queue is paused.")), "{:?}", open[0].context);
 }
+
+// ── Asks close with their source ────────────────────────────────────────────
+
+/// An open ask from `from`, on `item` when given (what an agent's `ask`
+/// leaves).
+fn open_ask(core: &crate::EngineCore, id: &str, from: &str, item: Option<&str>) {
+    let mut a = super::derive::tests::ask(id, AskOrigin::Tool, chrono::Utc::now() - chrono::Duration::minutes(5));
+    a.from_chat = from.to_owned();
+    a.orchestrator_id = None;
+    a.item_id = item.map(str::to_owned);
+    core.orchestration.workspace().write_orchestration(|doc| doc.upsert_ask(&a));
+}
+
+fn ask_row(core: &crate::EngineCore, id: &str) -> Ask {
+    core.orchestration.state().asks.into_iter().find(|a| a.id == id).unwrap_or_else(|| panic!("no ask {id}"))
+}
+
+#[tokio::test]
+async fn an_asks_card_done_or_its_chat_archived_closes_it() {
+    use zeron_proto::orchestration::{AnswerVia, Place};
+    let (_temp, core) = core().await;
+    let (o, card) = geese(&core).await;
+    let rpc = core.rpc_service();
+    chat(&core, "side", "Side thread", None).await;
+    open_ask(&core, "on-card", "geese-t1", Some(&card));
+    open_ask(&core, "loose", "geese-t1", None);
+    open_ask(&core, "side-ask", "side", None);
+    // Its orchestrator closes the card: the card's questions close with it.
+    op(&core, agent(&o), json!({"op":"closeItem","id":card,"reason":"shipped"})).await.unwrap();
+    rpc.derive_all(std::slice::from_ref(&card), chrono::Utc::now());
+    assert_eq!(placed(&core, &card).place, Place::Done);
+    let a = ask_row(&core, "on-card");
+    assert_eq!((a.state, a.answered_via), (AskState::Answered, Some(AnswerVia::Resolved)));
+    assert_eq!(a.answer.as_deref(), Some("resolved: the card is done"));
+    assert!(!placed(&core, &card).asks.contains(&"on-card".to_owned()));
+    // Its thread's question on no card is still the person's.
+    assert_eq!(ask_row(&core, "loose").state, AskState::Open);
+    // A chat archived (the person's Archive): its questions close.
+    call(&core, Caller::Local, methods::MUTATE, json!({"op":"setChatArchived","chatId":"side","archived":true}))
+        .await
+        .unwrap();
+    let a = ask_row(&core, "side-ask");
+    assert_eq!((a.state, a.answered_via), (AskState::Answered, Some(AnswerVia::Resolved)));
+    assert_eq!(a.answer.as_deref(), Some("resolved: the chat was archived"));
+    // Unarchiving it doesn't open it again, and other chats' asks stand.
+    call(&core, Caller::Local, methods::MUTATE, json!({"op":"setChatArchived","chatId":"side","archived":false}))
+        .await
+        .unwrap();
+    assert_eq!(ask_row(&core, "side-ask").state, AskState::Answered);
+    assert_eq!(ask_row(&core, "loose").state, AskState::Open);
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_dropped_cards_asks_close_as_dropped() {
+    let (_temp, core) = core().await;
+    let (o, card) = geese(&core).await;
+    open_ask(&core, "on-card", "geese-t1", Some(&card));
+    op(&core, agent(&o), json!({"op":"closeItem","id":card,"reason":"not needed","dropped":true})).await.unwrap();
+    core.rpc_service().derive_all(std::slice::from_ref(&card), chrono::Utc::now());
+    assert_eq!(ask_row(&core, "on-card").answer.as_deref(), Some("resolved: the card was dropped"));
+    core.sessions.shutdown().await;
+}
+
+/// Asks left open by engines from before: their chat archived, their card
+/// done. The start's sweep closes them, once.
+#[tokio::test]
+async fn asks_already_stuck_on_archived_chats_and_closed_cards_close_at_start() {
+    use zeron_proto::orchestration::{AnswerVia, CloseHow, Closed, Mover};
+    let (_temp, core) = core().await;
+    let (_o, card) = geese(&core).await;
+    let rpc = core.rpc_service();
+    let now = chrono::Utc::now();
+    chat(&core, "gone", "Archived thread", None).await;
+    chat(&core, "live", "Live thread", None).await;
+    core.orchestration.workspace().set_chat_archived("gone", true).unwrap();
+    rpc.with_card(&card, now, |row, _| {
+        row.closed = Some(Closed { at: now, by: Mover::Agent, how: CloseHow::Closed, note: None });
+    });
+    open_ask(&core, "from-gone", "gone", None);
+    open_ask(&core, "on-done", "live", Some(&card));
+    open_ask(&core, "fine", "live", None);
+    assert_eq!(rpc.close_stale_asks(now), 2);
+    for (id, why) in [("from-gone", "resolved: the chat was archived"), ("on-done", "resolved: the card is done")] {
+        let a = ask_row(&core, id);
+        assert_eq!((a.state, a.answered_via, a.answer.as_deref()), (AskState::Answered, Some(AnswerVia::Resolved), Some(why)), "{id}");
+    }
+    assert_eq!(ask_row(&core, "fine").state, AskState::Open);
+    assert_eq!(rpc.close_stale_asks(now), 0, "once");
+    core.sessions.shutdown().await;
+}

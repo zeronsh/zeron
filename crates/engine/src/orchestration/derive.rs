@@ -384,6 +384,16 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
             !gone
         });
     };
+    // A card done or dropped: every question about it closes with it,
+    // whoever asked (nothing is left to decide).
+    let resolve_every = |open: &mut Vec<&Ask>, acts: &mut Vec<Act>, why: &str| {
+        open.retain(|a| {
+            if mine(a) {
+                acts.push(Act::Resolve { ask: a.id.clone(), why: why.to_owned() });
+            }
+            !mine(a)
+        });
+    };
 
     // A question about its stall the engine asked the person before stalls
     // became its orchestrator's alone: superseded, closed. (Its stall starts
@@ -409,9 +419,7 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
 
     // ── 1. Its finish line ──────────────────────────────────────────────────
     if let Some(c) = closed {
-        for origin in [AskOrigin::BoardCheck, AskOrigin::Review] {
-            resolve(&mut open, &mut acts, origin, if c.dropped() { "the card was dropped" } else { "the card is done" });
-        }
+        resolve_every(&mut open, &mut acts, if c.dropped() { CARD_DROPPED } else { CARD_DONE });
         clear_stall(&mut acts);
         if card.checking.is_some() && !acts.contains(&Act::ClearChecking) {
             acts.push(Act::ClearChecking);
@@ -461,9 +469,7 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
         }
     };
     if let Some((how, note)) = crossing {
-        for origin in [AskOrigin::BoardCheck, AskOrigin::Review] {
-            resolve(&mut open, &mut acts, origin, "the card is done");
-        }
+        resolve_every(&mut open, &mut acts, CARD_DONE);
         clear_stall(&mut acts);
         if card.checking.is_some() && !acts.contains(&Act::ClearChecking) {
             acts.push(Act::ClearChecking);
@@ -779,6 +785,11 @@ pub(crate) const IDLE_WAITING: &str = "Waiting on its orchestrator";
 /// How a question about a stall asked of the person before stalls became
 /// the orchestrator's alone is closed.
 pub(crate) const SUPERSEDED: &str = "superseded: its orchestrator looks after stalled cards now";
+
+/// Why a question closed with its card, or with its chat.
+pub(crate) const CARD_DONE: &str = "the card is done";
+pub(crate) const CARD_DROPPED: &str = "the card was dropped";
+pub(crate) const CHAT_ARCHIVED: &str = "the chat was archived";
 
 /// The engine's asks' options. (Continue and Close it answer the stall
 /// questions of before, still open in an app that hasn't seen them closed.)

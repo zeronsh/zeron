@@ -2300,11 +2300,14 @@ impl EngineRpc {
                     .map_err(failed)
                     .map(drop)
             }
-            MutateParams::SetChatArchived { chat_id, archived } => self
-                .workspace
-                .set_chat_archived(&chat_id, archived)
-                .map_err(failed)
-                .map(drop),
+            MutateParams::SetChatArchived { chat_id, archived } => {
+                let changed = self.workspace.set_chat_archived(&chat_id, archived).map_err(failed)?;
+                // Its open asks close with it.
+                if archived && changed {
+                    self.close_stale_asks(chrono::Utc::now());
+                }
+                Ok(())
+            }
             MutateParams::ChangeSidebarPin { change } => {
                 self.workspace.change_sidebar_pin(&change).map_err(failed)
             }

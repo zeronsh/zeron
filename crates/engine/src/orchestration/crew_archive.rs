@@ -202,6 +202,12 @@ pub(crate) fn apply(orchestration: &Orchestration, steps: &[Step], now: DateTime
             }),
         }
     }
+    // Their open asks close with them.
+    if archived > 0
+        && let Some(rpc) = orchestration.rpc()
+    {
+        rpc.close_stale_asks(now);
+    }
     archived
 }
 

@@ -1601,6 +1601,70 @@ impl EngineRpc {
         })
     }
 
+    /// Open asks whose source is gone: their chat archived, their card done
+    /// or dropped. Closed the way the engine closes its own ("resolved: …"),
+    /// so Needs you and the registry agree and the asker reads why. Run at
+    /// start (asks left by engines from before) and as a chat is archived.
+    pub(crate) fn close_stale_asks(&self, now: DateTime<Utc>) -> usize {
+        let workspace = self.workspace_host();
+        let archived: HashSet<String> = {
+            let open = self.orchestration().state().asks;
+            open.iter()
+                .filter(|a| a.state == AskState::Open)
+                .map(|a| a.from_chat.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .filter(|c| workspace.chat(c).ok().flatten().is_some_and(|row| row.archived))
+                .collect()
+        };
+        let stale = self.orchestration().workspace().write_orchestration(|doc| {
+            let closed: HashMap<String, &'static str> = doc
+                .board_cards_where(|c| c.closed.is_some())
+                .into_iter()
+                .map(|c| {
+                    let why = if c.closed.as_ref().is_some_and(|c| c.dropped()) { derive::CARD_DROPPED } else { derive::CARD_DONE };
+                    (c.id, why)
+                })
+                .collect();
+            let stale = doc.asks_where(|a| {
+                a.state == AskState::Open
+                    && (archived.contains(&a.from_chat) || a.item_id.as_deref().is_some_and(|i| closed.contains_key(i)))
+            });
+            for mut a in stale.iter().cloned() {
+                let why = match a.item_id.as_deref().and_then(|i| closed.get(i)) {
+                    Some(why) => why,
+                    None => derive::CHAT_ARCHIVED,
+                };
+                a.state = AskState::Answered;
+                a.answer = Some(format!("resolved: {why}"));
+                a.answered_at = Some(now);
+                a.answered_via = Some(AnswerVia::Resolved);
+                a.deferred_until = None;
+                doc.upsert_ask(&a);
+            }
+            stale
+        });
+        if stale.is_empty() {
+            return 0;
+        }
+        // The cards they were on (or their askers'), worked out again.
+        let mut cards: Vec<String> = Vec::new();
+        for a in &stale {
+            let of = match a.item_id.clone() {
+                Some(item) => vec![item],
+                None => self.cards_of_chat(&a.from_chat),
+            };
+            for card in of {
+                if !cards.contains(&card) {
+                    cards.push(card);
+                }
+            }
+            tracing::info!(ask = %a.id, chat = %a.from_chat, card = ?a.item_id, "board: closed an ask whose chat or card is gone");
+        }
+        self.derive_cards(&cards, Mover::Engine, now);
+        stale.len()
+    }
+
     /// The person answered `orchestrator`'s stalled-cards notice with
     /// `picked`: Resume lets it go on (unpaused, its queue released) and
     /// nudges it about its stalled cards now. `true` when the engine did it.
@@ -2329,6 +2393,12 @@ pub(crate) fn start(orchestration: Orchestration) {
             if closed > 0 {
                 tracing::info!(closed, "board: closed the stall questions of before as superseded");
             }
+            // Asks whose chat was archived or whose card closed before
+            // engines closed them with it.
+            let closed = rpc.close_stale_asks(Utc::now());
+            if closed > 0 {
+                tracing::info!(closed, "board: closed asks whose chat or card is gone");
+            }
         }
         if orchestration.take_start_up()
             && let Some(rpc) = orchestration.rpc()
@@ -2359,6 +2429,8 @@ pub(crate) fn start(orchestration: Orchestration) {
                 if sweep {
                     rpc.resume_cut_off_sends().await;
                     rpc.hold_paused_queues();
+                    // (A chat archived on another device.)
+                    rpc.close_stale_asks(Utc::now());
                 }
                 let moved = rpc.board_pass(sweep, Utc::now());
                 tracing::debug!(target: "perf", what = "board_pass", sweep, moved = moved.len() as u64, us = perf_t.elapsed().as_micros() as u64);
