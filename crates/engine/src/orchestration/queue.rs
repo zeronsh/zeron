@@ -281,56 +281,68 @@ impl EngineRpc {
             model,
             owner.as_ref().map(|o| (o.id.as_str(), ChildKind::Crew)),
         )?;
-        if let Some(o) = &owner {
-            self.add_to_crew(&o.id, &chat, "", Some(card.id.clone()))?;
+        // Bound to its card, or not made at all: a start refused at the
+        // last moment (the card handed on meanwhile) takes its thread back.
+        let bound = (|| -> Result<(), RpcError> {
+            if let Some(o) = &owner {
+                self.add_to_crew(&o.id, &chat, "", Some(card.id.clone()))?;
+            }
+            self.workspace_host()
+                .rename_chat(&chat, &card.title)
+                .map_err(|e| failed(e.to_string()))?;
+            let by = owner
+                .as_ref()
+                .map(|o| o.id.clone())
+                .or_else(|| {
+                    let dump = card.source.as_ref()?.dump_id.clone();
+                    let dump = orch.workspace().read_orchestration_with(|doc| doc.dump(&dump))?;
+                    self.brain_of(&dump)
+                });
+            if let Some(by) = by {
+                self.mark_started(
+                    &chat,
+                    &zeron_proto::StartedBy {
+                        chat_id: by,
+                        dump_id: card.source.as_ref().map(|s| s.dump_id.clone()),
+                        route_id: card.source.as_ref().map(|s| s.route_id.clone()),
+                        item_id: Some(card.id.clone()),
+                    },
+                );
+            }
+            // Its thread on it, in one write with what that means: started (no
+            // longer held or waiting), work on its way, and the column an older
+            // reader shows for that (its place follows, worked out by the
+            // caller). Revalidate agent authorization right before mutating the
+            // card so a concurrent reassignment never binds a stale start.
+            let now = Utc::now();
+            let known = self.known_change_requests();
+            #[cfg(test)]
+            if let Some(race) = BEFORE_BIND.with(|hook| hook.borrow_mut().take()) {
+                race();
+            }
+            orch.workspace().write_orchestration(|doc| -> Result<(), RpcError> {
+                let live_card = doc
+                    .work_item(&card.id)
+                    .filter(|i| !i.removed)
+                    .ok_or_else(|| failed(format!("No board item {}", card.id)))?;
+                Self::authorize_start_in_doc(doc, who, &live_card)?;
+                Self::with_card_in_doc(doc, &known, &card.id, now, |row, item| {
+                    if !item.threads.contains(&chat) {
+                        item.threads.push(chat.clone());
+                        item.threads_at = Some(now);
+                    }
+                    item.waiting = None;
+                    item.state = zeron_proto::orchestration::WorkState::Active;
+                    row.held = false;
+                    row.work_at = Some(now);
+                });
+                Ok(())
+            })
+        })();
+        if let Err(error) = bound {
+            self.unstart(&card.id, &chat);
+            return Err(error);
         }
-        self.workspace_host()
-            .rename_chat(&chat, &card.title)
-            .map_err(|e| failed(e.to_string()))?;
-        let by = owner
-            .as_ref()
-            .map(|o| o.id.clone())
-            .or_else(|| {
-                let dump = card.source.as_ref()?.dump_id.clone();
-                let dump = orch.workspace().read_orchestration_with(|doc| doc.dump(&dump))?;
-                self.brain_of(&dump)
-            });
-        if let Some(by) = by {
-            self.mark_started(
-                &chat,
-                &zeron_proto::StartedBy {
-                    chat_id: by,
-                    dump_id: card.source.as_ref().map(|s| s.dump_id.clone()),
-                    route_id: card.source.as_ref().map(|s| s.route_id.clone()),
-                    item_id: Some(card.id.clone()),
-                },
-            );
-        }
-        // Its thread on it, in one write with what that means: started (no
-        // longer held or waiting), work on its way, and the column an older
-        // reader shows for that (its place follows, worked out by the
-        // caller). Revalidate agent authorization right before mutating the
-        // card so a concurrent reassignment never binds a stale start.
-        let now = Utc::now();
-        let known = self.known_change_requests();
-        orch.workspace().write_orchestration(|doc| -> Result<(), RpcError> {
-            let live_card = doc
-                .work_item(&card.id)
-                .filter(|i| !i.removed)
-                .ok_or_else(|| failed(format!("No board item {}", card.id)))?;
-            Self::authorize_start_in_doc(doc, who, &live_card)?;
-            Self::with_card_in_doc(doc, &known, &card.id, now, |row, item| {
-                if !item.threads.contains(&chat) {
-                    item.threads.push(chat.clone());
-                    item.threads_at = Some(now);
-                }
-                item.waiting = None;
-                item.state = zeron_proto::orchestration::WorkState::Active;
-                row.held = false;
-                row.work_at = Some(now);
-            });
-            Ok(())
-        })?;
         // Its first prompt.
         deliver(self, &chat, &prompt, owner.as_ref().map(|o| o.id.as_str()), When::Now, None)?;
         orch.comms().say(
@@ -340,6 +352,25 @@ impl EngineRpc {
             &card.title,
         );
         Ok(json!({ "id": card.id, "threadId": chat }))
+    }
+
+    /// A start that didn't go through after its thread was made: the
+    /// thread off its card and out of its crew, and its chat gone.
+    fn unstart(&self, card_id: &str, chat: &str) {
+        self.orchestration().workspace().write_orchestration(|doc| {
+            if let Some(mut member) = doc.crew_member(chat).filter(|m| !m.released) {
+                member.released = true;
+                doc.upsert_crew_member(&member);
+            }
+            if let Some(mut item) = doc.work_item(card_id).filter(|i| i.threads.iter().any(|t| t == chat)) {
+                item.threads.retain(|t| t != chat);
+                item.updated_at = Utc::now();
+                doc.upsert_work_item(&item);
+            }
+        });
+        if let Err(error) = self.workspace_host().delete_chat(chat) {
+            tracing::warn!(%error, %chat, card = %card_id, "queue: a refused start's thread wasn't deleted");
+        }
     }
 
     /// Where a card's thread starts: the card's project or device (on a
@@ -453,6 +484,13 @@ pub(crate) fn start_due(orchestration: &Orchestration, rpc: &EngineRpc) -> Vec<S
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Run just before a start binds its new thread to its card: a test
+    /// races the start there.
+    static BEFORE_BIND: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use zeron_proto::orchestration::{Priority, WorkState};
@@ -507,5 +545,66 @@ mod tests {
         assert_eq!(first_prompt(&c), "Fix login\n\nThe redirect loops on Safari.");
         c.detail = "Fix login on Safari: the redirect loops.".into();
         assert_eq!(first_prompt(&c), "Fix login on Safari: the redirect loops.");
+    }
+
+    #[tokio::test]
+    async fn a_start_refused_at_the_last_moment_leaves_no_thread_behind() {
+        use zeron_rpc::{Caller, RpcReply, RpcService, methods, with_caller};
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(crate::registry::HarnessRegistry::new()),
+            zeron_proto::HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        core.set_orchestrators(true).await;
+        let rpc = core.rpc_service();
+        let mut ids = Vec::new();
+        for name in ["Mine", "Theirs"] {
+            let reply = with_caller(
+                Caller::Local,
+                rpc.handle(
+                    methods::ORCHESTRATE,
+                    json!({"op":"createOrchestrator","name":name,"goal":"g","deviceId":"dev-remote"}),
+                ),
+            )
+            .await
+            .unwrap();
+            let RpcReply::Value(v) = reply else { panic!("expected value") };
+            ids.push(v["id"].as_str().unwrap().to_owned());
+        }
+        let (mine, theirs) = (ids[0].clone(), ids[1].clone());
+        let mut item = card("c-race", Priority::Normal, 1, WorkState::Planned);
+        item.orchestrator_id = Some(mine.clone());
+        item.title = "Raced start".into();
+        core.workspace.write_orchestration(|doc| doc.upsert_work_item(&item));
+        let chats_before = core.workspace.read_chats().unwrap().len();
+        // The person hands the card to another orchestrator while the start
+        // is on its way.
+        let ws = core.workspace.clone();
+        let handed = theirs.clone();
+        BEFORE_BIND.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                ws.write_orchestration(|doc| {
+                    let mut c = doc.work_item("c-race").unwrap();
+                    c.orchestrator_id = Some(handed);
+                    doc.upsert_work_item(&c);
+                });
+            }))
+        });
+        let who = super::super::ops::Who::Agent { chat: mine.clone(), role: super::super::ChatRole::Orchestrator { id: mine.clone() } };
+        let refused = rpc.start_item_for(&who, "c-race").unwrap_err();
+        assert!(refused.to_string().contains("starts only its own cards"), "{refused}");
+        assert!(core.workspace.read_orchestration_with(|doc| doc.work_item("c-race")).unwrap().threads.is_empty());
+        let bound: Vec<_> = core
+            .workspace
+            .read_orchestration_with(|doc| doc.read_crew())
+            .into_iter()
+            .filter(|m| !m.released && m.item_id.as_deref() == Some("c-race"))
+            .collect();
+        assert!(bound.is_empty(), "no crew thread bound to it: {bound:?}");
+        assert_eq!(core.workspace.read_chats().unwrap().len(), chats_before, "no chat made for it");
+        core.shutdown().await;
     }
 }
