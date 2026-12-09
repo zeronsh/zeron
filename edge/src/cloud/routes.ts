@@ -1,5 +1,13 @@
 import type { Verified } from "../auth";
 import type { Env } from "../env";
+import {
+  CloudflareInternalDurableObjectError,
+  isCloudflareInternalDurableObjectError,
+  isOverloadedDurableObjectError,
+  OverloadedDurableObjectError,
+  TransientDurableObjectError
+} from "../errors";
+import { callDurableObjectRpc } from "../forward";
 import { json, jsonError, readJsonBody } from "../http";
 import { isRunnerReach } from "../registry-runner";
 import type { CloudResult, RepoInput } from "./cloud-account";
@@ -97,6 +105,12 @@ const rpc = async <T>(run: () => Promise<CloudResult<T>>): Promise<Response> => 
   try {
     return reply(await run());
   } catch (e) {
+    if (isOverloadedDurableObjectError(e)) {
+      throw new OverloadedDurableObjectError(e);
+    }
+    if (isCloudflareInternalDurableObjectError(e)) {
+      throw new CloudflareInternalDurableObjectError(e, { safeToRetry: false, afterRetry: false });
+    }
     console.error("cloud rpc failed", String(e));
     return jsonError(503, "unavailable", "Cloud is temporarily unavailable; try again.");
   }
@@ -133,6 +147,12 @@ export const handleBillingPublicRoute = async (
     const result = await accountStub(env.CLOUD_ACCOUNTS, event.account.orgId, event.account.userId).applyBillingEvent(event);
     return json({ received: true, applied: result.applied });
   } catch (e) {
+    if (isOverloadedDurableObjectError(e)) {
+      throw new OverloadedDurableObjectError(e);
+    }
+    if (isCloudflareInternalDurableObjectError(e)) {
+      throw new CloudflareInternalDurableObjectError(e, { safeToRetry: false, afterRetry: false });
+    }
     console.error("billing: applying a webhook failed", event.eventId, String(e));
     return jsonError(503, "unavailable", "Try again.");
   }
@@ -367,15 +387,31 @@ export const handleCloudRoute = async (
     if (!ns) return json({ models: cloudModels({}), catalogs: {} });
     let published: PublishedCatalogs = { latest: {}, byAccount: {} };
     try {
-      published = await accountStub(ns, orgId, auth.userId).publishedModels(caller);
+      published = await callDurableObjectRpc(
+        () => accountStub(ns, orgId, auth.userId),
+        (s) => s.publishedModels(caller),
+        { safeToRetry: true }
+      );
     } catch (e) {
+      if (
+        e instanceof OverloadedDurableObjectError ||
+        e instanceof CloudflareInternalDurableObjectError ||
+        e instanceof TransientDurableObjectError
+      ) {
+        throw e;
+      }
       console.error("cloud models: published catalogs unreadable", String(e));
     }
     return json({ models: cloudModels(published.latest), catalogs: accountCatalogs(published.byAccount) });
   }
   if (rest.length === 1 && rest[0] === "plan-usage" && request.method === "GET") {
     if (!ns) return json({ usage: {} });
-    return json({ usage: await accountStub(ns, orgId, auth.userId).reportedUsage(caller) });
+    const usage = await callDurableObjectRpc(
+      () => accountStub(ns, orgId, auth.userId),
+      (s) => s.reportedUsage(caller),
+      { safeToRetry: true }
+    );
+    return json({ usage });
   }
   if (rest.length === 1 && rest[0] === "models" && request.method === "POST") {
     if (!ns) return unavailable();

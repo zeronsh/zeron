@@ -822,6 +822,7 @@ local function place_line(p: Place): { Child }
 	return {
 		ui.text {
 			name,
+			literal = true,
 			ref = natural,
 			absolute = true,
 			left = 0,
@@ -832,6 +833,7 @@ local function place_line(p: Place): { Child }
 		},
 		ui.text {
 			p.branch,
+			literal = true,
 			ref = branch_natural,
 			absolute = true,
 			left = 0,
@@ -842,6 +844,7 @@ local function place_line(p: Place): { Child }
 		},
 		ui.text {
 			device_name,
+			literal = true,
 			ref = device_natural,
 			absolute = true,
 			left = 0,
@@ -1299,10 +1302,13 @@ return ui.component(function(props: Props): Node
 	local level = was.level
 	local tried = ui.use_state(0)
 	local retry = false
+	local burst_steps = 0
+	local burst_f = 0
+	local reset_pending = false
 	local fold = ui.computed(function(): number
 		tried:get()
 		local f, r, m = footer_w:get(), right_w:get(), model_w:get()
-		if f <= 0 or r <= 0 or m <= 0 then
+		if f <= 0 or r <= 0 or m <= 0 or r < m - 0.5 then
 			return level
 		end
 		local a = if props.access then access_w:get() else 0
@@ -1323,7 +1329,7 @@ return ui.component(function(props: Props): Node
 		end
 		model_at[model_fold(level)] = m
 		local chips = (if props.branch then 1 else 0) + (if props.access then 1 else 0)
-		local room = f - FOOTER_SIDES - FOOTER_GAP * math.max(chips, 1) - (r - m)
+		local room = f - FOOTER_SIDES - FOOTER_GAP * math.max(chips, 1) - math.max(0, r - m)
 		local function needs(lv: number): number?
 			local left = left_fold(lv)
 			local access_w = access_at[math.min(left, 2)]
@@ -1342,6 +1348,16 @@ return ui.component(function(props: Props): Node
 				break
 			end
 		end
+		if math.abs(f - burst_f) > 1 then
+			burst_steps = 0
+			burst_f = f
+		end
+		if next ~= level then
+			burst_steps += 1
+			if burst_steps >= 4 and next < level then
+				next = level
+			end
+		end
 		if next ~= level and needs(next) == nil then
 			retry = true
 		end
@@ -1350,6 +1366,13 @@ return ui.component(function(props: Props): Node
 	end)
 	ui.effect(function()
 		local now = fold:get()
+		if burst_steps > 0 and not reset_pending then
+			reset_pending = true
+			ui.after(0, function()
+				burst_steps = 0
+				reset_pending = false
+			end)
+		end
 		if retry then
 			retry = false
 			ui.after(16, function()

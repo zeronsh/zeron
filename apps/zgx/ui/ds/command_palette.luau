@@ -1254,7 +1254,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			end,
 			ui.text {
 				function(): string
-					return props.root.title or ""
+					return control.text(props.root.title) or ""
 				end,
 				literal = true,
 				pl = "$zeron.space.tight",
@@ -1269,7 +1269,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			local d = depth:get()
 			if scoped or d > 1 then
 				for i = if scoped then 2 else 1, d do
-					table.insert(out, stack[i].page.title)
+					table.insert(out, control.text(stack[i].page.title) or "")
 				end
 			end
 			return out
@@ -1323,7 +1323,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			label = locale.t("ds.command_palette.search"),
 			placeholder = function(): string
 				depth:get()
-				return page().placeholder or locale.s("ds.command_palette.placeholder")
+				return control.text(page().placeholder) or locale.s("ds.command_palette.placeholder")
 			end,
 			placeholder_color = "$text.tertiary",
 			grow = 1,
@@ -1450,7 +1450,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		if not said then
 			return nil
 		end
-		return ui.text { said, shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary", tabular = true }
+		return ui.text { said, literal = true, shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary", tabular = true }
 	end
 	local function tag(text: string): Node
 		return ui.row {
@@ -1460,7 +1460,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			items = "center",
 			rounded = "$radius.sm",
 			bg = "$zeron.secondary.bg",
-			ui.text { text, text_size = "$font.size.xs", color = "$text.tertiary" },
+			ui.text { text, literal = true, text_size = "$font.size.xs", color = "$text.tertiary" },
 		}
 	end
 	local function live(id: string, key: string, text: string, style: TextStyle): Node
@@ -1610,7 +1610,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 				table.insert(content, glyph(item))
 				table.insert(content, live(item.id, "label", item.label, { text_size = "$font.size.md", color = "$text.primary", grow = 1 }))
 				if item.hint then
-					table.insert(content, ui.text { item.hint, shrink = 0, text_size = "$font.size.sm", color = "$text.tertiary" })
+					table.insert(content, ui.text { item.hint, literal = true, shrink = 0, text_size = "$font.size.sm", color = "$text.tertiary" })
 				end
 				if item.shortcut then
 					table.insert(content, Kbd { keys = item.shortcut, tone = "quiet" })
@@ -1718,7 +1718,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		elseif d > 1 then
 			return {
 				title = locale.s("ds.command_palette.empty.no_matches"),
-				hint = locale.s("ds.command_palette.empty.nothing_in_page", { title = p.title, q = q }),
+				hint = locale.s("ds.command_palette.empty.nothing_in_page", { title = control.text(p.title) or "", q = q }),
 			}
 		end
 		return {
@@ -1749,8 +1749,9 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		},
 		ui.text {
 			function(): string
-				return string.upper(note().title)
+				return string.upper(control.text(note().title) or "")
 			end,
+			literal = true,
 			font = "$font.mono",
 			text_size = "$font.size.xs",
 			letter_spacing = 1,
@@ -1760,7 +1761,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			return note().hint ~= nil
 		end, Text {
 			function(): string
-				return note().hint or ""
+				return control.text(note().hint) or ""
 			end,
 			style = "caption",
 			tone = "tertiary",
@@ -1806,7 +1807,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			items = "center",
 			shrink = 0,
 			keys,
-			ui.text { what, text_size = "$font.size.xs", color = if strong then "$text.secondary" else "$text.tertiary" },
+			ui.text { what, literal = true, text_size = "$font.size.xs", color = if strong then "$text.secondary" else "$text.tertiary" },
 		}
 	end
 	local footer = ui.row {

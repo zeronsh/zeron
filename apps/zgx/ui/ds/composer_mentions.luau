@@ -469,7 +469,7 @@ function M.use(opts: Use)
 							h = ROW,
 							px = "$space.2",
 							items = "center",
-							ui.text { empty, text_size = "$font.size.sm", color = "$text.tertiary" },
+							ui.text { empty, literal = true, text_size = "$font.size.sm", color = "$text.tertiary" },
 						}),
 					},
 					lines = rows,

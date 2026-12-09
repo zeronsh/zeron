@@ -115,6 +115,7 @@ end
 function M.label(text: any, size: control.Size?): Node
 	return ui.text {
 		text,
+		literal = true,
 		text_size = if size == "lg" then "$font.size.md" else "$font.size.sm",
 		line_height = if size == "lg" then "$font.line.md" else "$font.line.sm",
 		weight = "$font.weight.medium",

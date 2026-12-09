@@ -73,7 +73,7 @@ function M.Row(props: RowProps): Node
 		color = if muted then "$text.secondary" else "$text.primary",
 		theme = { radius = { sm = control.nest(M.ROW_RADIUS, (h - 20) / 2) } },
 		glyph(props.icon, props.lead, muted),
-		ui.text { props.label, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.md" },
+		ui.text { props.label, literal = true, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.md" },
 		props.trail,
 	}
 	if props.on_click then
@@ -96,7 +96,7 @@ function M.Row(props: RowProps): Node
 		box.label = props.name or props.label
 	end
 	if props.tooltip then
-		box.tooltip = if type(props.tooltip) == "function" then Tooltip { props.tooltip :: any } else props.tooltip
+		box.tooltip = Tooltip.of(props.tooltip)
 		box.tooltip_placement = require("@self/icon_button").placement("left")
 	end
 	return ui.row(box)
@@ -122,7 +122,7 @@ function M.Heading(props: { label: string | Message | () -> string, trail: Node?
 		px = PAD,
 		items = "center",
 		gap = "$space.2",
-		ui.text { props.label, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.tertiary" },
+		ui.text { props.label, literal = true, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.tertiary" },
 		props.trail,
 	}
 end

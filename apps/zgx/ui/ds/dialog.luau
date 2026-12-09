@@ -190,9 +190,9 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 			if props.icon
 				then ui.div { pb = "$zeron.space.tight", color = "$text.secondary", Icon { name = props.icon, size = 20 } }
 				else nil,
-			ui.text { props.title, heading = 2, text_size = "$font.size.lg", line_height = "$font.line.lg", weight = "$font.weight.semibold", color = "$text.primary", wrap = true },
+			ui.text { props.title, literal = true, heading = 2, text_size = "$font.size.lg", line_height = "$font.line.lg", weight = "$font.weight.semibold", color = "$text.primary", wrap = true },
 			if props.body
-				then ui.text { props.body, text_size = "$font.size.md", line_height = 20, color = "$text.secondary", wrap = true }
+				then ui.text { props.body, literal = true, text_size = "$font.size.md", line_height = 20, color = "$text.secondary", wrap = true }
 				else nil,
 		},
 		if #children > 0
@@ -219,7 +219,7 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 					line_height = 20,
 					color = "$text.secondary",
 					ui.span { locale.t("ds.dialog.type_confirm.before") },
-					ui.span { props.confirm_text, font = "$font.mono", color = "$text.primary" },
+					ui.span { props.confirm_text, literal = true, font = "$font.mono", color = "$text.primary" },
 					ui.span { locale.t("ds.dialog.type_confirm.after") },
 				},
 				TextField {
@@ -338,7 +338,11 @@ M.Sheet = ui.component(function(props: SheetProps): Node
 				ui.after(32, function()
 					local el = box:peek()
 					if el then
-						foot:set((el.y or 0) + (box.height or 0))
+						local next_foot = (el.y or 0) + (box.height or 0)
+						local prev = foot:peek()
+						if prev == nil or math.abs(prev - next_foot) >= 0.5 then
+							foot:set(next_foot)
+						end
 					end
 				end)
 			end
@@ -389,9 +393,9 @@ M.Sheet = ui.component(function(props: SheetProps): Node
 						grow = 1,
 						min_w = 0,
 						gap = "$zeron.space.tight",
-						ui.text { props.title, heading = 2, text_size = "$font.size.lg", line_height = "$font.line.lg", weight = "$font.weight.semibold", color = "$text.primary" },
+						ui.text { props.title, literal = true, heading = 2, text_size = "$font.size.lg", line_height = "$font.line.lg", weight = "$font.weight.semibold", color = "$text.primary" },
 						if props.description
-							then ui.text { props.description, text_size = "$font.size.md", line_height = 20, color = "$text.secondary", wrap = true }
+							then ui.text { props.description, literal = true, text_size = "$font.size.md", line_height = 20, color = "$text.secondary", wrap = true }
 							else nil,
 					},
 					if props.foot

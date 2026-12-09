@@ -34,5 +34,8 @@ return function(props: Props): Node
 	local p = table.clone(props) :: any
 	p.variants = recipe { style = props.style, tone = props.tone }
 	p.style, p.tone = nil, nil
+	if p.literal == nil then
+		p.literal = true
+	end
 	return ui.text(p)
 end

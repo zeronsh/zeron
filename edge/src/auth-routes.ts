@@ -1,7 +1,13 @@
 import { bearerFromRequest, verifyToken } from "./auth";
 import { forgetCard } from "./card-cache";
 import type { Env } from "./env";
-import { captureWorkerError, OverloadedDurableObjectError, purgeUserErrors, TransientDurableObjectError } from "./errors";
+import {
+  captureWorkerError,
+  CloudflareInternalDurableObjectError,
+  OverloadedDurableObjectError,
+  purgeUserErrors,
+  TransientDurableObjectError
+} from "./errors";
 import { cleanImage } from "./image-check";
 import { nameProblem, orgNameProblem } from "./names";
 import { MAX_LIVE_STEP_UPS, STEP_UP_TTL_MS, newStepUpToken, stepUpHash, stepUpRequired } from "./step-up";
@@ -393,7 +399,9 @@ const putImage = async (
             path: url.pathname,
             host: url.hostname,
             severity:
-              rollbackErr instanceof TransientDurableObjectError || rollbackErr instanceof OverloadedDurableObjectError
+              rollbackErr instanceof TransientDurableObjectError ||
+              rollbackErr instanceof OverloadedDurableObjectError ||
+              rollbackErr instanceof CloudflareInternalDurableObjectError
                 ? "warning"
                 : "error"
           })

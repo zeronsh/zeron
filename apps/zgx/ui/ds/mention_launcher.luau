@@ -240,7 +240,7 @@ function M.Panel(props: Props): Node
 			w = "$zeron.menu.glyph.box",
 			shrink = 0,
 			justify = "center",
-			ui.text { trigger, text_size = "$font.size.md", line_height = "$font.line.md", color = "$text.tertiary" },
+			ui.text { trigger, literal = true, text_size = "$font.size.md", line_height = "$font.line.md", color = "$text.tertiary" },
 		},
 		ui.row {
 			grow = 1,
@@ -255,6 +255,7 @@ function M.Panel(props: Props): Node
 					return query() ~= ""
 				end, ui.text {
 					query,
+					literal = true,
 					min_w = 0,
 					truncate = true,
 					text_size = "$font.size.md",
@@ -322,6 +323,7 @@ function M.Panel(props: Props): Node
 					items = "center",
 					ui.text {
 						s.label,
+						literal = true,
 						text_size = "$font.size.sm",
 						line_height = "$font.line.sm",
 						weight = "$font.weight.medium",
@@ -473,7 +475,7 @@ function M.Panel(props: Props): Node
 			items = "center",
 			shrink = 0,
 			keys,
-			ui.text { what, text_size = "$font.size.xs", line_height = "$font.line.xs", color = "$text.tertiary" },
+			ui.text { what, literal = true, text_size = "$font.size.xs", line_height = "$font.line.xs", color = "$text.tertiary" },
 		}
 	end
 	local foot = band(ui.row {
@@ -493,7 +495,7 @@ function M.Panel(props: Props): Node
 			w_full = true,
 			px = "$space.2",
 			items = "center",
-			ui.text { words, text_size = "$font.size.sm", color = "$text.tertiary" },
+			ui.text { words, literal = true, text_size = "$font.size.sm", color = "$text.tertiary" },
 		}
 	end
 	return ui.column {
