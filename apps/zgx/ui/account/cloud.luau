@@ -384,6 +384,10 @@ local function act(chat: string, ask: () -> any)
 		M.load_sessions(true)
 	end, function(e: any)
 		set_wake(chat, { failure = word_of(e) })
+		-- A wake that failed ends a restart on a new size: none is under way.
+		if M.resizing:peek()[chat] then
+			M.resizing:set_key(chat, nil :: any)
+		end
 		M.load_sessions(true)
 	end)
 end

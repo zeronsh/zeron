@@ -366,6 +366,23 @@ test("an active Cloud chat's chip opens its sizes, the one it's on chosen, with 
 	expect(app:error()).to_be(nil)
 end)
 
+test("a restart on a size whose wake fails stops saying it's restarting", function()
+	local app = active_cloud_chat("ready")
+	app:command("cloud_stub.refuse_wake")
+	app:click(CHIP)
+	settle(app)
+	app:click('role:option ~"Extra large"')
+	rested(app)
+	local calls = table.concat((app:state("cloud_stub_calls") :: any) or {}, ",")
+	expect(calls).to_contain("cloud.sleep:s2")
+	expect(calls).to_contain("cloud.wake:s2:xlarge")
+	-- The wake was refused: no restart is under way.
+	expect(next((app:state("account_cloud_resizing") :: any) or {})).to_be(nil)
+	expect(app:has(".place-lead-restart")).to_be(false)
+	expect(app:has('~"restarting"')).to_be(false)
+	expect(app:error()).to_be(nil)
+end)
+
 test("asleep, a pick wakes its machine on the size; a chat not on Cloud has no menu", function()
 	local app = active_cloud_chat("sleeping")
 	app:click(CHIP)
