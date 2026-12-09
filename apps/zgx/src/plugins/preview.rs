@@ -84,6 +84,7 @@ pub const BLOCKED: &[&str] = &[
     "mcp.cancel_auth",
     "mcp.disconnect_auth",
     "mcp.resolve_request",
+    "errors.set",
 ];
 
 pub fn blocked(action: &str) -> bool {

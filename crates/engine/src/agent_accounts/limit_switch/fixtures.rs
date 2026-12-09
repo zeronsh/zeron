@@ -54,6 +54,8 @@ pub(crate) fn claude_slot(accounts: &AgentAccounts, uuid: &str, email: &str, acc
         saved_at: now_ms(),
         created_at: None,
         store_key: None,
+        credentials_verified: true,
+        source_fingerprint: None,
         user_id: None,
     };
     accounts.write_slot(&slot).unwrap();
@@ -73,6 +75,8 @@ pub(crate) fn codex_slot(accounts: &AgentAccounts, workspace: &str, email: &str,
         saved_at: now_ms(),
         created_at: None,
         store_key: None,
+        credentials_verified: true,
+        source_fingerprint: None,
         user_id: None,
     };
     accounts.write_slot(&slot).unwrap();

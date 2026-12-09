@@ -3,7 +3,7 @@ import { b64urlEncode, parseEd25519PublicKey, verifyEd25519 } from "./cloud/cryp
 import type { Env } from "./env";
 import { jsonError, readJsonBody } from "./http";
 import { stepUpHash, stepUpRequired } from "./step-up";
-import { userDirectoryStub } from "./user-directory";
+import { callUserDirectory } from "./user-directory";
 
 export const PLUGIN_KEY_PROOF_PREFIX = "zeron-plugin-key:v1:";
 
@@ -32,8 +32,7 @@ export const handlePluginKeyRoute = async (
 ): Promise<Response | undefined> => {
   const parts = url.pathname.split("/").filter(Boolean);
   if (parts[0] !== "plugin-keys" || parts.length > 2) return undefined;
-  const directory = userDirectoryStub(env);
-  if (!directory) return jsonError(503, "unavailable", "The user directory isn't set up on this server.");
+  if (!env.USER_DIRECTORY) return jsonError(503, "unavailable", "The user directory isn't set up on this server.");
 
   if (parts.length === 1) {
     if (request.method === "GET") {
@@ -43,7 +42,8 @@ export const handlePluginKeyRoute = async (
         return jsonError(400, "invalid_since", "since must be epoch milliseconds.");
       }
       const now = Date.now();
-      return fresh({ keys: await directory.pluginKeys(auth.userId, since), now });
+      const keys = await callUserDirectory(env, (d) => d.pluginKeys(auth.userId, since), { safeToRetry: true });
+      return fresh({ keys, now });
     }
     if (request.method !== "POST") return jsonError(405, "method_not_allowed", "GET or POST only.");
     const body = (await readJsonBody(request, MAX_BODY)) as
@@ -58,7 +58,13 @@ export const handlePluginKeyRoute = async (
     if (typeof body?.proof !== "string" || !(await verifyEd25519(key, PLUGIN_KEY_PROOF_PREFIX + key, body.proof))) {
       return jsonError(400, "invalid_proof", "The proof isn't this key's signature.");
     }
-    switch (await directory.registerPluginKey(auth.userId, key, deviceId, await stepUpHash(body?.stepUp))) {
+    const stepUp = await stepUpHash(body?.stepUp);
+    const registered = await callUserDirectory(
+      env,
+      (d) => d.registerPluginKey(auth.userId, key, deviceId, stepUp),
+      { safeToRetry: false }
+    );
+    switch (registered) {
       case "registered":
         return fresh({ key, registered: true }, 201);
       case "step_up_required":
@@ -79,10 +85,14 @@ export const handlePluginKeyRoute = async (
 
   const key = parseKey(parts[1]);
   if (request.method === "GET") {
-    const found = key ? await directory.pluginKey(key, auth.userId) : undefined;
+    const found = key
+      ? await callUserDirectory(env, (d) => d.pluginKey(key, auth.userId), { safeToRetry: true })
+      : undefined;
     return found ? fresh(found) : unknownKey();
   }
   if (request.method !== "DELETE") return jsonError(405, "method_not_allowed", "GET or DELETE only.");
-  if (!key || !(await directory.revokePluginKey(auth.userId, key))) return unknownKey();
+  if (!key || !(await callUserDirectory(env, (d) => d.revokePluginKey(auth.userId, key), { safeToRetry: false }))) {
+    return unknownKey();
+  }
   return fresh({ revoked: true });
 };

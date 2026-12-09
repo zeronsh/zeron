@@ -48,8 +48,14 @@ local function n(token: string, fallback: number): number
 	return if type(v) == "number" then v else fallback
 end
 
+local cached_theme: any = nil
+local cached_measures: { [string]: number }? = nil
 local function measures(): { [string]: number }
-	return {
+	local theme = if ui.theme and ui.theme.current then ui.theme.current:get() else nil
+	if cached_measures and theme ~= nil and theme == cached_theme then
+		return cached_measures
+	end
+	local m = {
 		W = n("zeron.prose.picture.w", 660),
 		H = n("zeron.prose.picture.h", 420),
 		PLACE = n("zeron.prose.picture.place", 1.6),
@@ -63,6 +69,11 @@ local function measures(): { [string]: number }
 		THUMB_W = n("zeron.prose.picture.thumb.w", 240),
 		THUMB_H = n("zeron.prose.picture.thumb.h", 160),
 	}
+	if theme ~= nil then
+		cached_theme = theme
+		cached_measures = m
+	end
+	return m
 end
 
 local function name_of(e: Entry): string
@@ -73,29 +84,63 @@ local function name_of(e: Entry): string
 end
 
 local DECODED = ui.state("reply_picture_decoded", {} :: { [string]: { w: number, h: number } })
-local function size_of(file: string?): (number?, number?)
-	if not file or file == "" then
-		return nil, nil
+local PROBED_CAP = 256
+local probed: { [string]: { w: number, h: number } } = {}
+local probed_ring: { string } = {}
+local probed_head = 1
+local function remember_probed(file: string, w: number, h: number)
+	if probed[file] == nil then
+		local evicted = probed_ring[probed_head]
+		if evicted ~= nil then
+			probed[evicted] = nil
+		end
+		probed_ring[probed_head] = file
+		probed_head = if probed_head >= PROBED_CAP then 1 else probed_head + 1
 	end
-	local d = DECODED:get()[file]
-	if d then
-		return d.w, d.h
+	probed[file] = { w = w, h = h }
+end
+local function probe_header(file: string): (number?, number?)
+	local cached = probed[file]
+	if cached then
+		return cached.w, cached.h
 	end
 	local ok, w, h = pcall(ui.image_size, file)
 	if not ok or type(w) ~= "number" or type(h) ~= "number" or w <= 0 or h <= 0 then
 		return nil, nil
 	end
+	remember_probed(file, w, h)
 	return w, h
+end
+local function size_of(file: string?): (number?, number?)
+	if not file or file == "" then
+		return nil, nil
+	end
+	local decoded_map = DECODED:get()
+	local d = if decoded_map then decoded_map[file] else nil
+	if d then
+		return d.w, d.h
+	end
+	return probe_header(file)
 end
 
 local function decoded(file: string, s: { w: number, h: number })
 	if file == "" or s.w <= 0 or s.h <= 0 then
 		return
 	end
-	local w, h = size_of(file)
-	if w ~= s.w or h ~= s.h then
-		DECODED:set_key(file, { w = s.w, h = s.h })
+	local d = DECODED:peek()[file]
+	if d then
+		if d.w ~= s.w or d.h ~= s.h then
+			DECODED:set_key(file, { w = s.w, h = s.h })
+		end
+		remember_probed(file, s.w, s.h)
+		return
 	end
+	local hw, hh = probe_header(file)
+	if hw == s.w and hh == s.h then
+		return
+	end
+	remember_probed(file, s.w, s.h)
+	DECODED:set_key(file, { w = s.w, h = s.h })
 end
 
 local BROKEN = ui.state("reply_picture_broken", {} :: { [string]: string })
@@ -129,11 +174,22 @@ function M.fit(nw: number, nh: number, maxw: number, maxh: number): Fit
 end
 
 export type Place = { x: number, y: number, w: number, h: number, crop: "none" | "top" | "small", pw: number?, ph: number? }
+local EMPTY_ENTRIES: { Entry } = {}
+local EMPTY_PLACES: { [string]: Place } = {}
+local EMPTY_LAID = { places = EMPTY_PLACES, w = 0, h = 0 }
+local FALLBACK_PICTURE: Picture = { state = "loading" }
+local FALLBACK_PLACE: Place = { x = 0, y = 0, w = 1, h = 1, crop = "none" }
+local FALLBACK_FIT: Fit = { w = 1, h = 1, crop = "none" }
+
 function M.layout(list: { { src: string, w: number?, h: number? } }, inner: number): ({ [string]: Place }, number, number)
+	if type(list) ~= "table" or #list == 0 then
+		return {}, 0, 0
+	end
+	local width = if type(inner) == "number" and inner == inner then math.max(inner, 1) else 1
 	local m = measures()
 	local gap = m.INSET
 	local count = #list
-	local per = if inner >= 480 then 3 elseif inner >= 240 then 2 else 1
+	local per = if width >= 480 then 3 elseif width >= 240 then 2 else 1
 	local rows = math.max(1, math.ceil(count / per))
 	local places: { [string]: Place } = {}
 	local y, widest = 0, 0
@@ -146,29 +202,35 @@ function M.layout(list: { { src: string, w: number?, h: number? } }, inner: numb
 		local sum = 0
 		for i = at, at + k - 1 do
 			local it = list[i]
-			local a = if it.w and it.h and it.h > 0 then it.w / it.h else m.PLACE
+			local a = if it and it.w and it.h and it.w > 0 and it.h > 0 then it.w / it.h else m.PLACE
+			if a ~= a or a == math.huge or a <= 0 then
+				a = m.PLACE
+			end
 			a = math.clamp(a, 0.6, 2.2)
 			shapes[i] = a
 			sum += a
 		end
-		local raw = (inner - gap * (k - 1)) / sum
+		if sum <= 0 or sum ~= sum then
+			sum = m.PLACE * math.max(k, 1)
+		end
+		local raw = math.max(1, (width - gap * (k - 1)) / sum)
 		local h = math.min(raw, m.ROW)
 		if first_h and k < per then
 			h = math.min(h, first_h)
 		end
 		local spans = h >= raw
-		h = math.floor(h)
+		h = math.max(1, math.floor(h))
 		first_h = first_h or h
 		local x = 0
 		for i = at, at + k - 1 do
 			local it = list[i]
-			local w = math.floor(shapes[i] * h)
+			local w = math.max(1, math.floor(shapes[i] * h))
 			if i == at + k - 1 and spans then
-				w = math.max(1, math.floor(inner - x))
+				w = math.max(1, math.floor(width - x))
 			end
 			local crop: "none" | "top" | "small" = "none"
 			local pw, ph = nil, nil
-			if it.w and it.h then
+			if it.w and it.h and it.w > 0 and it.h > 0 then
 				if it.w <= w and it.h <= h then
 					crop, pw, ph = "small", it.w, it.h
 				elseif it.w / it.h < 0.6 then
@@ -212,7 +274,8 @@ end
 
 local function now_of(pictures: Pictures, src: string): Picture
 	local p = pictures.resolve(src) or { state = "failed", error = locale.s("ds.reply_picture.not_a_picture") }
-	local broken = if p.state == "ready" and p.src then BROKEN:get()[p.src] else nil
+	local broken_map = BROKEN:get()
+	local broken = if p.state == "ready" and p.src and broken_map then broken_map[p.src] else nil
 	if broken then
 		return { state = "failed", error = if broken ~= "" then broken else locale.s("ds.reply_picture.gone"), path = p.path, here = p.here }
 	end
@@ -236,7 +299,7 @@ end
 local function open_among(pictures: Pictures, set: () -> { Entry }, src: string, group: string)
 	local items: { Lightbox.Item } = {}
 	local at = 1
-	for _, e in set() do
+	for _, e in set() or EMPTY_ENTRIES do
 		local p = pictures.resolve(e.src)
 		if p and p.state == "ready" and p.src and not BROKEN:peek()[p.src] then
 			local w, h = size_of(p.src)
@@ -295,8 +358,11 @@ local Frame = ui.component(function(props: FrameProps): Node
 	local src = e.src
 	local name = name_of(e)
 	follow(pictures, src)
-	local function now(): Picture
+	local current = ui.computed(function(): Picture
 		return now_of(pictures, src)
+	end)
+	local function now(): Picture
+		return current:get() or FALLBACK_PICTURE
 	end
 	local function file(): string
 		local p = now()
@@ -337,8 +403,11 @@ local Frame = ui.component(function(props: FrameProps): Node
 	local alpha = Motion.tween(ui.computed(function(): number
 		return if ready() then 1 else 0
 	end), { duration = 200, ease = Motion.EASE })
+	local function crop_now(): Fit
+		return props.crop() or FALLBACK_FIT
+	end
 	local picture = ui.presence(function(): string
-		return props.crop().crop
+		return crop_now().crop
 	end, function(crop: string): Node
 		if crop == "top" then
 			return ui.div {
@@ -369,10 +438,10 @@ local Frame = ui.component(function(props: FrameProps): Node
 					src = file,
 					aria_hidden = true,
 					w = function(): number
-						return props.crop().pw or 0
+						return crop_now().pw or 0
 					end,
 					h = function(): number
-						return props.crop().ph or 0
+						return crop_now().ph or 0
 					end,
 					fit = "contain",
 					on_error = broke,
@@ -465,10 +534,10 @@ local Frame = ui.component(function(props: FrameProps): Node
 	if props.fixed then
 		local place = props.place :: () -> Place
 		frame.w = function(): number
-			return place().w
+			return (place() or FALLBACK_PLACE).w
 		end
 		frame.h = function(): number
-			return place().h
+			return (place() or FALLBACK_PLACE).h
 		end
 	else
 		frame.w_full = true
@@ -485,11 +554,11 @@ local Frame = ui.component(function(props: FrameProps): Node
 		max_w = if props.fixed then nil else "100%",
 		w = if props.fixed then nil else Motion.tween(ui.computed(function(): number
 			local w = props.size()
-			return w
+			return w or 1
 		end), { duration = 200, ease = Motion.EASE }),
 		aspect = if props.fixed then nil else Motion.tween(ui.computed(function(): number
 			local w, h = props.size()
-			return w / h
+			return if w and h and h > 0 then w / h else 1
 		end), { duration = 200, ease = Motion.EASE }),
 		items = function(): any
 			local p = now()
@@ -538,7 +607,11 @@ function M.plain(reason: string?): string?
 		return nil
 	end
 	if #line > 140 then
-		line = string.sub(line, 1, 139) .. "…"
+		local cut = 139
+		while cut > 0 and bit32.band(string.byte(line, cut + 1), 0xC0) == 0x80 do
+			cut -= 1
+		end
+		line = string.sub(line, 1, cut) .. "…"
 	end
 	return line
 end
@@ -613,7 +686,7 @@ function M.Single(props: Props): Node
 	return ui.component(function(): Node
 		local pictures = props.pictures
 		local e: Entry = { src = props.src, alt = props.alt }
-		local function fit(): Fit
+		local fit_now = ui.computed(function(): Fit
 			local m = measures()
 			local p = now_of(pictures, e.src)
 			local w, h = size_of(if p.state == "ready" then p.src else nil)
@@ -621,6 +694,14 @@ function M.Single(props: Props): Node
 				return { w = m.W, h = math.min(m.H, m.W / m.PLACE), crop = "none" }
 			end
 			return M.fit(w :: number, h :: number, m.W, m.H)
+		end)
+		local function fit(): Fit
+			local f = fit_now:get()
+			if f then
+				return f
+			end
+			local m = measures()
+			return { w = m.W, h = math.min(m.H, m.W / m.PLACE), crop = "none" }
 		end
 		return ui.div {
 			class = "md-image",
@@ -663,22 +744,26 @@ function M.Thumbs(props: RunProps): Node
 	return ui.component(function(): Node
 		local pictures = props.pictures
 		local entries = ui.computed(props.items)
-		local function pick(failed: boolean): { Entry }
-			local out = {}
-			for _, e in entries:get() do
-				if (now_of(pictures, e.src).state == "failed") == failed then
-					table.insert(out, e)
+		local grouped = ui.computed(function(): { shown: { Entry }, failed: { Entry } }
+			local shown_list: { Entry } = {}
+			local failed_list: { Entry } = {}
+			for _, e in entries:get() or EMPTY_ENTRIES do
+				if now_of(pictures, e.src).state == "failed" then
+					table.insert(failed_list, e)
+				else
+					table.insert(shown_list, e)
 				end
 			end
-			return out
-		end
+			return { shown = shown_list, failed = failed_list }
+		end)
 		return ui.column {
 			class = "md-image tool-pictures",
 			w_full = true,
 			min_w = 0,
 			gap = "$space.2",
 			ui.each(ui.computed(function(): { Entry }
-				return pick(false)
+				local g = grouped:get()
+				return if g then g.shown else EMPTY_ENTRIES
 			end), function(e: Entry): Node
 				local function size(): (number, number)
 					local p = now_of(pictures, e.src)
@@ -712,7 +797,8 @@ function M.Thumbs(props: RunProps): Node
 				gap = "$space.2",
 			}),
 			ui.each(ui.computed(function(): { Entry }
-				return pick(true)
+				local g = grouped:get()
+				return if g then g.failed else EMPTY_ENTRIES
 			end), function(e: Entry): Node
 				return Missing { pictures = pictures, entry = e, open_link = props.open_link, link_menu = props.link_menu }
 			end, {
@@ -731,27 +817,29 @@ function M.Run(props: RunProps): Node
 		local pictures = props.pictures
 		local entries = ui.computed(props.items)
 		local column = ui.use_state(m.W)
-		local function shown(): { Entry }
-			local out = {}
-			for _, e in entries:get() do
-				if now_of(pictures, e.src).state ~= "failed" then
-					table.insert(out, e)
-				end
-			end
-			return out
-		end
-		local function missing(): { Entry }
-			local out = {}
-			for _, e in entries:get() do
+		local grouped = ui.computed(function(): { shown: { Entry }, missing: { Entry } }
+			local shown_list: { Entry } = {}
+			local missing_list: { Entry } = {}
+			for _, e in entries:get() or EMPTY_ENTRIES do
 				if now_of(pictures, e.src).state == "failed" then
-					table.insert(out, e)
+					table.insert(missing_list, e)
+				else
+					table.insert(shown_list, e)
 				end
 			end
-			return out
-		end
+			return { shown = shown_list, missing = missing_list }
+		end)
+		local tiles = ui.computed(function(): { Entry }
+			local g = grouped:get()
+			return if g then g.shown else EMPTY_ENTRIES
+		end)
+		local missing_tiles = ui.computed(function(): { Entry }
+			local g = grouped:get()
+			return if g then g.missing else EMPTY_ENTRIES
+		end)
 		local laid = ui.computed(function(): any
 			local list = {}
-			for _, e in shown() do
+			for _, e in tiles:get() or EMPTY_ENTRIES do
 				local p = now_of(pictures, e.src)
 				local w, h = size_of(if p.state == "ready" then p.src else nil)
 				table.insert(list, { src = e.src, w = w, h = h })
@@ -760,7 +848,13 @@ function M.Run(props: RunProps): Node
 			local places, w, h = M.layout(list, math.max(inner, 1))
 			return { places = places, w = w, h = h }
 		end)
-		local tiles = ui.computed(shown)
+		local function laid_now(): any
+			return laid:get() or EMPTY_LAID
+		end
+		local function place_of(src: string): Place?
+			local l = laid_now()
+			return if l.places then l.places[src] else nil
+		end
 		return ui.column {
 			class = "md-image",
 			w_full = true,
@@ -773,22 +867,22 @@ function M.Run(props: RunProps): Node
 			end,
 			ui.show(
 				function(): boolean
-					return #tiles:get() > 0
+					return #(tiles:get() or EMPTY_ENTRIES) > 0
 				end,
 				ui.div {
 					relative = true,
 					rounded = ui.raw(m.R + m.INSET, "concentric: the pictures' corner plus the tray's inset"),
 					bg = "$zeron.prose.code.bg",
 					w = function(): number
-						return laid:get().w + m.INSET * 2
+						return laid_now().w + m.INSET * 2
 					end,
 					h = function(): number
-						return laid:get().h + m.INSET * 2
+						return laid_now().h + m.INSET * 2
 					end,
 					max_w = "100%",
 					ui.each(tiles, function(e: Entry): Node
 						local function place(): Place
-							return laid:get().places[e.src] or { x = 0, y = 0, w = 1, h = 1, crop = "none" }
+							return place_of(e.src) or FALLBACK_PLACE
 						end
 						return ui.div {
 							absolute = true,
@@ -806,12 +900,12 @@ function M.Run(props: RunProps): Node
 							fixed = true,
 							place = place,
 							size = function(): (number, number)
-								local p = laid:get().places[e.src]
+								local p = place_of(e.src)
 								return if p then p.w else 1, if p then p.h else 1
 							end,
 							crop = function(): Fit
-								local p = laid:get().places[e.src]
-								return if p then { w = p.w, h = p.h, crop = p.crop, pw = p.pw, ph = p.ph } else { w = 1, h = 1, crop = "none" }
+								local p = place_of(e.src)
+								return if p then { w = p.w, h = p.h, crop = p.crop, pw = p.pw, ph = p.ph } else FALLBACK_FIT
 							end,
 							},
 						}
@@ -827,7 +921,7 @@ function M.Run(props: RunProps): Node
 					}),
 				}
 			),
-			ui.each(ui.computed(missing), function(e: Entry): Node
+			ui.each(missing_tiles, function(e: Entry): Node
 				return Missing { pictures = pictures, entry = e, open_link = props.open_link, link_menu = props.link_menu }
 			end, {
 				key = function(e: Entry): string

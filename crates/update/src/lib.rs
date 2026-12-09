@@ -724,21 +724,1187 @@ impl UpdateAbility {
 
 pub const INSTALLED_AT_ENV: &str = "ZERON_INSTALLED_AT";
 
+/// Name of the per-release package inventory written by desktop packaging
+/// scripts (`scripts/package-windows.ps1`, `scripts/package-linux.sh`,
+/// `scripts/package-zgx-macos.sh`) into the package resource root.
+pub const PACKAGE_MANIFEST_FILE: &str = "package-manifest.json";
+
+/// Required entry scripts of a packaged `ui/` folder: main/onboarding,
+/// first-run intro, and consent windows.
+pub const REQUIRED_UI_FILES: &[&str] = &[
+    "app.luau",
+    "intro.luau",
+    "consent.luau",
+    "template_consent.luau",
+];
+
+/// Required built-in plugins shipped with a packaged desktop release when
+/// validating a pre-manifest package (e.g. 0.3.24) that lacks
+/// [`PACKAGE_MANIFEST_FILE`].
+pub const REQUIRED_BUILTIN_PLUGINS: &[&str] = &[
+    "git",
+    "github",
+    "parallax-scenes",
+];
+
+/// Per-release inventory written into a packaged desktop resource root so
+/// startup/repair checks and engine built-in discovery verify the exact
+/// shipped component files, their SHA-256 digests, and the exact expected
+/// engine version.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct PackageManifest {
+    pub engine_version: String,
+    /// Optional SHA-256 hex digest of `engine/zeron.exe` on Windows packages;
+    /// verified whenever present in `package-manifest.json`.
+    #[serde(default)]
+    pub engine_sha256: Option<String>,
+    #[serde(default)]
+    pub ui: Vec<String>,
+    /// Optional map of `{ rel_path -> hex_sha256 }` covering every file in `ui`;
+    /// validated and verified whenever present in `package-manifest.json`.
+    #[serde(default)]
+    pub ui_sha256: Option<std::collections::BTreeMap<String, String>>,
+    /// Exact map of shipped built-in plugin folder IDs to their staged
+    /// relative file paths (forward-slash separated).
+    #[serde(default)]
+    pub builtins: std::collections::BTreeMap<String, Vec<String>>,
+    /// Exact map of shipped built-in plugin folder IDs to `{ rel_path -> hex_sha256 }`
+    /// digests covering `zeron-plugin.json` and every staged file. Required in
+    /// every `package-manifest.json`.
+    pub builtins_sha256: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+}
+
+/// Whether `package-manifest.json` is strictly required for a package check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestPolicy {
+    /// Require `package-manifest.json` with exact UI/built-in inventories and
+    /// `builtins_sha256` digests. Used for the running binary's own release
+    /// and all manifest-bearing releases.
+    Required,
+    /// Allow pre-manifest legacy packages when `package-manifest.json` is
+    /// absent (`NotFound`), while still enforcing full manifest + digest checks
+    /// whenever `package-manifest.json` exists. Used only when inspecting an
+    /// older pre-manifest release (e.g. leaving beta for an older stable).
+    AllowLegacy,
+}
+
+/// Typed outcome of packaged resource verification so callers can distinguish
+/// confirmed tampering/corruption from transient OS read errors (e.g. Windows
+/// sharing violations or temporary permission/handle pressure).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackageVerifyError {
+    Integrity(String),
+    Transient(String),
+}
+
+impl std::fmt::Display for PackageVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Integrity(msg) | Self::Transient(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Whether an I/O error represents an indeterminate/transient condition (e.g.
+/// AV sharing lock, temporary permission error, fd limit) rather than a
+/// confirmed missing/corrupt/symlinked file.
+pub fn is_transient_io_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        err.kind(),
+        ErrorKind::PermissionDenied
+            | ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+            | ErrorKind::TimedOut
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        return matches!(
+            code,
+            libc::EACCES
+                | libc::EAGAIN
+                | libc::EBUSY
+                | libc::EINTR
+                | libc::EIO
+                | libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOMEM
+        );
+    }
+    #[cfg(windows)]
+    if let Some(code) = err.raw_os_error() {
+        // ERROR_TOO_MANY_OPEN_FILES (4), ERROR_ACCESS_DENIED (5),
+        // ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33),
+        // ERROR_NOT_ENOUGH_MEMORY (8).
+        return matches!(code, 4 | 5 | 8 | 32 | 33);
+    }
+    false
+}
+
+fn classify_io_err(path: &Path, err: std::io::Error) -> PackageVerifyError {
+    let msg = format!("{}: {err}", path.display());
+    if is_transient_io_error(&err) {
+        PackageVerifyError::Transient(msg)
+    } else {
+        PackageVerifyError::Integrity(msg)
+    }
+}
+
+fn check_real_dir_typed(path: &Path) -> Result<(), PackageVerifyError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| classify_io_err(path, e))?;
+    if meta.is_dir() && !is_reparse_point(&meta) {
+        Ok(())
+    } else {
+        Err(PackageVerifyError::Integrity(format!(
+            "{} is not a real directory",
+            path.display()
+        )))
+    }
+}
+
+fn check_real_file_typed(path: &Path) -> Result<(), PackageVerifyError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| classify_io_err(path, e))?;
+    if meta.is_file() && !is_reparse_point(&meta) {
+        Ok(())
+    } else {
+        Err(PackageVerifyError::Integrity(format!(
+            "{} is not a real file",
+            path.display()
+        )))
+    }
+}
+
+/// Strip Windows' extended-length verbatim prefix strictly from short
+/// drive-letter paths (`\\?\C:\...`) so scripts, logs, and path comparisons
+/// see normal Windows paths while preserving `\\?\UNC\...`,
+/// `\\?\Volume{...}\...`, device paths, and long paths near/over `MAX_PATH`.
+pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    const MAX_SHORT_DRIVE_PATH: usize = 240;
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes.len() < MAX_SHORT_DRIVE_PATH
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Whether `path` is a real directory (never a symlink or Windows junction).
+pub fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !is_reparse_point(&m))
+}
+
+/// Whether `path` is a real file (never a symlink or Windows reparse point).
+pub fn is_real_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !is_reparse_point(&m))
+}
+
+fn safe_relative_package_path(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains('\\')
+        || rel.contains('\0')
+        || Path::new(rel).is_absolute()
+    {
+        return false;
+    }
+    rel.split('/').all(|part| {
+        !part.is_empty() && part != "." && part != ".." && !part.contains(':')
+    })
+}
+
+fn safe_package_component(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains(':')
+        && !name.contains('\0')
+}
+
+/// Built-in plugin relative paths must also exclude any dot-named file or
+/// directory component, matching `crates/engine/src/plugins/{files,snapshot}.rs`.
+fn safe_relative_builtin_path(rel: &str) -> bool {
+    safe_relative_package_path(rel) && rel.split('/').all(|part| !part.starts_with('.'))
+}
+
+/// Verify `base/rel` exists as a real file and every intermediate directory
+/// between `base` and the file is a real directory (never a symlink/junction),
+/// memoizing verified directories in `verified_dirs`.
+fn real_file_within_typed(
+    base: &Path,
+    rel: &str,
+    verified_dirs: &mut std::collections::HashSet<PathBuf>,
+) -> Result<(), PackageVerifyError> {
+    if !safe_relative_package_path(rel) {
+        return Err(PackageVerifyError::Integrity(format!(
+            "unsafe package relative path: {rel:?}"
+        )));
+    }
+    let mut cur = base.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        cur.push(part);
+        if parts.peek().is_some() {
+            if !verified_dirs.contains(&cur) {
+                check_real_dir_typed(&cur)?;
+                verified_dirs.insert(cur.clone());
+            }
+        } else {
+            return check_real_file_typed(&cur);
+        }
+    }
+    Err(PackageVerifyError::Integrity(format!(
+        "empty package relative path: {rel:?}"
+    )))
+}
+
+fn is_hex_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn sha256_real_file_hex_checked(path: &Path) -> Result<String, PackageVerifyError> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+    check_real_file_typed(path)?;
+    let mut file = std::fs::File::open(path).map_err(|e| classify_io_err(path, e))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| classify_io_err(path, e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+fn sha256_real_file_hex(path: &Path) -> Option<String> {
+    sha256_real_file_hex_checked(path).ok()
+}
+
+/// Read and validate [`PACKAGE_MANIFEST_FILE`] from `resource_root` if present,
+/// distinguishing transient I/O errors from confirmed integrity/format failures.
+pub fn read_package_manifest_checked(
+    resource_root: &Path,
+) -> Result<Option<PackageManifest>, PackageVerifyError> {
+    let path = resource_root.join(PACKAGE_MANIFEST_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(classify_io_err(&path, e)),
+        Ok(meta) if !meta.is_file() || is_reparse_point(&meta) => {
+            return Err(PackageVerifyError::Integrity(format!(
+                "{} is not a real file",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
+    }
+    let bytes = std::fs::read(&path).map_err(|e| classify_io_err(&path, e))?;
+    let manifest: PackageManifest = serde_json::from_slice(&bytes)
+        .map_err(|e| PackageVerifyError::Integrity(format!("invalid package manifest: {e}")))?;
+    parse_version(manifest.engine_version.trim()).ok_or_else(|| {
+        PackageVerifyError::Integrity("package manifest has invalid engine_version".into())
+    })?;
+    if let Some(ref engine_sha) = manifest.engine_sha256
+        && !is_hex_sha256(engine_sha)
+    {
+        return Err(PackageVerifyError::Integrity(
+            "package manifest has invalid engine_sha256".into(),
+        ));
+    }
+    if manifest.ui.is_empty() || !manifest.ui.iter().all(|rel| safe_relative_package_path(rel)) {
+        return Err(PackageVerifyError::Integrity(
+            "package manifest has invalid ui list".into(),
+        ));
+    }
+    if let Some(ref ui_digests) = manifest.ui_sha256 {
+        let mut unique_ui = std::collections::HashSet::with_capacity(manifest.ui.len());
+        if !manifest.ui.iter().all(|rel| unique_ui.insert(rel.as_str()))
+            || ui_digests.len() != unique_ui.len()
+            || !manifest
+                .ui
+                .iter()
+                .all(|rel| ui_digests.get(rel).is_some_and(|hex| is_hex_sha256(hex)))
+        {
+            return Err(PackageVerifyError::Integrity(
+                "package manifest has invalid or incomplete ui_sha256".into(),
+            ));
+        }
+    }
+    if manifest.builtins.is_empty()
+        || !manifest.builtins.iter().all(|(id, files)| {
+            safe_package_component(id)
+                && !files.is_empty()
+                && files.iter().all(|rel| safe_relative_builtin_path(rel))
+        })
+    {
+        return Err(PackageVerifyError::Integrity(
+            "package manifest has invalid builtins list".into(),
+        ));
+    }
+    // Every `package-manifest.json` must provide exact SHA-256 digests covering
+    // every listed built-in plugin file (never accepting an empty map).
+    if manifest.builtins_sha256.len() != manifest.builtins.len() {
+        return Err(PackageVerifyError::Integrity(
+            "package manifest builtins_sha256 plugins do not match builtins".into(),
+        ));
+    }
+    for (id, files) in &manifest.builtins {
+        let Some(digests) = manifest.builtins_sha256.get(id) else {
+            return Err(PackageVerifyError::Integrity(format!(
+                "package manifest missing builtins_sha256 for {id}"
+            )));
+        };
+        if digests.len() != files.len()
+            || !files
+                .iter()
+                .all(|rel| digests.get(rel).is_some_and(|hex| is_hex_sha256(hex)))
+        {
+            return Err(PackageVerifyError::Integrity(format!(
+                "package manifest has invalid or incomplete builtins_sha256 for {id}"
+            )));
+        }
+    }
+    Ok(Some(manifest))
+}
+
+/// Read [`PACKAGE_MANIFEST_FILE`] from `resource_root` if present.
+///
+/// Returns `Ok(None)` when absent, and `Err(())` when present as a non-regular
+/// file/reparse point, unreadable, or malformed JSON/version/digests.
+pub fn read_package_manifest(resource_root: &Path) -> Result<Option<PackageManifest>, ()> {
+    read_package_manifest_checked(resource_root).map_err(|_| ())
+}
+
+/// Best-effort extraction of valid built-in plugin folder IDs from
+/// [`PACKAGE_MANIFEST_FILE`], used strictly to reserve built-in IDs during an
+/// integrity failure when strict manifest parsing fails (e.g. incomplete
+/// `builtins_sha256` or invalid `engine_version`/`ui`). Never used to load or
+/// authorize built-in plugins.
+pub fn read_package_manifest_builtin_ids_best_effort(resource_root: &Path) -> Vec<String> {
+    const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+    let path = resource_root.join(PACKAGE_MANIFEST_FILE);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || is_reparse_point(&meta) || meta.len() > MAX_MANIFEST_BYTES {
+        return Vec::new();
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Vec::new();
+    };
+    let mut ids = std::collections::BTreeSet::new();
+    for field in ["builtins", "builtins_sha256"] {
+        if let Some(map) = value.get(field).and_then(|v| v.as_object()) {
+            for key in map.keys() {
+                if safe_package_component(key) {
+                    ids.insert(key.clone());
+                }
+            }
+        }
+    }
+    ids.into_iter().collect()
+}
+
+fn bundled_ui_complete_typed(ui: &Path) -> Result<(), PackageVerifyError> {
+    check_real_dir_typed(ui)?;
+    for file in REQUIRED_UI_FILES {
+        let path = ui.join(file);
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| classify_io_err(&path, e))?;
+        if !meta.is_file() || is_reparse_point(&meta) || meta.len() == 0 {
+            return Err(PackageVerifyError::Integrity(format!(
+                "{} is empty or not a real file",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `ui` is a real directory containing every required packaged entry
+/// script (`app.luau`, `intro.luau`, `consent.luau`, `template_consent.luau`).
+pub fn bundled_ui_complete(ui: &Path) -> bool {
+    bundled_ui_complete_typed(ui).is_ok()
+}
+
+/// Recursively collect every real regular file under `dir` (forward-slash
+/// relative paths) without following any symlink or Windows reparse point.
+fn collect_real_files(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    out: &mut std::collections::BTreeSet<String>,
+) -> Result<(), PackageVerifyError> {
+    const MAX_PACKAGE_FILES: usize = 20_000;
+    const MAX_PACKAGE_DEPTH: usize = 32;
+    if depth > MAX_PACKAGE_DEPTH {
+        return Err(PackageVerifyError::Integrity(
+            "package directory depth exceeds limit".into(),
+        ));
+    }
+    let entries = std::fs::read_dir(dir).map_err(|e| classify_io_err(dir, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| classify_io_err(dir, e))?;
+        let Ok(name) = entry.file_name().into_string() else {
+            return Err(PackageVerifyError::Integrity(
+                "package contains non-UTF-8 file name".into(),
+            ));
+        };
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+            return Err(PackageVerifyError::Integrity(
+                "package contains invalid file name".into(),
+            ));
+        }
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| classify_io_err(&path, e))?;
+        if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+            return Err(PackageVerifyError::Integrity(format!(
+                "package contains symlink or reparse point: {}",
+                path.display()
+            )));
+        }
+        if meta.is_dir() {
+            collect_real_files(&path, &rel, depth + 1, out)?;
+        } else if meta.is_file() {
+            if !out.insert(rel) || out.len() > MAX_PACKAGE_FILES {
+                return Err(PackageVerifyError::Integrity(
+                    "package exceeds file inventory limit".into(),
+                ));
+            }
+        } else {
+            return Err(PackageVerifyError::Integrity(format!(
+                "package contains non-regular file: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verify `root` is a real directory whose recursive real-file set matches
+/// `expected` **bidirectionally** (every listed file exists, no unlisted file
+/// or symlink/reparse point exists, and every digest matches when provided).
+fn exact_file_inventory(
+    root: &Path,
+    expected: &[String],
+    expected_digests: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<(), PackageVerifyError> {
+    check_real_dir_typed(root)?;
+    if expected.is_empty() {
+        return Err(PackageVerifyError::Integrity(
+            "expected package inventory is empty".into(),
+        ));
+    }
+    let mut want = std::collections::BTreeSet::new();
+    for rel in expected {
+        if !safe_relative_package_path(rel) || !want.insert(rel.as_str()) {
+            return Err(PackageVerifyError::Integrity(format!(
+                "invalid or duplicate manifest entry: {rel:?}"
+            )));
+        }
+    }
+    let mut actual = std::collections::BTreeSet::new();
+    collect_real_files(root, "", 0, &mut actual)?;
+    if actual.len() != want.len() || !actual.iter().all(|rel| want.contains(rel.as_str())) {
+        return Err(PackageVerifyError::Integrity(format!(
+            "directory inventory mismatch under {}",
+            root.display()
+        )));
+    }
+    if let Some(digests) = expected_digests {
+        for rel in &actual {
+            let Some(expected_hex) = digests.get(rel) else {
+                return Err(PackageVerifyError::Integrity(format!(
+                    "missing expected digest for {rel}"
+                )));
+            };
+            let mut file_path = root.to_path_buf();
+            for part in rel.split('/') {
+                file_path.push(part);
+            }
+            let actual_hex = sha256_real_file_hex_checked(&file_path)?;
+            if actual_hex != *expected_hex {
+                return Err(PackageVerifyError::Integrity(format!(
+                    "SHA-256 digest mismatch for {}",
+                    file_path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify that `dir` is a real directory whose recursive regular files are ALL
+/// readable real files (no symlinks/reparse points or transient read errors),
+/// returning their `{ rel_path -> hex_sha256 }` map.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn verify_dir_files_readable_checked(
+    dir: &Path,
+) -> Result<std::collections::BTreeMap<String, String>, PackageVerifyError> {
+    check_real_dir_typed(dir)?;
+    let mut files = std::collections::BTreeSet::new();
+    collect_real_files(dir, "", 0, &mut files)?;
+    let mut digests = std::collections::BTreeMap::new();
+    for rel in files {
+        let mut path = dir.to_path_buf();
+        for part in rel.split('/') {
+            path.push(part);
+        }
+        let sha = sha256_real_file_hex_checked(&path)?;
+        digests.insert(rel, sha);
+    }
+    Ok(digests)
+}
+
+/// Whether `existing_dir` is a real directory whose recursive real-file set
+/// and SHA-256 contents exactly match the already-verified `incoming_digests`.
+///
+/// - Any [`PackageVerifyError::Transient`] error inspecting or reading
+///   `existing_dir` returns `Err(Transient(...))` so callers never mistake a
+///   temporary sharing lock or permission error for corruption.
+/// - [`PackageVerifyError::Integrity`] on `existing_dir`, or any inventory or
+///   digest difference, returns `Ok(false)`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn dir_matches_digests_checked(
+    existing_dir: &Path,
+    incoming_digests: &std::collections::BTreeMap<String, String>,
+) -> Result<bool, PackageVerifyError> {
+    match check_real_dir_typed(existing_dir) {
+        Ok(()) => {}
+        Err(err @ PackageVerifyError::Transient(_)) => return Err(err),
+        Err(PackageVerifyError::Integrity(_)) => return Ok(false),
+    }
+    let mut existing_files = std::collections::BTreeSet::new();
+    match collect_real_files(existing_dir, "", 0, &mut existing_files) {
+        Ok(()) => {}
+        Err(err @ PackageVerifyError::Transient(_)) => return Err(err),
+        Err(PackageVerifyError::Integrity(_)) => return Ok(false),
+    }
+    if existing_files.len() != incoming_digests.len()
+        || !existing_files.iter().all(|rel| incoming_digests.contains_key(rel))
+    {
+        return Ok(false);
+    }
+
+    for (rel, incoming_sha) in incoming_digests {
+        let mut existing_path = existing_dir.to_path_buf();
+        for part in rel.split('/') {
+            existing_path.push(part);
+        }
+        let existing_sha = match sha256_real_file_hex_checked(&existing_path) {
+            Ok(hex) => hex,
+            Err(err @ PackageVerifyError::Transient(_)) => return Err(err),
+            Err(PackageVerifyError::Integrity(_)) => return Ok(false),
+        };
+        if existing_sha != *incoming_sha {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether two real directories contain the exact same recursive set of real
+/// regular files with identical SHA-256 contents.
+///
+/// Always verifies readability and SHA-256 digests of EVERY file in
+/// `incoming_dir` FIRST (before checking for inventory/digest differences on
+/// `existing_dir`) so an early difference on `existing_dir` can never hide a
+/// later unreadable or symlinked file in `incoming_dir`.
+#[cfg(test)]
+pub(crate) fn dir_files_match_checked(
+    existing_dir: &Path,
+    incoming_dir: &Path,
+) -> Result<bool, PackageVerifyError> {
+    let incoming_digests = verify_dir_files_readable_checked(incoming_dir)?;
+    dir_matches_digests_checked(existing_dir, &incoming_digests)
+}
+
+fn bundled_plugins_complete_exact(
+    dir: &Path,
+    expected: &std::collections::BTreeMap<String, Vec<String>>,
+    expected_digests: Option<&std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>>,
+    exact_files: bool,
+) -> Result<(), PackageVerifyError> {
+    check_real_dir_typed(dir)?;
+    if expected.is_empty() {
+        return Err(PackageVerifyError::Integrity(
+            "expected built-in plugin list is empty".into(),
+        ));
+    }
+    let entries = std::fs::read_dir(dir).map_err(|e| classify_io_err(dir, e))?;
+    let mut present = std::collections::HashSet::new();
+    let mut verified_dirs = std::collections::HashSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| classify_io_err(dir, e))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            if exact_files {
+                return Err(PackageVerifyError::Integrity(format!(
+                    "unexpected hidden entry in plugins-builtin: {name}"
+                )));
+            }
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| classify_io_err(&path, e))?;
+        if is_reparse_point(&meta) || meta.file_type().is_symlink() {
+            return Err(PackageVerifyError::Integrity(format!(
+                "symlink or reparse point in plugins-builtin: {}",
+                path.display()
+            )));
+        }
+        if !meta.is_dir() {
+            if exact_files {
+                return Err(PackageVerifyError::Integrity(format!(
+                    "unexpected non-directory in plugins-builtin: {}",
+                    path.display()
+                )));
+            }
+            continue;
+        }
+        // Reject any unlisted plugin folder immediately so extra or stale
+        // folders in a package can never pass completeness or gain Author::Zeron.
+        let Some(expected_files) = expected.get(&name) else {
+            return Err(PackageVerifyError::Integrity(format!(
+                "unlisted built-in plugin folder: {name}"
+            )));
+        };
+        let manifest_path = path.join("zeron-plugin.json");
+        check_real_file_typed(&manifest_path)?;
+        let manifest_bytes =
+            std::fs::read(&manifest_path).map_err(|e| classify_io_err(&manifest_path, e))?;
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).map_err(|e| {
+            PackageVerifyError::Integrity(format!(
+                "invalid built-in manifest {}: {e}",
+                manifest_path.display()
+            ))
+        })?;
+        let entry_name = manifest
+            .get("entry")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("init.luau");
+        real_file_within_typed(&path, entry_name, &mut verified_dirs)?;
+        let plugin_digests = expected_digests.and_then(|m| m.get(&name));
+        if exact_files {
+            exact_file_inventory(&path, expected_files, plugin_digests)?;
+        }
+        present.insert(name);
+    }
+    if present.len() == expected.len() && expected.keys().all(|id| present.contains(id)) {
+        Ok(())
+    } else {
+        Err(PackageVerifyError::Integrity(
+            "built-in plugin folder set does not match expected inventory".into(),
+        ))
+    }
+}
+
+/// Whether `dir` (`plugins-builtin`) is a real directory containing the exact
+/// default shipped built-in plugins (`REQUIRED_BUILTIN_PLUGINS`) and no
+/// unlisted, half-extracted, or symlinked plugin folder.
+pub fn bundled_plugins_complete(dir: &Path) -> bool {
+    let expected: std::collections::BTreeMap<String, Vec<String>> = REQUIRED_BUILTIN_PLUGINS
+        .iter()
+        .map(|id| ((*id).to_owned(), Vec::new()))
+        .collect();
+    bundled_plugins_complete_exact(dir, &expected, None, false).is_ok()
+}
+
+/// Verify a packaged desktop resource root (`Contents/Resources`,
+/// `beta/<version>`, or Linux package root) under `policy`, returning the
+/// parsed [`PackageManifest`] when present or a typed [`PackageVerifyError`]
+/// distinguishing confirmed integrity failures from transient OS read errors.
+pub fn verify_packaged_resources(
+    resource_root: &Path,
+    policy: ManifestPolicy,
+) -> Result<Option<PackageManifest>, PackageVerifyError> {
+    check_real_dir_typed(resource_root)?;
+    let manifest = read_package_manifest_checked(resource_root)?;
+    let ui = resource_root.join("ui");
+    bundled_ui_complete_typed(&ui)?;
+    let plugins = resource_root.join("plugins-builtin");
+    match (manifest, policy) {
+        (Some(m), _) => {
+            exact_file_inventory(&ui, &m.ui, m.ui_sha256.as_ref())?;
+            bundled_plugins_complete_exact(&plugins, &m.builtins, Some(&m.builtins_sha256), true)?;
+            Ok(Some(m))
+        }
+        (None, ManifestPolicy::Required) => Err(PackageVerifyError::Integrity(format!(
+            "missing required {PACKAGE_MANIFEST_FILE} in {}",
+            resource_root.display()
+        ))),
+        (None, ManifestPolicy::AllowLegacy) => {
+            let expected: std::collections::BTreeMap<String, Vec<String>> = REQUIRED_BUILTIN_PLUGINS
+                .iter()
+                .map(|id| ((*id).to_owned(), Vec::new()))
+                .collect();
+            bundled_plugins_complete_exact(&plugins, &expected, None, false)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Whether a packaged desktop resource root (`Contents/Resources`,
+/// `beta/<version>`, or Linux package root) holds a complete `ui/` folder,
+/// [`PACKAGE_MANIFEST_FILE`], and exact digest-verified `plugins-builtin/`
+/// inventory.
+pub fn packaged_resources_complete(resource_root: &Path) -> bool {
+    verify_packaged_resources(resource_root, ManifestPolicy::Required).is_ok()
+}
+
+/// Verify a packaged Windows `beta\<version>\` folder under `policy`.
+///
+/// Requires `files`, its immediate parent (`beta`), and `beta`'s parent
+/// installation/package root (when not a filesystem root) to be real
+/// directories so a junction or symlink at `<install>\beta` cannot redirect
+/// startup or repair checks to an external tree.
+pub fn verify_windows_version_files(
+    files: &Path,
+    policy: ManifestPolicy,
+) -> Result<Option<PackageManifest>, PackageVerifyError> {
+    if let Some(beta_dir) = files.parent()
+        && !beta_dir.as_os_str().is_empty()
+    {
+        check_real_dir_typed(beta_dir)?;
+        if let Some(root_dir) = beta_dir.parent()
+            && !root_dir.as_os_str().is_empty()
+            && root_dir.parent().is_some()
+        {
+            check_real_dir_typed(root_dir)?;
+        }
+    }
+    let engine_dir = files.join("engine");
+    let engine_exe = engine_dir.join("zeron.exe");
+    check_real_dir_typed(files)?;
+    check_real_dir_typed(&engine_dir)?;
+    check_real_file_typed(&engine_exe)?;
+    let engine_meta =
+        std::fs::symlink_metadata(&engine_exe).map_err(|e| classify_io_err(&engine_exe, e))?;
+    if !engine_meta.is_file() || is_reparse_point(&engine_meta) || engine_meta.len() == 0 {
+        return Err(PackageVerifyError::Integrity(format!(
+            "{} is empty or not a real file",
+            engine_exe.display()
+        )));
+    }
+    let manifest = verify_packaged_resources(files, policy)?;
+    if let Some(expected_sha) = manifest
+        .as_ref()
+        .and_then(|m| m.engine_sha256.as_deref())
+    {
+        let actual_sha = sha256_real_file_hex_checked(&engine_exe)?;
+        if actual_sha != expected_sha {
+            return Err(PackageVerifyError::Integrity(format!(
+                "{} checksum mismatch",
+                engine_exe.display()
+            )));
+        }
+    }
+    Ok(manifest)
+}
+
+/// Whether a packaged Windows `beta\<version>\` folder has every required
+/// component for a current manifest-bearing release: a real `engine` directory
+/// with non-empty `zeron.exe`, `package-manifest.json`, complete UI files, and
+/// the exact digest-verified built-in plugin inventory (plus `engine_sha256`
+/// when present in the manifest).
+pub fn windows_version_files_complete(files: &Path) -> bool {
+    verify_windows_version_files(files, ManifestPolicy::Required).is_ok()
+}
+
+/// Whether `release_version` is a strictly older pre-manifest Windows release
+/// (`< running_version` AND `<= 0.3.24`) that predates [`PACKAGE_MANIFEST_FILE`]
+/// while still requiring its `beta\<version>\` resource folder (e.g. `0.3.24`).
+pub fn is_supported_pre_manifest_windows_release(
+    release_version: &str,
+    running_version: &str,
+) -> bool {
+    let Some(candidate) = parse_version(release_version) else {
+        return false;
+    };
+    let Some(running) = parse_version(running_version) else {
+        return false;
+    };
+    let Some(cutoff) = parse_version("0.3.24") else {
+        return false;
+    };
+    candidate < running && candidate <= cutoff
+}
+
+/// Whether `release_version` is a strictly older pre-zgx Windows stable
+/// release (`< 0.3.0`, non-prerelease, AND `< running_version`) that shipped
+/// only a single executable with no `beta\<version>\` directory at all.
+/// Every stable `0.3.0+` release (such as `0.3.22`) and every zgx beta ships
+/// `beta\<version>\` and is never allowed to omit it.
+pub fn is_supported_pre_zgx_windows_release(
+    release_version: &str,
+    running_version: &str,
+) -> bool {
+    let Some(candidate) = parse_version(release_version) else {
+        return false;
+    };
+    let Some(running) = parse_version(running_version) else {
+        return false;
+    };
+    let Some(zgx_start) = parse_version("0.3.0") else {
+        return false;
+    };
+    candidate.pre.is_empty() && candidate < zgx_start && candidate < running
+}
+
+/// Whether an installed/downloaded Windows `beta\<version>\` folder for
+/// `release_version` is complete relative to `running_version`. Only strictly
+/// older pre-manifest releases (`< running_version` and `<= 0.3.24`) may use
+/// [`ManifestPolicy::AllowLegacy`]; the current release and newer releases
+/// always require [`PACKAGE_MANIFEST_FILE`].
+pub fn windows_version_files_complete_for_release_from(
+    files: &Path,
+    release_version: &str,
+    running_version: &str,
+    allow_legacy_if_older: bool,
+) -> bool {
+    let is_older_pre_manifest = allow_legacy_if_older
+        && is_supported_pre_manifest_windows_release(release_version, running_version);
+    let policy = if is_older_pre_manifest {
+        ManifestPolicy::AllowLegacy
+    } else {
+        ManifestPolicy::Required
+    };
+    verify_windows_version_files(files, policy).is_ok()
+}
+
+/// Whether an installed/downloaded Windows `beta\<version>\` folder for an
+/// arbitrary release `version` is complete relative to this running app's
+/// version ([`app_version`]).
+pub fn windows_version_files_complete_for_release(
+    files: &Path,
+    release_version: &str,
+    allow_legacy_if_older: bool,
+) -> bool {
+    windows_version_files_complete_for_release_from(
+        files,
+        release_version,
+        app_version(),
+        allow_legacy_if_older,
+    )
+}
+
+/// Whether an unpacked Windows release ZIP at `unpacked` contains everything
+/// required for `release_version` relative to `running_version`.
+///
+/// Every zgx release (`0.3.0+` and every beta) requires a complete
+/// `beta\<release_version>\` folder (with `package-manifest.json` required for
+/// current/newer releases and `AllowLegacy` allowed only for pre-manifest
+/// `<= 0.3.24` releases strictly older than `running_version`). Only a strictly
+/// older pre-zgx stable release (`< 0.3.0`, going back to the old non-zgx
+/// single-executable app) may omit the `beta\` folder altogether.
+pub fn windows_unpacked_package_complete(
+    unpacked: &Path,
+    release_version: &str,
+    running_version: &str,
+) -> bool {
+    let beta_dir = unpacked.join("beta");
+    let version_dir = beta_dir.join(release_version);
+    if is_real_dir(&beta_dir)
+        && windows_version_files_complete_for_release_from(
+            &version_dir,
+            release_version,
+            running_version,
+            true,
+        )
+    {
+        return true;
+    }
+    is_supported_pre_zgx_windows_release(release_version, running_version)
+        && std::fs::symlink_metadata(&beta_dir).is_err()
+}
+
+/// Sidecar file inside a Windows `.zeron-update-*` staging directory recording
+/// how `windows::stage` / `windows::stage_package` staged the payload so
+/// `apply` can distinguish an intentional single-executable update from a
+/// damaged packaged update.
+pub const WINDOWS_STAGE_KIND_FILE: &str = "stage-kind";
+
+/// How a Windows update directory was staged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsStageKind {
+    /// Packaged ZIP containing `package\beta\<version>\` resources.
+    Packaged,
+    /// Packaged ZIP for a strictly older pre-zgx legacy release without `beta\`.
+    LegacyPackaged,
+    /// Single-executable update staged for a non-zgx (`apps/zeron`) install.
+    SingleExe,
+}
+
+impl WindowsStageKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Packaged => "packaged",
+            Self::LegacyPackaged => "legacy-packaged",
+            Self::SingleExe => "single-exe",
+        }
+    }
+}
+
+pub fn valid_windows_version(version: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let (core, beta) = match version.split_once("-beta.") {
+        Some((core, beta)) => (core, Some(beta)),
+        None => (version, None),
+    };
+    core.split('.').all(digits) && beta.is_none_or(digits)
+}
+
+/// Validate a staged Windows update's `version` and `stage-kind` sidecars
+/// BEFORE moving any files or swapping `zeron.exe`.
+///
+/// - Requires a readable, syntactically valid `version` sidecar bound to
+///   `probed_exe_version` (when supplied from running `staged --version`) so an
+///   unreadable or mismatched sidecar can never skip verification or cause
+///   cleanup to delete the newly installed version folder.
+/// - For `Packaged` updates, verifies the exact incoming
+///   `package\beta\<version>\` directory is complete before moving any files.
+/// - Preserves the staging decision (`SingleExe` vs `Packaged` vs
+///   `LegacyPackaged`), allowing `LegacyPackaged` (omitting `beta\`) ONLY for
+///   strictly older pre-zgx stable releases (`< 0.3.0`).
+pub fn validate_windows_apply_stage(
+    staged: &Path,
+    is_zgx_install: bool,
+    running_version: &str,
+    probed_exe_version: Option<&str>,
+) -> anyhow::Result<(String, WindowsStageKind)> {
+    let version_raw = std::fs::read_to_string(staged.with_file_name("version"))
+        .context("reading the staged update's version")?;
+    let version = version_raw.trim();
+    anyhow::ensure!(
+        valid_windows_version(version),
+        "invalid staged Windows release version"
+    );
+    if let Some(exe_ver) = probed_exe_version {
+        anyhow::ensure!(
+            exe_ver.trim() == version,
+            "staged executable version ({exe_ver}) does not match staged version sidecar ({version})"
+        );
+    }
+    let package_dir = staged.with_file_name("package");
+    let package_beta = package_dir.join("beta");
+    let has_package_beta = is_real_dir(&package_dir) && is_real_dir(&package_beta);
+    let incoming_version_dir = package_beta.join(version);
+    let allow_pre_zgx = is_supported_pre_zgx_windows_release(version, running_version);
+    let kind_path = staged.with_file_name(WINDOWS_STAGE_KIND_FILE);
+    let explicit_kind = match std::fs::read_to_string(&kind_path) {
+        Ok(text) => Some(text.trim().to_owned()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(err).context("reading the staged update's kind");
+        }
+    };
+    let kind = match explicit_kind.as_deref() {
+        Some("single-exe") => {
+            anyhow::ensure!(
+                !is_zgx_install && std::fs::symlink_metadata(&package_dir).is_err(),
+                "a single-executable update cannot replace a packaged Zeron installation"
+            );
+            WindowsStageKind::SingleExe
+        }
+        Some("packaged") => {
+            anyhow::ensure!(
+                has_package_beta
+                    && windows_version_files_complete_for_release_from(
+                        &incoming_version_dir,
+                        version,
+                        running_version,
+                        true,
+                    ),
+                "staged packaged update is missing or incomplete at beta\\{version}"
+            );
+            WindowsStageKind::Packaged
+        }
+        Some("legacy-packaged") => {
+            anyhow::ensure!(
+                allow_pre_zgx && std::fs::symlink_metadata(&package_beta).is_err(),
+                "staged legacy package is not valid for Zeron {version}"
+            );
+            WindowsStageKind::LegacyPackaged
+        }
+        Some(other) => bail!("unrecognized staged Windows update kind: {other:?}"),
+        None => {
+            if has_package_beta {
+                anyhow::ensure!(
+                    windows_version_files_complete_for_release_from(
+                        &incoming_version_dir,
+                        version,
+                        running_version,
+                        true,
+                    ),
+                    "staged packaged update is missing or incomplete at beta\\{version}"
+                );
+                WindowsStageKind::Packaged
+            } else if !is_zgx_install && std::fs::symlink_metadata(&package_dir).is_err() {
+                WindowsStageKind::SingleExe
+            } else if allow_pre_zgx && std::fs::symlink_metadata(&package_beta).is_err() {
+                WindowsStageKind::LegacyPackaged
+            } else {
+                bail!("staged update is missing its beta\\{version} folder");
+            }
+        }
+    };
+    Ok((version.to_owned(), kind))
+}
+
+/// Resolve the single Windows installation root for an executable at `exe`
+/// (and its optional canonicalized path `canonical_exe`).
+///
+/// Always selects `canonical_exe.unwrap_or(exe)` once (never falling back to a
+/// raw alias path after canonical trial validation fails) so running Zeron via
+/// a symlink or alias resolves the real installation consistently for startup
+/// repair, UI scripts, and engine helper launch alike:
+/// 1. Verified staged update trial inside a managed install (`ZERON_INSTALLED_AT`).
+/// 2. Parent directory of the selected executable.
+pub fn resolve_windows_install_root(
+    exe: &Path,
+    canonical_exe: Option<&Path>,
+    installed_at_env: Option<&std::ffi::OsStr>,
+    expected_version: Option<&str>,
+) -> Option<PathBuf> {
+    let effective = canonical_exe.unwrap_or(exe);
+    if let Some(dir) =
+        validated_windows_trial_install_dir(effective, installed_at_env, expected_version)
+    {
+        return Some(dir);
+    }
+    effective.parent().map(Path::to_path_buf)
+}
+
+/// Validate `ZERON_INSTALLED_AT` for a Windows update trial binary at `exe`.
+///
+/// Only accepts `installed_at_env` when it is a non-empty absolute path to a
+/// managed installation (`zeron-update.json` present), `exe` is running from a
+/// `.zeron-update-*` staging directory directly inside that installation, and
+/// the staging directory's `version` sidecar holds a valid version (matching
+/// `expected_version` when supplied). Prevents an ambient or hostile
+/// `ZERON_INSTALLED_AT` from redirecting a normal or standalone executable to
+/// an unrelated directory.
+pub fn validated_windows_trial_install_dir(
+    exe: &Path,
+    installed_at_env: Option<&std::ffi::OsStr>,
+    expected_version: Option<&str>,
+) -> Option<PathBuf> {
+    let raw = installed_at_env.filter(|v| !v.is_empty())?;
+    let dir = PathBuf::from(raw);
+    if !dir.is_absolute() || !is_real_dir(&dir) || !is_real_file(&dir.join("zeron-update.json")) {
+        return None;
+    }
+    let stage_dir = exe.parent()?;
+    let stage_name = stage_dir.file_name()?.to_str()?;
+    if !stage_name.starts_with(".zeron-update-") || stage_name == ".zeron-update-" {
+        return None;
+    }
+    if !is_real_dir(stage_dir) {
+        return None;
+    }
+    let stage_parent = stage_dir.parent()?;
+    if std::fs::canonicalize(stage_parent).ok()? != std::fs::canonicalize(&dir).ok()? {
+        return None;
+    }
+    let version_file = stage_dir.join("version");
+    if !is_real_file(&version_file) {
+        return None;
+    }
+    let staged_version = std::fs::read_to_string(&version_file).ok()?;
+    let staged_version = staged_version.trim();
+    parse_version(staged_version)?;
+    if let Some(expected) = expected_version
+        && staged_version != expected
+    {
+        return None;
+    }
+    Some(dir)
+}
+
+/// Where this process was installed from, resolved once: an update moves
+/// the running image aside (Windows renames it to `zeron.exe.old`), and a
+/// long-running engine must still recognise the installation it belongs to.
 pub fn detect_install() -> InstallKind {
     static INSTALL: std::sync::OnceLock<InstallKind> = std::sync::OnceLock::new();
     INSTALL
         .get_or_init(|| {
-            if let Some(installed) = std::env::var_os(INSTALLED_AT_ENV).map(PathBuf::from) {
-                #[cfg(windows)]
-                return InstallKind::WindowsPortable { directory: installed };
-                #[cfg(not(windows))]
-                return InstallKind::MacApp { bundle: installed };
-            }
             let Ok(exe) = std::env::current_exe() else {
                 return InstallKind::Unmanaged;
             };
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            detect_install_from(&exe, home.as_deref())
+            // A new version on trial runs from beside the installation it's
+            // going to become. On Windows, select the canonical executable once
+            // and require a version-matched verified staged trial.
+            #[cfg(windows)]
+            {
+                let canonical = std::fs::canonicalize(&exe).ok().map(strip_verbatim_prefix);
+                let effective = canonical.as_deref().unwrap_or(&exe);
+                let env_val = std::env::var_os(INSTALLED_AT_ENV);
+                if let Some(installed) = validated_windows_trial_install_dir(
+                    effective,
+                    env_val.as_deref(),
+                    Some(app_version()),
+                ) {
+                    return InstallKind::WindowsPortable { directory: installed };
+                }
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                return detect_install_from(effective, home.as_deref());
+            }
+            #[cfg(not(windows))]
+            if let Some(installed) = std::env::var_os(INSTALLED_AT_ENV)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+            {
+                return InstallKind::MacApp { bundle: installed };
+            }
+            #[cfg(not(windows))]
+            {
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                detect_install_from(&exe, home.as_deref())
+            }
         })
         .clone()
 }
@@ -790,9 +1956,28 @@ pub fn installed_version(kind: &InstallKind) -> Option<String> {
     parse_version(&version).map(|_| version)
 }
 
+/// Checked variant of [`bundle_engine_version`] preserving transient I/O errors
+/// (e.g. temporary `EACCES`/`EMFILE`/`EIO`) instead of collapsing them into a
+/// missing or mismatched version.
+pub fn bundle_engine_version_checked(bundle: &Path) -> Result<Option<String>, PackageVerifyError> {
+    let plist_path = bundle.join("Contents/Info.plist");
+    check_real_file_typed(&plist_path)?;
+    let bytes = std::fs::read(&plist_path).map_err(|e| classify_io_err(&plist_path, e))?;
+    let plist = String::from_utf8(bytes).map_err(|e| {
+        PackageVerifyError::Integrity(format!("invalid UTF-8 in {}: {e}", plist_path.display()))
+    })?;
+    Ok(plist_string(&plist, "ZeronEngineVersion")
+        .or_else(|| plist_string(&plist, "CFBundleShortVersionString")))
+}
+
+/// The engine a macOS app bundle carries: its Info.plist's `ZeronEngineVersion`
+/// (packaging writes it; a beta app's engine is stable's, older than the app),
+/// else `CFBundleShortVersionString` (bundles from before the key, whose
+/// engine was always the app's own version). An engine compares this with
+/// its own to restart into a newer one; comparing the app's version would
+/// restart a beta's engine forever.
 pub fn bundle_engine_version(bundle: &Path) -> Option<String> {
-    let plist = std::fs::read_to_string(bundle.join("Contents/Info.plist")).ok()?;
-    plist_string(&plist, "ZeronEngineVersion").or_else(|| plist_string(&plist, "CFBundleShortVersionString"))
+    bundle_engine_version_checked(bundle).ok().flatten()
 }
 
 pub fn bundle_app_version(bundle: &Path) -> Option<String> {
@@ -968,6 +2153,22 @@ pub fn apply_headless(app_root: &Path, version: &str) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         let target = app_root.join(managed_dir(version));
+        if !app_root.exists() {
+            bail!("{} is not a staged install", target.display());
+        }
+        let _install_lock = try_lock_install_root_checked(app_root)
+            .with_context(|| {
+                format!(
+                    "locking {}",
+                    install_lock_path(app_root).display()
+                )
+            })?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "another Zeron installation is in progress ({}); retry shortly",
+                    install_lock_path(app_root).display()
+                )
+            })?;
         if !target.join("zeron").exists() {
             bail!("{} is not a staged install", target.display());
         }
@@ -1033,27 +2234,97 @@ fn strip_unused_from_versions(app_root: &Path) {
     }
 }
 
+#[cfg(unix)]
+fn install_lock_path(app_root: &Path) -> PathBuf {
+    app_root.parent().unwrap_or(app_root).join(".install.lock")
+}
+
+#[cfg(unix)]
+fn try_lock_install_root_checked(app_root: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::io::AsRawFd as _;
+    let lock_path = install_lock_path(app_root);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(file));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(unix)]
+fn try_lock_install_root(app_root: &Path) -> Option<std::fs::File> {
+    try_lock_install_root_checked(app_root).ok().flatten()
+}
+
+fn parse_managed_dir_version(name: &str) -> Option<Version> {
+    let normalized = match name.strip_prefix("beta-") {
+        Some(version) if Channel::of_version(version) == Channel::Beta => version,
+        _ => name,
+    };
+    parse_version(normalized)
+}
+
 pub fn prune_installed_versions(
     app_root: &Path,
     older_kept: usize,
     abandoned: Option<&str>,
 ) -> Vec<String> {
-    let Some(current) = std::fs::read_link(app_root.join("current"))
-        .ok()
-        .and_then(|target| Some(target.file_name()?.to_str()?.to_owned()))
-        .filter(|name| app_root.join(name).join("zeron").is_file())
+    if !app_root.exists() {
+        return Vec::new();
+    }
+    #[cfg(unix)]
+    let Some(_install_lock) = try_lock_install_root(app_root) else {
+        return Vec::new();
+    };
+    let Some(current_target) = std::fs::read_link(app_root.join("current")).ok() else {
+        return Vec::new();
+    };
+    let current_dir = if current_target.is_absolute() {
+        current_target.clone()
+    } else {
+        app_root.join(&current_target)
+    };
+    if !current_dir.join("zeron").is_file() {
+        return Vec::new();
+    }
+    let Some(current) = current_target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
     else {
         return Vec::new();
     };
-    let Some(current_version) = parse_version(&current) else {
+    let Some(current_version) = parse_managed_dir_version(&current) else {
         return Vec::new();
     };
-    let running = std::env::current_exe()
+    let current_canonical =
+        std::fs::canonicalize(&current_dir).unwrap_or_else(|_| current_dir.clone());
+    let running_dir = std::env::current_exe()
         .ok()
         .map(|exe| std::fs::canonicalize(&exe).unwrap_or(exe))
-        .and_then(|exe| Some(exe.parent()?.file_name()?.to_str()?.to_owned()));
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
     let Ok(entries) = std::fs::read_dir(app_root) else {
         return Vec::new();
+    };
+    let is_protected = |dir: &Path| {
+        let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        canonical == current_canonical || running_dir.as_deref() == Some(canonical.as_path())
+    };
+    let is_abandoned = |dir_name: &str| {
+        abandoned.is_some_and(|a| a == dir_name || managed_dir(a) == dir_name)
     };
     let mut older = Vec::new();
     let mut doomed = Vec::new();
@@ -1070,29 +2341,66 @@ pub fn prune_installed_versions(
             }
             continue;
         }
-        if name == current || running.as_deref() == Some(name.as_str()) {
+        if name == ".releases" {
+            if let Ok(generations) = std::fs::read_dir(entry.path()) {
+                for gen_entry in generations.flatten() {
+                    if !gen_entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                        continue;
+                    }
+                    let gen_path = gen_entry.path();
+                    let Some(gen_name) = gen_entry.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    let Some((ver_name, _)) = gen_name.split_once(".gen-") else {
+                        continue;
+                    };
+                    let inner = gen_path.join(ver_name);
+                    if is_protected(&inner) {
+                        continue;
+                    }
+                    let Some(version) = parse_managed_dir_version(ver_name) else {
+                        continue;
+                    };
+                    if is_abandoned(ver_name) || ver_name == current {
+                        doomed.push((ver_name.to_owned(), gen_path));
+                    } else if version < current_version {
+                        older.push((version, ver_name.to_owned(), gen_path));
+                    }
+                }
+            }
             continue;
         }
-        let Some(version) = parse_version(&name) else {
+        let entry_path = entry.path();
+        if is_protected(&entry_path) {
+            continue;
+        }
+        let Some(version) = parse_managed_dir_version(&name) else {
             continue;
         };
-        if abandoned == Some(name.as_str()) {
-            doomed.push(name);
+        if is_abandoned(&name) || name == current {
+            doomed.push((name, entry_path));
         } else if version < current_version {
-            older.push((version, name));
+            older.push((version, name, entry_path));
         }
     }
     older.sort_by(|a, b| b.0.cmp(&a.0));
-    doomed.extend(older.into_iter().skip(older_kept).map(|(_, name)| name));
-    doomed.retain(|name| {
-        let dir = app_root.join(name);
-        !process_runs_from(&dir) && std::fs::remove_dir_all(dir).is_ok()
-    });
-    if !doomed.is_empty() {
-        let _ = std::fs::File::open(app_root).and_then(|dir| dir.sync_all());
-        tracing::info!(removed = ?doomed, %current, "removed engine versions no longer needed");
+    doomed.extend(
+        older
+            .into_iter()
+            .skip(older_kept)
+            .map(|(_, name, path)| (name, path)),
+    );
+    let mut removed = Vec::new();
+    for (name, dir) in doomed {
+        if !process_runs_from(&dir) && std::fs::remove_dir_all(&dir).is_ok() {
+            removed.push(name);
+        }
     }
-    doomed
+    if !removed.is_empty() {
+        let _ = std::fs::File::open(app_root).and_then(|dir| dir.sync_all());
+        tracing::info!(removed = ?removed, %current, "removed engine versions no longer needed");
+    }
+    removed
 }
 
 fn stage_is_abandoned(rest: &str) -> bool {
@@ -1335,6 +2643,17 @@ fn prune_stale_stages(updates: &Path, keep: &str) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn strip_deleted_suffix(path: &Path) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    let bytes = path.as_os_str().as_bytes();
+    if let Some(stripped) = bytes.strip_suffix(b" (deleted)") {
+        PathBuf::from(std::ffi::OsString::from_vec(stripped.to_vec()))
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub fn process_runs_from(dir: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -1353,7 +2672,34 @@ pub fn process_runs_from(dir: &Path) -> bool {
             len > 0 && Path::new(std::ffi::OsStr::from_bytes(&path[..len as usize])).starts_with(&dir)
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return true;
+        };
+        if std::fs::read_link("/proc/self/exe").is_err() {
+            return true;
+        }
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str() else {
+                continue;
+            };
+            if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(exe) = std::fs::read_link(entry.path().join("exe")) else {
+                continue;
+            };
+            let exe = strip_deleted_suffix(&exe);
+            if exe.starts_with(&dir) {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = dir;
         false
@@ -3242,6 +4588,157 @@ mod tests {
         assert!(!gone.exists());
         assert!(live.exists());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_installed_versions_handles_generation_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_root = tmp.path().join("app");
+        let gen_old = app_root.join(".releases/0.2.10.gen-aaaaaa/0.2.10");
+        let gen_prev_same = app_root.join(".releases/0.2.12.gen-bbbbbb/0.2.12");
+        let gen_cur = app_root.join(".releases/0.2.12.gen-cccccc/0.2.12");
+        let legacy_mid = app_root.join("0.2.11");
+        for dir in [&gen_old, &gen_prev_same, &gen_cur, &legacy_mid] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("zeron"), "").unwrap();
+        }
+        std::os::unix::fs::symlink(&gen_cur, app_root.join("current")).unwrap();
+        assert_eq!(
+            installed_version(&InstallKind::Managed {
+                app_root: app_root.clone(),
+            })
+            .as_deref(),
+            Some("0.2.12")
+        );
+
+        let removed = prune_installed_versions(&app_root, 1, None);
+        assert!(removed.contains(&"0.2.10".to_owned()), "{removed:?}");
+        assert!(removed.contains(&"0.2.12".to_owned()), "{removed:?}");
+        assert!(!gen_old.parent().unwrap().exists());
+        assert!(!gen_prev_same.parent().unwrap().exists());
+        assert!(legacy_mid.exists(), "newest older version must be kept");
+        assert!(gen_cur.join("zeron").is_file(), "active generation must stay");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_installed_versions_defers_while_install_lock_is_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_root = tmp.path().join("app");
+        let gen_old = app_root.join(".releases/0.2.12.gen-aaaaaa/0.2.12");
+        let gen_new = app_root.join(".releases/0.2.12.gen-bbbbbb/0.2.12");
+        for dir in [&gen_old, &gen_new] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("zeron"), "").unwrap();
+        }
+        std::os::unix::fs::symlink(&gen_old, app_root.join("current")).unwrap();
+
+        let held = try_lock_install_root(&app_root).expect("acquire install lock");
+        assert!(
+            prune_installed_versions(&app_root, 0, None).is_empty(),
+            "pruner must defer while an installer holds .install.lock"
+        );
+        assert!(
+            gen_new.join("zeron").is_file(),
+            "in-progress installer generation must remain untouched under lock"
+        );
+        drop(held);
+
+        let removed = prune_installed_versions(&app_root, 0, None);
+        assert_eq!(removed, ["0.2.12"]);
+        assert!(!gen_new.parent().unwrap().exists());
+        assert!(gen_old.join("zeron").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_headless_refuses_when_install_lock_is_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_root = tmp.path().join("app");
+        versions_installed(&app_root, &["0.2.10", "0.2.11"]);
+        apply_headless(&app_root, "0.2.10").unwrap();
+
+        let held = try_lock_install_root(&app_root).expect("acquire install lock");
+        let err = apply_headless(&app_root, "0.2.11").unwrap_err();
+        assert!(
+            err.to_string().contains("in progress"),
+            "expected retryable lock-busy error, got {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_link(app_root.join("current")).unwrap(),
+            app_root.join("0.2.10"),
+            "current symlink must remain unchanged while lock is held"
+        );
+        drop(held);
+
+        apply_headless(&app_root, "0.2.11").unwrap();
+        assert_eq!(
+            std::fs::read_link(app_root.join("current")).unwrap(),
+            app_root.join("0.2.11")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_installed_versions_applies_retention_to_beta_generations_and_stable_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_root = tmp.path().join("app");
+        let beta1 = app_root.join(".releases/beta-0.3.24-beta.1.gen-aaaaaa/beta-0.3.24-beta.1");
+        let beta2 = app_root.join(".releases/beta-0.3.24-beta.2.gen-bbbbbb/beta-0.3.24-beta.2");
+        let beta3 = app_root.join(".releases/beta-0.3.24-beta.3.gen-cccccc/beta-0.3.24-beta.3");
+        let beta3_dup = app_root.join(".releases/beta-0.3.24-beta.3.gen-dddddd/beta-0.3.24-beta.3");
+        for dir in [&beta1, &beta2, &beta3, &beta3_dup] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("zeron"), "").unwrap();
+        }
+        std::os::unix::fs::symlink(&beta3, app_root.join("current")).unwrap();
+
+        let removed_beta = prune_installed_versions(&app_root, 1, None);
+        assert!(removed_beta.contains(&"beta-0.3.24-beta.1".to_owned()), "{removed_beta:?}");
+        assert!(removed_beta.contains(&"beta-0.3.24-beta.3".to_owned()), "{removed_beta:?}");
+        assert!(!beta1.parent().unwrap().exists());
+        assert!(!beta3_dup.parent().unwrap().exists());
+        assert!(beta2.join("zeron").is_file(), "newest older beta must be kept");
+        assert!(beta3.join("zeron").is_file(), "active beta generation must stay");
+
+        // Switching current to a stable release reclaims older beta generations too.
+        let stable = app_root.join(".releases/0.3.25.gen-eeeeee/0.3.25");
+        std::fs::create_dir_all(&stable).unwrap();
+        std::fs::write(stable.join("zeron"), "").unwrap();
+        std::fs::remove_file(app_root.join("current")).unwrap();
+        std::os::unix::fs::symlink(&stable, app_root.join("current")).unwrap();
+
+        let removed_after_stable = prune_installed_versions(&app_root, 1, None);
+        assert_eq!(removed_after_stable, ["beta-0.3.24-beta.2"]);
+        assert!(!beta2.parent().unwrap().exists());
+        assert!(beta3.join("zeron").is_file(), "most recent prior beta kept as older_kept=1");
+        assert!(stable.join("zeron").is_file(), "active stable generation must stay");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_runs_from_detects_running_linux_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("gen");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sleep_src = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.is_file())
+            .expect("sleep binary present on Linux");
+        let bin = dir.join("zeron-engine");
+        std::fs::copy(sleep_src, &bin).unwrap();
+        assert!(!process_runs_from(&dir));
+        let mut child = std::process::Command::new(&bin)
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let detected = process_runs_from(&dir);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(detected, "running process in {dir:?} must be detected");
+        assert!(!process_runs_from(&dir), "exited process must no longer block cleanup");
+    }
     #[test]
     fn schedule_is_wall_clock_with_failure_backoff() {
         let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
@@ -3360,15 +4857,23 @@ mod tests {
         assert_eq!(managed_dir("0.2.137-beta.1"), "beta-0.2.137-beta.1");
         assert!(parse_version(&managed_dir("0.2.137-beta.1")).is_none());
         let root = tempfile::tempdir().unwrap();
+        let app_root = root.path().join("app");
         for dir in ["beta-0.2.137-beta.1", "0.2.136"] {
-            std::fs::create_dir_all(root.path().join(dir)).unwrap();
-            std::fs::write(root.path().join(dir).join("zeron"), "").unwrap();
+            std::fs::create_dir_all(app_root.join(dir)).unwrap();
+            std::fs::write(app_root.join(dir).join("zeron"), "").unwrap();
         }
-        let managed = InstallKind::Managed { app_root: root.path().to_path_buf() };
-        apply_headless(root.path(), "0.2.137-beta.1").unwrap();
+        let managed = InstallKind::Managed { app_root: app_root.clone() };
+        apply_headless(&app_root, "0.2.137-beta.1").unwrap();
         assert_eq!(installed_version(&managed), None);
-        apply_headless(root.path(), "0.2.136").unwrap();
+        apply_headless(&app_root, "0.2.136").unwrap();
         assert_eq!(installed_version(&managed).as_deref(), Some("0.2.136"));
+
+        let prerelease_gen = app_root.join(".releases/0.2.137-beta.1.gen-aaaaaa/0.2.137-beta.1");
+        std::fs::create_dir_all(&prerelease_gen).unwrap();
+        std::fs::write(prerelease_gen.join("zeron"), "").unwrap();
+        std::fs::remove_file(app_root.join("current")).unwrap();
+        std::os::unix::fs::symlink(&prerelease_gen, app_root.join("current")).unwrap();
+        assert_eq!(installed_version(&managed).as_deref(), Some("0.2.137-beta.1"));
     }
 
     #[test]
@@ -3701,5 +5206,871 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bundle_app_version(dir.path()).as_deref(), Some("0.2.136"));
+    }
+
+    #[test]
+    fn windows_package_completeness_requires_intro_and_full_builtin_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("beta/0.3.23");
+        std::fs::create_dir_all(pkg.join("engine")).unwrap();
+        std::fs::create_dir_all(pkg.join("ui")).unwrap();
+        std::fs::create_dir_all(pkg.join("plugins-builtin/git")).unwrap();
+        std::fs::write(pkg.join("engine/zeron.exe"), "engine").unwrap();
+        // Only app.luau present (partial extraction missing intro.luau and consent scripts)
+        std::fs::write(pkg.join("ui/app.luau"), "return {}").unwrap();
+        std::fs::write(pkg.join("plugins-builtin/git/zeron-plugin.json"), r#"{"id":"git","entry":"init.luau"}"#).unwrap();
+        std::fs::write(pkg.join("plugins-builtin/git/init.luau"), "return {}").unwrap();
+        assert!(!bundled_ui_complete(&pkg.join("ui")));
+        assert!(!windows_version_files_complete(&pkg));
+
+        // Add remaining required UI entry scripts — still INCOMPLETE because
+        // `github` and `parallax-scenes` are missing (partial extraction with only `git`).
+        for f in REQUIRED_UI_FILES {
+            std::fs::write(pkg.join("ui").join(f), "return {}").unwrap();
+        }
+        assert!(bundled_ui_complete(&pkg.join("ui")));
+        assert!(!bundled_plugins_complete(&pkg.join("plugins-builtin")));
+        assert!(!windows_version_files_complete(&pkg));
+
+        // Add `github` half-extracted (missing init.luau) and `parallax-scenes` complete.
+        std::fs::create_dir_all(pkg.join("plugins-builtin/github")).unwrap();
+        std::fs::write(pkg.join("plugins-builtin/github/zeron-plugin.json"), r#"{"id":"github","entry":"init.luau"}"#).unwrap();
+        std::fs::create_dir_all(pkg.join("plugins-builtin/parallax-scenes")).unwrap();
+        std::fs::write(pkg.join("plugins-builtin/parallax-scenes/zeron-plugin.json"), r#"{"id":"parallax-scenes","entry":"init.luau"}"#).unwrap();
+        std::fs::write(pkg.join("plugins-builtin/parallax-scenes/init.luau"), "return {}").unwrap();
+        assert!(!bundled_plugins_complete(&pkg.join("plugins-builtin")));
+        assert!(!windows_version_files_complete(&pkg));
+
+        // Complete `github`: without `package-manifest.json`, legacy pre-manifest
+        // validation passes for an older pre-manifest release, while strict
+        // `windows_version_files_complete` rejects it so a damaged current
+        // install missing both the manifest and an imported UI module triggers repair.
+        std::fs::write(pkg.join("plugins-builtin/github/init.luau"), "return {}").unwrap();
+        assert!(bundled_plugins_complete(&pkg.join("plugins-builtin")));
+        assert!(verify_windows_version_files(&pkg, ManifestPolicy::AllowLegacy).is_ok());
+        assert!(windows_version_files_complete_for_release(&pkg, "0.2.139", true));
+        assert!(!windows_version_files_complete(&pkg));
+        assert!(!windows_version_files_complete_for_release(&pkg, current_version(), true));
+        assert!(!windows_version_files_complete_for_release(&pkg, "0.3.25", true));
+        assert!(!windows_version_files_complete_for_release_from(&pkg, "0.3.24", "0.3.24", true));
+
+        // An unlisted extra plugin folder in `plugins-builtin/` is REJECTED even under AllowLegacy.
+        std::fs::create_dir_all(pkg.join("plugins-builtin/unlisted")).unwrap();
+        std::fs::write(pkg.join("plugins-builtin/unlisted/zeron-plugin.json"), r#"{"id":"unlisted","entry":"init.luau"}"#).unwrap();
+        std::fs::write(pkg.join("plugins-builtin/unlisted/init.luau"), "return {}").unwrap();
+        assert!(!bundled_plugins_complete(&pkg.join("plugins-builtin")));
+        assert!(verify_windows_version_files(&pkg, ManifestPolicy::AllowLegacy).is_err());
+        std::fs::remove_dir_all(pkg.join("plugins-builtin/unlisted")).unwrap();
+        assert!(verify_windows_version_files(&pkg, ManifestPolicy::AllowLegacy).is_ok());
+
+        // Per-release `package-manifest.json` enforces ALL listed UI & plugin runtime files
+        // AND SHA-256 digests (`builtins_sha256` is required and cannot be empty).
+        std::fs::create_dir_all(pkg.join("ui/ds")).unwrap();
+        std::fs::write(pkg.join("ui/ds/init.luau"), "return {}").unwrap();
+        std::fs::write(pkg.join("plugins-builtin/git/repo.luau"), "return {}").unwrap();
+        let sha = |rel: &str| sha256_real_file_hex(&pkg.join("plugins-builtin").join(rel)).unwrap();
+        let valid_manifest = serde_json::json!({
+            "engine_version": "0.3.24",
+            "ui": ["app.luau", "intro.luau", "consent.luau", "template_consent.luau", "ds/init.luau"],
+            "builtins": {
+                "git": ["zeron-plugin.json", "init.luau", "repo.luau"],
+                "github": ["zeron-plugin.json", "init.luau"],
+                "parallax-scenes": ["zeron-plugin.json", "init.luau"]
+            },
+            "builtins_sha256": {
+                "git": {
+                    "zeron-plugin.json": sha("git/zeron-plugin.json"),
+                    "init.luau": sha("git/init.luau"),
+                    "repo.luau": sha("git/repo.luau")
+                },
+                "github": {
+                    "zeron-plugin.json": sha("github/zeron-plugin.json"),
+                    "init.luau": sha("github/init.luau")
+                },
+                "parallax-scenes": {
+                    "zeron-plugin.json": sha("parallax-scenes/zeron-plugin.json"),
+                    "init.luau": sha("parallax-scenes/init.luau")
+                }
+            }
+        });
+        std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), valid_manifest.to_string()).unwrap();
+        assert!(windows_version_files_complete(&pkg));
+
+        // Zero-byte `engine/zeron.exe` is REJECTED even when `package-manifest.json`
+        // and every UI + built-in plugin file match.
+        std::fs::write(pkg.join("engine/zeron.exe"), "").unwrap();
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join("engine/zeron.exe"), "engine").unwrap();
+        assert!(windows_version_files_complete(&pkg));
+
+        // Zero-byte required UI entry scripts (`app.luau`, `intro.luau`, etc.)
+        // are REJECTED even when `package-manifest.json` omits `ui_sha256` or
+        // under `AllowLegacy`.
+        std::fs::write(pkg.join("ui/app.luau"), "").unwrap();
+        assert!(!bundled_ui_complete(&pkg.join("ui")));
+        assert!(!windows_version_files_complete(&pkg));
+        assert!(verify_windows_version_files(&pkg, ManifestPolicy::AllowLegacy).is_err());
+        std::fs::write(pkg.join("ui/app.luau"), "return {}").unwrap();
+        assert!(windows_version_files_complete(&pkg));
+
+        // When `ui_sha256` is present in `package-manifest.json`, modified UI
+        // files (including non-entry modules) and incomplete/invalid `ui_sha256`
+        // maps are rejected while matching files pass.
+        let mut with_ui_sha = valid_manifest.clone();
+        let ui_sha = |rel: &str| sha256_real_file_hex(&pkg.join("ui").join(rel)).unwrap();
+        with_ui_sha["ui_sha256"] = serde_json::json!({
+            "app.luau": ui_sha("app.luau"),
+            "intro.luau": ui_sha("intro.luau"),
+            "consent.luau": ui_sha("consent.luau"),
+            "template_consent.luau": ui_sha("template_consent.luau"),
+            "ds/init.luau": ui_sha("ds/init.luau"),
+        });
+        std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), with_ui_sha.to_string()).unwrap();
+        assert!(windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join("ui/ds/init.luau"), "return { corrupted = true }").unwrap();
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join("ui/ds/init.luau"), "return {}").unwrap();
+        assert!(windows_version_files_complete(&pkg));
+        let mut bad_ui_sha = with_ui_sha.clone();
+        bad_ui_sha["ui_sha256"] = serde_json::json!({});
+        std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), bad_ui_sha.to_string()).unwrap();
+        assert!(read_package_manifest(&pkg).is_err());
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), valid_manifest.to_string()).unwrap();
+        assert!(windows_version_files_complete(&pkg));
+
+        // When `engine_sha256` is present in `package-manifest.json`, a mismatched
+        // `engine/zeron.exe` is rejected while the matching binary passes.
+        let mut with_engine_sha = valid_manifest.clone();
+        with_engine_sha["engine_sha256"] =
+            serde_json::json!(sha256_real_file_hex(&pkg.join("engine/zeron.exe")).unwrap());
+        std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), with_engine_sha.to_string()).unwrap();
+        assert!(windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join("engine/zeron.exe"), "corrupt-engine").unwrap();
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join("engine/zeron.exe"), "engine").unwrap();
+        assert!(windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), valid_manifest.to_string()).unwrap();
+
+        // Explicitly empty `builtins_sha256: {}` is REJECTED (never disables digest checks).
+        let mut empty_digests = valid_manifest.clone();
+        empty_digests["builtins_sha256"] = serde_json::json!({});
+        std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), empty_digests.to_string()).unwrap();
+        assert!(read_package_manifest(&pkg).is_err());
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), valid_manifest.to_string()).unwrap();
+        assert!(windows_version_files_complete(&pkg));
+
+        // Missing boot-critical UI module fails completeness.
+        std::fs::remove_file(pkg.join("ui/ds/init.luau")).unwrap();
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join("ui/ds/init.luau"), "return {}").unwrap();
+
+        // Missing boot-critical plugin module fails completeness.
+        std::fs::remove_file(pkg.join("plugins-builtin/git/repo.luau")).unwrap();
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::write(pkg.join("plugins-builtin/git/repo.luau"), "return {}").unwrap();
+        assert!(windows_version_files_complete(&pkg));
+
+        // Extra unlisted built-in plugin fails manifest completeness.
+        std::fs::create_dir_all(pkg.join("plugins-builtin/rogue")).unwrap();
+        std::fs::write(pkg.join("plugins-builtin/rogue/zeron-plugin.json"), r#"{"id":"rogue","entry":"init.luau"}"#).unwrap();
+        std::fs::write(pkg.join("plugins-builtin/rogue/init.luau"), "return {}").unwrap();
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::remove_dir_all(pkg.join("plugins-builtin/rogue")).unwrap();
+        assert!(windows_version_files_complete(&pkg));
+
+        // Extra unlisted file in `ui/` or inside a listed built-in fails bidirectional completeness.
+        std::fs::write(pkg.join("ui/unlisted.luau"), "return {}").unwrap();
+        assert!(!packaged_resources_complete(&pkg));
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::remove_file(pkg.join("ui/unlisted.luau")).unwrap();
+        assert!(packaged_resources_complete(&pkg));
+
+        std::fs::write(pkg.join("plugins-builtin/git/unlisted.luau"), "return {}").unwrap();
+        assert!(!packaged_resources_complete(&pkg));
+        assert!(!windows_version_files_complete(&pkg));
+        std::fs::remove_file(pkg.join("plugins-builtin/git/unlisted.luau")).unwrap();
+        assert!(packaged_resources_complete(&pkg));
+
+        // Corrupted package-manifest.json fails closed.
+        std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), "{not json").unwrap();
+        assert!(!windows_version_files_complete(&pkg));
+
+        // Symlinked intermediate `engine` directory is rejected even with a valid manifest.
+        #[cfg(unix)]
+        {
+            std::fs::write(pkg.join(PACKAGE_MANIFEST_FILE), valid_manifest.to_string()).unwrap();
+            assert!(windows_version_files_complete(&pkg));
+            let real_engine = dir.path().join("real-engine");
+            std::fs::create_dir_all(&real_engine).unwrap();
+            std::fs::write(real_engine.join("zeron.exe"), "").unwrap();
+            std::fs::remove_dir_all(pkg.join("engine")).unwrap();
+            std::os::unix::fs::symlink(&real_engine, pkg.join("engine")).unwrap();
+            assert!(!windows_version_files_complete(&pkg));
+
+            // Restore a real `engine` dir, then replace `<install>/beta` itself
+            // with a symlink pointing to an external directory holding the
+            // complete version tree: startup/repair verification must reject it!
+            std::fs::remove_file(pkg.join("engine")).unwrap();
+            std::fs::create_dir_all(pkg.join("engine")).unwrap();
+            std::fs::write(pkg.join("engine/zeron.exe"), "engine").unwrap();
+            assert!(windows_version_files_complete(&pkg));
+            let external_beta = dir.path().join("external-beta");
+            std::fs::rename(dir.path().join("beta"), &external_beta).unwrap();
+            std::os::unix::fs::symlink(&external_beta, dir.path().join("beta")).unwrap();
+            assert!(
+                !windows_version_files_complete(&pkg),
+                "symlinked <install>/beta must be rejected even when target holds complete version files"
+            );
+            assert!(
+                verify_windows_version_files(&pkg, ManifestPolicy::AllowLegacy).is_err(),
+                "symlinked <install>/beta must also be rejected under AllowLegacy"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_windows_install_root_prefers_canonical_exe_and_validated_trial() {
+        let root = tempfile::tempdir().unwrap();
+        let install = root.path().join("install");
+        let alias = root.path().join("alias");
+        let stage = install.join(".zeron-update-1");
+        let decoy = root.path().join("decoy");
+        let decoy_stage = decoy.join(".zeron-update-decoy");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::create_dir_all(&alias).unwrap();
+        std::fs::create_dir_all(&decoy_stage).unwrap();
+        std::fs::write(install.join("zeron-update.json"), "{}").unwrap();
+        std::fs::write(stage.join("version"), "0.3.24\n").unwrap();
+        std::fs::write(decoy.join("zeron-update.json"), "{}").unwrap();
+        std::fs::write(decoy_stage.join("version"), "0.3.24\n").unwrap();
+
+        let install_exe = install.join("zeron.exe");
+        let alias_exe = alias.join("zeron.exe");
+        let staged_exe = stage.join("zeron.exe");
+        let decoy_staged_alias = decoy_stage.join("zeron.exe");
+        std::fs::write(&install_exe, "").unwrap();
+        std::fs::write(&alias_exe, "").unwrap();
+        std::fs::write(&staged_exe, "").unwrap();
+        std::fs::write(&decoy_staged_alias, "").unwrap();
+
+        // Alias invocation resolves to canonical install root, never alias dir.
+        assert_eq!(
+            resolve_windows_install_root(&alias_exe, Some(&install_exe), None, Some("0.3.24")),
+            Some(install.clone())
+        );
+        // Raw staging alias inside a valid-looking decoy staging dir CANNOT override
+        // a canonical executable in the real installation.
+        assert_eq!(
+            resolve_windows_install_root(
+                &decoy_staged_alias,
+                Some(&install_exe),
+                Some(decoy.as_os_str()),
+                Some("0.3.24")
+            ),
+            Some(install.clone())
+        );
+        // Verified staged trial resolves to its managed install root.
+        assert_eq!(
+            resolve_windows_install_root(
+                &alias_exe,
+                Some(&staged_exe),
+                Some(install.as_os_str()),
+                Some("0.3.24")
+            ),
+            Some(install.clone())
+        );
+    }
+
+    #[test]
+    fn validated_windows_trial_install_dir_rejects_untrusted_env_values() {
+        let root = tempfile::tempdir().unwrap();
+        let install = root.path().join("install");
+        let evil = root.path().join("evil");
+        let stage = install.join(".zeron-update-abc");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::create_dir_all(&evil).unwrap();
+        std::fs::write(install.join("zeron-update.json"), "{}").unwrap();
+        std::fs::write(evil.join("zeron-update.json"), "{}").unwrap();
+        std::fs::write(stage.join("version"), "0.3.24\n").unwrap();
+
+        let staged_exe = stage.join("zeron.exe");
+        let installed_exe = install.join("zeron.exe");
+        std::fs::write(&staged_exe, "").unwrap();
+        std::fs::write(&installed_exe, "").unwrap();
+
+        // Valid staged trial matching target version is accepted.
+        assert_eq!(
+            validated_windows_trial_install_dir(&staged_exe, Some(install.as_os_str()), Some("0.3.24")),
+            Some(install.clone())
+        );
+        // Wrong version is rejected.
+        assert_eq!(
+            validated_windows_trial_install_dir(&staged_exe, Some(install.as_os_str()), Some("0.3.23")),
+            None
+        );
+        // Empty or relative env values are rejected.
+        assert_eq!(
+            validated_windows_trial_install_dir(&staged_exe, Some(std::ffi::OsStr::new("")), Some("0.3.24")),
+            None
+        );
+        assert_eq!(
+            validated_windows_trial_install_dir(&staged_exe, Some(std::ffi::OsStr::new("relative/dir")), Some("0.3.24")),
+            None
+        );
+        // Pointing ZERON_INSTALLED_AT at a different directory than the stage's parent is rejected.
+        assert_eq!(
+            validated_windows_trial_install_dir(&staged_exe, Some(evil.as_os_str()), Some("0.3.24")),
+            None
+        );
+        // A normal installed exe cannot be redirected by ZERON_INSTALLED_AT.
+        assert_eq!(
+            validated_windows_trial_install_dir(&installed_exe, Some(evil.as_os_str()), Some("0.3.24")),
+            None
+        );
+
+        // Beta staged trials carry `app_version()` (e.g. `0.3.23-beta.4`) in
+        // `.zeron-update-*/version`, which differs from workspace `current_version()`.
+        std::fs::write(stage.join("version"), "0.3.23-beta.4\n").unwrap();
+        assert_eq!(
+            validated_windows_trial_install_dir(
+                &staged_exe,
+                Some(install.as_os_str()),
+                Some("0.3.23-beta.4")
+            ),
+            Some(install.clone())
+        );
+        assert_eq!(
+            validated_windows_trial_install_dir(
+                &staged_exe,
+                Some(install.as_os_str()),
+                Some("0.3.23")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn packaged_resources_complete_verifies_builtins_sha256_digests() {
+        let root = tempfile::tempdir().unwrap();
+        let ui = root.path().join("ui");
+        std::fs::create_dir_all(&ui).unwrap();
+        for f in REQUIRED_UI_FILES {
+            std::fs::write(ui.join(f), "return {}").unwrap();
+        }
+        let mut builtins = serde_json::Map::new();
+        let mut builtins_sha256 = serde_json::Map::new();
+        for id in REQUIRED_BUILTIN_PLUGINS {
+            let dir = root.path().join("plugins-builtin").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let manifest_path = dir.join("zeron-plugin.json");
+            let init_path = dir.join("init.luau");
+            std::fs::write(&manifest_path, format!(r#"{{"id":"{id}","entry":"init.luau"}}"#)).unwrap();
+            std::fs::write(&init_path, "return {}").unwrap();
+            builtins.insert((*id).to_owned(), serde_json::json!(["init.luau", "zeron-plugin.json"]));
+            builtins_sha256.insert(
+                (*id).to_owned(),
+                serde_json::json!({
+                    "init.luau": sha256_real_file_hex(&init_path).unwrap(),
+                    "zeron-plugin.json": sha256_real_file_hex(&manifest_path).unwrap(),
+                }),
+            );
+        }
+        let manifest_file = root.path().join(PACKAGE_MANIFEST_FILE);
+        let valid_manifest = serde_json::json!({
+            "engine_version": "0.3.24",
+            "ui": REQUIRED_UI_FILES,
+            "builtins": builtins,
+            "builtins_sha256": builtins_sha256,
+        });
+        std::fs::write(&manifest_file, valid_manifest.to_string()).unwrap();
+        assert!(packaged_resources_complete(root.path()));
+
+        // In-place edit of a built-in script fails digest verification immediately.
+        let git_init = root.path().join("plugins-builtin/git/init.luau");
+        std::fs::write(&git_init, "return 'tampered'").unwrap();
+        assert!(!packaged_resources_complete(root.path()));
+        std::fs::write(&git_init, "return {}").unwrap();
+        assert!(packaged_resources_complete(root.path()));
+
+        // Malformed hex digest in builtins_sha256 is rejected by read_package_manifest.
+        let mut bad_hex = valid_manifest.clone();
+        bad_hex["builtins_sha256"]["git"]["init.luau"] = serde_json::json!("not-hex");
+        std::fs::write(&manifest_file, bad_hex.to_string()).unwrap();
+        assert!(read_package_manifest(root.path()).is_err());
+        assert!(!packaged_resources_complete(root.path()));
+
+        // Mismatched file key-set between builtins and builtins_sha256 is rejected.
+        let mut missing_key = valid_manifest.clone();
+        missing_key["builtins_sha256"]["git"]
+            .as_object_mut()
+            .unwrap()
+            .remove("init.luau");
+        std::fs::write(&manifest_file, missing_key.to_string()).unwrap();
+        assert!(read_package_manifest(root.path()).is_err());
+        assert!(!packaged_resources_complete(root.path()));
+
+        // Transient permission error on a child file classifies as Transient, not Integrity.
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(&manifest_file, valid_manifest.to_string()).unwrap();
+            assert!(packaged_resources_complete(root.path()));
+            let orig_mode = std::fs::metadata(&git_init).unwrap().permissions().mode();
+            std::fs::set_permissions(&git_init, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = verify_packaged_resources(root.path(), ManifestPolicy::Required).unwrap_err();
+            std::fs::set_permissions(&git_init, std::fs::Permissions::from_mode(orig_mode))
+                .unwrap();
+            assert!(
+                matches!(err, PackageVerifyError::Transient(_)),
+                "unreadable child file should classify as Transient, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_legacy_predicate_and_unpacked_package_completeness() {
+        // Pre-manifest eligibility (`<= 0.3.24` AND `< running`):
+        // strictly older zgx releases (like 0.3.22 on 0.3.23, 0.3.23 on 0.3.24,
+        // or 0.3.24 on 0.3.25) may lack `package-manifest.json`, while current,
+        // newer (including stable 0.3.24 vs running 0.3.24-beta.2), and
+        // post-0.3.24 releases require it.
+        assert!(!is_supported_pre_manifest_windows_release("0.3.23", "0.3.23"));
+        assert!(!is_supported_pre_manifest_windows_release("0.3.23", "0.3.23-beta.2"));
+        assert!(!is_supported_pre_manifest_windows_release("0.3.24", "0.3.23"));
+        assert!(!is_supported_pre_manifest_windows_release("0.3.24", "0.3.24"));
+        assert!(!is_supported_pre_manifest_windows_release("0.3.24", "0.3.24-beta.2"));
+        assert!(!is_supported_pre_manifest_windows_release("0.3.25", "0.3.26"));
+        assert!(is_supported_pre_manifest_windows_release("0.3.22", "0.3.23"));
+        assert!(is_supported_pre_manifest_windows_release("0.3.23-beta.1", "0.3.23"));
+        assert!(is_supported_pre_manifest_windows_release("0.3.23", "0.3.24"));
+        assert!(is_supported_pre_manifest_windows_release("0.3.23", "0.3.24-beta.1"));
+        assert!(is_supported_pre_manifest_windows_release("0.3.24", "0.3.25"));
+        assert!(is_supported_pre_manifest_windows_release("0.3.24", "0.3.25-beta.1"));
+        assert!(is_supported_pre_manifest_windows_release("0.2.139", "0.3.23"));
+
+        // Pre-zgx eligibility (omitting `beta/` completely): ONLY strictly older
+        // non-prerelease `< 0.3.0` releases. `0.3.22` shipped `beta/0.3.22`, so it
+        // must NEVER qualify to omit `beta/`.
+        assert!(!is_supported_pre_zgx_windows_release("0.3.22", "0.3.23"));
+        assert!(!is_supported_pre_zgx_windows_release("0.3.0", "0.3.23"));
+        assert!(!is_supported_pre_zgx_windows_release("0.2.137-beta.6", "0.3.23"));
+        assert!(!is_supported_pre_zgx_windows_release("0.2.139", "0.2.139"));
+        assert!(is_supported_pre_zgx_windows_release("0.2.139", "0.3.23"));
+        assert!(is_supported_pre_zgx_windows_release("0.2.138", "0.3.23"));
+
+        // An unpacked ZIP with only zeron.exe (no `beta/` folder) is rejected for
+        // `0.3.22` (an older zgx release!), `0.3.23`, and `0.3.24`, and accepted
+        // ONLY for strictly older pre-zgx stable releases (`< 0.3.0`, e.g. `0.2.139`).
+        let unpacked = tempfile::tempdir().unwrap();
+        std::fs::write(unpacked.path().join("zeron.exe"), "").unwrap();
+        assert!(!windows_unpacked_package_complete(unpacked.path(), "0.3.22", "0.3.23"));
+        assert!(!windows_unpacked_package_complete(unpacked.path(), "0.3.23", "0.3.23"));
+        assert!(!windows_unpacked_package_complete(unpacked.path(), "0.3.23", "0.3.23-beta.2"));
+        assert!(!windows_unpacked_package_complete(unpacked.path(), "0.3.24", "0.3.23"));
+        assert!(windows_unpacked_package_complete(unpacked.path(), "0.2.139", "0.3.23"));
+
+        // Pre-manifest legacy beta\<ver>\ without package-manifest.json is rejected
+        // when candidate >= running (0.3.23 from 0.3.23-beta.2), accepted when older (0.3.23 from 0.3.24).
+        let legacy_ver = unpacked.path().join("beta/0.3.24");
+        std::fs::create_dir_all(legacy_ver.join("engine")).unwrap();
+        std::fs::write(legacy_ver.join("engine/zeron.exe"), "engine").unwrap();
+        std::fs::create_dir_all(legacy_ver.join("ui")).unwrap();
+        for f in REQUIRED_UI_FILES {
+            std::fs::write(legacy_ver.join("ui").join(f), "return {}").unwrap();
+        }
+        for id in REQUIRED_BUILTIN_PLUGINS {
+            let p = legacy_ver.join("plugins-builtin").join(id);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("zeron-plugin.json"), format!(r#"{{"id":"{id}","entry":"init.luau"}}"#)).unwrap();
+            std::fs::write(p.join("init.luau"), "return {}").unwrap();
+        }
+        assert!(!windows_version_files_complete_for_release_from(
+            &legacy_ver,
+            "0.3.24",
+            "0.3.24-beta.2",
+            true,
+        ));
+        assert!(!windows_unpacked_package_complete(unpacked.path(), "0.3.24", "0.3.24-beta.2"));
+        assert!(windows_version_files_complete_for_release_from(
+            &legacy_ver,
+            "0.3.24",
+            "0.3.25",
+            true,
+        ));
+        assert!(windows_unpacked_package_complete(unpacked.path(), "0.3.24", "0.3.25"));
+        // Zero-byte `engine/zeron.exe` must be rejected even when UI/built-ins
+        // (and manifest, if present) are otherwise complete.
+        std::fs::write(legacy_ver.join("engine/zeron.exe"), "").unwrap();
+        assert!(
+            !windows_version_files_complete_for_release_from(&legacy_ver, "0.3.24", "0.3.25", true),
+            "zero-byte engine/zeron.exe must be rejected"
+        );
+        std::fs::write(legacy_ver.join("engine/zeron.exe"), "engine").unwrap();
+    }
+
+    #[test]
+    fn best_effort_builtin_ids_extracts_keys_from_partially_invalid_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(PACKAGE_MANIFEST_FILE),
+            serde_json::json!({
+                "engine_version": "0.3.23",
+                "ui": REQUIRED_UI_FILES,
+                "builtins": {
+                    "git": ["init.luau"],
+                    "extra-release-plugin": ["init.luau"],
+                    "../bad": ["init.luau"],
+                },
+                "builtins_sha256": {},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Strict reader rejects the manifest because builtins_sha256 is incomplete.
+        assert!(read_package_manifest_checked(root.path()).is_err());
+        // Best-effort ID extractor still recovers valid built-in IDs for reservation.
+        assert_eq!(
+            read_package_manifest_builtin_ids_best_effort(root.path()),
+            vec!["extra-release-plugin".to_string(), "git".to_string()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_engine_version_checked_preserves_transient_read_error() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        let bundle = tempfile::tempdir().unwrap();
+        let contents = bundle.path().join("Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        let plist = contents.join("Info.plist");
+        std::fs::write(
+            &plist,
+            "<plist><dict><key>ZeronEngineVersion</key><string>0.3.23</string></dict></plist>",
+        )
+        .unwrap();
+        assert_eq!(
+            bundle_engine_version_checked(bundle.path()).unwrap().as_deref(),
+            Some("0.3.23")
+        );
+        let orig = std::fs::metadata(&plist).unwrap().permissions().mode();
+        std::fs::set_permissions(&plist, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err = bundle_engine_version_checked(bundle.path()).unwrap_err();
+        std::fs::set_permissions(&plist, std::fs::Permissions::from_mode(orig)).unwrap();
+        assert!(
+            matches!(err, PackageVerifyError::Transient(_)),
+            "unreadable Info.plist should be Transient, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn windows_apply_stage_requires_valid_version_and_distinguishes_single_exe_from_packaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join(".zeron-update-test");
+        std::fs::create_dir_all(&stage).unwrap();
+        let staged_exe = stage.join("zeron.exe");
+        std::fs::write(&staged_exe, "").unwrap();
+
+        let write_complete_ver = |root: &Path, ver: &str| {
+            std::fs::create_dir_all(root.join("engine")).unwrap();
+            std::fs::write(root.join("engine/zeron.exe"), "engine").unwrap();
+            std::fs::create_dir_all(root.join("ui")).unwrap();
+            for f in REQUIRED_UI_FILES {
+                std::fs::write(root.join("ui").join(f), "return {}").unwrap();
+            }
+            let mut builtins = serde_json::Map::new();
+            let mut builtins_sha256 = serde_json::Map::new();
+            for id in REQUIRED_BUILTIN_PLUGINS {
+                let p = root.join("plugins-builtin").join(id);
+                std::fs::create_dir_all(&p).unwrap();
+                let mp = p.join("zeron-plugin.json");
+                let ip = p.join("init.luau");
+                std::fs::write(&mp, format!(r#"{{"id":"{id}","entry":"init.luau"}}"#)).unwrap();
+                std::fs::write(&ip, "return {}").unwrap();
+                builtins.insert((*id).to_owned(), serde_json::json!(["init.luau", "zeron-plugin.json"]));
+                builtins_sha256.insert(
+                    (*id).to_owned(),
+                    serde_json::json!({
+                        "init.luau": sha256_real_file_hex(&ip).unwrap(),
+                        "zeron-plugin.json": sha256_real_file_hex(&mp).unwrap(),
+                    }),
+                );
+            }
+            std::fs::write(
+                root.join(PACKAGE_MANIFEST_FILE),
+                serde_json::json!({
+                    "engine_version": ver,
+                    "ui": REQUIRED_UI_FILES,
+                    "builtins": builtins,
+                    "builtins_sha256": builtins_sha256,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+
+        // 1. Missing `version` sidecar is rejected before moving anything.
+        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.24")).is_err());
+        assert!(validate_windows_apply_stage(&staged_exe, false, "0.3.23", Some("0.3.24")).is_err());
+
+        // 2. Invalid `version` sidecar is rejected.
+        std::fs::write(stage.join("version"), "../evil\n").unwrap();
+        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.24")).is_err());
+
+        // 3. Unreadable `version` sidecar is rejected (Unix non-root).
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            let vpath = stage.join("version");
+            std::fs::write(&vpath, "0.3.24\n").unwrap();
+            let orig = std::fs::metadata(&vpath).unwrap().permissions().mode();
+            std::fs::set_permissions(&vpath, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let res = validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.24"));
+            std::fs::set_permissions(&vpath, std::fs::Permissions::from_mode(orig)).unwrap();
+            assert!(res.is_err(), "unreadable version sidecar must fail apply validation");
+        }
+
+        // 4. Single-executable update to a newer stable release succeeds on a non-zgx install,
+        //    and is rejected on a zgx install or when probed exe version disagrees.
+        std::fs::write(stage.join("version"), "0.3.24\n").unwrap();
+        std::fs::write(stage.join(WINDOWS_STAGE_KIND_FILE), WindowsStageKind::SingleExe.as_str())
+            .unwrap();
+        assert_eq!(
+            validate_windows_apply_stage(&staged_exe, false, "0.3.23", Some("0.3.24")).unwrap(),
+            ("0.3.24".to_string(), WindowsStageKind::SingleExe)
+        );
+        assert!(
+            validate_windows_apply_stage(&staged_exe, false, "0.3.23", Some("0.3.23")).is_err(),
+            "mismatched probed executable version must fail apply validation"
+        );
+        assert!(
+            validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.24")).is_err(),
+            "single-exe stage must not replace a packaged zgx install"
+        );
+
+        // 5. Packaged stage must contain a COMPLETE `package/beta/<version>` matching the sidecar
+        //    AND matching the probed executable version. Changing only the sidecar to `0.3.23` on
+        //    a staged `0.3.24` package fails both checks before moving anything.
+        std::fs::write(stage.join(WINDOWS_STAGE_KIND_FILE), WindowsStageKind::Packaged.as_str())
+            .unwrap();
+        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.24")).is_err());
+        write_complete_ver(&stage.join("package/beta/0.3.24"), "0.3.24");
+        assert_eq!(
+            validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.24")).unwrap(),
+            ("0.3.24".to_string(), WindowsStageKind::Packaged)
+        );
+        // Tamper ONLY the `version` sidecar to `0.3.23`: rejected even if probed_exe_version is
+        // None (missing `package/beta/0.3.23`) AND when probed_exe_version is `Some("0.3.24")`.
+        std::fs::write(stage.join("version"), "0.3.23\n").unwrap();
+        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23", None).is_err());
+        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.24")).is_err());
+
+        // 6. Legacy-packaged stage omitting `beta/` is REJECTED for zgx release `0.3.22` (and
+        //    `0.3.24`), and accepted ONLY for strictly older pre-zgx stable releases (`< 0.3.0`).
+        std::fs::remove_dir_all(stage.join("package")).unwrap();
+        std::fs::write(
+            stage.join(WINDOWS_STAGE_KIND_FILE),
+            WindowsStageKind::LegacyPackaged.as_str(),
+        )
+        .unwrap();
+        std::fs::write(stage.join("version"), "0.3.24\n").unwrap();
+        assert!(validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.24")).is_err());
+        std::fs::write(stage.join("version"), "0.3.22\n").unwrap();
+        assert!(
+            validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.3.22")).is_err(),
+            "0.3.22 shipped beta/0.3.22 and must NEVER be accepted as LegacyPackaged"
+        );
+        std::fs::write(stage.join("version"), "0.2.139\n").unwrap();
+        assert_eq!(
+            validate_windows_apply_stage(&staged_exe, true, "0.3.23", Some("0.2.139")).unwrap(),
+            ("0.2.139".to_string(), WindowsStageKind::LegacyPackaged)
+        );
+    }
+
+    #[test]
+    fn package_manifest_rejects_dotfiles_in_builtins_while_allowing_ui_dotfiles() {
+        let root = tempfile::tempdir().unwrap();
+        let ui = root.path().join("ui");
+        std::fs::create_dir_all(ui.join("templates/zeron-v2")).unwrap();
+        for f in REQUIRED_UI_FILES {
+            std::fs::write(ui.join(f), "return {}").unwrap();
+        }
+        std::fs::write(ui.join(".luaurc"), "{}").unwrap();
+        std::fs::write(ui.join("templates/zeron-v2/.base.json"), "{}").unwrap();
+
+        let mut builtins = serde_json::Map::new();
+        let mut builtins_sha256 = serde_json::Map::new();
+        for id in REQUIRED_BUILTIN_PLUGINS {
+            let dir = root.path().join("plugins-builtin").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mp = dir.join("zeron-plugin.json");
+            let ip = dir.join("init.luau");
+            std::fs::write(&mp, format!(r#"{{"id":"{id}","entry":"init.luau"}}"#)).unwrap();
+            std::fs::write(&ip, "return {}").unwrap();
+            builtins.insert((*id).to_owned(), serde_json::json!(["init.luau", "zeron-plugin.json"]));
+            builtins_sha256.insert(
+                (*id).to_owned(),
+                serde_json::json!({
+                    "init.luau": sha256_real_file_hex(&ip).unwrap(),
+                    "zeron-plugin.json": sha256_real_file_hex(&mp).unwrap(),
+                }),
+            );
+        }
+        let mut ui_list: Vec<&str> = REQUIRED_UI_FILES.to_vec();
+        ui_list.push(".luaurc");
+        ui_list.push("templates/zeron-v2/.base.json");
+
+        let manifest_path = root.path().join(PACKAGE_MANIFEST_FILE);
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "engine_version": "0.3.23",
+                "ui": ui_list,
+                "builtins": builtins,
+                "builtins_sha256": builtins_sha256,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(packaged_resources_complete(root.path()));
+
+        // Adding a nested dotfile (`sub/.editorconfig`) inside a built-in is rejected
+        // both when listed in the manifest and when present unlisted on disk.
+        let dotfile = root.path().join("plugins-builtin/git/sub/.editorconfig");
+        std::fs::create_dir_all(dotfile.parent().unwrap()).unwrap();
+        std::fs::write(&dotfile, "root = true\n").unwrap();
+        assert!(!packaged_resources_complete(root.path()));
+
+        builtins["git"] = serde_json::json!(["init.luau", "sub/.editorconfig", "zeron-plugin.json"]);
+        builtins_sha256["git"]["sub/.editorconfig"] =
+            serde_json::json!(sha256_real_file_hex(&dotfile).unwrap());
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "engine_version": "0.3.23",
+                "ui": ui_list,
+                "builtins": builtins,
+                "builtins_sha256": builtins_sha256,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            read_package_manifest_checked(root.path()).is_err(),
+            "builtins manifest must reject nested dotfile paths to match engine inspection"
+        );
+        assert!(!packaged_resources_complete(root.path()));
+    }
+
+    #[test]
+    fn dir_files_match_checked_distinguishes_integrity_from_transient_and_incoming_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        let incoming = dir.path().join("incoming");
+        std::fs::create_dir_all(existing.join("ui")).unwrap();
+        std::fs::create_dir_all(incoming.join("ui")).unwrap();
+        std::fs::write(existing.join("ui/app.luau"), "return { v = 1 }").unwrap();
+        std::fs::write(incoming.join("ui/app.luau"), "return { v = 1 }").unwrap();
+
+        assert_eq!(dir_files_match_checked(&existing, &incoming), Ok(true));
+
+        // Truncated or altered existing file returns Ok(false), signaling replacement.
+        std::fs::write(existing.join("ui/app.luau"), "").unwrap();
+        assert_eq!(dir_files_match_checked(&existing, &incoming), Ok(false));
+        std::fs::write(existing.join("ui/app.luau"), "return { v = 2 }").unwrap();
+        assert_eq!(dir_files_match_checked(&existing, &incoming), Ok(false));
+        std::fs::write(existing.join("ui/app.luau"), "return { v = 1 }").unwrap();
+
+        // Missing or extra file in existing returns Ok(false).
+        std::fs::write(existing.join("ui/extra.luau"), "return {}").unwrap();
+        assert_eq!(dir_files_match_checked(&existing, &incoming), Ok(false));
+        std::fs::remove_file(existing.join("ui/extra.luau")).unwrap();
+        assert_eq!(dir_files_match_checked(&existing, &incoming), Ok(true));
+
+        // Any incoming integrity failure (e.g. missing directory or symlink) returns Err
+        // so callers never delete a healthy destination on a damaged source.
+        assert!(matches!(
+            dir_files_match_checked(&existing, &dir.path().join("missing-incoming")),
+            Err(PackageVerifyError::Integrity(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            // Symlink in existing returns Ok(false), while symlink in incoming returns Err(Integrity).
+            let target_file = dir.path().join("outside.luau");
+            std::fs::write(&target_file, "return { v = 1 }").unwrap();
+            std::fs::remove_file(existing.join("ui/app.luau")).unwrap();
+            std::os::unix::fs::symlink(&target_file, existing.join("ui/app.luau")).unwrap();
+            assert_eq!(dir_files_match_checked(&existing, &incoming), Ok(false));
+            std::fs::remove_file(existing.join("ui/app.luau")).unwrap();
+            std::fs::write(existing.join("ui/app.luau"), "return { v = 1 }").unwrap();
+
+            std::fs::remove_file(incoming.join("ui/app.luau")).unwrap();
+            std::os::unix::fs::symlink(&target_file, incoming.join("ui/app.luau")).unwrap();
+            assert!(matches!(
+                dir_files_match_checked(&existing, &incoming),
+                Err(PackageVerifyError::Integrity(_))
+            ));
+            std::fs::remove_file(incoming.join("ui/app.luau")).unwrap();
+            std::fs::write(incoming.join("ui/app.luau"), "return { v = 1 }").unwrap();
+
+            // Transient permission error on either existing OR incoming returns Err(Transient)
+            // (skipped if running as root where mode 000 is still readable).
+            if unsafe { libc::geteuid() } != 0 {
+                let existing_app = existing.join("ui/app.luau");
+                std::fs::set_permissions(&existing_app, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+                let res = dir_files_match_checked(&existing, &incoming);
+                std::fs::set_permissions(&existing_app, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                assert!(
+                    matches!(res, Err(PackageVerifyError::Transient(_))),
+                    "transient read error on existing must propagate, got {res:?}"
+                );
+
+                let incoming_app = incoming.join("ui/app.luau");
+                std::fs::set_permissions(&incoming_app, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+                let res = dir_files_match_checked(&existing, &incoming);
+                std::fs::set_permissions(&incoming_app, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                assert!(
+                    matches!(res, Err(PackageVerifyError::Transient(_))),
+                    "transient read error on incoming must propagate, got {res:?}"
+                );
+
+                // Finding #10: An early digest difference OR inventory mismatch
+                // on `existing` MUST NOT short-circuit before reading every
+                // remaining file in `incoming` (late unreadable files must
+                // still propagate `Err(Transient)`!).
+                std::fs::write(existing.join("ui/a_early.luau"), "return { old = 1 }").unwrap();
+                std::fs::write(incoming.join("ui/a_early.luau"), "return { new = 2 }").unwrap();
+                let late_incoming = incoming.join("ui/z_late.luau");
+                std::fs::write(&late_incoming, "return { late = true }").unwrap();
+                std::fs::write(existing.join("ui/z_late.luau"), "return { late = true }").unwrap();
+                std::fs::set_permissions(&late_incoming, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+                let res_digest_diff = dir_files_match_checked(&existing, &incoming);
+                // Also remove `z_late.luau` from `existing` to force an inventory mismatch!
+                std::fs::remove_file(existing.join("ui/z_late.luau")).unwrap();
+                let res_inv_diff = dir_files_match_checked(&existing, &incoming);
+                std::fs::set_permissions(&late_incoming, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                assert!(
+                    matches!(res_digest_diff, Err(PackageVerifyError::Transient(_))),
+                    "early digest mismatch must NOT hide later unreadable incoming file: {res_digest_diff:?}"
+                );
+                assert!(
+                    matches!(res_inv_diff, Err(PackageVerifyError::Transient(_))),
+                    "inventory mismatch must NOT hide later unreadable incoming file: {res_inv_diff:?}"
+                );
+            }
+        }
     }
 }

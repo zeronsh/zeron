@@ -39,6 +39,8 @@ pub(crate) struct ChatPersistence {
     write: Mutex<()>,
     wake: Option<mpsc::Sender<()>>,
     cursor_verified: AtomicBool,
+    save_interval: Duration,
+    quiet_for_compaction: Duration,
     #[cfg(test)]
     writes: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -59,6 +61,17 @@ impl ChatPersistence {
         store: Arc<DocsStore>,
         chat_id: String,
         cursor: u64,
+    ) -> Arc<Self> {
+        Self::with_intervals(doc, store, chat_id, cursor, SAVE_INTERVAL, QUIET_FOR_COMPACTION)
+    }
+
+    fn with_intervals(
+        doc: &Arc<SessionDoc>,
+        store: Arc<DocsStore>,
+        chat_id: String,
+        cursor: u64,
+        save_interval: Duration,
+        quiet_for_compaction: Duration,
     ) -> Arc<Self> {
         let verified = store.snapshot_cursor_verified(&chat_id).unwrap_or(false);
         let adopted = store.adopt_loaded_base(&chat_id).filter(|loaded| {
@@ -91,6 +104,8 @@ impl ChatPersistence {
             write: Mutex::new(()),
             wake: runtime.as_ref().map(|_| tx),
             cursor_verified: AtomicBool::new(verified),
+            save_interval,
+            quiet_for_compaction,
             #[cfg(test)]
             writes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -179,6 +194,10 @@ impl ChatPersistence {
     }
 
     async fn run(weak: Weak<Self>, mut rx: mpsc::Receiver<()>) {
+        let (save_interval, quiet_for_compaction) = match weak.upgrade() {
+            Some(this) => (this.save_interval, this.quiet_for_compaction),
+            None => return,
+        };
         loop {
             let compaction_due = match weak.upgrade() {
                 Some(this) => this.compaction_due.load(Ordering::Acquire),
@@ -187,7 +206,7 @@ impl ChatPersistence {
             if compaction_due {
                 tokio::select! {
                     message = rx.recv() => if message.is_none() { return; },
-                    _ = tokio::time::sleep(QUIET_FOR_COMPACTION) => {
+                    _ = tokio::time::sleep(quiet_for_compaction) => {
                         let Some(this) = weak.upgrade() else { return };
                         let permit = this.store.snapshot_writer.clone().lock_owned().await;
                         let job = this.clone();
@@ -205,7 +224,7 @@ impl ChatPersistence {
             } else if rx.recv().await.is_none() {
                 return;
             }
-            let deadline = tokio::time::Instant::now() + SAVE_INTERVAL;
+            let deadline = tokio::time::Instant::now() + save_interval;
             loop {
                 let Some(this) = weak.upgrade() else { return };
                 let urgent = this.urgent.swap(false, Ordering::AcqRel);
@@ -1323,9 +1342,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(DocsStore::open(dir.path()).unwrap());
         let doc = Arc::new(SessionDoc::init("stream").unwrap());
+        let save_interval = Duration::from_millis(50);
+        let quiet_for_compaction = Duration::from_millis(600);
         let persistence = {
             let _guard = runtime.enter();
-            ChatPersistence::new(&doc, store.clone(), "stream".into(), 0)
+            ChatPersistence::with_intervals(
+                &doc,
+                store.clone(),
+                "stream".into(),
+                0,
+                save_interval,
+                quiet_for_compaction,
+            )
+        };
+        let wait_until = |cond: &dyn Fn() -> bool, what: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !cond() {
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
         };
         let mut cursor = 0u64;
         let mut seed = 0x51_7cc1_b727_220a_95u64;
@@ -1343,11 +1378,11 @@ mod tests {
             doc.doc().commit();
             *cursor += 1;
             persistence.applied(*cursor, false);
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(4));
         };
         let whole = || persistence.writes.load(Ordering::Relaxed);
         tick(&mut cursor);
-        std::thread::sleep(Duration::from_millis(1_300));
+        wait_until(&|| whole() >= 1, "initial whole save");
         let first = whole();
         assert_eq!(first, 1);
         for _ in 0..80 {
@@ -1355,11 +1390,16 @@ mod tests {
         }
         assert!(persistence.compaction_due.load(Ordering::Acquire), "the fixture never passed the budget");
         assert_eq!(whole(), first, "a whole save landed while commits kept arriving");
-        std::thread::sleep(QUIET_FOR_COMPACTION + Duration::from_millis(1_500));
+        wait_until(&|| whole() >= first + 1, "quiet compaction whole save");
         assert_eq!(whole(), first + 1, "the deltas weren't folded in when the chat went quiet");
         assert_eq!(store.snapshot_delta_stats("stream").unwrap(), (0, 0));
         for _ in 0..320 {
             tick(&mut cursor);
+        }
+        // Wait at most half the quiet window so only a hard-cap flush can satisfy this assertion.
+        let hard_cap_deadline = std::time::Instant::now() + quiet_for_compaction / 2;
+        while whole() < first + 2 && std::time::Instant::now() < hard_cap_deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
         assert!(whole() >= first + 2, "the hard cap didn't force a whole save");
         persistence.compact_sync();

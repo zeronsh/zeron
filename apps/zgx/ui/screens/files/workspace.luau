@@ -284,15 +284,25 @@ function M.get(key: string, target: Target, name: string): Workspace
 	for d in kept.listings do
 		table.insert(dirs, d)
 	end
-	local function depth(d: string): number
+	local depths: { [string]: number } = {}
+	for _, d in dirs do
 		if d == "." then
-			return -1
+			depths[d] = -1
+		else
+			local n, at = 0, 1
+			while true do
+				local slash = string.find(d, "/", at, true)
+				if not slash then
+					break
+				end
+				n += 1
+				at = slash + 1
+			end
+			depths[d] = n
 		end
-		local _, n = string.gsub(d, "/", "")
-		return n
 	end
 	table.sort(dirs, function(a: string, b: string): boolean
-		local da, db = depth(a), depth(b)
+		local da, db = depths[a], depths[b]
 		if da ~= db then
 			return da < db
 		end
@@ -599,15 +609,21 @@ local function arm_flush(w: Workspace)
 	end)
 end
 
-local function queue(w: Workspace, dir: string)
+local function enqueue(w: Workspace, dir: string): boolean
 	if dir ~= "" then
 		local id = w.model.by_path[dir]
 		if not id or w.model.nodes[id].loaded == false then
-			return
+			return false
 		end
 	end
 	w.queued[dir] = true
-	arm_flush(w)
+	return true
+end
+
+local function queue(w: Workspace, dir: string)
+	if enqueue(w, dir) then
+		arm_flush(w)
+	end
 end
 
 local function set_meta(w: Workspace, path: string, m: Meta)
@@ -802,11 +818,14 @@ function M.save(v: View, path: string, text: string)
 end
 
 function M.resync(w: Workspace)
-	queue(w, "")
+	enqueue(w, "")
 	for _, n in w.model.nodes do
 		if n.dir and n.parent >= 0 and n.loaded ~= false then
-			queue(w, n.path)
+			enqueue(w, n.path)
 		end
+	end
+	if next(w.queued) ~= nil then
+		arm_flush(w)
 	end
 	for _, v in w.views do
 		local d = v.doc:peek()
@@ -816,34 +835,60 @@ function M.resync(w: Workspace)
 	end
 end
 
-function M.apply(w: Workspace, frame: api.Frame)
+function M.apply(w: Workspace, frame: api.Frame, defer_flush: boolean?)
 	if frame.resync or (w.sequence and frame.sequence and frame.sequence ~= w.sequence + 1) then
 		w.sequence = frame.sequence
 		M.resync(w)
 		return
 	end
 	w.sequence = frame.sequence or w.sequence
+	local queued_any = false
+	local has_views = next(w.views) ~= nil
+	local reread_seen: { [View]: { [string]: boolean } }? = nil
 	for _, c in frame.changes do
-		queue(w, parent_of(c.path))
-		if c.old_path then
-			queue(w, parent_of(c.old_path))
+		if enqueue(w, parent_of(c.path)) then
+			queued_any = true
 		end
-		for _, v in w.views do
-			local d = v.doc:peek()
-			if d then
-				if c.kind == "renamed" and c.old_path and under(d.path, c.old_path) then
-					v.active:set(c.path .. string.sub(d.path, #c.old_path + 1))
-				elseif c.kind == "removed" and under(d.path, c.path) then
-					if w.dirty[d.path] and d.state == "ready" then
-						M.mark_deleted(v, d.path)
-					else
-						v.doc:set({ path = d.path, state = "gone", absolute = d.absolute })
+		if c.old_path and enqueue(w, parent_of(c.old_path)) then
+			queued_any = true
+		end
+		if has_views then
+			for _, v in w.views do
+				local d = v.doc:peek()
+				if d then
+					if c.kind == "renamed" and c.old_path and under(d.path, c.old_path) then
+						v.active:set(c.path .. string.sub(d.path, #c.old_path + 1))
+					elseif c.kind == "removed" and under(d.path, c.path) then
+						if reread_seen and reread_seen[v] then
+							reread_seen[v][d.path] = nil
+						end
+						if w.dirty[d.path] and d.state == "ready" then
+							M.mark_deleted(v, d.path)
+						else
+							v.doc:set({ path = d.path, state = "gone", absolute = d.absolute })
+						end
+					elseif (c.kind == "modified" or c.kind == "created" or c.kind == "renamed") and c.path == d.path and not w.saving[d.path] then
+						local seen = reread_seen
+						if not seen then
+							seen = {}
+							reread_seen = seen
+						end
+						local for_view = (seen :: { [View]: { [string]: boolean } })[v]
+						if not for_view then
+							for_view = {}
+							;(seen :: { [View]: { [string]: boolean } })[v] = for_view
+						end
+						if not for_view[d.path] then
+							for_view[d.path] = true
+							reread(v, d.path)
+						end
 					end
-				elseif (c.kind == "modified" or c.kind == "created" or c.kind == "renamed") and c.path == d.path and not w.saving[d.path] then
-					reread(v, d.path)
 				end
 			end
 		end
+	end
+	if queued_any and not defer_flush then
+		arm_flush(w)
 	end
 end
 
@@ -868,7 +913,7 @@ function M.drain(w: Workspace, events: api.Events)
 		if f.n > w.seen then
 			w.seen = f.n
 			if f.key == w.key then
-				M.apply(w, f)
+				M.apply(w, f, true)
 			end
 		end
 	end
@@ -912,8 +957,14 @@ end
 
 local function refused(w: Workspace, what: string, path: string, err: any, dirs: { string })
 	w.problem:set(trouble(what, path, err))
+	local queued_any = false
 	for _, d in dirs do
-		queue(w, d)
+		if enqueue(w, d) then
+			queued_any = true
+		end
+	end
+	if queued_any then
+		arm_flush(w)
 	end
 end
 

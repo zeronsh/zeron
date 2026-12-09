@@ -98,14 +98,11 @@ local function card(row: State<agents.Agent>): Node
 		on_add_to = function(provider: string)
 			agents.sign_in_to(id, provider)
 		end,
-		on_add_key = function(provider: string, key: string, name: string?): any
-			return agents.add_key(id, provider, key, name)
+		on_add_key = function(provider: string, key: string, name: string?, base_url: string?): any
+			return agents.add_key(id, provider, key, name, base_url)
 		end,
 		on_rename = function(acc, name: string): any
 			return agents.rename(id, acc.id, name)
-		end,
-		keys_here = function(): boolean
-			return agents.now:get().target == nil
 		end,
 		key_request = function(): string?
 			local agent, provider = string.match(agents.key_request:get(), "^([^:]+):(.+)$")
@@ -172,7 +169,7 @@ local function install(): Node
 					ui.show(function()
 						return top() ~= a.id
 					end, ds.Settings.Rule()),
-					ds.ProviderCard.InstallRow({ name = a.name, mark = a.mark :: string, manual = not a.can_install }, function()
+					ds.ProviderCard.InstallRow({ id = a.id, name = a.name, mark = a.mark, icon = a.icon, manual = not a.can_install }, function()
 						return row:get().installing
 					end, function()
 						agents.install(a.id)

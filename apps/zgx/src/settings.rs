@@ -21,8 +21,6 @@ const ENGINE_METHODS: &[&str] = &[
     "SetCodeMode",
     "GetZeronMcpOnly",
     "SetZeronMcpOnly",
-    "GetAsyncDelegation",
-    "SetAsyncDelegation",
     "GetBackgroundSettings",
     "SetBackgroundSettings",
     "SetViewportFocus",
@@ -194,6 +192,25 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
             }
         }
         async move { write_ui_settings(changes).map(|()| Value::Nil).map_err(|()| "failed".to_string()) }
+    });
+    host.async_action("errors.get", |_| async {
+        let (enabled, env_disabled) = crate::errors::status();
+        Ok(Value::record([
+            ("enabled", Value::Bool(enabled)),
+            ("envDisabled", Value::Bool(env_disabled)),
+        ]))
+    });
+    host.async_action("errors.set", |on| {
+        let allowed = crate::plugins::preview::refuse("errors.set");
+        let on = matches!(on, Value::Bool(true));
+        async move {
+            allowed?;
+            let (enabled, env_disabled) = crate::errors::set_enabled(on)?;
+            Ok(Value::record([
+                ("enabled", Value::Bool(enabled)),
+                ("envDisabled", Value::Bool(env_disabled)),
+            ]))
+        }
     });
     host.action("sound.play", |kind| {
         let data: &'static [u8] = match text(&kind).as_str() {

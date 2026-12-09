@@ -345,6 +345,8 @@ impl AgentAccounts {
             created_at: None,
             store_key: None,
             user_id: None,
+            credentials_verified: false,
+            source_fingerprint: None,
         })?;
         if self.muse_active().is_none() {
             self.set_muse_active(Some(&id))?;

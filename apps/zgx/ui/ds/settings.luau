@@ -244,9 +244,56 @@ export type EachListOptions = {
 
 function M.EachList(list: State<{ any }>, row: (item: any, i: State<number>, now: State<any>) -> Node, opts: EachListOptions): Node
 	local text = opts.text
+	local unique = ui.computed(function(): { any }
+		local raw = list:get()
+		if type(raw) ~= "table" then
+			return {}
+		end
+		local n_raw = #raw
+		if n_raw == 0 then
+			return raw
+		end
+		if n_raw == 1 then
+			local first = raw[1]
+			if first ~= nil and opts.key(first) ~= nil then
+				return raw
+			end
+		end
+		local seen: { [any]: boolean } = {}
+		local dirty = false
+		for i = 1, n_raw do
+			local item = raw[i]
+			if item == nil then
+				dirty = true
+				break
+			end
+			local k = opts.key(item)
+			if k == nil or seen[k] then
+				dirty = true
+				break
+			end
+			seen[k] = true
+		end
+		if not dirty then
+			return raw
+		end
+		table.clear(seen)
+		local out: { any } = {}
+		for i = 1, n_raw do
+			local item = raw[i]
+			if item ~= nil then
+				local k = opts.key(item)
+				if k ~= nil and not seen[k] then
+					seen[k] = true
+					table.insert(out, item)
+				end
+			end
+		end
+		return out
+	end)
 	return ui.show(
 		function(): boolean
-			return #list:get() > 0
+			return #unique:get() > 0
 		end,
 		ui.column {
 			w_full = true,
@@ -256,24 +303,27 @@ function M.EachList(list: State<{ any }>, row: (item: any, i: State<number>, now
 			border_color = "$zeron.settings.edge",
 			overflow = "hidden",
 			ui.list {
-				data = list,
+				data = unique,
 				key = opts.key,
 				heights = function(): { number }
 					local out: { number } = {}
-					for i, item in list:get() do
+					for i, item in unique:get() do
 						out[i] = opts.height(item) + (if i > 1 then 1 else 0)
 					end
 					return out
 				end,
 				row_text = if text
 					then function(i: number): string
-						local item = list:peek()[i]
+						local item = unique:peek()[i]
 						return if item ~= nil then text(item) else ""
 					end
 					else nil,
 				w_full = true,
 				virtualize = "ancestor",
 				row = function(item: any, i: State<number>, now: State<any>): Node
+					if item == nil then
+						return ui.div {}
+					end
 					return ui.column {
 						w_full = true,
 						ui.show(
@@ -615,7 +665,8 @@ function M.Nav(props: NavProps): Node
 	return ui.column {
 		w = if width
 			then function(): number
-				return math.clamp(width:get(), lo, hi)
+				local w = math.clamp(width:get(), lo, hi)
+				return if props.card then ui.raw(math.max(w - 2, 0), "inside the settings card's 1-point edge") else w
 			end
 			else props.w or 200,
 		h_full = true,

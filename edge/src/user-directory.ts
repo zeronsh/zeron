@@ -3,10 +3,13 @@ import { CARD_SCENES, HOLOS, cardFirstName, deriveCard, type CardFace, type Holo
 import { forgetCard } from "./card-cache";
 import { EARNED_BADGES, V3_BETA, earnsV3Beta, isEarnedBadge } from "./earned-badges";
 import type { Env } from "./env";
+import { TransientDurableObjectError } from "./errors";
+import { callDurableObjectRpc } from "./forward";
 import { json, jsonError } from "./http";
 import { adminAuthorized } from "./cloud/billing";
 import { foldUsername } from "./username";
 import { deleteUserBlobs } from "./user-images";
+import { ensureAccountPurge } from "./account-purge";
 
 export const USER_DIRECTORY_NAME = "users1";
 
@@ -184,6 +187,20 @@ export type ImageReservation = "ok" | "too_many" | "too_large" | "rate_limited" 
 const fullName = (first: string | null, last: string | null): string | null =>
   [first, last].filter(Boolean).join(" ") || null;
 
+export type AccountDeletionSource = "self" | "admin" | "workos";
+
+export interface AccountDeletion {
+  readonly id: string;
+  readonly userId: string;
+  readonly source: AccountDeletionSource;
+  readonly requestedBy: string;
+  readonly requestedAt: number;
+  readonly status: "running" | "done" | "failed";
+  readonly finishedAt: number | null;
+  readonly report: Readonly<Record<string, number>> | null;
+  readonly error: string | null;
+}
+
 export class UserDirectory extends DurableObject<Env> {
   private readonly usernameAttempts = new Map<string, { windowStart: number; count: number }>();
 
@@ -246,7 +263,69 @@ export class UserDirectory extends DurableObject<Env> {
       org_id TEXT PRIMARY KEY, holder TEXT NOT NULL, expires_at INTEGER NOT NULL)`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS invite_quota_day (
       user_id TEXT PRIMARY KEY, window_start INTEGER NOT NULL, sent INTEGER NOT NULL)`);
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS account_deletions (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL, source TEXT NOT NULL, requested_by TEXT NOT NULL,
+      requested_at INTEGER NOT NULL, status TEXT NOT NULL, finished_at INTEGER, report TEXT, error TEXT)`);
+    this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS account_deletions_user ON account_deletions(user_id)");
     this.backfillEarnedBadges();
+  }
+
+  /** Every username this user has held, live or retired (public card images are filed under them). */
+  usernamesOf(userId: string): string[] {
+    return [...this.ctx.storage.sql.exec("SELECT username FROM usernames WHERE user_id = ?", userId)].map(
+      (row) => row.username as string
+    );
+  }
+
+  /** Every organization the directory has seen this user in, live or since removed. */
+  knownOrgIds(userId: string): string[] {
+    return [
+      ...this.ctx.storage.sql.exec("SELECT DISTINCT org_id FROM organization_memberships WHERE user_id = ?", userId)
+    ].map((row) => row.org_id as string);
+  }
+
+  // The account deletion log keeps only the pseudonymous user ID, who asked
+  // (the user themselves, or the admin's email), and what was removed — never
+  // the deleted user's email or name.
+  recordDeletion(entry: { id: string; userId: string; source: AccountDeletionSource; requestedBy: string }): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO account_deletions (id, user_id, source, requested_by, requested_at, status)
+       VALUES (?, ?, ?, ?, ?, 'running') ON CONFLICT (id) DO NOTHING`,
+      entry.id,
+      entry.userId,
+      entry.source,
+      entry.requestedBy,
+      Date.now()
+    );
+  }
+
+  finishDeletion(id: string, status: "done" | "failed", report: Readonly<Record<string, number>> | null, error?: string): void {
+    this.ctx.storage.sql.exec(
+      "UPDATE account_deletions SET status = ?, finished_at = ?, report = ?, error = ? WHERE id = ?",
+      status,
+      Date.now(),
+      JSON.stringify(report ?? null),
+      error ?? null,
+      id
+    );
+  }
+
+  deletions(limit = 50, userId?: string): AccountDeletion[] {
+    const capped = Math.max(1, Math.min(limit, 500));
+    const rows = userId
+      ? this.ctx.storage.sql.exec("SELECT * FROM account_deletions WHERE user_id = ? ORDER BY requested_at DESC LIMIT ?", userId, capped)
+      : this.ctx.storage.sql.exec("SELECT * FROM account_deletions ORDER BY requested_at DESC LIMIT ?", capped);
+    return [...rows].map((row) => ({
+      id: row.id as string,
+      userId: row.user_id as string,
+      source: row.source as AccountDeletionSource,
+      requestedBy: row.requested_by as string,
+      requestedAt: row.requested_at as number,
+      status: row.status as AccountDeletion["status"],
+      finishedAt: (row.finished_at as number | null) ?? null,
+      report: typeof row.report === "string" ? (JSON.parse(row.report) as Record<string, number> | null) : null,
+      error: (row.error as string | null) ?? null
+    }));
   }
 
   private backfillEarnedBadges(): void {
@@ -768,13 +847,16 @@ export class UserDirectory extends DurableObject<Env> {
     });
   }
 
-  dropImage(userId: string, imageKey: string): void {
-    this.ctx.storage.sql.exec(
-      "UPDATE user_images SET deleted_at = ? WHERE image_key = ? AND user_id = ? AND deleted_at IS NULL",
-      Date.now(),
-      imageKey,
-      userId
-    );
+  dropImage(userId: string, imageKey: string): boolean {
+    const rows = this.ctx.storage.sql
+      .exec(
+        "UPDATE user_images SET deleted_at = ? WHERE image_key = ? AND user_id = ? AND deleted_at IS NULL RETURNING image_key",
+        Date.now(),
+        imageKey,
+        userId
+      )
+      .toArray();
+    return rows.length > 0;
   }
 
   takeImages(userId: string): string[] {
@@ -1079,6 +1161,27 @@ export class UserDirectory extends DurableObject<Env> {
 export const userDirectoryStub = (env: Pick<Env, "USER_DIRECTORY">) =>
   env.USER_DIRECTORY ? env.USER_DIRECTORY.get(env.USER_DIRECTORY.idFromName(USER_DIRECTORY_NAME)) : undefined;
 
+/** Invoke a `UserDirectory` DO RPC with DO-boundary transient disconnect
+ * handling and explicit replay safety (fresh stub retry on safe reads,
+ * single-attempt 503 + grouped warning on writes). */
+export const callUserDirectory = <R>(
+  env: Pick<Env, "USER_DIRECTORY">,
+  call: (directory: DurableObjectStub<UserDirectory>) => R,
+  options: { readonly safeToRetry: boolean }
+): Promise<Awaited<R>> =>
+  callDurableObjectRpc(
+    () => {
+      const stub = userDirectoryStub(env);
+      if (!stub) throw new Error("USER_DIRECTORY binding unavailable");
+      return stub;
+    },
+    call,
+    options
+  );
+
+// ── webhook signature ───────────────────────────────────────────────────────
+
+/** How far a webhook's signed timestamp may drift (the WorkOS SDK default). */
 export const WORKOS_SIGNATURE_TOLERANCE_MS = 180_000;
 
 const hex = (bytes: ArrayBuffer): string =>
@@ -1211,11 +1314,13 @@ const earnedBadgeError = (id: string): Response =>
 
 const handleBadgeRoute = async (
   request: Request,
-  directory: DurableObjectStub<UserDirectory>,
+  env: Env,
   action: string
 ): Promise<Response> => {
   if (action === "") {
-    if (request.method === "GET") return json({ badges: await directory.listBadges() });
+    if (request.method === "GET") {
+      return json({ badges: await callUserDirectory(env, (d) => d.listBadges(), { safeToRetry: true }) });
+    }
     if (request.method !== "POST") return jsonError(405, "method_not_allowed", "GET or POST only.");
     const body = await readJson(request);
     const description = optionalText(body?.description, 500);
@@ -1233,7 +1338,8 @@ const handleBadgeRoute = async (
       return jsonError(400, "bad_request", "Expected {id (a-z, 0-9, -), name, description?, icon?}.");
     }
     if (isEarnedBadge(body.id)) return earnedBadgeError(body.id);
-    return json(await directory.defineBadge({ id: body.id, name: body.name.trim(), description, icon }));
+    const badgeInput = { id: body.id, name: body.name.trim(), description, icon };
+    return json(await callUserDirectory(env, (d) => d.defineBadge(badgeInput), { safeToRetry: false }));
   }
   if (action !== "grant" && action !== "revoke") return jsonError(404, "not_found", "Not found.");
   if (request.method !== "POST") return jsonError(405, "method_not_allowed", "POST only.");
@@ -1258,20 +1364,27 @@ const handleBadgeRoute = async (
       `Expected {badgeId, userIds (1–${MAX_BADGE_USERS} user ids${action === "grant" ? ' or "all"' : ""})${action === "grant" ? ", note?" : ""}}.`
     );
   }
+  const badgeId = body.badgeId;
   const ids = userIds === "all" ? "all" : [...new Set(userIds as string[])];
-  if (action === "revoke") return json({ revoked: await directory.revokeBadge(body.badgeId, ids as string[]) });
-  if (isEarnedBadge(body.badgeId)) {
-    if (ids === "all") return earnedBadgeError(body.badgeId);
-    return json({ granted: await directory.restoreEarnedBadge(body.badgeId, ids) });
+  if (action === "revoke") {
+    return json({
+      revoked: await callUserDirectory(env, (d) => d.revokeBadge(badgeId, ids as string[]), { safeToRetry: false })
+    });
   }
-  const granted = await directory.grantBadge(body.badgeId, ids, note);
+  if (isEarnedBadge(badgeId)) {
+    if (ids === "all") return earnedBadgeError(badgeId);
+    return json({
+      granted: await callUserDirectory(env, (d) => d.restoreEarnedBadge(badgeId, ids), { safeToRetry: false })
+    });
+  }
+  const granted = await callUserDirectory(env, (d) => d.grantBadge(badgeId, ids, note), { safeToRetry: false });
   if (granted === undefined) return jsonError(404, "unknown_badge", "Define the badge first (POST /admin/badges).");
   return json({ granted });
 };
 
 const handleUsernameAdminRoute = async (
   request: Request,
-  directory: DurableObjectStub<UserDirectory>,
+  env: Env,
   action: string
 ): Promise<Response> => {
   if (action !== "set" && action !== "clear" && action !== "face") return jsonError(404, "not_found", "Not found.");
@@ -1286,21 +1399,35 @@ const handleUsernameAdminRoute = async (
       return jsonError(400, "bad_request", `Expected scene: null or 0–${CARD_SCENES - 1}.`);
     if (holo !== null && !(HOLOS as readonly unknown[]).includes(holo))
       return jsonError(400, "bad_request", `Expected holo: null or one of ${HOLOS.join(", ")}.`);
-    const username = await directory.setCardFace(userId, scene as number | null, holo as Holo | null);
+    const username = await callUserDirectory(
+      env,
+      (d) => d.setCardFace(userId, scene as number | null, holo as Holo | null),
+      { safeToRetry: false }
+    );
     if (username === undefined) return jsonError(404, "unknown_user", "That user isn't in the directory.");
     if (!username) return json({ username: null });
     await forgetCard(username);
-    return json(await directory.card(username));
+    try {
+      return json(await callUserDirectory(env, (d) => d.card(username), { safeToRetry: true }));
+    } catch (err) {
+      if (err instanceof TransientDurableObjectError) {
+        throw new TransientDurableObjectError(err.cause, { safeToRetry: false, afterRetry: err.afterRetry });
+      }
+      throw err;
+    }
   }
   if (action === "clear") {
-    const cleared = await directory.clearUsername(userId, body?.release === true);
+    const release = body?.release === true;
+    const cleared = await callUserDirectory(env, (d) => d.clearUsername(userId, release), { safeToRetry: false });
     if (cleared) await forgetCard(cleared);
     return json({ cleared });
   }
   const username = foldUsername(body?.username);
   if (!username) return jsonError(400, "bad_request", "Expected {userId, username (3–20 letters, digits, _ or -)}.");
-  const previous = await directory.username(userId);
-  const result = await directory.setUsername(userId, username, CARD_SCENES);
+  const previous = await callUserDirectory(env, (d) => d.username(userId), { safeToRetry: true });
+  const result = await callUserDirectory(env, (d) => d.setUsername(userId, username, CARD_SCENES), {
+    safeToRetry: false
+  });
   if (result.error === "unknown_user") return jsonError(404, result.error, "That user isn't in the directory.");
   if (result.error) return jsonError(409, result.error, "That username can't go to this user.");
   await Promise.all([forgetCard(username), previous && forgetCard(previous)]);
@@ -1325,14 +1452,13 @@ export const handleUserDirectoryRoute = async (
     if (!(await adminAuthorized(request, env.ADMIN_TOKEN))) {
       return jsonError(401, "unauthenticated", "Admin token required.");
     }
-    const directory = userDirectoryStub(env);
-    if (!directory) return jsonError(503, "unavailable", "The user directory isn't set up on this server.");
-    if (badgeAction !== undefined) return handleBadgeRoute(request, directory, badgeAction);
-    if (usernameAction !== undefined) return handleUsernameAdminRoute(request, directory, usernameAction);
+    if (!env.USER_DIRECTORY) return jsonError(503, "unavailable", "The user directory isn't set up on this server.");
+    if (badgeAction !== undefined) return handleBadgeRoute(request, env, badgeAction);
+    if (usernameAction !== undefined) return handleUsernameAdminRoute(request, env, usernameAction);
     if (request.method !== "GET") return jsonError(405, "method_not_allowed", "GET only.");
     const csv = url.searchParams.get("format") === "csv";
     if (url.pathname === "/admin/organizations") {
-      const organizations = await directory.listOrganizations();
+      const organizations = await callUserDirectory(env, (d) => d.listOrganizations(), { safeToRetry: true });
       if (!csv) return json({ count: organizations.length, organizations });
       return csvResponse(
         "zeron-organizations.csv",
@@ -1354,7 +1480,7 @@ export const handleUserDirectoryRoute = async (
         ])
       );
     }
-    const users = await directory.list();
+    const users = await callUserDirectory(env, (d) => d.list(), { safeToRetry: true });
     if (!csv) return json({ count: users.length, users });
     return csvResponse(
       "zeron-users.csv",
@@ -1421,6 +1547,16 @@ export const handleUserDirectoryRoute = async (
         const username = await directory.remove(user, deletedAt);
         if (username) await forgetCard(username);
         await deleteUserBlobs(env, user.id, photoKey, images);
+        // A user deleted straight from the WorkOS dashboard still gets their
+        // chats, devices and credentials purged; for deletions we started this
+        // finds the run already recorded and does nothing.
+        await ensureAccountPurge(env, {
+          userId: user.id,
+          orgIds: [],
+          source: "workos",
+          requestedBy: "workos:user.deleted",
+          email: user.email
+        });
       });
     }
     case "organization.created":

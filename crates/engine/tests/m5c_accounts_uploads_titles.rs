@@ -56,6 +56,7 @@ fn write_claude_login(config: &AgentAccountsConfig, email: &str, uuid: &str, tok
         config.claude_config_dir.join(".credentials.json"),
         serde_json::json!({
             "claudeAiOauth": {
+                "accountUuid": uuid,
                 "accessToken": token,
                 "refreshToken": format!("refresh-{token}"),
                 "expiresAt": 4_102_444_800_000i64,
@@ -294,6 +295,7 @@ async fn claude_account_switch_keeps_live_mcp_oauth() {
         &creds_file,
         serde_json::json!({
             "claudeAiOauth": {
+                "accountUuid": "uuid-alice",
                 "accessToken": "token-alice",
                 "refreshToken": "refresh-token-alice",
                 "expiresAt": 4_102_444_800_000i64,
@@ -319,6 +321,7 @@ async fn claude_account_switch_keeps_live_mcp_oauth() {
         &creds_file,
         serde_json::json!({
             "claudeAiOauth": {
+                "accountUuid": "uuid-bob",
                 "accessToken": "token-bob",
                 "refreshToken": "refresh-token-bob",
                 "expiresAt": 4_102_444_800_000i64,
@@ -371,6 +374,7 @@ async fn claude_account_switch_keeps_mcp_when_target_slot_has_none() {
         &creds_file,
         serde_json::json!({
             "claudeAiOauth": {
+                "accountUuid": "uuid-bob",
                 "accessToken": "token-bob",
                 "refreshToken": "refresh-token-bob",
                 "expiresAt": 4_102_444_800_000i64,

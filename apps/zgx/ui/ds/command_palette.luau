@@ -165,11 +165,12 @@ local function is_start(s: string, i: number): boolean
 	return not ((b >= 48 and b <= 57) or (b >= 97 and b <= 122))
 end
 
-local function acronym(field: string, term: string): { number }?
-	local out = table.create(#term, 0)
+local acronym_buf: { number } = {}
+local function acronym(field: string, chars: { string }): { number }?
+	local n = #chars
 	local from = 1
-	for k = 1, #term do
-		local c = string.sub(term, k, k)
+	for k = 1, n do
+		local c = chars[k]
 		local found: number? = nil
 		local p = from
 		while true do
@@ -186,13 +187,16 @@ local function acronym(field: string, term: string): { number }?
 		if not found then
 			return nil
 		end
-		out[k] = found
+		acronym_buf[k] = found
 		from = found + 1
 	end
+	local out = table.create(n, 0)
+	table.move(acronym_buf, 1, n, 1, out)
 	return out
 end
 
-local function match(field: string, term: string): (number, { number }?)
+local subseq_buf: { number } = {}
+local function match(field: string, term: string, chars: { string }, allow_scattered: boolean): (number, { number }?)
 	local n = #term
 	local at, best = 1, 0
 	local where: number? = nil
@@ -211,7 +215,7 @@ local function match(field: string, term: string): (number, { number }?)
 		at = i + 1
 	end
 	if n > 1 and best < 1.3 then
-		local a = acronym(field, term)
+		local a = acronym(field, chars)
 		if a then
 			return 1.3, a
 		end
@@ -223,27 +227,29 @@ local function match(field: string, term: string): (number, { number }?)
 		end
 		return best, out
 	end
-	if n < 2 then
+	if not allow_scattered or n < 2 then
 		return 0, nil
 	end
-	local out = table.create(n, 0)
 	local from = 1
 	for k = 1, n do
-		local i = string.find(field, string.sub(term, k, k), from, true)
+		local i = string.find(field, chars[k], from, true)
 		if not i then
 			return 0, nil
 		end
-		out[k] = i
+		subseq_buf[k] = i
 		from = i + 1
 	end
-	if out[n] - out[1] + 1 > n * 4 then
+	if subseq_buf[n] - subseq_buf[1] + 1 > n * 4 then
 		return 0, nil
 	end
+	local out = table.create(n, 0)
 	local starts, runs = 0, 0
-	for k, i in out do
+	for k = 1, n do
+		local i = subseq_buf[k]
+		out[k] = i
 		if is_start(field, i) then
 			starts += 1
-		elseif k > 1 and out[k - 1] == i - 1 then
+		elseif k > 1 and subseq_buf[k - 1] == i - 1 then
 			runs += 1
 		end
 	end
@@ -295,27 +301,49 @@ local function prepare(item: Item): Prepared
 	end
 	local joined = table.concat(all, "\n")
 	local initials = {}
-	for word in string.gmatch(joined, "%w+") do
-		table.insert(initials, string.sub(word, 1, 1))
+	local in_word = false
+	for i = 1, #joined do
+		local b = string.byte(joined, i) :: number
+		local alnum = (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or (b >= 65 and b <= 90)
+		if alnum then
+			if not in_word then
+				table.insert(initials, string.char(b))
+				in_word = true
+			end
+		else
+			in_word = false
+		end
 	end
 	p = { fields = f, all = joined, label = label, initials = table.concat(initials) }
 	prepared[item] = p
 	return p
 end
 
-type Term = { text: string, scattered: string, starts: string? }
+type Term = { text: string, chars: { string }, starts: string? }
 local function terms_of(q: string): { Term }
 	local out: { Term } = {}
 	for word in string.gmatch(string.lower(q), "%S+") do
-		local parts = {}
-		for k = 1, #word do
-			local c = string.sub(word, k, k)
-			table.insert(parts, if string.find(c, "%p") then "%" .. c else c)
+		local n = #word
+		local chars = table.create(n, "")
+		for k = 1, n do
+			chars[k] = string.sub(word, k, k)
 		end
-		local starts = if #word == 1 then word else nil
-		table.insert(out, { text = word, scattered = table.concat(parts, ".-"), starts = starts })
+		local starts = if n == 1 then word else nil
+		table.insert(out, { text = word, chars = chars, starts = starts })
 	end
 	return out
+end
+
+local function has_subseq(field: string, chars: { string }): boolean
+	local from = 1
+	for k = 1, #chars do
+		local i = string.find(field, chars[k], from, true)
+		if not i then
+			return false
+		end
+		from = i + 1
+	end
+	return true
 end
 
 local function score(item: Item, terms: { Term }): (number?, { [string]: { number } }?)
@@ -325,7 +353,7 @@ local function score(item: Item, terms: { Term }): (number?, { [string]: { numbe
 			if not string.find(p.initials, term.starts, 1, true) then
 				return nil, nil
 			end
-		elseif not string.find(p.all, term.text, 1, true) and not string.find(p.label, term.scattered) then
+		elseif not string.find(p.all, term.text, 1, true) and not has_subseq(p.label, term.chars) then
 			return nil, nil
 		end
 	end
@@ -334,7 +362,7 @@ local function score(item: Item, terms: { Term }): (number?, { [string]: { numbe
 	for _, term in terms do
 		local best, best_key, best_at = 0, nil, nil
 		for _, field in p.fields do
-			local m, at = match(field.text, term.text)
+			local m, at = match(field.text, term.text, term.chars, field.key == "label")
 			if field.key ~= "label" and (m <= 0.8 or (m < 1.3 and #term.text < 3)) then
 				m = 0
 			end
@@ -539,6 +567,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 	local heights: { number } = {}
 	local by_key: { [string]: Row } = {}
 	local nav: { string } = {}
+	local nav_index: { [string]: number } = {}
 	local index_of: { [string]: number } = {}
 	local head_of: { [string]: number } = {}
 	local hits_of: { [string]: { [string]: { number } } } = {}
@@ -705,11 +734,13 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 						taken[h.item] = true
 					end
 				end
-				if sc == "all" then
+				if sc == "all" and #used > 0 then
 					local recent_s = section("Recent", 0)
 					local by: { [string]: Hit } = {}
 					for _, h in found do
-						by[h.item.id] = h
+						if used_at[h.item.id] then
+							by[h.item.id] = h
+						end
 					end
 					for _, id in used do
 						local h = by[id]
@@ -760,6 +791,12 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 				end
 				return a.first < b.first
 			end)
+			if #acronym_buf > 64 then
+				acronym_buf = {}
+			end
+			if #subseq_buf > 64 then
+				subseq_buf = {}
+			end
 		end
 		for _, s in sections do
 			s.total = #s.hits
@@ -822,6 +859,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		end
 		local new_heights = table.create(#new_rows, 0)
 		local new_nav: { string } = {}
+		local new_nav_index: { [string]: number } = {}
 		local new_by_key: { [string]: Row } = {}
 		local new_index: { [string]: number } = {}
 		local new_head: { [string]: number } = {}
@@ -834,6 +872,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 				head_at = i
 			elseif r.kind == "item" or r.kind == "more" then
 				table.insert(new_nav, r.key)
+				new_nav_index[r.key] = #new_nav
 				if head_at then
 					new_head[r.key] = head_at
 				end
@@ -841,7 +880,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			end
 			y += r.h
 		end
-		rows, heights, by_key, nav, index_of, head_of = new_rows, new_heights, new_by_key, new_nav, new_index, new_head
+		rows, heights, by_key, nav, nav_index, index_of, head_of = new_rows, new_heights, new_by_key, new_nav, new_nav_index, new_index, new_head
 
 		local fresh = q ~= last_query or d ~= last_depth or sc ~= last_scope
 		last_query, last_depth, last_scope = q, d, sc
@@ -914,7 +953,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			list:scroll_to_row(head, { align = "nearest" })
 		end
 		local sign = if (by or 0) < 0 then -1 else 1
-		local at = table.find(nav, key)
+		local at = nav_index[key]
 		local following = if at then nav[at + sign] else nil
 		local ahead = if following then index_of[following] else nil
 		list:scroll_to_row(i, { align = "nearest" })
@@ -925,7 +964,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		if n == 0 then
 			return
 		end
-		local at = table.find(nav, hi:peek() or "") or 0
+		local at = nav_index[hi:peek() or ""] or 0
 		local i
 		if math.abs(by) > 1 then
 			i = math.clamp((if at == 0 then 1 else at) + by, 1, n)

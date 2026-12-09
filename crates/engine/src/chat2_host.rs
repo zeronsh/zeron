@@ -97,6 +97,9 @@ impl EngineChatSink {
             }
         }
         self.persistence.applied(cursor, false);
+        if let Some(handle) = self.handle.upgrade() {
+            handle.wake_checkpoint_if_parked_for_size();
+        }
         RowImportOutcome::Applied
     }
 
@@ -114,33 +117,32 @@ impl ChatDocSink for EngineChatSink {
     }
 
     fn pending_updates(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
-        let rejected = self
-            .store
-            .rejected_chat_updates(&self.chat_id)
-            .map_err(|e| e.to_string())?;
-        let pending = self
-            .store
-            .pending_chat_updates(&self.chat_id)
-            .map_err(|e| e.to_string())?;
-        let mut updates = Vec::new();
-        for (id, bytes) in pending {
-            if bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES {
-                self.store
-                    .reject_chat_update(&self.chat_id, &id)
-                    .map_err(|e| e.to_string())?;
-            } else if !rejected.iter().any(|(r, _)| r == &id) {
-                updates.push((id, bytes));
+        match self.handle.upgrade() {
+            Some(handle) => {
+                let (updates, _) = handle.select_uploadable_prefix(&self.store)?;
+                Ok(handle.uploadable_updates(updates))
             }
+            None => Ok(select_uploadable_prefix_in_store(&self.store, &self.chat_id)?.0),
         }
-        if let Some(handle) = self.handle.upgrade() {
-            updates = handle.uploadable_updates(updates);
-        }
-        Ok(updates)
     }
     fn reject_update(&self, batch_id: &str) -> Result<(), String> {
-        self.store
-            .reject_chat_update(&self.chat_id, batch_id)
-            .map_err(|e| e.to_string())
+        match self.handle.upgrade() {
+            Some(handle) => handle.record_durable_rejection(&self.store, batch_id),
+            None => self
+                .store
+                .reject_chat_update(&self.chat_id, batch_id)
+                .map_err(|e| e.to_string()),
+        }
+    }
+    fn park_undurable_updates(&self, updates: Vec<(String, Vec<u8>)>) {
+        if let Some(handle) = self.handle.upgrade() {
+            handle.park_undurable_updates(updates);
+        }
+    }
+    fn resume_after_rejection(&self) {
+        if let Some(handle) = self.handle.upgrade() {
+            handle.release_checkpoint_barrier(&self.store);
+        }
     }
     fn persist_update(&self, batch_id: &str, bytes: &[u8]) -> Result<(), String> {
         self.store
@@ -179,10 +181,20 @@ impl ChatDocSink for EngineChatSink {
             self.persist_with_cursor(cursor);
             Ok(())
         };
-        match self.handle.upgrade() {
+        let result = match self.handle.upgrade() {
             Some(handle) => handle.import_transcript(import),
             None => import(),
+        };
+        if result.is_ok()
+            && let Some(handle) = self.handle.upgrade()
+            && handle.has_checkpoint_barrier()
+        {
+            handle.wake_checkpoint_if_parked_for_size();
+            if let Ok(meta) = loro::LoroDoc::decode_import_blob_meta(bytes, true) {
+                handle.retire_covered_rejections(&self.store, &meta.partial_end_vv);
+            }
         }
+        result
     }
 
     fn contains_frontier(&self, frontier: &[u8]) -> bool {
@@ -200,6 +212,22 @@ impl ChatDocSink for EngineChatSink {
             return false;
         }
         doc.doc().oplog_vv().includes_vv(&vv)
+    }
+
+    fn observe_checkpoint_frontier(&self, frontier: &[u8]) {
+        let Some(handle) = self.handle.upgrade() else {
+            return;
+        };
+        if !handle.has_checkpoint_barrier() || frontier.is_empty() {
+            return;
+        }
+        let Ok(vv) = loro::VersionVector::decode(frontier) else {
+            return;
+        };
+        if vv.is_empty() {
+            return;
+        }
+        handle.retire_covered_rejections(&self.store, &vv);
     }
 
     fn advance_cursor(&self, cursor: u64) {
@@ -247,21 +275,21 @@ impl ChatDocSink for EngineChatSink {
             } else {
                 ""
             };
-            let before = doc.doc().oplog_vv();
-            match doc.import_with(bytes, origin) {
+            let status = match doc.import_with(bytes, origin) {
                 Ok(status) if status.pending.is_some() => {
                     if let Err(err) = self.store.journal_chat_inbox(&parked_inbox(&self.chat_id), bytes) {
                         tracing::warn!(chat = %self.chat_id, %err, "chat relay: parked journal write failed");
                     }
                     return RelayImport::Parked;
                 }
-                Ok(_) => {}
+                Ok(status) => status,
                 Err(err) => {
                     tracing::warn!(chat = %self.chat_id, error = %err, "chat relay: import failed");
                     return RelayImport::Unreadable;
                 }
-            }
-            if doc.doc().oplog_vv() != before {
+            };
+            let applied = !status.success.is_empty();
+            if applied {
                 match self.store.journal_chat_inbox(&self.chat_id, bytes) {
                     Ok(ordinal) => {
                         if let Some(handle) = self.handle.upgrade() {
@@ -273,16 +301,45 @@ impl ChatDocSink for EngineChatSink {
             }
             self.persistence.dirty(false);
             if let Some(handle) = self.handle.upgrade()
-                && handle.republishes_imports()
-                && doc.doc().oplog_vv() != before
-                && let Ok(delta) = doc.export(loro::ExportMode::updates(&before))
+                && applied
             {
-                handle.republish(delta);
+                handle.wake_checkpoint_if_parked_for_size();
+                if handle.republishes_imports() {
+                    if let Ok(exported) = export_version_range_capped(doc.doc(), &status.success) {
+                        match exported {
+                            CappedExport::Chunks(chunks) => {
+                                handle.republish_chunks(&self.store, chunks);
+                            }
+                            CappedExport::NeedsCheckpoint { blob } => {
+                                tracing::warn!(
+                                    chat = %self.chat_id,
+                                    bytes = blob.len(),
+                                    "chat2: indivisible relay import exceeds row cap; routing to checkpoint recovery"
+                                );
+                                handle.enqueue_checkpoint_obligation(&self.store, blob);
+                            }
+                        }
+                    }
+                } else if handle.is_relay_host()
+                    && bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES / 2
+                    && let Ok(CappedExport::NeedsCheckpoint { blob }) =
+                        export_version_range_capped(doc.doc(), &status.success)
+                {
+                    tracing::warn!(
+                        chat = %self.chat_id,
+                        bytes = blob.len(),
+                        "chat2: indivisible relay import exceeds row cap on relay host; routing to checkpoint recovery"
+                    );
+                    handle.enqueue_checkpoint_obligation(&self.store, blob);
+                }
             }
             RelayImport::Applied
         };
         match self.handle.upgrade() {
-            Some(handle) => handle.import_transcript(import),
+            Some(handle) => {
+                let _publish_guard = handle.begin_relay_import_publish(self.store.clone());
+                handle.import_transcript(import)
+            }
             None => import(),
         }
     }
@@ -327,7 +384,7 @@ impl CheckpointFetcher for EdgeCheckpointFetcher {
         );
         Box::pin(async move {
             let mut got: Vec<u8> = Vec::new();
-            let mut seen_seq: Option<String> = None;
+            let mut seen_etag: Option<String> = None;
             let mut last_failure = None;
             for _attempt in 0..4 {
                 let _permit = zeron_sync::budget::shared().http(priority).await?;
@@ -337,7 +394,13 @@ impl CheckpointFetcher for EdgeCheckpointFetcher {
                     .bearer_auth(&bearer)
                     .timeout(std::time::Duration::from_secs(300));
                 if !got.is_empty() {
-                    req = req.header("range", format!("bytes={}-", got.len()));
+                    if let Some(etag) = &seen_etag {
+                        req = req
+                            .header("range", format!("bytes={}-", got.len()))
+                            .header("if-range", etag);
+                    } else {
+                        got.clear();
+                    }
                 }
                 let res = match req.send().await {
                     Ok(res) => res,
@@ -348,26 +411,32 @@ impl CheckpointFetcher for EdgeCheckpointFetcher {
                         continue;
                     }
                 };
-                let seq = res
+                let etag = res
                     .headers()
-                    .get("x-chat2-checkpoint-seq")
+                    .get("etag")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
-                if seq.is_some() && seen_seq.is_some() && seq != seen_seq {
-                    tracing::info!(
-                        resumed_at = got.len(),
-                        "chat2 checkpoint replaced mid-download; restarting from 0"
-                    );
-                    got.clear();
-                    seen_seq = seq;
-                    continue;
-                }
-                if seq.is_some() {
-                    seen_seq = seq;
-                }
                 match res.status().as_u16() {
-                    200 => got.clear(),
-                    206 => {}
+                    200 => {
+                        got.clear();
+                        seen_etag = etag;
+                    }
+                    206 => {
+                        if seen_etag.is_none() || etag != seen_etag {
+                            tracing::info!(
+                                resumed_at = got.len(),
+                                "chat2 checkpoint replaced mid-download; restarting from 0"
+                            );
+                            got.clear();
+                            seen_etag = None;
+                            continue;
+                        }
+                    }
+                    416 if !got.is_empty() => {
+                        got.clear();
+                        seen_etag = None;
+                        continue;
+                    }
                     416 => return Err(SyncError::Protocol("checkpoint range beyond end".into())),
                     404 => return Err(SyncError::Protocol("no checkpoint".into())),
                     code => return Err(SyncError::Protocol(format!("checkpoint HTTP {code}"))),
@@ -473,10 +542,11 @@ impl EdgeChatTransport {
                 .await
                 .map_err(|e| SyncError::WebSocket(describe_http_error(e)))?;
             if !res.status().is_success() {
-                return Err(SyncError::Protocol(format!(
-                    "chat pull http {}",
-                    res.status()
-                )));
+                return Err(zeron_sync::http_status_error(
+                    "chat pull",
+                    res.status(),
+                    res.headers(),
+                ));
             }
             let bytes = res
                 .bytes()
@@ -523,10 +593,11 @@ impl zeron_sync::chat_client::ChatTransport for EdgeChatTransport {
                 .await
                 .map_err(|e| SyncError::WebSocket(describe_http_error(e)))?;
             if !res.status().is_success() {
-                return Err(SyncError::Protocol(format!(
-                    "chat push http {}",
-                    res.status()
-                )));
+                return Err(zeron_sync::http_status_error(
+                    "chat push",
+                    res.status(),
+                    res.headers(),
+                ));
             }
             res.text()
                 .await
@@ -684,96 +755,47 @@ mod tests {
     }
 }
 
-pub(crate) fn publication_updates(doc: &loro::LoroDoc) -> Result<Vec<Vec<u8>>, String> {
-    fn split(
-        doc: &loro::LoroDoc,
-        peer: u64,
-        start: i32,
-        end: i32,
-        out: &mut Vec<Vec<u8>>,
-    ) -> Result<(), String> {
-        let bytes = doc
-            .export(loro::ExportMode::updates_in_range(vec![loro::IdSpan::new(
-                peer, start, end,
-            )]))
-            .map_err(|e| e.to_string())?;
-        if bytes.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES || end - start <= 1 {
-            out.push(bytes);
-        } else {
-            let middle = start + (end - start) / 2;
-            split(doc, peer, start, middle, out)?;
-            split(doc, peer, middle, end, out)?;
+pub(crate) fn select_uploadable_prefix_in_store(
+    store: &DocsStore,
+    chat_id: &str,
+) -> Result<(Vec<(String, Vec<u8>)>, bool), String> {
+    let pending = store
+        .pending_uploadable_chat_updates(chat_id)
+        .map_err(|e| e.to_string())?;
+    let mut updates = Vec::new();
+    let mut promoted_oversized = false;
+    for (id, bytes) in pending {
+        if bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES {
+            store
+                .reject_chat_update(chat_id, &id)
+                .map_err(|e| e.to_string())?;
+            promoted_oversized = true;
+            break;
         }
-        Ok(())
+        updates.push((id, bytes));
     }
-    let mut out = Vec::new();
-    let vv = doc.oplog_vv();
-    let mut peers: Vec<_> = vv.iter().collect();
-    peers.sort_by_key(|(peer, _)| **peer);
-    for (&peer, &end) in peers {
-        if end > 0 {
-            split(doc, peer, 0, end, &mut out)?;
-        }
-    }
-    Ok(out)
+    Ok((updates, promoted_oversized))
 }
 
-pub(crate) struct OwnOpsOrder {
-    peer: loro::PeerID,
-    next: loro::Counter,
-}
-
-impl OwnOpsOrder {
-    pub(crate) fn new(doc: &loro::LoroDoc) -> Self {
-        let peer = doc.peer_id();
-        Self {
-            peer,
-            next: doc.oplog_vv().get(&peer).copied().unwrap_or(0),
-        }
-    }
-
-    pub(crate) fn order(&mut self, doc: &loro::LoroDoc, bytes: &[u8]) -> Vec<Vec<u8>> {
-        let Ok(meta) = loro::LoroDoc::decode_import_blob_meta(bytes, false) else {
-            return vec![bytes.to_vec()];
-        };
-        let mut own = meta.partial_end_vv.iter();
-        let (Some((&peer, &end)), None) = (own.next(), own.next()) else {
-            return vec![bytes.to_vec()];
-        };
-        let start = meta.partial_start_vv.get(&peer).copied().unwrap_or(0);
-        if peer != self.peer {
-            self.peer = peer;
-            self.next = start;
-        }
-        if end <= self.next {
-            return Vec::new();
-        }
-        let range = |from, to| {
-            doc.export(loro::ExportMode::updates_in_range(vec![loro::IdSpan::new(
-                peer, from, to,
-            )]))
-        };
-        let mut out = Vec::new();
-        if start != self.next {
-            match range(self.next, end) {
-                Ok(missing) => out.push(missing),
-                Err(err) => {
-                    tracing::warn!(%err, "chat2: couldn't reorder a local update; publishing it as is");
-                    out.push(bytes.to_vec());
-                }
-            }
-        } else {
-            out.push(bytes.to_vec());
-        }
-        self.next = end;
-        out
-    }
-}
+pub(crate) use zeron_sync::chat_export::{
+    CappedExport, OwnOpsOrder, export_version_range_capped, publication_updates,
+};
+#[cfg(test)]
+use zeron_sync::chat_export::export_updates_capped;
 
 #[cfg(test)]
 mod own_ops_order_tests {
-    use super::OwnOpsOrder;
+    use super::{CappedExport, OwnOpsOrder};
     use std::sync::{Arc, Mutex};
+
+    fn expect_chunks(exported: CappedExport) -> Vec<Vec<u8>> {
+        match exported {
+            CappedExport::Chunks(chunks) => chunks,
+            CappedExport::NeedsCheckpoint { blob } => {
+                panic!("expected chunks, got NeedsCheckpoint ({} bytes)", blob.len())
+            }
+        }
+    }
 
     fn three_commits() -> (loro::LoroDoc, OwnOpsOrder, Vec<Vec<u8>>) {
         let doc = loro::LoroDoc::new();
@@ -799,7 +821,7 @@ mod own_ops_order_tests {
         let (doc, mut order, hooks) = three_commits();
         let published: Vec<Vec<u8>> = [2, 0, 1]
             .into_iter()
-            .flat_map(|i| order.order(&doc, &hooks[i]))
+            .flat_map(|i| expect_chunks(order.order(&doc, &hooks[i])))
             .collect();
         assert_eq!(
             published.len(),
@@ -819,8 +841,139 @@ mod own_ops_order_tests {
     #[test]
     fn hooks_in_commit_order_publish_their_own_bytes() {
         let (doc, mut order, hooks) = three_commits();
-        let published: Vec<Vec<u8>> = hooks.iter().flat_map(|h| order.order(&doc, h)).collect();
+        let published: Vec<Vec<u8>> = hooks
+            .iter()
+            .flat_map(|h| expect_chunks(order.order(&doc, h)))
+            .collect();
         assert_eq!(published, hooks);
+    }
+
+    fn incompressible_text(len: usize) -> String {
+        let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut out = String::with_capacity(len);
+        for _ in 0..len {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            out.push(alphabet[(seed as usize) % alphabet.len()] as char);
+        }
+        out
+    }
+
+    #[test]
+    fn oversized_local_commit_is_split_under_push_cap_and_replays_cleanly() {
+        let doc = loro::LoroDoc::new();
+        let hooks: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let log = hooks.clone();
+        let sub = doc.subscribe_local_update(Box::new(move |bytes| {
+            log.lock().unwrap().push(bytes.clone());
+            true
+        }));
+        let mut order = OwnOpsOrder::new(&doc);
+        let payload = incompressible_text(2 * 1024 * 1024);
+        doc.get_text("body").insert(0, &payload).unwrap();
+        doc.commit();
+        drop(sub);
+        let raw = hooks.lock().unwrap();
+        assert_eq!(raw.len(), 1);
+        assert!(raw[0].len() > zeron_sync::chat_client::MAX_PUSH_BYTES);
+
+        let chunks = expect_chunks(order.order(&doc, &raw[0]));
+        assert!(chunks.len() >= 2, "oversized commit must split into multiple rows");
+        let reader = loro::LoroDoc::new();
+        for chunk in &chunks {
+            assert!(
+                chunk.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES,
+                "chunk {} exceeded row cap",
+                chunk.len()
+            );
+            assert!(reader.import(chunk).unwrap().pending.is_none());
+        }
+        assert_eq!(reader.get_text("body").to_string(), payload);
+    }
+
+    #[test]
+    fn export_updates_capped_splits_interleaved_peers_in_causal_order() {
+        let peer_a = loro::LoroDoc::new();
+        peer_a.set_peer_id(1).unwrap();
+        let peer_b = loro::LoroDoc::new();
+        peer_b.set_peer_id(2).unwrap();
+
+        let part1 = incompressible_text(700 * 1024);
+        peer_a.get_text("t").insert(0, &part1).unwrap();
+        peer_a.commit();
+        peer_b
+            .import(&peer_a.export(loro::ExportMode::all_updates()).unwrap())
+            .unwrap();
+
+        let part2 = incompressible_text(700 * 1024);
+        peer_b.get_text("t").insert(part1.len(), &part2).unwrap();
+        peer_b.commit();
+        peer_a
+            .import(&peer_b.export(loro::ExportMode::all_updates()).unwrap())
+            .unwrap();
+
+        let part3 = incompressible_text(700 * 1024);
+        peer_a
+            .get_text("t")
+            .insert(part1.len() + part2.len(), &part3)
+            .unwrap();
+        peer_a.commit();
+
+        let chunks = expect_chunks(
+            super::export_updates_capped(&peer_a, &loro::VersionVector::default()).unwrap(),
+        );
+        assert!(chunks.len() >= 2);
+        let reader = loro::LoroDoc::new();
+        for chunk in &chunks {
+            assert!(chunk.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES);
+            assert!(
+                reader.import(chunk).unwrap().pending.is_none(),
+                "causal split must never park on a missing dependency"
+            );
+        }
+        assert_eq!(
+            reader.get_text("t").to_string(),
+            format!("{part1}{part2}{part3}")
+        );
+    }
+
+    #[test]
+    fn indivisible_oversized_scalar_routes_to_checkpoint_recovery() {
+        let doc = loro::LoroDoc::new();
+        let hooks: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let log = hooks.clone();
+        let sub = doc.subscribe_local_update(Box::new(move |bytes| {
+            log.lock().unwrap().push(bytes.clone());
+            true
+        }));
+        let mut order = OwnOpsOrder::new(&doc);
+        let payload = incompressible_text(2 * 1024 * 1024);
+        doc.get_map("large").insert("value", payload).unwrap();
+        doc.commit();
+        drop(sub);
+
+        let raw = hooks.lock().unwrap();
+        assert_eq!(raw.len(), 1);
+        assert!(raw[0].len() > zeron_sync::chat_client::MAX_PUSH_BYTES);
+
+        let ordered = order.order(&doc, &raw[0]);
+        let CappedExport::NeedsCheckpoint { blob } = ordered else {
+            panic!("indivisible oversized scalar must request checkpoint recovery");
+        };
+        let meta = loro::LoroDoc::decode_import_blob_meta(&blob, true).unwrap();
+        assert_eq!(meta.partial_end_vv, doc.oplog_vv());
+
+        doc.get_text("after").insert(0, "dependent follow-up").unwrap();
+        doc.commit();
+        let exported =
+            super::export_updates_capped(&doc, &loro::VersionVector::default()).unwrap();
+        let CappedExport::NeedsCheckpoint { blob } = exported else {
+            panic!("export containing indivisible oversized op must not emit partial chunks");
+        };
+        let meta = loro::LoroDoc::decode_import_blob_meta(&blob, true).unwrap();
+        assert_eq!(meta.partial_end_vv, doc.oplog_vv());
     }
 }
 
@@ -896,5 +1049,73 @@ mod open_with_deltas_tests {
         drop(persistence);
         drop(handle);
         host.shutdown_workers().await;
+    }
+
+    #[test]
+    fn pending_updates_skips_already_rejected_oversized_rows_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::init("chat").unwrap());
+        let sink = EngineChatSink::new(&doc, store.clone(), "chat");
+        let oversized = vec![0xAB; zeron_sync::chat_client::MAX_PUSH_BYTES + 128];
+
+        store
+            .enqueue_chat_update("chat", "ordinary-before", b"before")
+            .unwrap();
+        store
+            .enqueue_rejected_chat_update("chat", "already-rejected", &oversized)
+            .unwrap();
+        store
+            .enqueue_chat_update("chat", "ordinary-after", b"after")
+            .unwrap();
+
+        let db = rusqlite::Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER forbid_outbox_update BEFORE UPDATE ON chat_outbox \
+             BEGIN SELECT RAISE(FAIL,'must not rewrite already rejected row'); END;",
+        )
+        .unwrap();
+
+        let updates = sink.pending_updates().unwrap();
+        assert_eq!(
+            updates,
+            vec![("ordinary-before".to_string(), b"before".to_vec())]
+        );
+
+        store
+            .acknowledge_chat_update("chat", "already-rejected")
+            .unwrap();
+        let unblocked = sink.pending_updates().unwrap();
+        assert_eq!(
+            unblocked,
+            vec![
+                ("ordinary-before".to_string(), b"before".to_vec()),
+                ("ordinary-after".to_string(), b"after".to_vec()),
+            ]
+        );
+
+        db.execute_batch("DROP TRIGGER forbid_outbox_update;").unwrap();
+        store
+            .enqueue_chat_update("chat", "legacy-oversized", &oversized)
+            .unwrap();
+        store
+            .enqueue_chat_update("chat", "after-legacy", b"dependent")
+            .unwrap();
+
+        let updates = sink.pending_updates().unwrap();
+        assert_eq!(
+            updates,
+            vec![
+                ("ordinary-before".to_string(), b"before".to_vec()),
+                ("ordinary-after".to_string(), b"after".to_vec()),
+            ]
+        );
+        let rejected: Vec<String> = store
+            .rejected_chat_updates("chat")
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(rejected, vec!["legacy-oversized"]);
     }
 }

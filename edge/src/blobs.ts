@@ -5,7 +5,7 @@ export interface BlobStore {
   get(name: string): Uint8Array | undefined;
   delete(name: string): void;
   size(name: string): number | undefined;
-  stream(name: string, start?: number): ReadableStream<Uint8Array>;
+  stream(name: string, start?: number, validate?: () => boolean): ReadableStream<Uint8Array>;
   append(name: string, bytes: Uint8Array): void;
   rename(from: string, to: string): void;
 }
@@ -42,7 +42,7 @@ export const createBlobStore = (sql: SqlStorage): BlobStore => {
       const row = [...sql.exec("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(bytes)), 0) AS b FROM blobs WHERE name = ?", name)][0];
       return row && (row.n as number) > 0 ? (row.b as number) : undefined;
     },
-    stream(name, start = 0) {
+    stream(name, start = 0, validate) {
       const rows = [...sql.exec("SELECT idx, LENGTH(bytes) AS n FROM blobs WHERE name = ? ORDER BY idx", name)].map(
         (r) => ({ idx: r.idx as number, n: r.n as number })
       );
@@ -57,6 +57,10 @@ export const createBlobStore = (sql: SqlStorage): BlobStore => {
           const row = rows[next];
           if (!row) {
             controller.close();
+            return;
+          }
+          if (validate && !validate()) {
+            controller.error(new Error(`blob ${name} changed while read`));
             return;
           }
           const [hit] = [...sql.exec("SELECT bytes FROM blobs WHERE name = ? AND idx = ?", name, row.idx)];

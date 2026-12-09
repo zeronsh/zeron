@@ -10,32 +10,57 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  vault-changes:
+  changes:
     runs-on: ubuntu-latest
     outputs:
-      changed: ${{ steps.changed.outputs.changed }}
+      vault: ${{ steps.changed.outputs.vault }}
+      edge: ${{ steps.changed.outputs.edge }}
+      landing: ${{ steps.changed.outputs.landing }}
+      www_redirect: ${{ steps.changed.outputs.www_redirect }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: 0
-      - name: detect vault changes
+          fetch-depth: 2
+      - name: detect changed services
         id: changed
         shell: bash
         run: |
           before="${{ github.event.before }}"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] \
-            || [ -z "$before" ] || ! git cat-file -e "$before" 2>/dev/null; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"; exit 0
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ]; then
+            {
+              echo "vault=true"
+              echo "edge=true"
+              echo "landing=true"
+              echo "www_redirect=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          if git diff --name-only "$before" "$GITHUB_SHA" | grep -qE "^edge/vault/"; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
+          git cat-file -e "$before^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$before" || true
+          if ! git cat-file -e "$before^{commit}" 2>/dev/null; then
+            {
+              echo "vault=true"
+              echo "edge=true"
+              echo "landing=true"
+              echo "www_redirect=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          files="$(git diff --name-only "$before" "$GITHUB_SHA")"
+          check() {
+            if grep -qE "$2" <<< "$files"; then
+              echo "$1=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "$1=false" >> "$GITHUB_OUTPUT"
+            fi
+          }
+          check vault "^edge/vault/"
+          check edge "^(edge/|apps/card-web/|\.github/workflows/deploy\.yml)"
+          check landing "^(apps/landing/|\.github/workflows/deploy\.yml)"
+          check www_redirect "^(apps/www-redirect/|\.github/workflows/deploy\.yml)"
 
   vault:
-    needs: vault-changes
-    if: needs.vault-changes.outputs.changed == 'true'
+    needs: changes
+    if: needs.changes.outputs.vault == 'true'
     runs-on: ubuntu-latest
     environment: vault-production
     env:
@@ -44,8 +69,8 @@ jobs:
       run:
         working-directory: edge/vault
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -61,10 +86,10 @@ jobs:
         run: npx wrangler deploy
 
   edge:
-    needs: [vault-changes, vault]
+    needs: [changes, vault]
     if: >-
       !cancelled()
-      && needs.vault-changes.result == 'success'
+      && needs.changes.outputs.edge == 'true'
       && (needs.vault.result == 'success' || needs.vault.result == 'skipped')
     runs-on: ubuntu-latest
     environment: cloudflare
@@ -72,113 +97,61 @@ jobs:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          fetch-depth: 0
-      - name: detect edge changes
-        id: changed
-        shell: bash
-        run: |
-          before="${{ github.event.before }}"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] \
-            || [ -z "$before" ] || ! git cat-file -e "$before" 2>/dev/null; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          if git diff --name-only "$before" "$GITHUB_SHA" | grep -qE "^(edge/|apps/card-web/|\.github/workflows/deploy\.yml)"; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        if: steps.changed.outputs.changed == 'true'
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: edge/package-lock.json
       - name: install
-        if: steps.changed.outputs.changed == 'true'
         working-directory: edge
         run: npm ci
       - name: typecheck
-        if: steps.changed.outputs.changed == 'true'
         working-directory: edge
         run: npm run typecheck
       - name: test
-        if: steps.changed.outputs.changed == 'true'
         working-directory: edge
         run: npm test
       - name: card assets
-        if: steps.changed.outputs.changed == 'true'
         working-directory: edge
         run: npm run card-assets
       - name: deploy
-        if: steps.changed.outputs.changed == 'true' && env.CLOUDFLARE_API_TOKEN != ''
+        if: env.CLOUDFLARE_API_TOKEN != ''
         working-directory: edge
         run: npx wrangler deploy
 
   landing:
+    needs: changes
+    if: needs.changes.outputs.landing == 'true'
     runs-on: ubuntu-latest
     environment: cloudflare
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          fetch-depth: 0
-      - name: detect landing changes
-        id: changed
-        shell: bash
-        run: |
-          before="${{ github.event.before }}"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] \
-            || [ -z "$before" ] || ! git cat-file -e "$before" 2>/dev/null; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          if git diff --name-only "$before" "$GITHUB_SHA" | grep -qE "^(apps/landing/|\.github/workflows/deploy\.yml)"; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        if: steps.changed.outputs.changed == 'true'
         with:
           node-version: 22
       - name: test
-        if: steps.changed.outputs.changed == 'true'
         working-directory: apps/landing
         run: node --test *.test.mjs
       - name: deploy
-        if: steps.changed.outputs.changed == 'true' && env.CLOUDFLARE_API_TOKEN != ''
+        if: env.CLOUDFLARE_API_TOKEN != ''
         working-directory: apps/landing
         run: npx wrangler@4 deploy
 
   www-redirect:
+    needs: changes
+    if: needs.changes.outputs.www_redirect == 'true'
     runs-on: ubuntu-latest
     environment: cloudflare
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          fetch-depth: 0
-      - name: detect www-redirect changes
-        id: changed
-        shell: bash
-        run: |
-          before="${{ github.event.before }}"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] \
-            || [ -z "$before" ] || ! git cat-file -e "$before" 2>/dev/null; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          if git diff --name-only "$before" "$GITHUB_SHA" | grep -qE "^(apps/www-redirect/|\.github/workflows/deploy\.yml)"; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        if: steps.changed.outputs.changed == 'true'
         with:
           node-version: 22
       - name: deploy
-        if: steps.changed.outputs.changed == 'true' && env.CLOUDFLARE_API_TOKEN != ''
+        if: env.CLOUDFLARE_API_TOKEN != ''
         working-directory: apps/www-redirect
         run: npx wrangler@4 deploy
