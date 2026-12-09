@@ -21,6 +21,10 @@ test("each model says its size and languages, the one in use marked", function()
 	local app = voice()
 	expect(shows(app, "Parakeet Ultra")).to_be(true)
 	expect(shows(app, "740 MB · 25 languages")).to_be(true)
+	local parakeet = "Bulgarian, Croatian, Czech, Danish, Dutch, English, Estonian, Finnish, French, German, Greek, Hungarian, Italian, Latvian, Lithuanian, Maltese, Polish, Portuguese, Romanian, Russian, Slovak, Slovenian, Spanish, Swedish, Ukrainian"
+	local cohere = "Arabic, Chinese, Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish, Portuguese, Spanish, Vietnamese"
+	expect(app:has(`{PAGE} >> "{parakeet}"`)).to_be(true)
+	expect(app:count(`{PAGE} >> "{cohere}"`)).to_be(2)
 	expect(shows(app, "448 MB · 14 languages")).to_be(true)
 	expect(shows(app, "1.9 GB · 14 languages · Slower on this computer")).to_be(true)
 	expect(shows(app, "In use")).to_be(true)

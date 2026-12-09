@@ -173,6 +173,16 @@ local function about(m: any): string
 	end
 	return ui.t(if m.slow then "settings.voice.model.about_slow" else "settings.voice.model.about", { size = weight(m.size), n = #(m.languages or {}) }):get()
 end
+local function spoken(m: any): string
+	local names = {}
+	for _, code in m.languages or {} do
+		if code ~= "" then
+			table.insert(names, ui.t(`settings.voice.language.{code}`):get())
+		end
+	end
+	table.sort(names)
+	return table.concat(names, ui.t("settings.voice.model.separator"):get())
+end
 local function model_action(m: () -> any?): Node
 	local function getting(): boolean
 		local now = m()
@@ -311,6 +321,7 @@ local function model_rows(): Node
 				label = function(): string return m().name end,
 				badge = ui.show(in_use, ds.Badge { ui.t("settings.voice.model.in_use"), size = "sm" }),
 				description = function(): string return progress(m()) or about(m()) end,
+				detail = function(): string? return spoken(m()) end,
 				control = ui.row {
 					gap = "$space.2",
 					items = "center",
