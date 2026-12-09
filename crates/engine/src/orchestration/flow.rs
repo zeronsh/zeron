@@ -607,12 +607,31 @@ impl EngineRpc {
                     && matches!(r.state, RunState::Running | RunState::Blocked)
                     && r.at.as_deref() == Some(node.as_str())
                     && from_chat.is_none_or(|chat| {
-                        r.state == RunState::Running
-                            && r.threads.get(&node).map(String::as_str) == Some(chat)
+                        r.threads.get(&node).map(String::as_str) == Some(chat)
+                            && (r.state == RunState::Running
+                                // Blocked on its thread's own word (its
+                                // blocker, or none raised): its done goes on.
+                                // Not a decision the person owes.
+                                || r.asks.get(&node).is_none_or(|id| doc.ask(id).is_none_or(|a| a.kind == AskKind::Blocker)))
                     })
             }) else {
                 return Ok(None);
             };
+            // The thread got past what blocked it: its blocker is over, and
+            // the run goes on from here.
+            if from_chat.is_some() && run.state == RunState::Blocked {
+                if let Some(id) = run.asks.remove(&node)
+                    && let Some(mut ask) = doc.ask(&id).filter(|a| a.state == zeron_proto::orchestration::AskState::Open)
+                {
+                    ask.state = zeron_proto::orchestration::AskState::Answered;
+                    ask.answer = Some("resolved: the step reported done".into());
+                    ask.answered_at = Some(now);
+                    ask.answered_via = Some(zeron_proto::orchestration::AnswerVia::Resolved);
+                    ask.deferred_until = None;
+                    doc.upsert_ask(&ask);
+                }
+                run.state = RunState::Running;
+            }
             let next = next_of(run, &node, result);
             let out = match next {
                 Next::NoWay => {
@@ -1081,6 +1100,70 @@ mod tests {
             gate_ask.context
         );
 
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_step_that_said_blocked_goes_on_when_its_thread_reports_done() {
+        use zeron_proto::orchestration::{AnswerVia, AskState};
+        use zeron_rpc::{Caller, RpcReply, RpcService, methods, with_caller};
+
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(crate::registry::HarnessRegistry::new()),
+            zeron_proto::HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        core.set_orchestrators(true).await;
+        let rpc = core.rpc_service();
+        let orch_id = match with_caller(
+            Caller::Local,
+            rpc.handle(
+                methods::ORCHESTRATE,
+                json!({"op":"createOrchestrator","name":"FlowOrch","goal":"g","deviceId":"dev-remote"}),
+            ),
+        )
+        .await
+        .unwrap()
+        {
+            RpcReply::Value(v) => v["id"].as_str().unwrap().to_owned(),
+            RpcReply::Stream(_) => panic!("expected value"),
+        };
+        core.workspace.write_orchestration(|doc| {
+            let mut row = doc.orchestrator(&orch_id).unwrap();
+            row.workflow = Some(review());
+            doc.upsert_orchestrator(&row);
+        });
+        rpc.start_flow(&orch_id, "Ship feature").unwrap();
+        let run = core.orchestration.orchestrator(&orch_id).unwrap().flow_run.unwrap();
+        let (card, thread) = (run.cards["2"].clone(), run.threads["2"].clone());
+        let report = |id: &str, state: ReportState, summary: &str| Report {
+            id: id.into(),
+            orchestrator_id: orch_id.clone(),
+            from_chat: thread.clone(),
+            item_id: Some(card.clone()),
+            state,
+            summary: summary.into(),
+            detail: String::new(),
+            links: Vec::new(),
+            progress: None,
+            at: Utc::now(),
+            result: None,
+        };
+        rpc.flow_on_report(&report("rep-blocked", ReportState::Blocked, "the test database is down"));
+        let blocked = core.orchestration.orchestrator(&orch_id).unwrap().flow_run.unwrap();
+        assert_eq!(blocked.state, RunState::Blocked);
+        let blocker = blocked.asks.get("2").cloned().expect("its blocker ask");
+        // The thread got past it on its own and finished the step.
+        rpc.flow_on_report(&report("rep-done", ReportState::Done, "Built it once the database came back"));
+        let after = core.orchestration.orchestrator(&orch_id).unwrap().flow_run.unwrap();
+        assert_eq!(after.state, RunState::Running, "{:?}", after.reason);
+        assert_eq!(after.at.as_deref(), Some("3"), "on to QA");
+        assert!(!after.asks.contains_key("2"));
+        let ask = core.orchestration.state().asks.into_iter().find(|a| a.id == blocker).unwrap();
+        assert_eq!((ask.state, ask.answered_via), (AskState::Answered, Some(AnswerVia::Resolved)));
         core.shutdown().await;
     }
 }
