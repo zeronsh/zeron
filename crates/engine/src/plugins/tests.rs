@@ -1041,7 +1041,7 @@ async fn plugins_a_builtin_s_switch_survives_scans_that_cant_see_it() {
     let shipped = f.data.join("app-plugins");
     std::fs::create_dir_all(&shipped).unwrap();
     write_plugin(&shipped, "github", serde_json::json!({ "name": "GitHub", "permissions": ["ui.add"] }), None);
-    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped })).await.unwrap();
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true })).await.unwrap();
     call(&f.plugins, methods::SET_PLUGIN_OFF, serde_json::json!({ "id": "github", "off": true })).await.unwrap();
 
     // The engine restarts: a fresh service on the same data scans with no
@@ -1053,7 +1053,7 @@ async fn plugins_a_builtin_s_switch_survives_scans_that_cant_see_it() {
         "the off switch is still saved"
     );
     // The window attaches: still off.
-    call(&restarted, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped })).await.unwrap();
+    call(&restarted, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true })).await.unwrap();
     assert_eq!(item(&restarted, "github").await["status"], "off");
 }
 
@@ -1083,7 +1083,7 @@ async fn plugins_a_builtin_can_be_off_until_turned_on() {
     let shipped = f.data.join("app-plugins");
     std::fs::create_dir_all(&shipped).unwrap();
     write_plugin(&shipped, "quiet", serde_json::json!({ "name": "Quiet", "switch": { "default": "off" } }), None);
-    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped })).await.unwrap();
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true })).await.unwrap();
     let quiet = item(&f.plugins, "quiet").await;
     assert_eq!((quiet["status"].as_str(), quiet["default_off"].as_bool()), (Some("off"), Some(true)), "{quiet}");
     assert!(quiet.get("scope").is_none(), "this device's switch: {quiet}");
@@ -1094,7 +1094,7 @@ async fn plugins_a_builtin_can_be_off_until_turned_on() {
     assert!(f.plugins.is_on("quiet"));
     let restarted = Plugins::new(&f.data, "dev-1");
     restarted.rescan().await;
-    call(&restarted, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped })).await.unwrap();
+    call(&restarted, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true })).await.unwrap();
     assert_eq!(item(&restarted, "quiet").await["status"], "on", "turned on stays on");
 
     // Anyone else's plugin saying so is on once allowed, as ever.
@@ -1131,7 +1131,7 @@ async fn plugins_an_account_switch_is_written_for_the_account_and_watched() {
         .unwrap();
     let mut watched = f.plugins.watch("orchestrators");
     assert!(!*watched.borrow());
-    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped })).await.unwrap();
+    call(&f.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true })).await.unwrap();
     let orch = item(&f.plugins, "orchestrators").await;
     assert_eq!(
         (orch["status"].as_str(), orch["scope"].as_str(), orch["default_off"].as_bool()),
@@ -1184,7 +1184,7 @@ async fn plugins_an_engine_without_the_files_follows_the_account_switch() {
     let shipped = cloud.data.join("app-plugins");
     std::fs::create_dir_all(&shipped).unwrap();
     write_plugin(&shipped, "orchestrators", serde_json::json!({ "switch": { "default": "off", "scope": "account" } }), None);
-    call(&cloud.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped })).await.unwrap();
+    call(&cloud.plugins, methods::SET_BUILTIN_PLUGINS, serde_json::json!({ "dir": shipped, "dev": true })).await.unwrap();
     let refused = call(&cloud.plugins, methods::SET_PLUGIN_OFF, serde_json::json!({ "id": "orchestrators", "off": false }))
         .await
         .unwrap_err();
@@ -2443,7 +2443,13 @@ async fn plugins_set_builtin_enforces_packaged_verification_and_gates_dev_roots(
         .iter()
         .filter_map(|p| p["id"].as_str())
         .collect();
-    assert_eq!(ids, vec!["git", "github", "parallax-scenes"]);
+    assert_eq!(ids, vec!["git", "github", "orchestrators", "parallax-scenes"]);
+    let orch = list["plugins"].as_array().unwrap().iter().find(|p| p["id"] == "orchestrators").unwrap();
+    assert_eq!(
+        (orch["status"].as_str(), orch["scope"].as_str(), orch["default_off"].as_bool()),
+        (Some("off"), Some("account"), Some(true)),
+        "{orch}"
+    );
 
     // 2. Adding an unlisted folder or unlisted file causes packaged registration to FAIL.
     write_plugin(&builtins, "rogue", serde_json::json!({ "name": "Rogue", "permissions": ["ui.add"] }), None);
@@ -2538,8 +2544,8 @@ async fn plugins_set_builtin_enforces_packaged_verification_and_gates_dev_roots(
     )
     .unwrap();
     assert_eq!(
-        own_res.packaged.as_ref().map(|p| p.allowlist.len()),
-        Some(zeron_update::REQUIRED_BUILTIN_PLUGINS.len()),
+        own_res.packaged.as_ref().map(|p| p.allowlist.clone()),
+        Some(super::embedded_builtin_plugin_ids().collect::<HashSet<String>>()),
     );
     let own_install = super::BundledInstallSpec {
         resource_root: mac_own.join("Contents/Resources"),
@@ -2771,7 +2777,7 @@ async fn plugins_packaged_builtin_integrity_is_rechecked_on_every_rescan() {
         .unwrap();
     assert_eq!(ok_list["roots"]["builtin"], true);
     assert_eq!(ok_list["roots"]["builtin_integrity_failed"], false);
-    assert_eq!(ok_list["plugins"].as_array().unwrap().len(), 3);
+    assert_eq!(ok_list["plugins"].as_array().unwrap().len(), 4);
 
     // 1. Adding an unlisted file inside an existing built-in invalidates the packaged root on rescan.
     std::fs::write(builtins.join("git/unlisted.luau"), "return 'evil'").unwrap();
@@ -2793,7 +2799,7 @@ async fn plugins_packaged_builtin_integrity_is_rechecked_on_every_rescan() {
     let recovered = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
     assert_eq!(recovered["roots"]["builtin"], true);
     assert_eq!(recovered["roots"]["builtin_integrity_failed"], false);
-    assert_eq!(recovered["plugins"].as_array().unwrap().len(), 3);
+    assert_eq!(recovered["plugins"].as_array().unwrap().len(), 4);
 
     // 2. Editing an existing built-in file in place (same filename, same directory identity)
     //    fails SHA-256 verification on rescan AND signals builtin_integrity_failed.
@@ -2836,7 +2842,7 @@ async fn plugins_packaged_builtin_integrity_is_rechecked_on_every_rescan() {
     let restored = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
     assert_eq!(restored["roots"]["builtin"], true);
     assert_eq!(restored["roots"]["builtin_integrity_failed"], false);
-    assert_eq!(restored["plugins"].as_array().unwrap().len(), 3);
+    assert_eq!(restored["plugins"].as_array().unwrap().len(), 4);
 
     // 3. Replacing `plugins-builtin` with a symlink to a moved copy invalidates it on rescan.
     #[cfg(unix)]
@@ -3707,7 +3713,7 @@ async fn plugins_transient_child_read_error_does_not_trigger_builtin_integrity_f
     );
     assert_eq!(
         during["plugins"].as_array().unwrap().len(),
-        3,
+        4,
         "cached built-ins should stay preserved across transient child read errors: {during}"
     );
     assert_eq!(git_snapshot_during, git_snapshot_before);
@@ -3780,7 +3786,7 @@ async fn plugins_transient_macos_info_plist_read_error_preserves_cached_builtins
         during["roots"]["builtin_integrity_failed"], false,
         "transient Info.plist EACCES must NOT report builtin_integrity_failed: {during}"
     );
-    assert_eq!(during["plugins"].as_array().unwrap().len(), 3);
+    assert_eq!(during["plugins"].as_array().unwrap().len(), 4);
     assert_eq!(git_during["snapshot"].as_str(), Some(git_snapshot_before.as_str()));
     assert!(entry_exists_during);
 }
@@ -7982,7 +7988,7 @@ async fn plugins_forged_manifest_rejected_on_fresh_restart_against_embedded_dige
         .unwrap();
     assert_eq!(ok_list["roots"]["builtin"], true);
     assert_eq!(ok_list["roots"]["builtin_integrity_failed"], false);
-    assert_eq!(ok_list["plugins"].as_array().unwrap().len(), 3);
+    assert_eq!(ok_list["plugins"].as_array().unwrap().len(), 4);
 
     // 2. Attacker substitutes `plugins-builtin/git/init.luau` AND rewrites
     //    `package-manifest.json` with internally consistent digests & matching
