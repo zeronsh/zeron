@@ -1123,7 +1123,7 @@ local function component(props: Props): Node
 		local out: { string } = {}
 		for _, i in ids do
 			local n = nodes[i]
-			if n then
+			if n and n.parent >= 0 then
 				table.insert(out, n.path)
 			end
 		end
@@ -2178,13 +2178,26 @@ local function component(props: Props): Node
 				if renaming:peek() == id then
 					return nil
 				end
-				dragging:set(true)
 				local ids = targets(id)
-				return { tree_files = ids, paths = paths_of(ids), root = m.root }
+				local live: { number } = {}
+				for _, i in ids do
+					local node = nodes[i]
+					if node and node.parent >= 0 then
+						table.insert(live, i)
+					end
+				end
+				if #live == 0 then
+					return nil
+				end
+				dragging:set(true)
+				return { tree_files = live, paths = paths_of(live), root = m.root }
 			end,
 			drag_preview = function(payload: any)
 				local count = #payload.tree_files
 				local first = nodes[payload.tree_files[1]]
+				if not first then
+					return ui.div {}
+				end
 				local card: ContainerProps = {
 					h = ROW,
 					px = "$space.2",
@@ -2209,7 +2222,7 @@ local function component(props: Props): Node
 				local files: { string } = {}
 				for _, i in payload.tree_files do
 					local node = nodes[i]
-					if node then
+					if node and node.parent >= 0 then
 						table.insert(files, absolute(node.path))
 					end
 				end
