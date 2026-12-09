@@ -96,7 +96,7 @@ end
 local TOOLS = {
 	{ id = "p1", kind = "edit", verb = "Edited", target = "app.rs", added = 1, removed = 1, stats = { { path = "src/app.rs", added = 1, removed = 1 } }, diff_ref = "c/p1.diff" },
 	{ id = "p2", kind = "exec", verb = "Ran", target = "cargo test", output = table.concat(THIRTY, "\n"), output_ref = "c/p2", output_bytes = 12345 },
-	{ id = "p3", kind = "read", verb = "Read", target = "notes.md", output = "# Notes\nThe first line." },
+	{ id = "p3", kind = "read", verb = "Read", target = "notes.md", call = "docs/notes.md", output = "# Notes\nThe first line." },
 	{
 		id = "p4",
 		kind = "edit",
@@ -125,6 +125,7 @@ local TOOLS = {
 		output_bytes = #WHOLE,
 		exit_code = 0,
 		chat = "c1",
+		execution_key = "ek-p9",
 	},
 }
 

@@ -22,24 +22,32 @@ import {
   AlertCircleIcon,
   CheckIcon,
   CopyIcon,
+  FileTextIcon,
   FilterIcon,
+  GitPullRequestIcon,
   KeyboardIcon,
   LinkIcon,
   LogOutIcon,
   RefreshIcon,
   RotateCcwIcon,
   SearchIcon,
+  SettingsIcon,
   SlashCircleIcon,
+  SparklesIcon,
+  UsersIcon,
 } from "../icons";
-import { ADMIN_NAV_GROUPS, type AdminPageId } from "../nav";
-import type { ErrorIssue, IssueStatusFilter, TimeRange } from "../types";
+import { navGroupsFor, type AdminPageId } from "../nav";
+import type { AdminPageSummary, ErrorIssue, IssueStatusFilter, TimeRange } from "../types";
 
 interface CommandPaletteProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   selectedIssue: ErrorIssue | null;
   sources: string[];
+  recentPages: AdminPageSummary[];
   onNavigate: (page: AdminPageId) => void;
+  onOpenSettingsTab?: (tab: "general" | "reviewer" | "connections" | "access") => void;
+  onOpenPage: (slug: string) => void;
   onSetStatus: (status: IssueStatusFilter) => void;
   onSetRange: (range: TimeRange) => void;
   onFilterSource: (source: string) => void;
@@ -51,6 +59,7 @@ interface CommandPaletteProps {
   onRefresh: () => void;
   onFocusSearch: () => void;
   onOpenShortcuts: () => void;
+  superadmin: boolean;
 }
 
 const TIME_RANGES: { value: TimeRange; label: string }[] = [
@@ -62,13 +71,22 @@ const TIME_RANGES: { value: TimeRange; label: string }[] = [
 ];
 
 export function CommandPalette(props: CommandPaletteProps) {
-  const navItems = ADMIN_NAV_GROUPS.flatMap((g) => g.items);
+  const navItems = () => navGroupsFor(props.superadmin).flatMap((g) => g.items);
 
   const handleAction = (value: string) => {
     props.onOpenChange(false);
 
     if (value.startsWith("page:")) {
       props.onNavigate(value.slice(5) as AdminPageId);
+      return;
+    }
+    if (value.startsWith("settings:")) {
+      const tab = value.slice(9) as "general" | "reviewer" | "connections" | "access";
+      props.onOpenSettingsTab?.(tab);
+      return;
+    }
+    if (value.startsWith("zpage:")) {
+      props.onOpenPage(value.slice(6));
       return;
     }
     if (value.startsWith("status:")) {
@@ -190,18 +208,68 @@ export function CommandPalette(props: CommandPaletteProps) {
             </Show>
 
             <CommandGroup>
-              <CommandGroupLabel>Pages</CommandGroupLabel>
-              <For each={navItems}>
+              <CommandGroupLabel>Sections</CommandGroupLabel>
+              <For each={navItems()}>
                 {(item) => (
                   <CommandItem value={`page:${item.id}`} keywords={item.keywords}>
                     <CommandItemIcon>
-                      <AlertCircleIcon size={13} />
+                      {item.id === "pages" ? (
+                        <FileTextIcon size={13} />
+                      ) : item.id === "prs" ? (
+                        <GitPullRequestIcon size={13} />
+                      ) : item.id === "contributors" ? (
+                        <UsersIcon size={13} />
+                      ) : item.id === "settings" ? (
+                        <SettingsIcon size={13} />
+                      ) : (
+                        <AlertCircleIcon size={13} />
+                      )}
                     </CommandItemIcon>
                     <CommandItemText>{`Go to ${item.label}`}</CommandItemText>
                   </CommandItem>
                 )}
               </For>
+              <CommandItem
+                value="settings:connections"
+                keywords={["chatgpt", "openai", "oauth", "github", "login", "api key", "boat"]}
+              >
+                <CommandItemIcon>
+                  <SparklesIcon size={13} />
+                </CommandItemIcon>
+                <CommandItemText>Settings → Connections (ChatGPT &amp; GitHub)</CommandItemText>
+              </CommandItem>
+              <CommandItem
+                value="settings:reviewer"
+                keywords={["model", "codex", "reasoning", "boat", "vm", "harness"]}
+              >
+                <CommandItemIcon>
+                  <SettingsIcon size={13} />
+                </CommandItemIcon>
+                <CommandItemText>Settings → Reviewer &amp; Boat VM</CommandItemText>
+              </CommandItem>
             </CommandGroup>
+
+            <Show when={props.recentPages.length > 0}>
+              <>
+                <CommandSeparator />
+                <CommandGroup>
+                  <CommandGroupLabel>Recent pages</CommandGroupLabel>
+                  <For each={props.recentPages}>
+                    {(p) => (
+                      <CommandItem
+                        value={`zpage:${p.slug}`}
+                        keywords={[p.slug, p.createdBy.email, p.visibility]}
+                      >
+                        <CommandItemIcon>
+                          <FileTextIcon size={13} />
+                        </CommandItemIcon>
+                        <CommandItemText>{p.title}</CommandItemText>
+                      </CommandItem>
+                    )}
+                  </For>
+                </CommandGroup>
+              </>
+            </Show>
 
             <CommandSeparator />
 

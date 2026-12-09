@@ -1,9 +1,29 @@
+/**
+ * Admin Errors Dashboard router served on `admin.zeron.sh`
+ * (and `admin-staging.zeron.sh`, `admin.localhost` for local dev).
+ *
+ * Host-isolated from `edge.zeron.sh`: requests arriving on the admin host only
+ * reach `/`, `/errors`, `/admin/*` (static Solid 2.0 + `@ui-sdk/solid` bundle
+ * built from `apps/admin-web`), `/auth/*`, `/api/me`, `/api/errors/*`, and
+ * `/health`, so admin session cookies never share an origin with user
+ * sync/relay routes.
+ */
 import { handleAdminAuthRoute } from "./admin-auth";
+import { handleAdminChatGptApi } from "./admin-chatgpt";
+import { handleAdminContributorsApi } from "./admin-contributors";
 import { handleAdminErrorsApi } from "./admin-errors";
+import { handleAdminGithubConnectionApi } from "./admin-github";
+import { handleAdminMcpRoute } from "./admin-mcp";
+import { handleAdminOAuthRoute } from "./admin-oauth";
+import { handleAdminPagesApi } from "./admin-pages";
+import { handleAdminPrsApi } from "./admin-prs";
+import { handleAdminSettingsApi } from "./admin-settings";
+import { handleAdminUsersApi } from "./admin-users";
 import type { Env } from "./env";
 
 const ADMIN_HOSTS = new Set(["admin.zeron.sh", "admin-staging.zeron.sh", "admin.localhost"]);
 
+/** Whether `url` targets the dedicated admin dashboard origin. */
 export const isAdminHost = (url: URL): boolean => {
   const host = url.hostname.toLowerCase();
   return ADMIN_HOSTS.has(host) || (host.startsWith("admin.") && host.endsWith(".localhost"));
@@ -16,7 +36,7 @@ const DASHBOARD_SECURITY_HEADERS: Record<string, string> = {
   "x-content-type-options": "nosniff",
   "referrer-policy": "no-referrer",
   "content-security-policy":
-    "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'"
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; img-src 'self' data: https:; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'"
 };
 
 const FALLBACK_HTML = `<!doctype html>
@@ -24,7 +44,7 @@ const FALLBACK_HTML = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Errors — Zeron Admin</title>
+<title>Zeron Admin</title>
 </head>
 <body style="margin:0;background:#08080a;color:#ededef;font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:grid;place-items:center;min-height:100vh">
 <div style="max-width:420px;padding:24px;border:1px solid rgba(255,255,255,.1);border-radius:10px;background:#0e0e10">
@@ -51,6 +71,30 @@ const serveDashboardHtml = async (env: Env, url: URL): Promise<Response> => {
   });
 };
 
+const isAdminSpaPath = (pathname: string): boolean => {
+  if (
+    pathname === "/" ||
+    pathname === "/errors" ||
+    pathname === "/users" ||
+    pathname === "/admin" ||
+    pathname === "/pages" ||
+    pathname === "/prs" ||
+    pathname === "/contributors" ||
+    pathname === "/settings" ||
+    pathname === "/connections/chatgpt" ||
+    pathname === "/connections/github"
+  ) {
+    return true;
+  }
+  return (
+    pathname.startsWith("/pages/") ||
+    pathname.startsWith("/prs/") ||
+    pathname.startsWith("/contributors/") ||
+    pathname.startsWith("/settings/")
+  );
+};
+
+/** Exclusive router for the `admin.zeron.sh` origin. */
 export const handleAdminDashboard = async (
   request: Request,
   env: Env,
@@ -64,21 +108,52 @@ export const handleAdminDashboard = async (
     );
   }
 
+  const oauth = await handleAdminOAuthRoute(request, env, url, nowMs);
+  if (oauth) return oauth;
+
+  const mcp = await handleAdminMcpRoute(request, env, url, nowMs);
+  if (mcp) return mcp;
+
   const auth = await handleAdminAuthRoute(request, env, url, nowMs);
   if (auth) return auth;
 
-  const api = await handleAdminErrorsApi(request, env, url, nowMs);
-  if (api) return api;
+  const errorsApi = await handleAdminErrorsApi(request, env, url, nowMs);
+  if (errorsApi) return errorsApi;
+
+  const pagesApi = await handleAdminPagesApi(request, env, url, nowMs);
+  if (pagesApi) return pagesApi;
+
+  const settingsApi = await handleAdminSettingsApi(request, env, url, nowMs);
+  if (settingsApi) return settingsApi;
+
+  const chatGptApi = await handleAdminChatGptApi(request, env, url, nowMs);
+  if (chatGptApi) return chatGptApi;
+
+  const githubConnApi = await handleAdminGithubConnectionApi(request, env, url, nowMs);
+  if (githubConnApi) return githubConnApi;
+
+  const prsApi = await handleAdminPrsApi(request, env, url, nowMs);
+  if (prsApi) return prsApi;
+
+  const contributorsApi = await handleAdminContributorsApi(request, env, url, nowMs);
+  if (contributorsApi) return contributorsApi;
+
+  if (
+    (request.method === "GET" || request.method === "HEAD") &&
+    (url.pathname === "/admin/" || url.pathname === "/admin/index.html")
+  ) {
+    return serveDashboardHtml(env, url);
+  }
+
+  const users = await handleAdminUsersApi(request, env, url, nowMs);
+  if (users) return users;
 
   if ((request.method === "GET" || request.method === "HEAD") && url.pathname.startsWith("/admin/") && env.ASSETS) {
     const assetRes = await env.ASSETS.fetch(request);
     if (assetRes.status !== 404) return assetRes;
   }
 
-  if (
-    (url.pathname === "/" || url.pathname === "/errors" || url.pathname === "/admin") &&
-    (request.method === "GET" || request.method === "HEAD")
-  ) {
+  if (isAdminSpaPath(url.pathname) && (request.method === "GET" || request.method === "HEAD")) {
     return serveDashboardHtml(env, url);
   }
 

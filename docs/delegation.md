@@ -9,16 +9,8 @@ supervisor), `crates/engine/src/sessions.rs` (the holdback), `crates/mcp/src/too
 
 ## Who has it
 
-Settings → General → **Delegate in the background**, per device (`async-delegation.json` in the data dir,
-`GetAsyncDelegation` / `SetAsyncDelegation`).
-
-- An installation from before it: off until the person turns it on.
-- A new installation: on. If it joins an account with other computers, it follows them: on only where one of them has it
-  on (devices advertise `async-delegation-v1`), since a new computer isn't a new user.
-- The person's choice always wins.
-
-A run is told at launch (`ZERON_ASYNC_DELEGATION`: `parent`, or `child` for a delegated chat); a parked session whose
-setting changed is replaced before its next turn. Off, the MCP tools and instructions are what they were.
+Background delegation is always enabled for Zeron subagents (devices advertise `async-delegation-v1`).
+A run is told at launch (`ZERON_ASYNC_DELEGATION`: `parent`, or `child` for a delegated chat).
 
 ## Tasks
 

@@ -18,6 +18,7 @@ import {
 } from "../vault/src/api";
 import type { Verified } from "./auth";
 import type { Env } from "./env";
+import { callDurableObjectRpc } from "./forward";
 import { json, readJsonBody } from "./http";
 import { cloudAccountName } from "./cloud/policy";
 
@@ -196,6 +197,15 @@ export const handleVaultRoute = async (
     const slot = rest[2];
     if (slot === undefined || !ID_RE.test(slot)) return bad("Bad account id.");
     if (rest.length === 3 && method === "DELETE") return list(() => vault.forgetAccount(caller, provider, slot));
+    if (rest.length === 3 && method === "PATCH") {
+      const b = await body();
+      if (b instanceof Response) return b;
+      const name = b.displayName;
+      if (name !== null && (typeof name !== "string" || name.length > 200)) {
+        return bad("Expected {displayName: string | null}.");
+      }
+      return list(() => vault.renameAccount(caller, provider, slot, name));
+    }
     if (rest.length === 4 && rest[3] === "usage" && method === "GET") {
       return call(() => vault.accountUsage(caller, provider, slot));
     }
@@ -231,35 +241,46 @@ export const handleVaultRoute = async (
   if (rest[0] === "grant" && rest.length === 1 && method === "POST") {
     const b = await body();
     if (b instanceof Response) return b;
-    const { provider, deviceId, ts, sig, repo } = b;
+    const { provider, deviceId, ts, sig, repo, forceRefresh, slot } = b;
     if (!isProvider(provider)) return bad("Unknown provider.");
     if (typeof deviceId !== "string" || !ID_RE.test(deviceId)) return bad("Bad deviceId.");
     if (typeof ts !== "number" || !Number.isSafeInteger(ts)) return bad("Bad ts.");
     if (typeof sig !== "string" || !KEY_RE.test(sig)) return bad("Bad sig.");
     if (repo !== undefined && (typeof repo !== "string" || repo.length > 200)) return bad("Bad repo.");
+    if (forceRefresh !== undefined && typeof forceRefresh !== "boolean") return bad("Bad forceRefresh.");
+    if (slot !== undefined && (typeof slot !== "string" || !ID_RE.test(slot))) return bad("Bad slot.");
     if (auth.kind === "runner" && deviceId !== auth.deviceId) {
       return json({ error: "forbidden", message: "A runner may only request grants for itself." }, 403);
     }
     let inheritFrom: string | undefined;
     if (auth.kind === "runner" && provider === "github") {
-      const cloud =
-        env.CLOUD_ACCOUNTS && auth.orgId
-          ? env.CLOUD_ACCOUNTS.get(env.CLOUD_ACCOUNTS.idFromName(cloudAccountName(auth.orgId, auth.userId)))
+      const cloudAccounts = env.CLOUD_ACCOUNTS;
+      const cloudOrgId = auth.orgId;
+      const owner = { orgId: cloudOrgId ?? "", userId: auth.userId };
+      const getCloudStub = () =>
+        cloudAccounts!.get(cloudAccounts!.idFromName(cloudAccountName(cloudOrgId!, auth.userId)));
+      const own =
+        cloudAccounts && cloudOrgId
+          ? await callDurableObjectRpc(getCloudStub, (s) => s.repoOfDevice(owner, deviceId), { safeToRetry: true })
           : undefined;
-      const owner = { orgId: auth.orgId ?? "", userId: auth.userId };
-      const own = cloud ? await cloud.repoOfDevice(owner, deviceId) : undefined;
       if (!own || typeof repo !== "string" || repo.toLowerCase() !== own.toLowerCase()) {
         return json({ error: "forbidden", message: "A Cloud machine may only get GitHub access to its own chat's repository." }, 403);
       }
-      inheritFrom = await cloud?.parentDeviceOf(owner, deviceId);
+      inheritFrom =
+        cloudAccounts && cloudOrgId
+          ? await callDurableObjectRpc(getCloudStub, (s) => s.parentDeviceOf(owner, deviceId), { safeToRetry: true })
+          : undefined;
     }
     const req: GrantRequest = {
+      ...(b.supportsClaudeBaseUrl === true ? { supportsClaudeBaseUrl: true } : {}),
       provider,
       deviceId,
       ts,
       sig,
       ...(repo !== undefined ? { repo } : {}),
-      ...(inheritFrom !== undefined ? { inheritFrom } : {})
+      ...(inheritFrom !== undefined ? { inheritFrom } : {}),
+      ...(forceRefresh !== undefined ? { forceRefresh } : {}),
+      ...(slot !== undefined ? { slot } : {})
     };
     return call(() => vault.grant(caller, req));
   }
@@ -282,7 +303,7 @@ export const handleVaultRoute = async (
     if (auth.kind === "runner" && deviceId !== auth.deviceId) {
       return json({ error: "forbidden", message: "A runner may only request grants for itself." }, 403);
     }
-    const req: GrantManyRequest = { providers: providers as VaultProviderId[], deviceId, ts, sig };
+    const req: GrantManyRequest = { providers: providers as VaultProviderId[], deviceId, ts, sig, ...(b.supportsClaudeBaseUrl === true ? { supportsClaudeBaseUrl: true } : {}) };
     return call(() => vault.grantMany(caller, req));
   }
 

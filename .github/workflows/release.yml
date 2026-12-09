@@ -84,23 +84,30 @@ jobs:
       - name: upload to R2 (zeron.sh/releases/*)
         if: env.CLOUDFLARE_API_TOKEN != ''
         run: |
+          npm install --no-save --prefix "$RUNNER_TEMP/wrangler" wrangler@4 >/dev/null
+          wrangler="$RUNNER_TEMP/wrangler/node_modules/.bin/wrangler"
           put() {
             for attempt in 1 2 3 4 5; do
-              npx wrangler@4 r2 object put "comet-native-releases/$1" --file "$2" --remote && return 0
+              "$wrangler" r2 object put "comet-native-releases/$1" --file "$2" --remote && return 0
               echo "upload of $1 failed (attempt $attempt), retrying" >&2
               sleep $((attempt * 10))
             done
             return 1
           }
+          pids=()
           for f in dist/*; do
-            put "$(basename "$f")" "$f"
+            put "$(basename "$f")" "$f" &
+            pids+=($!)
           done
+          failed=0
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          test "$failed" -eq 0
           put manifest.json manifest.json
           put "manifest-$VERSION.json" manifest.json
           printf '%s' "$VERSION" > latest.txt
           put latest.txt latest.txt
           beta=""
-          if npx wrangler@4 r2 object get comet-native-releases/beta/manifest.json --file beta-current.json --remote; then
+          if "$wrangler" r2 object get comet-native-releases/beta/manifest.json --file beta-current.json --remote; then
             beta="$(jq -r '.version // empty' beta-current.json)"
           fi
           if [ -z "$beta" ]; then
@@ -118,9 +125,14 @@ jobs:
           sys.exit(0 if new and (old is None or new > old) else 1)
           PY
           then
+            pids=()
             for f in dist/*; do
-              put "beta/$(basename "$f")" "$f"
+              put "beta/$(basename "$f")" "$f" &
+              pids+=($!)
             done
+            failed=0
+            for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+            test "$failed" -eq 0
             put "beta/manifest-$VERSION.json" manifest.json
             put beta/manifest.json manifest.json
           else

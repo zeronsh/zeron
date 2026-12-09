@@ -122,7 +122,13 @@ export function createExtension(config) {
     child = undefined;
   }
   function rpc(method, params, signal) {
-    if (!child?.stdin.writable) return Promise.reject(new Error("Zeron MCP is not connected"));
+    if (!child?.stdin.writable) {
+      return Promise.reject(
+        new Error(
+          "Zeron MCP is not connected — use the `zeron` CLI in your shell instead (`zeron tool list`, `zeron tool call <name> --stdin`, `zeron mcp call <server> <tool> --stdin`)."
+        )
+      );
+    }
     if (signal?.aborted) return Promise.reject(new Error("Zeron MCP request cancelled"));
     return new Promise((resolve, reject) => {
       const id = ++nextId;

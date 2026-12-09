@@ -1,3 +1,16 @@
+/**
+ * Admin Errors API (`/api/errors/*` on `admin.zeron.sh`):
+ *   GET    /api/errors/stats
+ *   GET    /api/errors/issues
+ *   GET    /api/errors/issues/:id
+ *   PATCH  /api/errors/issues/:id
+ *   DELETE /api/errors/issues/:id
+ *   GET    /api/errors/events/:id
+ *
+ * Every endpoint requires `resolveAdminAuth` (WorkOS session cookie with live
+ * `ADMIN_ACCESS` check, or `ADMIN_TOKEN` bearer). Mutating endpoints also enforce
+ * `checkAdminCsrf`.
+ */
 import { checkAdminCsrf, resolveAdminAuth } from "./admin-auth";
 import type { Env } from "./env";
 import { buildFtsQuery, ISSUE_STATUSES, type IssueStatus } from "./errors";
@@ -82,8 +95,26 @@ const mapEventRow = (row: Record<string, unknown>) => ({
   createdAt: Number(row.created_at)
 });
 
-const handleStats = async (db: D1Database, url: URL, nowMs: number): Promise<Response> => {
-  const range = url.searchParams.get("range") ?? "7d";
+export interface ErrorStatsResult {
+  readonly range: string;
+  readonly bucketMs: number;
+  readonly totalIssues: number;
+  readonly openIssues: number;
+  readonly fatalIssues: number;
+  readonly eventsInRange: number;
+  readonly affectedUsers: number;
+  readonly trend: { readonly bucket: number; readonly count: number }[];
+  readonly byPlatform: { readonly name: string; readonly count: number }[];
+  readonly byVersion: { readonly name: string; readonly count: number }[];
+  readonly byKind: { readonly name: string; readonly count: number }[];
+}
+
+export const getErrorStats = async (
+  db: D1Database,
+  opts: { readonly range?: string | null } = {},
+  nowMs = Date.now()
+): Promise<ErrorStatsResult> => {
+  const range = opts.range?.trim() || "7d";
   const since = parseSinceMs(range, nowMs);
   const bucketMs = range === "24h" || range === "1h" ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
   const whereEvents = since !== null ? "WHERE created_at >= ?" : "";
@@ -107,7 +138,7 @@ const handleStats = async (db: D1Database, url: URL, nowMs: number): Promise<Res
       .bind(...evParams),
     db
       .prepare(
-        `SELECT (created_at / ?) * ? AS bucket, COUNT(*) AS count
+        `SELECT CAST(created_at / ? AS INTEGER) * ? AS bucket, COUNT(*) AS count
          FROM error_events ${whereEvents}
          GROUP BY bucket
          ORDER BY bucket ASC`
@@ -139,7 +170,7 @@ const handleStats = async (db: D1Database, url: URL, nowMs: number): Promise<Res
   const issueRow = (summaryIssues?.results?.[0] ?? {}) as Record<string, unknown>;
   const eventRow = (summaryEvents?.results?.[0] ?? {}) as Record<string, unknown>;
 
-  return json({
+  return {
     range,
     bucketMs,
     totalIssues: Number(issueRow.total_issues ?? 0),
@@ -163,22 +194,41 @@ const handleStats = async (db: D1Database, url: URL, nowMs: number): Promise<Res
       name: String((r as Record<string, unknown>).name),
       count: Number((r as Record<string, unknown>).count)
     }))
-  });
+  };
 };
 
-const handleListIssues = async (db: D1Database, url: URL, nowMs: number): Promise<Response> => {
-  const q = url.searchParams.get("q")?.trim() ?? "";
-  const status = url.searchParams.get("status")?.trim() ?? "open";
-  const kind = url.searchParams.get("kind")?.trim() ?? "";
-  const severity = url.searchParams.get("severity")?.trim() ?? "";
-  const source = url.searchParams.get("source")?.trim() ?? "";
-  const platform = url.searchParams.get("platform")?.trim().toLowerCase() ?? "";
-  const version = url.searchParams.get("version")?.trim() ?? "";
-  const user = url.searchParams.get("user")?.trim() ?? "";
-  const since = parseSinceMs(url.searchParams.get("range") ?? url.searchParams.get("since"), nowMs);
-  const sort = url.searchParams.get("sort")?.trim() ?? "last_seen";
-  const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") ?? "50") || 50));
-  const offset = Math.max(0, Number(url.searchParams.get("offset") ?? "0") || 0);
+export interface ListErrorIssuesOptions {
+  readonly q?: string | null;
+  readonly status?: string | null;
+  readonly kind?: string | null;
+  readonly severity?: string | null;
+  readonly source?: string | null;
+  readonly platform?: string | null;
+  readonly version?: string | null;
+  readonly user?: string | null;
+  readonly range?: string | null;
+  readonly sort?: string | null;
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
+export const listErrorIssues = async (
+  db: D1Database,
+  opts: ListErrorIssuesOptions = {},
+  nowMs = Date.now()
+) => {
+  const q = opts.q?.trim() ?? "";
+  const status = opts.status?.trim() || "open";
+  const kind = opts.kind?.trim() ?? "";
+  const severity = opts.severity?.trim() ?? "";
+  const source = opts.source?.trim() ?? "";
+  const platform = opts.platform?.trim().toLowerCase() ?? "";
+  const version = opts.version?.trim() ?? "";
+  const user = opts.user?.trim() ?? "";
+  const since = parseSinceMs(opts.range ?? null, nowMs);
+  const sort = opts.sort?.trim() || "last_seen";
+  const limit = Math.min(100, Math.max(1, Number(opts.limit ?? 50) || 50));
+  const offset = Math.max(0, Number(opts.offset ?? 0) || 0);
 
   const clauses: string[] = [];
   const params: unknown[] = [];
@@ -204,6 +254,8 @@ const handleListIssues = async (db: D1Database, url: URL, nowMs: number): Promis
     params.push(since);
   }
 
+  // Event-level filters (platform, version, user) match issues that have at least one
+  // matching event, so searching by an older version or specific user still finds the issue.
   if (platform) {
     clauses.push("EXISTS (SELECT 1 FROM error_events e WHERE e.issue_id = i.id AND e.platform = ?)");
     params.push(platform);
@@ -312,7 +364,7 @@ const handleListIssues = async (db: D1Database, url: URL, nowMs: number): Promis
       return a.localeCompare(b);
     });
 
-  return json({
+  return {
     issues: (listRes?.results ?? []).map((r) => mapIssueRow(r as Record<string, unknown>)),
     total: Number(((countRes?.results?.[0] ?? {}) as Record<string, unknown>).total ?? 0),
     limit,
@@ -324,11 +376,16 @@ const handleListIssues = async (db: D1Database, url: URL, nowMs: number): Promis
       platforms: (platformsRes?.results ?? []).map((r) => String((r as Record<string, unknown>).platform)),
       versions: (versionsRes?.results ?? []).map((r) => String((r as Record<string, unknown>).app_version))
     }
-  });
+  };
 };
 
-const handleIssueDetail = async (env: Env, db: D1Database, issueId: string, url: URL): Promise<Response> => {
-  const eventLimit = Math.min(50, Math.max(1, Number(url.searchParams.get("events") ?? "25") || 25));
+export const getErrorIssueDetail = async (
+  env: Env,
+  db: D1Database,
+  issueId: string,
+  opts: { readonly eventsLimit?: number } = {}
+) => {
+  const eventLimit = Math.min(50, Math.max(1, Number(opts.eventsLimit ?? 25) || 25));
 
   const [issueRes, eventsRes, byVersionRes, byPlatformRes, byScreenRes, usersRes] = await db.batch([
     db.prepare("SELECT * FROM error_issues WHERE id = ?").bind(issueId),
@@ -360,7 +417,7 @@ const handleIssueDetail = async (env: Env, db: D1Database, issueId: string, url:
   ]);
 
   const issueRow = issueRes?.results?.[0] as Record<string, unknown> | undefined;
-  if (!issueRow) return json({ error: "not_found" }, 404);
+  if (!issueRow) return undefined;
 
   const rawUsers = (usersRes?.results ?? []) as Record<string, unknown>[];
   const userIds = rawUsers.map((u) => u.user_id).filter((id): id is string => typeof id === "string" && id.length > 0);
@@ -371,6 +428,7 @@ const handleIssueDetail = async (env: Env, db: D1Database, issueId: string, url:
       try {
         profiles = await directory.profiles(userIds);
       } catch {
+        // Non-fatal: still show D1 user_id / user_email.
       }
     }
   }
@@ -391,7 +449,7 @@ const handleIssueDetail = async (env: Env, db: D1Database, issueId: string, url:
     };
   });
 
-  return json({
+  return {
     issue: mapIssueRow(issueRow),
     events: (eventsRes?.results ?? []).map((r) => mapEventRow(r as Record<string, unknown>)),
     breakdowns: {
@@ -409,29 +467,33 @@ const handleIssueDetail = async (env: Env, db: D1Database, issueId: string, url:
       }))
     },
     affectedUsers
-  });
+  };
 };
 
-const handleUpdateIssue = async (
-  request: Request,
+export interface UpdateErrorIssuePatch {
+  readonly status?: unknown;
+  readonly resolvedVersion?: unknown;
+  readonly notes?: unknown;
+}
+
+export type UpdateErrorIssueResult =
+  | { readonly ok: true; readonly issue: ReturnType<typeof mapIssueRow> | null }
+  | { readonly ok: false; readonly status: 400 | 404; readonly error: "not_found" | "invalid_status" };
+
+export const updateErrorIssue = async (
   db: D1Database,
   issueId: string,
+  body: UpdateErrorIssuePatch,
   actorEmail: string,
-  nowMs: number
-): Promise<Response> => {
-  let body: { status?: unknown; resolvedVersion?: unknown; notes?: unknown };
-  try {
-    body = (await request.json()) as typeof body;
-  } catch {
-    return json({ error: "invalid_json" }, 400);
-  }
+  nowMs = Date.now()
+): Promise<UpdateErrorIssueResult> => {
   const existing = await db.prepare("SELECT * FROM error_issues WHERE id = ?").bind(issueId).first<Record<string, unknown>>();
-  if (!existing) return json({ error: "not_found" }, 404);
+  if (!existing) return { ok: false, status: 404, error: "not_found" };
 
   let nextStatus = existing.status as IssueStatus;
   if (body.status !== undefined) {
     if (typeof body.status !== "string" || !(ISSUE_STATUSES as readonly string[]).includes(body.status)) {
-      return json({ error: "invalid_status" }, 400);
+      return { ok: false, status: 400, error: "invalid_status" };
     }
     nextStatus = body.status as IssueStatus;
   }
@@ -470,20 +532,31 @@ const handleUpdateIssue = async (
     .run();
 
   const updated = await db.prepare("SELECT * FROM error_issues WHERE id = ?").bind(issueId).first<Record<string, unknown>>();
-  return json({ issue: updated ? mapIssueRow(updated) : null });
+  return { ok: true, issue: updated ? mapIssueRow(updated) : null };
 };
 
-const handleDeleteIssue = async (db: D1Database, issueId: string): Promise<Response> => {
+export const deleteErrorIssue = async (
+  db: D1Database,
+  issueId: string
+): Promise<{ readonly ok: true; readonly deleted: string } | { readonly ok: false; readonly error: "not_found" }> => {
   const existing = await db.prepare("SELECT id FROM error_issues WHERE id = ?").bind(issueId).first();
-  if (!existing) return json({ error: "not_found" }, 404);
+  if (!existing) return { ok: false, error: "not_found" };
+  // Delete events explicitly first so FTS5 AFTER DELETE triggers fire regardless of foreign_keys pragma.
   await db.batch([
     db.prepare("DELETE FROM error_events WHERE issue_id = ?").bind(issueId),
     db.prepare("DELETE FROM error_issue_users WHERE issue_id = ?").bind(issueId),
     db.prepare("DELETE FROM error_issues WHERE id = ?").bind(issueId)
   ]);
-  return json({ ok: true, deleted: issueId });
+  return { ok: true, deleted: issueId };
 };
 
+export const getErrorEvent = async (db: D1Database, eventId: string) => {
+  const row = await db.prepare("SELECT * FROM error_events WHERE id = ?").bind(eventId).first<Record<string, unknown>>();
+  if (!row) return undefined;
+  return { event: mapEventRow(row) };
+};
+
+/** Handle `/api/errors/*`. Returns `undefined` for non-matching paths. */
 export const handleAdminErrorsApi = async (
   request: Request,
   env: Env,
@@ -502,24 +575,60 @@ export const handleAdminErrorsApi = async (
   }
 
   const parts = url.pathname.split("/").filter(Boolean);
+  // parts[0] === "api", parts[1] === "errors"
   if (parts.length === 3 && parts[2] === "stats" && request.method === "GET") {
-    return handleStats(env.ERRORS_DB, url, nowMs);
+    return json(await getErrorStats(env.ERRORS_DB, { range: url.searchParams.get("range") }, nowMs));
   }
   if (parts.length === 3 && parts[2] === "issues" && request.method === "GET") {
-    return handleListIssues(env.ERRORS_DB, url, nowMs);
+    return json(
+      await listErrorIssues(
+        env.ERRORS_DB,
+        {
+          q: url.searchParams.get("q"),
+          status: url.searchParams.get("status"),
+          kind: url.searchParams.get("kind"),
+          severity: url.searchParams.get("severity"),
+          source: url.searchParams.get("source"),
+          platform: url.searchParams.get("platform"),
+          version: url.searchParams.get("version"),
+          user: url.searchParams.get("user"),
+          range: url.searchParams.get("range") ?? url.searchParams.get("since"),
+          sort: url.searchParams.get("sort"),
+          limit: Number(url.searchParams.get("limit") ?? "50") || 50,
+          offset: Number(url.searchParams.get("offset") ?? "0") || 0
+        },
+        nowMs
+      )
+    );
   }
   if (parts.length === 4 && parts[2] === "issues" && parts[3]) {
     const issueId = decodeURIComponent(parts[3]);
-    if (request.method === "GET") return handleIssueDetail(env, env.ERRORS_DB, issueId, url);
-    if (request.method === "PATCH") return handleUpdateIssue(request, env.ERRORS_DB, issueId, auth.actor.email, nowMs);
-    if (request.method === "DELETE") return handleDeleteIssue(env.ERRORS_DB, issueId);
+    if (request.method === "GET") {
+      const detail = await getErrorIssueDetail(env, env.ERRORS_DB, issueId, {
+        eventsLimit: Number(url.searchParams.get("events") ?? "25") || 25
+      });
+      return detail ? json(detail) : json({ error: "not_found" }, 404);
+    }
+    if (request.method === "PATCH") {
+      let body: UpdateErrorIssuePatch;
+      try {
+        body = (await request.json()) as UpdateErrorIssuePatch;
+      } catch {
+        return json({ error: "invalid_json" }, 400);
+      }
+      const res = await updateErrorIssue(env.ERRORS_DB, issueId, body, auth.actor.email, nowMs);
+      return res.ok ? json({ issue: res.issue }) : json({ error: res.error }, res.status);
+    }
+    if (request.method === "DELETE") {
+      const res = await deleteErrorIssue(env.ERRORS_DB, issueId);
+      return res.ok ? json(res) : json({ error: res.error }, 404);
+    }
     return json({ error: "method_not_allowed" }, 405);
   }
   if (parts.length === 4 && parts[2] === "events" && parts[3] && request.method === "GET") {
     const eventId = decodeURIComponent(parts[3]);
-    const row = await env.ERRORS_DB.prepare("SELECT * FROM error_events WHERE id = ?").bind(eventId).first<Record<string, unknown>>();
-    if (!row) return json({ error: "not_found" }, 404);
-    return json({ event: mapEventRow(row) });
+    const res = await getErrorEvent(env.ERRORS_DB, eventId);
+    return res ? json(res) : json({ error: "not_found" }, 404);
   }
   return json({ error: "not_found" }, 404);
 };

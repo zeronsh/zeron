@@ -24,6 +24,7 @@ const MAX_SESSION_ENGINE_ERRORS: usize = 20;
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static SPOOL_SEQ: AtomicU64 = AtomicU64::new(0);
+static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 static CRASH_DIR: OnceLock<PathBuf> = OnceLock::new();
 static ENGINE_SOURCE: OnceLock<&'static str> = OnceLock::new();
 static ERROR_DEDUP: Mutex<Option<ErrorDedupRing>> = Mutex::new(None);
@@ -73,17 +74,12 @@ impl ErrorDedupRing {
     }
 }
 
-fn reporting_disabled() -> bool {
-    if cfg!(test) {
-        return true;
-    }
-    matches!(
-        std::env::var("ZERON_DISABLE_ERROR_REPORTING")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1" | "true" | "TRUE" | "yes" | "YES")
-    )
+fn reporting_disabled_globally() -> bool {
+    cfg!(test) || zeron_proto::error_reporting_disabled_by_env()
+}
+
+fn reporting_enabled_for(data_dir: &Path) -> bool {
+    !reporting_disabled_globally() && zeron_proto::error_reporting_preference(data_dir)
 }
 
 fn detect_engine_source(data_dir: &Path) -> &'static str {
@@ -95,7 +91,7 @@ fn detect_engine_source(data_dir: &Path) -> &'static str {
 }
 
 pub fn install_panic_hook() {
-    if reporting_disabled() {
+    if reporting_disabled_globally() {
         return;
     }
     if INSTALLED.swap(true, Ordering::SeqCst) {
@@ -104,6 +100,7 @@ pub fn install_panic_hook() {
     let data_dir = crate::paths::data_dir();
     let source = detect_engine_source(&data_dir);
     let crash_dir = data_dir.join("crash-reports");
+    let _ = DATA_DIR.set(data_dir.clone());
     let _ = CRASH_DIR.set(crash_dir.clone());
     let _ = ENGINE_SOURCE.set(source);
 
@@ -114,6 +111,9 @@ pub fn install_panic_hook() {
         let already_in = IN_PANIC_HOOK.with(|flag| flag.replace(true));
         if !already_in {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if !reporting_enabled_for(&data_dir) {
+                    return;
+                }
                 let message = panic_payload_message(info.payload());
                 let location = info
                     .location()
@@ -140,6 +140,9 @@ pub fn install_panic_hook() {
 }
 
 fn on_tracing_error(record: &ErrorLogRecord<'_>) {
+    if !zeron_cli::should_capture_error_log(record.target) {
+        return;
+    }
     if IN_PANIC_HOOK.with(Cell::get) {
         return;
     }
@@ -148,9 +151,12 @@ fn on_tracing_error(record: &ErrorLogRecord<'_>) {
         return;
     }
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(crash_dir) = CRASH_DIR.get() else {
+        let (Some(data_dir), Some(crash_dir)) = (DATA_DIR.get(), CRASH_DIR.get()) else {
             return;
         };
+        if !reporting_enabled_for(data_dir) {
+            return;
+        }
         let source = ENGINE_SOURCE.get().copied().unwrap_or("engine");
         let location = match (record.file, record.line) {
             (Some(f), Some(l)) => Some(format!("{f}:{l}")),
@@ -203,7 +209,7 @@ fn hash_error_signature(target: &str, location: Option<&str>, message: &str) -> 
 }
 
 pub fn maybe_spawn_startup_upload(data_dir: PathBuf, edge_url: String) {
-    if reporting_disabled() {
+    if !reporting_enabled_for(&data_dir) {
         return;
     }
     let crash_dir = data_dir.join("crash-reports");
@@ -212,6 +218,9 @@ pub fn maybe_spawn_startup_upload(data_dir: PathBuf, edge_url: String) {
     }
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(3)).await;
+        if !reporting_enabled_for(&data_dir) {
+            return;
+        }
         drain_spool_async(&data_dir, &crash_dir, &edge_url).await;
     });
 }
@@ -301,6 +310,9 @@ async fn drain_spool_async(data_dir: &Path, crash_dir: &Path, default_edge_url: 
     let bearer = read_optional_session_bearer(data_dir);
 
     for chunk in fresh.chunks(MAX_BATCH) {
+        if !reporting_enabled_for(data_dir) {
+            break;
+        }
         let mut events = Vec::with_capacity(chunk.len());
         let mut valid_paths = Vec::with_capacity(chunk.len());
         for path in chunk {
@@ -603,5 +615,21 @@ mod tests {
             resolve_upload_edge_url(dir.path(), "https://edge.zeron.sh"),
             "https://edge-staging.zeron.sh"
         );
+    }
+
+    #[test]
+    fn filters_webrtc_ice_probe_errors_while_keeping_engine_errors() {
+        assert!(!zeron_cli::should_capture_error_log(
+            "webrtc::peer_connection::driver"
+        ));
+        assert!(!zeron_cli::should_capture_error_log(
+            "webrtc::peer_connection::transports::stun_gatherer"
+        ));
+        assert!(!zeron_cli::should_capture_error_log(
+            "rtc_sctp::association"
+        ));
+        assert!(zeron_cli::should_capture_error_log(
+            "zeron_engine::doc_host"
+        ));
     }
 }

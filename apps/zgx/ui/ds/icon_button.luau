@@ -1,4 +1,6 @@
 local Icon = require("@self/icon")
+local Tooltip = require("@self/tooltip")
+local control = require("@self/control")
 
 local recipe = ui.variants {
 	base = {
@@ -53,7 +55,7 @@ export type Props = Merge<ContainerProps, {
 	size: Size?,
 	tone: Tone?,
 	lit: (boolean | State<boolean> | () -> boolean)?,
-	tooltip: (string | false)?,
+	tooltip: (string | Message | Node | (() -> string) | false)?,
 	tooltip_side: Side?,
 	[number]: Child,
 }>
@@ -84,7 +86,9 @@ function M.IconButton(props: Props): Node
 		p.tooltip = nil
 	elseif props.tooltip == nil then
 		local label: any = props.label
-		p.tooltip = if type(label) == "string" then label elseif typeof(label) == "MessageUd" then label:get() else nil
+		p.tooltip = if type(label) == "string" then label elseif control.is_message(label) then label:get() else nil
+	else
+		p.tooltip = Tooltip.of(props.tooltip)
 	end
 	if p.tooltip then
 		p.tooltip_placement = M.placement(props.tooltip_side)

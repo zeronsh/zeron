@@ -1443,3 +1443,67 @@ fn errors_render_as_cards_with_a_log_in_button_when_signing_in_fixes_them() {
         }
     }
 }
+
+#[test]
+fn truncated_tool_diff_shows_truncation_notice() {
+    use zeron_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
+    let tool = MessagePart::Tool {
+        id: "t-trunc".into(),
+        call: zeron_proto::ToolCall::EditFile {
+            path: "/repo/src/big.rs".into(),
+            old_string: None,
+            new_string: None,
+        },
+        is_error: false,
+        resolved: true,
+        output: None,
+        diff: Some(zeron_proto::ToolDiff {
+            path: "/repo/src/big.rs".into(),
+            old_text: Some("let a = 1;\n".into()),
+            new_text: "let a = 2;\n".into(),
+            start_line: Some(10),
+            truncated: true,
+            total_additions: Some(5),
+            total_deletions: Some(3),
+        }),
+        output_ref: None,
+        output_bytes: None,
+        diff_ref: None,
+        diff_stats: None,
+        subagent_ref: None,
+        subagent_status: None,
+        subagent_tail: None,
+        preview_paths: Vec::new(),
+        exit_code: None,
+        output_truncated: false,
+        output_lines: None,
+        review: None,
+        chats: Vec::new(),
+        privacy_suppressed: false,
+        execution_key: None,
+    };
+    let mut w = worker(390.0);
+    w.input = TranscriptInput {
+        entries: vec![Arc::new(SessionMessageEntry {
+            id: "a".into(),
+            role: MessageRole::Assistant,
+            parts: vec![tool],
+            created_at: 0,
+            device_id: String::new(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        })],
+        ..Default::default()
+    };
+    let key = rows::row_key("a#g0");
+    w.builder.expanded.insert(key);
+    w.builder.detail_open.insert(rows::row_key("a#g0/t-trunc"), true);
+    let frame = w.pass();
+    let d = frame.display(0).unwrap();
+    assert!(
+        d.text.contains("Diff truncated"),
+        "expected mobile diff truncation notice in rendered text, got: {}",
+        d.text
+    );
+}

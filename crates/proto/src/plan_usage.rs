@@ -7,7 +7,7 @@ pub fn from_reply(
     body: &serde_json::Value,
 ) -> Option<(Vec<AgentUsageWindow>, Option<String>)> {
     match harness {
-        HarnessId::ClaudeCode => claude(body).map(|windows| (windows, None)),
+        HarnessId::ClaudeCode => claude_gateway(body).or_else(|| claude(body).map(|windows| (windows, None))),
         HarnessId::Codex => codex(body),
         HarnessId::Antigravity => antigravity(body),
         _ => None,
@@ -87,6 +87,37 @@ fn antigravity_span(bucket: &serde_json::Value) -> (u8, String) {
             (4, name.to_owned())
         }
     }
+}
+
+/// Summary of the gateway's active key. Credits track observed traffic across calendar months.
+pub fn claude_gateway(body: &serde_json::Value) -> Option<(Vec<AgentUsageWindow>, Option<String>)> {
+    if body.get("schema")?.as_str()? != "zeron.claude-usage.v1" {
+        return None;
+    }
+    let keys = body.get("keys")?.as_array()?;
+    if keys.is_empty() {
+        return Some((vec![], Some("Gateway · No upstream keys configured".into())));
+    }
+    if body.get("active_key")?.is_null() {
+        return Some((vec![], Some("Gateway · All keys out of credit".into())));
+    }
+    let active = body.get("active_key")?.as_str()?;
+    let key = keys.iter().find(|k| k["label"].as_str() == Some(active))?;
+    let requests = key["month"]["requests"].as_u64()?;
+    let label: String = active.chars().filter(|c| !c.is_control()).take(48).collect();
+    let mut plan = format!("{label} · {requests} requests this month");
+    let mut windows = vec![];
+    if let (Some(budget), Some(left)) = (key["starting_credit_usd"].as_f64(), key["estimated_remaining_usd"].as_f64())
+        && budget.is_finite() && budget > 0. && left.is_finite() && left >= 0.
+    {
+        plan = format!("{label} · ${left:.2} est. left · {requests} requests this month");
+        windows.push(AgentUsageWindow {
+            label: "Credit used".into(),
+            used_fraction: (1. - left / budget).clamp(0., 1.) as f32,
+            resets_at: None,
+        });
+    }
+    Some((windows, Some(plan)))
 }
 
 pub fn claude(body: &serde_json::Value) -> Option<Vec<AgentUsageWindow>> {

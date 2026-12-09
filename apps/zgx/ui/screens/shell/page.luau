@@ -30,7 +30,9 @@ export type Props = {
 }
 
 local TITLE_H = 38
-local TOP_BAR = 42
+local function top_bar(): number
+	return ds.TitleBar.bar_height()
+end
 local WINDOW_EDGE = 5
 local SIDEBAR_GAP = 5
 local EXPAND = 24
@@ -131,20 +133,20 @@ return function(props: Props): Node
 	local card_shown = motion.tween(ui.computed(function(): number
 		return if grouped() then 0 else 1
 	end), motion.sidebar)
-	table.insert(pane, ui.div {
+	local page_card = ui.div {
 		id = "shell-page-card",
 		absolute = true,
-		left = ui.raw(-1, "over the card's 1-point edge"),
-		right = ui.raw(-1, "over the card's 1-point edge"),
-		top = ui.raw(-1, "over the card's 1-point edge"),
-		bottom = ui.raw(-1, "over the card's 1-point edge"),
+		left = 0,
+		right = 0,
+		top = 0,
+		bottom = 0,
 		pointer_events = "none",
 		bg = "$zeron.inset.bg",
 		border = 1,
 		border_color = "$zeron.inset.edge",
 		rounded = "$zeron.inset.radius",
 		opacity = card_shown,
-	})
+	}
 	pane.pointer_events = function(): any
 		return if grouped() then "none" else "auto"
 	end
@@ -903,7 +905,9 @@ return function(props: Props): Node
 			right = function(): number
 				return ui.raw(WINDOW_EDGE + open_w:get() + gap_before:get() / 2 - seam.REACH, "the seam's reach past the gap's middle")
 			end,
-			top = ui.raw(TOP_BAR, "as the panel's top"),
+			top = function(): number
+				return ui.raw(top_bar(), "as the panel's top")
+			end,
 			bottom = ui.raw(WINDOW_EDGE, "the window's edge"),
 			w = function(): number
 				return if expanded() then 0 else ui.raw(2 * seam.REACH, "the seam's reach either side")
@@ -1460,6 +1464,7 @@ return function(props: Props): Node
 					relative = true,
 				}),
 			},
+			page_card,
 			ui.column(pane),
 			ui.div {
 				absolute = true,
@@ -1502,7 +1507,9 @@ return function(props: Props): Node
 		min_w = 0,
 		h_full = true,
 		relative = true,
-		pt = ui.raw(TOP_BAR, "room for the top bar"),
+		pt = function(): number
+			return ui.raw(top_bar(), "room for the top bar")
+		end,
 		pb = ui.raw(WINDOW_EDGE, "the window's edge"),
 		pl = function(): number
 			local shown = math.min(shell_view.sidebar_shown:get(), WINDOW_EDGE)

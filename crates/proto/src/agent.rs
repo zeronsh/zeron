@@ -909,6 +909,20 @@ pub struct ToolDiff {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_text: Option<String>,
     pub new_text: String,
+    /// 1-based starting line number in the source file when `old_text`/`new_text`
+    /// represent a trimmed window of a larger file. `None` means line 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    /// True when `old_text`/`new_text` were capped to fit the transport size limit,
+    /// so later edits in the file may be omitted from the inline excerpt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// Full-file line addition count computed before truncation, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_additions: Option<u64>,
+    /// Full-file line deletion count computed before truncation, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_deletions: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

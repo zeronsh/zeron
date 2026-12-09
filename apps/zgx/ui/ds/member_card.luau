@@ -156,6 +156,7 @@ end
 local function mono(text: string, size: string, color: string, spacing: number?, weight: string?): Node
 	return ui.text {
 		text,
+		literal = true,
 		font = "$zeron.card.mono",
 		text_size = size,
 		weight = weight,
@@ -187,6 +188,7 @@ local function badge(b: Badge): Node
 				justify = "center",
 				ui.text {
 					b.glyph,
+					literal = true,
 					font = "$zeron.card.mono",
 					text_size = "$zeron.card.size.badge",
 					line_height = 12,
@@ -197,6 +199,7 @@ local function badge(b: Badge): Node
 			else nil,
 		ui.text {
 			string.upper(b.label),
+			literal = true,
 			font = "$zeron.card.mono",
 			text_size = "$zeron.card.size.badge",
 			line_height = 12,
@@ -436,6 +439,7 @@ return ui.component(function(props: Props): Node
 			if #badges > 0 then ui.row { flex_wrap = true, gap = "$space.1", mb = "$space.3", table.unpack(badges) } else nil,
 			ui.text {
 				props.name,
+				literal = true,
 				font = "$font.sans",
 				weight = "$font.weight.semibold",
 				text_size = "$zeron.card.size.name",

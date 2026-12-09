@@ -53,7 +53,9 @@ export const isGrantRequest = (value: unknown): value is GrantRequest => {
     request.sig.length > 0 &&
     request.sig.length <= MAX_SIG_CHARS &&
     (request.repo === undefined || isRepoFullName(request.repo)) &&
-    (request.inheritFrom === undefined || isId(request.inheritFrom))
+    (request.inheritFrom === undefined || isId(request.inheritFrom)) &&
+    (request.forceRefresh === undefined || typeof request.forceRefresh === "boolean") &&
+    (request.slot === undefined || isId(request.slot))
   );
 };
 

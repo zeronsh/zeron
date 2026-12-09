@@ -56,7 +56,12 @@ impl Remote {
         if self.target.borrow().as_deref() != Some(device) {
             return None;
         }
-        self.items.borrow().iter().find(|i| i.id() == id).cloned()
+        let items = self.items.borrow();
+        items
+            .iter()
+            .find(|i| i.id() == id && i.builtin())
+            .or_else(|| items.iter().find(|i| i.id() == id))
+            .cloned()
     }
 
     fn publish(&self) {

@@ -73,7 +73,7 @@ function M.Row(props: RowProps): Node
 		color = if muted then "$text.secondary" else "$text.primary",
 		theme = { radius = { sm = control.nest(M.ROW_RADIUS, (h - 20) / 2) } },
 		glyph(props.icon, props.lead, muted),
-		ui.text { props.label, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.md" },
+		ui.text { props.label, literal = true, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.md" },
 		props.trail,
 	}
 	if props.on_click then
@@ -96,7 +96,7 @@ function M.Row(props: RowProps): Node
 		box.label = props.name or props.label
 	end
 	if props.tooltip then
-		box.tooltip = if type(props.tooltip) == "function" then Tooltip { props.tooltip :: any } else props.tooltip
+		box.tooltip = Tooltip.of(props.tooltip)
 		box.tooltip_placement = require("@self/icon_button").placement("left")
 	end
 	return ui.row(box)
@@ -122,7 +122,7 @@ function M.Heading(props: { label: string | Message | () -> string, trail: Node?
 		px = PAD,
 		items = "center",
 		gap = "$space.2",
-		ui.text { props.label, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.tertiary" },
+		ui.text { props.label, literal = true, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.tertiary" },
 		props.trail,
 	}
 end
@@ -468,11 +468,30 @@ function M.Lanes(props: LanesProps): Node
 	local settles = ui.use_state(0)
 	local drawn = ui.computed(function(): { Item }
 		settles:get()
-		local now = items:get()
+		local now_raw = items:get()
 		local whole = solo ~= nil and solo.whole == true
-		local here = {}
-		for _, it in now do
-			here[it.key] = true
+		local here: { [string]: boolean } = {}
+		local dirty = false
+		for i = 1, #now_raw do
+			local it = now_raw[i]
+			if type(it) ~= "table" or it.key == nil or here[it.key] then
+				dirty = true
+			else
+				here[it.key] = true
+			end
+		end
+		local now = now_raw
+		if dirty then
+			table.clear(here)
+			local deduped: { Item } = {}
+			for i = 1, #now_raw do
+				local it = now_raw[i]
+				if type(it) == "table" and it.key ~= nil and not here[it.key] then
+					here[it.key] = true
+					table.insert(deduped, it)
+				end
+			end
+			now = deduped
 		end
 		if whole or solo == nil then
 			away = nil
@@ -485,7 +504,8 @@ function M.Lanes(props: LanesProps): Node
 		end
 		local out = table.clone(now)
 		for _, it in away do
-			if not here[it.key] then
+			if type(it) == "table" and it.key ~= nil and not here[it.key] then
+				here[it.key] = true
 				table.insert(out, it)
 			end
 		end
@@ -600,7 +620,10 @@ function M.Lanes(props: LanesProps): Node
 			tree = tree_of(now),
 		}
 	end
-	local function row(first: Item, _index: State<number>, now: State<any>): Node
+	local function row(first: Item?, _index: State<number>, now: State<any>): Node
+		if type(first) ~= "table" then
+			return ui.div {}
+		end
 		local gkey = first.gkey
 		if first.kind == "group" then
 			local g = first.group :: LaneGroup

@@ -79,6 +79,7 @@ return function(props: Props): Node
 				end,
 				ui.text {
 					option.label,
+					literal = true,
 					text_size = "$font.size.sm",
 					weight = "$font.weight.medium",
 				},

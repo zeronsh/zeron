@@ -3,6 +3,7 @@ import { HOUR_MS, isObject, type ParseResult, type ProviderAdapter } from "./typ
 
 export interface KeySecret {
   readonly key: string;
+  readonly baseUrl?: string;
   readonly expiresAt?: number;
 }
 
@@ -17,6 +18,18 @@ export const keyAdapter = (id: VaultKeyProviderId): ProviderAdapter<KeySecret> =
   id,
   parseUpload: (upload, now): ParseResult<KeySecret> => {
     const material: unknown = upload;
+    if (isObject(material) && ("baseUrl" in material || "endpointKey" in material)) {
+      if (id !== "anthropic-key" || typeof material.endpointKey !== "string" ||
+          !KEY_RE.test(material.endpointKey.trim()) || typeof material.baseUrl !== "string") {
+        return { ok: false, message: "Expected a Claude API key and a base URL" };
+      }
+      const url = URL.canParse(material.baseUrl) ? new URL(material.baseUrl) : undefined;
+      if (!url || !url.hostname || url.username || url.password || url.search || url.hash ||
+          !(url.protocol === "https:" || (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) {
+        return { ok: false, message: "Invalid Claude API base URL" };
+      }
+      return { ok: true, secret: { key: material.endpointKey.trim(), baseUrl: url.href.replace(/\/+$/, "") } };
+    }
     if (!isObject(material) || typeof material.key !== "string") {
       return { ok: false, message: `${id} material must be {key}` };
     }
@@ -36,6 +49,7 @@ export const keyAdapter = (id: VaultKeyProviderId): ProviderAdapter<KeySecret> =
   grant: (secret, now) => ({
     accessToken: secret.key,
     expiresAt: Math.min(now + HOUR_MS, secret.expiresAt ?? Number.MAX_SAFE_INTEGER),
+    ...(secret.baseUrl ? { settings: { baseUrl: secret.baseUrl } } : {}),
     account: keyLabel(secret.key)
   })
 });

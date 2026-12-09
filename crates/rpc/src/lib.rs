@@ -156,6 +156,7 @@ pub mod methods {
     pub const NOTE_HANDED: &str = "NoteHanded";
     pub const UPDATE_DELEGATED_TASK: &str = "UpdateDelegatedTask";
     pub const LIST_DELEGATED_TASKS: &str = "ListDelegatedTasks";
+    /// Legacy compatibility RPCs for pre-upgrade clients; background delegation is always on.
     pub const GET_ASYNC_DELEGATION: &str = "GetAsyncDelegation";
     pub const SET_ASYNC_DELEGATION: &str = "SetAsyncDelegation";
     pub const READ_TOOL_OUTPUT: &str = "ReadToolOutput";
@@ -316,7 +317,6 @@ pub fn local_only(method: &str) -> bool {
             | methods::SET_BACKGROUND_SETTINGS
             | methods::QUIT_CHECK
             | methods::APP_QUITTING
-            | methods::ADD_AGENT_API_KEY
             | methods::DELETE_ACCOUNT
             | methods::REVIEW_TEMPLATE
             | methods::NEW_PLUGIN

@@ -1,4 +1,5 @@
 import { AUTH_USER_HEADER, type Env } from "./env";
+import { isPurged, PURGE_PATH, purgedResponse, wipeRoom } from "./room-purge";
 
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.localhost$/;
@@ -62,6 +63,13 @@ export class PreviewRoom {
   }
   async fetch(request: Request): Promise<Response> {
     if (!request.headers.get(AUTH_USER_HEADER)) return new Response("Unauthorized", { status: 401 });
+    const path = new URL(request.url).pathname;
+    if (isPurged(this.state.storage.sql)) return path === PURGE_PATH ? Response.json({ ok: true }) : purgedResponse();
+    if (path === PURGE_PATH && request.method === "POST") {
+      for (const ws of this.state.getWebSockets()) ws.serializeAttachment({ ...this.info(ws), device: "" });
+      await wipeRoom(this.state);
+      return Response.json({ ok: true });
+    }
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return new Response("Expected WebSocket", { status: 426 });
     const device = new URL(request.url).searchParams.get("device") ?? "";
     if (!ID.test(device)) return new Response("Invalid device", { status: 400 });
@@ -128,6 +136,7 @@ export class PreviewRoom {
   async webSocketClose(ws: WebSocket): Promise<void> { await this.remove(ws); }
   async webSocketError(ws: WebSocket): Promise<void> { await this.remove(ws); }
   async alarm(): Promise<void> {
+    if (isPurged(this.state.storage.sql)) return;
     const now = Date.now();
     for (const ws of this.sockets()) {
       const info = this.info(ws);
@@ -150,7 +159,7 @@ export class PreviewRoom {
   }
   private async remove(ws: WebSocket): Promise<void> {
     const info = this.info(ws);
-    if (!info?.device) return;
+    if (!info?.device || isPurged(this.state.storage.sql)) return;
     const device = info.device; ws.serializeAttachment({ ...info, device: "" });
     this.state.storage.sql.exec("DELETE FROM preview_catalog WHERE device = ?", device);
     this.broadcast({ type: "gone", device }, ws);

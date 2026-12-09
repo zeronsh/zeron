@@ -1,5 +1,11 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type {
+  AdminGithubAppInfo,
+  AdminGithubBotToken,
+  AdminGithubBotTokenRequest,
+  AdminGithubDevicePoll,
+  AdminGithubDeviceStart,
+  AdminGithubUserTokens,
   ConnectionGrant,
   ConnectionGrantManyReply,
   ConnectionGrantManyRequest,
@@ -116,6 +122,19 @@ export class VaultApi extends WorkerEntrypoint<Env> implements VaultRpc {
     return this.vault().activateAccount(caller, provider, slot);
   }
 
+  purgeUser(userId: string): Promise<VaultResult<{ readonly pendingRevocations: number }>> {
+    return this.vault().purgeUser(userId);
+  }
+
+  renameAccount(
+    caller: VaultCaller,
+    provider: VaultProviderId,
+    slot: string,
+    displayName: string | null
+  ): Promise<VaultResult<readonly VaultAccountView[]>> {
+    return this.vault().renameAccount(caller, provider, slot, displayName);
+  }
+
   forgetAccount(caller: VaultCaller, provider: VaultProviderId, slot: string): Promise<VaultResult<readonly VaultAccountView[]>> {
     return this.vault().forgetAccount(caller, provider, slot);
   }
@@ -161,6 +180,29 @@ export class VaultApi extends WorkerEntrypoint<Env> implements VaultRpc {
     request: ConnectionGrantManyRequest
   ): Promise<VaultResult<ConnectionGrantManyReply>> {
     return this.vault().grantConnections(caller, request);
+  }
+
+  adminGithubAppInfo(): Promise<VaultResult<AdminGithubAppInfo>> {
+    return this.vault().adminGithubAppInfo();
+  }
+
+  adminGithubBotToken(request: AdminGithubBotTokenRequest): Promise<VaultResult<AdminGithubBotToken>> {
+    return this.vault().adminGithubBotToken(request);
+  }
+
+  adminGithubDeviceStart(): Promise<VaultResult<AdminGithubDeviceStart>> {
+    return this.vault().adminGithubDeviceStart();
+  }
+
+  adminGithubDevicePoll(
+    deviceCode: string,
+    intervalSecs: number
+  ): Promise<VaultResult<AdminGithubDevicePoll>> {
+    return this.vault().adminGithubDevicePoll(deviceCode, intervalSecs);
+  }
+
+  adminGithubRefreshUserToken(refreshToken: string): Promise<VaultResult<AdminGithubUserTokens>> {
+    return this.vault().adminGithubRefreshUserToken(refreshToken);
   }
 }
 
