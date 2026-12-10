@@ -18,9 +18,10 @@
 
 use serde::de::DeserializeOwned;
 use serde_json::Map;
+use zeron_proto::orchestration::flow::{Flow, FlowRun, RunState};
 use zeron_proto::orchestration::{
-    Ask, AskState, BoardCard, CrewMember, Dump, OrchestrationSettings, OrchestrationState, Orchestrator, Progress, Route,
-    WorkItem,
+    Ask, AskState, BoardCard, CrewMember, Dump, Grants, OrchestrationSettings, OrchestrationState, Orchestrator, Progress,
+    Route, Trigger, TriggerState, WorkItem,
 };
 
 use super::*;
@@ -45,8 +46,17 @@ pub const KIND_PROGRESS: &str = "progress";
 /// the fields it doesn't know.
 pub const KIND_BOARD_CARDS: &str = "boardCards";
 
+/// The bots' triggers (`Trigger`), written by the person; and how each
+/// stands (`TriggerState`, keyed by trigger id), written by its bot's host.
+pub const KIND_TRIGGERS: &str = "triggers";
+pub const KIND_TRIGGER_STATES: &str = "triggerStates";
+/// The bots' flows (`Flow`), written by the person; and their runs
+/// (`FlowRun`), written by the bot's host.
+pub const KIND_FLOWS: &str = "flows";
+pub const KIND_FLOW_RUNS: &str = "flowRuns";
+
 /// Every orchestration kind (publishers watch their versions together).
-pub const ORCHESTRATION_KINDS: [&str; 7] = [
+pub const ORCHESTRATION_KINDS: [&str; 11] = [
     KIND_ORCHESTRATORS,
     KIND_CREW,
     KIND_WORK_ITEMS,
@@ -54,7 +64,15 @@ pub const ORCHESTRATION_KINDS: [&str; 7] = [
     KIND_DUMPS,
     KIND_SETTINGS,
     KIND_BOARD_CARDS,
+    KIND_TRIGGERS,
+    KIND_TRIGGER_STATES,
+    KIND_FLOWS,
+    KIND_FLOW_RUNS,
 ];
+
+/// The ended runs of each flow the state carries, newest first (every live
+/// one too). Older ones stay in the registry.
+pub const ENDED_RUNS_IN_STATE: usize = 10;
 
 /// `WatchOrchestration` sends at most this many dumps, newest first.
 pub const MAX_DUMPS_IN_STATE: usize = 50;
@@ -141,17 +159,52 @@ impl Entity for Ask {
     }
 }
 
-/// The settings as their row holds them: the settings and the row's id.
+/// The settings as their row holds them: the settings, the account's
+/// default grants (one field) and the row's id.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 struct SettingsRow {
     id: String,
     #[serde(flatten)]
     settings: OrchestrationSettings,
+    #[serde(default, skip_serializing_if = "Grants::is_default")]
+    defaults: Grants,
 }
 
 impl Entity for SettingsRow {
     const KIND: &'static str = KIND_SETTINGS;
     const REQUIRED: &'static [&'static str] = &["id"];
+    fn row_id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Entity for Trigger {
+    const KIND: &'static str = KIND_TRIGGERS;
+    const REQUIRED: &'static [&'static str] = &["id", "botId", "source", "then", "createdAt", "updatedAt"];
+    fn row_id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Entity for TriggerState {
+    const KIND: &'static str = KIND_TRIGGER_STATES;
+    const REQUIRED: &'static [&'static str] = &["triggerId", "updatedAt"];
+    fn row_id(&self) -> &str {
+        &self.trigger_id
+    }
+}
+
+impl Entity for Flow {
+    const KIND: &'static str = KIND_FLOWS;
+    const REQUIRED: &'static [&'static str] = &["id", "botId", "workflow", "createdAt", "updatedAt"];
+    fn row_id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Entity for FlowRun {
+    const KIND: &'static str = KIND_FLOW_RUNS;
+    const REQUIRED: &'static [&'static str] = &["id", "flow", "task", "state", "startedAt"];
     fn row_id(&self) -> &str {
         &self.id
     }
@@ -625,12 +678,108 @@ impl RegistryDoc {
 
     /// Write the profile's orchestration settings.
     pub fn upsert_orchestration_settings(&mut self, settings: &OrchestrationSettings) {
-        self.write_entity(&SettingsRow { id: SETTINGS_ROW.to_owned(), settings: settings.clone() });
+        let defaults = self.default_grants();
+        self.write_entity(&SettingsRow { id: SETTINGS_ROW.to_owned(), settings: settings.clone(), defaults });
     }
 
     /// The profile's orchestration settings (the defaults until written).
     pub fn orchestration_settings(&self) -> OrchestrationSettings {
         self.read_entity::<SettingsRow>(SETTINGS_ROW).map(|row| row.settings.migrated()).unwrap_or_default()
+    }
+
+    /// Write the account's default grants (in the settings row).
+    pub fn set_default_grants(&mut self, defaults: &Grants) {
+        let settings = self.read_entity::<SettingsRow>(SETTINGS_ROW).map(|row| row.settings).unwrap_or_default();
+        self.write_entity(&SettingsRow { id: SETTINGS_ROW.to_owned(), settings, defaults: defaults.clone() });
+    }
+
+    /// The account's default grants (none until written).
+    pub fn default_grants(&self) -> Grants {
+        self.read_entity::<SettingsRow>(SETTINGS_ROW).map(|row| row.defaults).unwrap_or_default()
+    }
+
+    // ── triggers ────────────────────────────────────────────────────────────
+
+    pub fn upsert_trigger(&mut self, trigger: &Trigger) {
+        self.write_entity(trigger);
+    }
+
+    pub fn trigger(&self, id: &str) -> Option<Trigger> {
+        self.read_entity(id)
+    }
+
+    /// The triggers not deleted, oldest first.
+    pub fn read_triggers(&self) -> Vec<Trigger> {
+        let mut all: Vec<Trigger> = self.read_entities();
+        all.retain(|t| !t.archived);
+        all.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        all
+    }
+
+    /// Writes the fields that changed (the bot's host's own row).
+    pub fn upsert_trigger_state(&mut self, state: &TriggerState) {
+        self.write_entity(state);
+    }
+
+    pub fn trigger_state(&self, trigger_id: &str) -> Option<TriggerState> {
+        self.read_entity(trigger_id)
+    }
+
+    /// By trigger id.
+    pub fn read_trigger_states(&self) -> Vec<TriggerState> {
+        let mut all: Vec<TriggerState> = self.read_entities();
+        all.sort_by(|a, b| a.trigger_id.cmp(&b.trigger_id));
+        all
+    }
+
+    // ── flows ───────────────────────────────────────────────────────────────
+
+    pub fn upsert_flow(&mut self, flow: &Flow) {
+        self.write_entity(flow);
+    }
+
+    pub fn flow(&self, id: &str) -> Option<Flow> {
+        self.read_entity(id)
+    }
+
+    /// Oldest first (archived ones too).
+    pub fn read_flows(&self) -> Vec<Flow> {
+        let mut all: Vec<Flow> = self.read_entities();
+        all.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        all
+    }
+
+    pub fn upsert_flow_run(&mut self, run: &FlowRun) {
+        self.write_entity(run);
+    }
+
+    pub fn flow_run(&self, id: &str) -> Option<FlowRun> {
+        self.read_entity(id)
+    }
+
+    /// The runs the state carries, oldest first: every live one, and each
+    /// flow's newest [`ENDED_RUNS_IN_STATE`] ended ones.
+    pub fn read_current_flow_runs(&self) -> Vec<FlowRun> {
+        self.read_entities_with(|rows: &std::collections::HashMap<String, FlowRun>| {
+            let live = |r: &FlowRun| matches!(r.state, RunState::Running | RunState::Blocked);
+            let mut all: Vec<&FlowRun> = rows.values().collect();
+            all.sort_by(|a, b| b.started_at.cmp(&a.started_at).then_with(|| a.id.cmp(&b.id)));
+            let mut ended: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+            let mut kept: Vec<FlowRun> = all
+                .into_iter()
+                .filter(|r| {
+                    if live(r) {
+                        return true;
+                    }
+                    let n = ended.entry(r.flow_id.as_str()).or_default();
+                    *n += 1;
+                    *n <= ENDED_RUNS_IN_STATE
+                })
+                .cloned()
+                .collect();
+            kept.reverse();
+            kept
+        })
     }
 
     /// Changes whenever a progress row may have changed.
@@ -691,6 +840,11 @@ impl RegistryDoc {
             dumps: self.read_newest_dumps(MAX_DUMPS_IN_STATE),
             settings: self.orchestration_settings(),
             cards,
+            triggers: self.read_triggers(),
+            trigger_states: self.read_trigger_states(),
+            flows: self.read_flows(),
+            flow_runs: self.read_current_flow_runs(),
+            defaults: self.default_grants(),
         }
     }
 }
@@ -716,8 +870,10 @@ mod tests {
             notes: String::new(),
             hue: seed_hue(id),
             face: None,
-            crew: CrewPolicy::default(),
+            crew: Some(CrewPolicy::default()),
             wake: None,
+            grants: Default::default(),
+            limits: Default::default(),
             paused: false,
             archived: false,
             created_at: ts(1_000),
@@ -875,6 +1031,7 @@ mod tests {
             links: Vec::new(),
             context: None,
             deferred_until: None,
+            action: None,
         };
         doc.upsert_ask(&ask);
         let mut d = dump("d1");

@@ -1085,6 +1085,7 @@ mod tests {
             links: Vec::new(),
             context: None,
             deferred_until: None,
+            action: None,
         }
     }
 

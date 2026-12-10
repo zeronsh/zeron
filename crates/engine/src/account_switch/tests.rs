@@ -222,25 +222,25 @@ async fn the_switch_back_waits_for_the_reset_and_a_turn_boundary() {
 async fn on_limit_rides_update_orchestrator_and_is_kept() {
     let e = engine().await;
     let orchestrator = op(&e.core, json!({"op":"createOrchestrator","name":"Auth","goal":"g","deviceId":REMOTE})).await;
-    assert_eq!(e.core.orchestration.orchestrator(&orchestrator).unwrap().crew.on_limit, LimitPolicy::default());
+    assert_eq!(e.core.orchestration.orchestrator(&orchestrator).unwrap().crew_policy().on_limit, LimitPolicy::default());
     let both = LimitPolicy { switch_account: true, switch_harness: true };
     op(&e.core, json!({"op":"updateOrchestrator","id":orchestrator,"crew":{"maxRunning":2,"onLimit":{"switchAccount":true,"switchHarness":true}}})).await;
     let row = e.core.orchestration.orchestrator(&orchestrator).unwrap();
-    assert_eq!((row.crew.on_limit, row.crew.max_running), (both, Some(2)));
+    assert_eq!((row.crew_policy().on_limit, row.crew_policy().max_running), (both, Some(2)));
     // As every client reads it.
     let state = call(&e.core, methods::WATCH_ORCHESTRATION, json!({})).await.unwrap();
     let listed = state["orchestrators"].as_array().unwrap().iter().find(|o| o["id"] == json!(orchestrator)).unwrap().clone();
     assert_eq!(listed["crew"]["onLimit"], json!({"switchAccount": true, "switchHarness": true}));
     let parsed: zeron_proto::orchestration::Orchestrator = serde_json::from_value(listed).unwrap();
-    assert_eq!(parsed.crew.on_limit, both);
+    assert_eq!(parsed.crew_policy().on_limit, both);
     // Other settings changed later keep it when they send it back.
-    let mut crew = parsed.crew.clone();
+    let mut crew = parsed.crew_policy();
     crew.max_running = Some(3);
     op(&e.core, json!({"op":"updateOrchestrator","id":orchestrator,"crew":crew})).await;
-    assert_eq!(e.core.orchestration.orchestrator(&orchestrator).unwrap().crew.on_limit, both);
+    assert_eq!(e.core.orchestration.orchestrator(&orchestrator).unwrap().crew_policy().on_limit, both);
     // Off again.
     set_policy(&e.core, &orchestrator, LimitPolicy::default()).await;
-    assert_eq!(e.core.orchestration.orchestrator(&orchestrator).unwrap().crew.on_limit, LimitPolicy::default());
+    assert_eq!(e.core.orchestration.orchestrator(&orchestrator).unwrap().crew_policy().on_limit, LimitPolicy::default());
 }
 
 #[tokio::test]

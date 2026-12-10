@@ -327,6 +327,7 @@ pub(crate) fn chase_unanswered(orchestration: &Orchestration, rpc: &EngineRpc, n
             links: Vec::new(),
             context: None,
             deferred_until: None,
+            action: None,
         };
         let written = orchestration.workspace().write_orchestration(|doc| {
             let Some(dump) = doc.dump(&chase.dump_id) else { return false };

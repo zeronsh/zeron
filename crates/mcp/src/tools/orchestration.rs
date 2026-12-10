@@ -919,7 +919,7 @@ pub(super) fn crew_refusal(orchestrator: &zeron_proto::orchestration::Orchestrat
     if orchestrator.paused {
         return Some(format!("{} is paused: no new crew work starts until the person resumes it.", orchestrator.name));
     }
-    match orchestrator.crew.max_running {
+    match orchestrator.crew.as_ref().and_then(|c| c.max_running) {
         Some(max) if starts && running >= max as usize => Some(format!(
             "{}'s crew is full: {running} of {max} threads are working. Wait for one to report done (or release one with crew_release), then start the next.",
             orchestrator.name
@@ -931,7 +931,7 @@ pub(super) fn crew_refusal(orchestrator: &zeron_proto::orchestration::Orchestrat
 /// Why a new crew thread waits in Planned instead of starting, or `None`: its
 /// crew already runs `running` threads, its limit.
 pub(super) fn crew_queues(orchestrator: &zeron_proto::orchestration::Orchestrator, running: usize, starts: bool) -> Option<String> {
-    match orchestrator.crew.max_running {
+    match orchestrator.crew.as_ref().and_then(|c| c.max_running) {
         Some(max) if starts && !orchestrator.paused && running >= max as usize => {
             Some(format!("{}'s crew is full: {running} of {max} working", orchestrator.name))
         }
@@ -983,7 +983,9 @@ impl Tools {
         let Some(row) = state.orchestrators.iter().find(|o| o.id == orchestrator) else {
             return Ok(None);
         };
-        let policy = &row.crew;
+        let Some(policy) = row.crew.as_ref() else {
+            anyhow::bail!("{} has no crew: the person gives it one first (\"Give it a crew\")", row.name);
+        };
         if let Some(item) = args.item.as_deref().map(str::trim).filter(|i| !i.is_empty()) {
             anyhow::ensure!(
                 state.items.iter().any(|i| i.id == item && i.orchestrator_id.as_deref() == Some(orchestrator)),
@@ -1519,8 +1521,11 @@ mod tests {
             crew_rules: String::new(),
             notes: String::new(),
             hue: 0,
-            crew: CrewPolicy::default(),
+            face: None,
+            crew: Some(CrewPolicy::default()),
             wake: None,
+            grants: Default::default(),
+            limits: Default::default(),
             paused: false,
             workflow: None,
             flow_run: None,
@@ -1605,7 +1610,7 @@ mod tests {
     fn a_full_or_paused_crew_refuses_new_work_clearly() {
         let mut o = orchestrator("o1", OrchestratorKind::Standard);
         assert_eq!(crew_refusal(&o, 9, true), None, "no limit");
-        o.crew.max_running = Some(2);
+        o.crew.as_mut().unwrap().max_running = Some(2);
         assert_eq!(crew_refusal(&o, 1, true), None);
         let full = crew_refusal(&o, 2, true).unwrap();
         assert!(full.contains("2 of 2 threads are working"), "{full}");
@@ -1619,7 +1624,7 @@ mod tests {
         let mut o = orchestrator("o1", OrchestratorKind::Standard);
         o.name = "Ops".into();
         assert_eq!(crew_queues(&o, 9, true), None, "no limit");
-        o.crew.max_running = Some(2);
+        o.crew.as_mut().unwrap().max_running = Some(2);
         assert_eq!(crew_queues(&o, 1, true), None);
         assert_eq!(crew_queues(&o, 2, true).as_deref(), Some("Ops's crew is full: 2 of 2 working"));
         assert_eq!(crew_queues(&o, 2, false), None, "a thread that doesn't start yet is fine");
@@ -2078,16 +2083,16 @@ mod tests {
     #[test]
     fn an_orchestrators_on_limit_is_read_and_kept() {
         let mut o = orchestrator("o", OrchestratorKind::Standard);
-        o.crew.on_limit = zeron_proto::usage_limit::LimitPolicy { switch_account: true, switch_harness: false };
+        o.crew.as_mut().unwrap().on_limit = zeron_proto::usage_limit::LimitPolicy { switch_account: true, switch_harness: false };
         let wire = serde_json::to_value(&o).unwrap();
         assert_eq!(wire["crew"]["onLimit"], json!({ "switchAccount": true, "switchHarness": false }));
         let read: zeron_proto::orchestration::Orchestrator = serde_json::from_value(wire).unwrap();
-        assert_eq!(read.crew.on_limit, o.crew.on_limit);
+        assert_eq!(read.crew.unwrap().on_limit, o.crew.as_ref().unwrap().on_limit);
         // An older row has none: off.
         let mut old = serde_json::to_value(&o).unwrap();
         old["crew"].as_object_mut().unwrap().remove("onLimit");
         let read: zeron_proto::orchestration::Orchestrator = serde_json::from_value(old).unwrap();
-        assert_eq!(read.crew.on_limit, Default::default());
+        assert_eq!(read.crew.unwrap().on_limit, Default::default());
     }
 
     #[test]

@@ -11,7 +11,7 @@
 use chrono::Utc;
 use serde_json::{Value, json};
 use zeron_proto::orchestration::{
-    AnswerVia, Ask, AskOrigin, AskState, CheckWhy, Checking, CommKind, CrewMember, CrewPolicy, Mover, OrchestrateOp,
+    AnswerVia, Ask, AskOrigin, AskState, CheckWhy, Checking, CommKind, CrewChoice, CrewMember, CrewPolicy, Mover, OrchestrateOp,
     Orchestrator, OrchestratorKind, WorkItemPatch, WorkState, seed_hue,
 };
 use zeron_proto::{ChatConfig, ChildKind, SandboxLevel, SessionStatus, agent_messages};
@@ -27,6 +27,11 @@ fn failed(message: impl Into<String>) -> RpcError {
 
 fn engine_failed(error: crate::EngineError) -> RpcError {
     RpcError::Failed(error.to_string())
+}
+
+/// An op this engine reads but doesn't do yet.
+fn not_yet(what: &str) -> RpcError {
+    failed(format!("{what}: not yet in this build of Zeron"))
 }
 
 /// Who is calling, as the ops see it.
@@ -125,7 +130,12 @@ impl EngineRpc {
                     device_id,
                     harness,
                     model,
-                    crew,
+                    // (Absent: a crew, as every caller from before bots means.)
+                    crew: match crew {
+                        Some(CrewChoice::On(false)) => None,
+                        Some(CrewChoice::Policy(policy)) => Some(policy),
+                        Some(CrewChoice::On(true)) | None => Some(CrewPolicy::default()),
+                    },
                 })?;
                 if let (Some(made), Some(request)) = (created.as_mut(), request_id) {
                     made.put(request, id.clone());
@@ -167,8 +177,10 @@ impl EngineRpc {
                     notes: String::new(),
                     hue: seed_hue(&chat_id),
                     face: None,
-                    crew: CrewPolicy::default(),
+                    crew: Some(CrewPolicy::default()),
                     wake: None,
+                    grants: Default::default(),
+                    limits: Default::default(),
                     paused: false,
                     archived: false,
                     created_at: now,
@@ -238,8 +250,9 @@ impl EngineRpc {
                     if let Some(notes) = notes {
                         row.notes = notes;
                     }
-                    if let Some(crew) = crew {
-                        row.crew = crew;
+                    // (A bot without a crew is given one by `giveCrew` only.)
+                    if let (Some(crew), Some(policy)) = (crew, row.crew.as_mut()) {
+                        *policy = crew;
                     }
                     if let Some(hue) = hue {
                         row.hue = hue % 360;
@@ -556,8 +569,20 @@ impl EngineRpc {
                 self.derive_cards(std::slice::from_ref(&id), by, now);
                 started
             }
-            OrchestrateOp::StartFlow { orchestrator_id, task } => self.start_flow(&orchestrator_id, &task),
-            OrchestrateOp::StopFlow { orchestrator_id } => self.stop_flow(&orchestrator_id),
+            OrchestrateOp::StartFlow { orchestrator_id, flow_id: None, task } => self.start_flow(&orchestrator_id, &task),
+            OrchestrateOp::StopFlow { orchestrator_id, run_id: None } => self.stop_flow(&orchestrator_id),
+            OrchestrateOp::StartFlow { flow_id: Some(_), .. } | OrchestrateOp::StopFlow { run_id: Some(_), .. } => {
+                Err(not_yet("A flow by its id"))
+            }
+            OrchestrateOp::PutTrigger { .. }
+            | OrchestrateOp::DeleteTrigger { .. }
+            | OrchestrateOp::FireTrigger { .. }
+            | OrchestrateOp::TriggerLog { .. } => Err(not_yet("Triggers")),
+            OrchestrateOp::PutFlow { .. } | OrchestrateOp::DeleteFlow { .. } => Err(not_yet("Flows of their own")),
+            OrchestrateOp::MakeBot { .. } => Err(not_yet("Making a chat a bot")),
+            OrchestrateOp::GiveCrew { .. } | OrchestrateOp::RemoveCrew { .. } => Err(not_yet("Giving or taking a crew")),
+            OrchestrateOp::SetGrants { .. } => Err(not_yet("Grants")),
+            OrchestrateOp::ResolveAction { .. } => Err(not_yet("Held actions")),
             OrchestrateOp::Report {
                 state,
                 summary,
@@ -651,6 +676,7 @@ impl EngineRpc {
                     links,
                     context: context.filter(|c| !c.trim().is_empty()),
                     deferred_until: None,
+                    action: None,
                 };
                 super::ask_images::check_ask_image_count(&ask).map_err(RpcError::BadParams)?;
                 // Its pictures, kept in the uploads store (off the runtime,
@@ -1110,6 +1136,8 @@ impl EngineRpc {
             face: None,
             crew: new.crew,
             wake: None,
+            grants: Default::default(),
+            limits: Default::default(),
             paused: false,
             archived: false,
             created_at: now,
@@ -1194,7 +1222,8 @@ pub(crate) struct NewOrchestrator {
     pub device_id: Option<String>,
     pub harness: Option<String>,
     pub model: Option<String>,
-    pub crew: CrewPolicy,
+    /// `None`: a bot without a crew.
+    pub crew: Option<CrewPolicy>,
 }
 
 /// Whether `who` may do `op`. The person may do everything.
@@ -1209,7 +1238,17 @@ pub(crate) fn permitted(who: &Who, op: &OrchestrateOp, rpc: &EngineRpc) -> Resul
             ChatRole::BrainDump { .. } => Ok(()),
             _ => refuse("Only the Brain dump creates orchestrators: ask the person"),
         },
-        OrchestrateOp::PromoteChat { .. } => refuse("Only the person makes a chat an orchestrator"),
+        OrchestrateOp::PromoteChat { .. } | OrchestrateOp::MakeBot { .. } => {
+            refuse("Only the person makes a chat a bot or an orchestrator")
+        }
+        OrchestrateOp::GiveCrew { .. } | OrchestrateOp::RemoveCrew { .. } => refuse("Only the person gives or takes a crew"),
+        OrchestrateOp::PutTrigger { .. }
+        | OrchestrateOp::DeleteTrigger { .. }
+        | OrchestrateOp::FireTrigger { .. }
+        | OrchestrateOp::TriggerLog { .. } => refuse("Only the person sets or fires a trigger"),
+        OrchestrateOp::PutFlow { .. } | OrchestrateOp::DeleteFlow { .. } => refuse("Only the person writes a flow"),
+        OrchestrateOp::SetGrants { .. } => refuse("Only the person sets what a bot may use"),
+        OrchestrateOp::ResolveAction { .. } => refuse("Only the person approves a held action"),
         OrchestrateOp::StartFlow { .. } | OrchestrateOp::StopFlow { .. } => refuse("Only the person runs or stops a flow"),
         OrchestrateOp::AddToBoard { .. } => refuse("Only the person puts a chat on the board"),
         OrchestrateOp::RemoveItem { .. } => refuse("Only the person takes a card off the board"),

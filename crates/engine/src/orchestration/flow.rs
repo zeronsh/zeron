@@ -153,6 +153,9 @@ impl EngineRpc {
             if let Some(first_issue) = issues.first() {
                 return Err(failed(format!("The flow can't run: {first_issue}")));
             }
+            if flow.nodes.iter().any(|n| matches!(n.kind, NodeKind::Bot | NodeKind::Action)) {
+                return Err(failed("Bot and Action steps: not yet in this build of Zeron"));
+            }
             let first = model::next(&flow, model::ENTRY, None)
                 .map(|e| e.to.clone())
                 .ok_or_else(|| failed("The entry leads nowhere"))?;
@@ -163,6 +166,9 @@ impl EngineRpc {
             }
             let mut run = FlowRun {
                 id: uuid::Uuid::new_v4().simple().to_string(),
+                flow_id: String::new(),
+                bot_id: id.to_owned(),
+                started_by: Default::default(),
                 flow: flow.clone(),
                 task: task.to_owned(),
                 state: RunState::Running,
@@ -461,7 +467,7 @@ impl EngineRpc {
                         orch.patch_item(WorkItemPatch { id: Some(card_id.clone()), detail: Some(detail), ..Default::default() })
                             .map_err(RpcError::Failed)?;
                         let o = orch.orchestrator(orchestrator);
-                        let crew = o.as_ref().map(|o| o.crew.clone()).unwrap_or_default();
+                        let crew = o.as_ref().map(|o| o.crew_policy()).unwrap_or_default();
                         let harness = Some(step.harness.clone()).filter(|h| !h.is_empty()).or(crew.harness);
                         let model = Some(step.model.clone()).filter(|m| !m.is_empty()).or(if step.harness.is_empty() { crew.model } else { None });
                         let started = self.start_item_as(&card_id, true, Some((harness, model)))?;
@@ -823,12 +829,18 @@ mod tests {
             instructions: if kind.is_role() { format!("Do the {name} part") } else { String::new() },
             harness: String::new(),
             model: String::new(),
+            uses: None,
+            action: None,
+            device_id: None,
         }
     }
 
     fn run_of(flow: Workflow) -> FlowRun {
         FlowRun {
             id: "r".into(),
+            flow_id: String::new(),
+            bot_id: String::new(),
+            started_by: Default::default(),
             flow,
             task: "Ship it".into(),
             state: RunState::Running,

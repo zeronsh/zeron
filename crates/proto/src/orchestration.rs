@@ -12,11 +12,15 @@ use serde::{Deserialize, Serialize};
 pub mod board;
 pub mod flow;
 pub mod frames;
+pub mod grants;
+pub mod trigger;
 
 pub use board::{
     BoardCard, CardChip, CardEvent, CardStatus, CheckWhy, Checking, ChipKind, CloseHow, Closed, EventKind, Finish, FinishKind,
     MoveCause, Mover, Place, Stall, Word,
 };
+pub use grants::{ActionHead, ActionState, ActionVerdict, ConnectorGrant, Grants, Level, Limits, MessageGrant};
+pub use trigger::{FieldMatch, Rule, Trigger, TriggerLogEntry, TriggerResult, TriggerSource, TriggerState, TriggerThen};
 
 /// `Option<Option<T>>` that keeps `null` apart from absent: absent = `None`
 /// (unchanged), `null` = `Some(None)` (cleared).
@@ -45,9 +49,11 @@ pub mod double_option {
 
 // ── Orchestrators ───────────────────────────────────────────────────────────
 
-/// A long-lived manager agent. It *is* a chat (`chat_id`, same id): its
-/// transcript, harness and model are the chat's. This row adds what makes it
-/// an orchestrator. Synced (registry kind `orchestrators`), LWW per field.
+/// A bot: a long-lived chat that keeps a job, starts by itself and uses
+/// what it is granted; given a crew, an orchestrator. It *is* a chat
+/// (`chat_id`, same id): its transcript, harness and model are the chat's.
+/// This row adds what makes it a bot. Synced (registry kind
+/// `orchestrators`), LWW per field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Orchestrator {
@@ -78,10 +84,19 @@ pub struct Orchestrator {
     /// from its hue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face: Option<String>,
-    #[serde(default)]
-    pub crew: CrewPolicy,
+    /// Its crew's policy; `None`: a bot without a crew. (A row from before
+    /// bots always has one.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crew: Option<CrewPolicy>,
+    /// What it starts on was this one schedule before triggers: read once
+    /// into a schedule [`Trigger`] by its host, then cleared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<WakeSchedule>,
+    /// What it may use, over the account's defaults (the stricter wins).
+    #[serde(default, skip_serializing_if = "Grants::is_default")]
+    pub grants: Grants,
+    #[serde(default, skip_serializing_if = "Limits::is_default")]
+    pub limits: Limits,
     /// No new crew work starts and scheduled wakes are skipped.
     #[serde(default)]
     pub paused: bool,
@@ -89,13 +104,26 @@ pub struct Orchestrator {
     pub archived: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    /// Its flow: the steps its crew works through (the Flow view's), `None`
-    /// before it has one.
+    /// Its flow before flows were rows of their own: read once by its host
+    /// into its first [`flow::Flow`] (and this run into that flow's first
+    /// [`flow::FlowRun`]), then cleared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<flow::Workflow>,
-    /// Its flow's latest run (a card per step on its board).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow_run: Option<flow::FlowRun>,
+}
+
+impl Orchestrator {
+    /// Whether it has a crew (an orchestrator, not only a bot).
+    pub fn has_crew(&self) -> bool {
+        self.crew.is_some()
+    }
+
+    /// Its crew's policy; a bot without a crew has the default one (what it
+    /// does at its usage limit is read from it too).
+    pub fn crew_policy(&self) -> CrewPolicy {
+        self.crew.clone().unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -885,6 +913,9 @@ pub struct Ask {
     /// engine clears it when it passes and says so once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deferred_until: Option<DateTime<Utc>>,
+    /// An Approval's held action: what will be sent once approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ActionHead>,
 }
 
 impl Ask {
@@ -2235,6 +2266,20 @@ pub struct OrchestrationState {
     /// by its old column ([`board::place_of_old`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cards: Vec<BoardCard>,
+    /// The bots' triggers (deleted ones left out), and how each stands as
+    /// its host published it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<Trigger>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigger_states: Vec<TriggerState>,
+    /// The bots' flows (archived ones too) and their runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flows: Vec<flow::Flow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow_runs: Vec<flow::FlowRun>,
+    /// The account's default grants, every bot's starting point.
+    #[serde(default, skip_serializing_if = "Grants::is_default")]
+    pub defaults: Grants,
 }
 
 /// `Orchestrate` RPC params: one op. Ops marked (agent) are also allowed
@@ -2261,8 +2306,10 @@ pub enum OrchestrateOp {
         harness: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
-        #[serde(default)]
-        crew: CrewPolicy,
+        /// A crew (`true`, or its policy) or none (`false`). Absent: a crew
+        /// when `crew_rules` are given, else a bot without one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crew: Option<CrewChoice>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt: Option<String>,
         /// The client's id for this request: sent again (a double submit, a
@@ -2271,9 +2318,19 @@ pub enum OrchestrateOp {
         request_id: Option<String>,
     },
     /// Make an existing chat an orchestrator (the person's "make this an
-    /// orchestrator"). Replies `{ id }`.
+    /// orchestrator"): [`Self::MakeBot`] with a crew. Replies `{ id }`.
     #[serde(rename_all = "camelCase")]
     PromoteChat { chat_id: String, name: String },
+    /// Make an existing chat a bot, without a crew ("Make it a bot…"), named
+    /// as the chat is. Replies `{ id }`. (person)
+    #[serde(rename_all = "camelCase")]
+    MakeBot { chat_id: String },
+    /// Give a bot a crew (default policy), making it an orchestrator, or
+    /// take it away (its threads released first). Replies `{ id }`. (person)
+    #[serde(rename_all = "camelCase")]
+    GiveCrew { orchestrator_id: String },
+    #[serde(rename_all = "camelCase")]
+    RemoveCrew { orchestrator_id: String },
     /// Patch fields; absent = unchanged. (agent: own `notes` only)
     #[serde(rename_all = "camelCase")]
     UpdateOrchestrator {
@@ -2307,13 +2364,63 @@ pub enum OrchestrateOp {
         #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
         workflow: Option<Option<flow::Workflow>>,
     },
-    /// Run orchestrator `orchestrator_id`'s flow for `task`: a card per step
-    /// on its board, the first started. Replies `{ run }`. (person)
+    /// Run bot `orchestrator_id`'s flow `flow_id` (absent: its only one)
+    /// for `task`: a card per step on its board, the first started. A flow
+    /// runs once at a time. Replies `{ run }`. (person)
     #[serde(rename_all = "camelCase")]
-    StartFlow { orchestrator_id: String, task: String },
-    /// Stop its flow's run: no step after the one under way. (person)
+    StartFlow {
+        orchestrator_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flow_id: Option<String>,
+        task: String,
+    },
+    /// Stop a run (absent: its flows' live ones): no step after the one under
+    /// way. (person)
     #[serde(rename_all = "camelCase")]
-    StopFlow { orchestrator_id: String },
+    StopFlow {
+        orchestrator_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+    },
+    /// Create or replace a trigger (by its id). Replies `{ id }`. (person)
+    PutTrigger { trigger: Trigger },
+    /// Delete a trigger (kept, archived). Replies `{ id }`. (person)
+    DeleteTrigger { id: String },
+    /// Fire a trigger now, as its source would. Replies `{ id }`. (person)
+    FireTrigger { id: String },
+    /// A trigger's log, newest first, before `before` (absent: now).
+    /// Replies `{ entries: [TriggerLogEntry] }`. (person)
+    #[serde(rename_all = "camelCase")]
+    TriggerLog {
+        trigger_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<DateTime<Utc>>,
+    },
+    /// Create or replace a flow (by its id). Replies `{ id }`. (person)
+    PutFlow { flow: flow::Flow },
+    /// Delete a flow (kept, archived). Replies `{ id }`. (person)
+    DeleteFlow { id: String },
+    /// Set a bot's grants, or the account's defaults (`orchestrator_id`
+    /// absent). Replies `{}`. (person)
+    #[serde(rename_all = "camelCase")]
+    SetGrants {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orchestrator_id: Option<String>,
+        grants: Grants,
+    },
+    /// The person's answer to a held action: approve it (with `args`, when
+    /// they edited it), send it back with words, or dismiss it. Its chat's
+    /// host checks it again and runs it. `digest` is the one the person
+    /// was shown. Replies `{ id }`. (person, never a Cloud session)
+    #[serde(rename_all = "camelCase")]
+    ResolveAction {
+        ask_id: String,
+        action_id: String,
+        digest: String,
+        verdict: ActionVerdict,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        args: Option<serde_json::Value>,
+    },
     /// Put an existing thread into a crew (moves it if it was in another).
     /// (agent: orchestrators, into their own crew)
     #[serde(rename_all = "camelCase")]
@@ -2547,6 +2654,14 @@ pub enum OrchestrateOp {
     /// The person opened a card: the moves the engine made up to now no
     /// longer show its dot. Replies `{ id }`.
     SeenItem { id: String },
+}
+
+/// A new orchestrator's crew: on or off, or its policy (on).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CrewChoice {
+    On(bool),
+    Policy(CrewPolicy),
 }
 
 /// Fields of a work item to set; `id: None` creates.
@@ -3155,5 +3270,132 @@ mod tests {
         assert_eq!(op, OrchestrateOp::DeferAsk { id: "a".into(), until: None });
         assert_eq!(prompt_text::picked_answer(0, "(a) Inline tag", ""), "Option 1: (a) Inline tag");
         assert_eq!(prompt_text::picked_answer(1, "B", " and polish it "), "Option 2: B \u{2014} and polish it");
+    }
+
+    /// An orchestrator row as a build from before bots wrote it.
+    fn old_row() -> serde_json::Value {
+        serde_json::json!({
+            "id": "orc-1", "kind": "standard", "name": "CI", "goal": "Keep CI green", "rules": "", "crewRules": "",
+            "notes": "", "hue": 120, "crew": { "devices": ["dev-a"], "onLimit": { "switchAccount": false, "switchHarness": false } },
+            "wake": { "everyMinutes": 30, "weekdaysOnly": false, "prompt": "Check CI" }, "paused": false, "archived": false,
+            "createdAt": "2026-11-01T10:00:00Z", "updatedAt": "2026-11-01T10:00:00Z",
+        })
+    }
+
+    #[test]
+    fn an_old_orchestrator_reads_with_its_crew_and_writes_back_the_same() {
+        use super::*;
+        let row: Orchestrator = serde_json::from_value(old_row()).unwrap();
+        assert!(row.has_crew());
+        assert_eq!(row.crew.as_ref().unwrap().devices, ["dev-a"]);
+        assert!(row.grants.is_default() && row.limits.is_default());
+        assert_eq!(serde_json::to_value(&row).unwrap(), old_row());
+    }
+
+    #[test]
+    fn a_bot_without_a_crew_round_trips_and_reads_in_an_old_shape() {
+        use super::*;
+        let mut row: Orchestrator = serde_json::from_value(old_row()).unwrap();
+        row.crew = None;
+        row.grants.connectors.insert(
+            "gmail".into(),
+            ConnectorGrant { reads: Level::Allowed, writes: Level::Ask, tools: Default::default() },
+        );
+        row.limits.turns_per_day = Some(40);
+        let json = serde_json::to_value(&row).unwrap();
+        assert!(json.get("crew").is_none());
+        assert_eq!(json["grants"]["connectors"]["gmail"]["writes"], "ask");
+        assert_eq!(json["limits"], serde_json::json!({ "turnsPerDay": 40 }));
+        assert_eq!(serde_json::from_value::<Orchestrator>(json.clone()).unwrap(), row);
+        // (An older build's row type: what it reads of a bot.)
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        #[allow(dead_code)]
+        struct Before {
+            id: String,
+            name: String,
+            #[serde(default)]
+            crew: CrewPolicy,
+            #[serde(default)]
+            wake: Option<WakeSchedule>,
+        }
+        assert!(serde_json::from_value::<Before>(json).is_ok());
+    }
+
+    #[test]
+    fn the_state_from_before_bots_reads_and_writes_nothing_new() {
+        use super::*;
+        let old = serde_json::json!({ "orchestrators": [old_row()], "crew": [], "items": [], "asks": [], "dumps": [],
+            "settings": { "crewAutoArchive": true, "crewIdleHours": 4 } });
+        let state: OrchestrationState = serde_json::from_value(old.clone()).unwrap();
+        assert!(state.triggers.is_empty() && state.flows.is_empty() && state.defaults.is_default());
+        assert_eq!(serde_json::to_value(&state).unwrap(), old);
+    }
+
+    #[test]
+    fn the_bot_ops_read_and_old_ones_still_do() {
+        use super::*;
+        let read = |json: serde_json::Value| -> OrchestrateOp {
+            serde_json::from_value(json.clone()).unwrap_or_else(|e| panic!("{json}: {e}"))
+        };
+        // Old shapes.
+        assert!(matches!(
+            read(serde_json::json!({ "op": "startFlow", "orchestratorId": "o", "task": "T" })),
+            OrchestrateOp::StartFlow { flow_id: None, .. }
+        ));
+        assert!(matches!(
+            read(serde_json::json!({ "op": "stopFlow", "orchestratorId": "o" })),
+            OrchestrateOp::StopFlow { run_id: None, .. }
+        ));
+        let created = read(serde_json::json!({ "op": "createOrchestrator", "name": "N", "crew": { "devices": ["d"] } }));
+        assert!(matches!(created, OrchestrateOp::CreateOrchestrator { crew: Some(CrewChoice::Policy(ref p)), .. } if p.devices == ["d"]));
+        assert!(matches!(
+            read(serde_json::json!({ "op": "createOrchestrator", "name": "N", "crew": {} })),
+            OrchestrateOp::CreateOrchestrator { crew: Some(CrewChoice::Policy(_)), .. }
+        ));
+        // New ones.
+        assert!(matches!(
+            read(serde_json::json!({ "op": "createOrchestrator", "name": "N", "crew": false })),
+            OrchestrateOp::CreateOrchestrator { crew: Some(CrewChoice::On(false)), .. }
+        ));
+        assert!(matches!(
+            read(serde_json::json!({ "op": "createOrchestrator", "name": "N" })),
+            OrchestrateOp::CreateOrchestrator { crew: None, .. }
+        ));
+        assert_eq!(read(serde_json::json!({ "op": "makeBot", "chatId": "c" })), OrchestrateOp::MakeBot { chat_id: "c".into() });
+        assert!(matches!(read(serde_json::json!({ "op": "giveCrew", "orchestratorId": "o" })), OrchestrateOp::GiveCrew { .. }));
+        assert!(matches!(read(serde_json::json!({ "op": "removeCrew", "orchestratorId": "o" })), OrchestrateOp::RemoveCrew { .. }));
+        assert!(matches!(
+            read(serde_json::json!({ "op": "startFlow", "orchestratorId": "o", "flowId": "f", "task": "T" })),
+            OrchestrateOp::StartFlow { flow_id: Some(_), .. }
+        ));
+        assert!(matches!(
+            read(serde_json::json!({ "op": "stopFlow", "orchestratorId": "o", "runId": "r" })),
+            OrchestrateOp::StopFlow { run_id: Some(_), .. }
+        ));
+        let trigger = serde_json::json!({ "id": "t", "botId": "o", "source": { "kind": "mention" },
+            "then": { "kind": "wake", "prompt": "" }, "createdAt": "2026-12-10T08:00:00Z", "updatedAt": "2026-12-10T08:00:00Z" });
+        assert!(matches!(read(serde_json::json!({ "op": "putTrigger", "trigger": trigger })), OrchestrateOp::PutTrigger { .. }));
+        assert!(matches!(read(serde_json::json!({ "op": "deleteTrigger", "id": "t" })), OrchestrateOp::DeleteTrigger { .. }));
+        assert!(matches!(read(serde_json::json!({ "op": "fireTrigger", "id": "t" })), OrchestrateOp::FireTrigger { .. }));
+        assert!(matches!(
+            read(serde_json::json!({ "op": "triggerLog", "triggerId": "t", "before": "2026-12-10T08:00:00Z" })),
+            OrchestrateOp::TriggerLog { before: Some(_), .. }
+        ));
+        let flow = serde_json::json!({ "id": "f", "botId": "o", "workflow": { "name": "W" },
+            "createdAt": "2026-12-10T08:00:00Z", "updatedAt": "2026-12-10T08:00:00Z" });
+        assert!(matches!(read(serde_json::json!({ "op": "putFlow", "flow": flow })), OrchestrateOp::PutFlow { ref flow } if flow.enabled));
+        assert!(matches!(read(serde_json::json!({ "op": "deleteFlow", "id": "f" })), OrchestrateOp::DeleteFlow { .. }));
+        assert!(matches!(
+            read(serde_json::json!({ "op": "setGrants", "grants": { "skills": [] } })),
+            OrchestrateOp::SetGrants { orchestrator_id: None, ref grants } if grants.skills == Some(vec![])
+        ));
+        let resolve = read(serde_json::json!({ "op": "resolveAction", "askId": "a", "actionId": "x", "digest": "d",
+            "verdict": { "kind": "approve" }, "args": { "to": "ana@example.com" } }));
+        assert!(matches!(resolve, OrchestrateOp::ResolveAction { verdict: ActionVerdict::Approve, args: Some(_), .. }));
+        // Written back as read.
+        for op in [resolve, created] {
+            assert_eq!(read(serde_json::to_value(&op).unwrap()), op);
+        }
     }
 }

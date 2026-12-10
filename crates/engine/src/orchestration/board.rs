@@ -1199,6 +1199,7 @@ impl EngineRpc {
                             links: item.links.iter().filter(|l| matches!(l.kind, LinkKind::Pr | LinkKind::Branch)).cloned().collect(),
                             context,
                             deferred_until: None,
+                            action: None,
                         };
                         doc.upsert_ask(&ask);
                         new_asks.push(ask.id.clone());
@@ -1460,6 +1461,7 @@ impl EngineRpc {
                     links: Vec::new(),
                     context: None,
                     deferred_until: None,
+                    action: None,
                 },
             };
             if ask.question == question && ask.context.as_deref() == Some(context.as_str()) && ask.links == links {
@@ -1588,6 +1590,7 @@ impl EngineRpc {
                     links: Vec::new(),
                     context: None,
                     deferred_until: None,
+                    action: None,
                 },
             };
             let kind = if options.is_empty() { AskKind::Blocker } else { AskKind::Decision };

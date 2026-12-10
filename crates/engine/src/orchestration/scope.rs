@@ -58,8 +58,11 @@ fn named(o: &Orchestrator) -> Orchestrator {
         notes: String::new(),
         hue: o.hue,
         face: o.face.clone(),
-        crew: CrewPolicy::default(),
+        // (Whether it has a crew, not its policy.)
+        crew: o.crew.as_ref().map(|_| CrewPolicy::default()),
         wake: None,
+        grants: Default::default(),
+        limits: Default::default(),
         paused: o.paused,
         archived: o.archived,
         created_at: o.created_at,
@@ -118,6 +121,7 @@ pub(crate) fn scoped(state: &OrchestrationState, chat: Option<&str>) -> Orchestr
                 crew,
                 dumps: Vec::new(),
                 settings: state.settings.clone(),
+                ..Default::default()
             }
         }
         Seen::Crew { orchestrator, item } => {
@@ -135,6 +139,7 @@ pub(crate) fn scoped(state: &OrchestrationState, chat: Option<&str>) -> Orchestr
                 asks: Vec::new(),
                 dumps: Vec::new(),
                 settings: state.settings.clone(),
+                ..Default::default()
             }
         }
         Seen::BrainDump(id) => OrchestrationState {
@@ -278,8 +283,10 @@ mod tests {
             notes: format!("{id} notes"),
             hue: 1,
             face: None,
-            crew: CrewPolicy::default(),
+            crew: Some(CrewPolicy::default()),
             wake: None,
+            grants: Default::default(),
+            limits: Default::default(),
             paused: false,
             workflow: None,
             flow_run: None,
@@ -363,6 +370,7 @@ mod tests {
             links: Vec::new(),
             context: None,
             deferred_until: None,
+            action: None,
         }
     }
 
@@ -390,6 +398,7 @@ mod tests {
             }],
             settings: Default::default(),
             cards: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -1377,8 +1386,10 @@ mod tests {
                 notes: String::new(),
                 hue: 0,
                 face: None,
-                crew: Default::default(),
+                crew: Some(Default::default()),
                 wake: None,
+                grants: Default::default(),
+                limits: Default::default(),
                 paused: false,
                 archived: false,
                 created_at: chrono::Utc::now(),

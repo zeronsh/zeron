@@ -366,6 +366,7 @@ impl EngineRpc {
             links: Vec::new(),
             context: None,
             deferred_until: None,
+            action: None,
         };
         self.orchestration().workspace().write_orchestration(|doc| doc.upsert_ask(&ask));
         self.orchestration().comms().say(

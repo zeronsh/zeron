@@ -12,11 +12,17 @@
 //!   `orchestration`
 //!     { state = "loading" | "ready",
 //!       orchestrators = { { id, kind, name, goal, rules, crew_rules, notes, hue,
-//!                           crew = { devices, max_running?, harness?, model? },
+//!                           crew? = { devices, max_running?, harness?, model? } (nil: a bot
+//!                           without a crew),
 //!                           wake? = { every_minutes?, at, weekdays_only, prompt, last_woke? },
+//!                           grants (as `defaults` below), limits = { starts_per_day?,
+//!                           turns_per_day? },
 //!                           paused, archived, created, updated,
-//!                           workflow? (ds/orch_flow's shape), flow_run? = { id, flow, task,
-//!                           state, cards, returns, at?, reason?, started, ended? } } },
+//!                           workflow? (ds/orch_flow's shape; a step also `uses? = { skills,
+//!                           connectors }`, `action? = { server, tool, args }`, `device_id?`),
+//!                           flow_run? = { id, flow_id, bot_id, started_by = { kind = "person" |
+//!                           "trigger", id? }, flow, task, state, cards, returns, at?, reason?,
+//!                           started, ended? } } },
 //!       crew = { { chat_id, orchestrator_id, item_id?, role,
 //!                  last_report? = { id, state, summary, at }, released, joined } },
 //!       items = { { id, orchestrator_id?, title, detail, state, priority, progress?,
@@ -46,14 +52,30 @@
 //!                  updated?, escalated?, answered_via?, quiet,
 //!                  images = { path_or_url }, recommendation? = { option? (1-based),
 //!                  label?, why? }, links = { { kind, label, target } }, context?,
-//!                  deferred_until? } },
+//!                  deferred_until?, action? = { id, label, server, tool, args_preview,
+//!                  exec_on, expires, digest, state = "held" | "running" | "done" |
+//!                  "failed" | "expired" | "refused", outcome? } } },
 //!       dumps = { { id, text, state, routes = { { id, excerpt, span? = { from, to },
 //!                   target = { kind, id? }, intent, message, state,
 //!                   candidates = { target }, answer?, answer_full?, answered?, delivered?,
 //!                   direct, item_id?,
 //!                   attachments = { path } } },
 //!                   summary?, device, created, updated,
-//!                   attachments = { { path, name } } } } (newest first) }
+//!                   attachments = { { path, name } } } } (newest first),
+//!       triggers = { { id, bot_id, enabled, source = { kind = "schedule" | "mention" |
+//!                      "message" | "github" | "plugin" | "webhook", every_minutes?, at?,
+//!                      weekdays_only?, tz?, from?, repo?, event?, plugin?, hook_id? },
+//!                      gate? = { dedupe_key?, matches? = { { field, value } } },
+//!                      then = { kind = "wake" | "start_flow", prompt?, flow_id? },
+//!                      created, updated } },
+//!       trigger_states = { { trigger_id, last_fired?, next_due?, last_result? = { kind =
+//!                            "fired" | "skipped", reason? }, fired_today, updated } },
+//!       flows = { { id, bot_id, workflow, enabled, archived, created, updated } },
+//!       flow_runs = { flow_run (as above) } (every live run, and each flow's latest ended),
+//!       defaults = { connectors = { [server id] = { reads, writes, tools = { [tool] = level } } },
+//!                    skills? = { name }, plugins = { [plugin id] = level },
+//!                    message = { kind = "all" | "bots" | "none", bots? = { bot id } } }
+//!                  (levels "off" | "ask" | "allowed"): the account's default grants }
 //!   `orchestration.loads`  { [device id] = { cpu?, mem_used?, mem_total?, load1?,
 //!                            cores?, online, at,
 //!                            history = { { at, cpu } } } } (while a screen
@@ -95,11 +117,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use zeron_proto::orchestration::frames::{Followed, Follower, Heard, Keyed, ListDelta, OrchestrationDelta};
-use zeron_proto::orchestration::flow::{FlowEdge, FlowNode, FlowRun, Workflow};
+use zeron_proto::orchestration::flow::{Flow, FlowEdge, FlowNode, FlowRun, Workflow};
 use zeron_proto::orchestration::board::{BoardCard, CardEvent};
 use zeron_proto::orchestration::{
-    Ask, CommEvent, CrewMember, DeviceLoad, Dump, OrchestrationState, Orchestrator, Route, RouteTarget, Score, WorkItem,
-    WorkLink,
+    ActionHead, Ask, CommEvent, CrewMember, DeviceLoad, Dump, Grants, MessageGrant, OrchestrationState, Orchestrator,
+    Route, RouteTarget, Score, Trigger, TriggerState, WorkItem, WorkLink,
 };
 use zgx_script::{ScriptHost, Value};
 
@@ -520,10 +542,26 @@ fn defer_params(args: &Value) -> Result<Json, String> {
 const PERSON_OPS: &[&str] = &[
     "createOrchestrator",
     "promoteChat",
+    // (A chat made a bot; a bot given a crew, or its crew taken away.)
+    "makeBot",
+    "giveCrew",
+    "removeCrew",
     "updateOrchestrator",
-    // (An orchestrator's flow run for a task, or its run stopped.)
+    // (A bot's flow run for a task, or a run stopped.)
     "startFlow",
     "stopFlow",
+    // (A bot's triggers: written, deleted, fired by hand, their log read.)
+    "putTrigger",
+    "deleteTrigger",
+    "fireTrigger",
+    "triggerLog",
+    // (A bot's flows, written or deleted.)
+    "putFlow",
+    "deleteFlow",
+    // (What a bot may use, or the account's defaults.)
+    "setGrants",
+    // (A held action approved, sent back or dismissed.)
+    "resolveAction",
     "addToCrew",
     "releaseFromCrew",
     // (A chat put on the board: its card, made if it has none open.)
@@ -829,6 +867,10 @@ fn loading_value() -> Value {
         ("items", none()),
         ("asks", none()),
         ("dumps", none()),
+        ("triggers", none()),
+        ("trigger_states", none()),
+        ("flows", none()),
+        ("flow_runs", none()),
     ])
 }
 
@@ -900,6 +942,10 @@ struct RowValues {
     cards: Collection,
     asks: Collection,
     dumps: Collection,
+    triggers: Collection,
+    trigger_states: Collection,
+    flows: Collection,
+    flow_runs: Collection,
 }
 
 impl RowValues {
@@ -910,6 +956,10 @@ impl RowValues {
         self.cards.forget(delta.cards.as_ref());
         self.asks.forget(delta.asks.as_ref());
         self.dumps.forget(delta.dumps.as_ref());
+        self.triggers.forget(delta.triggers.as_ref());
+        self.trigger_states.forget(delta.trigger_states.as_ref());
+        self.flows.forget(delta.flows.as_ref());
+        self.flow_runs.forget(delta.flow_runs.as_ref());
     }
 
     /// The whole state, as scripts see it, from the rows kept.
@@ -923,6 +973,11 @@ impl RowValues {
             ("asks", self.asks.value(&s.asks, ask_value)),
             ("dumps", self.dumps.value(&s.dumps, dump_value)),
             ("settings", settings_value(s)),
+            ("triggers", self.triggers.value(&s.triggers, trigger_value)),
+            ("trigger_states", self.trigger_states.value(&s.trigger_states, trigger_state_value)),
+            ("flows", self.flows.value(&s.flows, flow_value)),
+            ("flow_runs", self.flow_runs.value(&s.flow_runs, run_value)),
+            ("defaults", grants_value(&s.defaults)),
         ])
     }
 }
@@ -942,21 +997,24 @@ fn state_value(s: &OrchestrationState) -> Value {
 }
 
 fn orchestrator_value(o: &Orchestrator) -> Value {
-    let crew = Value::record([
-        ("devices", strings(&o.crew.devices)),
-        ("max_running", opt(o.crew.max_running, |n| Value::from(f64::from(n)))),
-        ("harness", opt_str(o.crew.harness.as_deref())),
-        ("model", opt_str(o.crew.model.as_deref())),
-        // What it and its crew do when their account hits its usage limit:
-        // `{ switch_account, switch_harness }` (both off: wait for the reset).
-        (
-            "on_limit",
-            Value::record([
-                ("switch_account", Value::Bool(o.crew.on_limit.switch_account)),
-                ("switch_harness", Value::Bool(o.crew.on_limit.switch_harness)),
-            ]),
-        ),
-    ]);
+    // (None: a bot without a crew.)
+    let crew = o.crew.as_ref().map_or(Value::Nil, |crew| {
+        Value::record([
+            ("devices", strings(&crew.devices)),
+            ("max_running", opt(crew.max_running, |n| Value::from(f64::from(n)))),
+            ("harness", opt_str(crew.harness.as_deref())),
+            ("model", opt_str(crew.model.as_deref())),
+            // What it and its crew do when their account hits its usage limit:
+            // `{ switch_account, switch_harness }` (both off: wait for the reset).
+            (
+                "on_limit",
+                Value::record([
+                    ("switch_account", Value::Bool(crew.on_limit.switch_account)),
+                    ("switch_harness", Value::Bool(crew.on_limit.switch_harness)),
+                ]),
+            ),
+        ])
+    });
     let wake = o.wake.as_ref().map_or(Value::Nil, |w| {
         Value::record([
             ("every_minutes", opt(w.every_minutes, |n| Value::from(f64::from(n)))),
@@ -978,6 +1036,14 @@ fn orchestrator_value(o: &Orchestrator) -> Value {
         ("face", o.face.as_deref().map_or(Value::Nil, Value::from)),
         ("crew", crew),
         ("wake", wake),
+        ("grants", grants_value(&o.grants)),
+        (
+            "limits",
+            Value::record([
+                ("starts_per_day", opt(o.limits.starts_per_day, |n| Value::from(f64::from(n)))),
+                ("turns_per_day", opt(o.limits.turns_per_day, |n| Value::from(f64::from(n)))),
+            ]),
+        ),
         ("paused", Value::Bool(o.paused)),
         ("archived", Value::Bool(o.archived)),
         ("created", secs(&o.created_at)),
@@ -1000,6 +1066,23 @@ fn workflow_value(w: &Workflow) -> Value {
             ("instructions", Value::from(n.instructions.as_str())),
             ("harness", Value::from(n.harness.as_str())),
             ("model", Value::from(n.model.as_str())),
+            (
+                "uses",
+                opt(n.uses.as_ref(), |u| {
+                    Value::record([("skills", strings(&u.skills)), ("connectors", strings(&u.connectors))])
+                }),
+            ),
+            (
+                "action",
+                opt(n.action.as_ref(), |a| {
+                    Value::record([
+                        ("server", Value::from(a.server.as_str())),
+                        ("tool", Value::from(a.tool.as_str())),
+                        ("args", crate::plugins::json_value(&a.args)),
+                    ])
+                }),
+            ),
+            ("device_id", opt_str(n.device_id.as_deref())),
         ])
     };
     let edge = |e: &FlowEdge| {
@@ -1019,11 +1102,15 @@ fn workflow_value(w: &Workflow) -> Value {
     ])
 }
 
-/// A flow's run: `{ id, flow, task, state, cards = { [step] = card },
-/// returns = { ["from>to"] = n }, at?, reason?, started, ended? }`.
+/// A flow's run: `{ id, flow_id, bot_id, started_by, flow, task, state,
+/// cards = { [step] = card }, returns = { ["from>to"] = n }, at?, reason?,
+/// started, ended? }`.
 fn run_value(r: &FlowRun) -> Value {
     Value::record([
         ("id", Value::from(r.id.as_str())),
+        ("flow_id", Value::from(r.flow_id.as_str())),
+        ("bot_id", Value::from(r.bot_id.as_str())),
+        ("started_by", tagged(&r.started_by)),
         ("flow", workflow_value(&r.flow)),
         ("task", Value::from(r.task.as_str())),
         ("state", word(&r.state)),
@@ -1033,6 +1120,79 @@ fn run_value(r: &FlowRun) -> Value {
         ("reason", opt_str(r.reason.as_deref())),
         ("started", secs(&r.started_at)),
         ("ended", opt(r.ended_at.as_ref(), secs)),
+    ])
+}
+
+/// One of a bot's flows: `{ id, bot_id, workflow, enabled, archived,
+/// created, updated }`.
+fn flow_value(f: &Flow) -> Value {
+    Value::record([
+        ("id", Value::from(f.id.as_str())),
+        ("bot_id", Value::from(f.bot_id.as_str())),
+        ("workflow", workflow_value(&f.workflow)),
+        ("enabled", Value::Bool(f.enabled)),
+        ("archived", Value::Bool(f.archived)),
+        ("created", secs(&f.created_at)),
+        ("updated", secs(&f.updated_at)),
+    ])
+}
+
+fn trigger_value(t: &Trigger) -> Value {
+    Value::record([
+        ("id", Value::from(t.id.as_str())),
+        ("bot_id", Value::from(t.bot_id.as_str())),
+        ("enabled", Value::Bool(t.enabled)),
+        ("source", tagged(&t.source)),
+        ("gate", opt(t.gate.as_ref(), tagged)),
+        ("then", tagged(&t.then)),
+        ("created", secs(&t.created_at)),
+        ("updated", secs(&t.updated_at)),
+    ])
+}
+
+fn trigger_state_value(t: &TriggerState) -> Value {
+    Value::record([
+        ("trigger_id", Value::from(t.trigger_id.as_str())),
+        ("last_fired", opt(t.last_fired_at.as_ref(), secs)),
+        ("next_due", opt(t.next_due_at.as_ref(), secs)),
+        ("last_result", opt(t.last_result.as_ref(), tagged)),
+        ("fired_today", Value::from(f64::from(t.fired_today))),
+        ("updated", secs(&t.updated_at)),
+    ])
+}
+
+/// Grants (a bot's, or the account's defaults): levels as words ("off",
+/// "ask", "allowed").
+fn grants_value(g: &Grants) -> Value {
+    let connectors = g.connectors.iter().map(|(server, c)| {
+        let tools = Value::record(c.tools.iter().map(|(tool, level)| (tool.as_str(), word(level))));
+        (server.as_str(), Value::record([("reads", word(&c.reads)), ("writes", word(&c.writes)), ("tools", tools)]))
+    });
+    let message = match &g.message {
+        MessageGrant::Bots(ids) => Value::record([("kind", Value::from("bots")), ("bots", strings(ids))]),
+        other => Value::record([("kind", word(other))]),
+    };
+    Value::record([
+        ("connectors", Value::record(connectors)),
+        ("skills", opt(g.skills.as_deref(), strings)),
+        ("plugins", Value::record(g.plugins.iter().map(|(id, level)| (id.as_str(), word(level))))),
+        ("message", message),
+    ])
+}
+
+/// A held action's head, as its Approval ask shows it.
+fn action_value(a: &ActionHead) -> Value {
+    Value::record([
+        ("id", Value::from(a.id.as_str())),
+        ("label", Value::from(a.label.as_str())),
+        ("server", Value::from(a.server.as_str())),
+        ("tool", Value::from(a.tool.as_str())),
+        ("args_preview", crate::plugins::json_value(&a.args_preview)),
+        ("exec_on", Value::from(a.exec_on.as_str())),
+        ("expires", secs(&a.expires_at)),
+        ("digest", Value::from(a.digest.as_str())),
+        ("state", word(&a.state)),
+        ("outcome", opt_str(a.outcome.as_deref())),
     ])
 }
 
@@ -1251,6 +1411,8 @@ fn ask_value(a: &Ask) -> Value {
         ("context", opt_str(a.context.as_deref())),
         // Put off until then: out of Needs you meanwhile.
         ("deferred_until", opt(a.deferred_until.as_ref(), secs)),
+        // An Approval's held action: what will be sent once approved.
+        ("action", opt(a.action.as_ref(), action_value)),
     ])
 }
 
@@ -1372,6 +1534,29 @@ fn word<T: Serialize>(v: &T) -> Value {
         Ok(Json::String(s)) => Value::from(snake(&s).as_str()),
         _ => Value::Nil,
     }
+}
+
+/// A small wire shape (a tagged enum: `{ kind, … }`) with its keys, and its
+/// `kind`, in snake_case.
+fn tagged<T: Serialize>(v: &T) -> Value {
+    fn snaked(json: Json) -> Json {
+        match json {
+            Json::Object(map) => Json::Object(
+                map.into_iter()
+                    .map(|(k, v)| {
+                        let v = match (k.as_str(), v) {
+                            ("kind", Json::String(s)) => Json::String(snake(&s)),
+                            (_, v) => snaked(v),
+                        };
+                        (snake(&k), v)
+                    })
+                    .collect(),
+            ),
+            Json::Array(items) => Json::Array(items.into_iter().map(snaked).collect()),
+            other => other,
+        }
+    }
+    serde_json::to_value(v).map_or(Value::Nil, |json| crate::plugins::json_value(&snaked(json)))
 }
 
 fn snake(camel: &str) -> String {
@@ -2420,10 +2605,58 @@ mod tests {
     #[test]
     fn a_crews_limit_policy_reaches_scripts_snake_cased() {
         let mut o: Orchestrator = serde_json::from_value(sample()["orchestrators"][1].clone()).unwrap();
-        o.crew.on_limit.switch_account = true;
+        o.crew.as_mut().unwrap().on_limit.switch_account = true;
         let v = orchestrator_value(&o);
         let policy = v.field("crew").unwrap().field("on_limit").unwrap();
         assert_eq!(policy.field("switch_account"), Some(&Value::Bool(true)));
         assert_eq!(policy.field("switch_harness"), Some(&Value::Bool(false)));
+    }
+
+    /// A bot, its trigger and flow, the account's defaults and a held
+    /// action reach scripts in their shapes.
+    #[test]
+    fn bots_triggers_flows_grants_and_held_actions_reach_scripts() {
+        let mut wire = sample();
+        wire["orchestrators"][1].as_object_mut().unwrap().remove("crew");
+        wire["orchestrators"][1]["grants"] = json!({ "connectors": { "gmail": { "reads": "allowed", "writes": "ask" } } });
+        wire["triggers"] = json!([{ "id": "tr-1", "botId": "b", "source": { "kind": "schedule", "at": ["09:00"],
+            "weekdaysOnly": true, "tz": "Europe/Paris" }, "then": { "kind": "startFlow", "flowId": "fl-1" },
+            "createdAt": iso(NOW), "updatedAt": iso(NOW) }]);
+        wire["triggerStates"] = json!([{ "triggerId": "tr-1", "lastResult": { "kind": "skipped", "reason": "paused" },
+            "firedToday": 2, "updatedAt": iso(NOW) }]);
+        wire["flows"] = json!([{ "id": "fl-1", "botId": "b", "workflow": { "name": "Triage" },
+            "createdAt": iso(NOW), "updatedAt": iso(NOW) }]);
+        wire["defaults"] = json!({ "skills": ["triage"], "message": { "bots": ["b"] } });
+        wire["asks"][0]["action"] = json!({ "id": "act-1", "label": "Send", "server": "gmail", "tool": "send_email",
+            "argsPreview": { "to": "ana@example.com" }, "execOn": "dev-mac", "expiresAt": iso(NOW + 3600),
+            "digest": "d", "state": "held" });
+        let state: OrchestrationState = serde_json::from_value(wire).unwrap();
+        let v = state_value(&state);
+        let bot = &v.field("orchestrators").unwrap().list()[1];
+        assert!(nil(bot.field("crew")), "a bot without a crew");
+        let gmail = bot.field("grants").unwrap().field("connectors").unwrap().field("gmail").unwrap();
+        assert_eq!(text(gmail.field("writes")).as_deref(), Some("ask"));
+        let trigger = &v.field("triggers").unwrap().list()[0];
+        let source = trigger.field("source").unwrap();
+        assert_eq!(text(source.field("kind")).as_deref(), Some("schedule"));
+        assert_eq!(source.field("weekdays_only"), Some(&Value::Bool(true)));
+        assert_eq!(text(trigger.field("then").unwrap().field("kind")).as_deref(), Some("start_flow"));
+        assert_eq!(text(trigger.field("then").unwrap().field("flow_id")).as_deref(), Some("fl-1"));
+        let ts = &v.field("trigger_states").unwrap().list()[0];
+        assert_eq!(text(ts.field("last_result").unwrap().field("reason")).as_deref(), Some("paused"));
+        assert_eq!(num(ts.field("fired_today")), Some(2.0));
+        let flow = &v.field("flows").unwrap().list()[0];
+        assert_eq!(flow.field("enabled"), Some(&Value::Bool(true)));
+        assert_eq!(text(flow.field("workflow").unwrap().field("name")).as_deref(), Some("Triage"));
+        let defaults = v.field("defaults").unwrap();
+        assert_eq!(text(defaults.field("message").unwrap().field("kind")).as_deref(), Some("bots"));
+        let action = v.field("asks").unwrap().list()[0].field("action").unwrap().clone();
+        assert_eq!(text(action.field("state")).as_deref(), Some("held"));
+        assert_eq!(text(action.field("args_preview").unwrap().field("to")).as_deref(), Some("ana@example.com"));
+        assert_eq!(num(action.field("expires")), Some((NOW + 3600) as f64));
+        // The new ops are the person's.
+        for op in ["makeBot", "giveCrew", "putTrigger", "setGrants", "resolveAction"] {
+            assert!(person_op(&json!({ "op": op })).is_ok(), "{op}");
+        }
     }
 }

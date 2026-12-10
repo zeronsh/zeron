@@ -172,8 +172,10 @@ impl EngineRpc {
             notes: String::new(),
             hue: seed_hue(&id),
             face: None,
-            crew: CrewPolicy::default(),
+            crew: Some(CrewPolicy::default()),
             wake: None,
+            grants: Default::default(),
+            limits: Default::default(),
             paused: false,
             archived: false,
             created_at: now,
@@ -800,7 +802,7 @@ impl EngineRpc {
                         device_id: route.device_id.clone(),
                         harness: None,
                         model: None,
-                        crew: CrewPolicy::default(),
+                        crew: Some(CrewPolicy::default()),
                     })?
                 };
                 if let Some(brain) = brain {
