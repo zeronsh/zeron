@@ -850,9 +850,10 @@ end
 
 -- The board: every orchestrator's work, its filter over it, loose items in
 -- an Inbox first.
-local function board(card_build: ((make: () -> Node, i: number) -> Node)?): Node
+local function board(card_build: ((make: () -> Node, i: number) -> Node)?, compact: boolean?): Node
 	return OrchBoard() {
 		card_build = card_build,
+		compact = compact,
 		id = "control-board",
 		items = function(): { any }
 			return (BD.now() or {}).items or {}
@@ -1968,6 +1969,11 @@ end)
 
 -- Where the Board tab is scrolled, kept as Notes' is.
 M.board_place = ui.state("control_board_scroll", 0)
+-- Under this page width the Board is compact: a card's detail (420, and
+-- its gap) beside the columns would leave them less than one column (240)
+-- once the page's sides are off, so the detail takes the board's place,
+-- with Back.
+M.BOARD_COMPACT_UNDER = 720
 
 -- Board: its figures, then the board across the page (a frame after the
 -- tab's first, ds/stage), its cards a few a frame. Built before it's opened
@@ -1981,10 +1987,21 @@ local BoardTab = ui.component(function(): Node
 	local function shown(): boolean
 		return M.tab:peek() == "board"
 	end
+	-- (Built again only as the page crosses BOARD_COMPACT_UNDER: the board
+	-- takes `compact` once, as it's made. Nothing till the page's width is
+	-- known, so it isn't built wide first and again compact.)
 	local function build(): Node
-		return board(function(make: () -> Node, i: number): Node
-			return stage.Idle { rank = i, build = make, h = 96, urgent = shown }
-		end)
+		return ui.presence(function(): string?
+			local w = M.page_w:get()
+			if w <= 0 then
+				return nil
+			end
+			return if w < M.BOARD_COMPACT_UNDER then "compact" else "wide"
+		end, function(kind: string): Node
+			return board(function(make: () -> Node, i: number): Node
+				return stage.Idle { rank = i, build = make, h = 96, urgent = shown }
+			end, kind == "compact")
+		end, { w_full = true, min_w = 0 })
 	end
 	return scrolled {
 		id = "control-board-scroll",
