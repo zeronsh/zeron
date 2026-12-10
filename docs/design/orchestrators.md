@@ -377,15 +377,15 @@ Routes: `control "/control"` and `orchestrator "/orchestrator/:id"`.
 Widgets can be shown or hidden and reordered (device-local `ui-settings`). Layout: two columns at
 ≥ 1100 px (left: Capture, Map, Board; right: Needs you, Machines, Comms), one column below that.
 
-**Orchestrator** (`/orchestrator/:id`):
-- A header with name, goal, hue, crew count, model, paused toggle and a settings menu (rules, crew
-  rules, notes, crew policy, wake schedule), editable in a dialog.
-- A body split in two:
-  - **Left: the conversation**: the orchestrator's chat (existing transcript and composer), where
-    `crewReports` messages render as a "Crew updates" card. Each card has one row per report
-    (thread title, state chip, summary) and collapses after the first three.
-  - **Right: the live state**: Needs you (this orchestrator's), the board filtered to it, and Crew,
-    a grid of thread cards with status, activity, todo progress, machine, model and last report.
+**Orchestrator** (its chat, on the session page; `/orchestrator/:id` opens it):
+- A head over the conversation with name, goal, hue, crew count, paused toggle and a settings menu
+  (rules, crew rules, notes, crew policy, wake schedule), editable in a dialog.
+- **The conversation**: the orchestrator's chat (existing transcript and composer), where
+  `crewReports` messages render as a "Crew updates" card. Each card has one row per report (thread
+  title, state chip, summary) and collapses after the first three.
+- **The live state**, as tabs of the chat's panel: Tasks (Needs you, this orchestrator's, and the
+  board filtered to it) and Crew, a grid of thread cards with status, activity, todo progress,
+  machine, model and last report.
 
 "New orchestrator" lives in the sidebar section header and the Ctrl+K palette. It opens a dialog with
 name, goal, project, device and model; nothing else is required. "Make orchestrator" is on a chat's
