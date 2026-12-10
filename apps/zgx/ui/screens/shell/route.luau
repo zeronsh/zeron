@@ -289,7 +289,9 @@ local where = steady(function(): Current
 	elseif r.name == "capability" then
 		return { name = "capabilities", page = r.params.tab, item = M.unescape(r.params.id) }
 	elseif r.name == "orchestrator" and plugins.on("orchestrators") then
-		return { name = "orchestrator", orchestrator = r.params.id }
+		-- (A bot's page is its chat: an address from before, shown as one.)
+		local c = chat_of(r.params.id)
+		return { name = "session", session = r.params.id, project = if c then c.project else nil }
 	end
 	local p = chosen:get()
 	if p and p ~= "none" and sessions.state:get() == "ready" and not project_of(p) then
@@ -642,7 +644,7 @@ function M.plugin_page(plugin: string, page: string)
 end
 
 local OWN_PAGES: { [string]: boolean } =
-	{ plugin = true, control = true, capabilities = true, capability = true, orchestrator = true }
+	{ plugin = true, control = true, capabilities = true, capability = true }
 function M.own_page(name: string?): boolean
 	return name ~= nil and OWN_PAGES[name] == true
 end
@@ -689,11 +691,9 @@ function M.orchestrator(id: string)
 	if not plugins.on("orchestrators") then
 		return
 	end
-	local r = at()
-	if r.name == "orchestrator" and r.params.id == id then
-		return
-	end
-	go("orchestrator", { id = id })
+	-- (Its page is its chat, the session page: its head and its panel's
+	-- tabs are what make it a bot's.)
+	M.open_session(id)
 end
 
 function M.leave_settings()

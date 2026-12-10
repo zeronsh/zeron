@@ -154,7 +154,7 @@ export type Props = {
 	-- Orchestration's place in it, under Search (and the pages): the
 	-- Control room and the Orchestrators section.
 	orchestration: Orchestration?,
-	-- Capabilities' row: under the Control room while that shows, else
+	-- Capabilities' row: over the Control room while that shows, else
 	-- under Search (and the pages). Not Orchestrators': it's everyone's.
 	capabilities: { selected: (() -> boolean)?, on_click: (() -> ())? }?,
 	-- The view menu's groups past Show (each a ds/menu Group), in order.
@@ -2393,8 +2393,9 @@ return ui.component(function(props: Props): Node
 			w_full = true,
 			gap = "$zeron.list.gap",
 			shrink = 0,
-			control_row,
+			-- (Capabilities first: everyone's, then what the bots are doing.)
 			capabilities_row(),
+			control_row,
 			ui.show(
 				function(): boolean
 					if o.shown and not o.shown() then

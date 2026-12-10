@@ -186,6 +186,14 @@ local function Session(id: Id?): Node
 			end
 			return false
 		end,
+		-- A bot's head over its conversation (Orchestrators', while it's on:
+		-- screens/orchestrator/head; nothing for any other chat).
+		ui.show(function(): boolean
+			return plugins.on("orchestrators")
+		end, function(): Node
+			local orch = plugins.module("orchestrators")
+			return if orch then orch.bot_head.Head { of = which } else ui.div {}
+		end),
 		ui.presence(kind, function(k: string): Node
 			if k == "waiting" then
 				return ui.div { w_full = true, h_full = true }
@@ -296,6 +304,13 @@ local function Session(id: Id?): Node
 						end,
 					},
 					Find.Bar(),
+					-- An empty bot's first line: what to type.
+					ui.show(function(): boolean
+						return plugins.on("orchestrators")
+					end, function(): Node
+						local orch = plugins.module("orchestrators")
+						return if orch then orch.bot_head.Hint { of = which } else ui.div {}
+					end),
 				},
 			}
 		end, { w_full = true, grow = 1, min_h = 0 }),

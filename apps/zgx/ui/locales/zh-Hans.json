@@ -4828,29 +4828,15 @@
       "bot_update_failed": "无法更改这个机器人"
     },
     "page": {
-      "needs_you": "Needs you",
-      "board": "Board",
-      "crew": "Crew",
-      "chat": "Chat",
-      "live": "Live",
       "paused": "Paused",
       "pause": "Pause",
       "resume": "Resume",
       "settings": "Settings",
-      "answer_failed": "Couldn't send the answer",
       "working_of": "{total} 个中 {working} 个在运行",
-      "missing": "This orchestrator isn't here",
-      "to_control": "Control room",
-      "work": "Work",
-      "flow": "Flow",
-      "mode": "显示",
-      "split": "分栏",
       "pause_tip": "暂停：不派新的任务，不再唤醒",
       "resume_tip": "继续：团队重新接手新工作",
       "settings_tip": "设置：目标、规则、机器",
-      "resize": "调整面板宽度",
-      "first_hint": "告诉它先做什么。它会规划工作并启动团队。",
-      "bot_missing": "这个机器人不在这里"
+      "first_hint": "告诉它先做什么。它会规划工作并启动团队。"
     },
     "dialog": {
       "new_title": "New orchestrator",
@@ -5047,11 +5033,9 @@
       "resumed_rerun": "后台任务已中断：请重新运行"
     },
     "panel": {
-      "label": "任务和团队",
       "tasks": "任务",
       "crew": "团队",
-      "needs_you": "需要你",
-      "board": "看板"
+      "needs_you": "需要你"
     },
     "face_material": {
       "solid": "实心",
@@ -5407,17 +5391,14 @@
       "runs": "运行时机",
       "can_use": "可以使用",
       "memory": "记忆",
-      "label": "侧边面板",
       "workflows": "工作流"
     },
     "page": {
-      "panel": "侧边面板",
       "can_use_none": "没有连接器",
       "can_use_more": "{names} +{n}",
       "can_use_label": "可以使用：{what}",
       "next": "下次 {when}",
       "next_label": "运行时机：下次 {when}",
-      "runs_on": "运行于 {machine}",
       "first_hint": "告诉它要做什么。它也能自行启动：打开“运行时机”选择方式。"
     },
     "new": {
@@ -5570,10 +5551,7 @@
       "create_failed": "无法创建工作流",
       "empty_title": "还没有工作流",
       "empty_body": "工作流是一组步骤：它自己的步骤、在连接器上的操作，以及在你需要时的审批。",
-      "new": "新建工作流",
-      "pick": "工作流",
-      "untitled": "未命名工作流",
-      "back": "对话"
+      "new": "新建工作流"
     },
     "step": {
       "not_on": "{what} 不在 {machine} 上",
@@ -5655,6 +5633,11 @@
       "all": "所有机器人",
       "none": "无机器人",
       "fact": "机器人"
+    },
+    "home": {
+      "heading": "机器人",
+      "task": "任务",
+      "workflow": "工作流"
     }
   }
 }

@@ -1734,7 +1734,7 @@ local orchestration_prop = {
 	list = orch_rows,
 	selected = function(id: string): boolean
 		local c = route.current:get()
-		return c.name == "orchestrator" and c.orchestrator == id
+		return c.name == "session" and c.session == id
 	end,
 	on_open = function(id: string)
 		local mod = orch()

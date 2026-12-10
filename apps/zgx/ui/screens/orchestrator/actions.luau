@@ -88,13 +88,12 @@ end
 -- Bot `id`'s page, its side panel open on `tab` ("runs", "can_use",
 -- "memory", "workflows"…): where a settings group's thing lives.
 function M.open_tab(id: string, tab: string)
-	local panel_state = require("@app/screens/orchestrator/panel_state")
-	ui.batch(function()
-		panel_state.set(id, "tab", tab)
-		panel_state.set(id, "mode", "split")
-		M.settings_open:set(false)
-	end)
+	M.settings_open:set(false)
 	route.orchestrator(id)
+	-- (Once its chat is the one shown: the panel opens for the chat it's on.)
+	ui.after(0, function()
+		(require :: any)("@app/screens/orchestrator/panel_tabs").open(id, tab)
+	end)
 end
 
 function M.settings(id: string)

@@ -67,7 +67,7 @@ if plugins.peek("orchestrators") then
 			local orch = plugins.module("orchestrators")
 			if orch then
 				pcall(function(): any
-					return orch.orchestrator_page
+					return orch.bot_head
 				end)
 			end
 		end)

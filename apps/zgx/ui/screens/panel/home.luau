@@ -10,6 +10,7 @@ local Icon = require("@ds/icon")
 local Tile = require("@ds/tile")
 local Tooltip = require("@ds/tooltip")
 local sessions = require("@account/sessions")
+local plugins = require("@account/plugins")
 local route = require("@app/screens/shell/route")
 local boundary = require("@app/screens/shell/boundary")
 local store = require("@app/screens/chat/store")
@@ -1138,6 +1139,14 @@ M.Page = ui.component(function(props: Props): Node
 	if sid then
 		table.insert(parts, info(sid))
 		table.insert(parts, actions(props, sid))
+	end
+	-- A bot's chat: its things first, each a tab (Orchestrators', while
+	-- it's on: screens/orchestrator/panel_tabs).
+	if sid and plugins.on("orchestrators") then
+		local orch = plugins.module("orchestrators")
+		if orch then
+			table.insert(parts, orch.panel_tabs.Home { session = sid })
+		end
 	end
 	table.insert(
 		parts,

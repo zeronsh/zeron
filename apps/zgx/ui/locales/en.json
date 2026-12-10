@@ -4793,29 +4793,15 @@
       "bot_update_failed": "Couldn't change the bot"
     },
     "page": {
-      "needs_you": "Needs you",
-      "board": "Board",
-      "crew": "Crew",
-      "chat": "Chat",
-      "live": "Live",
       "paused": "Paused",
       "pause": "Pause",
       "resume": "Resume",
       "settings": "Settings",
-      "answer_failed": "Couldn't send the answer",
       "working_of": "{working} of {total} running",
-      "missing": "This orchestrator isn't here",
-      "to_control": "Control room",
-      "work": "Work",
-      "flow": "Flow",
-      "mode": "Show",
-      "split": "Split",
       "pause_tip": "Pause: no new crew work, no wakes",
       "resume_tip": "Resume: the crew picks up new work again",
       "settings_tip": "Settings: goal, rules, machines",
-      "resize": "Resize the panel",
-      "first_hint": "Tell it what to work on first. It plans the work and starts its crew.",
-      "bot_missing": "This bot isn't here"
+      "first_hint": "Tell it what to work on first. It plans the work and starts its crew."
     },
     "dialog": {
       "new_title": "New orchestrator",
@@ -5012,11 +4998,9 @@
       "resumed_rerun": "Its background work stopped: run it again"
     },
     "panel": {
-      "label": "Tasks and crew",
       "tasks": "Tasks",
       "crew": "Crew",
-      "needs_you": "Needs you",
-      "board": "Board"
+      "needs_you": "Needs you"
     },
     "face_material": {
       "solid": "Solid",
@@ -5405,17 +5389,14 @@
       "runs": "Runs when",
       "can_use": "Can use",
       "memory": "Memory",
-      "label": "Side panel",
       "workflows": "Workflows"
     },
     "page": {
-      "panel": "Side panel",
       "can_use_none": "No connectors",
       "can_use_more": "{names} +{n}",
       "can_use_label": "Can use: {what}",
       "next": "Next {when}",
       "next_label": "Runs when: next {when}",
-      "runs_on": "Runs on {machine}",
       "first_hint": "Tell it what to do. It can also start by itself: open Runs when to choose how."
     },
     "new": {
@@ -5568,10 +5549,7 @@
       "create_failed": "Couldn't create the workflow",
       "empty_title": "No workflows yet",
       "empty_body": "A workflow is a recipe of steps: its own, actions on your connectors, and your approval where you want it.",
-      "new": "New workflow",
-      "pick": "Workflow",
-      "untitled": "Untitled workflow",
-      "back": "Conversation"
+      "new": "New workflow"
     },
     "step": {
       "not_on": "{what} isn't on {machine}",
@@ -5653,6 +5631,11 @@
       "all": "All bots",
       "none": "No bot",
       "fact": "Bot"
+    },
+    "home": {
+      "heading": "Bot",
+      "task": "Task",
+      "workflow": "Workflow"
     }
   }
 }

@@ -1,26 +1,18 @@
--- What an orchestrator's side panel remembers, each orchestrator its own,
--- on this device (ui.persist): how wide the panel is, which tab shows,
--- whether the page shows the chat, both, or the panel alone, and which of
--- its sections are folded. And, for the page alone (not kept): what the
--- panel has open in place of its tabs (a card's detail).
+-- What a bot's tabs remember, each bot its own, on this device
+-- (ui.persist): which of their sections are folded (its Tasks' Needs you,
+-- Running, Planned and Done; its Crew's groups). Which tabs are open, which
+-- shows and how wide the panel is are the panel's own (screens/panel).
 --
---   state.get(id)                       { w?, tab?, mode?, folded? } (tracked)
---   state.set(id, field, value)         one field kept
 --   state.folded(id, key, default)      whether section `key` is folded
 --   state.fold(id, key, folded)
---   state.detail                        { item } or nil: the card detail
---                                       open in the panel
 
 local M = {}
 
-export type Kept = { w: number?, tab: string?, mode: string?, folded: { [string]: boolean }? }
+-- (`w`, `tab` and `mode`, kept by builds from before: left as they are.)
+export type Kept = { folded: { [string]: boolean }? }
 
 -- Every orchestrator's, by id.
 M.kept = ui.persist("orch_panel", {} :: { [string]: Kept })
-
--- What the panel shows in place of its tabs: a card's detail
--- ({ item = board card id }).
-M.detail = ui.state("orch_panel_detail", nil :: { item: string? }?)
 
 function M.get(id: string?): Kept
 	if not id then

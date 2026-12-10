@@ -504,26 +504,17 @@ return function(props: Props): Node
 		)
 	)
 
-	local function orchestration_page(kind: string): Node
-		if kind == "control" then
-			return boundary.screen(boundary.named("shell.boundary.screen.control"), "@app/builtin/orchestrators", function(orch): Node
-				return orch.control_page.Page()
-			end)
-		end
-		return boundary.screen(boundary.named("shell.boundary.screen.bot"), "@app/builtin/orchestrators", function(orch): Node
-			return orch.orchestrator_page.Page {
-				id = function(): string?
-					return route.current:get().orchestrator
-				end,
-			}
+	-- (The Control room alone: a bot's page is its chat, the session page.)
+	local function orchestration_page(_kind: string): Node
+		return boundary.screen(boundary.named("shell.boundary.screen.control"), "@app/builtin/orchestrators", function(orch): Node
+			return orch.control_page.Page()
 		end)
 	end
 	table.insert(
 		pane,
 		ui.show(
 			function(): boolean
-				local name = route.current:get().name
-				return name == "control" or name == "orchestrator"
+				return route.current:get().name == "control"
 			end,
 			ui.column {
 				id = "orchestration-page-area",
@@ -535,8 +526,7 @@ return function(props: Props): Node
 				top = 0,
 				bottom = 0,
 				ui.presence(function(): string
-					local name = route.current:get().name
-					return if name == "orchestrator" then "orchestrator" else "control"
+					return "control"
 				end, orchestration_page, { w_full = true, h_full = true }),
 			}
 		)
