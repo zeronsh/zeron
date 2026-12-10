@@ -1,12 +1,14 @@
 --!strict
 -- A bot's Memory tab: what it keeps to remember (its notes, which it writes
--- as it works), to read, and to change by hand. Edit opens the words in a
--- field; Save sends them (`updateOrchestrator { notes }`), Cancel or Escape
--- leaves them as they were.
+-- as it works, in Markdown), read as prose, and changed by hand. Edit opens
+-- the Markdown in a field, marked up as the Scratchpad's is; Save sends it
+-- (`updateOrchestrator { notes }`), Cancel or Escape leaves it as it was.
 --
 --   Memory { of = fn -> bot id }
 
 local ds = require("@ds")
+local Markdown = require("@ds/markdown")
+local md_edit = require("@ds/markdown_edit")
 local rows = require("@account/rows")
 local actions = require("@app/screens/orchestrator/actions")
 
@@ -52,15 +54,7 @@ function M.Memory(props: { of: () -> string? }): Node
 			return ui.column {
 				w_full = true,
 				gap = "$space.3",
-				ds.Text {
-					notes,
-					literal = true,
-					style = "body",
-					tone = "primary",
-					wrap = true,
-					selectable = true,
-					w_full = true,
-				},
+				Markdown { text = notes, breaks = true },
 				ui.row {
 					ds.Button { ui.t("bots.memory.edit") :: any, id = "bot-memory-edit", tone = "secondary", size = "sm", on_click = edit },
 				},
@@ -85,6 +79,7 @@ function M.Memory(props: { of: () -> string? }): Node
 			rows = 6,
 			max_rows = 20,
 			autofocus = true,
+			highlight = md_edit.highlight,
 			w_full = true,
 		},
 		ui.row {
