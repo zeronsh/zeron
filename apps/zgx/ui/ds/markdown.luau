@@ -1633,6 +1633,7 @@ local function estimate(b: any): number
 end
 
 local top_lists = 0
+local free_lists: { number } = {}
 local function own_list(): State<{ any }>
 	local ok, made = pcall(function(): State<{ any }>
 		return ui.use_state({} :: { any })
@@ -1640,9 +1641,17 @@ local function own_list(): State<{ any }>
 	if ok then
 		return made
 	end
-	top_lists += 1
-	local list = ui.state(`markdown_blocks_{top_lists}`, {} :: { any })
+	local id = table.remove(free_lists)
+	if not id then
+		top_lists += 1
+		id = top_lists
+	end
+	local list = ui.state(`markdown_blocks_{id}`, {} :: { any })
 	list:set({})
+	pcall(ui.on_cleanup, function()
+		list:set({})
+		table.insert(free_lists, id)
+	end)
 	return list
 end
 
