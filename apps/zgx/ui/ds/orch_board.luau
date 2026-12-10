@@ -830,30 +830,27 @@ local OrchBoard = ui.component(function(props: Props): Node
 		}) :: Node
 	end
 
-	-- The board or its list: two glyphs, the one showing held.
+	-- The board or its list: two glyph tabs, the one showing chosen (and
+	-- said so), at an icon button's size and ink.
 	local function view_switch(): Node
-		local function one(name: string, icon: Icon.Name, key: string): Node
-			return IconButton {
-				id = `orch-board-view-{name}`,
-				icon = icon,
-				label = locale.t(key),
-				size = "lg",
-				tone = "quiet",
-				lit = function(): boolean
-					return view:get() == name
-				end,
-				on_click = function()
-					view:set(name)
-				end,
-			}
+		local function one(name: string, icon: Icon.Name, key: string): Tabs.Option
+			return { value = name, id = `orch-board-view-{name}`, icon = icon, label = locale.t(key), icon_only = true }
 		end
 		return ui.row {
 			class = "orch-board-view",
 			shrink = 0,
-			gap = "$zeron.space.hair",
 			items = "center",
-			one("board", "split-columns", "orch.board.view.board"),
-			one("list", "list", "orch.board.view.list"),
+			Tabs {
+				look = "icon",
+				value = view,
+				label = locale.t("orch.board.view.label"),
+				height = "$zeron.icon_button.lg",
+				rest_ink = "$text.tertiary",
+				options = {
+					one("board", "split-columns", "orch.board.view.board"),
+					one("list", "list", "orch.board.view.list"),
+				},
+			},
 		}
 	end
 

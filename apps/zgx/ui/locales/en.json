@@ -4667,6 +4667,7 @@
       "all_orchestrators": "All orchestrators",
       "no_orchestrator": "No orchestrator",
       "view": {
+        "label": "View",
         "board": "Board",
         "list": "List"
       },

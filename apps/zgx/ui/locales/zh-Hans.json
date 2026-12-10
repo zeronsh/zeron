@@ -4702,6 +4702,7 @@
       "all_orchestrators": "All orchestrators",
       "no_orchestrator": "No orchestrator",
       "view": {
+        "label": "视图",
         "board": "Board",
         "list": "List"
       },
