@@ -374,7 +374,8 @@ function M.StatusIcon(props: { kind: Kind | () -> Kind, size: Size? }): Node
 		shrink = 0,
 		role = "img",
 		label = function(): string
-			return KINDS[kind()].long
+			local k = KINDS[kind()]
+			return if k then k.long else ""
 		end,
 		color = function(): string
 			return `$zeron.status.{hue(kind())}`
