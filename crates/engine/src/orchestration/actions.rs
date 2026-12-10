@@ -203,6 +203,32 @@ fn walk(rpc: &EngineRpc, at: &str, taint: Taint, seen: &mut std::collections::Ha
     walk(rpc, &parent, taint, seen)
 }
 
+/// The connectors the flow step a call is made for may use (`None`: all its
+/// bot may): an action step's (`card`), a crew thread's card's, or the card
+/// a bot's current turn was given (a bot step).
+fn step_connectors(rpc: &EngineRpc, chat: &str, card: Option<&str>) -> Option<Vec<String>> {
+    let orchestration = rpc.orchestration();
+    let card = card
+        .map(str::to_owned)
+        .or_else(|| orchestration.crew_of(chat).and_then(|m| m.item_id))
+        .or_else(|| turn_card(rpc, chat))?;
+    let step = orchestration.item(&card)?.flow?;
+    let run = orchestration.workspace().read_orchestration_with(|doc| doc.flow_run(&step.run))?;
+    let node = run.flow.nodes.into_iter().find(|n| n.id == step.node)?;
+    node.uses.map(|u| u.connectors)
+}
+
+/// The card `chat`'s current turn was given to work on (its engine stamp).
+fn turn_card(rpc: &EngineRpc, chat: &str) -> Option<String> {
+    let handle = rpc.doc_host_ref().open(chat).ok()?;
+    let entries = handle.doc().read_entries_shared().ok()?;
+    let last = entries.iter().rev().find(|e| e.role == zeron_doc::MessageRole::User)?;
+    last.parts.iter().find_map(|p| match p {
+        zeron_doc::MessagePart::Injected { injected, .. } if injected.kind == zeron_doc::injected::ON_CARD => injected.item_id.clone(),
+        _ => None,
+    })
+}
+
 /// The bot `chat` belongs to by what it is: its own row, its crew's
 /// orchestrator, else its parent's (whatever its turn carries).
 pub(crate) fn owner(rpc: &EngineRpc, chat: &str) -> Option<Orchestrator> {
@@ -283,6 +309,12 @@ pub(crate) async fn decide_on(
         Ok(found) => found,
         Err(why) => return zeron_mcp::Gate::Refuse(format!("{tool}: {why}")),
     };
+    // A flow step that lists the connectors it may use uses only those.
+    if let Some(uses) = step_connectors(rpc, chat, card)
+        && !uses.iter().any(|c| *c == id)
+    {
+        return zeron_mcp::Gate::Refuse(format!("{tool}: this step may use only {}", uses.join(", ")));
+    }
     match level_of(rpc, &governor, &id, tool, read_only, governor.taint.max(taint)) {
         Level::Allowed => zeron_mcp::Gate::Go,
         Level::Ask => match hold(rpc, chat, &governor.bot, &id, tool, args, card, Utc::now()) {
@@ -687,6 +719,10 @@ async fn finish(rpc: &EngineRpc, chat: &str, action: &mut HeldAction, state: Act
     action.outcome = Some(one_line(said, 400));
     if let Ok(handle) = rpc.doc_host_ref().open(chat) {
         let _ = handle.doc().put_held_action(action);
+    }
+    // (What ended a while ago is let go of: the chat keeps its newest.)
+    if let Ok(handle) = rpc.doc_host_ref().open(chat) {
+        let _ = handle.doc().prune_held(now, zeron_doc::PRUNE_AFTER_DAYS);
     }
     let edited = resolution.is_some_and(|r| r.args.is_some());
     let answer = match (resolution.map(|r| &r.verdict), state) {

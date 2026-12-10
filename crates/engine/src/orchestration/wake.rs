@@ -107,12 +107,20 @@ impl<'a> Plan<'a> {
 
     /// The times of `now`'s day (in `tz`), in order.
     fn today<Z: TimeZone>(&self, now: DateTime<Utc>, tz: &Z) -> Vec<DateTime<Utc>> {
-        let day = now.with_timezone(tz).date_naive();
+        self.on(now.with_timezone(tz).date_naive(), tz)
+    }
+
+    /// The times of `day` (in `tz`), in order. A time the clocks skip that
+    /// day (a daylight-saving gap) is the first valid time after it.
+    fn on<Z: TimeZone>(&self, day: chrono::NaiveDate, tz: &Z) -> Vec<DateTime<Utc>> {
         let mut times: Vec<DateTime<Utc>> = self
             .at
             .iter()
             .filter_map(|at| NaiveTime::parse_from_str(at, "%H:%M").ok())
-            .filter_map(|t| day.and_time(t).and_local_timezone(tz.clone()).earliest())
+            .filter_map(|t| {
+                let local = day.and_time(t);
+                (0..=180).find_map(|m| (local + chrono::Duration::minutes(m)).and_local_timezone(tz.clone()).earliest())
+            })
             .map(|t| t.with_timezone(&Utc))
             .collect();
         times.sort();
@@ -155,12 +163,13 @@ pub(crate) fn due<Z: TimeZone>(plan: Plan, last: Option<DateTime<Utc>>, now: Dat
 /// When `plan` is next due after a firing at `last` (now at the soonest).
 pub(crate) fn next_due<Z: TimeZone>(plan: Plan, last: Option<DateTime<Utc>>, now: DateTime<Utc>, tz: &Z) -> Option<DateTime<Utc>> {
     let mut next = plan.every().map(|every| last.map_or(now, |l| (l + every).max(now)));
-    for days in 0..8 {
-        let day = now + chrono::Duration::days(days);
-        if plan.weekdays_only && matches!(day.with_timezone(tz).weekday(), Weekday::Sat | Weekday::Sun) {
+    // (By the calendar's days in `tz`, so a 23- or 25-hour day is one day.)
+    let today = now.with_timezone(tz).date_naive();
+    for day in today.iter_days().take(8) {
+        if plan.weekdays_only && matches!(day.weekday(), Weekday::Sat | Weekday::Sun) {
             continue;
         }
-        if let Some(time) = plan.today(day, tz).into_iter().find(|t| *t > now && last.is_none_or(|l| l < *t)) {
+        if let Some(time) = plan.on(day, tz).into_iter().find(|t| *t > now && last.is_none_or(|l| l < *t)) {
             next = Some(next.map_or(time, |n| n.min(time)));
             break;
         }
@@ -522,6 +531,7 @@ pub(crate) fn start(orchestration: Orchestration) {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut started = false;
+        let mut pruned: Option<DateTime<Utc>> = None;
         loop {
             tick.tick().await;
             let Some(rpc) = orchestration.rpc() else {
@@ -540,6 +550,11 @@ pub(crate) fn start(orchestration: Orchestration) {
             reconcile(&orchestration, &rpc, now);
             tracing::debug!(target: "perf", what = "wake_tick", us = perf_t.elapsed().as_micros() as u64);
             super::actions::apply_resolutions(&orchestration, &rpc, now).await;
+            // (What bots no longer need, let go of hourly.)
+            if pruned.is_none_or(|at| now - at >= chrono::Duration::hours(1)) {
+                pruned = Some(now);
+                orchestration.workspace().write_orchestration(|doc| doc.prune_bots(now));
+            }
         }
     });
     // GitHub's polls, on a loop of their own.
@@ -1038,6 +1053,19 @@ mod tests {
         assert_eq!(next_due(p, Some(fri), fri, &paris), Some(at("2026-12-14T08:00:00Z")));
         let every = plan(Some(60), &[], false);
         assert_eq!(next_due(every, Some(thu), thu, &paris), Some(thu + chrono::Duration::hours(1)));
+    }
+
+    #[test]
+    fn a_time_the_clocks_skip_fires_at_the_next_valid_time_and_the_next_is_right_across_a_short_day() {
+        let paris = zone("Europe/Paris");
+        // 2027-03-28: Paris skips 02:00 to 03:00.
+        let times = vec!["02:30".to_owned()];
+        let p = plan(None, &times, false);
+        let gap_day = at("2027-03-28T01:05:00Z"); // 03:05 local.
+        assert_eq!(due(p, None, gap_day, &paris), Due::Now, "fired at 03:00, not skipped");
+        // Next after the 23-hour day: the next day's 02:30 (local), once.
+        let fired = at("2027-03-28T01:00:00Z");
+        assert_eq!(next_due(p, Some(fired), fired, &paris), Some(at("2027-03-29T00:30:00Z")));
     }
 
     #[test]

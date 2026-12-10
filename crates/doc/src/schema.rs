@@ -6,6 +6,8 @@ use crate::commands::{SessionCommandEntry, SessionCommandStatus};
 use crate::constants::{SESSION_SCHEMA_VERSION, TAIL_MESSAGE_COUNT};
 use crate::parts::{MessagePart, MessageStatus, SubagentStatus};
 
+/// The ended held actions a chat always keeps, however old.
+pub const HELD_KEPT: usize = 50;
 /// The most outside event ids a bot's chat keeps per trigger.
 pub const SEEN_EVENTS_KEPT: usize = 1000;
 /// The most message ids a bot's chat keeps of what its triggers recorded.
@@ -779,6 +781,29 @@ impl SessionDoc {
             Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => serde_json::from_str(&s).ok(),
             _ => None,
         }
+    }
+
+    /// Forget the held actions that ended (done, failed, expired, refused)
+    /// more than `days` before `now`, past the newest [`HELD_KEPT`] ended.
+    pub fn prune_held(&self, now: chrono::DateTime<chrono::Utc>, days: i64) -> Result<(), DocError> {
+        use zeron_proto::orchestration::ActionState;
+        let mut ended: Vec<_> = self
+            .held_actions()
+            .into_iter()
+            .filter(|a| !matches!(a.state, ActionState::Held | ActionState::Running))
+            .collect();
+        ended.sort_by(|a, b| b.held_at.cmp(&a.held_at));
+        let before = now - chrono::Duration::days(days);
+        let gone: Vec<String> = ended.into_iter().skip(HELD_KEPT).filter(|a| a.held_at < before).map(|a| a.id).collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let map = self.doc.get_map("held");
+        for id in gone {
+            map.delete(&id)?;
+        }
+        self.commit();
+        Ok(())
     }
 
     pub fn put_held_action(&self, action: &zeron_proto::orchestration::HeldAction) -> Result<(), DocError> {

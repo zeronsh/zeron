@@ -91,8 +91,12 @@ pub const ORCHESTRATION_KINDS: [&str; 14] = [
 ];
 
 /// The ended runs of each flow the state carries, newest first (every live
-/// one too). Older ones stay in the registry.
+/// one too). Older ones stay in the registry until pruned.
 pub const ENDED_RUNS_IN_STATE: usize = 10;
+/// What [`RegistryDoc::prune_bots`] leaves: a flow's ended runs past its
+/// [`ENDED_RUNS_IN_STATE`] newest go once ended this long ago, as do the
+/// held actions of asks closed this long ago.
+pub const PRUNE_AFTER_DAYS: i64 = 30;
 
 /// `WatchOrchestration` sends at most this many dumps, newest first.
 pub const MAX_DUMPS_IN_STATE: usize = 50;
@@ -942,6 +946,44 @@ impl RegistryDoc {
         self.read_entity(id)
     }
 
+    /// Delete what bots no longer need (bounds: [`PRUNE_AFTER_DAYS`]): each
+    /// flow's ended runs past its [`ENDED_RUNS_IN_STATE`] newest, and the
+    /// held actions of asks closed, both that long ago. Live runs, recent
+    /// ones and every ask row stay.
+    pub fn prune_bots(&mut self, now: DateTime<Utc>) {
+        let before = now - chrono::TimeDelta::days(PRUNE_AFTER_DAYS);
+        let runs: Vec<String> = self.read_entities_with(|rows: &std::collections::HashMap<String, FlowRun>| {
+            let mut ended: Vec<&FlowRun> =
+                rows.values().filter(|r| !matches!(r.state, RunState::Running | RunState::Blocked)).collect();
+            ended.sort_by(|a, b| b.started_at.cmp(&a.started_at).then_with(|| a.id.cmp(&b.id)));
+            let mut kept: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+            ended
+                .into_iter()
+                .filter(|r| {
+                    let n = kept.entry(r.flow_id.as_str()).or_default();
+                    *n += 1;
+                    *n > ENDED_RUNS_IN_STATE && r.ended_at.unwrap_or(r.started_at) < before
+                })
+                .map(|r| r.id.clone())
+                .collect()
+        });
+        let closed: Vec<String> = self.read_entities_with(|rows: &std::collections::HashMap<String, Ask>| {
+            rows.values()
+                .filter(|a| a.state != AskState::Open && a.answered_at.unwrap_or(a.created_at) < before)
+                .map(|a| a.id.clone())
+                .collect()
+        });
+        let actions: Vec<String> = self.ask_actions().into_keys().filter(|id| closed.contains(id)).collect();
+        let keys: Vec<(&str, &str)> = runs
+            .iter()
+            .map(|id| (KIND_FLOW_RUNS, id.as_str()))
+            .chain(actions.iter().map(|id| (KIND_ASK_ACTIONS, id.as_str())))
+            .collect();
+        if !keys.is_empty() {
+            self.delete_row_ops(&keys);
+        }
+    }
+
     /// The runs the state carries, oldest first: every live one, and each
     /// flow's newest [`ENDED_RUNS_IN_STATE`] ended ones.
     pub fn read_current_flow_runs(&self) -> Vec<FlowRun> {
@@ -1119,6 +1161,63 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("crew");
         old_write(&mut doc, KIND_ORCHESTRATORS, "o2", &legacy);
         assert!(doc.orchestrator("o2").unwrap().has_crew());
+    }
+
+    #[test]
+    fn old_ended_runs_and_old_closed_approvals_held_actions_are_let_go_of() {
+        use zeron_proto::orchestration::flow::{FlowRun, RunState, Workflow};
+        let mut doc = RegistryDoc::new("dev-a");
+        let now = Utc::now();
+        let run = |i: i64, state: RunState, days: i64| FlowRun {
+            id: format!("r{i}"),
+            flow_id: "f".into(),
+            bot_id: "b".into(),
+            started_by: Default::default(),
+            taint: None,
+            flow: Workflow { version: 2, name: "F".into(), next_id: 1, nodes: vec![], edges: vec![] },
+            task: "T".into(),
+            state,
+            cards: Default::default(),
+            returns: Default::default(),
+            threads: Default::default(),
+            asks: Default::default(),
+            at: None,
+            reason: None,
+            started_at: now - chrono::TimeDelta::days(days) + chrono::TimeDelta::minutes(i),
+            ended_at: None,
+        };
+        for i in 0..14 {
+            doc.upsert_flow_run(&run(i, RunState::Finished, 60));
+        }
+        doc.upsert_flow_run(&run(99, RunState::Running, 90));
+        let head = |id: &str| ActionHead {
+            id: id.into(),
+            label: "l".into(),
+            server: "s".into(),
+            tool: "t".into(),
+            args_preview: json!({}),
+            truncated: false,
+            exec_on: "dev-a".into(),
+            expires_at: now,
+            digest: "d".into(),
+            state: ActionState::Done,
+            outcome: None,
+        };
+        let ask = |id: &str, open: bool, days: i64| -> Ask {
+            let mut a: Ask = serde_json::from_value(json!({ "id": id, "fromChat": "b", "kind": "approval", "question": "?",
+                "state": if open { "open" } else { "answered" }, "createdAt": now - chrono::TimeDelta::days(days) })).unwrap();
+            a.action = Some(head(id));
+            a
+        };
+        doc.upsert_ask(&ask("old", false, 60));
+        doc.upsert_ask(&ask("open", true, 60));
+        doc.upsert_ask(&ask("recent", false, 1));
+        doc.prune_bots(now);
+        let left: Vec<String> = (0..14).map(|i| format!("r{i}")).filter(|id| doc.flow_run(id).is_some()).collect();
+        assert_eq!(left.len(), 10, "the ten newest ended: {left:?}");
+        assert!(doc.flow_run("r99").is_some(), "a live run stays");
+        assert!(doc.ask("old").unwrap().action.is_none());
+        assert!(doc.ask("open").unwrap().action.is_some() && doc.ask("recent").unwrap().action.is_some());
     }
 
     fn orchestrator(id: &str) -> Orchestrator {

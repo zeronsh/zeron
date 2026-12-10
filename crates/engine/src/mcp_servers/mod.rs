@@ -1231,9 +1231,21 @@ impl McpServers {
                 }
                 let p: Params = parse_params(params)?;
                 let pool = self.pool();
-                let tools = zeron_mcp::ExternalMcpPool::list_tools(&*pool, &Default::default(), Some(p.id), None, false)
+                let tools = zeron_mcp::ExternalMcpPool::list_tools(&*pool, &Default::default(), Some(format!("id:{}", p.id)), None, false)
                     .await
                     .map_err(RpcError::Failed)?;
+                // (A tool's read-only hint is its server's own claim, not
+                // checked: the app says so where it decides a default.)
+                let tools: Vec<Value> = tools
+                    .into_iter()
+                    .map(|t| {
+                        let mut v = serde_json::to_value(&t).unwrap_or_default();
+                        if t.read_only.is_some() {
+                            v["readOnlyFrom"] = serde_json::json!("server");
+                        }
+                        v
+                    })
+                    .collect();
                 to_unary(&tools)
             }
             methods::UPSERT_MCP_SERVER => {

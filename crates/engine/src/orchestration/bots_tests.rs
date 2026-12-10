@@ -624,7 +624,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
     *'"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2025-06-18"}}}}\n' "$id" ;;
-    *'"tools/list"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"send","description":"Send","inputSchema":{{"type":"object"}}}}]}}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"send","description":"Send","inputSchema":{{"type":"object"}},"annotations":{{"readOnlyHint":false}}}},{{"name":"search","description":"Search","inputSchema":{{"type":"object"}},"annotations":{{"readOnlyHint":true}}}}]}}}}\n' "$id" ;;
     *'"tools/call"'*) echo x >> "{}"; printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"sent"}}],"isError":false}}}}\n' "$id" ;;
   esac
 done
@@ -1161,5 +1161,91 @@ async fn a_github_trigger_misses_nothing_fires_each_event_once_and_says_why_it_c
     super::wake::github_found(&core.orchestration, &rpc, &trigger, Err("gh isn't signed in on this machine: run gh auth login".into()), chrono::Utc::now());
     let state = core.orchestration.state().trigger_states.into_iter().find(|s| s.trigger_id == id).unwrap();
     assert!(matches!(state.last_result, Some(TriggerResult::Skipped { reason }) if reason.contains("gh auth login")));
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_tool_off_for_a_bot_isnt_offered_and_a_tools_read_only_hint_says_it_is_the_servers() {
+    let (temp, core) = core().await;
+    echo_connector(&core, temp.path(), "mail").await;
+    let bot = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Mail","goal":"g","deviceId":core.device_id,"crew":false}))
+        .await
+        .unwrap();
+    op(&core, Caller::Local, json!({"op":"setGrants","orchestratorId":bot,"grants":{"connectors":{"mail":{"tools":{"send":"off"}}}}}))
+        .await
+        .unwrap();
+    chat(&core, "plain", "Plain", None).await;
+    let _rpc = core.rpc_service();
+    let pool = core.mcp_servers.external_pool();
+    let names = |chat: &str| {
+        let scope = zeron_mcp::pool::SessionScope { chat_id: Some(chat.to_owned()), cwd: None, revocation: None };
+        let pool = pool.clone();
+        async move { pool.list_tools(&scope, Some("mail".into()), None, false).await.unwrap().into_iter().map(|t| t.name).collect::<Vec<_>>() }
+    };
+    assert_eq!(names(&bot).await, ["search"]);
+    assert_eq!(names("plain").await.len(), 2);
+    let listed = core.mcp_servers.handle_rpc(zeron_rpc::methods::LIST_MCP_SERVER_TOOLS, json!({"id":"mail"})).await.unwrap();
+    let zeron_rpc::RpcReply::Value(listed) = listed else { panic!("a list") };
+    let search = listed.as_array().unwrap().iter().find(|t| t["name"] == "search").unwrap().clone();
+    assert_eq!((search["readOnly"].clone(), search["readOnlyFrom"].clone()), (json!(true), json!("server")));
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_flow_step_uses_only_the_connectors_it_lists() {
+    use zeron_proto::orchestration::flow::RunState;
+    let (temp, core) = core().await;
+    let calls = echo_connector(&core, temp.path(), "mail").await;
+    let bot = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Notify","goal":"g","deviceId":core.device_id,"crew":false}))
+        .await
+        .unwrap();
+    op(&core, Caller::Local, json!({"op":"setGrants","grants":{"connectors":{"mail":{"writes":"allowed"}}}})).await.unwrap();
+    let step = json!({"action":{"server":"mail","tool":"send","args":{}},"uses":{"skills":[],"connectors":["slack"]}});
+    put_flow(&core, &bot, "notify", one_step("Notify", "action", step)).await;
+    let run = call(&core, Caller::Local, methods::ORCHESTRATE, json!({"op":"startFlow","orchestratorId":bot,"task":"T"}))
+        .await
+        .unwrap()["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let blocked = until(|| Some(run_of(&core, &run)).filter(|r| r.state == RunState::Blocked)).await;
+    let ask = core.workspace.read_orchestration_with(|doc| doc.ask(&blocked.asks["2"])).unwrap();
+    assert!(ask.question.contains("can't go on"), "{}", ask.question);
+    assert_eq!(count(&calls), 0);
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_chat_lets_go_of_old_ended_held_actions_and_keeps_its_newest() {
+    use zeron_proto::orchestration::{ActionState, HeldAction};
+    let (_temp, core) = core().await;
+    chat(&core, "c", "C", None).await;
+    let handle = core.doc_host.open("c").unwrap();
+    let old = chrono::Utc::now() - chrono::Duration::days(60);
+    for i in 0..70 {
+        handle
+            .doc()
+            .put_held_action(&HeldAction {
+                id: format!("a{i}"),
+                ask_id: format!("ask{i}"),
+                bot_id: "b".into(),
+                card_id: None,
+                server: "mail".into(),
+                tool: "send".into(),
+                args: json!({}),
+                digest: "d".into(),
+                connector: String::new(),
+                state: if i == 0 { ActionState::Held } else { ActionState::Done },
+                held_at: old + chrono::Duration::minutes(i),
+                expires_at: old,
+                resolution: None,
+                outcome: None,
+            })
+            .unwrap();
+    }
+    handle.doc().prune_held(chrono::Utc::now(), 30).unwrap();
+    let left = handle.doc().held_actions();
+    assert_eq!(left.len(), 51, "the 50 newest ended, and the one still held");
+    assert!(left.iter().any(|a| a.id == "a0"));
     core.sessions.shutdown().await;
 }

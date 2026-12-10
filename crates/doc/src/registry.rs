@@ -22,7 +22,7 @@ mod orchestration;
 pub use orchestration::{
     KIND_ASKS, KIND_BOARD_CARDS, KIND_CREW, KIND_DUMPS, KIND_ORCHESTRATORS, KIND_PROGRESS, KIND_WORK_ITEMS,
     MAX_DUMPS_IN_STATE,
-    MAX_TEXT_FIELD_BYTES, ORCHESTRATION_KINDS,
+    MAX_TEXT_FIELD_BYTES, ORCHESTRATION_KINDS, PRUNE_AFTER_DAYS,
 };
 mod plugin_switches;
 pub use plugin_switches::KIND_PLUGIN_SWITCHES;
@@ -1207,7 +1207,7 @@ impl RegistryDoc {
         }
     }
 
-    fn delete_row_ops(&mut self, keys: &[(&str, &str)]) {
+    pub(crate) fn delete_row_ops(&mut self, keys: &[(&str, &str)]) {
         let hlc = self.next_hlc();
         let ops = keys
             .iter()
