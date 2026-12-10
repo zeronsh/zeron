@@ -46,6 +46,7 @@ local flows = require("@app/screens/orchestrator/flows")
 local store = require("@app/screens/chat/store")
 local toast = require("@ds/toast")
 local words = require("@app/screens/orchestrator/bot_words")
+local Steps = require("@app/screens/orchestrator/steps")
 local CanUse = require("@app/screens/orchestrator/can_use")
 
 local M = {}
@@ -58,6 +59,10 @@ M.mode = ui.state("orch_page_mode", "chat")
 -- What the page shows: its work (the conversation and live state) or its
 -- flow, to edit (ds/orch_flow_editor).
 M.view = ui.state("orch_page_view", "work")
+
+-- The flow the Flow view shows (a bot has any number: screens/orchestrator/
+-- flows), chosen from its Workflows tab or the head's picker; nil: its first.
+M.flow_open = ui.state("orch_page_flow", nil :: string?)
 
 -- The models the composer's device offers, as `harness/model`, grouped by
 -- agent: a flow block's choices.
@@ -275,6 +280,89 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 		end
 	end)
 
+	-- The flow its Flow view shows: the one chosen, else its first (nil:
+	-- none yet).
+	local function flow_entry(): any
+		local list = flows.list(props.of())
+		local want = M.flow_open:get()
+		for _, e in list do
+			if e.id == want then
+				return e
+			end
+		end
+		return list[1]
+	end
+	-- That flow's latest run (a row's from `flow_runs`, else the
+	-- orchestrator's own).
+	local function latest_run(): any
+		local e = flow_entry()
+		if e and not e.legacy then
+			return orchestration.runs_of(e.id)[1]
+		end
+		local o = orchestrator()
+		return o and o.flow_run
+	end
+	-- In the Flow view: its flows to pick from (more than one), and a bot's
+	-- way back to its conversation.
+	local function flow_head(): Node
+		local function flow_options(): { any }
+			local out = {}
+			for _, e in flows.list(props.of()) do
+				table.insert(out, { value = e.id, label = if e.name ~= "" then e.name else locale.s("bots.flows.untitled") })
+			end
+			return out
+		end
+		local picked = ui.use_state("")
+		ui.effect(function()
+			local e = flow_entry()
+			local id = if e then e.id else ""
+			if picked:peek() ~= id then
+				picked:set(id)
+			end
+		end)
+		return ui.row {
+			id = "bot-flow-head",
+			shrink = 0,
+			gap = "$space.2",
+			items = "center",
+			hidden = function(): boolean
+				return M.view:get() ~= "flow"
+			end,
+			ui.div {
+				shrink = 0,
+				hidden = function(): boolean
+					return #flows.list(props.of()) < 2
+				end,
+				ds.Select {
+					value = picked,
+					name = ui.t("bots.flows.pick") :: any,
+					options = flow_options,
+					size = "sm",
+					width = "md",
+					on_change = function(v: any)
+						M.flow_open:set(v)
+					end,
+				},
+			},
+			ui.div {
+				shrink = 0,
+				hidden = function(): boolean
+					return not is_bot()
+				end,
+				ds.Button {
+					ds.Icon { name = "alt-arrow-left", size = "sm" },
+					ui.t("bots.flows.back") :: any,
+					id = "bot-flow-back",
+					tone = "secondary",
+					size = "xs",
+					on_click = function()
+						M.view:set("work")
+					end,
+				},
+			},
+		}
+	end
+
 	-- A chip of the head: its glyph and words, a click opening its tab.
 	local function chip(id: string, icon: string, text: () -> string, label: () -> string, run: () -> ()): Node
 		return ds.Tag {
@@ -446,6 +534,9 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 					tone = "secondary",
 				},
 			},
+			-- In its Flow view: which of its flows, and (a bot, with no Work |
+			-- Flow) the way back to its conversation.
+			flow_head(),
 			-- Its work or its flow.
 			ui.div {
 				shrink = 0,
@@ -720,6 +811,12 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 					device_name = device_name,
 					open_link = open_link,
 					place = M.place,
+					open_flow = function(flow_id: string)
+						ui.batch(function()
+							M.flow_open:set(flow_id)
+							M.view:set("flow")
+						end)
+					end,
 				},
 			},
 		}
@@ -728,8 +825,7 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 	-- Its flow's run as the editor shows it: its state, the step it's at
 	-- and its name, and the steps whose cards are done.
 	local function flow_run(): any
-		local o = orchestrator()
-		local r = o and o.flow_run
+		local r = latest_run()
 		if type(r) ~= "table" then
 			return nil
 		end
@@ -756,7 +852,17 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 	local function flow_view(): Node
 		local function set(f: any)
 			local id = props.of()
-			if id then
+			if not id then
+				return
+			end
+			local e = flow_entry()
+			if e and not e.legacy then
+				flows.set_row(e.id, f)
+			elseif not e and flows.rows() then
+				-- (Its first: a row of its own.)
+				local made = flows.create(id, f)
+				M.flow_open:set(made.id)
+			else
 				flows.set(id, f)
 			end
 		end
@@ -770,9 +876,29 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 			min_h = 0,
 			FlowEditor.FlowEditor {
 				flow = function(): any
+					local e = flow_entry()
+					if e and not e.legacy then
+						return flows.row_of(e.id)
+					end
 					return flows.of(props.of())
 				end,
 				on_change = set,
+				-- A bot's own steps, and its crew's when it has one.
+				kinds = function(): { string }
+					return if is_bot() then Flow.BOT_STEPS else Flow.STEPS
+				end,
+				inspect = function(nid: string, n: any, change: ((any) -> ()) -> ()): Node?
+					local e = flow_entry()
+					return Steps.inspect(props.of(), if e and not e.legacy then e.id else nil, nid, n, change)
+				end,
+				flags = function(): { [string]: string }
+					local e = flow_entry()
+					local f = if e and not e.legacy then flows.row_of(e.id) else flows.of(props.of())
+					return Steps.flags(props.of(), f)
+				end,
+				step_line = function(n: any): string?
+					return Steps.line(props.of(), n)
+				end,
 				hue = hue_now,
 				scope = props.of,
 				models = model_options,
@@ -786,6 +912,14 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 						return
 					end
 					-- (Its last edit there first: the run follows the flow as shown.)
+					local e = flow_entry()
+					if e and not e.legacy then
+						flows.flush_row(e.id)
+						orchestration.start_flow(id, e.id, task):after(function() end, function()
+							said("orch.flow.run.failed", "danger")
+						end)
+						return
+					end
 					flows.flush(id)
 					orchestration.op({ op = "startFlow", orchestratorId = id, task = task }):after(function() end, function()
 						said("orch.flow.run.failed", "danger")
@@ -793,11 +927,20 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 				end,
 				on_stop = function()
 					local id = props.of()
-					if id then
-						orchestration.op({ op = "stopFlow", orchestratorId = id }):after(function() end, function()
+					if not id then
+						return
+					end
+					local e = flow_entry()
+					if e and not e.legacy then
+						local r = latest_run()
+						orchestration.stop_flow(id, r and r.id):after(function() end, function()
 							said("orch.flow.run.stop_failed", "danger")
 						end)
+						return
 					end
+					orchestration.op({ op = "stopFlow", orchestratorId = id }):after(function() end, function()
+						said("orch.flow.run.stop_failed", "danger")
+					end)
 				end,
 				on_import = function()
 					flows.import_file(function(f: any, err: string?)

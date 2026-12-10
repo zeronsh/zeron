@@ -27,11 +27,13 @@ local state = require("@app/screens/orchestrator/panel_state")
 local RunsWhen = require("@app/screens/orchestrator/runs_when")
 local CanUse = require("@app/screens/orchestrator/can_use")
 local Memory = require("@app/screens/orchestrator/memory")
+local Workflows = require("@app/screens/orchestrator/workflows")
+local flows = require("@app/screens/orchestrator/flows")
 local rows = require("@account/rows")
 
 local M = {}
 
-M.TABS = { "tasks", "crew", "runs", "can_use", "memory" }
+M.TABS = { "tasks", "crew", "workflows", "runs", "can_use", "memory" }
 
 -- The room each tab takes with its words: past what the panel has, the tabs
 -- not chosen show their glyph alone.
@@ -45,6 +47,11 @@ local function has_tasks(id: string): boolean
 	return crewed(id) or Tasks.count(orchestration.now:get(), id) > 0
 end
 
+-- Whether bot `id` has a workflow (tracked).
+local function has_flows(id: string): boolean
+	return #flows.list(id) > 0
+end
+
 -- The tabs bot `id` shows now, in order.
 function M.tabs_of(id: string): { string }
 	local out: { string } = {}
@@ -53,6 +60,9 @@ function M.tabs_of(id: string): { string }
 	end
 	if crewed(id) then
 		table.insert(out, "crew")
+	end
+	if has_flows(id) then
+		table.insert(out, "workflows")
 	end
 	table.insert(out, "runs")
 	table.insert(out, "can_use")
@@ -73,6 +83,8 @@ export type Props = {
 	device_name: (id: string) -> string?,
 	open_link: (link: any) -> (),
 	place: State<number>,
+	-- A workflow opened from its tab: the page's Flow view on it.
+	open_flow: ((flow_id: string) -> ())?,
 }
 
 -- (A component: each orchestrator's tab, folds and scroll its own.)
@@ -199,6 +211,9 @@ local Body = ui.component(function(p: { props: Props, orch: string }): Node
 				end, function(): boolean
 					return crewed(id)
 				end),
+				option("workflows", "bots.panel.workflows", "widget", nil, function(): boolean
+					return has_flows(id)
+				end),
 				option("runs", "bots.panel.runs", "clock-circle"),
 				option("can_use", "bots.panel.can_use", "plug-circle"),
 				option("memory", "bots.panel.memory", "lightbulb-minimalistic"),
@@ -302,6 +317,15 @@ local Body = ui.component(function(p: { props: Props, orch: string }): Node
 				end,
 				crew,
 			},
+			bot_tab("workflows", Workflows.Workflows {
+				of = props.of,
+				on_open = function(flow_id: string)
+					local open = props.open_flow
+					if open then
+						open(flow_id)
+					end
+				end,
+			}),
 			bot_tab("runs", RunsWhen.RunsWhen { of = props.of }),
 			bot_tab("can_use", CanUse.CanUse { of = props.of }),
 			bot_tab("memory", Memory.Memory { of = props.of }),

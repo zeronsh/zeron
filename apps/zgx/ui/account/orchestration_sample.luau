@@ -543,8 +543,6 @@ local sample = {
 		dumps = dumps,
 		triggers = triggers,
 		trigger_states = trigger_states,
-		flows = {},
-		flow_runs = {},
 		defaults = defaults,
 	},
 	loads = loads,

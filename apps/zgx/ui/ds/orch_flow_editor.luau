@@ -27,6 +27,17 @@
 --                         id] = true } })
 --     on_run?,            (task: string) -> () (Run…: a run started on it)
 --     on_stop?,           () -> () (the run under way stopped)
+--     kinds?,             () -> { kind } (the blocks offered to add; the
+--                         crew's roles when not given)
+--     inspect?,           (id, node, set) -> Node? (more of a block's
+--                         inspector, under its own fields: `set(fn)`
+--                         changes it as `fn(node)` does)
+--     flags?,             () -> { [node id] = words } (steps that can't run
+--                         as they are: their card edged, the words in their
+--                         inspector, counted in the toolbar, and Run asks
+--                         first)
+--     step_line?,         (node) -> string? (a card's second line, in place
+--                         of its model)
 --   }
 --
 -- With `on_run`, a flow that can run has Run… in its toolbar (a task
@@ -48,6 +59,8 @@ local KIND_KEYS = {
 	researcher = "orch.flow.kind.researcher",
 	validator = "orch.flow.kind.validator",
 	worker = "orch.flow.kind.worker",
+	bot = "bots.flow.kind.bot",
+	action = "bots.flow.kind.action",
 }
 local function kind_name(kind: string): string
 	local key = KIND_KEYS[kind]
@@ -66,6 +79,7 @@ local badge = require("@self/badge")
 local Toolbar = require("@self/toolbar")
 local Sheet = require("@self/dialog").Sheet
 local Dialog = require("@self/dialog").Dialog
+local Callout = require("@self/banner").Callout
 local look = require("@self/look")
 
 local M = {}
@@ -166,6 +180,10 @@ export type Props = {
 	run: (() -> any)?,
 	on_run: ((task: string) -> ())?,
 	on_stop: (() -> ())?,
+	kinds: (() -> { string })?,
+	inspect: ((id: string, node: any, set: ((any) -> ()) -> ()) -> Node?)?,
+	flags: (() -> { [string]: string })?,
+	step_line: ((node: any) -> string?)?,
 }
 
 -- A run's states that are under way.
@@ -238,6 +256,19 @@ M.Editor = ui.component(function(props: Props): Node
 		local f = current()
 		return if f then flow.check(f) else {}
 	end)
+	-- Steps that can't run as they are (a connector or skill missing where
+	-- the step runs), by id, with why.
+	local function flags_now(): { [string]: string }
+		local fl = props.flags
+		return if fl then fl() else {}
+	end
+	local function flag_count(): number
+		local n = 0
+		for _ in flags_now() do
+			n += 1
+		end
+		return n
+	end
 	local faulty = ui.computed(function(): { [string]: boolean }
 		local out = {}
 		for _, i in issues:get() do
@@ -427,6 +458,7 @@ M.Editor = ui.component(function(props: Props): Node
 		local sel = selected:get()
 		local ink = hue_ink()
 		local bad = faulty:get()
+		local flagged_now = flags_now()
 		local r = run_now:get()
 		-- (Its words in the interface's font, and measured in it: a canvas
 		-- takes a family, not a token.)
@@ -482,7 +514,8 @@ M.Editor = ui.component(function(props: Props): Node
 			local h = height(n)
 			local card = ui.path():rect(n.x, n.y, W, h, 10)
 			c:fill(card, "$surface.raised")
-			c:stroke(card, if sel.node == n.id then ink else "$border", if sel.node == n.id then 2 else 1)
+			local flagged = flagged_now[n.id] ~= nil
+			c:stroke(card, if sel.node == n.id then ink elseif flagged then "$zeron.status.input" else "$border", if sel.node == n.id or flagged then 2 else 1)
 			local tx = n.x + 38
 			local name = n.name
 			local room = W - 50
@@ -494,7 +527,9 @@ M.Editor = ui.component(function(props: Props): Node
 			end
 			if h == H then
 				c:text(name, tx, n.y + 20, { size = 13, font = font, color = "$text.primary", baseline = "middle" })
-				c:text(model_line(n), tx, n.y + 38, { size = 11, font = font, color = "$text.secondary", baseline = "middle" })
+				local step_line = props.step_line
+				local line = (if step_line then step_line(n) else nil) or model_line(n)
+				c:text(line, tx, n.y + 38, { size = 11, font = font, color = "$text.secondary", baseline = "middle" })
 				local brief = first_line(n.instructions)
 				local brief_room = W - 24
 				if c:measure_text(brief, { size = 11, font = font }) > brief_room then
@@ -634,7 +669,8 @@ M.Editor = ui.component(function(props: Props): Node
 			},
 		}
 		if n.kind ~= "chief" and n.kind ~= "finish" then
-			if n.kind ~= "gate" then
+			-- (A bot step is its bot's own turn, an action no model's.)
+			if n.kind ~= "gate" and n.kind ~= "bot" and n.kind ~= "action" then
 				table.insert(rows, Select {
 					value = model,
 					label = ui.t("orch.flow.agent_model") :: any,
@@ -665,18 +701,40 @@ M.Editor = ui.component(function(props: Props): Node
 					end,
 				})
 			end
-			table.insert(rows, TextArea {
-				value = instructions,
-				label = ui.t(if n.kind == "gate" then "orch.flow.gate_ask" else "orch.flow.instructions") :: any,
-				rows = 5,
-				max_rows = 12,
+			if n.kind ~= "action" then
+				table.insert(rows, TextArea {
+					value = instructions,
+					label = ui.t(if n.kind == "gate" then "orch.flow.gate_ask" else "orch.flow.instructions") :: any,
+					rows = 5,
+					max_rows = 12,
+					w_full = true,
+				})
+			end
+		end
+		-- Why it can't run as it is, and what else its page shows of it.
+		local flag = flags_now()[id]
+		if flag then
+			table.insert(rows, ui.row {
+				id = "orch-flow-flag",
 				w_full = true,
+				gap = "$space.2",
+				items = "start",
+				color = "$zeron.status.input",
+				Icon { name = "danger-triangle", size = "sm" },
+				Text { flag, literal = true, style = "caption", tone = "inherit", wrap = true, grow = 1, min_w = 0 },
 			})
+		end
+		local inspect = props.inspect
+		if inspect then
+			local extra = inspect(id, n, set)
+			if extra then
+				table.insert(rows, extra)
+			end
 		end
 		-- Its actions, along its foot: put its instructions back, or take it
 		-- out (the entry stays).
 		local actions: { any } = {}
-		if n.kind ~= "chief" and n.kind ~= "finish" then
+		if n.kind ~= "chief" and n.kind ~= "finish" and n.kind ~= "action" then
 			table.insert(actions, Button {
 				ui.t("orch.flow.restore_default") :: any,
 				id = "orch-flow-restore",
@@ -973,9 +1031,13 @@ M.Editor = ui.component(function(props: Props): Node
 		local _ = v
 	end
 
-	local add_options: { any } = { { value = "", label = locale.s("orch.flow.add_block") } }
-	for _, kind in flow.ROLES do
-		table.insert(add_options, { value = kind, label = kind_name(kind) })
+	local function add_options(): { any }
+		local out: { any } = { { value = "", label = locale.s("orch.flow.add_block") } }
+		local kinds = props.kinds
+		for _, kind in (if kinds then kinds() else flow.ROLES) do
+			table.insert(out, { value = kind, label = kind_name(kind) })
+		end
+		return out
 	end
 
 	-- Run…, while it can run; under way, where the run is and Stop.
@@ -1061,6 +1123,30 @@ M.Editor = ui.component(function(props: Props): Node
 			ui.column {
 				id = "orch-flow-run-dialog",
 				w_full = true,
+				gap = "$space.3",
+				-- (Asked first: what won't run where it's set.)
+				ui.show(function(): boolean
+					return flag_count() > 0
+				end, ui.div {
+					id = "orch-flow-run-flags",
+					w_full = true,
+					Callout {
+						tone = "warning",
+						title = function(): string
+							return locale.s("bots.flow.run_flagged", { n = flag_count() })
+						end,
+						body = function(): string
+							local f = current()
+							local out: { string } = {}
+							for nid, why in flags_now() do
+								local n = if f then flow.node(f, nid) else nil
+								table.insert(out, `{if n then n.name else nid}: {why}`)
+							end
+							table.sort(out)
+							return table.concat(out, "\n")
+						end,
+					},
+				}),
 				TextArea {
 					value = task,
 					name = ui.t("orch.flow.run.task") :: any,
@@ -1117,6 +1203,21 @@ M.Editor = ui.component(function(props: Props): Node
 				badge.Badge {
 					function(): string
 						return locale.s("orch.flow.issues", { n = #issues:get() })
+					end,
+					tone = "warning",
+					size = "sm",
+					icon = "danger-triangle",
+				},
+			}),
+			-- Steps that can't run where they're set.
+			ui.show(function(): boolean
+				return flag_count() > 0
+			end, ui.div {
+				id = "orch-flow-flags",
+				pl = "$space.2",
+				badge.Badge {
+					function(): string
+						return locale.s("bots.flow.flagged", { n = flag_count() })
 					end,
 					tone = "warning",
 					size = "sm",

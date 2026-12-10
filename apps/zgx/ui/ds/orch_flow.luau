@@ -20,8 +20,18 @@
 --   flow.remove(f, id)             a block and its connections removed
 --   flow.node(f, id)               a block by id
 --   flow.copy(v)                   a deep copy
---   flow.KINDS, flow.ROLES         the block kinds, the ones added by hand
+--   flow.KINDS, flow.ROLES         the block kinds, the crew's added by hand
+--   flow.STEPS, flow.BOT_STEPS     what an orchestrator's flow offers (a Bot
+--                                  step and an Action too), and a bot's
+--                                  without a crew (no crew roles)
 --   flow.instructions(kind)        a role's starting instructions
+--
+-- Beside the crew's roles, two steps any bot's flow has: a Bot step (the bot
+-- does it in its own chat; `uses = { skills, connectors }` narrows what it
+-- may use for it) and an Action (one connector tool, run without a model:
+-- `action = { server, tool, args }`, a string argument taking an earlier
+-- step's output as `{{steps.<id>.output}}`). Any step may run on another
+-- machine (`device_id`; nil: the bot's own).
 
 local M = {}
 
@@ -34,6 +44,9 @@ export type Node = {
 	instructions: string,
 	harness: string,
 	model: string,
+	uses: { skills: { string }, connectors: { string } }?,
+	action: { server: string, tool: string, args: any }?,
+	device_id: string?,
 }
 
 export type Edge = {
@@ -100,10 +113,18 @@ M.KINDS = ({
 		instructions = "Ask the person to approve before going on: what was done, what's next, and what to look at.",
 	},
 	finish = { name = "Finish", icon = "flag", instructions = "" },
+	bot = {
+		name = "Bot step",
+		icon = "bot",
+		instructions = "Do this step yourself, in your own chat. Say what you did and what came of it.",
+	},
+	action = { name = "Action", icon = "plug-circle", instructions = "" },
 } :: any) :: { [string]: Kind }
 
 -- The kinds added by hand, in the order offered.
 M.ROLES = { "planner", "worker", "validator", "auditor", "qa", "researcher", "gate", "finish" }
+M.STEPS = { "bot", "action", "planner", "worker", "validator", "auditor", "qa", "researcher", "gate", "finish" }
+M.BOT_STEPS = { "bot", "action", "gate", "finish" }
 
 local CONDITIONS = { always = true, pass = true, fail = true }
 
@@ -129,7 +150,41 @@ end
 
 local function make(id: string, kind: string, x: number, y: number): Node
 	local k = M.KINDS[kind]
-	return { id = id, kind = kind, name = k.name, x = x, y = y, instructions = k.instructions, harness = "", model = "" }
+	local n: Node = { id = id, kind = kind, name = k.name, x = x, y = y, instructions = k.instructions, harness = "", model = "" }
+	if kind == "action" then
+		n.action = { server = "", tool = "", args = {} }
+	end
+	return n
+end
+
+-- A step's own parts as read (from a file or the engine): what it may use,
+-- its call, its machine. Nil where it has none.
+local function parts_of(n: any): (any, any, string?)
+	local uses: any = nil
+	if type(n.uses) == "table" then
+		local skills, connectors = {}, {}
+		for _, v in n.uses.skills or {} do
+			if type(v) == "string" then
+				table.insert(skills, v)
+			end
+		end
+		for _, v in n.uses.connectors or {} do
+			if type(v) == "string" then
+				table.insert(connectors, v)
+			end
+		end
+		uses = { skills = skills, connectors = connectors }
+	end
+	local action: any = nil
+	if type(n.action) == "table" then
+		action = {
+			server = if type(n.action.server) == "string" then n.action.server else "",
+			tool = if type(n.action.tool) == "string" then n.action.tool else "",
+			args = if type(n.action.args) == "table" then M.copy(n.action.args) else {},
+		}
+	end
+	local device = n.device_id or n.deviceId
+	return uses, action, if type(device) == "string" and device ~= "" then device else nil
 end
 
 function M.blank(): Flow
@@ -367,6 +422,7 @@ function M.import(value: any): (Flow?, string?)
 		end
 		kinds[n.id] = n.kind
 		top = math.max(top, num)
+		local uses, action, device = parts_of(n)
 		table.insert(out.nodes, {
 			id = n.id,
 			kind = n.kind,
@@ -376,6 +432,9 @@ function M.import(value: any): (Flow?, string?)
 			instructions = n.instructions or "",
 			harness = n.harness or "",
 			model = n.model or "",
+			uses = uses,
+			action = action,
+			device_id = device,
 		})
 	end
 	if not entry then
@@ -406,11 +465,13 @@ function M.import(value: any): (Flow?, string?)
 	return out, nil
 end
 
--- Its JSON value, as the version 2 team shape (fields in a fixed set).
+-- Its JSON value, as the version 2 team shape (fields in a fixed set), and
+-- a bot's step's own parts as the engine reads them (`uses`, `action`,
+-- `deviceId`), where it has them.
 function M.export(f: Flow): any
 	local nodes = {}
 	for _, n in f.nodes do
-		table.insert(nodes, {
+		local out: { [string]: any } = {
 			id = n.id,
 			kind = n.kind,
 			name = n.name,
@@ -419,7 +480,16 @@ function M.export(f: Flow): any
 			instructions = n.instructions,
 			harness = n.harness,
 			model = n.model,
-		})
+		}
+		if n.uses then
+			out.uses = M.copy(n.uses)
+		end
+		if n.action then
+			local args = n.action.args
+			out.action = { server = n.action.server, tool = n.action.tool, args = if type(args) == "table" and next(args) ~= nil then M.copy(args) else nil }
+		end
+		out.deviceId = n.device_id
+		table.insert(nodes, out)
 	end
 	local edges = {}
 	for _, e in f.edges do
@@ -579,8 +649,11 @@ function M.check(f: Flow): { Issue }
 		if not reached[n.id] then
 			say(n.id, "orch.flow.issue.unreached")
 		end
-		if n.kind ~= "chief" and n.kind ~= "finish" and not has_text(n.instructions) then
+		if n.kind ~= "chief" and n.kind ~= "finish" and n.kind ~= "action" and not has_text(n.instructions) then
 			say(n.id, "orch.flow.issue.instructions")
+		end
+		if n.kind == "action" and (not n.action or not has_text(n.action.server) or not has_text(n.action.tool)) then
+			say(n.id, "bots.flow.issue.action")
 		end
 		if n.model ~= "" and n.harness == "" then
 			say(n.id, "orch.flow.issue.agent")

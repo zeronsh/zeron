@@ -5383,7 +5383,8 @@
       "runs": "Runs when",
       "can_use": "Can use",
       "memory": "Memory",
-      "label": "Side panel"
+      "label": "Side panel",
+      "workflows": "Workflows"
     },
     "page": {
       "panel": "Side panel",
@@ -5514,6 +5515,66 @@
       "add": "Add",
       "on": "On",
       "kind_label": "Starts"
+    },
+    "flow": {
+      "kind": {
+        "bot": "Bot step",
+        "action": "Action"
+      },
+      "issue": {
+        "action": "Choose a connector and its tool"
+      },
+      "flagged": "{n, plural, one {# step can't run where it's set} other {# steps can't run where they're set}}",
+      "run_flagged": "{n, plural, one {# step won't run where it's set} other {# steps won't run where they're set}}"
+    },
+    "flows": {
+      "by_hand": "By hand",
+      "run": {
+        "running": "Running, started {ago}",
+        "waiting": "Waiting on you since {ago}",
+        "finished": "Last run {ago}",
+        "stopped": "Stopped {ago}",
+        "never": "Never run"
+      },
+      "new_name": "New workflow",
+      "menu": "{name}: more",
+      "open": "Open",
+      "delete": "Delete",
+      "delete_confirm": "Delete this workflow?",
+      "delete_failed": "Couldn't delete the workflow",
+      "create_failed": "Couldn't create the workflow",
+      "empty_title": "No workflows yet",
+      "empty_body": "A workflow is a recipe of steps: its own, actions on your connectors, and your approval where you want it.",
+      "new": "New workflow",
+      "pick": "Workflow",
+      "untitled": "Untitled workflow",
+      "back": "Conversation"
+    },
+    "step": {
+      "not_on": "{what} isn't on {machine}",
+      "on": "on {machine}",
+      "own_chat": "In its own chat",
+      "choose_tool": "Choose a tool",
+      "own_machine": "Its own machine ({machine})",
+      "runs_on": "Runs on",
+      "starts_when": "Starts when",
+      "may_use": "May use for this step",
+      "skills": "Skills",
+      "skills_hint": "By name, separated by commas; empty: every skill it may use",
+      "connector": "Connector",
+      "connector_pick": "Choose a connector",
+      "tools_loading": "Loading its tools",
+      "tools_unavailable": "Its tools aren't available yet",
+      "tools_failed": "Couldn't load its tools",
+      "tool": "Tool",
+      "tool_pick": "Choose a tool",
+      "waits": "It waits for your approval before it runs",
+      "off": "This bot may not use this tool, so the step will be refused",
+      "runs": "It runs without asking",
+      "args": "Arguments",
+      "args_hint": "One a line, as name: value. {example} takes step 2's output.",
+      "args_placeholder": "channel: #support",
+      "args_error": "Write each line as name: value"
     }
   }
 }

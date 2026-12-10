@@ -164,9 +164,7 @@ M.IDLE_HOURS = { 1, 4, 6, 12, 24, 72, 168 }
 
 -- `key` (snake_case) set to `value` through `updateSettings`.
 local function set_setting(key: string, value: any)
-	local a = table.clone(asked:peek())
-	a[key] = value
-	asked:set(a)
+	asked:set_key({ key }, value)
 	M.op({ op = "updateSettings", [M.camel(key)] = value }):after(function() end, function()
 		local back = table.clone(asked:peek())
 		back[key] = nil

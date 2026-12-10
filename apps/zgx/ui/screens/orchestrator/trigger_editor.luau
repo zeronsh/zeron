@@ -16,7 +16,8 @@
 -- in place), both under its source. Save sends the whole trigger
 -- (`putTrigger`), checked first.
 --
---   editor.add(bot)             the dialog, for a new trigger
+--   editor.add(bot, flow?)      the dialog, for a new trigger (one that
+--                               starts workflow `flow`, from its entry)
 --   editor.edit(trigger)        the dialog, for that one
 --   editor.Dialog()             placed once (screens/orchestrator/dialogs)
 --   editor.times(text)          "9:00, 14:30" as { "09:00", "14:30" }, or
@@ -149,9 +150,14 @@ local function fill(t: any)
 	end)
 end
 
-function M.add(bot: string)
+-- (`flow`: a new one that starts that workflow, from its Starts when.)
+function M.add(bot: string, flow: string?)
 	fill(nil)
 	ui.batch(function()
+		if flow then
+			f.then_kind:set("flow")
+			f.flow:set(flow)
+		end
 		M.bot:set(bot)
 		M.trigger:set(nil)
 		M.open:set(true)
