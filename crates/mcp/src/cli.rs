@@ -1419,11 +1419,13 @@ mod tests {
                         server: "slack".into(),
                         name: "slack_send_message".into(),
                         description: "Send a Slack message.".into(),
+                        read_only: None,
                     },
                     PooledToolSummary {
                         server: "slack".into(),
                         name: "slack_add_reaction".into(),
                         description: "Add an emoji reaction.".into(),
+                        read_only: None,
                     },
                 ];
                 if let Some(q) = search {

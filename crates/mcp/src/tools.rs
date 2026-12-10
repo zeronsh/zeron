@@ -4065,7 +4065,7 @@ mod tests {
     #[tokio::test]
     async fn an_orchestrators_children_are_its_crew_and_crew_threads_delegate() {
         let orchestrator = |id: &str, kind: &str| {
-            json!({"id": id, "kind": kind, "name": "O", "hue": 1,
+            json!({"id": id, "kind": kind, "name": "O", "hue": 1, "crew": {},
                 "createdAt": "2026-09-01T00:00:00Z", "updatedAt": "2026-09-01T00:00:00Z"})
         };
         let world = Arc::new(World {
@@ -4126,7 +4126,7 @@ mod tests {
     #[tokio::test]
     async fn roles_are_read_on_the_first_request_and_the_brain_dump_runs_no_commands() {
         let orchestrator = |id: &str, kind: &str| {
-            json!({"id": id, "kind": kind, "name": "O", "hue": 1,
+            json!({"id": id, "kind": kind, "name": "O", "hue": 1, "crew": {},
                 "createdAt": "2026-09-01T00:00:00Z", "updatedAt": "2026-09-01T00:00:00Z"})
         };
         let world = Arc::new(World {
@@ -5345,11 +5345,13 @@ mod tests {
                             server: "slack".into(),
                             name: "slack_send_message".into(),
                             description: "Send a message to a Slack channel".into(),
+                            read_only: None,
                         },
                         PooledToolSummary {
                             server: "slack".into(),
                             name: "slack_add_reaction".into(),
                             description: "Add an emoji reaction".into(),
+                            read_only: None,
                         },
                     ];
                     let needle = search.map(|s| s.to_ascii_lowercase());

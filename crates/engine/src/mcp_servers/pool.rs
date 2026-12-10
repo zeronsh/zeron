@@ -154,6 +154,7 @@ struct RawMcpTool {
     name: String,
     description: String,
     input_schema: Value,
+    read_only: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -2808,6 +2809,7 @@ impl PoolInner {
                         name: name.to_owned(),
                         description,
                         input_schema,
+                        read_only: item.pointer("/annotations/readOnlyHint").and_then(Value::as_bool),
                     });
                 }
                 cursor = result
@@ -2990,6 +2992,7 @@ impl ExternalMcpPool for McpClientPool {
                             out.push(PooledToolSummary {
                                 server: server_name.clone(),
                                 name: tool.name.clone(),
+                                read_only: tool.read_only,
                                 description: summarize_description(
                                     &tool.description,
                                     SUMMARY_MAX_CHARS,

@@ -180,6 +180,10 @@ pub struct PooledToolSummary {
     pub server: String,
     pub name: String,
     pub description: String,
+    /// The tool's read-only hint (MCP `annotations.readOnlyHint`), when it
+    /// gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

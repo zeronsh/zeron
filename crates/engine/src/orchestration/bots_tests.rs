@@ -283,10 +283,10 @@ async fn a_bot_runs_several_flows_each_once_at_a_time_and_ends_a_bot_step_by_rep
 }
 
 #[tokio::test]
-async fn an_action_step_with_no_connector_waits_on_the_person() {
+async fn an_action_steps_write_is_held_and_its_answer_ends_the_step() {
     use zeron_proto::orchestration::flow::RunState;
     let (_temp, core) = core().await;
-    let bot = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Notify","goal":"g","deviceId":REMOTE,"crew":false}))
+    let bot = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Notify","goal":"g","deviceId":core.device_id,"crew":false}))
         .await
         .unwrap();
     let action = json!({"action":{"server":"slack","tool":"post","args":{"text":"{{task}}"}}});
@@ -297,18 +297,19 @@ async fn an_action_step_with_no_connector_waits_on_the_person() {
         .as_str()
         .unwrap()
         .to_owned();
-    let mut blocked = None;
-    for _ in 0..100 {
-        let r = run_of(&core, &run);
-        if r.state == RunState::Blocked {
-            blocked = Some(r);
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    let blocked = blocked.expect("the action ended");
-    let ask = core.workspace.read_orchestration_with(|doc| doc.ask(&blocked.asks["2"])).unwrap();
-    assert!(ask.question.contains("can't go on"), "{}", ask.question);
+    // A write: held, the step waiting on the person, what will be sent shown.
+    let card = run_of(&core, &run).cards["2"].clone();
+    let ask = until(|| core.orchestration.state().asks.into_iter().find(|a| a.item_id.as_deref() == Some(card.as_str()) && a.action.is_some())).await;
+    let head = ask.action.clone().unwrap();
+    assert_eq!(head.args_preview, json!({"text":"Ship it"}));
+    assert_eq!(run_of(&core, &run).state, RunState::Running);
+    // Dismissed: the step failed, and with no fail way on the run waits.
+    op(&core, Caller::Local, json!({"op":"resolveAction","askId":ask.id,"actionId":head.id,"digest":head.digest,"verdict":{"kind":"dismiss"}}))
+        .await
+        .unwrap();
+    let blocked = until(|| Some(run_of(&core, &run)).filter(|r| r.state == RunState::Blocked)).await;
+    let blocker = core.workspace.read_orchestration_with(|doc| doc.ask(&blocked.asks["2"])).unwrap();
+    assert!(blocker.question.contains("can't go on"), "{}", blocker.question);
     core.sessions.shutdown().await;
 }
 
@@ -340,5 +341,107 @@ async fn an_orchestrators_own_flow_is_its_first_flow_and_its_row_still_shows_its
     assert_eq!(flow.workflow.name, "Review");
     assert_eq!(run_of(&core, &run).flow_id, legacy);
     assert_eq!(core.orchestration.orchestrator(&id).unwrap().flow_run.unwrap().id, run, "older apps see it");
+    core.sessions.shutdown().await;
+}
+
+/// A user message in `chat`'s transcript with the engine's `injected` on it.
+fn turn_with(core: &crate::EngineCore, chat: &str, injected: zeron_doc::Injected) {
+    let handle = core.doc_host.open(chat).unwrap();
+    handle
+        .doc()
+        .push_message(&zeron_doc::SessionMessageEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: zeron_doc::MessageRole::User,
+            parts: vec![
+                zeron_doc::MessagePart::Text { id: "t0".into(), text: "event".into() },
+                zeron_doc::MessagePart::Injected { id: "injected".into(), injected },
+            ],
+            created_at: chrono::Utc::now().timestamp_millis(),
+            device_id: core.device_id.clone(),
+            status: None,
+            continuation_of: None,
+            duration_ms: None,
+        })
+        .unwrap();
+}
+
+/// The gate's say on `chat`'s call, with an RPC service the engine reaches
+/// (the newest; each op made one of its own, gone since).
+async fn decide(core: &crate::EngineCore, chat: &str, tool: &str, args: &serde_json::Value) -> zeron_mcp::Gate {
+    let _rpc = core.rpc_service();
+    super::actions::decide(&core.orchestration, chat, "gmail", tool, args, None).await
+}
+
+async fn until<T>(mut f: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..200 {
+        if let Some(t) = f() {
+            return t;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("never came");
+}
+
+#[tokio::test]
+async fn a_write_asks_the_person_first_and_their_answer_is_applied_by_the_host() {
+    use zeron_proto::orchestration::{ActionState, AskState};
+    let (_temp, core) = core().await;
+    let bot = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Mail","goal":"g","deviceId":core.device_id,"crew":false}))
+        .await
+        .unwrap();
+    let args = json!({"to":"ana@example.com","body":"Hi"});
+    // A write by default: held.
+    let gate = decide(&core, &bot, "send_email", &args).await;
+    let zeron_mcp::Gate::Held(said) = gate else { panic!("{gate:?}") };
+    assert!(said.contains("Held for the person's approval"), "{said}");
+    let ask = core.orchestration.state().asks.into_iter().find(|a| a.action.is_some()).unwrap();
+    let head = ask.action.clone().unwrap();
+    assert_eq!((head.state, head.server.as_str(), head.args_preview.clone()), (ActionState::Held, "gmail", args.clone()));
+    let held = core.doc_host.open(&bot).unwrap().doc().held_action(&head.id).unwrap();
+    assert_eq!(held.digest, head.digest);
+    // Answered only with resolveAction, only by the person, only as seen.
+    assert!(op(&core, Caller::Local, json!({"op":"answerAsk","id":ask.id,"answer":"yes"})).await.is_err());
+    let resolve = |digest: &str, verdict: serde_json::Value| {
+        json!({"op":"resolveAction","askId":ask.id,"actionId":head.id,"digest":digest,"verdict":verdict})
+    };
+    assert!(op(&core, agent(&bot), resolve(&head.digest, json!({"kind":"approve"}))).await.is_err());
+    let cloud = Caller::Peer { device: Some(format!("{}x", zeron_proto::CLOUD_DEVICE_PREFIX)) };
+    assert!(op(&core, cloud, resolve(&head.digest, json!({"kind":"approve"}))).await.unwrap_err().contains("Cloud"));
+    assert!(op(&core, Caller::Local, resolve("other", json!({"kind":"approve"}))).await.unwrap_err().contains("changed"));
+    // Approved: run here with this machine's connectors (none named gmail):
+    // it didn't go through, and the bot is told.
+    op(&core, Caller::Local, resolve(&head.digest, json!({"kind":"approve"}))).await.unwrap();
+    let closed = until(|| core.orchestration.state().asks.into_iter().find(|a| a.id == ask.id && a.state == AskState::Answered)).await;
+    assert_eq!(closed.action.unwrap().state, ActionState::Failed);
+    assert_eq!(closed.answer.as_deref(), Some("Approved, didn't go through"));
+    assert!(sent(&core, &bot).iter().any(|p| p.starts_with("[Approved, didn't go through: send_email on gmail")), "{:?}", sent(&core, &bot));
+    assert!(op(&core, Caller::Local, resolve(&head.digest, json!({"kind":"dismiss"}))).await.is_err(), "once");
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn grants_refuse_allow_or_hold_and_an_outside_event_makes_a_write_ask() {
+    let (_temp, core) = core().await;
+    let bot = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Mail","goal":"g","deviceId":core.device_id,"crew":false}))
+        .await
+        .unwrap();
+    let none = json!({});
+    // The account allows gmail's writes; this bot may not delete.
+    op(&core, Caller::Local, json!({"op":"setGrants","grants":{"connectors":{"gmail":{"reads":"allowed","writes":"allowed"}}}}))
+        .await
+        .unwrap();
+    assert!(!core.orchestration.state().defaults.is_default());
+    op(&core, Caller::Local, json!({"op":"setGrants","orchestratorId":bot,"grants":{"connectors":{"gmail":{"tools":{"delete":"off"}}}}}))
+        .await
+        .unwrap();
+    assert!(op(&core, agent(&bot), json!({"op":"setGrants","orchestratorId":bot,"grants":{}})).await.is_err());
+    assert_eq!(decide(&core, &bot, "send", &none).await, zeron_mcp::Gate::Go);
+    assert!(matches!(decide(&core, &bot, "delete", &none).await, zeron_mcp::Gate::Refuse(why) if why.contains("off")));
+    // A turn carrying a GitHub event: the Allowed write asks.
+    turn_with(&core, &bot, zeron_doc::Injected::trigger("t", None, zeron_doc::injected::EXTERNAL, 0));
+    assert!(matches!(decide(&core, &bot, "send", &none).await, zeron_mcp::Gate::Held(_)));
+    // A plain chat isn't a bot's: never gated.
+    chat(&core, "plain", "Plain", None).await;
+    assert_eq!(decide(&core, "plain", "send", &none).await, zeron_mcp::Gate::Go);
     core.sessions.shutdown().await;
 }

@@ -7,7 +7,7 @@ mod tools;
 mod transcript;
 mod zeron;
 
-pub use http::{ExternalMcpProxy, ExternalProxyRequest, ExternalProxyResponse};
+pub use http::{ActionGate, ExternalMcpProxy, ExternalProxyRequest, ExternalProxyResponse, Gate};
 pub use jsonrpc::{cli_instructions, serve_stdio};
 pub use pool::{
     ExternalMcpPool, PoolFuture, PooledCallResult, PooledServerInfo, PooledToolSchema,

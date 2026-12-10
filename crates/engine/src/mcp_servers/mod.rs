@@ -144,6 +144,86 @@ pub struct McpServers {
     answering: Mutex<std::collections::HashSet<String>>,
     windows: Arc<std::sync::atomic::AtomicUsize>,
     pool: std::sync::OnceLock<Arc<pool::McpClientPool>>,
+    /// The engine's say on a run's connector calls (what its bot may use).
+    action_gate: std::sync::OnceLock<Arc<dyn zeron_mcp::ActionGate>>,
+}
+
+/// The pool with the engine's gate before every call: a call the run's bot
+/// may not make is refused, one that asks the person is held (its answer
+/// what the agent reads).
+struct GatedPool {
+    servers: Arc<McpServers>,
+}
+
+impl zeron_mcp::ActionGate for McpServers {
+    fn gate(
+        &self,
+        chat_id: &str,
+        server: &str,
+        tool: &str,
+        arguments: &Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = zeron_mcp::Gate> + Send>> {
+        match self.action_gate.get() {
+            Some(gate) => gate.gate(chat_id, server, tool, arguments),
+            None => Box::pin(async { zeron_mcp::Gate::Go }),
+        }
+    }
+}
+
+impl zeron_mcp::ExternalMcpPool for GatedPool {
+    fn list_servers(&self) -> zeron_mcp::PoolFuture<Vec<zeron_mcp::PooledServerInfo>> {
+        self.servers.pool().list_servers()
+    }
+
+    fn ready_server_names(&self) -> Vec<String> {
+        self.servers.pool().ready_server_names()
+    }
+
+    fn list_tools(
+        &self,
+        scope: &zeron_mcp::pool::SessionScope,
+        server: Option<String>,
+        search: Option<String>,
+        refresh: bool,
+    ) -> zeron_mcp::PoolFuture<Result<Vec<zeron_mcp::PooledToolSummary>, String>> {
+        self.servers.pool().list_tools(scope, server, search, refresh)
+    }
+
+    fn tool_schema(
+        &self,
+        scope: &zeron_mcp::pool::SessionScope,
+        server: String,
+        tool: String,
+    ) -> zeron_mcp::PoolFuture<Result<zeron_mcp::PooledToolSchema, String>> {
+        self.servers.pool().tool_schema(scope, server, tool)
+    }
+
+    fn call_tool(
+        &self,
+        scope: &zeron_mcp::pool::SessionScope,
+        server: String,
+        tool: String,
+        arguments: Value,
+    ) -> zeron_mcp::PoolFuture<Result<zeron_mcp::PooledCallResult, String>> {
+        use zeron_mcp::ActionGate as _;
+        let (servers, scope) = (self.servers.clone(), scope.clone());
+        Box::pin(async move {
+            if let Some(chat) = scope.chat_id.as_deref().filter(|c| !c.is_empty()) {
+                match servers.gate(chat, &server, &tool, &arguments).await {
+                    zeron_mcp::Gate::Go => {}
+                    zeron_mcp::Gate::Refuse(why) => return Err(why),
+                    zeron_mcp::Gate::Held(said) => {
+                        return Ok(zeron_mcp::PooledCallResult {
+                            content: vec![serde_json::json!({ "type": "text", "text": said })],
+                            structured_content: None,
+                            is_error: false,
+                        });
+                    }
+                }
+            }
+            servers.pool().call_tool(&scope, server, tool, arguments).await
+        })
+    }
 }
 
 impl McpServers {
@@ -207,6 +287,7 @@ impl McpServers {
             answering: Mutex::default(),
             windows: Arc::default(),
             pool: std::sync::OnceLock::new(),
+            action_gate: std::sync::OnceLock::new(),
         });
 
         manager.publish_snapshot();
@@ -252,6 +333,7 @@ impl McpServers {
             answering: Mutex::default(),
             windows: Arc::default(),
             pool: std::sync::OnceLock::new(),
+            action_gate: std::sync::OnceLock::new(),
         });
         manager.publish_snapshot();
         manager
@@ -321,15 +403,21 @@ impl McpServers {
             .clone()
     }
 
+    /// The pool a run's calls go through: each call passes the engine's
+    /// gate first ([`Self::set_action_gate`]).
     pub fn external_pool(self: &Arc<Self>) -> Arc<dyn zeron_mcp::ExternalMcpPool> {
-        self.pool()
+        Arc::new(GatedPool { servers: self.clone() })
+    }
+
+    pub fn set_action_gate(&self, gate: Arc<dyn zeron_mcp::ActionGate>) {
+        let _ = self.action_gate.set(gate);
     }
 
     pub(super) fn local_server(&self, id: &str) -> Option<LocalMcpServer> {
         self.local_store.get(id)
     }
 
-    pub(super) fn config_revision(&self, id: &str) -> Option<u64> {
+    pub(crate) fn config_revision(&self, id: &str) -> Option<u64> {
         if let Some(local) = self.local_store.get(id) {
             return Some(local.config_revision);
         }

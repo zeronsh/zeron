@@ -714,6 +714,31 @@ impl SessionDoc {
         Ok(())
     }
 
+    /// The held actions of this chat's runs (`held`, by id): calls kept for
+    /// the person's approval.
+    pub fn held_actions(&self) -> Vec<zeron_proto::orchestration::HeldAction> {
+        let map = self.doc.get_map("held");
+        map.keys()
+            .filter_map(|id| match map.get(&id) {
+                Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => serde_json::from_str(&s).ok(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn held_action(&self, id: &str) -> Option<zeron_proto::orchestration::HeldAction> {
+        match self.doc.get_map("held").get(id) {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => serde_json::from_str(&s).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn put_held_action(&self, action: &zeron_proto::orchestration::HeldAction) -> Result<(), DocError> {
+        self.doc.get_map("held").insert(&action.id, serde_json::to_string(action)?.as_str())?;
+        self.commit();
+        Ok(())
+    }
+
     pub fn mark_provider_switched(&self) -> Result<(), DocError> {
         if !self.provider_switched() {
             self.doc.get_map("meta").insert("providerSwitched", true)?;

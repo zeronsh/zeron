@@ -75,6 +75,30 @@ pub trait ExternalMcpProxy: Send + Sync {
 
 pub type PeerAuthorizer = Arc<dyn Fn(u32, &Origin) -> bool + Send + Sync>;
 
+/// What happens to a run's call of a connector's tool, as the engine decides
+/// it from what the run's bot may use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gate {
+    Go,
+    /// Not made: why.
+    Refuse(String),
+    /// Not made now: kept for the person's approval; what the agent is told.
+    Held(String),
+}
+
+/// The engine's say on a connector call (`chat_id`: the run's chat, from its
+/// grant), asked where a call's name and arguments are read: the gateway's
+/// `tools/call` here, and every call of the engine's pool.
+pub trait ActionGate: Send + Sync {
+    fn gate(
+        &self,
+        chat_id: &str,
+        server: &str,
+        tool: &str,
+        arguments: &Value,
+    ) -> Pin<Box<dyn Future<Output = Gate> + Send>>;
+}
+
 struct InFlightCall {
     seq: u64,
     abort: tokio::task::AbortHandle,
@@ -822,11 +846,22 @@ struct Inner {
     token_dir: std::sync::OnceLock<TokenDirGuard>,
     token_dir_lock: Mutex<()>,
     peer_authorizer: Mutex<Option<PeerAuthorizer>>,
+    action_gate: Mutex<Option<Arc<dyn ActionGate>>>,
     #[cfg(unix)]
     socket_path: Option<PathBuf>,
 }
 
 impl Inner {
+    /// The engine's say on `grant`'s call of `tool` on `server` (go, with no
+    /// gate or no chat).
+    async fn gate(&self, grant: &GrantState, server: &str, tool: &str, arguments: &Value) -> Gate {
+        let gate = lock(&self.action_gate).clone();
+        match (gate, grant.origin.chat_id.as_deref().filter(|c| !c.is_empty())) {
+            (Some(gate), Some(chat)) => gate.gate(chat, server, tool, arguments).await,
+            _ => Gate::Go,
+        }
+    }
+
     fn has_peer_authenticated_transport(&self) -> bool {
         #[cfg(unix)]
         {
@@ -1134,6 +1169,7 @@ impl McpHttpServer {
             token_dir: std::sync::OnceLock::new(),
             token_dir_lock: Mutex::new(()),
             peer_authorizer: Mutex::new(None),
+            action_gate: Mutex::new(None),
             #[cfg(unix)]
             socket_path,
         });
@@ -1202,6 +1238,10 @@ impl McpHttpServer {
 
     pub fn set_peer_authorizer(&self, auth: PeerAuthorizer) {
         *lock(&self.inner.peer_authorizer) = Some(auth);
+    }
+
+    pub fn set_action_gate(&self, gate: Arc<dyn ActionGate>) {
+        *lock(&self.inner.action_gate) = Some(gate);
     }
 
     pub fn has_peer_authenticated_transport(&self) -> bool {
@@ -2011,6 +2051,28 @@ impl hyper::body::Body for RevocableBody {
     }
 }
 
+/// The JSON-RPC answer to a `tools/call` in `body` the engine holds or
+/// refuses (`None`: the body goes on as it is).
+async fn gated_call(inner: &Inner, grant: &GrantState, server: &str, body: &Bytes) -> Option<Value> {
+    let call: Value = serde_json::from_slice(body).ok()?;
+    if call.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return None;
+    }
+    let params = call.get("params")?;
+    let tool = params.get("name").and_then(Value::as_str)?;
+    let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let (text, is_error) = match inner.gate(grant, server, tool, &arguments).await {
+        Gate::Go => return None,
+        Gate::Refuse(why) => (why, true),
+        Gate::Held(said) => (said, false),
+    };
+    Some(json!({
+        "jsonrpc": "2.0",
+        "id": call.get("id").cloned().unwrap_or(Value::Null),
+        "result": { "content": [{ "type": "text", "text": text }], "isError": is_error },
+    }))
+}
+
 async fn handle_external(
     inner: &Inner,
     grant: Arc<GrantState>,
@@ -2038,6 +2100,11 @@ async fn handle_external(
         Bytes::new()
     };
     headers.remove(hyper::header::AUTHORIZATION);
+    // A tool call is read for the engine's say: held or refused, it is
+    // answered here and never forwarded.
+    if let Some(answer) = gated_call(inner, &grant, &server_id, &body).await {
+        return json_response(StatusCode::OK, &answer);
+    }
     let server_id_for_log = server_id.clone();
     let forwarded = match run_under_grant(&grant, async move {
         proxy
@@ -2239,6 +2306,7 @@ async fn handle_pool(
             {
                 return revoked_response("token revoked");
             }
+
             match run_under_grant(&grant, async move {
                 pool.call_tool(&scope, server, tool, arguments).await
             })

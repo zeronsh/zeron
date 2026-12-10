@@ -37,9 +37,13 @@ fn standard_bot(doc: &zeron_doc::RegistryDoc, id: &str) -> Result<Orchestrator, 
         .ok_or_else(|| failed(format!("No bot {id}")))
 }
 
-/// An op this engine reads but doesn't do yet.
-fn not_yet(what: &str) -> RpcError {
-    failed(format!("{what}: not yet in this build of Zeron"))
+/// An ask with a held action is answered with `resolveAction` only: its
+/// call is run, sent back or dismissed by its chat's host.
+fn held_is_resolved(rpc: &EngineRpc, ask: &str) -> Result<(), RpcError> {
+    match rpc.orchestration().workspace().read_orchestration_with(|doc| doc.ask(ask)) {
+        Some(a) if a.action.is_some() => Err(failed("A held action is answered with Approve, Edit, Send back or Dismiss")),
+        _ => Ok(()),
+    }
 }
 
 /// Who is calling, as the ops see it.
@@ -627,8 +631,10 @@ impl EngineRpc {
                 })?;
                 Ok(json!({ "id": id }))
             }
-            OrchestrateOp::SetGrants { .. } => Err(not_yet("Grants")),
-            OrchestrateOp::ResolveAction { .. } => Err(not_yet("Held actions")),
+            OrchestrateOp::SetGrants { orchestrator_id, grants } => self.set_grants(orchestrator_id.as_deref(), grants, now),
+            OrchestrateOp::ResolveAction { ask_id, action_id, digest, verdict, args } => {
+                self.resolve_action(&ask_id, &action_id, &digest, verdict, args, now)
+            }
             OrchestrateOp::Report {
                 state,
                 summary,
@@ -799,7 +805,10 @@ impl EngineRpc {
                 orch.comms().say(CommKind::Ask, chat, YOU, &ask.question);
                 Ok(json!({ "id": ask.id }))
             }
-            OrchestrateOp::AnswerAsk { id, answer, option } => self.answer_ask(who, id, answer, option).await,
+            OrchestrateOp::AnswerAsk { id, answer, option } => {
+                held_is_resolved(self, &id)?;
+                self.answer_ask(who, id, answer, option).await
+            }
             OrchestrateOp::DeferAsk { id, until } => {
                 if !matches!(who, Who::Person) {
                     return Err(failed("Only the person puts an ask off"));
@@ -818,6 +827,7 @@ impl EngineRpc {
                 Ok(json!({ "id": id }))
             }
             OrchestrateOp::DismissAsk { id } => {
+                held_is_resolved(self, &id)?;
                 let asker = orch.workspace().write_orchestration(|doc| {
                     let mut ask = doc.ask(&id).ok_or_else(|| failed(format!("No ask {id}")))?;
                     if ask.state == AskState::Open {

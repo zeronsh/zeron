@@ -19,7 +19,9 @@ pub use board::{
     BoardCard, CardChip, CardEvent, CardStatus, CheckWhy, Checking, ChipKind, CloseHow, Closed, EventKind, Finish, FinishKind,
     MoveCause, Mover, Place, Stall, Word,
 };
-pub use grants::{ActionHead, ActionState, ActionVerdict, ConnectorGrant, Grants, Level, Limits, MessageGrant};
+pub use grants::{
+    ActionHead, ActionState, ActionVerdict, ConnectorGrant, Grants, HeldAction, Level, Limits, MessageGrant, Resolution,
+};
 pub use trigger::{FieldMatch, Rule, Trigger, TriggerLogEntry, TriggerResult, TriggerSource, TriggerState, TriggerThen};
 
 /// `Option<Option<T>>` that keeps `null` apart from absent: absent = `None`

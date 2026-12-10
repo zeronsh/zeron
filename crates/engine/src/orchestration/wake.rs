@@ -487,6 +487,7 @@ pub(crate) fn start(orchestration: Orchestration) {
             reconcile(&orchestration, &rpc, now);
             tracing::debug!(target: "perf", what = "wake_tick", us = perf_t.elapsed().as_micros() as u64);
             github.poll(&orchestration, &rpc, now).await;
+            super::actions::apply_resolutions(&orchestration, &rpc, now).await;
         }
     });
 }

@@ -645,29 +645,38 @@ impl EngineRpc {
             .collect();
         let args = fill_args(&call.args, &run.task, &outputs);
         let elsewhere = step.device_id.as_deref().filter(|d| *d != orch.device_id()).map(str::to_owned);
-        let pool = self.mcp_servers().map(|m| m.external_pool());
+        let servers = self.mcp_servers().cloned();
         let (Some(rpc), conditional) = (orch.rpc(), model::conditional(&run.flow, &step.id)) else {
             return Err(failed("The engine is stopping"));
         };
         let (bot, card) = (bot.to_owned(), card_id.to_owned());
         let summary_of = |text: &str| one_line(text, 140);
         orch.spawn(async move {
-            let outcome = match (elsewhere, pool) {
+            let outcome = match (elsewhere, servers) {
                 (Some(device), _) => Err(format!("its connector is on {device}: a step on another machine isn't run from here yet")),
                 (None, None) => Err("this machine has no connectors".to_owned()),
-                (None, Some(pool)) => {
-                    let scope = zeron_mcp::pool::SessionScope { chat_id: Some(bot.clone()), cwd: None, revocation: None };
-                    match pool.call_tool(&scope, call.server.clone(), call.tool.clone(), args).await {
-                        Ok(result) => {
-                            let text = result
-                                .content
-                                .iter()
-                                .filter_map(|c| c["text"].as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            if result.is_error { Err(text) } else { Ok(text) }
+                (None, Some(servers)) => {
+                    // (What the bot may use decides: held, the step waits
+                    // for the person, whose answer ends it.)
+                    match super::actions::decide_on(&rpc, &bot, &call.server, &call.tool, &args, Some(&card)).await {
+                        zeron_mcp::Gate::Held(_) => return,
+                        zeron_mcp::Gate::Refuse(why) => Err(why),
+                        zeron_mcp::Gate::Go => {
+                            let scope = zeron_mcp::pool::SessionScope { chat_id: Some(bot.clone()), cwd: None, revocation: None };
+                            let pool = servers.pool();
+                            match zeron_mcp::ExternalMcpPool::call_tool(&*pool, &scope, call.server.clone(), call.tool.clone(), args).await {
+                                Ok(result) => {
+                                    let text = result
+                                        .content
+                                        .iter()
+                                        .filter_map(|c| c["text"].as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    if result.is_error { Err(text) } else { Ok(text) }
+                                }
+                                Err(error) => Err(error),
+                            }
                         }
-                        Err(error) => Err(error),
                     }
                 }
             };

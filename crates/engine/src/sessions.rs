@@ -773,6 +773,9 @@ impl SessionsEngine {
             };
             zeron_harness::process::registry::authorize_peer_pid_for_chat(peer_pid, chat_id)
         }));
+        if let Some(servers) = self.inner.mcp_servers.get() {
+            endpoint.set_action_gate(servers.clone());
+        }
         *lock(&self.inner.mcp_endpoint) = Some(Arc::new(endpoint));
         Ok(())
     }

@@ -479,6 +479,8 @@ impl EngineCore {
         sessions.set_orchestration(orchestrating.clone());
         doc_host.set_orchestration(orchestrating.clone());
         let orchestration = orchestration::Orchestration::with_switch(workspace.clone(), orchestrating);
+        // What a bot may use, enforced where its runs call connectors.
+        mcp_servers.set_action_gate(Arc::new(orchestration::actions::Gate::new(orchestration.clone())));
         let resumes = resumes::Resumes::default();
         resumes.set_before_stop(before_stop);
         Ok(Self {
