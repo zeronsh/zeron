@@ -59,6 +59,7 @@ local ICON: { [string]: string } = {
 	patterns = "list",
 	features = "magic-stick",
 	screens = "monitor",
+	orchestration = "users-group-rounded",
 	unsorted = "folder",
 }
 

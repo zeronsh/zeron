@@ -17,6 +17,8 @@ local plugins = require("@account/plugins")
 local styleguide_pages = require("@styleguide/pages")
 -- Its contents: parts and chapters, a find field (styleguide/nav).
 local styleguide_nav = require("@styleguide/nav")
+-- Its chapters, which the Orchestrators plugin's pages join while it's on.
+local styleguide_chapters = require("@styleguide/chapters")
 local icon_sizes = require("@ds/icon_sizes")
 local styleguide_board = require("@styleguide/doc/board")
 -- Each Primitives page's state grids (styleguide/states), over its examples.
@@ -1826,7 +1828,20 @@ if plugins.peek("orchestrators") then
 	local ok, result = pcall(function(): any
 		return orch.demos
 	end)
-	before("Containers", { title = "Orchestration", pages = if ok then result else { failed("orch-hue", "Orchestration", result) } } :: any)
+	local demos: { Page } = if ok then result else { failed("orch-hue", "Orchestration", result) }
+	before("Containers", { title = "Orchestration", pages = demos } :: any)
+	-- Their pages in the styleguide's Orchestration chapter (styleguide/chapters).
+	for _, part in styleguide_chapters do
+		for _, chapter in part.chapters do
+			if chapter.id == "orchestration" then
+				for _, list in { pieces, demos } do
+					for _, p in list do
+						table.insert(chapter.pages, (p :: any).id)
+					end
+				end
+			end
+		end
+	end
 end
 
 for i, p in styleguide_pages :: any do

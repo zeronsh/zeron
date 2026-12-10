@@ -126,6 +126,14 @@ local PARTS: { Part } = {
 					"ex_git_merge",
 				},
 			},
+			{
+				-- Orchestrators' faces; the plugin's own pages join it while
+				-- it's on, as gallery.luau adds them.
+				id = "orchestration",
+				number = "06",
+				title = "Orchestration",
+				pages = { "orch-faces" },
+			},
 		},
 	},
 }
