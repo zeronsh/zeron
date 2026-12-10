@@ -197,6 +197,10 @@ local function flow_tab(id: string, want: string?): Node
 				return e
 			end
 		end
+		-- (Just made here, not yet in what the engine says: its row as held.)
+		if want and flows.row_of(want) then
+			return { id = want, name = "" }
+		end
 		return if want == nil then list[1] else nil
 	end
 	local function row_id(): string?
