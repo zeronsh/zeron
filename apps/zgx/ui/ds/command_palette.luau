@@ -1,18 +1,30 @@
 local motion = require("@self/motion")
+local text_styles = require("@self/text_styles")
 local control = require("@self/control")
 local Icon = require("@self/icon")
+local FileIcon = require("@self/file_icons")
 local Mark = require("@self/mark")
 local Tile = require("@self/tile")
 local Text = require("@self/text")
 local FadeText = require("@self/fade_text")
 local Switch = require("@self/switch")
 local Kbd = require("@self/kbd")
+local Badge = require("@self/badge")
+local Tooltip = require("@self/tooltip")
 local Menu = require("@self/menu")
 local status = require("@self/status")
 local ascii = require("@self/ascii")
 local material = require("@self/material")
 local locale = require("@self/locale")
-local EditorMenu = require("@self/editor_menu")
+local bare_input = require("@self/field").bare
+local Tabs = require("@self/tabs")
+local sizes = require("@self/sizes")
+
+-- A loading row's bar, a result's line of details, and how wide what's
+-- said over an empty list runs.
+local LOADING_BAR = 10
+local DETAIL_H = 16
+local EMPTY_MAX = 380
 
 export type Session = {
 	status: status.Kind?,
@@ -35,6 +47,8 @@ export type Item = {
 	section: string,
 	scope: string?,
 	icon: Icon.Name?,
+	-- A file's name: its icon, in place of `icon`, as the `@` list shows it.
+	file_icon: string?,
 	mark: Mark.Name?,
 	hue: string?,
 	src: string?,
@@ -45,6 +59,11 @@ export type Item = {
 	shortcut: string?,
 	session: Session?,
 	toggle: State<boolean>?,
+	-- Its run done in place too (the palette stays open), the row then
+	-- another, with its own id, saying what it would do next ("Switch to
+	-- light mode"), the highlight on it.
+	stays: boolean?,
+	-- The page it opens.
 	page: (() -> Page)?,
 	checked: (() -> boolean)?,
 	pinned: boolean?,
@@ -73,10 +92,13 @@ export type Props = {
 	recent: State<{ string }>?,
 }
 
+-- The geometry of what the card holds (its width and rows are
+-- `zeron.palette.*`): the search's row, the scopes', the footer's; the inset
+-- at the list's ends; a glyph's slot.
 local typing_paths: { () -> boolean }
-local W = 640
-local SEARCH_H, SCOPES_H, FOOT_H = 52, 38, 40
-local ROW, SESSION, HEAD, HEAD_FIRST, INSET, SLOT = 36, 52, 32, 26, 6, 18
+local SEARCH_H, SCOPES_H, FOOT_H = 52, 38, control.SCALE.lg
+local INSET, SLOT = 6, control.ICON.lg
+-- The list's height at most, and an empty one's.
 local VIEW_MAX, NOTE_H = 440, 196
 local TOP = 88
 local BOTTOM_CLEAR, VIEW_MIN = 24, 160
@@ -95,12 +117,9 @@ local function view_max(): number
 	return math.max(VIEW_MIN, math.min(VIEW_MAX, room))
 end
 local ALL_SESSIONS, RECENT = 6, 5
-local OPEN = { duration = 180, ease = "out(4)" }
-local GROW: TweenOptions = { duration = 140, ease = "out(3)" }
-local SLIDE_MS, SLIDE_EASE = 140, "outQuint"
 
 local function gap(): number
-	return (ui.theme.get("zeron.list.gap") :: number?) or 2
+	return (ui.theme.get("zeron.list.gap") :: number)
 end
 
 local SCOPES = {
@@ -416,16 +435,16 @@ local function by_recency(items: { Item }): { Item }
 	return r
 end
 
-type TextStyle = { text_size: string, color: string, grow: number?, shrink: number?, weight: string? }
+-- How a marked text is set: its size and ink (tokens), and its box's give.
+type TextStyle = { style: Text.Style, color: string, grow: number?, shrink: number? }
 
 local function marked(text: string, at: { number }?, style: TextStyle): Node
 	if not at or #at == 0 then
 		return FadeText {
 			text,
 			literal = true,
-			text_size = style.text_size,
+			style = style.style,
 			color = style.color,
-			weight = style.weight,
 			grow = style.grow,
 			shrink = style.shrink,
 		}
@@ -435,13 +454,11 @@ local function marked(text: string, at: { number }?, style: TextStyle): Node
 		on[i] = true
 	end
 	local clip, inner = ui.ref(), ui.ref()
-	local rich: RichProps = {
+	local rich: RichProps = text_styles.apply(style.style, {
 		ref = inner,
 		shrink = 0,
-		text_size = style.text_size,
 		color = style.color,
-		weight = style.weight,
-	}
+	})
 	local i, n = 1, #text
 	while i <= n do
 		local lit = on[i] == true
@@ -490,46 +507,11 @@ type Row = {
 	scope: string?,
 }
 
-local scope_chip = ui.variants {
-	variants = {
-		chosen = {
-			[true] = {
-				bg = "$zeron.menu.selected",
-				color = "$text.primary",
-				hover = { bg = "$zeron.menu.selected" },
-				active = { bg = "$zeron.menu.selected" },
-			},
-			[false] = {
-				bg = "#00000000",
-				color = "$text.secondary",
-				hover = { bg = "$hover", color = "$text.primary" },
-				active = { bg = "$pressed", color = "$text.primary" },
-			},
-		},
-	},
-	defaults = { chosen = false },
-}
-
+-- A rule across the whole card, edge to edge: a menu's.
 local rule = Menu.Rule
 
-local function pr_badge(pr: { number: number, state: ("open" | "merged" | "closed" | "draft")? }): Node
-	local state = pr.state or "open"
-	local hue = `$zeron.pr.{state}`
-	return ui.row {
-		shrink = 0,
-		relative = true,
-		h = 16,
-		px = "$space.1",
-		gap = "$zeron.space.hair",
-		items = "center",
-		rounded = "$radius.sm",
-		label = locale.t("ds.command_palette.pr", { n = tostring(pr.number), state = state }),
-		ui.div { absolute = true, left = 0, right = 0, top = 0, bottom = 0, rounded = "$radius.sm", bg = hue, opacity = 0.1 },
-		ui.div { color = hue, opacity = 0.85, Icon { name = if state == "draft" then "pull-request-draft" else "pull-request", size = 11 } },
-		ui.text { tostring(pr.number), text_size = "$font.size.xs", weight = "$font.weight.medium", color = hue, tabular = true, opacity = 0.85 },
-	}
-end
-
+-- What is open: a page, and what it showed when another opened over it
+-- (its search, highlight and scope, given back on the way back).
 type Level = { page: Page, query: string, hi: string?, scope: string }
 
 local Body = ui.component(function(props: Props & { recent_state: State<{ string }> }): Node
@@ -624,6 +606,8 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 	local last: { page: Page?, q: string, found: { Item }, list: { Item }? } = { page = nil, q = "", found = {}, list = nil }
 	local last_query, last_depth, last_scope = nil :: string?, 0, ""
 	local land: string? = nil
+	-- Set as a row is done in place: its place, for the row it became.
+	local stayed_at: number? = nil
 
 	local function build()
 		local q = query:get()
@@ -817,6 +801,10 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		end
 
 		local g = gap()
+		local ROW = ui.theme.get("zeron.palette.row") :: number
+		local SESSION = ui.theme.get("zeron.palette.session") :: number
+		local HEAD = ui.theme.get("zeron.palette.head") :: number
+		local HEAD_FIRST = ui.theme.get("zeron.palette.head_first") :: number
 		local new_rows: { Row } = { { kind = "pad", key = "pad:top", h = INSET } }
 		local function add_row(row: Row)
 			table.insert(new_rows, row)
@@ -885,7 +873,13 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		local fresh = q ~= last_query or d ~= last_depth or sc ~= last_scope
 		last_query, last_depth, last_scope = q, d, sc
 		local now = hi:peek()
-		if fresh or now == nil or new_by_key[now] == nil then
+		local was = stayed_at
+		stayed_at = nil
+		if not fresh and was and now and new_by_key[now] == nil and new_nav[was] then
+			-- A row done in place, now another (its next step): the highlight
+			-- stays where it was, on the row in its place.
+			hi:set(new_nav[was])
+		elseif fresh or now == nil or new_by_key[now] == nil then
 			local want = land
 			if want and new_by_key[want] then
 				land = nil
@@ -1089,6 +1083,13 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			return
 		end
 		remember(item.id)
+		if item.stays then
+			stayed_at = table.find(nav, r.key)
+			if item.run then
+				item.run()
+			end
+			return
+		end
 		open:set(false)
 		if item.run then
 			item.run()
@@ -1252,16 +1253,15 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			function(): boolean
 				return not scoped and depth:get() == 1
 			end,
-			ui.text {
+			Text {
 				function(): string
 					return control.text(props.root.title) or ""
 				end,
+				style = "caption_strong",
+				tone = "tertiary",
 				literal = true,
 				pl = "$zeron.space.tight",
 				pr = "$space.1",
-				text_size = "$font.size.sm",
-				weight = "$font.weight.medium",
-				color = "$text.tertiary",
 			}
 		),
 		ui.each(ui.computed(function(): { string }
@@ -1278,7 +1278,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 				label = locale.t("ds.command_palette.back_from", { title = title }),
 				tooltip = locale.s("ds.command_palette.back_tip"),
 				tooltip_delay = 500,
-				h = 24,
+				h = control.SCALE.xs,
 				pl = "$zeron.space.tight",
 				pr = "$space.2",
 				gap = "$space.1",
@@ -1288,11 +1288,14 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 				color = "$text.primary",
 				hover = { bg = "$zeron.secondary.hover" },
 				active = { bg = "$zeron.secondary.active" },
-				text_size = "$font.size.sm",
-				weight = "$font.weight.medium",
-				on_click = back,
-				ui.div { color = "$text.tertiary", Icon { name = "arrow-left", size = 12 } },
-				ui.text { title, literal = true },
+				on_click = function()
+					back()
+					if field then
+						field:focus()
+					end
+				end,
+				ui.div { color = "$text.tertiary", Icon { name = "arrow-left", size = "xs" } },
+				Text { title, style = "caption_strong", tone = "inherit", literal = true },
 			}
 		end),
 	}
@@ -1312,12 +1315,12 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			color = "$text.tertiary",
 			ui.show(function(): boolean
 				return loading:get() or searching:get()
-			end, status.StatusIcon { kind = "working", size = 14 }, Icon { name = "palette-search", size = 16 }),
+			end, status.StatusIcon { kind = "working", size = 14 }, Icon { name = "search", size = "md" }),
 		},
 		ui.show(function(): boolean
 			return depth:get() > 1 or not scoped
 		end, crumbs),
-		ui.input(EditorMenu.on({
+		ui.input(bare_input({
 			id = "palette-search",
 			value = query,
 			label = locale.t("ds.command_palette.search"),
@@ -1327,13 +1330,14 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			end,
 			placeholder_color = "$text.tertiary",
 			grow = 1,
-			h = 28,
-			px = 0,
-			border = 0,
-			bg = "#00000000",
-			focus = { border = 0, outline = 0 },
+			h = control.SCALE.sm,
 			text_size = "$font.size.lg",
 			on_key = keys,
+			-- The row the keys are on, for assistive technology.
+			active_descendant = function(): string?
+				local k = hi:get()
+				return if k then `palette-option-{k}` else nil
+			end,
 			on_mount = function(el)
 				field = el
 				ui.after(0, function()
@@ -1343,81 +1347,76 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		})),
 	}
 
-	local scopes: { Node } = {}
+	-- The scopes (at the root): each its count, the one chosen in the
+	-- menus' selected wash, its text on the glyphs' edge.
+	local scope_options: { Tabs.Option } = {}
 	for i, s in SCOPES do
-		local function chosen(): boolean
-			return scope:get() == s.id
-		end
-		table.insert(
-			scopes,
-			ui.button {
-				label = locale.t(s.label),
-				tooltip = ui.shortcut_text(`cmd+{i}`),
-				tooltip_delay = 500,
-				h = 26,
-				px = "$space.2",
-				gap = "$zeron.space.tight",
-				items = "center",
-				rounded = "$radius.lg",
-				text_size = "$font.size.sm",
-				weight = "$font.weight.medium",
-				variants = scope_chip { chosen = chosen },
-				on_click = function()
-					scope:set(s.id)
-				end,
-				ui.text { locale.t(s.label) },
-				ui.text {
-					function(): string
-						return count(counts:get()[s.id] or 0)
-					end,
-					text_size = "$font.size.xs",
-					color = "$text.tertiary",
-					tabular = true,
-				},
-			}
-		)
+		table.insert(scope_options, {
+			value = s.id,
+			label = locale.t(s.label),
+			tooltip = Tooltip { keys = `cmd+{i}` },
+			count = function(): string
+				return count(counts:get()[s.id] or 0)
+			end,
+		})
 	end
-	local scope_items: { [any]: any } = {
+	local scope_items = ui.row {
 		h = SCOPES_H,
 		w_full = true,
 		px = "$space.1",
 		gap = "$zeron.space.hair",
 		items = "center",
-	}
-	for _, node in scopes do
-		table.insert(scope_items, node)
-	end
-	table.insert(scope_items, ui.div { grow = 1 })
-	table.insert(
-		scope_items,
+		-- (Not focusable: the keys stay in the search, Tab going through them.)
+		Tabs {
+			look = "pill",
+			size = "xs",
+			rounded = "$radius.lg",
+			px = "$space.2",
+			glide = false,
+			focusable = false,
+			quiet_count = true,
+			tooltip_delay = 500,
+			label = locale.t("ds.command_palette.scopes"),
+			value = scope,
+			options = scope_options,
+			on_change = function()
+				if field then
+					field:focus()
+				end
+			end,
+		},
+		ui.div { grow = 1 },
 		ui.row {
 			pr = "$space.2",
 			gap = "$zeron.space.tight",
 			items = "center",
 			Kbd { keys = "tab", tone = "quiet" },
-			ui.text { locale.t("ds.command_palette.next_scope"), text_size = "$font.size.xs", color = "$text.tertiary" },
-		}
-	)
+			Text { locale.t("ds.command_palette.next_scope"), style = "footnote", tone = "tertiary" },
+		},
+	}
 	local scope_row = ui.show(
 		function(): boolean
 			return depth:get() == 1 and scoped
 		end,
-		ui.column { w_full = true, shrink = 0, ui.row(scope_items), rule() }
+		ui.column { w_full = true, shrink = 0, scope_items, rule() }
 	)
 
 	local function glyph(item: Item): Node
+		if item.file_icon then
+			return Menu.well(FileIcon { name = item.file_icon, size = 14 })
+		end
 		local s = item.session
 		local inner: Node? = nil
 		if s then
 			inner = if s.agent
 				then Mark { name = s.agent, size = 14, bare = true }
-				else ui.div { w = 5, h = 5, rounded = "$radius.full", bg = "$text.disabled" }
+				else ui.div { w = control.DOT.sm, h = control.DOT.sm, rounded = "$radius.full", bg = "$text.disabled" }
 		elseif item.hue or item.src or item.emoji then
 			inner = Tile { label = item.label, hue = item.hue, src = item.src, emoji = item.emoji, size = SLOT, project = item.project }
 		elseif item.mark then
 			inner = Mark { name = item.mark, size = 14, bare = true }
 		elseif item.icon then
-			inner = Icon { name = item.icon, size = 16 }
+			inner = Icon { name = item.icon, size = "md" }
 		end
 		return ui.div {
 			w = SLOT,
@@ -1435,8 +1434,8 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			local k = status.KINDS[s.status]
 			return ui.div {
 				shrink = 0,
-				w = 16,
-				h = 16,
+				w = control.ICON.md,
+				h = control.ICON.md,
 				items = "center",
 				justify = "center",
 				color = `$zeron.status.{s.status}`,
@@ -1450,17 +1449,17 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		if not said then
 			return nil
 		end
-		return ui.text { said, literal = true, shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary", tabular = true }
+		return Text { said, style = "footnote", tone = "tertiary", shrink = 0, tabular = true }
 	end
 	local function tag(text: string): Node
 		return ui.row {
 			shrink = 0,
-			h = 16,
+			h = sizes.CHIP_SM,
 			px = "$space.1",
 			items = "center",
 			rounded = "$radius.sm",
 			bg = "$zeron.secondary.bg",
-			ui.text { text, literal = true, text_size = "$font.size.xs", color = "$text.tertiary" },
+			Text { text, style = "footnote", tone = "tertiary" },
 		}
 	end
 	local function live(id: string, key: string, text: string, style: TextStyle): Node
@@ -1498,7 +1497,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 					grow = 1,
 				},
 				if r.count and r.count > 9
-					then ui.text { count(r.count), text_size = "$font.size.xs", color = "$text.disabled", tabular = true }
+					then Text { count(r.count), style = "footnote", color = "$text.disabled", tabular = true }
 					else nil,
 			}
 		end
@@ -1527,7 +1526,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 					end
 					waiting = ui.after((r.count or 1) * 90, function()
 						waiting = nil
-						breathing = anime.animate(breath, { value = 0.9, duration = 700, ease = "inOutSine", loop = true, alternate = true })
+						breathing = anime.animate(breath, { value = 0.9, duration = motion.AMBIENT.breathe, ease = "inOutSine", loop = true, alternate = true })
 					end)
 				end,
 				ui.row {
@@ -1538,7 +1537,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 					items = "center",
 					opacity = breath,
 					ui.div { w = SLOT, h = SLOT, shrink = 0, rounded = "$radius.sm", bg = "$zeron.secondary.bg" },
-					ui.div { w = widths[r.count or 1], h = 10, rounded = "$radius.sm", bg = "$zeron.secondary.bg" },
+					ui.div { w = widths[r.count or 1], h = LOADING_BAR, rounded = "$radius.sm", bg = "$zeron.secondary.bg" },
 				},
 			}
 		end
@@ -1551,8 +1550,8 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		local label: string? = nil
 		if r.kind == "more" then
 			label = locale.s("ds.command_palette.show_all_n", { n = count(r.count or 0), what = string.lower(title_text(r.title or "")) })
-			table.insert(content, ui.div { w = SLOT, h = SLOT, shrink = 0, items = "center", justify = "center", color = "$text.tertiary", Icon { name = "list", size = 14 } })
-			table.insert(content, FadeText { label, grow = 1, text_size = "$font.size.md", color = "$text.secondary" })
+			table.insert(content, ui.div { w = SLOT, h = SLOT, shrink = 0, items = "center", justify = "center", color = "$text.tertiary", Icon { name = "list", size = "sm" } })
+			table.insert(content, FadeText { label, style = "body", grow = 1, color = "$text.secondary" })
 			table.insert(content, Kbd { keys = "tab", tone = "quiet" })
 		else
 			local item = r.item :: Item
@@ -1561,13 +1560,13 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			if s then
 				tall = true
 				local line: { Node } = {
-					live(item.id, "label", item.label, { text_size = "$font.size.md", color = if s.archived then "$text.secondary" else "$text.primary", grow = 1 }),
+					live(item.id, "label", item.label, { style = "body", color = if s.archived then "$text.secondary" else "$text.primary", grow = 1 }),
 				}
 				if s.archived then
 					table.insert(line, tag(locale.s("ds.command_palette.archived")))
 				end
 				if s.pr then
-					table.insert(line, pr_badge(s.pr))
+					table.insert(line, Badge.PullRequest { state = (s.pr.state or "open") :: any, number = s.pr.number, size = "sm" })
 				end
 				local corner = standing(s)
 				if corner then
@@ -1583,7 +1582,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 							shrink = if last then 1 else 0,
 							min_w = 0,
 							icon,
-							live(item.id, key, text, { text_size = "$font.size.xs", color = "$text.tertiary", shrink = if last then 1 else 0 }),
+							live(item.id, key, text, { style = "footnote", color = "$text.tertiary", shrink = if last then 1 else 0 }),
 						}
 					)
 				end
@@ -1591,13 +1590,13 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 					part(Tile { label = s.project, hue = s.hue, src = s.src, emoji = s.emoji, size = 12, project = s.project_id }, "project", s.project, s.branch == nil and s.device == nil)
 				end
 				if s.branch then
-					part(ui.div { color = "$text.tertiary", Icon { name = "git-branch", size = 11 } }, "branch", s.branch, s.device == nil)
+					part(ui.div { color = "$text.tertiary", Icon { name = "git-branch", size = "xxs" } }, "branch", s.branch, s.device == nil)
 				end
 				if s.device then
-					part(ui.div { color = "$text.tertiary", Icon { name = if s.device == "Cloud" then "cloud" else "monitor", size = 11 } }, "device", s.device, true)
+					part(ui.div { color = "$text.tertiary", Icon { name = if s.device == "Cloud" then "cloud" else "monitor", size = "xxs" } }, "device", s.device, true)
 				end
 				table.insert(content, glyph(item))
-				local detail_row: { [any]: any } = { w_full = true, h = 16, gap = "$space.3", items = "center", overflow = "hidden" }
+				local detail_row: { [any]: any } = { w_full = true, h = DETAIL_H, gap = "$space.3", items = "center", overflow = "hidden" }
 				for _, node in detail do
 					table.insert(detail_row, node)
 				end
@@ -1608,9 +1607,9 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 				table.insert(content, ui.column { grow = 1, min_w = 0, gap = "$zeron.space.hair", ui.row(line_row), ui.row(detail_row) })
 			else
 				table.insert(content, glyph(item))
-				table.insert(content, live(item.id, "label", item.label, { text_size = "$font.size.md", color = "$text.primary", grow = 1 }))
+				table.insert(content, live(item.id, "label", item.label, { style = "body", color = "$text.primary", grow = 1 }))
 				if item.hint then
-					table.insert(content, ui.text { item.hint, literal = true, shrink = 0, text_size = "$font.size.sm", color = "$text.tertiary" })
+					table.insert(content, Text { item.hint, style = "caption", tone = "tertiary", shrink = 0 })
 				end
 				if item.shortcut then
 					table.insert(content, Kbd { keys = item.shortcut, tone = "quiet" })
@@ -1619,7 +1618,8 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 					table.insert(content, Menu.check(item.checked))
 				end
 				if item.toggle then
-					table.insert(content, ui.div { shrink = 0, scale = 0.75, pointer_events = "none", Switch { value = item.toggle, label = item.label } })
+					-- (The row takes the click: the switch only shows it.)
+					table.insert(content, ui.div { shrink = 0, pointer_events = "none", Switch { value = item.toggle, label = item.label, size = "sm" } })
 				end
 				if item.page then
 					table.insert(content, Menu.chevron())
@@ -1637,6 +1637,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			rounded = row_corner,
 			cursor = "pointer",
 			role = "option",
+			id = `palette-option-{key}`,
 			label = label,
 			selected = lit,
 			on_pointer_move = function()
@@ -1655,13 +1656,13 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			end, function()
 				return ui.div {
 					layout_id = "palette-highlight",
-					layout_duration = SLIDE_MS,
-					layout_ease = SLIDE_EASE,
+					layout_duration = motion.d("fast"),
+					layout_ease = motion.CURVES.enter,
 					w_full = true,
 					h_full = true,
 					rounded = row_corner,
 					bg = "$zeron.menu.selected",
-					border = 1,
+					border = control.HAIRLINE,
 					border_color = "$border.subtle",
 				}
 			end, { absolute = true, left = 0, right = 0, top = 0, bottom = 0 }),
@@ -1674,9 +1675,11 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 
 	local list = ui.list {
 		id = "palette-list",
+		role = "listbox",
+		label = locale.t("ds.command_palette.search"),
 		ref = list_ref,
 		w_full = true,
-		h = motion.tween(ui.computed(list_h), GROW),
+		h = motion.tween(ui.computed(list_h), motion.step("fast", "enter")),
 		offset = offset,
 		heights = function(): { number }
 			rev:get()
@@ -1747,15 +1750,13 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			shader_params = ascii.quiet("$text.tertiary", 0.12, { 220, 40 }),
 			on_mount = ascii.drift,
 		},
-		ui.text {
+		Text {
 			function(): string
-				return string.upper(control.text(note().title) or "")
+				return control.text(note().title) or ""
 			end,
 			literal = true,
-			font = "$font.mono",
-			text_size = "$font.size.xs",
-			letter_spacing = 1,
-			color = "$text.secondary",
+			style = "label",
+			tone = "secondary",
 		},
 		ui.show(function(): boolean
 			return note().hint ~= nil
@@ -1767,7 +1768,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			tone = "tertiary",
 			align = "center",
 			wrap = true,
-			max_w = 380,
+			max_w = EMPTY_MAX,
 		}),
 	}
 
@@ -1807,7 +1808,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 			items = "center",
 			shrink = 0,
 			keys,
-			ui.text { what, literal = true, text_size = "$font.size.xs", color = if strong then "$text.secondary" else "$text.tertiary" },
+			Text { what, style = "footnote", color = if strong then "$text.secondary" else "$text.tertiary" },
 		}
 	end
 	local footer = ui.row {
@@ -1840,18 +1841,16 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		gap = 0,
 		rounded = "$radius.xl",
 		overflow = "hidden",
-		bg = function()
-			return if material.see_through() then "$zeron.palette.tint" else "$zeron.palette.solid"
-		end,
-		backdrop_blur = function()
-			return if material.see_through() then "$zeron.menu.blur" else 0
-		end,
-		border = 1,
+		-- Frosted: the palette's glass over a blur of the page under it.
+		-- Opaque: a solid card.
+		bg = material.pick("$zeron.palette.tint", "$zeron.palette.solid"),
+		backdrop_blur = material.frosted_blur(),
+		border = control.HAIRLINE,
 		border_color = "$border",
 		inset_shadow = "$zeron.highlight",
 		shadow = "$zeron.menu.shadow",
 		on_mount = function(el)
-			local opening: ElementParams = { opacity = { 0, 1 }, scale = { 0.97, 1 }, duration = OPEN.duration, ease = OPEN.ease }
+			local opening: ElementParams = motion.timed({ opacity = { 0, 1 }, scale = { 0.97, 1 }, ease = motion.SNAPPY.ease }, "base")
 			anime.animate(el, motion.params(opening))
 		end,
 		search,
@@ -1873,10 +1872,12 @@ local Palette = ui.component(function(props: Props): Node
 		open = props.open,
 		label = locale.t("ds.command_palette.label"),
 		placement = { x = "center", y = "start", inset = { TOP, 0, 0, 0 } },
-		w = W,
+		w = "$zeron.palette.width",
 		p = 0,
 		gap = 0,
-		bg = "#00000000",
+		-- The card draws its own glass (so it can open with a scale); the
+		-- panel under it is bare.
+		bg = "transparent",
 		rounded = "$radius.xl",
 		build = function()
 			return Body { open = props.open, root = props.root, recent_state = recent }

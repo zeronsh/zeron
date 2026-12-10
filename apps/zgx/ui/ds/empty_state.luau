@@ -1,5 +1,8 @@
 local Button = require("@self/button")
 local Icon = require("@self/icon")
+local Text = require("@self/text")
+local control = require("@self/control")
+local sizes = require("@self/sizes")
 
 export type Action = { label: string | Message | () -> string, on_click: (() -> ())?, icon: Icon.Name? }
 export type Props = {
@@ -27,10 +30,10 @@ return function(props: Props): Node
 			justify = "center",
 			rounded = "$radius.xl",
 			bg = "$zeron.secondary.bg",
-			border = 1,
+			border = control.HAIRLINE,
 			border_color = "$border.subtle",
 			color = "$text.secondary",
-			Icon { name = props.icon, size = if sm then 18 else 20 },
+			Icon { name = props.icon, size = if sm then "lg" else "xl" },
 		}
 	end
 	local actions: { Node } = {}
@@ -40,7 +43,7 @@ return function(props: Props): Node
 			tone = "secondary",
 			size = if sm then "sm" else "md",
 			on_click = a.on_click,
-			if a.icon then ui.div { y = -0.5, Icon { name = a.icon, size = if sm then 14 else 16 } } else nil,
+			if a.icon then ui.div { y = control.NUDGE, Icon { name = a.icon, size = if sm then "sm" else "md" } } else nil,
 			a.label,
 		})
 	end
@@ -59,25 +62,21 @@ return function(props: Props): Node
 		ui.column {
 			items = "center",
 			gap = "$space.1",
-			max_w = 340,
-			ui.text {
+			max_w = sizes.EMPTY_WORDS,
+			Text {
 				props.title,
 				literal = true,
+				style = if sm then "body_strong" else "heading",
 				align = "center",
-				text_size = if sm then "$font.size.md" else "$font.size.lg",
-				line_height = if sm then "$font.line.md" else "$font.line.lg",
-				weight = "$font.weight.medium",
-				color = "$text.primary",
 				wrap = true,
 			},
 			if props.body
-				then ui.text {
+				then Text {
 					props.body,
 					literal = true,
+					style = if sm then "caption" else "paragraph",
+					tone = "secondary",
 					align = "center",
-					text_size = if sm then "$font.size.sm" else "$font.size.md",
-					line_height = if sm then "$font.line.sm" else 20,
-					color = "$text.secondary",
 					wrap = true,
 				}
 				else nil,

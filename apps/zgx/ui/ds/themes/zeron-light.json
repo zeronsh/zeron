@@ -115,7 +115,7 @@
 			"sidebar": { "tint": "#1a1a1a0d" },
 			// A panel's tab: shipping's `tab_frame` wash(0.10) chosen, `tab`'s
 			// wash(0.06) under the pointer (hsla(0, 0, 0.10, a)).
-			"tab": { "selected": "#1a1a1a1a", "hover": "#1a1a1a0f" },
+			"tab": { "selected": "{zeron.selected.flat.bg}", "hover": "#1a1a1a0f" },
 			// Code: the same hues as dark, at deep steps (700; 600 for the
 			// warm ones, which go muddy deeper), so each reads as ink on white
 			// paper and on pale glass. The structure is the text's ink, fainter.
@@ -132,6 +132,7 @@
 				"inserted": "{palette.green.700}", "deleted": "{palette.red.600}", "hunk": "{palette.violet.700}", "meta": "alpha({text.primary}, 0.62)"
 			},
 			"edge": "#0000002e",
+			"image_edge": "#0000001a",
 			// White tiles on a light window: the edge is a dark hairline.
 			"mark": { "border": "#0000001c" },
 			// No light from above on white: the hairline does the work.
@@ -165,7 +166,7 @@
 			// Menus and dropdowns: a faint cool grey over macOS's popover
 			// material (near-opaque white in light), so it reads as frost, not
 			// a white sheet.
-			"menu": { "tint": "#ffffff73", "solid": "#fbfbfc", "shadow": "0 18 48 0 #0000001c", "selected": "#0000000f" },
+			"menu": { "tint": "#ffffff73", "solid": "#fbfbfc", "shadow": "0 18 48 0 #0000001c", "selected": "{zeron.selected.flat.bg}" },
 			// The composer: whiter glass than the window, a cool slate
 			// hairline; opaque, white on a soft shadow.
 			// Line glyphs a touch heavier than dark's 1.17: dark lines on
@@ -213,7 +214,7 @@
 			// stays light), the picture lifted off it by a soft shadow so a
 			// white screenshot keeps its edge.
 			"lightbox": { "scrim": "#f3f3f5eb", "shadow": "0 10 40 0 #00000024" },
-			"composer": { "tint": "#ffffff59", "tray": { "tint": "{zeron.composer.tint}" }, "solid": "#ffffff", "edge": "#3b475a1f", "shadow": "0 10 28 0 #00000017" },
+			"composer": { "tint": "#ffffff59", "solid": "#ffffff", "edge": "#3b475a1f", "shadow": "0 10 28 0 #00000017" },
 			// Frosted, as Zeron's (crates/ui/src): menus, popovers, the palette and
 			// dialogs the composer's dark tint / the overlay glass (popover.rs
 			// `surface_bg`), the island its overlay glass (shell.rs, theme.rs
@@ -249,6 +250,8 @@
 			// The accent presets a person can choose (crates/theme AccentPreset),
 			// each at this theme's step: deeper on light.
 			"accents": { "default": "#7a55c4", "zeron": "{palette.violet.600}", "orange": "{palette.orange.600}", "amber": "{palette.amber.600}", "green": "{palette.green.600}", "cyan": "{palette.cyan.600}", "blue": "{palette.blue.600}", "pink": "{palette.pink.600}" },
+			// What follows a preset accent: under the pointer, pressed, and as ink on a wash.
+			"accent_set": { "zeron": { "hover": "{palette.violet.700}", "active": "{palette.violet.800}", "ink": "{palette.violet.600}" }, "orange": { "hover": "{palette.orange.700}", "active": "{palette.orange.800}", "ink": "{palette.orange.600}" }, "amber": { "hover": "{palette.amber.700}", "active": "{palette.amber.800}", "ink": "{palette.amber.600}" }, "green": { "hover": "{palette.green.700}", "active": "{palette.green.800}", "ink": "{palette.green.600}" }, "cyan": { "hover": "{palette.cyan.700}", "active": "{palette.cyan.800}", "ink": "{palette.cyan.600}" }, "blue": { "hover": "{palette.blue.700}", "active": "{palette.blue.800}", "ink": "{palette.blue.600}" }, "pink": { "hover": "{palette.pink.700}", "active": "{palette.pink.800}", "ink": "{palette.pink.600}" } },
 			// A dialog: the menu's frost over a light dim (a dark one turns a
 			// pale window muddy).
 			"dialog": { "tint": "{zeron.menu.tint}", "shadow": "0 24 64 0 #00000029" }

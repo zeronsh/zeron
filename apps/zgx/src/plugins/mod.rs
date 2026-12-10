@@ -1855,6 +1855,29 @@ pub fn builtin_dir() -> PathBuf {
     crate::ui_dir().parent().map(|p| p.join("plugins-builtin")).unwrap_or_default()
 }
 
+/// The gallery's window alone: the Git and GitHub plugins' modules and words,
+/// for its pages that draw their real screens on a fake host
+/// (ui/demos/git_host.luau), and a network that answers nothing, so no page
+/// can reach GitHub.
+pub fn lend_to_gallery(host: ScriptHost) -> ScriptHost {
+    let dir = builtin_dir();
+    let host = host.package("plugins_builtin", dir.clone());
+    for id in ["git", "github"] {
+        locales::publish(&host, id, &dir.join(id));
+    }
+    host.fetcher(|_: zgx_script::Request| async {
+        Ok(zgx_script::Response { status: 404, headers: Vec::new(), body: Vec::new() })
+    });
+    host
+}
+
+/// Development only: the plugin folders `ZERON_ZGX_DEV_PLUGINS` names
+/// (`:`-separated) loaded into a window opened by entry (a fixture), each
+/// on and granted what its manifest asks, with no engine: for drawing a
+/// plugin in a fixture (`zeron-zgx github_capture_fixture.luau --inspect`).
+/// Its own actions are heard and dropped; the fixture plays the host.
+/// `ZERON_ZGX_DEV_GITHUB` names a JSON file that plays GitHub for them
+/// (`dev_github`).
 pub fn dev_plugins(host: &ScriptHost) {
     let Some(dirs) = crate::dev::switch("ZERON_ZGX_DEV_PLUGINS") else { return };
     expose_surface(host);

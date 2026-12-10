@@ -1,6 +1,7 @@
 --!strict
 
 local Surface = require("@self/surface")
+local control = require("@self/control")
 
 export type Props = {
 	selected: (() -> boolean)?,
@@ -12,6 +13,9 @@ export type Props = {
 	provide: { [string]: any }?,
 	role: string?,
 	h: any?,
+	-- Its own corner, on glass or inset in a card (nested in the card's); by
+	-- default none, the card's corner clipping it.
+	rounded: any?,
 	[number]: Node,
 }
 
@@ -35,6 +39,10 @@ function M.ListRow(props: Props): Node
 		border = 0,
 		w_full = true,
 		h = props.h,
+		-- A list's line, the menus' (ds/control); the ring over its edge
+		-- (its card clips it).
+		min_h = control.ROW,
+		ring = on_click ~= nil,
 		shrink = 0,
 		on_key = if on_click
 			then function(e: any): boolean?
@@ -46,6 +54,9 @@ function M.ListRow(props: Props): Node
 			end
 			else nil,
 	}
+	if props.rounded then
+		box.rounded = props.rounded
+	end
 	for i, child in props :: any do
 		if type(i) == "number" then
 			box[i] = child

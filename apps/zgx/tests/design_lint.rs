@@ -79,24 +79,28 @@ fn findings(app: &TestApp) -> Vec<String> {
 fn gallery_pages(app: &mut TestApp) -> Vec<String> {
     let tree = app.tree();
     let mut names = Vec::new();
-    let mut in_nav = false;
+    let mut nav_depth: Option<usize> = None;
     for line in tree.lines() {
         let depth = line.len() - line.trim_start().len();
-        if !in_nav && line.trim_start().contains(" scroll ") && depth <= 4 {
-            in_nav = true;
-            continue;
-        }
-        if in_nav {
-            if depth <= 2 {
-                break;
-            }
-            let line = line.trim_start();
-            if let Some(at) = line.find(" button \"") {
-                let rest = &line[at + 9..];
-                if let Some(end) = rest.find('"') {
-                    names.push(rest[..end].to_owned());
+        // Its sidebar (styleguide/nav, in `#styleguide-sidebar`): a button a page.
+        match nav_depth {
+            None if line.contains("#styleguide-sidebar") => nav_depth = Some(depth),
+            Some(d) if depth <= d => break,
+            Some(_) => {
+                let line = line.trim_start();
+                // (A chapter's header and the find row are buttons with an id; a
+                // page's row has none.)
+                if line.contains(" #") {
+                    continue;
+                }
+                if let Some(at) = line.find(" button \"") {
+                    let rest = &line[at + 9..];
+                    if let Some(end) = rest.find('"') {
+                        names.push(rest[..end].to_owned());
+                    }
                 }
             }
+            None => {}
         }
     }
     names

@@ -17,12 +17,14 @@ local fit = require("@app/screens/shell/fit")
 local motion = require("@ds/motion")
 local boundary = require("@app/screens/shell/boundary")
 local control = require("@ds/control")
+local sizes = require("@ds/sizes")
 local locale = require("@ds/locale")
 local hue = require("@ds/orch_hue")
 local ds_session_row = require("@ds/session_row")
 local activity = require("@app/screens/shell/activity")
 local plugins = require("@account/plugins")
 local ChatMenu = require("@app/screens/shell/chat_menu")
+local Text = require("@ds/text")
 
 export type Props = {
 	collapsed: State<boolean>,
@@ -31,6 +33,8 @@ export type Props = {
 	island: boolean?,
 	top: (number | () -> number)?,
 	card: boolean?,
+	-- A plain column rather than a card (ds.Sidebar's `flat`).
+	flat: boolean?,
 }
 
 local shared = {
@@ -679,6 +683,8 @@ local function project_filter(): Node
 			shrink = 0,
 			ds.Dropdown {
 				value = value :: any,
+				-- (Its name, to assistive technology.)
+				label = ui.t("shell.sidebar.project_filter.label"),
 				icon = "folder",
 				search = function(): string
 					return locale.s("shell.sidebar.project_filter.search")
@@ -743,7 +749,9 @@ local function filter_notice(): Node
 			px = "$space.2",
 			gap = "$space.2",
 			items = "start",
-			ui.text { says, grow = 1, min_w = 0, wrap = true, text_size = "$font.size.xs", color = "$text.tertiary" },
+			-- (Said whole, over two lines if it needs them: it's why the
+			-- list is short.)
+			Text { says, style = "footnote", tone = "tertiary", grow = 1, min_w = 0, wrap = true },
 			ds.Link {
 				ui.t("shell.sidebar.filter.show_all") :: any,
 				tone = "quiet",
@@ -797,7 +805,7 @@ local function connection_line(): Node
 			items = "center",
 			ui.row {
 				shrink = 0,
-				w = 12,
+				w = control.ICON.xs,
 				items = "center",
 				ui.presence(function(): string
 					return if connection() == "reconnecting" then "ring" else "dot"
@@ -805,7 +813,7 @@ local function connection_line(): Node
 					if glyph == "ring" then
 						return ui.div { shrink = 0, status.StatusIcon { kind = "connecting", size = 10 } }
 					end
-					return ui.div { shrink = 0, w = 5, h = 5, rounded = "$radius.full", bg = "$warning" }
+					return ui.div { shrink = 0, w = control.DOT.sm, h = control.DOT.sm, rounded = "$radius.full", bg = "$warning" }
 				end),
 			},
 			ds.FadeText {
@@ -813,8 +821,8 @@ local function connection_line(): Node
 					local key = CONNECTION[connection() or ""]
 					return if key then locale.s(key) else ""
 				end,
+				style = "footnote",
 				grow = 1,
-				text_size = "$font.size.xs",
 				color = "$text.tertiary",
 			},
 		}
@@ -858,22 +866,15 @@ function star(): Node
 		function(): boolean
 			return not starred:get()
 		end,
-		ui.row {
+		-- A chip of the accent: its × as far from the chip's edge at the end
+		-- as from its top and foot, concentric.
+		ds.FootNotice {
 			id = "star-banner",
 			role = "link",
 			label = ui.t("shell.sidebar.star"),
-			w_full = true,
-			h = ui.raw(30, "a sidebar row's height (ds/sidebar's SLOT)"),
-			shrink = 0,
-			pl = "$space.2",
-			pr = "$space.1",
-			gap = "$zeron.space.tight",
-			items = "center",
-			rounded = "$radius.lg",
-			bg = "$zeron.tone.accent.wash",
-			hover = { bg = "$zeron.tone.accent.edge" },
-			color = "$zeron.tone.accent.ink",
-			cursor = "pointer",
+			tone = "accent",
+			icon = "star-bold",
+			text = ui.t("shell.sidebar.star"),
 			on_click = function()
 				ui.invoke("open_url", REPO)
 				away()
@@ -884,9 +885,7 @@ function star(): Node
 				ui.invoke("open_url", REPO)
 				away()
 			end),
-			ui.div { shrink = 0, y = 0.5, ds.Icon { name = "star-bold", size = 12 } },
-			ui.text { ui.t("shell.sidebar.star"), grow = 1, min_w = 0, text_size = "$font.size.xs", weight = "$font.weight.medium" },
-			ui.div {
+			trail = ui.div {
 				theme = { zeron = { icon_button = { radius = control.nest("$radius.lg", "$space.1") } } },
 				ds.IconButton { icon = "close", label = ui.t("common.dismiss"), tooltip = locale.s("common.dismiss"), size = "sm", tone = "quiet", on_click = away },
 			},
@@ -1235,21 +1234,20 @@ local function project_dialogs(): Node
 				return if #acting_checkouts() > 1 then "several" else "one"
 			end, function(kind: string): Node
 				if kind == "one" then
-					return ui.text { removing, w_full = true, wrap = true, text_size = "$font.size.md", line_height = 20, color = "$text.secondary" }
+					return Text { removing, style = "paragraph", tone = "secondary", w_full = true, wrap = true }
 				end
 				return ui.column {
 					w_full = true,
 					gap = "$space.3",
-					ui.text {
+					Text {
 						function(): string
 							local p = project_of(project_acting:get())
 							return locale.s("shell.sidebar.project.removing_where", { name = if p then p.name else "" })
 						end,
+						style = "paragraph",
+						tone = "secondary",
 						w_full = true,
 						wrap = true,
-						text_size = "$font.size.md",
-						line_height = 20,
-						color = "$text.secondary",
 					},
 					ui.each(ui.computed(acting_checkouts), function(q: any): Node
 						return ds.Checkbox {
@@ -1323,7 +1321,8 @@ local function delete_dialog(): Node
 				end
 			end,
 		},
-		ui.text { says, w_full = true, wrap = true, text_size = "$font.size.md", line_height = 20, color = "$text.secondary" },
+		-- (As its own body line, but following the session.)
+		Text { says, style = "paragraph", tone = "secondary", w_full = true, wrap = true },
 	}
 end
 
@@ -1733,7 +1732,7 @@ M.Sidebar = ui.component(function(props: Props): Node
 	if not props.island then
 		M.card:set(nil)
 	end
-	local card = not props.island and props.card ~= false
+	local card = not props.island and props.card ~= false and not props.flat
 	local bar = ds.Sidebar {
 		compact = shared.compact,
 		organize = shared.organize :: any,
@@ -1764,6 +1763,8 @@ M.Sidebar = ui.component(function(props: Props): Node
 		user = user,
 		top = props.top,
 		card = card,
+		flat = props.flat,
+		-- (A device's "+", inside a project's group: on that device too.)
 		on_new = function(project: string?, device: string?)
 			route.new_chat(if device then project else checkout_here(project), if device then device_named(device, project) else nil)
 		end,
@@ -1842,16 +1843,17 @@ M.Sidebar = ui.component(function(props: Props): Node
 		pl = if card
 			then function(): number
 				local shown = view.sidebar_shown:get()
-				return ui.raw(math.min(5, shown), "the window's gap before its card")
+				return ui.raw(math.min(sizes.FRAME.edge, shown), "the window's gap before its card, going with the sidebar's last points")
 			end
 			else nil,
 	}
 	if card then
+		-- (That gap's top moves the window, as the bar beside it does.)
 		table.insert(holder, ui.div {
 			absolute = true,
 			left = 0,
 			top = 0,
-			w = ui.raw(5, "the window's gap"),
+			w = sizes.FRAME.edge,
 			h = function(): number
 				return ui.raw(ds.TitleBar.bar_height(), "the top bar")
 			end,

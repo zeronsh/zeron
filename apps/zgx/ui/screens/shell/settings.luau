@@ -1,6 +1,7 @@
 -- Settings, in the main window's page: its pages listed at the left, the one open beside them (the route's `settings/:page`).
 
 local motion = require("@ds/motion")
+local control = require("@ds/control")
 local ds = require("@ds")
 local route = require("@app/screens/shell/route")
 
@@ -80,7 +81,10 @@ function M.add(page: Page)
 	order:set(ids)
 end
 
-local TITLE_H = 38
+-- The list's width (the sidebar's least), and the title bar's strip over
+-- the window (Zeron's: the window's buttons sit in it).
+local TITLE_H = require("@app/screens/chat/dock").TITLE_H
+-- The group the pages that come and go list ahead of.
 local EXTRAS_BEFORE = "Zeron"
 
 M.add {
@@ -194,6 +198,8 @@ function M.View(props: { inset: boolean?, collapsed: State<boolean>? }?): Node
 			M.scroll:set(y)
 		end
 	end)
+	-- The page's width as laid out, for its gutters.
+	local page_w = ui.use_state(0)
 	ui.effect(function()
 		local want = M.scroll:get()
 		if settled and math.abs(want - shown:peek()) > 0.5 then
@@ -212,14 +218,17 @@ function M.View(props: { inset: boolean?, collapsed: State<boolean>? }?): Node
 			h_full = true,
 			shrink = 0,
 			relative = true,
-			rounded = if inset then "$zeron.inset.radius" else nil,
+			rounded = if inset then control.PANE.rounded else nil,
+			border = if inset then control.PANE.border else nil,
+			border_color = if inset then control.PANE.border_color else nil,
+			border_over = if inset then true else nil,
 			bg = if inset then "$zeron.inset.bg" else nil,
 			border = if inset then 1 else nil,
 			border_color = if inset then "$zeron.inset.edge" else nil,
 			overflow = if inset then "hidden" else nil,
 			w = if inset
 				then function(): number
-					return ui.raw(list_open:get() * list_w(), "the list's width, folding")
+					return list_open:get() * list_w()
 				end
 				else nil,
 			mr = if inset
@@ -326,10 +335,10 @@ function M.View(props: { inset: boolean?, collapsed: State<boolean>? }?): Node
 					return (require("@app/screens/shell/view") :: any).expanded:get() == true
 				end
 				else nil,
-			rounded = if inset then "$zeron.inset.radius" else nil,
+			rounded = if inset then control.PANE.rounded else nil,
 			bg = if inset then "$zeron.inset.bg" else nil,
-			border = if inset then 1 else nil,
-			border_color = if inset then "$zeron.inset.edge" else nil,
+			border = if inset then control.PANE.border else nil,
+			border_color = if inset then control.PANE.border_color else nil,
 			overflow = if inset then "hidden" else nil,
 			if inset then nil else ui.div { id = "settings-drag", h = TITLE_H, w_full = true, shrink = 0, window_drag = true },
 			ui.scroll {
@@ -346,11 +355,17 @@ function M.View(props: { inset: boolean?, collapsed: State<boolean>? }?): Node
 					hook = "settings.page",
 					on_resize = function(size)
 						laid_out(size.h)
+						if math.abs(page_w:peek() - size.w) >= 1 then
+							page_w:set(size.w)
+						end
 					end,
 					w_full = true,
-					px = "$space.6",
-					pt = "$space.4",
-					pb = "$space.8",
+					-- (A page's gutters, by how wide its card is: ds/layout.)
+					px = function(): string
+						return ds.page.gutter(page_w:get())
+					end,
+					pt = ds.page.top,
+					pb = ds.page.bottom,
 					items = "center",
 					ui.presence(function(): string
 						local id = route.current:get().page

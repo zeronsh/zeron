@@ -1,3 +1,14 @@
+-- Text that doesn't fit fades out at its end, never cut to "…": the
+-- design system's one way to truncate. It fades only while it overflows (a
+-- label that fits ends crisp), measured as it lays out.
+--
+-- `FadeText { title, grow = 1, text_size = "$font.size.md" }` (the first entry:
+-- a string, a message, a state or a function). Text props style it; `grow`, `shrink`,
+-- `basis`, `w`, `w_full`, `min_w`, `max_w` and the margins go to its box. `fade`: the
+-- fade's length (24 points); `roll = true`: a RollText (it rolls as it
+-- changes; `glide = false` as RollText takes it). `style` and `tone`: as
+-- ds.Text's (`FadeText { name, style = "caption", tone = "tertiary" }`).
+
 local RollText = require("@self/roll_text")
 
 local BOX = {
@@ -16,15 +27,35 @@ local BOX = {
 	opacity = true,
 }
 
+-- A ds.Text tone's ink.
+local TONE: { [string]: string } = {
+	primary = "$text.primary",
+	secondary = "$text.secondary",
+	tertiary = "$text.tertiary",
+	accent = "$accent",
+	danger = "$danger",
+}
+
 return ui.component(function(props: { [any]: any }): Node
 	local clip, text = ui.ref(), ui.ref()
 	local fade = props.fade or 24
 	local box: { [any]: any } = {}
 	local style: { [any]: any } = {}
+	-- `style` and `tone` as ds.Text takes them (a style's name, as it's
+	-- built): its size, line, weight and font, and the tone's ink, under
+	-- any of those given by hand.
+	if type(props.style) == "string" then
+		for k, v in require("@self/text_styles").spec(props.style) :: any do
+			style[k] = v
+		end
+	end
+	if props.tone then
+		style.color = TONE[props.tone]
+	end
 	for k, v in props do
 		if BOX[k] then
 			box[k] = v
-		elseif k ~= "fade" and k ~= "roll" and k ~= "children" and k ~= "truncate" then
+		elseif k ~= "fade" and k ~= "roll" and k ~= "children" and k ~= "truncate" and k ~= "style" and k ~= "tone" then
 			style[k] = v
 		end
 	end

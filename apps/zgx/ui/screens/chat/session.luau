@@ -1,6 +1,7 @@
 -- A session's page: its conversation, virtualized (ds/transcript), a reply streaming into it in place, and room at its foot for the composer, which docks there (s
 
 local ds = require("@ds")
+local sizes = require("@ds/sizes")
 local T = require("@ds/transcript")
 local store = require("@app/screens/chat/store")
 local route = require("@app/screens/shell/route")
@@ -70,8 +71,8 @@ local function loading(): Node
 				return prefs.conversation_width:get()
 			end,
 			gap = "$space.3",
-			ui.row { w_full = true, justify = "end", ds.Skeleton { w = 220, h = 36, rounded = "$zeron.prose.bubble.radius" } },
-			ds.Skeleton { w = 120 },
+			ui.row { w_full = true, justify = "end", ds.Skeleton { w = sizes.PLACEHOLDER.bubble.w, h = sizes.PLACEHOLDER.bubble.h, rounded = "$zeron.prose.bubble.radius" } },
+			ds.Skeleton { w = sizes.PLACEHOLDER.short },
 			ds.Skeleton { w_full = true },
 			ds.Skeleton { w = "80%" },
 			ds.Skeleton { w = "60%" },

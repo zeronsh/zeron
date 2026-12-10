@@ -18,7 +18,7 @@ return {
 	demo = function()
 		return kit.page(
 			kit.block(
-				"WITH A LABEL AND A HINT",
+				"With a label and a hint",
 				ui.row {
 					gap = "$space.6",
 					items = "start",
@@ -56,7 +56,7 @@ return {
 				}
 			),
 			kit.block(
-				"SIZES",
+				"Sizes",
 				kit.row(
 					ds.TextField { value = small, size = "sm", placeholder = "Small", w = 180 },
 					ds.TextField { value = url, placeholder = "Medium", w = 200 },
@@ -64,7 +64,7 @@ return {
 				)
 			),
 			kit.block(
-				"PIECES",
+				"Pieces",
 				kit.row(
 					ds.TextField { value = token, icon = "lock-keyhole-unlocked", clearable = true, w = 240, name = "Token" },
 					ds.TextField { value = url, placeholder = "Jump to…", icon = "map-arrow-right", trailing = ds.Kbd { keys = "cmd+k" }, w = 220 },

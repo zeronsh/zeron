@@ -64,7 +64,7 @@ return ui.component(function(props: { [any]: any }): Node
 		elseif type(v) == "string" and string.sub(v, 1, 1) == "$" then
 			return (ui.theme.get(string.sub(v, 2)) :: number?) or 13
 		end
-		return (ui.theme.get("font.size.md") :: number?) or 13
+		return (ui.theme.get("font.size.md") :: number)
 	end
 	local function text(s: string, extra: { [any]: any }?): Node
 		local p = table.clone(style)

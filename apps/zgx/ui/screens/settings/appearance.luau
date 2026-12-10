@@ -14,6 +14,7 @@ local motion = require("@ds/motion")
 local prefers = require("@ds/prefers")
 local themes = require("@app/screens/themes/state")
 local route = require("@app/screens/shell/route")
+local control = require("@ds/control")
 
 local M = {}
 
@@ -42,9 +43,7 @@ search.index(M.ID, ui.t("settings.appearance.title"), ui.t("settings.appearance.
 	{ key = "effect", title = ui.t("settings.appearance.effect.label"), section = ui.t("settings.appearance.new_chat"), terms = ui.t("settings.appearance.effect.terms") },
 })
 
-local function row(key: string, props: any): Node
-	return search.anchor(key, ds.Settings.Row(props))
-end
+local row = search.row
 
 local function settings_rule(): Node
 	if ds.Settings.Rule then
@@ -85,7 +84,7 @@ local function font_picker(kind: "interface" | "code", value: State<string>, lab
 	return ds.Dropdown {
 		value = value :: any,
 		label = label,
-		width = 280,
+		width = "$zeron.menu.panel_width",
 		search = ui.t("settings.appearance.font_search"),
 		on_open = ask_fonts,
 		items = function(): { any }
@@ -124,8 +123,8 @@ local function thumbnail(): Node
 		shrink = 0,
 		rounded = "$radius.md",
 		overflow = "hidden",
-		border = 1,
-		border_color = "$border",
+		border = control.HAIRLINE,
+		border_color = "$zeron.image_edge",
 		bg = "$zeron.secondary.bg",
 		ui.presence(function(): string
 			local image = appearance.image:get()
@@ -269,7 +268,6 @@ local function theme_row(kind: string): Node
 		control = ds.Select {
 			value = chosen,
 			name = label,
-			w = 220,
 			on_change = function(id: string)
 				themes.use_for(kind, id)
 			end,
@@ -387,15 +385,17 @@ function M.view(): Node
 				row("interface_font", {
 					label = ui.t("settings.appearance.interface_font.label"),
 					description = ui.t("settings.appearance.interface_font.description"),
+					control_width = "md",
 					control = font_picker("interface", ds.look.interface_font, ui.t("settings.appearance.interface_font.label")),
 				}),
 				row("text_size", {
 					label = ui.t("settings.appearance.text_size.label"),
 					description = ui.t("settings.appearance.text_size.description"),
+					control_width = "sm",
 					control = ds.Select {
 						value = ds.look.text_size,
 						name = ui.t("settings.appearance.text_size.label"),
-						w = 132,
+						-- (Read in the locale shown: they follow it.)
 						options = function(): { any }
 							local out = {}
 							for _, n in ds.look.TEXT_SIZES do
@@ -408,15 +408,16 @@ function M.view(): Node
 				row("code_font", {
 					label = ui.t("settings.appearance.code_font.label"),
 					description = ui.t("settings.appearance.code_font.description"),
+					control_width = "md",
 					control = font_picker("code", ds.look.code_font, ui.t("settings.appearance.code_font.label")),
 				}),
 				row("code_font_size", {
 					label = ui.t("settings.appearance.code_font_size.label"),
 					description = ui.t("settings.appearance.code_font_size.description"),
+					control_width = "sm",
 					control = ds.Select {
 						value = prefs.code_font_size,
 						name = ui.t("settings.appearance.code_font_size.label"),
-						w = 112,
 						options = function(): { any }
 							local out = {}
 							for _, n in prefs.CODE_FONT_SIZES do
@@ -447,10 +448,10 @@ function M.view(): Node
 				}),
 				row("math_font", {
 					label = ui.t("settings.appearance.math_font.label"),
+					control_width = "md",
 					control = ds.Select {
 						value = math_.face,
 						name = ui.t("settings.appearance.math_font.label"),
-						w = 180,
 						disabled = function(): boolean
 							return not math_.render:get()
 						end,
@@ -466,10 +467,10 @@ function M.view(): Node
 				row("math_size", {
 					label = ui.t("settings.appearance.math_size.label"),
 					description = ui.t("settings.appearance.math_size.description"),
+					control_width = "sm",
 					control = ds.Select {
 						value = math_.size,
 						name = ui.t("settings.appearance.math_size.label"),
-						w = 112,
 						disabled = function(): boolean
 							return not math_.render:get()
 						end,
@@ -503,6 +504,7 @@ function M.view(): Node
 								local key = if appearance.wallpaper:get() == "image" then "image_description" else "none_description"
 								return ui.t(`settings.appearance.wallpaper.{key}`):get()
 							end,
+							control_width = "md",
 							control = ui.row {
 								gap = "$space.2",
 								items = "center",
@@ -532,7 +534,6 @@ function M.view(): Node
 										local p = appearance.provider:get()
 										return if p then p.name else ""
 									end,
-									w = 180,
 									on_change = appearance.choose,
 									options = function(): { any }
 										return {
@@ -594,6 +595,7 @@ function M.view(): Node
 							description = function(): string
 								return ui.t(`settings.appearance.effect.{appearance.effect:get()}.description`):get()
 							end,
+							control_width = "sm",
 							control = wallpaper.EffectSelect(appearance.effect),
 						})),
 					},

@@ -33,19 +33,20 @@ test("moving between models keeps the reasoning slider", function()
 	settle(app)
 	app:click('role:button "Model"')
 	settle(app)
-	local groove = node(app, nil, "REASONING")
-	local title = node(app, "text", "REASONING")
+	local groove = node(app, nil, "Reasoning")
+	local title = node(app, "text", "Reasoning")
 	expect(groove).never.to_be_nil()
 
 	app:set_state("test_picker_model", "opus")
 	settle(app)
-	expect(`groove @{node(app, nil, "REASONING")}`).to_be(`groove @{groove}`)
-	expect(`title @{node(app, "text", "REASONING")}`).to_be(`title @{title}`)
+	expect(`groove @{node(app, nil, "Reasoning")}`).to_be(`groove @{groove}`)
+	expect(`title @{node(app, "text", "Reasoning")}`).to_be(`title @{title}`)
 	app:set_state("test_picker_model", "gpt")
 	settle(app)
-	expect(`groove @{node(app, nil, "REASONING")}`).to_be(`groove @{groove}`)
+	expect(`groove @{node(app, nil, "Reasoning")}`).to_be(`groove @{groove}`)
 	expect(app:state("test_picker_effort")).to_be("medium")
-	app:click('"REASONING"[2]')
+	-- Its levels are the new model's: End reaches its fifth.
+	app:click('"Reasoning"[2]')
 	app:key("End")
 	settle(app)
 	expect(app:state("test_picker_effort")).to_be("xhigh")
@@ -53,10 +54,10 @@ test("moving between models keeps the reasoning slider", function()
 
 	app:set_state("test_picker_model", "mini")
 	settle(app)
-	expect(node(app, nil, "REASONING")).to_be_nil()
+	expect(node(app, nil, "Reasoning")).to_be_nil()
 	app:set_state("test_picker_model", "sonnet")
 	settle(app)
-	expect(node(app, nil, "REASONING")).never.to_be_nil()
+	expect(node(app, nil, "Reasoning")).never.to_be_nil()
 end)
 
 test("a model's options sit under it, above its reasoning, and are picked beside it", function()
@@ -68,7 +69,7 @@ test("a model's options sit under it, above its reasoning, and are picked beside
 	settle(app)
 	local lead = line_of(app, 'button "Lead"')
 	local sidekick = line_of(app, 'button "Sidekick"')
-	local reasoning = line_of(app, '"REASONING"')
+	local reasoning = line_of(app, '"Reasoning"')
 	expect(lead).never.to_be_nil()
 	expect(sidekick).never.to_be_nil()
 	expect(reasoning).never.to_be_nil()
@@ -89,7 +90,7 @@ test("a model's options sit under it, above its reasoning, and are picked beside
 	app:set_state("test_picker_model", "sonnet")
 	settle(app)
 	expect(line_of(app, 'button "Lead"')).to_be_nil()
-	expect(node(app, nil, "REASONING")).never.to_be_nil()
+	expect(node(app, nil, "Reasoning")).never.to_be_nil()
 	expect(app:error()).to_be(nil)
 end)
 
@@ -167,14 +168,17 @@ test("moving between tabs keeps the panel's size, its list changing in place", f
 	end
 	local id, size = panel()
 	expect(id).never.to_be_nil()
-	local reasoning = app:count('"REASONING"')
+	-- The reasoning (its title and its slider), once.
+	local reasoning = app:count('"Reasoning"')
+	-- Claude's two models, Codex's two, the starred (none), Devin's two:
+	-- frame by frame through each switch, the same panel at the same size.
 	for _, tab in { "Codex", "Starred", "Devin", "Claude" } do
 		app:click(`role:tab "{tab}"`)
 		for _ = 1, 20 do
 			app:frames(1)
 			local now_id, now_size = panel()
 			expect(`{tab}: @{now_id} {now_size}`).to_be(`{tab}: @{id} {size}`)
-			expect(app:count('"REASONING"')).to_be(reasoning)
+			expect(app:count('"Reasoning"')).to_be(reasoning)
 		end
 	end
 	expect(app:has('role:option ~"Sonnet"')).to_be(true)

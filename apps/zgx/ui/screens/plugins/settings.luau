@@ -1,6 +1,7 @@
 --!strict
 
 local ds = require("@ds")
+local sizes = require("@ds/sizes")
 local shell = require("@app/screens/shell/settings")
 local search = require("@app/screens/settings/search")
 local route = require("@app/screens/shell/route")
@@ -9,6 +10,7 @@ local Shortcut = require("@ds/shortcut_recorder")
 local permissions = require("@app/screens/plugins/permissions")
 local appearance = require("@app/screens/shell/appearance")
 local wallpaper = require("@app/screens/settings/wallpaper")
+local Text = require("@ds/text")
 
 local M = {}
 
@@ -221,7 +223,7 @@ local Control = ui.component(function(props: { plugin: string, setting: Setting,
 		if s.style == "segmented" then
 			return ds.Segmented { value = bound(plugin, s), options = options, label = label }
 		end
-		return ds.Select { value = bound(plugin, s), options = options, name = label, w = 168 }
+		return ds.Select { value = bound(plugin, s), options = options, name = label }
 	elseif s.kind == "text" then
 		local text = ui.use_state(tostring(value_of(plugin, s.id) or ""))
 		local pending: (() -> ())? = nil
@@ -258,7 +260,7 @@ local Control = ui.component(function(props: { plugin: string, setting: Setting,
 			name = label,
 			placeholder = s.placeholder,
 			size = "sm",
-			w = 220,
+			w = sizes.FIELD.text,
 			on_commit = function()
 				commit()
 			end,
@@ -285,7 +287,7 @@ local Control = ui.component(function(props: { plugin: string, setting: Setting,
 				value = text,
 				name = label,
 				size = "sm",
-				w = 96,
+				w = sizes.FIELD.number,
 				inputmode = "decimal",
 				error = function(): string?
 					return problem:get()
@@ -302,7 +304,7 @@ local Control = ui.component(function(props: { plugin: string, setting: Setting,
 					end
 				end,
 			},
-			if s.unit then ui.text { s.unit, text_size = "$font.size.sm", color = "$text.secondary" } else nil,
+			if s.unit then Text { s.unit, style = "caption", tone = "secondary" } else nil,
 		}
 	elseif s.kind == "shortcut" then
 		return Shortcut.Recorder {
@@ -325,15 +327,15 @@ local Control = ui.component(function(props: { plugin: string, setting: Setting,
 			gap = "$space.3",
 			items = "center",
 			min_w = 0,
-			ui.text {
+			Text {
 				function(): string
 					local p = path()
 					return if p == "" then ui.t("plugins.settings.none"):get() else (string.match(p, "([^/]+)/?$") or p)
 				end,
-				text_size = "$font.size.sm",
-				color = "$text.secondary",
+				style = "caption",
+				tone = "secondary",
 				truncate = true,
-				max_w = 160,
+				max_w = sizes.PICKED_NAME,
 			},
 			ds.Button {
 				tone = "secondary",
@@ -432,6 +434,7 @@ local WallpaperRows = ui.component(function(props: { plugin: string, setting: Se
 					description = function(): string
 						return ui.t(`settings.appearance.effect.{appearance.plugin_effect:get()}.description`):get()
 					end,
+					control_width = "sm",
 					control = wallpaper.EffectSelect(appearance.plugin_effect),
 				}
 			),
@@ -454,10 +457,11 @@ local function view(plugin: string): Node
 	end
 	return ds.Settings.Page {
 		title = name,
-		trail = ui.show(function(): boolean
+		-- Unverified, on the title's line, for one whose maker Zeron can't
+		-- vouch for (as its row says).
+		actions = ui.show(function(): boolean
 			return words.unverified(item())
 		end, ds.Badge { ui.t("plugins.words.unverified"), tone = "warning", class = "plugin-unverified" }),
-		trail_top = true,
 		description = function(): string
 			local e = M.of(plugin)
 			if e and type(e.description) == "string" and e.description ~= "" then
@@ -496,6 +500,7 @@ local function view(plugin: string): Node
 										return permission.description(e.name)
 									end
 									else description_of(plugin, s),
+								control_width = "md",
 								control = ui.row {
 									gap = "$space.2",
 									items = "center",

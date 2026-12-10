@@ -13,6 +13,7 @@ local status = require("@self/status")
 local locale = require("@self/locale")
 local Links = require("@ds/links")
 local ReplyPicture = require("@self/reply_picture")
+local control = require("@self/control")
 
 export type Props = {
 	id: string,
@@ -711,10 +712,10 @@ local function stack(n: any, ctx: Ctx, parent: string): Node
 		local px = if type(h) == "number" then h else 8
 		local py = if type(v) == "number" then v else 4
 		props.px, props.py = "$space.2", "$space.1"
-		props.mx = ui.raw(-px, "the wash's room, out past the text so the text keeps its edge")
-		props.my = ui.raw(-py, "the wash's room, out past the text so the text keeps its edge")
+		props.mx = control.past_padding(px)
+		props.my = control.past_padding(py)
 		props.rounded = "$radius.md"
-		props.hover = { bg = "$hover" }
+		props.hover = control.wash()
 		if n.click then
 			props.cursor = "pointer"
 			props.role = "button"
@@ -755,9 +756,9 @@ build = function(n: any, ctx: Ctx, parent: string): Node
 		return node
 	elseif k == "rule" then
 		if parent == "row" then
-			return ui.div { w = 1, self = "stretch", shrink = 0, bg = "$border" }
+			return ui.div { w = control.HAIRLINE, self = "stretch", shrink = 0, bg = "$border" }
 		end
-		return ui.div { w_full = true, h = 1, shrink = 0, bg = "$border" }
+		return ui.div { w_full = true, h = control.HAIRLINE, shrink = 0, bg = "$border" }
 	elseif k == "space" then
 		local s = raw(n.size, "a visual's room, as its script asks")
 		return ui.div { w = s, h = s, shrink = 0 }

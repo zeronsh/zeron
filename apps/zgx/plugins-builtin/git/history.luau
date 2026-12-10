@@ -2,6 +2,8 @@
 
 local Changes = require("@ds/git_changes")
 local git = require("@ds/git")
+local material = require("@ds/material")
+local toolbar = require("@ds/toolbar")
 local Badge = require("@ds/badge")
 local FadeText = require("@ds/fade_text")
 local IconButton = require("@ds/icon_button").IconButton
@@ -13,7 +15,7 @@ local Rail = require("@ds/rail")
 local Tooltip = require("@ds/tooltip")
 local ContextMenu = require("@ds/context_menu")
 local ListRow = require("@ds/list_row").ListRow
-local motion = require("@ds/motion")
+local motion = require("@ds/motion") :: any
 local Dialog = require("@ds/dialog").Dialog
 local TextField = require("@ds/text_field")
 local Icon = require("@ds/icon")
@@ -22,7 +24,10 @@ local progress = require("@ds/progress")
 local banner = require("@ds/banner")
 local skeleton = require("@ds/skeleton")
 local control = require("@ds/control")
+local sizes = require("@ds/sizes")
+local Divider = require("@ds/layout").Divider
 local graph = require("./graph")
+local Text = require("@ds/text") :: any
 
 local ROW, LANE, DOT, STROKE, MAX_LANES = 30, 12, 3, 1.5, 8
 local FOCUS_STROKE, NODE_GROW, DIM, ROW_DIM = 2.25, 0.75, 0.24, 0.6
@@ -173,6 +178,16 @@ return function(zeron: any, Repo: any, words: any)
 	end
 
 	local function draw_row(c: any, h: number, row: graph.Row, lanes: number, head: boolean, only: number?, stroke: number, dot: number, g: Geometry, around: Around)
+		-- The head's ring stands clear of its lines: they stop at its edge,
+		-- so whatever is under the row (the card's glass, a hover) shows
+		-- between. One radius lit or not, the lit ring on the one under it.
+		local ringed = head and (g.compact or row.col <= lanes)
+		if ringed then
+			local cx, cy, r = lane_x(row.col, g), h / 2, DOT + 2.5
+			c:clip(
+				ui.path():rect(-1, -1, graph_w(lanes, g) + 2, h + 2):move(cx + r, cy):arc(cx, cy, r, 0, -360):close()
+			)
+		end
 		if g.compact then
 			local x = lane_x(1, g)
 			if g.rail and around.above ~= nil and (only == nil or around.above == only) then
@@ -196,12 +211,14 @@ return function(zeron: any, Repo: any, words: any)
 				end
 			end
 		end
+		if ringed then
+			c:restore()
+		end
 		if (g.compact or row.col <= lanes) and (only == nil or row.color == only) then
 			local cx, cy = lane_x(row.col, g), h / 2
 			local ink = hue(row.color)
 			if head then
-				c:circle(cx, cy, dot + 2.5, "$zeron.settings.card")
-				c:stroke(ui.path():arc(cx, cy, dot + 2, 0, 360), ink, 1)
+				c:stroke(ui.path():arc(cx, cy, DOT + 2, 0, 360), ink, 1)
 			end
 			c:circle(cx, cy, dot, ink)
 		end
@@ -483,9 +500,9 @@ return function(zeron: any, Repo: any, words: any)
 				end,
 				FadeText {
 					subject,
+					style = "body",
 					grow = 1,
 					min_w = SUBJECT_MIN,
-					text_size = "$font.size.md",
 					color = if c.subject ~= "" then "$text.primary" else "$text.tertiary",
 				},
 				RefChips { refs = refs_of(c.refs, c.remotes), room = room },
@@ -504,17 +521,17 @@ return function(zeron: any, Repo: any, words: any)
 				},
 			},
 			face(c, 18),
-			ui.text {
+			Text {
 				when_short(c.at),
+				style = "footnote",
+				tone = "tertiary",
 				shrink = 0,
-				min_w = ui.raw(30, "the widest short date, so they line up"),
+				min_w = sizes.SHORT_DATE,
 				align = "right",
 				tabular = true,
-				text_size = "$font.size.xs",
-				color = "$text.tertiary",
 				tooltip = Tooltip { when_whole(c.at) },
 			},
-			ui.show(props.wide, ui.text { string.sub(c.sha, 1, 7), shrink = 0, font = "$font.mono", text_size = "$font.size.xs", color = "$text.tertiary" }),
+			ui.show(props.wide, Text { string.sub(c.sha, 1, 7), style = "mono_small", tone = "tertiary", shrink = 0 }),
 			},
 		}
 		local body = ListRow {
@@ -541,22 +558,11 @@ return function(zeron: any, Repo: any, words: any)
 
 	local function sha_chip(sha: string): Node
 		local copied = ui.use_state(false)
-		return ui.row {
+		return Badge.Tag {
 			id = "git-commit-sha",
-			role = "button",
+			size = "sm",
 			label = zeron.s("history.copy_sha"),
 			tooltip = Tooltip { zeron.t("history.copy_sha") },
-			focusable = true,
-			cursor = "pointer",
-			shrink = 0,
-			h = 20,
-			px = "$space.1",
-			gap = "$space.1",
-			items = "center",
-			rounded = "$radius.md",
-			bg = "$zeron.secondary.bg",
-			hover = { bg = "$hover" },
-			focus = control.ring,
 			on_click = function()
 				ui.clipboard.write(sha)
 				copied:set(true)
@@ -564,15 +570,17 @@ return function(zeron: any, Repo: any, words: any)
 					copied:set(false)
 				end)
 			end,
-			ui.text {
-				function(): string
-					return if copied:get() then zeron.s("history.copied") else string.sub(sha, 1, 7)
-				end,
-				font = "$font.mono",
-				text_size = "$font.size.xs",
-				color = function(): string
-					return if copied:get() then "$accent" else "$text.secondary"
-				end,
+			parts = {
+				Text {
+					function(): string
+						-- (Seven, as its parents and its row say it.)
+						return if copied:get() then zeron.s("history.copied") else string.sub(sha, 1, 7)
+					end,
+					style = "mono_small",
+					color = function(): string
+						return if copied:get() then "$accent" else "$text.secondary"
+					end,
+				},
 			},
 		}
 	end
@@ -603,22 +611,15 @@ return function(zeron: any, Repo: any, words: any)
 		end
 		local parents: { Node } = {}
 		for _, p in c.parents or {} do
-			table.insert(parents, ui.row {
+			table.insert(parents, Badge.Tag {
+				string.sub(p, 1, 7),
+				size = "sm",
+				mono = true,
 				role = "link",
 				label = zeron.s("history.open_parent", { sha = string.sub(p, 1, 7) }),
-				cursor = "pointer",
-				focusable = true,
-				shrink = 0,
-				h = 20,
-				px = "$space.1",
-				items = "center",
-				rounded = "$radius.md",
-				hover = { bg = "$hover" },
-				focus = control.ring,
 				on_click = function()
 					props.open_sha(p)
 				end,
-				ui.text { string.sub(p, 1, 7), font = "$font.mono", text_size = "$font.size.xs", color = "$text.secondary" },
 			})
 		end
 		local refs_clip, refs_room = ui.ref(), ui.ref()
@@ -636,15 +637,13 @@ return function(zeron: any, Repo: any, words: any)
 				if props.on_back
 					then IconButton { icon = "alt-arrow-left", label = zeron.s("history.back"), tone = "quiet", tooltip_side = "bottom", on_click = props.on_back }
 					else nil,
-				ui.text {
+				Text {
 					if c.subject ~= "" then c.subject else zeron.s("history.no_subject"),
+					style = "heading",
 					grow = 1,
 					min_w = 0,
 					wrap = true,
 					selectable = true,
-					text_size = "$font.size.lg",
-					weight = "$font.weight.medium",
-					color = "$text.primary",
 				},
 			},
 			ui.show(function(): boolean
@@ -656,18 +655,19 @@ return function(zeron: any, Repo: any, words: any)
 				ui.presence(function(): string
 					return if whole:get() then "whole" else "cut"
 				end, function(key: string): Node
-					return ui.text {
+					return Text {
 						function(): string
 							local i = info()
 							return if i then i.body else ""
 						end,
+						style = "body",
+						tone = "secondary",
 						w_full = true,
 						wrap = true,
 						lines = if key == "whole" then nil else 8,
 						selectable = true,
-						text_size = "$font.size.md",
-						line_height = "$font.line.md",
-						color = "$text.secondary",
+
+						-- (Prose, in the interface's face, as a message is.)
 					}
 				end, { w_full = true }),
 				ui.show(function(): boolean
@@ -691,25 +691,26 @@ return function(zeron: any, Repo: any, words: any)
 				items = "center",
 				flex_wrap = true,
 				face(c, 20),
-				ui.text { c.author, shrink = 0, text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.primary" },
-				ui.text { when_whole(c.at), shrink = 0, text_size = "$font.size.sm", color = "$text.tertiary" },
+				Text { c.author, style = "caption_strong", shrink = 0 },
+				Text { when_whole(c.at), style = "caption", tone = "tertiary", shrink = 0 },
 				ui.show(function(): boolean
 					local i = info()
 					return i ~= nil and i.committer ~= "" and i.committer ~= c.author
-				end, ui.text {
+				end, Text {
 					function(): string
 						local i = info()
 						return if i then zeron.s("history.committed_by", { name = i.committer }) else ""
 					end,
+					style = "caption",
+					tone = "tertiary",
 					shrink = 0,
-					text_size = "$font.size.sm",
-					color = "$text.tertiary",
 				}),
 			},
 			ui.row {
 				id = "git-commit-facts",
 				w_full = true,
-				ml = ui.raw(-((ui.theme.get("space.1") :: number?) or 4), "the id chip's own padding"),
+				-- (The id is a chip: its words, not its box, on the text edge.)
+				ml = control.past_padding((ui.theme.get("zeron.space.tight") :: number) + control.HAIRLINE),
 				gap = "$space.2",
 				items = "center",
 				sha_chip(c.sha),
@@ -718,10 +719,10 @@ return function(zeron: any, Repo: any, words: any)
 						shrink = 0,
 						gap = "$space.1",
 						items = "center",
-						ui.text {
+						Text {
 							if props.narrow then zeron.t("history.parents_n", { n = #parents }) else zeron.t("history.parents", { n = #parents }),
-							text_size = "$font.size.xs",
-							color = "$text.tertiary",
+							style = "footnote",
+							tone = "tertiary",
 						},
 						if props.narrow then nil else ui.row { gap = "$space.1", items = "center", table.unpack(parents) },
 					}
@@ -744,13 +745,13 @@ return function(zeron: any, Repo: any, words: any)
 					shrink = 0,
 					gap = "$space.2",
 					items = "center",
-					ui.text {
+					Text {
 						function(): string
 							local i = info()
 							return if i then zeron.s("history.files", { n = i.files }) else ""
 						end,
-						text_size = "$font.size.xs",
-						color = "$text.tertiary",
+						style = "footnote",
+						tone = "tertiary",
 					},
 					ui.presence(function(): string
 						local i = info()
@@ -777,7 +778,7 @@ return function(zeron: any, Repo: any, words: any)
 					local said = words(failed:peek(), model.status:peek())
 					return banner.Callout { tone = "danger", title = said.title, body = said.body }
 				elseif key == "loading" then
-					return ui.column { w_full = true, gap = "$space.2", p = "$space.2", skeleton.Bar { w_full = true, h = 14 }, skeleton.Bar { w = 220, h = 14 }, skeleton.Bar { w = 260, h = 14 } }
+					return ui.column { w_full = true, gap = "$space.2", p = "$space.2", skeleton.Bar { w_full = true, h = sizes.PLACEHOLDER.line }, skeleton.Bar { w = sizes.PLACEHOLDER.medium, h = sizes.PLACEHOLDER.line }, skeleton.Bar { w = sizes.PLACEHOLDER.long, h = sizes.PLACEHOLDER.line } }
 				end
 				local files = Repo.to_files(answer:peek().files)
 				if #files == 0 then
@@ -793,7 +794,7 @@ return function(zeron: any, Repo: any, words: any)
 					open = open,
 					lines = lines_of,
 				}
-			end, { w_full = true, grow = 1, min_h = 0, enter = { opacity = { 0, 1 }, duration = 120 } }),
+			end, { w_full = true, grow = 1, min_h = 0, enter = motion.timed({ opacity = { 0, 1 } }, "fast") }),
 		}
 	end)
 
@@ -1013,6 +1014,9 @@ return function(zeron: any, Repo: any, words: any)
 					w_full = true,
 					h_full = true,
 					offset = offset,
+					fade = control.edge_fades(offset, function(): number
+						return #keys:get() * ROW - seen:get()
+					end),
 					overscan = 8,
 					heights = function(): { number }
 						local hs: { number } = {}
@@ -1090,38 +1094,33 @@ return function(zeron: any, Repo: any, words: any)
 			return ui.show(function(): boolean
 				local s = model.status:get()
 				return s ~= nil and s.base ~= nil and ((s.base_ahead or 0) > 0 or (s.base_behind or 0) > 0)
-			end, ui.row {
+			end, Badge.Tag {
 				id = "git-history-base",
-				shrink = 0,
-				h = 24,
-				px = "$zeron.space.tight",
-				gap = "$space.1",
-				items = "center",
-				rounded = "$radius.full",
-				bg = "$zeron.secondary.bg",
 				tooltip = Tooltip {
 					function(): string
 						local s = model.status:get()
 						return zeron.s("history.base_tip", { base = (s and s.base) or "", ahead = (s and s.base_ahead) or 0, behind = (s and s.base_behind) or 0 })
 					end,
 				},
-				ui.text {
-					function(): string
-						local s = model.status:get()
-						return `↑{(s and s.base_ahead) or 0}`
-					end,
-					tabular = true,
-					text_size = "$font.size.sm",
-					color = "$accent",
-				},
-				ui.text {
-					function(): string
-						local s = model.status:get()
-						return `↓{(s and s.base_behind) or 0}`
-					end,
-					tabular = true,
-					text_size = "$font.size.sm",
-					color = "$warning",
+				parts = {
+					Text {
+						function(): string
+							local s = model.status:get()
+							return `↑{(s and s.base_ahead) or 0}`
+						end,
+						style = "caption",
+						tone = "accent",
+						tabular = true,
+					},
+					Text {
+						function(): string
+							local s = model.status:get()
+							return `↓{(s and s.base_behind) or 0}`
+						end,
+						style = "caption",
+						tabular = true,
+						color = "$warning",
+					},
 				},
 			})
 		end
@@ -1131,19 +1130,18 @@ return function(zeron: any, Repo: any, words: any)
 				grow = 1,
 				min_h = 0,
 				rounded = git.RADIUS,
-				bg = "$zeron.settings.card",
+				bg = material.card(),
 				border = git.EDGE,
 				border_color = "$zeron.settings.edge",
 				overflow = "hidden",
-				ui.row {
-					id = "git-history-head",
-					w_full = true,
+				toolbar.Toolbar {
+					look = "bar",
+					roving = false,
+					rule = false,
 					h = Changes.HEAD,
-					shrink = 0,
-					pl = "$space.3",
-					pr = git.HEAD_END,
-					gap = "$space.2",
-					items = "center",
+					inset_start = "$space.3",
+					inset_end = git.HEAD_END,
+					box = { id = "git-history-head" },
 					FadeText {
 						function(): string
 							local h = model.history:get()
@@ -1158,17 +1156,16 @@ return function(zeron: any, Repo: any, words: any)
 							end
 							return zeron.s(if h and h.more then "history.head_more" else "history.head", { n = n, branch = branch })
 						end,
+						style = "caption_strong",
 						grow = 1,
 						min_w = 0,
-						text_size = "$font.size.sm",
-						weight = "$font.weight.medium",
 						color = "$text.secondary",
 					},
-					ui.row {
-						id = "git-history-tools",
-						shrink = 0,
+					-- Its trailing controls, one gap apart, the band's size.
+					toolbar.Group {
+						label = zeron.t("history.tools"),
 						gap = git.HEAD_GAP,
-						items = "center",
+						box = { id = "git-history-tools" },
 					base_pill(),
 					ToggleButton {
 						on = all,
@@ -1184,7 +1181,7 @@ return function(zeron: any, Repo: any, words: any)
 						return if model.acting:get() == "fetch" then "fetching" else "idle"
 					end, function(key: string): Node
 						if key == "fetching" then
-							return ui.row { w = 24, h = 24, items = "center", justify = "center", progress.ProgressRing { size = 14, tone = "neutral", label = zeron.s("history.fetching") } }
+							return ui.row { w = control.SCALE.xs, h = control.SCALE.xs, items = "center", justify = "center", progress.ProgressRing { size = control.ICON.sm, tone = "neutral", label = zeron.s("history.fetching") } }
 						end
 						return IconButton {
 							icon = "refresh",
@@ -1200,7 +1197,7 @@ return function(zeron: any, Repo: any, words: any)
 					end, { shrink = 0 }),
 					},
 				},
-				ui.div { h = 1, w_full = true, shrink = 0, bg = "$zeron.settings.rule", aria_hidden = true },
+				Divider { ink = "$zeron.settings.rule" },
 				ui.div {
 					w_full = true,
 					shrink = 0,
@@ -1208,7 +1205,8 @@ return function(zeron: any, Repo: any, words: any)
 					theme = { radius = { md = control.nest(git.RADIUS, git.EDGE, "$space.1") } },
 					SearchField { value = query, placeholder = zeron.t("history.search"), size = "sm", quiet = true, w_full = true },
 				},
-				ui.div { h = 1, w_full = true, shrink = 0, bg = "$zeron.settings.rule", aria_hidden = true },
+				Divider { ink = "$zeron.settings.rule" },
+				-- A fetch that failed, said over the list until put away.
 				ui.presence(function(): string
 					local a = model.act_problem:get()
 					return if a and a.what == "fetch" then `{a.problem.reason}:{a.problem.words}` else ""
@@ -1270,10 +1268,10 @@ return function(zeron: any, Repo: any, words: any)
 								px = "$space.3",
 								gap = "$space.3",
 								items = "center",
-								skeleton.Bar { w = 8, h = 8, rounded = "$radius.full" },
-								skeleton.Bar { w = ui.raw(120 + (n * 37) % 140, "a subject's length, varied"), h = 10 },
+								skeleton.Bar { w = control.DOT.lg, h = control.DOT.lg, rounded = "$radius.full" },
+								skeleton.Bar { w = sizes.PLACEHOLDER.short + (n * 37) % 140 },
 								ui.div { grow = 1 },
-								skeleton.Bar { w = 18, h = 18, rounded = "$radius.full" },
+								skeleton.Bar { w = sizes.PLACEHOLDER.face, h = sizes.PLACEHOLDER.face, rounded = "$radius.full" },
 							})
 						end
 						return ui.column { id = "git-history-loading", w_full = true, pt = "$space.1", table.unpack(rows) }

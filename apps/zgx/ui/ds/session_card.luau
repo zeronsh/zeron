@@ -2,6 +2,7 @@ local Glass = require("@self/glass")
 local Icon = require("@self/icon")
 local status = require("@self/status")
 local locale = require("@self/locale")
+local Text = require("@self/text")
 
 export type Props = {
 	title: string | () -> string,
@@ -30,11 +31,11 @@ local function line(icon: Icon.Name | () -> Icon.Name, text: () -> string): Node
 			color = "$text.tertiary",
 			if type(icon) == "function"
 				then ui.presence(icon :: any, function(name: string): Node
-					return Icon { name = name :: Icon.Name, size = 12 }
+					return Icon { name = name :: Icon.Name, size = "xs" }
 				end)
-				else Icon { name = icon :: Icon.Name, size = 12 },
+				else Icon { name = icon :: Icon.Name, size = "xs" },
 		},
-		ui.text { text, literal = true, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.xs", color = "$text.secondary" },
+		Text { text, style = "footnote", tone = "secondary", grow = 1, min_w = 0, truncate = true },
 	}
 end
 
@@ -47,16 +48,14 @@ return function(props: Props): Node
 		p = "$space.3",
 		gap = "$space.2",
 		pointer_events = "none",
-		ui.text {
+		Text {
 			function(): string
 				return read(props.title)
 			end,
+			style = "body_strong",
 			w_full = true,
 			wrap = true,
 			lines = 3,
-			text_size = "$font.size.md",
-			weight = "$font.weight.medium",
-			color = "$text.primary",
 		},
 		ui.column {
 			w_full = true,

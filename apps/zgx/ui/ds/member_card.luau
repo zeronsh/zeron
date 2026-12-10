@@ -13,7 +13,8 @@ export type Props = {
 	since: string,
 	layers: { Layer }?,
 	art: string?,
-	seed: string?,
+	-- (A state or a function too: the art follows it, the card stays.)
+	seed: control.Live<string>?,
 	scenes: number?,
 	scene: number?,
 	sky: number?,
@@ -29,13 +30,22 @@ export type Props = {
 	glint: (() -> boolean)?,
 }
 
+local card_size = require("@self/card_size")
+local control = require("@self/control")
 local motion = require("@self/motion")
+local text_styles = require("@self/text_styles")
 local ds_decode = require("@self/decode")
 local card_seed = require("@self/card_seed")
 local card_scenes = require("@self/card_scenes")
 local prefers = require("@self/prefers")
+local sizes = require("@self/sizes")
 
-local W, H = 300, 420
+local W, H = card_size.W, card_size.H
+-- A badge's pill and its glyph's box, and the pill by the name.
+local BADGE_H = sizes.CHIP
+local BADGE_GLYPH = { w = 10, h = 12 }
+local NAME_PILL = 22
+-- How far it tilts toward the pointer, in degrees at its edge.
 local TILT = 12
 
 local shine = ui.shader(ds_decode.GLYPHS .. [[
@@ -153,6 +163,11 @@ local function numbered(n: number): string
 	return `{string.format("%03d", (n // 1000) % 1000)}·{string.format("%03d", n % 1000)}`
 end
 
+-- The card's paper at an alpha (a gradient's stop takes a colour, not a token).
+local function paper(alpha: string): string
+	return string.sub(ui.theme.get("zeron.card.paper") :: string, 1, 7) .. alpha
+end
+
 local function mono(text: string, size: string, color: string, spacing: number?, weight: string?): Node
 	return ui.text {
 		text,
@@ -169,7 +184,7 @@ local function badge(b: Badge): Node
 	local style = b.style or "ink"
 	local ink = if style == "ink" then "$zeron.card.light" else "$zeron.card.ink"
 	return ui.row {
-		h = 20,
+		h = BADGE_H,
 		px = "$space.2",
 		gap = "$space.1",
 		items = "center",
@@ -182,8 +197,8 @@ local function badge(b: Badge): Node
 			else nil,
 		if b.glyph
 			then ui.div {
-				w = 10,
-				h = 12,
+				w = BADGE_GLYPH.w,
+				h = BADGE_GLYPH.h,
 				items = "center",
 				justify = "center",
 				ui.text {
@@ -191,7 +206,7 @@ local function badge(b: Badge): Node
 					literal = true,
 					font = "$zeron.card.mono",
 					text_size = "$zeron.card.size.badge",
-					line_height = 12,
+					line_height = "$zeron.card.line.badge",
 					weight = "$font.weight.medium",
 					color = ink,
 				},
@@ -202,9 +217,9 @@ local function badge(b: Badge): Node
 			literal = true,
 			font = "$zeron.card.mono",
 			text_size = "$zeron.card.size.badge",
-			line_height = 12,
+			line_height = "$zeron.card.line.badge",
 			weight = "$font.weight.medium",
-			letter_spacing = 1,
+			letter_spacing = text_styles.TRACK.wide,
 			color = ink,
 		},
 	}
@@ -220,16 +235,21 @@ return ui.component(function(props: Props): Node
 	local on_screen = ui.use_state(true)
 	local strength = ui.use_state(0)
 	local inside_now = false
-	local seeded = if props.seed then card_seed.pick(props.seed, props.scenes or card_scenes.COUNT) else nil
-	local holo = props.holo or (if seeded then seeded.holo else nil)
-	local scene_index = props.scene or (if seeded then seeded.scene else nil)
-	local sky_seed = props.sky or (if seeded then seeded.sky else nil)
-	local sky_origin = { 0, 0 }
-	if sky_seed then
-		sky_origin = { sky_seed % 9, math.floor(sky_seed / 9) % 12 }
+	-- From the seed, what isn't given: the scene, the foil, and where the
+	-- character field starts (its grid shifted within one cell, by the
+	-- sky's low bits).
+	local function seed_now(): string
+		return (control.value(props.seed) :: string?) or ""
 	end
-	local finish = table.find(HOLOS, holo or HOLOS[props.number % #HOLOS + 1]) or 1
-	local mode = finish - 1
+	local function seeded(seed: string): any
+		return if props.seed ~= nil then card_seed.pick(seed, props.scenes or card_scenes.COUNT) else nil
+	end
+	-- The foil's finish, as a shader's mode.
+	local function mode_of(seed: string): number
+		local s = seeded(seed)
+		local holo = props.holo or (if s then s.holo else nil)
+		return (table.find(HOLOS, holo or HOLOS[props.number % #HOLOS + 1]) or 1) - 1
+	end
 
 	local still = props.still == true or motion.reduced()
 	local flat = motion.reduced()
@@ -292,14 +312,43 @@ return ui.component(function(props: Props): Node
 			},
 		}
 	end
-	local layers = props.layers
-		or (if props.art then { { src = props.art, depth = 0 } } else nil)
-		or (if scene_index then card_scenes.layers(scene_index) else nil)
-		or { { src = "", depth = 0 } }
-	local steady: { Node } = {}
-	local drifting: { Node } = {}
-	for _, l in layers do
-		table.insert(if l.depth > 0 then drifting else steady, layer(l))
+	-- The sky, in characters: the still sky through the characters, its
+	-- drifting layers over it, for one seed.
+	local function art(seed: string): Node
+		local s = seeded(seed)
+		local scene_index = props.scene or (if s then s.scene else nil)
+		local sky_seed = props.sky or (if s then s.sky else nil)
+		local sky_origin = { 0, 0 }
+		if sky_seed then
+			sky_origin = { sky_seed % 9, math.floor(sky_seed / 9) % 12 }
+		end
+		local layers = props.layers
+			or (if props.art then { { src = props.art, depth = 0 } } else nil)
+			or (if scene_index then card_scenes.layers(scene_index) else nil)
+			or { { src = "", depth = 0 } }
+		local steady: { Node } = {}
+		local drifting: { Node } = {}
+		for _, l in layers do
+			table.insert(if l.depth > 0 then drifting else steady, layer(l))
+		end
+		return ui.overlay {
+			absolute = true,
+			left = 0,
+			right = 0,
+			top = 0,
+			bottom = 0,
+			ui.div {
+				absolute = true,
+				left = 0,
+				right = 0,
+				top = 0,
+				bottom = 0,
+				layer_shader = sky,
+				layer_params = { { 1.5, sky_origin[1], sky_origin[2], 0 } },
+				table.unpack(steady),
+			},
+			table.unpack(drifting),
+		}
 	end
 
 	local badges: { Node } = {}
@@ -318,8 +367,8 @@ return ui.component(function(props: Props): Node
 					anime.animate(s, {
 						shaderParam0 = { -0.4, 1.4 },
 						shaderParam1 = 0.45,
-						duration = 900,
-						delay = 120,
+						duration = motion.AMBIENT.arrive,
+						delay = motion.AMBIENT.arrive_delay,
 						ease = "inOutSine",
 					})
 				end
@@ -340,8 +389,8 @@ return ui.component(function(props: Props): Node
 		anime.animate(el, {
 			y = { 36, 0 },
 			opacity = { 0, 1 },
-			duration = 820,
-			ease = "out(3)",
+			duration = motion.AMBIENT.settle,
+			ease = motion.CURVES.enter,
 			onComplete = function()
 				arrived:set(true)
 				anime.utils.cleanInlineStyles(el)
@@ -366,30 +415,19 @@ return ui.component(function(props: Props): Node
 		h = H,
 		rounded = "$zeron.card.radius",
 		overflow = "hidden",
-		border = 1,
+		-- No fill of its own: the sky covers it and the paper rises over the
+		-- sky, so each corner is drawn once (a paper fill under the sky, on the
+		-- same curve, showed through its edge as a pale fringe).
+		border = control.HAIRLINE,
 		border_color = "$zeron.card.edge",
 		ref = card_el,
 		perspective = if flat then nil else 900,
 		rotate_x = if flat then nil else ui.spring(py, { from = TILT, to = -TILT, stiffness = 220, damping = 28 }),
 		rotate_y = if flat then nil else ui.spring(px, { from = -TILT, to = TILT, stiffness = 220, damping = 28 }),
-		ui.show(on_screen, ui.overlay {
-			absolute = true,
-			left = 0,
-			right = 0,
-			top = 0,
-			bottom = 0,
-			ui.div {
-				absolute = true,
-				left = 0,
-				right = 0,
-				top = 0,
-				bottom = 0,
-				layer_shader = sky,
-				layer_params = { { 1.5, sky_origin[1], sky_origin[2], 0 } },
-				table.unpack(steady),
-			},
-			table.unpack(drifting),
-		}),
+		-- The art, on screen only (see `on_screen`): another seed, another
+		-- art, in the same card.
+		ui.show(on_screen, ui.presence(seed_now, art, { absolute = true, left = 0, right = 0, top = 0, bottom = 0 })),
+		-- The paper rising through it, under the words.
 		ui.div {
 			absolute = true,
 			left = 0,
@@ -399,13 +437,13 @@ return ui.component(function(props: Props): Node
 			gradient = {
 				angle = 180,
 				stops = {
-					{ 0.28, "#f1efe800" },
-					{ 0.38, "#f1efe81a" },
-					{ 0.46, "#f1efe84d" },
-					{ 0.54, "#f1efe899" },
-					{ 0.61, "#f1efe8d1" },
-					{ 0.68, "#f1efe8f0" },
-					{ 0.76, "#f1efe8ff" },
+					{ 0.28, paper("00") },
+					{ 0.38, paper("1a") },
+					{ 0.46, paper("4d") },
+					{ 0.54, paper("99") },
+					{ 0.61, paper("d1") },
+					{ 0.68, paper("f0") },
+					{ 0.76, paper("ff") },
 				},
 			},
 		},
@@ -427,12 +465,12 @@ return ui.component(function(props: Props): Node
 					grow = 1,
 				},
 				ui.div {
-					h = 22,
+					h = NAME_PILL,
 					px = "$space.2",
 					rounded = "$radius.full",
 					bg = "$zeron.card.pill",
 					justify = "center",
-					mono(numbered(props.number), "$zeron.card.size.number", "$zeron.card.light", 1),
+					mono(numbered(props.number), "$zeron.card.size.number", "$zeron.card.light", text_styles.TRACK.wide),
 				},
 			},
 			ui.div { grow = 1 },
@@ -443,21 +481,21 @@ return ui.component(function(props: Props): Node
 				font = "$font.sans",
 				weight = "$font.weight.semibold",
 				text_size = "$zeron.card.size.name",
-				letter_spacing = -1,
+				letter_spacing = text_styles.TRACK.tight,
 				color = "$zeron.card.ink",
 			},
 			if props.tagline
-				then ui.div { mt = "$space.1", mono(string.upper(props.tagline), "$zeron.card.size.tagline", "$zeron.card.muted", 3) }
+				then ui.div { mt = "$space.1", mono(string.upper(props.tagline), "$zeron.card.size.tagline", "$zeron.card.muted", text_styles.TRACK.spread) }
 				else nil,
 			ui.div {
 				self = "start",
 				mt = "$space.3",
-				h = 22,
+				h = NAME_PILL,
 				px = "$space.2",
 				rounded = "$radius.full",
 				bg = "$zeron.card.pill",
 				justify = "center",
-				mono(props.since, "$zeron.card.size.number", "$zeron.card.light", 1),
+				mono(props.since, "$zeron.card.size.number", "$zeron.card.light", text_styles.TRACK.wide),
 			},
 		},
 		ui.show(
@@ -469,17 +507,21 @@ return ui.component(function(props: Props): Node
 				top = 0,
 				bottom = 0,
 				pointer_events = "none",
-				opacity = ui.tween(strength, { duration = 140, ease = "outQuad" }),
-				ui.div {
-					ref = shine_el,
-					absolute = true,
-					left = 0,
-					right = 0,
-					top = 0,
-					bottom = 0,
-					bg_shader = shine,
-					shader_params = { { 0.5, 0.5, 1, mode } },
-				},
+				opacity = ui.tween(strength, motion.step("fast", "enter")),
+				ui.presence(function(): number
+					return mode_of(seed_now())
+				end, function(mode: number): Node
+					return ui.div {
+						ref = shine_el,
+						absolute = true,
+						left = 0,
+						right = 0,
+						top = 0,
+						bottom = 0,
+						bg_shader = shine,
+						shader_params = { { 0.5, 0.5, 1, mode } },
+					}
+				end, { absolute = true, left = 0, right = 0, top = 0, bottom = 0 }),
 				ui.div {
 					ref = glare_el,
 					absolute = true,

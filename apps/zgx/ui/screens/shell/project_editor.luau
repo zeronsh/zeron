@@ -5,6 +5,8 @@ local sessions = require("@account/sessions")
 local projects = require("@account/projects")
 local look = require("@app/screens/shell/project_look")
 local locale = require("@ds/locale")
+local control = require("@ds/control")
+local Text = require("@ds/text")
 
 local M = {}
 
@@ -283,7 +285,7 @@ local function head(): Node
 				select_on_focus = true,
 				w_full = true,
 			},
-			ui.text { where, text_size = "$font.size.xs", color = "$text.tertiary", truncate = true, literal = true, w_full = true },
+			Text { where, style = "footnote", tone = "tertiary", truncate = true, literal = true, w_full = true },
 		},
 	}
 end
@@ -309,14 +311,14 @@ local function colours(): Node
 				rounded = "$radius.full",
 				items = "center",
 				justify = "center",
-				bg = "#00000000",
-				border = 2,
+				bg = "transparent",
+				border = control.RING,
 				border_color = function(): string
-					return if chosen() then "$text.primary" else "#00000000"
+					return if chosen() then "$text.primary" else "transparent"
 				end,
 				cursor = "pointer",
 				hover = { border_color = "$border" },
-				focus = { outline = 1, outline_offset = 1, outline_color = "$focus.ring" },
+				focus = control.ring_over,
 				on_click = function()
 					local id = editing:peek()
 					hue:set(if id and look.hue(id) == h then nil else h)
@@ -327,10 +329,10 @@ local function colours(): Node
 	end
 	return ui.row {
 		w_full = true,
-		h = 28,
+		h = control.SCALE.sm,
 		items = "center",
 		gap = "$space.3",
-		ui.text { ui.t("shell.sidebar.project.edit.color"), text_size = "$font.size.sm", color = "$text.secondary", grow = 1 },
+		Text { ui.t("shell.sidebar.project.edit.color"), style = "caption", tone = "secondary", grow = 1 },
 		ui.row { role = "radiogroup", label = ui.t("shell.sidebar.project.edit.color"), gap = "$space.1", items = "center", table.unpack(swatches) },
 	}
 end
@@ -339,7 +341,7 @@ local function default_panel(): Node
 	return ui.column {
 		w_full = true,
 		gap = "$space.3",
-		ui.text {
+		Text {
 			function(): string
 				local p = project()
 				local art = if p then look.artwork(p) else nil
@@ -347,8 +349,8 @@ local function default_panel(): Node
 					then ui.t("shell.sidebar.project.edit.default_artwork"):get()
 					else ui.t("shell.sidebar.project.edit.default_initial"):get()
 			end,
-			text_size = "$font.size.sm",
-			color = "$text.tertiary",
+			style = "caption",
+			tone = "tertiary",
 			wrap = true,
 			w_full = true,
 		},
@@ -382,14 +384,15 @@ local function image_panel(): Node
 	local function inset(): number
 		return (stage_w:get() - VIEW) / 2
 	end
-	local placing = ui.div {
+	local placing = ds.Surface {
+		kind = "sunken",
+		-- (Its edge drawn over: the crop's geometry counts from the box.)
+		border_over = true,
 		id = "project-edit-crop",
 		w_full = true,
 		h = STAGE_H,
 		relative = true,
 		overflow = "hidden",
-		rounded = "$radius.lg",
-		bg = "$surface.sunken",
 		cursor = "grab",
 		role = "img",
 		label = ui.t("shell.sidebar.project.edit.crop"),
@@ -428,7 +431,7 @@ local function image_panel(): Node
 			top = (STAGE_H - VIEW) / 2,
 			w = VIEW,
 			h = VIEW,
-			opacity = 0.32,
+			opacity = control.FADE.cropped,
 			placed_picture(VIEW),
 		},
 		ui.div {
@@ -441,7 +444,7 @@ local function image_panel(): Node
 			h = VIEW,
 			overflow = "hidden",
 			rounded = ui.raw(corner(VIEW), "the tile's own corner, in proportion at the crop's size"),
-			border = 1,
+			border = control.HAIRLINE,
 			border_color = "$border",
 			placed_picture(VIEW),
 		},
@@ -454,7 +457,7 @@ local function image_panel(): Node
 			w_full = true,
 			items = "center",
 			gap = "$space.3",
-			ds.Icon { name = "gallery", size = 14 },
+			ds.Icon { name = "gallery", size = "sm" },
 			ds.Slider { value = zoom, min = 1, max = 4, step = 0.01, label = ui.t("shell.sidebar.project.edit.zoom"), grow = 1, on_change = settle },
 			ds.Button { ui.t("shell.sidebar.project.edit.replace") :: any, tone = "secondary", size = "sm", on_click = choose },
 		},
@@ -462,11 +465,11 @@ local function image_panel(): Node
 	local kept = ui.column {
 		w_full = true,
 		gap = "$space.3",
-		ui.div {
+		ds.Surface {
+			kind = "sunken",
+			border_over = true,
 			w_full = true,
 			h = STAGE_H,
-			rounded = "$radius.lg",
-			bg = "$surface.sunken",
 			items = "center",
 			justify = "center",
 			ui.div {
@@ -498,24 +501,24 @@ local function image_panel(): Node
 		bg = function(): string
 			return if dropping:get() then "$hover" else "$surface.sunken"
 		end,
-		border = 1,
+		border = control.HAIRLINE,
 		border_color = function(): string
 			return if dropping:get() then "$accent" else "$zeron.well.edge"
 		end,
 		items = "center",
 		justify = "center",
 		gap = "$space.2",
-		ui.div { color = "$text.tertiary", pb = "$space.1", ds.Icon { name = "upload-minimalistic", size = 24 } },
-		ui.text {
+		ui.div { color = "$text.tertiary", pb = "$space.1", ds.Icon { name = "upload-minimalistic", size = "xxl" } },
+		Text {
 			function(): string
 				return if dropping:get()
 					then ui.t("shell.sidebar.project.edit.drop_release"):get()
 					else ui.t("shell.sidebar.project.edit.drop"):get()
 			end,
-			text_size = "$font.size.md",
-			color = "$text.secondary",
+			style = "body",
+			tone = "secondary",
 		},
-		ui.text { ui.t("shell.sidebar.project.edit.formats"), text_size = "$font.size.xs", color = "$text.tertiary" },
+		Text { ui.t("shell.sidebar.project.edit.formats"), style = "footnote", tone = "tertiary" },
 		ui.div { pt = "$space.2", ds.Button { ui.t("shell.sidebar.project.edit.choose") :: any, tone = "secondary", size = "sm", on_click = choose } },
 	}
 	return ui.switch(function(): string
@@ -682,13 +685,14 @@ function M.Dialog(): Node
 				gap = "$space.2",
 				items = "center",
 				color = "$danger",
-				ds.Icon { name = "danger-triangle", size = 14 },
-				ui.text {
+				ds.Icon { name = "danger-triangle", size = "sm" },
+				Text {
 					function(): string
 						local f = failed:get()
 						return if f then ui.t(`shell.sidebar.project.edit.error.{f}`):get() else ""
 					end,
-					text_size = "$font.size.sm",
+					style = "caption",
+					tone = "inherit",
 					wrap = true,
 					grow = 1,
 				},

@@ -1,6 +1,28 @@
+-- Text kept private while the screen may be seen (shared, recorded): an
+-- email address, drawn blurred while `PrivateText.hidden` is on.
+--
+--   PrivateText { "mara@halcyon.dev" }                    -- a string,
+--   PrivateText { function() return me:get().email end } -- or a function
+--
+-- Hidden, the real text is never drawn, not even behind the blur: what's
+-- drawn is a stand-in of the same length, the same for the same text every
+-- time (its letters from a hash of it), with `@ . - _ +` kept where they
+-- are so it still reads as an address. That stand-in is blurred, so even a
+-- blur undone gives back only letters that were never the address, and it
+-- can't be selected or copied. A click (or Enter) shows that one address
+-- crisply; another hides it. The reveal is the
+-- instance's own and isn't kept. Off, it's plain text.
+--
+-- `style` and `tone` set its type, as ds.Text's (or `color` its ink), and
+-- `truncate` fades its end where it doesn't fit (FadeText). Its height and
+-- baseline are the text's in every state, so nothing moves as it switches.
+
 local CardSeed = require("@self/card_seed")
 local FadeText = require("@self/fade_text")
+local Text = require("@self/text")
+local control = require("@self/control")
 local locale = require("@self/locale")
+local motion = require("@self/motion")
 
 local M = {}
 
@@ -31,12 +53,15 @@ end
 
 local BLUR = 3
 
-local TEXT = { text_size = true, line_height = true, weight = true, color = true, font = true, align = true }
+-- Props that style the text (the rest of a PrivateText's are its box's).
+local TEXT = { style = true, tone = true, text_size = true, line_height = true, weight = true, color = true, font = true, align = true }
 
 export type Props = {
 	[number]: any,
 	truncate: boolean?,
 	reveal: boolean?,
+	style: Text.Style?,
+	tone: Text.Tone?,
 	text_size: any?,
 	line_height: any?,
 	weight: any?,
@@ -60,7 +85,7 @@ local function text_of(props: Props, content: () -> string): Node
 		p.min_w = 0
 		return FadeText(p)
 	end
-	return ui.text(p)
+	return if p.style or p.tone then Text(p :: any) else ui.text(p)
 end
 
 local function box_of(props: Props): { [any]: any }
@@ -98,7 +123,7 @@ local Hidden = ui.component(function(p: { props: Props, value: () -> string }): 
 			end
 			return false
 		end
-		box.focus = { outline = "$zeron.focus.width", outline_color = "$zeron.focus.ring", outline_offset = ui.raw(2, "the ring clear of the text's own ink") }
+		box.focus = control.ring
 	end
 	table.insert(
 		box,
@@ -117,7 +142,7 @@ local Hidden = ui.component(function(p: { props: Props, value: () -> string }): 
 					return M.stand_in(value())
 				end),
 			}
-		end, { min_w = 0, enter = { opacity = { 0, 1 }, duration = 120 } })
+		end, { min_w = 0, enter = motion.timed({ opacity = { 0, 1 } }, "fast") })
 	)
 	return ui.row(box)
 end)

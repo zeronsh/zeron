@@ -1,3 +1,35 @@
+local motion = require("@self/motion")
+-- A scrollbar as Zeron draws one: a thin thumb floating over a scroll
+-- view's trailing edge, there while the view scrolls and for a moment
+-- after, or while the pointer is on it, and gone otherwise, so a list
+-- shows its rows and nothing else. It takes the pointer as a scrollbar
+-- does: dragged, the view follows; pressed beside the thumb, the thumb
+-- comes under the pointer and follows from there.
+--
+-- The engine's own bar (`scrollbar = true`) is a wider one at the view's
+-- very edge, shown as the system shows scrollbars; this one is the app's
+-- (popover.rs's floating rail): a 3-point thumb, 5 under the pointer, 2 in
+-- from the edge, its ends 4 in from the view's so it clears a card's
+-- corners, lingering 1.4 s after the last scroll and fading over 0.26 s.
+-- Hidden, it takes no pointer: what is under it does.
+--
+-- It lays over the scroll view: a `relative` box holds the view and, after
+-- it, `Rail { offset, extent, view }`: the view's offset (the state the
+-- view scrolls by), how long its content is, and how long the view is.
+--
+-- `ui.div { relative = true, ui.list { offset = at, … }, Rail { offset = at, extent = total, view = seen } }`
+--
+-- `horizontal`: along the view's foot, for a view that scrolls sideways.
+-- `hint`: shown while this holds too, for what can't be seen to scroll until
+-- it's tried (a table a pointer rests on).
+--
+-- It is the scroll view's sibling, not its child, on purpose: a view's edge
+-- `fade` masks everything inside it, the engine's own bar included, so a
+-- faded view's bar would fade with its rows. Over the view, the rail is
+-- whole along its track. `track`: how long that is, where the rail stops
+-- short of the view's end (a transcript's, above the composer laid over
+-- its foot); the view's length by default.
+
 export type Length = (() -> number) | State<number>
 
 export type Props = {
@@ -152,7 +184,7 @@ return ui.component(function(props: Props): Node
 			ui.computed(function(): number
 				return if shown() then 1 else 0
 			end),
-			{ duration = FADE, ease = "outQuad" }
+			motion.params({ duration = FADE, ease = motion.CURVES.enter } :: any)
 		),
 		pointer_events = function(): any
 			return if shown() then "auto" else "none"

@@ -28,14 +28,14 @@ end
 return {
 	id = "date_picker",
 	title = "Date picker",
-	about = "A month of days and the time of day under it. Today's number is in the accent; the chosen day takes the menus' selected wash. Days and times before `min` can't be chosen. The arrows move between days, Page Up and Page Down a month.",
+	about = "A month of days and the time of day under it. An accent dot marks today under its number; the chosen day sits on the segmented thumb's wash. Days and times before `min` can't be chosen. The arrows move between days, Page Up and Page Down a month.",
 	demo = function()
 		return kit.page(ui.row {
 			gap = "$space.8",
 			items = "start",
 			flex_wrap = true,
 			kit.block(
-				"FROM NOW ON, WITH ITS TIME",
+				"From now on, with its time",
 				ds.DatePicker {
 					id = "dpk-when",
 					value = when,
@@ -45,8 +45,8 @@ return {
 				},
 				says(when)
 			),
-			kit.block("A DAY ALONE", ds.DatePicker { id = "dpk-day", value = day, time = false }, says(day)),
-			kit.block("NOTHING CHOSEN YET", ds.DatePicker { id = "dpk-empty", value = empty }, says(empty)),
+			kit.block("A day alone", ds.DatePicker { id = "dpk-day", value = day, time = false }, says(day)),
+			kit.block("Nothing chosen yet", ds.DatePicker { id = "dpk-empty", value = empty }, says(empty)),
 		})
 	end,
 }

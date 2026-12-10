@@ -14,8 +14,6 @@ export type Props = {
 	settings_open: () -> boolean,
 }
 
-local SLOT = 30
-
 return function(props: Props): Node
 	local on = ui.use_state(props.settings_open())
 	ui.effect(function()
@@ -35,13 +33,13 @@ return function(props: Props): Node
 			label = props.name,
 			grow = 1,
 			min_w = 0,
-			h = SLOT,
+			h = "$zeron.sidebar.row",
 			border = 0,
 			items = "center",
 			direction = "row",
 			ui.div {
-				w = SLOT,
-				h = SLOT,
+				w = "$zeron.sidebar.row",
+				h = "$zeron.sidebar.row",
 				shrink = 0,
 				items = "center",
 				justify = "center",
@@ -60,11 +58,10 @@ return function(props: Props): Node
 			},
 			FadeText {
 				props.name,
+				style = "body_strong",
 				grow = 1,
 				min_w = 0,
 				mr = "$space.2",
-				text_size = "$font.size.md",
-				weight = "$font.weight.medium",
 				color = "$text.primary",
 			},
 		},
@@ -73,8 +70,8 @@ return function(props: Props): Node
 			label = locale.s("ds.account_row.settings"),
 			icon = "settings",
 			tone = "quiet",
-			w = SLOT,
-			h = SLOT,
+			w = "$zeron.sidebar.row",
+			h = "$zeron.sidebar.row",
 			rounded = "$radius.lg",
 			shrink = 0,
 			on_change = function()

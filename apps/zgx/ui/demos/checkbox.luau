@@ -52,7 +52,7 @@ return {
 		end
 		return kit.page(
 			kit.block(
-				"STATES",
+				"States",
 				kit.row(
 					Checkbox { value = a, label = "On" },
 					Checkbox { value = b, label = "Off" },
@@ -70,7 +70,7 @@ return {
 				)
 			),
 			kit.block(
-				"WITH A DESCRIPTION",
+				"With a description",
 				ui.column {
 					w = 360,
 					gap = "$space.3",
@@ -79,7 +79,7 @@ return {
 				}
 			),
 			kit.block(
-				"A FOLDER, PARTLY STAGED",
+				"A folder, partly staged",
 				ui.column {
 					gap = "$space.2",
 					Checkbox {
@@ -94,7 +94,7 @@ return {
 				}
 			),
 			kit.block(
-				"RADIO GROUP",
+				"Radio group",
 				ui.row {
 					gap = "$space.7",
 					items = "start",

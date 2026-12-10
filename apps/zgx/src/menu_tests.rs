@@ -233,7 +233,7 @@ fn every_menu_is_concentric_and_evenly_inset() {
         "role:menuitem \"Rename\"",
         &mut faults,
     );
-    check(&mut app, "the sidebar's view options", |app| app.click("role:button \"Sidebar view options\""), "role:checkbox \"By project\"", &mut faults);
+    check(&mut app, "the sidebar's view options", |app| app.click("role:button \"Sidebar view options\""), "role:menuitemcheckbox \"By project\"", &mut faults);
     check(&mut app, "the composer's access picker", |app| app.click("role:button \"Access\""), "role:option", &mut faults);
     check(&mut app, "the composer's model picker", |app| app.click("role:button \"Model\""), "role:option", &mut faults);
 

@@ -19,6 +19,13 @@ local Select = require("@self/select")
 local RadioGroup = require("@self/radio")
 local PrivateText = require("@self/private_text")
 local locale = require("@self/locale")
+local Text = require("@self/text")
+local control = require("@self/control")
+local sizes = require("@self/sizes")
+local layout = require("@self/layout")
+
+-- The disc an agent's mark sits on.
+local DISC = sizes.ROW_LEAD
 
 local M = {}
 
@@ -86,7 +93,7 @@ local function meter(label: string, fraction: () -> number): Node
 		gap = "$space.2",
 		items = "center",
 		shrink = 0,
-		ui.text { locale.t(label), w = METER.label, shrink = 0, text_size = "$font.size.xs", line_height = "$font.line.xs", color = "$text.tertiary" },
+		Text { locale.t(label), style = "footnote", tone = "tertiary", w = METER.label, shrink = 0 },
 		ui.div {
 			w = METER.bar,
 			shrink = 0,
@@ -98,16 +105,15 @@ local function meter(label: string, fraction: () -> number): Node
 				label = locale.s("ds.provider_card.usage", { label = locale.s(label) }),
 			},
 		},
-		ui.text {
+		Text {
 			function()
 				return `{math.floor(fraction() * 100 + 0.5)}%`
 			end,
+			style = "footnote",
 			w = METER.percent,
 			shrink = 0,
 			align = "right",
 			tabular = true,
-			text_size = "$font.size.xs",
-			line_height = "$font.line.xs",
 			color = function()
 				local t = tone()
 				return if t == "accent" then "$text.tertiary" else `$zeron.tone.{t}.ink`
@@ -118,8 +124,8 @@ end
 
 function M.disc(inside: Node, tone: string?): Node
 	return ui.row {
-		w = 32,
-		h = 32,
+		w = DISC,
+		h = DISC,
 		shrink = 0,
 		items = "center",
 		justify = "center",
@@ -214,7 +220,7 @@ end
 local Actions = ui.component(function(p: { card: CardProps, account: State<Account>, rename: ((a: Account) -> ())? }): Node
 	local c, account = p.card, p.account
 	local open = ui.use_state(false)
-	local trigger = IconButton {
+	local trigger = IconButton(Menu.trigger {
 		icon = "more-horizontal",
 		label = locale.t("ds.provider_card.account_actions"),
 		tooltip = locale.s("ds.provider_card.account_actions"),
@@ -223,14 +229,15 @@ local Actions = ui.component(function(p: { card: CardProps, account: State<Accou
 		on_click = function()
 			open:set(not open:peek())
 		end,
-	}
+	})
+	-- (The menu places its anchor: the button is not added again.)
 	return ui.row {
 		shrink = 0,
 		ui.menu(Menu.panel {
 			open = open,
 			anchor = trigger,
 			placement = { side = "bottom", align = "end", offset = 4 },
-			w = 232,
+			w = "$zeron.menu.width",
 			ui.column {
 				w_full = true,
 				p = "$space.1",
@@ -238,6 +245,7 @@ local Actions = ui.component(function(p: { card: CardProps, account: State<Accou
 				ui.show(function(): boolean
 					return p.rename ~= nil and account:get().key == true
 				end, Menu.Row {
+					role = "menuitem",
 					icon = "pen",
 					label = locale.s("ds.provider_card.rename"),
 					on_click = function()
@@ -251,6 +259,7 @@ local Actions = ui.component(function(p: { card: CardProps, account: State<Accou
 					local a = account:get()
 					return a.invalid ~= true and a.switchable ~= false and a.active ~= true
 				end, Menu.Row {
+					role = "menuitem",
 					icon = "check-circle",
 					label = locale.s("ds.provider_card.switch"),
 					on_click = function()
@@ -264,6 +273,7 @@ local Actions = ui.component(function(p: { card: CardProps, account: State<Accou
 					local a = account:get()
 					return banks(c, a) and count(a) > 0 and word(a) ~= "using"
 				end, Menu.Row {
+					role = "menuitem",
 					icon = "refresh",
 					label = locale.s("ds.provider_card.use_banked"),
 					on_click = function()
@@ -274,6 +284,7 @@ local Actions = ui.component(function(p: { card: CardProps, account: State<Accou
 					end,
 				}),
 				Menu.Row {
+					role = "menuitem",
 					icon = "trash-bin-minimalistic",
 					label = locale.s("ds.provider_card.remove"),
 					danger = true,
@@ -348,7 +359,7 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 			then M.disc(
 				if KEY_PROVIDERS[row:peek().provider or ""]
 					then Mark { name = KEY_PROVIDERS[row:peek().provider or ""].mark :: any, size = 16, bare = true }
-					else Icon { name = "keyboard", size = 16 }
+					else Icon { name = "keyboard", size = "md" }
 			)
 			else ui.presence(email, function(e: string): Node
 				return Avatar { seed = e, size = 32, label = locale.t("ds.provider_card.account") }
@@ -389,7 +400,7 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 				return row:get().credit_meter == true
 			end, meter("ds.provider_card.credit", session)),
 			if group and group.read_only
-				then ui.div { w = ui.raw(24, "the actions button's width"), shrink = 0, aria_hidden = true }
+				then ui.div { w = control.SCALE.xs, shrink = 0, aria_hidden = true }
 				else Actions { card = c, account = row, rename = if group then group.rename else nil },
 		},
 	}
@@ -412,14 +423,8 @@ local function banked(c: CardProps, row: State<Account>): Node
 		local s = word(a)
 		return s ~= "using" and s ~= "reset" and s ~= "failed" and count(a) > 0 and math.max(a.session, a.week) >= 1
 	end
-	local function until_when(): string?
-		local a = row:get()
-		if a.resets_at then
-			return a.resets_at
-		end
-		local at = if a.week >= 1 and a.week_resets then a.week_resets elseif a.session >= 1 and a.session_resets then a.session_resets else nil
-		return M.when_words(at)
-	end
+	-- Which disc leads: a reset under way, one that failed, a limit hit,
+	-- or the plain one.
 	local function lead(): string
 		local s = state()
 		if s == "using" then
@@ -456,8 +461,7 @@ local function banked(c: CardProps, row: State<Account>): Node
 			elseif s == "reset" and count(a) == 0 then
 				return locale.s("ds.provider_card.reset_last")
 			elseif at_limit() then
-				local when = until_when()
-				return if when then locale.s("ds.provider_card.banked_now", { at = when }) else locale.s("ds.provider_card.banked_now_soon")
+				return locale.s("ds.provider_card.banked_now_soon")
 			end
 			return locale.s("ds.provider_card.banked_kept")
 		end,
@@ -465,9 +469,9 @@ local function banked(c: CardProps, row: State<Account>): Node
 			if kind == "using" then
 				return M.disc(progress.ProgressRing { size = 16, tone = "neutral", label = locale.s("ds.provider_card.reset_using") })
 			elseif kind == "danger" then
-				return M.disc(Icon { name = "danger-triangle", size = 16 }, "danger")
+				return M.disc(Icon { name = "danger-triangle", size = "md" }, "danger")
 			end
-			return M.disc(Icon { name = "refresh", size = 16 }, if kind == "warning" then "warning" else nil)
+			return M.disc(Icon { name = "refresh", size = "md" }, if kind == "warning" then "warning" else nil)
 		end),
 		control = ui.row {
 			gap = "$space.2",
@@ -494,7 +498,7 @@ local function banked(c: CardProps, row: State<Account>): Node
 end
 
 local function rule(): Node
-	return ui.div { h = 1, w_full = true, shrink = 0, bg = "$zeron.settings.rule", aria_hidden = true }
+	return layout.Divider { ink = "$zeron.settings.rule" }
 end
 
 local function key_row(provider: Provider, method: LoginMethod, c: CardProps): Node
@@ -517,7 +521,7 @@ local function key_row(provider: Provider, method: LoginMethod, c: CardProps): N
 				return Settings.Row {
 					label = locale.t("ds.provider_card.use_key", { method = method.name }),
 					description = locale.t("ds.provider_card.use_key_hint", { name = provider.name, var = var }),
-					lead = M.disc(Icon { name = "keyboard", size = 16 }),
+					lead = M.disc(Icon { name = "keyboard", size = "md" }),
 					on_click = function()
 						open:set(true)
 					end,
@@ -526,7 +530,7 @@ local function key_row(provider: Provider, method: LoginMethod, c: CardProps): N
 			return Settings.Row {
 				label = locale.t("ds.provider_card.paste_key", { method = method.name }),
 				description = locale.t("ds.provider_card.paste_key_hint", { name = provider.name, var = var }),
-				lead = M.disc(Icon { name = "keyboard", size = 16 }),
+				lead = M.disc(Icon { name = "keyboard", size = "md" }),
 				stacked = true,
 				control = ui.row {
 					w_full = true,
@@ -617,7 +621,7 @@ local function method_rows(provider: Provider, c: CardProps, first: Node): Node
 				table.insert(rows, Settings.Row {
 					label = m.name,
 					description = m.description,
-					lead = M.disc(Icon { name = "lock-keyhole-unlocked", size = 16 }),
+					lead = M.disc(Icon { name = "lock-keyhole-unlocked", size = "md" }),
 					on_click = function()
 						if c.on_sign_in_with then
 							c.on_sign_in_with(m.id)
@@ -636,7 +640,7 @@ local function add(provider: Provider, empty: () -> boolean, on_add: (() -> ())?
 			local row = Settings.Row {
 				label = locale.t("ds.provider_card.sign_in", { name = provider.name }),
 				description = locale.t("ds.provider_card.sign_in_hint"),
-				lead = M.disc(Icon { name = "lock-keyhole-unlocked", size = 16 }),
+				lead = M.disc(Icon { name = "lock-keyhole-unlocked", size = "md" }),
 				on_click = on_add or function() end,
 			}
 			if not (c and c.login_methods) then
@@ -662,7 +666,7 @@ local function add(provider: Provider, empty: () -> boolean, on_add: (() -> ())?
 						then locale.s("ds.provider_card.signed_in_as", { who = who })
 						else locale.s("ds.provider_card.signed_in_hint")
 				end,
-				lead = M.disc(Icon { name = "check", size = 16 }),
+				lead = M.disc(Icon { name = "check", size = "md" }),
 				control = ui.show(function(): boolean
 					return card.can_sign_out ~= nil and card.can_sign_out()
 				end, Button {
@@ -685,7 +689,7 @@ local function add(provider: Provider, empty: () -> boolean, on_add: (() -> ())?
 		label = function()
 			return if empty() then locale.s("ds.provider_card.connect", { name = provider.name }) else locale.s("ds.provider_card.add_account")
 		end,
-		lead = M.disc(Icon { name = "plus", size = 16 }),
+		lead = M.disc(Icon { name = "plus", size = "md" }),
 		on_click = on_add or function() end,
 	}
 end
@@ -769,7 +773,7 @@ local function code_row(
 				end
 				return locale.s("ds.provider_card.paste_code_hint", { name = provider.name })
 			end,
-			lead = M.disc(Icon { name = "keyboard", size = 16 }),
+			lead = M.disc(Icon { name = "keyboard", size = "md" }),
 			stacked = true,
 			control = ui.row {
 				w_full = true,
@@ -823,7 +827,7 @@ local function failed(provider: Provider, settle: (next: string) -> (), note: ((
 			end
 			else locale.t("ds.provider_card.failed_hint"),
 		danger = true,
-		lead = M.disc(Icon { name = "danger-triangle", size = 16 }, "danger"),
+		lead = M.disc(Icon { name = "danger-triangle", size = "md" }, "danger"),
 		control = ui.row {
 			gap = "$space.2",
 			items = "center",
@@ -883,7 +887,7 @@ local function login_row(c: CardProps, group: State<AccountGroup>, kind: () -> s
 				label = function(): string
 					return locale.s("ds.provider_card.add_named_account", { name = group:get().login or group:get().name })
 				end,
-				lead = M.disc(Icon { name = "plus", size = 16 }),
+				lead = M.disc(Icon { name = "plus", size = "md" }),
 				on_click = function()
 					if c.on_add_to then
 						c.on_add_to(id)
@@ -1160,7 +1164,7 @@ local function key_row_foot(c: CardProps, keyed: () -> { AccountGroup }, open_ke
 		rule(),
 		Settings.Row {
 			label = locale.t("ds.provider_card.add_api_key"),
-			lead = M.disc(Icon { name = "plus", size = 16 }),
+			lead = M.disc(Icon { name = "plus", size = "md" }),
 			on_click = function()
 				open_keys(nil)
 			end,
@@ -1289,7 +1293,7 @@ function M.Card(c: CardProps): Node
 			end
 			return if l then locale.s("ds.provider_card.version_available", { v = v, latest = l }) else `v{v}`
 		end,
-		lead = AgentMark { label = provider.name, seed = provider.id, mark = provider.mark, icon = provider.icon, size = 32 },
+		lead = AgentMark { label = provider.name, seed = provider.id, mark = provider.mark, icon = provider.icon, size = sizes.ROW_LEAD },
 		control = ui.row {
 			gap = "$space.3",
 			items = "center",
@@ -1357,7 +1361,7 @@ function M.Card(c: CardProps): Node
 				description = function(): string
 					return (c.note :: any)() or ""
 				end,
-				lead = M.disc(Icon { name = "cloud", size = 16 }),
+				lead = M.disc(Icon { name = "cloud", size = "md" }),
 			},
 		})
 		else nil
@@ -1388,7 +1392,7 @@ function M.InstallRow(p: { id: string?, name: string, mark: string?, icon: strin
 				items = "center",
 				color = "$text.tertiary",
 				progress.ProgressRing { size = 12, tone = "neutral", label = locale.s("ds.provider_card.installing_named", { name = p.name }) },
-				ui.text { locale.t("ds.provider_card.installing"), text_size = "$font.size.sm", line_height = "$font.line.sm" },
+				Text { locale.t("ds.provider_card.installing"), style = "caption", tone = "inherit" },
 			}),
 			ui.show(function()
 				return not busy()
@@ -1398,7 +1402,7 @@ function M.InstallRow(p: { id: string?, name: string, mark: string?, icon: strin
 	return Settings.Row {
 		label = p.name,
 		description = if p.manual then locale.t("ds.provider_card.manual", { name = p.name }) else nil,
-		lead = AgentMark { label = p.name, seed = p.id, mark = p.mark, icon = p.icon, size = 32 },
+		lead = AgentMark { label = p.name, seed = p.id, mark = p.mark, icon = p.icon, size = sizes.ROW_LEAD },
 		control = control,
 	}
 end
@@ -1470,11 +1474,10 @@ function M.ResetsDialog(p: ResetsDialogProps): Node
 	local function choices(): Node
 		local list = resets()
 		if #list == 0 then
-			return ui.text {
+			return Text {
 				locale.t("ds.provider_card.resets_unlisted"),
-				text_size = "$font.size.sm",
-				line_height = "$font.line.sm",
-				color = "$text.tertiary",
+				style = "caption",
+				tone = "tertiary",
 				wrap = true,
 			}
 		end

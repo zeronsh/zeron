@@ -1,6 +1,7 @@
 local locale = require("@self/locale")
 local control = require("@self/control")
 local field = require("@self/field")
+local motion = require("@self/motion")
 
 export type Props = {
 	value: State<string>,
@@ -13,19 +14,23 @@ export type Props = {
 	rows: number?,
 	max_rows: number?,
 	size: control.Size?,
-	disabled: boolean?,
+	-- Out of reach (a value, a state or a function, followed).
+	disabled: Props_disabled,
 	name: (string | Message)?,
 	autofocus: boolean?,
 	on_submit: ((text: string) -> ())?,
 	on_key: ((e: any) -> boolean?)?,
 	highlight: any?,
 	mono: boolean?,
+	-- `"$font.mono"` is `mono` (a caller writing the font it wants).
+	font: string?,
+	-- Held in its hover or focused face, for the styleguide (TextField's).
+	pin: ("hover" | "focus")?,
 	w: number?,
 	w_full: boolean?,
 	grow: number?,
 }
 
-local PAD_Y = 6
 
 local function first_line(s: string): string
 	return string.match(s, "^[^\n]*") or ""
@@ -34,13 +39,16 @@ end
 return ui.component(function(props: Props): Node
 	local size: control.Size = props.size or "md"
 	local value = props.value
-	local focused = ui.use_state(false)
-	local hovered = ui.use_state(false)
+	local focused = ui.use_state(props.pin == "focus")
+	local hovered = ui.use_state(props.pin == "hover")
 	local measure = ui.ref()
 	local input_ref = ui.ref()
-	local line = ui.theme.get("zeron.field.line") :: number? or 20
+	-- (The tokens' points, for the height's sum: a line, and the padding
+	-- above and below the text inside the frame.)
+	local line = ui.theme.get("zeron.field.line") :: number
+	local PAD_Y = ui.theme.get("zeron.space.tight") :: number
 	local rows, max_rows = props.rows or 3, props.max_rows or 10
-	local font = if props.mono then "$font.mono" else nil
+	local font = if props.mono or props.font == "$font.mono" then "$font.mono" else nil
 
 	local height = ui.computed(function(): number
 		local h = measure.height or line
@@ -78,6 +86,8 @@ return ui.component(function(props: Props): Node
 		}
 		count = subject_count
 	end
+	-- Past a line's limit: the characters beyond it in the warning's ink
+	-- (past a subject's hard one, the danger's).
 	local highlight = props.highlight
 	if subject and not highlight then
 		highlight = function(text: string, state: number)
@@ -89,9 +99,11 @@ return ui.component(function(props: Props): Node
 				local soft_at = utf8.offset(text, soft + 1) or (#text + 1)
 				local hard = if is_subject then subject.max else nil
 				local hard_at = if hard and n > hard then utf8.offset(text, hard + 1) else nil
-				table.insert(spans, { soft_at, (hard_at or (#text + 1)) - 1, "$palette.amber.500" })
+				local warn = "$zeron.tone.warning.ink"
+				local over = "$zeron.tone.danger.ink"
+				table.insert(spans, { soft_at, (hard_at or (#text + 1)) - 1, warn })
 				if hard_at then
-					table.insert(spans, { hard_at, #text, "$palette.red.500" })
+					table.insert(spans, { hard_at, #text, over })
 				end
 			end
 			return spans, 1
@@ -130,12 +142,18 @@ return ui.component(function(props: Props): Node
 		focused = focused,
 		hovered = hovered,
 		error = props.error,
-		h = ui.tween(height, { duration = 160, ease = "out(3)" }),
+		-- (motion.tween: with motion reduced, it lands at once.)
+		h = motion.tween(height, motion.step("base", "enter")),
 		py = "$zeron.space.tight",
 		items = "stretch",
 		relative = true,
 		overflow = "hidden",
 		w_full = true,
+		-- (Enter is this field's newline: it goes no further, to a dialog's
+		-- confirm.)
+		on_key = function(e): boolean
+			return e.key == "Enter" and not e.cmd
+		end,
 		on_click = function()
 			local el = input_ref:peek()
 			if el then

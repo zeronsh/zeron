@@ -5,6 +5,8 @@ local FileIcon = require("@self/file_icons")
 local FadeText = require("@self/fade_text")
 local control = require("@self/control")
 local locale = require("@self/locale")
+local Text = require("@self/text")
+local motion = require("@self/motion")
 
 local M = {}
 
@@ -40,10 +42,13 @@ export type Props = {
 }
 
 local FOLD_PAST, FOLD_TO = 8, 6
-local SLOT, RING = 18, 18
+-- The glyph's slot, and the ring in it.
+local SLOT, RING = control.ICON.lg, 18
+-- An Appshot's picture in its slot.
 local APPSHOT_W, APPSHOT_H = 36, 26
 local CROSS, CROSS_OUT = 18, 5
-local SWAP: TweenOptions = { duration = 140 }
+-- How the × comes and goes.
+local SWAP: TweenOptions = { duration = motion.STEPS.fast }
 
 M.hovered = ui.state("composer_cargo_hovered", nil :: string?)
 
@@ -76,7 +81,7 @@ local function hollow(lit: () -> boolean): { [string]: any }
 		local on = lit()
 		local el = box:peek()
 		if el then
-			anime.animate(el, { layerParam3 = if on then 1 else 0, duration = SWAP.duration })
+			anime.animate(el, motion.timed({ layerParam3 = if on then 1 else 0 }, "fast") :: ElementParams)
 		end
 	end)
 	return {
@@ -126,7 +131,7 @@ local function cross(item: Item, lit: () -> boolean, on_remove: (id: string) -> 
 		tooltip = named(),
 		opacity = ui.tween(ui.computed(function(): number
 			return if lit() then 1 else 0
-		end), SWAP),
+		end), motion.timed(SWAP, "fast")),
 		on_focus = function()
 			on_lit(true)
 		end,
@@ -136,7 +141,7 @@ local function cross(item: Item, lit: () -> boolean, on_remove: (id: string) -> 
 		on_click = function()
 			on_remove(item.id)
 		end,
-		Icon { name = "close", size = 10 },
+		Icon { name = "close", size = "micro" },
 	}
 end
 
@@ -224,20 +229,20 @@ local function image_chip(item: Item, row: State<Item>, props: Props): Node
 			h_full = true,
 			rounded = "$zeron.composer.chip.radius",
 			overflow = "hidden",
-			border = 1,
-			border_color = "$zeron.composer.chip.edge",
+			border = control.HAIRLINE,
+			border_color = "$zeron.image_edge",
 			border_over = true,
 			ui.image {
 				src = item.src,
 				fit = "cover",
 				w_full = true,
 				h_full = true,
-				fallback = scrim(ui.div { color = "$text.tertiary", Icon { name = "gallery", size = 16 } }),
+				fallback = scrim(ui.div { color = "$text.tertiary", Icon { name = "gallery", size = "md" } }),
 			},
 			ui.show(uploading, scrim(ring(function(): number
 				return row:get().progress or 0
-			end, "$zeron.composer.chip.scrim_ink", "#ffffff4d"))),
-			ui.show(failed, scrim(ui.div { color = "$zeron.tone.danger.ink", Icon { name = "danger-triangle", size = 16 } })),
+			end, "$zeron.composer.chip.scrim_ink", "$zeron.composer.chip.scrim_faint"))),
+			ui.show(failed, scrim(ui.div { color = "$zeron.tone.danger.ink", Icon { name = "danger-triangle", size = "md" } })),
 		},
 		if on_remove
 			then cross(item, lit, on_remove, function(on: boolean)
@@ -252,6 +257,7 @@ end
 
 local CARD_LINES = 4
 local CARD_W = 360
+local CARD_HEAD = 30
 
 local function pick_card(a: any): Node?
 	if type(a) ~= "table" or type(a.element) ~= "string" then
@@ -278,7 +284,7 @@ local function pick_card(a: any): Node?
 	end
 	local code: { any } = {}
 	for _, line in lines do
-		table.insert(code, FadeText { line, literal = true, w_full = true, font = "$font.mono", text_size = "$font.size.xs", line_height = "$font.line.xs", color = "$text.secondary" })
+		table.insert(code, FadeText { line, style = "mono_small", literal = true, w_full = true, color = "$text.secondary" })
 	end
 	return HoverCard.Card {
 		w = CARD_W,
@@ -286,7 +292,7 @@ local function pick_card(a: any): Node?
 		gap = 0,
 		ui.row {
 			w_full = true,
-			h = 30,
+			h = CARD_HEAD,
 			px = "$space.3",
 			gap = "$space.2",
 			items = "center",
@@ -294,11 +300,11 @@ local function pick_card(a: any): Node?
 				grow = 1,
 				min_w = 0,
 				items = "center",
-				ui.text { tag, literal = true, shrink = 0, text_size = "$font.size.sm", weight = "$font.weight.semibold", color = "$text.primary" },
-				FadeText { rest, literal = true, grow = 1, text_size = "$font.size.sm", color = "$text.tertiary" },
+				Text { tag, style = "caption_strong", literal = true, shrink = 0 },
+				FadeText { rest, style = "caption", literal = true, grow = 1, color = "$text.tertiary" },
 			},
 			if w > 0 or hgt > 0
-				then ui.text { `{w} × {hgt}`, literal = true, shrink = 0, tabular = true, text_size = "$font.size.sm", color = "$text.tertiary" }
+				then Text { `{w} × {hgt}`, style = "caption", tone = "tertiary", literal = true, shrink = 0, tabular = true }
 				else nil,
 		},
 		if #code > 0
@@ -320,7 +326,7 @@ local function comment_card(c: any): Node?
 	end
 	local code: { any } = {}
 	for line in string.gmatch(if type(c.snippet) == "string" then c.snippet .. "\n" else "", "([^\n]*)\n") do
-		table.insert(code, FadeText { line, literal = true, w_full = true, font = "$font.mono", text_size = "$font.size.xs", line_height = "$font.line.xs", color = "$text.secondary" })
+		table.insert(code, FadeText { line, style = "mono_small", literal = true, w_full = true, color = "$text.secondary" })
 	end
 	return HoverCard.Card {
 		w = CARD_W,
@@ -332,11 +338,11 @@ local function comment_card(c: any): Node?
 			py = "$space.2",
 			gap = "$zeron.space.hair",
 			if type(c.plugin) == "string"
-				then ui.text { locale.t("ds.composer_cargo.comment_from", { plugin = c.plugin }), text_size = "$font.size.xs", color = "$text.tertiary" }
+				then Text { locale.t("ds.composer_cargo.comment_from", { plugin = c.plugin }), style = "footnote", tone = "tertiary" }
 				else nil,
-			ui.text { c.name or "", literal = true, text_size = "$font.size.sm", weight = "$font.weight.semibold", color = "$text.primary" },
+			Text { c.name or "", style = "caption_strong", literal = true },
 			if type(c.body) == "string" and c.body ~= ""
-				then ui.text { c.body, literal = true, wrap = true, text_size = "$font.size.sm", color = "$text.primary" }
+				then Text { c.body, style = "caption", literal = true, wrap = true }
 				else nil,
 		},
 		if #code > 0
@@ -395,20 +401,21 @@ local function row_chip(item: Item, row: State<Item>, props: Props): Node
 			ui.overlay {
 				w_full = true,
 				h_full = true,
-				rounded = ui.raw(control.nest("$zeron.composer.chip.radius", (n("zeron.composer.chip.h", 40) - APPSHOT_H) / 2), "concentric with the chip: its corner less the picture's inset"),
+				rounded = control.nested("$zeron.composer.chip.radius", (n("zeron.composer.chip.h", 40) - APPSHOT_H) / 2),
 				overflow = "hidden",
-				border = 1,
-				border_color = "$zeron.composer.chip.edge",
+				border = control.HAIRLINE,
+				border_color = "$zeron.image_edge",
 				border_over = true,
 				bg = "$hover",
 				ui.image { src = item.src, fit = "cover", w_full = true, h_full = true },
 			},
 			if item.icon
-				then ui.image { src = item.icon, absolute = true, right = -4, bottom = -4, w = 14, h = 14, fit = "contain", aria_hidden = true }
+				then ui.image { src = item.icon, absolute = true, right = -4, bottom = -4, w = control.ICON.sm, h = control.ICON.sm, fit = "contain", aria_hidden = true }
 				else nil,
 		}
 	elseif item.kind == "chat" then
-		glyph = if item.mark then Mark { name = item.mark, size = glyph_size - 2, bare = true } else Icon { name = "side-chat", size = glyph_size - 2 }
+		-- Another chat mentioned: its agent's mark, as the sidebar's row.
+		glyph = if item.mark then Mark { name = item.mark :: any, size = glyph_size - 2, bare = true } else Icon { name = "side-chat", size = glyph_size - 2 }
 	elseif item.kind == "ref" then
 		-- Something in the Control room referenced: its kind's glyph, as
 		-- the chip carries it (screens/chat/shared `mention_ref`).
@@ -435,7 +442,7 @@ local function row_chip(item: Item, row: State<Item>, props: Props): Node
 		color = "$text.secondary",
 		ui.show(uploading, ring(function(): number
 			return row:get().progress or 0
-		end, "$text.primary", "$border.strong"), ui.show(failed, ui.div { color = "$zeron.tone.danger.ink", Icon { name = "danger-triangle", size = 16 } }, glyph)),
+		end, "$text.primary", "$border.strong"), ui.show(failed, ui.div { color = "$zeron.tone.danger.ink", Icon { name = "danger-triangle", size = "md" } }, glyph)),
 	}
 	local function meta(): string
 		local now = row:get()
@@ -516,26 +523,24 @@ local function row_chip(item: Item, row: State<Item>, props: Props): Node
 					gap = "$space.1",
 					items = "center",
 					if pick
-						then ui.text {
+						then Text {
 							function(): string
 								return tostring(row:get().index or 0)
 							end,
+							style = "body_strong",
 							literal = true,
 							shrink = 0,
 							tabular = true,
-							text_size = "$font.size.md",
-							line_height = "$font.line.md",
-							weight = "$font.weight.semibold",
 							color = "$zeron.tone.accent.ink",
 						}
 						else nil,
 					FadeText {
+						style = "body_strong",
+						-- (Its row's: a comment carried to another line says so; a
+						-- pick's page.)
 						title,
 						grow = 1,
 						literal = true,
-						text_size = "$font.size.md",
-						line_height = "$font.line.md",
-						weight = "$font.weight.medium",
 						color = "$text.primary",
 					},
 				},
@@ -545,9 +550,8 @@ local function row_chip(item: Item, row: State<Item>, props: Props): Node
 					end,
 					FadeText {
 						meta,
+						style = "footnote",
 						literal = true,
-						text_size = "$font.size.xs",
-						line_height = "$font.line.xs",
 						color = function()
 							return if failed() then "$zeron.tone.danger.ink" else "$text.tertiary"
 						end,
@@ -558,16 +562,16 @@ local function row_chip(item: Item, row: State<Item>, props: Props): Node
 				failed,
 				ui.button {
 					label = locale.t("ds.composer_cargo.retry_named", { name = item.name }),
-					h = 24,
+					h = control.SCALE.xs,
 					px = "$space.2",
 					shrink = 0,
-					rounded = ui.raw(control.nest("$zeron.composer.chip.radius", "$space.2"), "concentric with the chip: its corner less the button's inset"),
-					bg = "#00000000",
+					rounded = control.nested("$zeron.composer.chip.radius", "$space.2"),
+					bg = "transparent",
 					color = "$text.primary",
 					text_size = "$font.size.sm",
 					weight = "$font.weight.medium",
 					cursor = "pointer",
-					hover = { bg = "$hover" },
+					hover = control.wash(),
 					active = { bg = "$pressed" },
 					focus = control.ring,
 					on_click = function()
@@ -660,12 +664,12 @@ M.Strip = ui.component(function(props: Props): Node
 					px = "$space.2",
 					shrink = 0,
 					rounded = "$zeron.composer.chip.radius",
-					bg = "#00000000",
+					bg = "transparent",
 					color = "$text.tertiary",
 					text_size = "$font.size.sm",
 					weight = "$font.weight.medium",
 					cursor = "pointer",
-					hover = { bg = "$hover", color = "$text.primary" },
+					hover = control.wash("$text.primary"),
 					active = { bg = "$pressed", color = "$text.primary" },
 					focus = control.ring,
 					on_click = function()
@@ -688,11 +692,14 @@ M.Strip = ui.component(function(props: Props): Node
 			flex_wrap = true,
 			items = "center",
 			gap = "$zeron.composer.chip.gap",
-			animate = { duration = 220, ease = "outCubic" },
-			enter = { opacity = { 0, 1 }, scale = { 0.9, 1 }, duration = 220, ease = "outCubic" },
-			exit = { opacity = 0, duration = 120, ease = "outCubic" },
+			animate = motion.step("slow", "enter"),
+			enter = motion.timed({ opacity = { 0, 1 }, scale = { 0.9, 1 } }, "slow", "enter"),
+			exit = motion.timed({ opacity = 0 }, "fast", "enter"),
 		}),
 	}
 end)
+
+-- An upload's ring, for the styleguide's Icons page.
+M.UploadRing = ring
 
 return M

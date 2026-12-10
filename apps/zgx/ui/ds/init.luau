@@ -34,14 +34,23 @@ local people = require("@self/people")
 local banner = require("@self/banner")
 local dialog = require("@self/dialog")
 local progress = require("@self/progress")
+local page = require("@self/page")
 local layout = require("@self/layout")
 local toolbar = require("@self/toolbar")
+local find_bar = require("@self/find_bar")
 local comment = require("@self/comment")
 local inline_block = require("@self/inline_block")
-local onboarding = require("@self/onboarding")
 local skeleton = require("@self/skeleton")
 
 return {
+	-- A page's gutters in its card, as wide as it is: `ds.page.gutter(w)`.
+	page = { gutter = layout.gutter, narrow = layout.narrow, top = layout.TOP, bottom = page.BOTTOM },
+	-- A page in the page's card (ds/page): Settings', a catalog's, a
+	-- plugin's; and its room there, for a page Settings doesn't host.
+	Page = page.Page,
+	PageFrame = page.Frame,
+	-- Loads the themes and declares the app's tokens: an entry calls it
+	-- first, before it builds anything.
 	setup = tokens.setup,
 	Locale = locale,
 	Text = require("@self/text"),
@@ -50,6 +59,9 @@ return {
 	Mark = mark,
 	Icon = require("@self/icon"),
 	MemberCard = member_card,
+	CardSize = require("@self/card_size"),
+	CardOutline = require("@self/card_outline"),
+	-- The ways to share a card, as one control (under a card, or beside one).
 	CardActions = require("@self/card_actions"),
 	CardSeed = require("@self/card_seed"),
 	CardWall = card_wall,
@@ -81,6 +93,10 @@ return {
 	glass = require("@self/glass").style,
 	SectionTitle = require("@self/section_title"),
 	Hint = require("@self/hint"),
+	InlineError = require("@self/inline_error"),
+	FootNotice = require("@self/foot_notice"),
+	-- Primitives: fields, choices, notices, overlays, and the pieces
+	-- settings, onboarding and the git pages are built from.
 	Kbd = require("@self/kbd"),
 	TextField = require("@self/text_field"),
 	TextArea = require("@self/text_area"),
@@ -123,6 +139,10 @@ return {
 	Toolbar = toolbar.Toolbar,
 	ToolbarGroup = toolbar.Group,
 	ToolbarSpacer = toolbar.Spacer,
+	ToolbarDivider = toolbar.Divider,
+	-- Find in what a pane shows: a field, its tally, the matches' arrows.
+	FindBar = find_bar.FindBar,
+	FindBarTally = find_bar.tally,
 	CommentCard = comment.CommentCard,
 	CommentThread = comment.Thread,
 	InlineBlock = inline_block.InlineBlock,
@@ -136,9 +156,8 @@ return {
 	wallpaper = require("@self/wallpaper"),
 	FilesPane = require("@self/files_pane"),
 	Rail = require("@self/rail"),
-	Hero = onboarding.Hero,
-	StepHeader = onboarding.StepHeader,
-	OptionCards = onboarding.OptionCards,
+	-- Setup's window and its steps: the frame, a step with its footer, the
+	-- footer's pills, a step's form.
 	Onboarding = onboarding_frame,
 	AppearancePicker = require("@self/appearance_picker"),
 	OrgList = require("@self/org_list"),

@@ -1,3 +1,24 @@
+-- What a person sent, as Zeron's transcript shows it (transcript.rs,
+-- `render_user_body`): a bubble of the soft wash at the right, no wider than
+-- four fifths of the column, its text the reply's size.
+--
+-- A long message folds to five lines. Its foot fades out over the last line
+-- and a half rather than cutting a line in two (Zeron's #1089), and "Show
+-- more" under it opens it: the bubble's height eases to the whole text,
+-- which is laid out all along behind the clip, so nothing rewraps as it
+-- opens. Whether it folds is measured, not guessed from its length: a
+-- message folds when its text, at the bubble's width, runs past five lines.
+-- Until it is measured it stands folded (a short one is shorter than the
+-- fold, so that changes nothing for it), so a long message never shows its
+-- whole height first and then closes: the fold's height is there from the
+-- first frame, and only a person's own Show more and Show less ease.
+-- Opened, it stays open by its `id` (kept apart from the view): a row
+-- scrolled away and back, a reload, the chat opened again.
+--
+-- `UserMessage { id = "…", text = "…" }`.
+
+local control = require("@self/control")
+local motion = require("@self/motion")
 local Icon = require("@self/icon")
 local Mark = require("@self/mark")
 local Lightbox = require("@self/lightbox")
@@ -5,6 +26,8 @@ local ReplyPicture = require("@self/reply_picture")
 local Markdown = require("@self/markdown")
 local FadeText = require("@self/fade_text")
 local locale = require("@self/locale")
+local Text = require("@self/text")
+local sizes = require("@self/sizes")
 
 export type Attachment = { kind: "image" | "file" | "chat", name: string, src: string?, meta: string?, icon: string?, chat: string?, mark: string?, appshot: { app: string, title: string?, bundle: string? }? }
 export type Now = { attachments: { Attachment }?, here: boolean? }
@@ -74,8 +97,8 @@ local function thumb(a: Attachment, source: () -> (string, boolean), group: stri
 			h_full = true,
 			rounded = "$zeron.prose.thumb.radius",
 			overflow = "hidden",
-			border = 1,
-			border_color = "$border",
+			border = control.HAIRLINE,
+			border_color = "$zeron.image_edge",
 			border_over = true,
 			bg = "$hover",
 			ui.image {
@@ -103,7 +126,7 @@ local function thumb(a: Attachment, source: () -> (string, boolean), group: stri
 					items = "center",
 					justify = "center",
 					color = "$text.tertiary",
-					Icon { name = "gallery", size = 18 },
+					Icon { name = "gallery", size = "lg" },
 				}
 			),
 		},
@@ -115,8 +138,8 @@ local unnamed = 0
 local function chip(a: Attachment, open: ((target: string) -> ())?): Node
 	local chat = a.kind == "chat" and a.chat or nil
 	local glyph = if a.kind == "chat"
-		then (if a.mark then Mark { name = a.mark, size = 18, bare = true } else Icon { name = "side-chat", size = 18 })
-		else Icon { name = (a.icon or "document") :: any, size = 18 }
+		then (if a.mark then Mark { name = a.mark, size = 18, bare = true } else Icon { name = "side-chat", size = "lg" })
+		else Icon { name = (a.icon or "document") :: any, size = "lg" }
 	return ui.row {
 		role = if chat and open then "button" else nil,
 		cursor = if chat and open then "pointer" else nil,
@@ -125,8 +148,8 @@ local function chip(a: Attachment, open: ((target: string) -> ())?): Node
 				(open :: (string) -> ())(`zeron-chat:{chat}`)
 			end
 			else nil,
-		h = 56,
-		max_w = 260,
+		h = sizes.ATTACHMENT.h,
+		max_w = sizes.ATTACHMENT.max_w,
 		pl = "$space.3",
 		pr = "$space.4",
 		gap = "$space.3",
@@ -135,8 +158,8 @@ local function chip(a: Attachment, open: ((target: string) -> ())?): Node
 		bg = "$zeron.prose.bubble.bg",
 		label = a.name,
 		ui.row {
-			w = 36,
-			h = 36,
+			w = sizes.ATTACHMENT.thumb,
+			h = sizes.ATTACHMENT.thumb,
 			shrink = 0,
 			items = "center",
 			justify = "center",
@@ -149,9 +172,9 @@ local function chip(a: Attachment, open: ((target: string) -> ())?): Node
 			min_w = 0,
 			grow = 1,
 			gap = "$zeron.space.hair",
-			FadeText { a.name, literal = true, text_size = "$font.size.md", color = "$text.primary", weight = "$font.weight.medium" },
+			FadeText { a.name, style = "body_strong", literal = true, color = "$text.primary" },
 			if a.meta
-				then ui.text { a.meta, literal = true, text_size = "$font.size.xs", color = "$text.tertiary" }
+				then Text { a.meta, style = "footnote", tone = "tertiary", literal = true }
 				else nil,
 		},
 	}
@@ -241,8 +264,8 @@ return ui.component(function(props: Props): Node
 					shrink = 0,
 					label = locale.t("ds.user_message.appshot_label", { app = shot.app, title = shot.title or shot.app }),
 					thumb(a, from, group, images, shown, pictures),
-					ui.text { locale.t("ds.user_message.appshot", { app = shot.app }), literal = true, truncate = true, text_size = "$font.size.xs", color = "$text.tertiary" },
-					ui.text { shot.title or shot.app, literal = true, truncate = true, text_size = "$font.size.sm", color = "$text.secondary" },
+					Text { locale.t("ds.user_message.appshot", { app = shot.app }), style = "footnote", tone = "tertiary", literal = true, truncate = true },
+					Text { shot.title or shot.app, style = "caption", tone = "secondary", literal = true, truncate = true },
 				})
 			else
 				table.insert(attachments, thumb(a, from, group, images, shown, pictures))
@@ -275,7 +298,7 @@ return ui.component(function(props: Props): Node
 				end,
 				layout = "height",
 				layout_clip = true,
-				layout_duration = 260,
+				layout_duration = motion.d("slow"),
 				layout_ease = "outQuart",
 				fade = function()
 					return { 0, if folded() and long:get() then line * FADE_LINES else 0 }
@@ -296,8 +319,8 @@ return ui.component(function(props: Props): Node
 					expanded = is_open,
 					self = "start",
 					p = 0,
-					bg = "#00000000",
-					active = { bg = "#00000000" },
+					bg = "transparent",
+					active = { bg = "transparent" },
 					mt = "$space.2",
 					gap = "$space.1",
 					items = "center",
@@ -306,8 +329,9 @@ return ui.component(function(props: Props): Node
 					text_size = "$font.size.md",
 					line_height = "$font.line.md",
 					color = "$text.secondary",
-					hover = { color = "$text.primary", bg = "#00000000" },
-					focus = { border = 0 },
+					hover = { color = "$text.primary", bg = "transparent" },
+					rounded = "$radius.sm",
+					focus = control.ring_clear,
 					on_click = function()
 						set_open(not is_open())
 					end,
@@ -318,7 +342,7 @@ return ui.component(function(props: Props): Node
 						name = function()
 							return if is_open() then "alt-arrow-up" else "alt-arrow-down"
 						end,
-						size = 12,
+						size = "xs",
 					},
 				}
 			),

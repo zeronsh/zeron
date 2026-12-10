@@ -1,14 +1,19 @@
 local motion = require("@self/motion")
 local decode = require("@self/decode")
 local RollText = require("@self/roll_text")
+local Text = require("@self/text")
 local prefers = require("@self/prefers")
 local locale = require("@self/locale")
+local control = require("@self/control")
 
 export type Level = { value: string, label: string }
 export type Props = {
 	value: State<string?>,
 	levels: { Level } | () -> { Level },
 	on_change: ((value: string) -> ())?,
+	-- A header over the track: this title, the level's name beside it
+	-- (rolling as it changes), and the caller's control at its right (a
+	-- toggle: Fast mode).
 	title: (string | Message)?,
 	accessory: Node?,
 	label: Label?,
@@ -16,6 +21,8 @@ export type Props = {
 }
 
 local H, KNOB = 24, 18
+-- The level's colour laid under the pointer.
+local HOVER_WASH = 0.1
 
 local FPS = 12
 
@@ -154,9 +161,9 @@ return ui.component(function(props: Props): Node
 		return hover:get() >= 0 or pressed:get()
 	end
 	local function grow(a: number, b: number): any
-		return ui.tween(ui.computed(function(): number
+		return motion.tween(ui.computed(function(): number
 			return if grown() then b else a
-		end), { duration = 160 })
+		end), motion.step("base"))
 	end
 
 	local pos = ui.use_state(0)
@@ -170,7 +177,7 @@ return ui.component(function(props: Props): Node
 			pos:set(x)
 			return
 		end
-		settling = anime.animate(pos, { value = x, duration = 140, ease = "out(3)" })
+		settling = anime.animate(pos, motion.timed({ value = x }, "fast", "enter") :: TableParams)
 	end
 	local placed = false
 	ui.effect(function()
@@ -247,8 +254,8 @@ return ui.component(function(props: Props): Node
 		top = 0,
 		w = inner,
 		h = H - 4,
-		enter = { opacity = { 0, 1 }, duration = 220 },
-		exit = { opacity = 0, duration = 220 },
+		enter = motion.timed({ opacity = { 0, 1 } }, "slow"),
+		exit = motion.timed({ opacity = 0 }, "slow"),
 	})
 
 	local notches = ui.each(
@@ -325,17 +332,9 @@ return ui.component(function(props: Props): Node
 				return true
 			end
 			else nil,
-		ui.div {
-			absolute = true,
-			left = 0,
-			top = 0,
-			right = 0,
-			bottom = 0,
-			rounded = "$radius.md",
-			border = 1,
-			border_color = "$border",
-			pointer_events = "none",
-		},
+		-- What moves (the ghost, the fill, the notches, the thumb), mounted
+		-- once the track has its width: built before it, they sprang from a
+		-- stand-in width to their place each time the slider opened.
 		ui.show(measured, ui.div {
 			absolute = true,
 			left = 0,
@@ -349,17 +348,17 @@ return ui.component(function(props: Props): Node
 				top = 2,
 				bottom = 2,
 				pointer_events = "none",
-				w = ui.tween(ui.computed(function(): number
+				w = motion.tween(ui.computed(function(): number
 					return edge(math.max(hover:get(), 0))
-				end), { duration = 140 }),
-				opacity = ui.tween(ui.computed(function(): number
+				end), motion.step("fast")),
+				opacity = motion.tween(ui.computed(function(): number
 					return if hover:get() >= 0 then 1 else 0
-				end), { duration = 120 }),
+				end), motion.step("fast")),
 				ui.div {
 					w_full = true,
 					h_full = true,
 					rounded = "$radius.sm",
-					opacity = 0.1,
+					opacity = HOVER_WASH,
 					bg = function()
 						local h = hover:get()
 						return ink(look(if h >= 0 then nearest(h) else index()))
@@ -396,7 +395,7 @@ return ui.component(function(props: Props): Node
 					right = 0,
 					bottom = 0,
 					rounded = "$radius.sm",
-					border = 1,
+					border = control.HAIRLINE,
 					opacity = "$zeron.slider.ring",
 					pointer_events = "none",
 					border_color = function()
@@ -446,6 +445,8 @@ return ui.component(function(props: Props): Node
 	if not props.title then
 		return groove
 	end
+	-- The header, one line: the title, the level's name beside it (rolling
+	-- as it changes), the caller's control at the right.
 	return ui.column {
 		w_full = true,
 		gap = "$space.2",
@@ -454,25 +455,24 @@ return ui.component(function(props: Props): Node
 			px = "$space.2",
 			items = "center",
 			gap = "$space.2",
-			ui.column {
+			ui.row {
 				grow = 1,
 				min_w = 0,
-				gap = "$zeron.space.hair",
-				ui.text {
+				gap = "$space.2",
+				items = "center",
+				-- (As the model's chip reads: its name, then its level, quieter.)
+				Text {
 					props.title,
-					font = "$font.mono",
-					text_size = "$font.size.xs",
-					letter_spacing = 1,
-					color = "$text.tertiary",
+					style = "body",
+					shrink = 0,
 				},
 				RollText {
 					function(): string
 						local l = levels()[index()]
 					return if l then l.label else ""
 					end,
-					text_size = "$font.size.sm",
-					weight = "$font.weight.medium",
-					color = "$text.primary",
+					text_size = "$font.size.md",
+					color = "$text.tertiary",
 				},
 			},
 			props.accessory,

@@ -45,12 +45,6 @@ local function radios(app: any): { { label: string, checked: boolean, focused: b
 	return out
 end
 
-local function clock(at: number): string
-	local t = os.date("*t", at) :: any
-	local h = t.hour % 12
-	return string.format("%d:%02d %s", if h == 0 then 12 else h, t.min, if t.hour < 12 then "AM" else "PM")
-end
-
 local function use_reset(app: any)
 	app:click(`{PAGE} >> role:button "Use a reset"`)
 	settle(app)
@@ -60,8 +54,7 @@ end
 test("Codex resets: a Codex account at its limit shows its banked resets and Use a reset; Claude's banks none", function()
 	local app = open()
 	expect(shows(app, PAGE, "2 resets banked")).to_be(true)
-	local until_at = clock(os.time() + 2 * 3600)
-	expect(app:has(`{PAGE} >> "One starts the session and week over now, instead of waiting until {until_at}."`)).to_be(true)
+	expect(app:has(`{PAGE} >> "One starts the session and week over now."`)).to_be(true)
 	expect(app:has(`{PAGE} >> role:button "Use a reset"`)).to_be(true)
 	local rows = 0
 	for _ in app:tree(PAGE):gmatch("resets? banked") do

@@ -1,11 +1,14 @@
 local locale = require("@self/locale")
 local motion = require("@self/motion")
+local control = require("@self/control")
 local Button = require("@self/button")
 local IconButton = require("@self/icon_button").IconButton
 local Icon = require("@self/icon")
 local TextField = require("@self/text_field")
 local glass = require("@self/glass")
 local material = require("@self/material")
+local Text = require("@self/text")
+local text_styles = require("@self/text_styles")
 
 local M = {}
 
@@ -27,7 +30,11 @@ export type DialogProps = {
 	[number]: Child,
 }
 
-local IN = { duration = 200, ease = "out(3)" }
+-- How the panel arrives and leaves (Zeron's dialog-in, its 180; leaving, a
+-- little quicker than it came).
+local IN = { duration = motion.STEPS.base, ease = motion.CURVES.enter }
+-- How far a field's focus ring reaches past it: room kept round a dialog's
+-- scrolling content so the ring shows whole.
 local RING = 3
 local MARGIN, MIN_ROOM = 24, 96
 
@@ -39,7 +46,7 @@ local function window_height(): number
 	end)
 	return if ok and type(v) == "table" and type(v.height) == "number" and v.height > 0 then v.height else 10000
 end
-local OUT = { duration = 130, ease = "in(2)" }
+local OUT = { duration = motion.STEPS.fast, ease = motion.CURVES.exit }
 
 local function stage(props: { open: State<boolean>, label: Label, dismissable: boolean, hold: (() -> boolean)?, w: any, h: any, placement: any, ref: any?, panel: (phase: State<number>) -> Node }): Node
 	local open = props.open
@@ -54,17 +61,16 @@ local function stage(props: { open: State<boolean>, label: Label, dismissable: b
 		end
 		if want then
 			shown:set(true)
-			local opening: TableParams = { value = 1, duration = IN.duration, ease = IN.ease }
+			-- (At once with motion reduced: ds/motion.)
+			local opening: TableParams = motion.timed({ value = 1 }, "base", "enter")
 			moving = anime.animate(phase, motion.params(opening))
 		elseif shown:peek() then
-			local closing: TableParams = {
+			local closing: TableParams = motion.timed({
 				value = 0,
-				duration = OUT.duration,
-				ease = OUT.ease,
 				onComplete = function()
 					shown:set(false)
 				end,
-			}
+			}, "fast", "exit")
 			moving = anime.animate(phase, motion.params(closing))
 		end
 	end)
@@ -85,7 +91,7 @@ local function stage(props: { open: State<boolean>, label: Label, dismissable: b
 		p = 0,
 		gap = 0,
 		rounded = "$zeron.dialog.radius",
-		bg = "#00000000",
+		bg = "transparent",
 		border = 0,
 		shadow = "$zeron.dialog.stage",
 		dismiss_on_backdrop = props.dismissable,
@@ -110,7 +116,10 @@ local function panel(props: ContainerProps): ContainerProps
 	return props
 end
 
-local DialogBody = ui.component(function(args: { props: DialogProps, close: () -> (), phase: State<number> }): Node
+-- What a dialog says, built fresh each time it opens (a typed confirmation
+-- starts empty). `still`: shown in place (the styleguide's), it takes no
+-- focus.
+local DialogBody = ui.component(function(args: { props: DialogProps, close: () -> (), phase: State<number>, still: boolean? }): Node
 	local props, close, phase = args.props, args.close, args.phase
 	local danger = props.tone == "danger"
 	local typed = ui.use_state("")
@@ -122,6 +131,10 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 		return props.confirm_text == nil or typed:get() == props.confirm_text
 	end
 	local function go()
+		-- (Closing, it still stands: a double click confirms once.)
+		if not args.still and not props.open:peek() then
+			return
+		end
 		if not ready() then
 			return
 		end
@@ -176,8 +189,16 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 		y = function()
 			return 4 * (1 - phase:get())
 		end,
+		-- Enter from a text field confirms; a button's Enter is its own.
 		on_key = function(e)
-			if e.key == "Enter" and not danger and props.confirm then
+			if
+				e.key == "Enter"
+				and e.editing
+				and not e["repeat"]
+				and not (e.shift or e.cmd or e.alt or e.ctrl)
+				and not danger
+				and props.confirm
+			then
 				go()
 				return true
 			end
@@ -188,11 +209,11 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 			gap = "$zeron.space.tight",
 			shrink = 0,
 			if props.icon
-				then ui.div { pb = "$zeron.space.tight", color = "$text.secondary", Icon { name = props.icon, size = 20 } }
+				then ui.div { pb = "$zeron.space.tight", color = "$text.secondary", Icon { name = props.icon, size = "xl" } }
 				else nil,
-			ui.text { props.title, literal = true, heading = 2, text_size = "$font.size.lg", line_height = "$font.line.lg", weight = "$font.weight.semibold", color = "$text.primary", wrap = true },
+			Text { props.title, style = "heading", heading = 2, wrap = true },
 			if props.body
-				then ui.text { props.body, literal = true, text_size = "$font.size.md", line_height = 20, color = "$text.secondary", wrap = true }
+				then Text { props.body, style = "paragraph", tone = "secondary", wrap = true }
 				else nil,
 		},
 		if #children > 0
@@ -214,21 +235,22 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 		if props.confirm_text
 			then ui.column {
 				gap = "$space.2",
-				ui.rich {
-					text_size = "$font.size.md",
-					line_height = 20,
+				ui.rich(text_styles.apply("paragraph", {
 					color = "$text.secondary",
 					ui.span { locale.t("ds.dialog.type_confirm.before") },
 					ui.span { props.confirm_text, literal = true, font = "$font.mono", color = "$text.primary" },
 					ui.span { locale.t("ds.dialog.type_confirm.after") },
-				},
+				})),
 				TextField {
 					value = typed,
 					name = locale.t("ds.dialog.type_confirm.name", { word = props.confirm_text }),
 					w_full = true,
-					autofocus = true,
+					autofocus = not args.still,
+					-- Enter confirms; leaving the field never does (an input's
+					-- commit also fires on leaving it changed: typed, then
+					-- Cancel, must not delete anything).
 					on_key = function(e: any): boolean?
-						if e.key == "Enter" and not (e.shift or e.cmd or e.alt or e.ctrl) then
+						if e.key == "Enter" and not e["repeat"] and not (e.shift or e.cmd or e.alt or e.ctrl) then
 							go()
 							return true
 						end
@@ -251,6 +273,9 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 						props.aside.label,
 						tone = "ghost",
 						on_click = function()
+							if not args.still and not props.open:peek() then
+								return
+							end
 							close()
 							local run = (props.aside :: Action).on_click
 							if run then
@@ -278,7 +303,9 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 					disabled = function()
 						return not ready()
 					end,
-					on_mount = if has_field or danger
+					-- Nothing to type in: the way on has the focus, but for a
+					-- danger's, where that is Cancel, the first control.
+					on_mount = if has_field or danger or args.still
 						then nil
 						else function(el: Element)
 							ui.after(0, function()
@@ -309,6 +336,18 @@ M.Dialog = ui.component(function(props: DialogProps): Node
 	}
 end)
 
+-- A dialog's panel as it stands open, in the page rather than a modal: for
+-- the styleguide's grids. It takes no focus, and its buttons close nothing
+-- (`open` is not read).
+M.DialogPanel = ui.component(function(props: DialogProps): Node
+	local phase = ui.use_state(1)
+	return ui.column {
+		w = `$zeron.dialog.{props.size or "sm"}`,
+		shrink = 0,
+		DialogBody { props = props, close = function() end, phase = phase, still = true },
+	}
+end)
+
 export type SheetProps = {
 	open: State<boolean>,
 	title: string | Message | () -> string,
@@ -319,7 +358,74 @@ export type SheetProps = {
 	[number]: Child,
 }
 
-local EDGE = 8
+-- The gap between a sheet and the window's edge.
+local function edge(): number
+	return ui.theme.get("zeron.dialog.sheet_edge") :: number
+end
+
+-- A sheet's panel: its title (and a × when it has no foot), its body
+-- scrolling, its foot.
+local function sheet_panel(props: SheetProps, children: { any }, close: () -> ()): Node
+	return ui.column(panel {
+		w_full = true,
+		h_full = true,
+		p = 0,
+		gap = 0,
+		overflow = "hidden",
+		ui.row {
+			px = "$space.5",
+			pt = "$space.5",
+			pb = "$space.4",
+			gap = "$space.3",
+			items = "start",
+			shrink = 0,
+			ui.column {
+				grow = 1,
+				min_w = 0,
+				gap = "$zeron.space.tight",
+				Text { props.title, style = "heading", heading = 2 },
+				if props.description
+					then Text { props.description, style = "paragraph", tone = "secondary", wrap = true }
+					else nil,
+			},
+			if props.foot
+				then nil
+				else ui.div {
+					mt = control.PULL.close_on_title,
+					mr = control.PULL.close_on_edge,
+					IconButton {
+						icon = "close",
+						label = locale.t("common.close"),
+						tooltip = false,
+						on_click = close,
+					},
+				},
+		},
+		ui.scroll {
+			grow = 1,
+			min_h = 0,
+			w_full = true,
+			fade = { control.SCROLL_FADE, control.SCROLL_FADE },
+			fade_overflow = true,
+			-- The inset on a column inside: a scroll clips inside its
+			-- own padding, and its fades would fall short of its edges.
+			ui.column { w_full = true, px = "$space.5", pb = "$space.5", gap = "$space.4", table.unpack(children) },
+		},
+		if props.foot
+			then ui.row {
+				shrink = 0,
+				px = "$space.5",
+				py = "$space.4",
+				gap = "$space.2",
+				justify = "end",
+				items = "center",
+				border_sides = { 1, 0, 0, 0 },
+				border_color = "$border.subtle",
+				props.foot,
+			}
+			else nil,
+	})
+end
 
 M.Sheet = ui.component(function(props: SheetProps): Node
 	local open = props.open
@@ -329,6 +435,9 @@ M.Sheet = ui.component(function(props: SheetProps): Node
 		table.insert(children, c)
 	end
 	local width = props.size or (ui.theme.get("zeron.dialog.sheet") :: number)
+	-- Tall as the window: zgx's modal has no height to take a percentage
+	-- of, but its foot sits a sheet's edge off the window's, wherever its top is, so
+	-- where that foot lies says how tall the window is.
 	local box = ui.ref()
 	local foot = ui.use_state(nil :: number?)
 	if not bottom then
@@ -350,13 +459,13 @@ M.Sheet = ui.component(function(props: SheetProps): Node
 	end
 	local function height(): number?
 		if bottom then
-			return props.size or 360
+			return props.size or ui.theme.get("zeron.dialog.sheet_h") :: number
 		end
 		local at = foot:get()
-		return if at then at - EDGE else nil
+		return if at then at - edge() else nil
 	end
 	local function travel(): number
-		return if bottom then (height() or 0) + EDGE else width + EDGE
+		return if bottom then (height() or 0) + edge() else width + edge()
 	end
 	return stage {
 		open = open,
@@ -365,7 +474,7 @@ M.Sheet = ui.component(function(props: SheetProps): Node
 		w = if bottom then "$zeron.dialog.lg" else width,
 		h = height,
 		ref = box,
-		placement = { x = if bottom then "center" else "end", y = "end", inset = EDGE },
+		placement = { x = if bottom then "center" else "end", y = "end", inset = edge() },
 		panel = function(phase: State<number>): Node
 			return ui.column {
 				w_full = true,
@@ -376,68 +485,31 @@ M.Sheet = ui.component(function(props: SheetProps): Node
 				y = function()
 					return if bottom then travel() * (1 - phase:get()) else 0
 				end,
-				ui.column(panel {
-				w_full = true,
-				h_full = true,
-				p = 0,
-				gap = 0,
-				overflow = "hidden",
-				ui.row {
-					px = "$space.5",
-					pt = "$space.5",
-					pb = "$space.4",
-					gap = "$space.3",
-					items = "start",
-					shrink = 0,
-					ui.column {
-						grow = 1,
-						min_w = 0,
-						gap = "$zeron.space.tight",
-						ui.text { props.title, literal = true, heading = 2, text_size = "$font.size.lg", line_height = "$font.line.lg", weight = "$font.weight.semibold", color = "$text.primary" },
-						if props.description
-							then ui.text { props.description, literal = true, text_size = "$font.size.md", line_height = 20, color = "$text.secondary", wrap = true }
-							else nil,
-					},
-					if props.foot
-						then nil
-						else ui.div {
-							mt = ui.raw(-2, "centres the × on the title's line"),
-							mr = ui.raw(-4, "the ×'s glyph on the sheet's padding edge"),
-							IconButton {
-								icon = "close",
-								label = locale.t("common.close"),
-								tooltip = false,
-								on_click = function()
-									open:set(false)
-								end,
-							},
-						},
-				},
-				ui.scroll {
-					grow = 1,
-					min_h = 0,
-					w_full = true,
-					fade = { 12, 12 },
-					fade_overflow = true,
-					ui.column { w_full = true, px = "$space.5", pb = "$space.5", gap = "$space.4", table.unpack(children) },
-				},
-				if props.foot
-					then ui.row {
-						shrink = 0,
-						px = "$space.5",
-						py = "$space.4",
-						gap = "$space.2",
-						justify = "end",
-						items = "center",
-						border_sides = { 1, 0, 0, 0 },
-						border_color = "$border.subtle",
-						props.foot,
-					}
-					else nil,
-				}),
+				sheet_panel(props, children, function()
+					open:set(false)
+				end),
 			}
 		end,
 	}
 end)
+
+-- A sheet's panel as it stands open, in the page rather than a modal: for
+-- the styleguide's grids. `size` is its width (end) or height (bottom), the
+-- other side `h` (end) or the large dialog's width (bottom). Its × closes
+-- nothing (`open` is not read).
+export type SheetPanelProps = Merge<SheetProps, { h: number? }>
+function M.SheetPanel(props: SheetPanelProps): Node
+	local children: { any } = {}
+	for _, c in ipairs(props :: any) do
+		table.insert(children, c)
+	end
+	local bottom = props.side == "bottom"
+	return ui.column {
+		w = if bottom then "$zeron.dialog.lg" else (props.size or "$zeron.dialog.sheet"),
+		h = if bottom then (props.size or "$zeron.dialog.sheet_h") else (props.h or "$zeron.dialog.sheet_h"),
+		shrink = 0,
+		sheet_panel(props, children, function() end),
+	}
+end
 
 return M

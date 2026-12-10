@@ -312,3 +312,24 @@ test("table: in a chat, a reply's status table keeps its prose inside its frame"
 		expect(e <= view.x + view.w - 1).to_be(true)
 	end
 end)
+
+test("table: overflowing rows with unbreakable tokens and min-width headers size to their wrapped text", function()
+	local app = only("overflow_prose", 680)
+	local count = 4
+	local function row_tallest(r: number): number
+		local tallest = 0
+		for c = 1, count do
+			tallest = math.max(tallest, words(app, count, r, c).h)
+		end
+		return tallest
+	end
+	for r = 0, 2 do
+		local cur = words(app, count, r, 1)
+		local next_row = words(app, count, r + 1, 1)
+		local expected = row_tallest(r) + 17
+		near(next_row.y - cur.y, expected)
+	end
+	local view = box(app, ".md-table")
+	local last = words(app, count, 3, 1)
+	near(view.y + view.h - (last.y + row_tallest(3)), 9)
+end)

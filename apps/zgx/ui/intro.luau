@@ -518,9 +518,9 @@ local function word(text: Label, italic: boolean?): Node
 		text,
 		font = "Instrument Serif",
 		italic = italic,
-		text_size = 80,
+		text_size = "$zeron.scene.word_size",
 		letter_spacing = -1,
-		color = "#ffffff",
+		color = "$zeron.scene.words",
 	}
 end
 
