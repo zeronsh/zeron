@@ -2322,8 +2322,9 @@ pub enum OrchestrateOp {
         harness: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
-        /// A crew (`true`, or its policy) or none (`false`). Absent: a crew
-        /// when `crew_rules` are given, else a bot without one.
+        /// `false`: a bot without a crew. `true`, or a crew policy: an
+        /// orchestrator with one. Absent: an orchestrator with a crew, as
+        /// every caller from before bots means.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         crew: Option<CrewChoice>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

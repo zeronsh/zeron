@@ -1249,3 +1249,18 @@ async fn a_chat_lets_go_of_old_ended_held_actions_and_keeps_its_newest() {
     assert!(left.iter().any(|a| a.id == "a0"));
     core.sessions.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_plain_chat_doing_what_a_bot_asked_is_judged_by_that_bots_grants() {
+    let (_temp, core) = core().await;
+    let (id, _) = stdio_connector(&core, "Mail").await;
+    let bot = bot_with_off(&core, &id, false).await;
+    chat(&core, "plain", "Plain", None).await;
+    let none = json!({});
+    assert_eq!(decide(&core, "plain", "send", &none).await, zeron_mcp::Gate::Go, "the person's own turn");
+    // Its turn is the bot's message (the engine's stamp on it).
+    turn_with(&core, "plain", zeron_doc::Injected::bot_message(&bot, 1));
+    let gate = { let _rpc = core.rpc_service(); super::actions::decide(&core.orchestration, "plain", &id, "send", &none, None).await };
+    assert!(refused(&gate), "{gate:?}");
+    core.sessions.shutdown().await;
+}
