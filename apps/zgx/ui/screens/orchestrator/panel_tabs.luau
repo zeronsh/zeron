@@ -1,26 +1,39 @@
--- A bot's things as tabs of its conversation's panel (screens/panel), where
--- a chat's files, terminals and side chats open: Tasks and Crew (an
--- orchestrator's), Workflows, Runs when, Can use and Memory. Each opens from
--- the panel's home (`Home`: its rows, under Bot) or the bot's head
--- (screens/orchestrator/head), and is closed, moved and kept like any tab.
--- A card opens as a tab of its own (the board's detail of it), as does a
--- workflow (the shipped editor), the panel expanded to give it room.
+-- A bot's things in its conversation's panel (screens/panel). The panel's
+-- home is the bot's profile (`Profile`): its face, name and what it's for,
+-- paused or not, pause and settings; then a row for each of its things,
+-- what it says beside its name (how many, when it next starts, what it can
+-- use): Tasks and Crew (an orchestrator's), Runs when, Workflows, Memory,
+-- Can use, and where it runs on what model. A row opens its thing in the
+-- home's place, with the way back (`Home`); a card opens over Tasks, a
+-- workflow over Workflows (the shipped editor, the panel expanded to give
+-- it room). Its settings are edited there too (screens/orchestrator/
+-- dialogs' form). Tabs stay for real work (a browser, a terminal, a crew
+-- thread's chat): a bot's tab saved from before still draws (`Tab`).
 --
---   tabs.open(bot, kind, data?)    its panel, open on that tab: "tasks",
---                                  "crew", "workflows", "runs", "can_use",
---                                  "memory"; "flow" with { flow = id };
---                                  "card" with { item = id }
---   tabs.title(kind, data)         a card's or a workflow's tab's name, as
---                                  it is now
---   tabs.Tab { kind, data, close } a tab's content (screens/panel draws it
---                                  for a tab of plugin "orchestrators")
---   tabs.Home { session }          the panel home's rows for a bot's chat
+--   tabs.open(bot, kind, data?)    its chat's panel on its profile, that
+--                                  thing open: "tasks", "crew", "workflows",
+--                                  "runs", "can_use", "memory"; "flow" with
+--                                  { flow = id }; "card" with { item = id }
+--   tabs.profile(bot)              its chat's panel on its profile
+--   tabs.back(bot)                 what was open under it, else its profile
+--   tabs.title(kind, data)         a card's or a workflow's name, as it is
+--                                  now
+--   tabs.Tab { kind, data }        a thing's content
+--   tabs.Profile { session }       the profile, first on the panel's home
+--   tabs.Home { session, home }    the panel's home, or what's open in its
+--                                  place
+--   tabs.covered(chat)             whether something is open in the home's
+--                                  place (tracked)
 --   tabs.is_bot(chat)              whether a chat is a bot's own (tracked)
 
 local ds = require("@ds")
 local locale = require("@ds/locale")
+local control = require("@ds/control")
+local material = require("@ds/material")
+local hue = require("@ds/orch_hue")
 local data = require("@ds/orch_data")
 local decide = require("@ds/orch_decide")
+local MapModel = require("@ds/orch_map_model")
 local Links = require("@ds/links")
 local KeptScroll = require("@ds/kept_scroll")
 local CrewList = require("@ds/orch_crew_list")
@@ -43,12 +56,14 @@ local Steps = require("@app/screens/orchestrator/steps")
 local flows = require("@app/screens/orchestrator/flows")
 local folds = require("@app/screens/orchestrator/panel_state")
 local words = require("@app/screens/orchestrator/bot_words")
+local actions = require("@app/screens/orchestrator/actions")
+local dialogs = require("@app/screens/orchestrator/dialogs")
 
 local M = {}
 
 M.PLUGIN = "orchestrators"
 
--- Each kind's tab: its name's key and its glyph.
+-- Each kind's name's key and its glyph.
 local KINDS: { [string]: { title: string, icon: string } } = {
 	tasks = { title = "orch.panel.tasks", icon = "checklist" },
 	crew = { title = "orch.panel.crew", icon = "users-group-rounded" },
@@ -74,14 +89,7 @@ local function has_tasks(id: string?): boolean
 	return crewed(id) or Tasks.count(orchestration.now:get(), id) > 0
 end
 
--- The panel (screens/panel) and the window's layout, as the shell has them
--- (a fixture may mount a bot's tab alone).
-local function panel(): any
-	local ok, found = pcall(function(): any
-		return (require :: any)("@app/screens/panel")
-	end)
-	return if ok then found else nil
-end
+-- The window's layout, as the shell has it.
 local function shell_view(): any
 	local ok, found = pcall(function(): any
 		return (require :: any)("@app/screens/shell/view")
@@ -111,35 +119,99 @@ function M.title(kind: string?, d: { [string]: any }?): string?
 	return nil
 end
 
-function M.open(bot: string?, kind: string, extra: { [string]: any }?)
-	local k = KINDS[kind]
-	local p: any = panel()
-	if not bot or not k or p == nil or p.open_plugin_tab == nil then
-		return
-	end
-	local key = kind
-	local d: { [string]: any } = { bot = bot }
-	if kind == "flow" then
-		local flow = if extra then extra.flow else nil
-		d.flow = flow
-		key = `flow:{flow or ""}`
-	elseif kind == "card" then
-		local item = if extra then extra.item else nil
-		d.item = item
-		key = `card:{item or ""}`
-	end
-	d.key = key
-	local title = M.title(kind, d) or locale.s(k.title)
-	local open_tab: any = p.open_plugin_tab
-	open_tab(bot, { plugin = M.PLUGIN, kind = kind, title = title, icon = k.icon, data = d })
-	-- (A workflow's canvas wants the room: the panel over the conversation,
-	-- its own control bringing it back beside it.)
-	if kind == "flow" then
+-- What's open in each bot's profile, by its id: a stack, its top shown in
+-- the home's place (kept as the panel's tabs are: across a reload).
+local stacks = ui.state("orch_profile_open", {} :: { [string]: { { [string]: any } } })
+-- A card or a workflow opens over what it was opened from; anything else
+-- opens from the profile.
+local DETAIL: { [string]: boolean } = { card = true, flow = true }
+
+local function top_of(id: string, peek: boolean?): { [string]: any }?
+	local all = if peek then stacks:peek() else stacks:get()
+	local stack = all[id]
+	return if stack then stack[#stack] else nil
+end
+
+-- Its settings being edited, in its profile (screens/orchestrator/actions).
+local function editing(id: string): boolean
+	return actions.settings_open:get() and actions.settings_of:get() == id
+end
+
+function M.covered(id: string?): boolean
+	return id ~= nil and M.is_bot(id) and (top_of(id) ~= nil or editing(id))
+end
+
+-- Its chat shown, its panel open on its home; then `after`.
+local function reveal(bot: string, after: (() -> ())?)
+	local function show()
+		require("@app/screens/panel/state").activate(`chat:{bot}`, nil)
 		local v = shell_view()
-		if v and v.files:peek() and not v.expanded:peek() then
-			v.toggle_expanded()
+		if v then
+			v.set_files(true)
+		end
+		if after then
+			after()
 		end
 	end
+	local route = require("@app/screens/shell/route")
+	local at = route.current:peek()
+	if at.name == "session" and at.session == bot then
+		show()
+		return
+	end
+	route.orchestrator(bot)
+	-- (Once its chat is the one shown: the panel opens for the chat it's on.)
+	ui.after(0, show)
+end
+
+function M.open(bot: string?, kind: string, extra: { [string]: any }?)
+	if not bot or not KINDS[kind] then
+		return
+	end
+	local d: { [string]: any } = { bot = bot, kind = kind, key = kind }
+	if kind == "flow" then
+		d.flow = if extra then extra.flow else nil
+		d.key = `flow:{d.flow or ""}`
+	elseif kind == "card" then
+		d.item = if extra then extra.item else nil
+		d.key = `card:{d.item or ""}`
+	end
+	local stack = table.clone(stacks:peek()[bot] or {})
+	local top = stack[#stack]
+	if not (top and top.key == d.key) then
+		if not DETAIL[kind] then
+			stack = { d }
+		elseif top and DETAIL[top.kind] then
+			stack[#stack] = d
+		else
+			table.insert(stack, d)
+		end
+	end
+	ui.batch(function()
+		stacks:set_key(bot, stack)
+		if actions.settings_of:peek() == bot then
+			actions.settings_open:set(false)
+		end
+	end)
+	reveal(bot, function()
+		-- (A workflow's canvas wants the room: the panel over the
+		-- conversation, its own control bringing it back beside it.)
+		local v = shell_view()
+		if kind == "flow" and v and v.files:peek() and not v.expanded:peek() then
+			v.toggle_expanded()
+		end
+	end)
+end
+
+function M.profile(bot: string)
+	stacks:set_key(bot, nil)
+	reveal(bot)
+end
+
+function M.back(bot: string)
+	local stack = table.clone(stacks:peek()[bot] or {})
+	table.remove(stack)
+	stacks:set_key(bot, if #stack > 0 then stack else nil)
 end
 
 -- A bot's tab's content, scrolled.
@@ -558,11 +630,65 @@ function M.Tab(props: TabProps): Node
 	return Tab(props)
 end
 
--- The panel home's rows for a bot's chat: each of its things, opened as a
--- tab; what it says beside its name (how many, when it next starts, what it
--- can use) is what its head's chips said.
-function M.Home(props: { session: string }): Node
-	local id = props.session
+-- Under way: the crew counts these as working.
+local WORKING: { [string]: boolean } = { working = true, connecting = true, waiting = true }
+
+-- (A component: its measures and effects its own.)
+local Profile = ui.component(function(props: { bot: string }): Node
+	local id = props.bot
+	local function of(): string?
+		return id
+	end
+	local function bot(): any
+		return rows.orchestrator(id)
+	end
+	local chats = ui.computed(function(): { [string]: any }
+		return data.chats(sessions.now:get())
+	end)
+	local function name_of(who: string?): string?
+		return data.name_of(orchestration.now:get(), chats:get(), who)
+	end
+	-- Its crew, and those of it at work: working, waiting on their own
+	-- work, or parked on a usage limit their host resumes them from.
+	local crew = ui.computed(function(): { total: number, working: number }
+		local all = chats:get()
+		local total, working = 0, 0
+		for _, m in (orchestration.now:get() or {}).crew or {} do
+			if m.orchestrator_id == id and not m.released then
+				total += 1
+				local c = all[m.chat_id]
+				if c and (WORKING[c.status or ""] or MapModel.status_of(c) == "limited") then
+					working += 1
+				end
+			end
+		end
+		return { total = total, working = working }
+	end)
+	-- (Not an ask answered and on its way: ds/orch_decide.)
+	local needs = ui.computed(function(): number
+		local n = 0
+		for _, need in NeedsYou.of(orchestration.now:get(), sessions.now:get(), id) do
+			if data.counted_need(need, decide.counted) then
+				n += 1
+			end
+		end
+		return n
+	end)
+	local function paused(): boolean
+		local o = bot()
+		return o ~= nil and o.paused == true
+	end
+	local function toggle_paused()
+		local o = bot()
+		if o then
+			actions.set_paused(o.id, not o.paused)
+		end
+	end
+	local function goal(): string
+		local o = bot()
+		return if o then o.goal or "" else ""
+	end
+
 	local function quiet(text: () -> string): Node
 		return ds.Text { text, style = "caption", tone = "tertiary", tabular = true, shrink = 0 }
 	end
@@ -580,67 +706,324 @@ function M.Home(props: { session: string }): Node
 		}
 		return if when then ui.show(when, node) else node
 	end
+	local function can_use(): string
+		local names = CanUse.names(id)
+		if #names == 0 then
+			return ""
+		elseif #names <= 2 then
+			return table.concat(names, ", ")
+		end
+		return locale.s("bots.page.can_use_more", { names = `{names[1]}, {names[2]}`, n = #names - 2 })
+	end
+	-- The machine its chat runs on, and its model.
+	local function machine(): string
+		local c = rows.chat(id)
+		local device = c and c.device
+		for _, d in sessions.now:get().devices or {} do
+			if d.id == device then
+				return d.name
+			end
+		end
+		return device or ""
+	end
+	local function model(): string
+		local c = rows.chat(id)
+		return CrewList.model_name(c and c.model) or ""
+	end
+
+	-- Who it is: its face, large, as the sidebar's grid shows it; its name,
+	-- paused said beside it; what it's for; pause and its settings.
+	local top = ui.column {
+		id = "bot-profile-top",
+		w_full = true,
+		items = "center",
+		gap = "$space.2",
+		hue.Dot {
+			hue = function(): number?
+				local o = bot()
+				return o and o.hue
+			end,
+			size = 10,
+			w = hue.GRID_FACE[2],
+			pulse = function(): boolean
+				return crew:get().working > 0 and not paused()
+			end,
+			-- (Zimmer's faces show what it's doing.)
+			state = function(): string
+				return hue.orchestrator_face(chats:get()[id], needs:get(), crew:get().working)
+			end,
+		},
+		ui.row {
+			w_full = true,
+			justify = "center",
+			items = "center",
+			gap = "$space.2",
+			ds.FadeText {
+				function(): string
+					local o = bot()
+					return if o then o.name else ""
+				end,
+				id = "orch-name",
+				style = "headline",
+				tone = "primary",
+				shrink = 1,
+				min_w = 0,
+			},
+			ui.show(
+				paused,
+				ui.div {
+					id = "orch-paused",
+					shrink = 0,
+					ds.Badge {
+						ui.t("orch.page.paused") :: any,
+						size = "sm",
+						icon = "action-pause",
+						tone = "warning",
+					},
+				}
+			),
+		},
+		ui.show(
+			function(): boolean
+				return goal() ~= ""
+			end,
+			ds.Text {
+				goal,
+				id = "orch-goal",
+				style = "body",
+				tone = "secondary",
+				wrap = true,
+				align = "center",
+				w_full = true,
+			}
+		),
+		ui.row {
+			items = "center",
+			gap = "$space.1",
+			pt = "$space.1",
+			-- Paused: a word to resume it by; else its pause, a glyph.
+			ui.presence(function(): string
+				return if paused() then "paused" else "running"
+			end, function(kind: string): Node
+				if kind == "paused" then
+					return ds.Button {
+						ds.Icon { name = "action-play", size = "sm" },
+						ui.t("orch.page.resume") :: any,
+						id = "orch-pause",
+						tone = "secondary",
+						size = "xs",
+						tooltip = locale.s("orch.page.resume_tip"),
+						on_click = toggle_paused,
+					}
+				end
+				return ds.IconButton {
+					id = "orch-pause",
+					icon = "action-pause",
+					label = ui.t("orch.page.pause") :: any,
+					tooltip = locale.s("orch.page.pause_tip"),
+					tooltip_side = "bottom",
+					size = "sm",
+					tone = "quiet",
+					on_click = toggle_paused,
+				}
+			end, { shrink = 0 }),
+			ds.IconButton {
+				id = "orch-settings",
+				icon = "settings",
+				label = ui.t("orch.page.settings") :: any,
+				tooltip = locale.s("orch.page.settings_tip"),
+				tooltip_side = "bottom",
+				size = "sm",
+				tone = "quiet",
+				on_click = function()
+					actions.settings(id)
+				end,
+			},
+		},
+	}
+
+	-- A bot's (no Tasks to hold them): what it needs from you, Needs you's
+	-- own rows (an Approval opening whole in the shipped overlay).
+	local asks = ui.column {
+		id = "bot-needs",
+		w_full = true,
+		px = "$space.3",
+		rounded = "$radius.xl",
+		bg = material.card(),
+		border = control.HAIRLINE,
+		border_color = "$border.subtle",
+		hidden = function(): boolean
+			return crewed(id) or needs:get() == 0
+		end,
+		NeedsYou.Asks {
+			now = function(): any
+				return orchestration.now:get()
+			end,
+			sessions = function(): any
+				return sessions.now:get()
+			end,
+			orchestrator = of,
+			name_of = name_of,
+			recent = false,
+			limit = 2,
+		},
+	}
+
+	-- Its things, each opening in the home's place.
+	local things = ui.column {
+		id = "bot-profile-things",
+		w_full = true,
+		gap = "$zeron.list.gap",
+		row(
+			"tasks",
+			quiet(function(): string
+				return tostring(Tasks.count(orchestration.now:get(), id))
+			end),
+			function(): boolean
+				return has_tasks(id)
+			end
+		),
+		row(
+			"crew",
+			quiet(function(): string
+				local c = crew:get()
+				return locale.s("orch.page.working_of", { working = c.working, total = c.total })
+			end),
+			function(): boolean
+				return crewed(id)
+			end
+		),
+		row(
+			"runs",
+			quiet(function(): string
+				local next = words.next_start(id)
+				return if next then locale.s("bots.page.next", { when = next }) else ""
+			end)
+		),
+		row(
+			"workflows",
+			quiet(function(): string
+				local n = #flows.list(id)
+				return if n > 0 then tostring(n) else ""
+			end)
+		),
+		row("memory"),
+		row("can_use", quiet(can_use)),
+		PanelHome.Row {
+			id = "bot-machine",
+			tone = "muted",
+			icon = "monitor",
+			label = machine,
+			trail = quiet(model),
+		},
+	}
+
+	return ui.column {
+		id = "bot-profile",
+		w_full = true,
+		gap = "$space.5",
+		top,
+		asks,
+		things,
+	}
+end)
+
+function M.Profile(props: { session: string }): Node
+	local id = props.session
 	return ui.show(function(): boolean
 		return M.is_bot(id)
 	end, function(): Node
-		return ui.column {
-			id = "panel-home-bot",
-			w_full = true,
-			gap = "$zeron.list.gap",
-			PanelHome.Heading { label = locale.t("bots.home.heading") },
-			row(
-				"tasks",
-				quiet(function(): string
-					return tostring(Tasks.count(orchestration.now:get(), id))
-				end),
-				function(): boolean
-					return has_tasks(id)
-				end
-			),
-			row(
-				"crew",
-				quiet(function(): string
-					local n = 0
-					for _, m in (orchestration.now:get() or {}).crew or {} do
-						if m.orchestrator_id == id and not m.released then
-							n += 1
-						end
-					end
-					return tostring(n)
-				end),
-				function(): boolean
-					return crewed(id)
-				end
-			),
-			row(
-				"workflows",
-				quiet(function(): string
-					local n = #flows.list(id)
-					return if n > 0 then tostring(n) else ""
-				end)
-			),
-			row(
-				"runs",
-				quiet(function(): string
-					local next = words.next_start(id)
-					return if next then locale.s("bots.page.next", { when = next }) else ""
-				end)
-			),
-			row(
-				"can_use",
-				quiet(function(): string
-					local names = CanUse.names(id)
-					if #names == 0 then
-						return ""
-					elseif #names <= 2 then
-						return table.concat(names, ", ")
-					end
-					return locale.s("bots.page.can_use_more", { names = `{names[1]}, {names[2]}`, n = #names - 2 })
-				end)
-			),
-			row("memory"),
-		}
+		return Profile { bot = id }
 	end)
+end
+
+-- What's open in the profile's place: a thing (`d`), else its settings;
+-- the way back over it, and its name.
+local function Opened(id: string, d: { [string]: any }?): Node
+	local function back()
+		if d then
+			M.back(id)
+		else
+			actions.settings_open:set(false)
+		end
+	end
+	return ui.column {
+		w_full = true,
+		grow = 1,
+		min_h = 0,
+		ui.row {
+			id = "bot-profile-bar",
+			w_full = true,
+			shrink = 0,
+			items = "center",
+			gap = "$space.2",
+			px = "$space.3",
+			pt = "$space.2",
+			ds.IconButton {
+				id = "bot-profile-back",
+				icon = "alt-arrow-left",
+				label = ui.t("common.back") :: any,
+				tooltip = locale.s("common.back"),
+				tooltip_side = "bottom",
+				size = "sm",
+				tone = "quiet",
+				on_click = back,
+			},
+			ds.FadeText {
+				function(): string
+					if not d then
+						return locale.s("orch.page.settings")
+					end
+					return M.title(d.kind, d) or locale.s(KINDS[d.kind].title)
+				end,
+				style = "heading",
+				tone = "primary",
+				shrink = 1,
+				min_w = 0,
+			},
+		},
+		if d then Tab { kind = d.kind, data = d } else dialogs.Settings { bot = id, close = back },
+	}
+end
+
+function M.Home(props: { session: string, home: Node }): Node
+	local id = props.session
+	return ui.column {
+		w_full = true,
+		grow = 1,
+		min_h = 0,
+		ui.column {
+			w_full = true,
+			grow = 1,
+			min_h = 0,
+			hidden = function(): boolean
+				return M.covered(id)
+			end,
+			props.home,
+		},
+		ui.column {
+			id = "bot-profile-open",
+			w_full = true,
+			grow = 1,
+			min_h = 0,
+			hidden = function(): boolean
+				return not M.covered(id)
+			end,
+			-- (One view for each thing opened, made again as another opens.)
+			ui.presence(function(): string
+				if not M.covered(id) then
+					return ""
+				end
+				local top = top_of(id)
+				return if top then top.key else "settings"
+			end, function(key: string): Node
+				if key == "" then
+					return ui.div {}
+				end
+				return Opened(id, if key == "settings" then nil else top_of(id, true))
+			end, { w_full = true, grow = 1, min_h = 0 }),
+		},
+	}
 end
 
 return M

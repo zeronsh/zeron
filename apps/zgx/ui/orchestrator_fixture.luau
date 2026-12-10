@@ -1,9 +1,8 @@
 -- The main window on an orchestrator's page, in orchestration's sample world
 -- (account/orchestration_sample): the shell (ui/shell_fixture.luau's, its
 -- host stubbed), its sessions and devices the sample's, the Orchestrators
--- orchestrator open (its chat: the bot's head over its conversation, its
--- things as tabs of the chat's panel), its conversation holding a Crew
--- updates card. For tests/orchestrator_page.test.luau and the audit's
+-- orchestrator open (its chat, its panel open on its Tasks in its
+-- profile's place), its conversation holding a Crew updates card. For tests/orchestrator_page.test.luau and the audit's
 -- pictures.
 --
 -- The `Orchestrate` ops asked are noted in `orch_calls` (one a line,
@@ -474,4 +473,7 @@ for _, n in { 6, 12, 30 } do
 end
 
 route.orchestrator("orc-orch")
+-- (Its panel open on its Tasks, as a person opens it: an orchestrator opens
+-- on its conversation alone.)
+require("@app/screens/orchestrator/panel_tabs").open("orc-orch", "tasks")
 return shell

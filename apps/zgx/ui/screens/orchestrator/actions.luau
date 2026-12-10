@@ -5,7 +5,8 @@
 --
 --   actions.open(id)              to its page
 --   actions.new()                 the New orchestrator dialog
---   actions.settings(id)          its settings dialog
+--   actions.settings(id)          its settings, edited in its profile (its
+--                                 chat's panel: screens/orchestrator/panel_tabs)
 --   actions.set_paused(id, on)    paused (no new crew work, no wakes) or not
 --   actions.archive(id)           archived: out of the sidebar, kept
 --   actions.promote(chat_id)      a chat made an orchestrator, then opened
@@ -16,7 +17,6 @@
 --   actions.make_bot(chat_id)     the same proposal for a chat of yours:
 --                                 "Make it a bot…"
 --   actions.give_crew(id)         "Give it a crew": asked, then `giveCrew`
---   actions.open_tab(id, tab)     its page, its panel open on that tab
 
 local orchestration = require("@account/orchestration")
 local sessions = require("@account/sessions")
@@ -37,8 +37,11 @@ M.bot_seed = ui.state("bot_new_seed", nil :: { project: string?, device: string?
 -- Give it a crew: the bot asked about.
 M.crew_open = ui.state("bot_crew_open", false)
 M.crew_of = ui.state("bot_crew_of", nil :: string?)
+-- Its settings being edited, in its profile, and whose; the one its form
+-- was last filled for (filled again at each opening, not as it comes back).
 M.settings_open = ui.state("orch_settings_open", false)
 M.settings_of = ui.state("orch_settings_of", nil :: string?)
+M.settings_filled = ui.state("orch_settings_filled", nil :: string?)
 -- The New dialog's project and device to start on (a project's own "+").
 M.new_seed = ui.state("orch_new_seed", nil :: { project: string?, device: string? }?)
 -- The orchestrator just made here, until its page has given its composer
@@ -85,22 +88,15 @@ function M.give_crew(id: string)
 	end)
 end
 
--- Bot `id`'s page, its side panel open on `tab` ("runs", "can_use",
--- "memory", "workflows"…): where a settings group's thing lives.
-function M.open_tab(id: string, tab: string)
-	M.settings_open:set(false)
-	route.orchestrator(id)
-	-- (Once its chat is the one shown: the panel opens for the chat it's on.)
-	ui.after(0, function()
-		(require :: any)("@app/screens/orchestrator/panel_tabs").open(id, tab)
-	end)
-end
-
 function M.settings(id: string)
 	ui.batch(function()
 		M.settings_of:set(id)
+		M.settings_filled:set(nil)
 		M.settings_open:set(true)
 	end)
+	-- (Required here: panel_tabs requires this module.)
+	local tabs = (require :: any)("@app/screens/orchestrator/panel_tabs")
+	tabs.profile(id)
 end
 
 -- One orchestrator's fields patched (`updateOrchestrator`): absent stays.

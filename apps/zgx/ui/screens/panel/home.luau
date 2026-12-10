@@ -101,6 +101,12 @@ local function project_of(id: string?): sessions.Project?
 	return nil
 end
 
+-- Orchestrators' part of the home (screens/orchestrator/panel_tabs), while
+-- it's on.
+local function orch(): any
+	return if plugins.on("orchestrators") then plugins.module("orchestrators") else nil
+end
+
 local function device_icon(d: sessions.Device?): Icon.Name
 	if not d then
 		return "monitor"
@@ -164,11 +170,19 @@ local function info(sid: string): Node
 		end
 	end)
 
+	-- (A bot's machine is its profile's, beside its model.)
+	local function bot(): boolean
+		local o = orch()
+		return o ~= nil and o.panel_tabs.is_bot(sid)
+	end
+
 	return ui.column {
 		id = "panel-home-info",
 		w_full = true,
 		gap = "$zeron.list.gap",
-		PanelHome.Row {
+		ui.show(function(): boolean
+			return not bot()
+		end, PanelHome.Row {
 			id = "panel-home-device",
 			tone = "muted",
 			lead = ui.presence(function(): string
@@ -187,7 +201,7 @@ local function info(sid: string): Node
 				color = "$warning",
 				Icon { name = "wifi-off", size = "sm" },
 			}),
-		},
+		}),
 		ui.presence(function(): string
 			local p = project()
 			return if p then `p:{p.id}` else "none"
@@ -1121,9 +1135,15 @@ M.Page = ui.component(function(props: Props): Node
 		letters[c.key] = c.run
 		table.insert(rows, PanelHome.Choice { id = c.id, icon = c.icon, label = locale.t(c.label), key = c.key, on_click = c.run })
 	end
+	-- A bot's chat: its profile first, and its things open in the home's
+	-- place (screens/orchestrator/panel_tabs).
+	local bots = if sid then orch() else nil
+	local function showing(): boolean
+		return props.showing() and not (bots and bots.panel_tabs.covered(sid))
+	end
 	local mine: Live = {
 		letters = letters,
-		showing = props.showing,
+		showing = showing,
 		pass = function(letter: string)
 			passed:set({ key = letter, n = passed:peek().n + 1 })
 		end,
@@ -1136,17 +1156,12 @@ M.Page = ui.component(function(props: Props): Node
 	end)
 
 	local parts: { Node } = {}
+	if sid and bots then
+		table.insert(parts, bots.panel_tabs.Profile { session = sid })
+	end
 	if sid then
 		table.insert(parts, info(sid))
 		table.insert(parts, actions(props, sid))
-	end
-	-- A bot's chat: its things first, each a tab (Orchestrators', while
-	-- it's on: screens/orchestrator/panel_tabs).
-	if sid and plugins.on("orchestrators") then
-		local orch = plugins.module("orchestrators")
-		if orch then
-			table.insert(parts, orch.panel_tabs.Home { session = sid })
-		end
 	end
 	table.insert(
 		parts,
@@ -1184,7 +1199,7 @@ M.Page = ui.component(function(props: Props): Node
 		local spare = room:get() - (block.height or 0)
 		return ui.raw(math.clamp(2 * lift, 0, math.max(spare, 0)), "the composer's lift, as room under the block")
 	end
-	return ui.scroll {
+	local home = ui.scroll {
 		ref = view,
 		id = "panel-empty",
 		role = "group",
@@ -1221,6 +1236,10 @@ M.Page = ui.component(function(props: Props): Node
 			},
 		},
 	}
+	if sid and bots then
+		return bots.panel_tabs.Home { session = sid, home = home }
+	end
+	return home
 end)
 
 return M

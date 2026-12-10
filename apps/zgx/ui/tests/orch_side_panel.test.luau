@@ -1,12 +1,12 @@
--- An orchestrator's things in its chat's panel (screens/panel, its tabs
--- screens/orchestrator/panel_tabs) on its page, in the sample world
--- (ui/orchestrator_fixture.luau): its Tasks and Crew tabs, and their counts
--- on the panel's home; folding sections kept for each orchestrator; the
--- crew grouped, capped and said in plain words; a card opened as a tab of
--- its own, and a thread (a Crew row, a card's Open thread or thread row)
--- opening its chat in one click; a new orchestrator's panel open on what's
--- empty, and shut, staying shut; and no symbol typed as text anywhere in
--- it.
+-- An orchestrator's things in its chat's panel (screens/panel, its
+-- profile screens/orchestrator/panel_tabs) on its page, in the sample world
+-- (ui/orchestrator_fixture.luau, its panel open on its Tasks): its Tasks
+-- and Crew in its profile's place, their counts on its profile; folding
+-- sections kept for each orchestrator; the crew grouped, capped and said in
+-- plain words; a card opened over its Tasks, and a thread (a Crew row, a
+-- card's Open thread or thread row) opening its chat in one click; a new
+-- orchestrator's profile and things saying what's empty; its pause; and no
+-- symbol typed as text anywhere in it.
 
 local function settle(app: any)
 	app:frames(30)
@@ -38,13 +38,20 @@ local function box(app: any, sel: string): { x: number, y: number, w: number, h:
 	return { x = tonumber(x) or 0, y = tonumber(y) or 0, w = tonumber(w) or 0, h = tonumber(h) or 0 }
 end
 
--- Its tabs in the panel's strip.
-local function tab(app: any, name: string)
-	app:click(`#panel-strip >> role:tab "{name}"`)
+-- Its profile, back from what's open over it; then its thing `kind` open.
+local function profile(app: any)
+	while app:has("#bot-profile-back") do
+		app:click("#bot-profile-back")
+		settle(app)
+	end
+end
+local function thing(app: any, kind: string)
+	profile(app)
+	app:click(`#bot-open-{kind}`)
 	settle(app)
 end
 local function crew_tab(app: any)
-	tab(app, "Crew")
+	thing(app, "crew")
 end
 
 -- The panel's switch in the title bar, and whether it's open for chat `id`.
@@ -58,26 +65,19 @@ local function kept(app: any, id: string): any
 	return (all and all[id]) or {}
 end
 
-test("side panel: Tasks and Crew tabs, each with its count on the panel's home", function()
+test("side panel: Tasks and Crew open in its profile's place, never a tab; their counts on its profile", function()
 	local app = open()
-	expect(app:has('#panel-strip >> role:tab "Tasks"')).to_be(true)
-	expect(app:has('#panel-strip >> role:tab "Crew"')).to_be(true)
 	expect(shown(app, "#orch-panel-tasks")).to_be(true)
-	expect(shown(app, "#orch-panel-crew")).to_be(false)
+	expect(app:has('#panel-strip >> role:tab "Tasks"')).to_be(false)
 	crew_tab(app)
 	expect(shown(app, "#orch-panel-crew")).to_be(true)
-	expect(shown(app, "#orch-panel-tasks")).to_be(false)
-	-- Its five tasks not done, its four crew threads.
-	app:click('#panel-strip >> role:button "New Tab"')
-	settle(app)
+	expect(app:has("#orch-panel-tasks")).to_be(false)
+	expect(app:has('#panel-strip >> role:tab "Crew"')).to_be(false)
+	-- Its five tasks not done; of its four crew threads, three at work.
+	profile(app)
 	expect(app:has('#bot-open-tasks >> "5"')).to_be(true)
-	expect(app:has('#bot-open-crew >> "4"')).to_be(true)
+	expect(app:has('#bot-open-crew >> "3 of 4 running"')).to_be(true)
 	expect(app:error()).to_be_nil()
-end)
-
-test("side panel: the header says how many work, of how many", function()
-	local app = open()
-	expect(app:has('#orch-crew-count >> "3 of 4 running"')).to_be(true)
 end)
 
 -- (The Tasks tab's list, ds/orch_board_list: its Needs you head, and the
@@ -92,12 +92,16 @@ test("side panel: sections fold, and stay folded for that orchestrator", functio
 	settle(app)
 	expect(shown(app, NEEDS_ROW)).to_be(false)
 	expect(kept(app, "orc-orch").folded.needs_you).to_be(true)
-	-- Another orchestrator's own folds; back, still folded, and on its tab.
+	-- Another orchestrator's own folds; back, still folded, and on its Crew.
 	crew_tab(app)
-	-- (As a person switches: the sidebar's row clicked, focus off the tabs.)
+	-- (As a person switches: the sidebar's row clicked, focus off the panel.)
 	app:click('#sidebar-orchestration >> role:button "Exnomic VPN"')
 	settle(app)
 	expect(app:state("orch_route")).to_be("session:orc-vpn")
+	-- (Its panel its own: shut until asked for.)
+	app:click(PANEL)
+	settle(app)
+	thing(app, "tasks")
 	expect(shown(app, "#orch-panel-tasks")).to_be(true)
 	expect(shown(app, "#orch-row-it-moscow")).to_be(true)
 	-- (The section's head says Bots: the one "Orchestrators" is its row.)
@@ -105,7 +109,7 @@ test("side panel: sections fold, and stay folded for that orchestrator", functio
 	settle(app)
 	expect(app:state("orch_route")).to_be("session:orc-orch")
 	expect(shown(app, "#orch-panel-crew")).to_be(true)
-	tab(app, "Tasks")
+	thing(app, "tasks")
 	expect(shown(app, NEEDS_ROW)).to_be(false)
 	app:click(NEEDS_HEAD)
 	settle(app)
@@ -327,34 +331,29 @@ test("side panel: a card of several threads opens the one at work, else the late
 	expect(app:state("orch_route")).to_be("session:th-engine-flow")
 end)
 
-test("side panel: a card opens as a tab of its own, the board's detail, its ask with its answers", function()
+test("side panel: a card opens over its Tasks, the board's detail, its ask with its answers", function()
 	local app = open()
 	app:click("#orch-row-it-orch-screen")
 	settle(app)
 	expect(app:state("orch_route")).to_be("session:orc-orch")
-	expect(app:has('#panel-strip >> role:tab "Orchestrator screen"')).to_be(true)
+	expect(app:has('#panel-strip >> role:tab "Orchestrator screen"')).to_be(false)
 	expect(shown(app, "#orch-detail")).to_be(true)
-	expect(shown(app, "#orch-panel-tasks")).to_be(false)
+	expect(app:has("#orch-panel-tasks")).to_be(false)
+	expect(app:has('#bot-profile-bar >> "Orchestrator screen"')).to_be(true)
 	-- The board's own detail (ds/orch_board_detail), not a second one.
 	expect(app:has("#orch-detail >> .orch-detail")).to_be(true)
 	expect(app:has('#orch-detail >> "Orchestrator screen"')).to_be(true)
 	expect(app:has('#orch-detail >> role:button "Side by side"')).to_be(true)
-	-- Its tab closed: Tasks again, nothing asked of the engine.
+	-- Back: Tasks again, nothing asked of the engine; back again, its profile.
 	local before = app:state("orch_calls")
-	tab(app, "Orchestrator screen")
-	app:key("cmd+w")
+	app:click("#bot-profile-back")
 	settle(app)
-	expect(app:has('#panel-strip >> role:tab "Orchestrator screen"')).to_be(false)
-	expect(shown(app, "#orch-detail")).to_be(false)
+	expect(app:has("#orch-detail")).to_be(false)
 	expect(shown(app, "#orch-panel-tasks")).to_be(true)
 	expect(app:state("orch_calls")).to_be(before)
-	-- Opened again from Tasks, twice: the one tab.
-	app:click("#orch-row-it-orch-screen")
+	app:click("#bot-profile-back")
 	settle(app)
-	tab(app, "Tasks")
-	app:click("#orch-row-it-orch-screen")
-	settle(app)
-	expect(app:count('#panel-strip >> role:tab "Orchestrator screen"')).to_be(1)
+	expect(shown(app, "#bot-profile")).to_be(true)
 end)
 
 test("side panel: Mark done in a card's tab closes the card, the tab staying on it", function()
@@ -372,19 +371,22 @@ test("side panel: Mark done in a card's tab closes the card, the tab staying on 
 	expect(shown(app, "#orch-detail")).to_be(true)
 end)
 
-test("side panel: a new orchestrator opens with its panel, saying what's empty", function()
+test("side panel: a new orchestrator opens on its conversation; its profile and things say what's empty", function()
 	local app = open()
 	app:command("orch.fresh")
 	settle(app)
-	expect(app:has('#orch-name >> "Release train"')).to_be(true)
-	-- Its conversation, its panel beside it on Tasks, Crew there too.
+	-- Its conversation alone, its empty chat saying what to type first.
 	expect(shown(app, "#transcript")).to_be(true)
-	expect(panel_open(app, "orc-fresh")).to_be(true)
-	expect(app:has('#panel-strip >> role:tab "Tasks"')).to_be(true)
-	expect(app:has('#panel-strip >> role:tab "Crew"')).to_be(true)
-	-- Its empty chat says what to type first.
+	expect(panel_open(app, "orc-fresh")).to_be(false)
 	expect(shown(app, "#orch-first-hint")).to_be(true)
+	-- Its profile, Tasks and Crew there.
+	app:click(PANEL)
+	settle(app)
+	expect(app:has('#orch-name >> "Release train"')).to_be(true)
+	expect(shown(app, "#bot-open-tasks")).to_be(true)
+	expect(shown(app, "#bot-open-crew")).to_be(true)
 	-- Tasks: the list's own empty sections.
+	thing(app, "tasks")
 	expect(app:wait('#orch-list-needs_you >> "Nothing needs you"', { timeout_ms = 2000 })).to_be(true)
 	expect(app:has('#orch-list-running >> "Nothing is running"')).to_be(true)
 	expect(app:has('#orch-list-done >> "Nothing finished today"')).to_be(true)
@@ -393,7 +395,7 @@ test("side panel: a new orchestrator opens with its panel, saying what's empty",
 	expect(shown(app, "#orch-crew-list >> .orch-crew-empty")).to_be(true)
 	expect(app:has('#orch-crew-list >> "No crew yet"')).to_be(true)
 	-- Its first task: a row in the list.
-	tab(app, "Tasks")
+	thing(app, "tasks")
 	app:command("orch.fresh_task")
 	settle(app)
 	expect(shown(app, "#orch-row-it-fresh")).to_be(true)
@@ -401,47 +403,16 @@ test("side panel: a new orchestrator opens with its panel, saying what's empty",
 	expect(app:error()).to_be_nil()
 end)
 
-test("side panel: a new orchestrator's panel shut stays shut", function()
-	local app = open()
-	app:command("orch.fresh")
-	settle(app)
-	app:click(PANEL)
-	settle(app)
-	expect(panel_open(app, "orc-fresh")).to_be(false)
-	app:click('#sidebar-orchestration >> role:button "Exnomic VPN"')
-	settle(app)
-	expect(panel_open(app, "orc-vpn")).to_be(true)
-	app:click('#sidebar-orchestration >> role:button "Release train"')
-	settle(app)
-	expect(app:state("orch_route")).to_be("session:orc-fresh")
-	expect(panel_open(app, "orc-fresh")).to_be(false)
-	expect(shown(app, "#transcript")).to_be(true)
-	-- Its tabs closed, none come back.
-	app:click(PANEL)
-	settle(app)
-	tab(app, "Tasks")
-	app:key("cmd+w")
-	settle(app)
-	tab(app, "Crew")
-	app:key("cmd+w")
-	settle(app)
-	expect(panel_open(app, "orc-fresh")).to_be(false)
-	app:click('#sidebar-orchestration >> role:button "Exnomic VPN"')
-	settle(app)
-	app:click('#sidebar-orchestration >> role:button "Release train"')
-	settle(app)
-	expect(panel_open(app, "orc-fresh")).to_be(false)
-	expect(app:has('#panel-strip >> role:tab "Tasks"')).to_be(false)
-end)
-
 test("side panel: the pause and settings say what they do; paused shows", function()
 	local app = open()
+	profile(app)
 	expect(app:has('#orch-pause')).to_be(true)
 	expect(app:has('#orch-paused')).to_be(false)
 	app:command("orch.fresh")
 	settle(app)
 	app:command("orch.orch")
 	settle(app)
+	profile(app)
 	local now = table.clone(app:state("orchestration") :: any)
 	local list = {}
 	for _, o in now.orchestrators do
@@ -477,12 +448,10 @@ local function no_symbols(app: any, sel: string)
 	end
 end
 
-test("side panel: no symbol typed as text, in its head, tabs, crew or a detail", function()
+test("side panel: no symbol typed as text, in its profile, tasks, crew or a detail", function()
 	local app = open()
 	app:command("orch.big_crew")
 	settle(app)
-	no_symbols(app, "#orch-head")
-	no_symbols(app, "#panel-strip")
 	no_symbols(app, NEEDS_HEAD)
 	no_symbols(app, '#orch-list-running >> role:button "Running"')
 	crew_tab(app)
@@ -491,13 +460,12 @@ test("side panel: no symbol typed as text, in its head, tabs, crew or a detail",
 	app:click("#orch-crew-idle >> .orch-fold-head")
 	settle(app)
 	no_symbols(app, "#orch-crew-list")
-	tab(app, "Tasks")
+	thing(app, "tasks")
 	app:click(NEEDS_ROW)
 	settle(app)
 	no_symbols(app, "#orch-detail")
-	app:click('#panel-strip >> role:button "New Tab"')
-	settle(app)
-	no_symbols(app, "#panel-home-bot")
+	profile(app)
+	no_symbols(app, "#bot-profile")
 end)
 
 -- A thread done with an ask of its still open: waiting on you, since it

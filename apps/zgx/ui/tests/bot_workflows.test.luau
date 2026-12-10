@@ -1,8 +1,8 @@
 -- A bot's workflows (screens/orchestrator/workflows, steps, flows) on the
--- sample's bots (ui/bot_fixture.luau, whose ops answer at once): the tab
--- lists each one with what starts it and its last run; a row opens the
--- shipped editor on it in a tab of its own, the panel expanded over the
--- conversation until asked back beside it; a Bot step says the
+-- sample's bots (ui/bot_fixture.luau, whose ops answer at once): its
+-- Workflows, opened from its profile, list each one with what starts it and
+-- its last run; a row opens the shipped editor on it over them, the panel
+-- expanded over the conversation until asked back beside it; a Bot step says the
 -- connectors it may use, an Action its connector, tool, arguments and whether it waits for
 -- you; a step whose connector isn't on its machine is flagged, counted, and
 -- Run asks first; an edit is sent as the flow's own row; the entry says what
@@ -24,7 +24,7 @@ local function calls(app: any): string
 	return app:state("orch_calls") :: string
 end
 
--- Its Workflows tab, from its chat's panel's home.
+-- Its Workflows, from its chat's panel's profile.
 local function workflows_tab(app: any)
 	app:click('#titlebar >> role:button "Panel"')
 	settle(app)
@@ -32,7 +32,7 @@ local function workflows_tab(app: any)
 	settle(app)
 end
 
--- A bot's page, its Workflows tab open.
+-- A bot's page, its Workflows open.
 local function open(bot: string?): any
 	local app = mount("bot_fixture.luau")
 	app:resize(1440, 900)
@@ -53,7 +53,7 @@ local function step(app: any, row: string, node: string)
 	settle(app)
 end
 
-test("workflows: the tab lists each one, what starts it and its last run", function()
+test("workflows: its Workflows list each one, what starts it and its last run", function()
 	local app = open("bot.scout")
 	expect(app:has('#orch-panel-workflows >> "Triage"')).to_be(true)
 	expect(app:has('#orch-panel-workflows >> ~"An issue opens on zeronsh/zeron"')).to_be(true)
@@ -66,11 +66,12 @@ test("workflows: the tab lists each one, what starts it and its last run", funct
 	expect(app:has('#orch-panel-workflows >> ~"By hand"')).to_be(true)
 end)
 
-test("workflows: a row opens the shipped editor on it in a tab, over the conversation until asked back", function()
+test("workflows: a row opens the shipped editor on it over them, over the conversation until asked back", function()
 	local app = open()
 	app:click("#bot-flow-fl-vigie-digest")
 	settle(app)
-	expect(app:has('#panel-strip >> role:tab "Evening digest"')).to_be(true)
+	expect(app:has('#panel-strip >> role:tab "Evening digest"')).to_be(false)
+	expect(app:has('#bot-profile-bar >> "Evening digest"')).to_be(true)
 	expect(shown(app, "#orch-flow-view")).to_be(true)
 	expect(app:has("#orch-flow-field")).to_be(true)
 	-- (The canvas wants the room: the panel over the conversation.)
@@ -80,11 +81,10 @@ test("workflows: a row opens the shipped editor on it in a tab, over the convers
 	settle(app)
 	expect(shown(app, "#transcript")).to_be(true)
 	expect(shown(app, "#orch-flow-view")).to_be(true)
-	-- Its tab closed: the Workflows tab again.
-	app:click('#panel-strip >> role:tab "Evening digest"')
-	app:key("cmd+w")
+	-- Back: its Workflows again.
+	app:click("#bot-profile-back")
 	settle(app)
-	expect(shown(app, "#orch-flow-view")).to_be(false)
+	expect(app:has("#orch-flow-view")).to_be(false)
 	expect(shown(app, "#orch-panel-workflows")).to_be(true)
 end)
 
@@ -93,7 +93,7 @@ test("workflows: an Action says its call and whether it waits; its machine's lac
 	step(app, "#bot-flow-fl-vigie-digest", "3")
 	-- Slack is this desk's own: the step set to run on the macbook can't.
 	expect(app:has('#orch-flow-flag >> "Slack isn\'t on macbook"')).to_be(true)
-	expect(app:has('#orch-flow-flags >> "1 step can\'t run where it\'s set"')).to_be(true)
+	expect(app:has("#orch-flow-flags >> \"1 step can't run where it's set\"")).to_be(true)
 	local action = "#bot-step-action"
 	expect(app:tree(`{action} >> role:button "Connector"`)).to_contain("Slack")
 	expect(app:tree(`{action} >> role:button "Tool"`)).to_contain("post_message")
@@ -141,9 +141,9 @@ end)
 
 test("workflows: New workflow makes one of the bot's own and opens it", function()
 	local app = open("bot.scout")
-	app:click('#bot-flows-new >> role:button')
+	app:click("#bot-flows-new >> role:button")
 	settle(app)
 	expect(calls(app)).to_contain("putFlow:flow=")
 	expect(shown(app, "#orch-flow-view")).to_be(true)
-	expect(app:has('#orch-flow-field')).to_be(true)
+	expect(app:has("#orch-flow-field")).to_be(true)
 end)

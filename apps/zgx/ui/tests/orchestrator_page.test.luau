@@ -1,10 +1,9 @@
--- An orchestrator's page, its chat (screens/chat/session, its head
--- screens/orchestrator/head), in the sample world
--- (ui/orchestrator_fixture.luau): its head, its conversation with the
--- crew's reports as one Crew updates card, its things beside it in the
--- chat's panel (what needs you and its board, its crew:
--- tests/orch_side_panel); and the New orchestrator dialog and its
--- settings, each asking the one op.
+-- An orchestrator's page, its chat (screens/chat/session), in the sample
+-- world (ui/orchestrator_fixture.luau, its panel open on its Tasks): its
+-- conversation with the crew's reports as one Crew updates card, its things
+-- beside it in the chat's panel (what needs you and its board, its crew:
+-- tests/orch_side_panel), its profile under them; and the New orchestrator
+-- dialog and its settings, each asking the one op.
 
 local function settle(app: any)
 	app:frames(30)
@@ -15,6 +14,12 @@ local function open(w: number?, h: number?): any
 	app:resize(w or 1440, h or 900)
 	settle(app)
 	return app
+end
+
+-- Its panel's profile, from what's open over it.
+local function profile(app: any)
+	app:click("#bot-profile-back")
+	settle(app)
 end
 
 -- Whether a node shows (there, and not hidden).
@@ -31,12 +36,13 @@ local function calls(app: any): string
 	return app:state("orch_calls") :: string
 end
 
-test("orchestrator page: its head says what it is and how its crew stands", function()
+test("orchestrator page: its profile says what it is and how its crew stands", function()
 	local app = open()
+	profile(app)
 	expect(app:has('#orch-name >> "Orchestrators"')).to_be(true)
 	expect(app:has('#orch-goal >> "Ship Orchestrators and the Control room in zgx."')).to_be(true)
 	-- Three of its four crew threads work now.
-	expect(app:has('#orch-crew-count >> "3 of 4 running"')).to_be(true)
+	expect(app:has('#bot-open-crew >> "3 of 4 running"')).to_be(true)
 end)
 
 test("orchestrator page: its conversation, and its live state beside it in the panel", function()
@@ -50,7 +56,8 @@ test("orchestrator page: its conversation, and its live state beside it in the p
 	expect(app:wait('#orch-list-needs_you >> ~"Orchestrator page: conversation and live state side by side"', { timeout_ms = 2000 })).to_be(true)
 	expect(app:has('#orch-list-running >> "Control room"')).to_be(true)
 	expect(app:has('#orch-page-board >> "Reboot Moscow node"')).to_be(false)
-	app:click('#panel-strip >> role:tab "Crew"')
+	profile(app)
+	app:click("#bot-open-crew")
 	settle(app)
 	expect(app:has('#orch-panel-crew >> "Engine: orchestration state"')).to_be(true)
 end)
@@ -67,6 +74,7 @@ end)
 
 test("orchestrator page: pause, and its settings open on its fields", function()
 	local app = open()
+	profile(app)
 	app:click("#orch-pause")
 	settle(app)
 	expect(calls(app)).to_contain("updateOrchestrator:id=orc-orch,paused=true")
@@ -86,8 +94,8 @@ test("orchestrator page: pause, and its settings open on its fields", function()
 end)
 
 -- Rules and crew rules say who reads them: a hint under each, and an
--- example where one is empty. Its notes are its Memory's, opened from the
--- Knows group.
+-- example where one is empty. Its notes are its Memory's, a row of its
+-- profile.
 local HINTS = {
 	"Only the orchestrator follows these. Its crew doesn't see them.",
 	"Every crew thread gets these with its first message, and again when you change them.",
@@ -98,7 +106,7 @@ local PLACEHOLDERS = {
 }
 local FIELDS = { "Orchestrator rules", "Crew rules" }
 
-test("orchestrator settings: rules and crew rules filled, each with its hint; its notes in Memory", function()
+test("orchestrator settings: rules and crew rules filled, each with its hint", function()
 	local app = open()
 	app:command("orch.settings")
 	settle(app)
@@ -111,9 +119,6 @@ test("orchestrator settings: rules and crew rules filled, each with its hint; it
 	end
 	expect(app:text('role:textbox "Orchestrator rules"')).to_contain("Ask before merging to zeron/zgx.")
 	expect(app:text('role:textbox "Crew rules"')).to_contain("Own worktree per thread.")
-	-- (Its notes: where they live, their first line said.)
-	expect(app:has('#orch-settings-knows >> "1. Contract (done)"')).to_be(true)
-	expect(app:has('#orch-settings-memory')).to_be(true)
 	-- Filled: no examples over what's written.
 	for _, example in PLACEHOLDERS do
 		expect(app:has(`"{example}"`)).to_be(false)
@@ -128,7 +133,6 @@ test("orchestrator settings: empty rules and crew rules show an example", functi
 	expect(app:state("orch_settings_open")).to_be(true)
 	expect(app:state("orch_set_rules")).to_be("")
 	expect(app:state("orch_set_crew_rules")).to_be("")
-	expect(app:state("orch_set_notes")).to_be("")
 	for _, name in FIELDS do
 		expect(app:has(`role:textbox "{name}"`)).to_be(true)
 	end
@@ -151,7 +155,9 @@ test("orchestrator page: New orchestrator asks createOrchestrator and opens it",
 	settle(app)
 	app:click('role:button "Create and open"')
 	settle(app)
-	expect(calls(app)).to_contain("createOrchestrator:crew={…},goal=Ship 0.9 on Friday,name=Release train")
+	expect(calls(app)).to_contain(
+		"createOrchestrator:access=full-access,crew={…},goal=Ship 0.9 on Friday,name=Release train"
+	)
 	expect(app:state("orch_new_open")).to_be(false)
 	expect(app:state("orch_route")).to_be("session:orc-orch")
 end)
@@ -160,9 +166,17 @@ test("orchestrator page: another orchestrator's page in place", function()
 	local app = open()
 	app:command("orch.vpn")
 	settle(app)
+	-- (Its panel its own: shut, then its profile.)
+	app:click('#titlebar >> role:button "Panel"')
+	settle(app)
 	expect(app:has('#orch-name >> "Exnomic VPN"')).to_be(true)
+	app:click("#bot-open-tasks")
+	settle(app)
 	expect(app:has('#orch-page-board >> "Reboot Moscow node"')).to_be(true)
+	-- Back: Orchestrators' panel as it was, on its Tasks.
 	app:command("orch.orch")
 	settle(app)
+	expect(shown(app, "#orch-panel-tasks")).to_be(true)
+	profile(app)
 	expect(app:has('#orch-name >> "Orchestrators"')).to_be(true)
 end)

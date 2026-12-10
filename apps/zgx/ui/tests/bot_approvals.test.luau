@@ -1,6 +1,5 @@
 -- What a bot may use and what it asks before it sends (ui/bot_fixture.luau,
--- whose ops answer at once): Vigie's page shows what it needs over its
--- conversation; its Approval opens whole in the shipped overlay, saying what
+-- whose ops answer at once): Vigie's profile shows what it needs; its Approval opens whole in the shipped overlay, saying what
 -- will be sent, where, and until when; Approve, Edit then Approve, Send back
 -- (words in the reply) and Dismiss each answer it (`resolveAction`, with the
 -- digest shown); cut short, Show all comes first; past held, what came of
@@ -38,13 +37,28 @@ local function resolved(app: any): any
 	return app:state("bot_last_resolve")
 end
 
-test("approval: a bot's page shows what it needs over its conversation", function()
+-- Its panel opened on its profile.
+local function profile(app: any)
+	app:click('#titlebar >> role:button "Panel"')
+	settle(app)
+end
+
+-- Its Can use, from its profile.
+local function can_use(app: any)
+	profile(app)
+	app:click("#bot-open-can_use")
+	settle(app)
+end
+
+test("approval: a bot's profile shows what it needs", function()
 	local app = open()
+	profile(app)
 	expect(shown(app, "#bot-needs")).to_be(true)
 	expect(app:has('#bot-needs >> ~"Send this reply to Lena Fischer?"')).to_be(true)
 	-- Scout needs nothing: none.
 	app:command("bot.scout")
 	settle(app)
+	profile(app)
 	expect(shown(app, "#bot-needs")).to_be(false)
 end)
 
@@ -150,8 +164,7 @@ end)
 
 test("can use: a connector's level and its tools', never looser than your defaults", function()
 	local app = open()
-	app:click("#bot-chip-can-use")
-	settle(app)
+	can_use(app)
 	app:click('#bot-can-use-list >> role:button "Gmail"')
 	settle(app)
 	expect(shown(app, "#bot-can-use-detail")).to_be(true)
@@ -188,8 +201,7 @@ end)
 
 test("can use: a connector Zeron can't hold the calls of isn't given while it asks you or is off", function()
 	local app = open()
-	app:click("#bot-chip-can-use")
-	settle(app)
+	can_use(app)
 	expect(app:has('#bot-can-use-list >> ~"Not given to it: approval can\'t be enforced"')).to_be(true)
 	app:click('#bot-can-use-list >> role:button "Sentry"')
 	settle(app)
@@ -199,8 +211,7 @@ end)
 
 test("can use: who it may message", function()
 	local app = open()
-	app:click("#bot-chip-can-use")
-	settle(app)
+	can_use(app)
 	app:click('#bot-can-message >> role:radio "Only these bots"')
 	settle(app)
 	local op = app:state("bot_last_grants")

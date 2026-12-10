@@ -1,4 +1,4 @@
--- An orchestrator's settings (screens/orchestrator/dialogs' sheet) say its
+-- An orchestrator's settings (screens/orchestrator/dialogs' form) say its
 -- crew as the engine reads it (crates/proto CrewPolicy): no limit reads
 -- "No limit", never 0; and with no device chosen, its crew runs on its own
 -- device, so that one shows ticked, never "runs nowhere". Saved untouched,
@@ -9,15 +9,19 @@ local function settle(app: any)
 	app:frames(30)
 end
 
-local function open(id: string): any
+-- Exnomic VPN's page, its settings open from its profile's gear.
+local function open(): any
 	local app = mount("orchestrator_fixture.luau")
 	app:resize(1440, 900)
 	settle(app)
-	app:set_state("orch_settings_of", id)
-	app:set_state("orch_settings_open", true)
+	app:command("orch.vpn")
 	settle(app)
-	-- (Its Crew group, jumped to.)
-	app:click('#orch-settings-groups >> role:tab "Crew"')
+	app:click('#titlebar >> role:button "Panel"')
+	settle(app)
+	app:click("#orch-settings")
+	settle(app)
+	-- (Its Crew group, scrolled to.)
+	app:scroll("#orch-settings-scroll", 3000)
 	settle(app)
 	return app
 end
@@ -32,7 +36,7 @@ local function checked(app: any, label: string): boolean
 end
 
 test("settings crew: no limit reads No limit, and saves as none", function()
-	local app = open("orc-vpn")
+	local app = open()
 	expect(app:state("orch_set_limit")).to_be(0)
 	local stepper = app:tree('#orch-settings >> role:spinbutton "At once"') :: string
 	expect(stepper).to_contain("No limit")
@@ -44,7 +48,7 @@ test("settings crew: no limit reads No limit, and saves as none", function()
 end)
 
 test("settings crew: none chosen shows its own device ticked", function()
-	local app = open("orc-vpn")
+	local app = open()
 	-- (Nothing chosen: what a new orchestrator has.)
 	app:set_state("orch_set_devices", {})
 	settle(app)
@@ -57,7 +61,7 @@ test("settings crew: none chosen shows its own device ticked", function()
 end)
 
 test("settings crew: ticking another device keeps its own", function()
-	local app = open("orc-vpn")
+	local app = open()
 	app:set_state("orch_set_devices", {})
 	settle(app)
 	app:click('#orch-settings >> role:checkbox "macbook"')

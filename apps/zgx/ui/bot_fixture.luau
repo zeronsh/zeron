@@ -200,5 +200,9 @@ ui.command { id = "bot.light", title = "Light", run = function()
 end }
 
 local _ = NOW
+-- (The page fixture's orchestrator as a person finds it here: on its
+-- conversation alone, its panel shut.)
+require("@app/screens/orchestrator/panel_tabs").back("orc-orch")
+require("@app/screens/shell/view").panels:set_key("orc-orch", nil)
 route.orchestrator("bot-vigie")
 return shell

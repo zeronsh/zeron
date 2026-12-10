@@ -183,8 +183,8 @@ local function settings(): any
 	app:frames(30)
 	app:command("orch.settings")
 	app:frames(30)
-	-- (Its Crew group, jumped to.)
-	app:click('#orch-settings-groups >> role:tab "Crew"')
+	-- (Its Crew group, scrolled to.)
+	app:scroll("#orch-settings-scroll", 3000)
 	app:frames(30)
 	return app
 end
@@ -224,7 +224,7 @@ test("usage limit: Settings with the first alone sends another account only; not
 	expect(app:state("orch_on_limit")).to_be("")
 	app:command("orch.settings")
 	app:frames(30)
-	app:click('#orch-settings-groups >> role:tab "Crew"')
+	app:scroll("#orch-settings-scroll", 3000)
 	app:frames(30)
 	app:click(ACCOUNT)
 	app:frames(5)

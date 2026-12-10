@@ -1,5 +1,5 @@
 -- What starts a bot (screens/orchestrator/runs_when, trigger_editor) in its
--- Runs when tab, on Vigie's page (ui/bot_fixture.luau, whose ops answer at
+-- Runs when, opened from its profile on Vigie's page (ui/bot_fixture.luau, whose ops answer at
 -- once): Edit opens a
 -- trigger's fields as it is and Save sends it whole; a new one is checked
 -- before it goes; its last starts show, repeats folded into one line, older
@@ -10,7 +10,7 @@ local function settle(app: any)
 	app:frames(30)
 end
 
--- Its Runs when tab, from its chat's panel's home.
+-- Its Runs when, from its chat's panel's profile.
 local function runs_tab(app: any)
 	app:click('#titlebar >> role:button "Panel"')
 	settle(app)
@@ -69,7 +69,7 @@ end)
 
 test("runs when: a new one is checked before it goes, and says why", function()
 	local app = open()
-	app:click('#bot-runs-add >> role:button')
+	app:click("#bot-runs-add >> role:button")
 	settle(app)
 	expect(app:has('role:dialog >> "When should it run?"')).to_be(true)
 	-- A time that isn't one.
@@ -158,13 +158,16 @@ test("runs when: a tripped fuse says so first, with the way to change it", funct
 	app:click('#bot-runs-fuse >> role:button "Change the limit"')
 	settle(app)
 	expect(app:state("orch_settings_open")).to_be(true)
+	expect(app:has("#orch-settings")).to_be(true)
 end)
 
 test("runs when: the keys reach Edit, Enter opens it, Escape closes it", function()
 	local app = open()
 	local target = '#orch-panel-runs >> role:button "Edit: Weekdays at 09:00"'
-	-- (From its tab in the panel's strip, on into the tab.)
-	app:click('#panel-strip >> role:tab "Runs when"')
+	-- (Opened again from its profile's row, the keys in the panel; on into it.)
+	app:click("#bot-profile-back")
+	app:frames(5)
+	app:click("#bot-open-runs")
 	settle(app)
 	local reached = false
 	for _ = 1, 40 do
