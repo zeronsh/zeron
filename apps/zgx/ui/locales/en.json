@@ -4860,7 +4860,7 @@
       "face": "Face",
       "colour": "Colour",
       "material": "Material",
-      "material_hint": "Every orchestrator wears it."
+      "material_hint": "Every bot wears it."
     },
     "flow": {
       "blank": "Blank",
@@ -5419,7 +5419,7 @@
       "what_for": "What it's for",
       "what_for_placeholder": "Keep the release notes up to date",
       "runs_when": "Runs when",
-      "runs_when_hint": "More ways to start it in its Runs when tab",
+      "runs_when_hint": "More ways to start it later, from its profile",
       "can_use": "Can use",
       "can_use_defaults": "Your defaults",
       "can_use_hint": "Reads what you allow; asks you before it sends anything out",

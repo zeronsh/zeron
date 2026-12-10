@@ -4895,7 +4895,7 @@
       "face": "形象",
       "colour": "颜色",
       "material": "材质",
-      "material_hint": "每个编排者都使用它。"
+      "material_hint": "每个机器人都使用它。"
     },
     "flow": {
       "blank": "Blank",
@@ -5421,7 +5421,7 @@
       "what_for": "它的用途",
       "what_for_placeholder": "保持发布说明是最新的",
       "runs_when": "运行时机",
-      "runs_when_hint": "更多启动方式在“运行时机”标签页",
+      "runs_when_hint": "之后可在它的资料中添加更多启动方式",
       "can_use": "可以使用",
       "can_use_defaults": "你的默认设置",
       "can_use_hint": "读取你允许的内容；对外发送前先问你",
