@@ -43,6 +43,9 @@ local Icon = require("@self/icon")
 local Badge = require("@self/badge")
 local status = require("@self/status")
 local locale = require("@self/locale")
+local control = require("@self/control")
+local FadeText = require("@self/fade_text")
+local Text = require("@self/text")
 
 local M = {}
 
@@ -268,15 +271,13 @@ local function row_node(r: Row, chip: (() -> { key: string, tone: Badge.Tone }?)
 	local hovered = ui.use_state(false)
 	local items: { Node } = {}
 	if r.title then
-		table.insert(items, ui.text {
+		table.insert(items, FadeText {
 			r.title,
 			literal = true,
 			shrink = 1,
 			min_w = 0,
 			max_w = 200,
-			truncate = true,
-			text_size = "$font.size.sm",
-			weight = "$font.weight.medium",
+			style = "caption_strong",
 			color = "$text.primary",
 		})
 	end
@@ -285,24 +286,23 @@ local function row_node(r: Row, chip: (() -> { key: string, tone: Badge.Tone }?)
 			return r.chip
 		end))
 	end
-	table.insert(items, ui.text {
+	table.insert(items, FadeText {
 		r.text,
 		literal = true,
 		grow = 1,
 		min_w = 0,
-		truncate = true,
-		text_size = "$font.size.sm",
+		style = "caption",
 		color = "$text.secondary",
 	})
 	if r.at then
 		local at = r.at :: number
-		table.insert(items, ui.text {
+		table.insert(items, Text {
 			function(): string
 				return status.ago(status.since(at))
 			end,
 			shrink = 0,
 			tabular = true,
-			text_size = "$font.size.xs",
+			style = "footnote",
 			color = "$text.tertiary",
 		})
 	end
@@ -319,10 +319,11 @@ local function row_node(r: Row, chip: (() -> { key: string, tone: Badge.Tone }?)
 			items = "center",
 			rounded = "$radius.sm",
 			color = "$text.tertiary",
-			bg = "#00000000",
-			hover = { bg = "$hover", color = "$text.secondary" },
+			bg = "transparent",
+			hover = control.wash("$text.secondary"),
+			focus = control.ring,
 			on_click = aside.run,
-			Icon { name = aside.icon, size = 14 },
+			Icon { name = aside.icon, size = "sm" },
 		})
 	end
 	local base: { [any]: any } = {
@@ -342,10 +343,11 @@ local function row_node(r: Row, chip: (() -> { key: string, tone: Badge.Tone }?)
 	end
 	base.label = r.label
 	base.bg = function(): string
-		return if hovered:get() then "$hover" else "#00000000"
+		return if hovered:get() then "$hover" else "transparent"
 	end
 	base.hover = {}
 	base.active = { bg = "$pressed" }
+	base.focus = control.ring
 	base.on_hover = function(inside: boolean)
 		hovered:set(inside)
 	end
@@ -378,26 +380,24 @@ end
 local function head(icon: Icon.Name, words: any, meta: string?, at: number?): Node
 	return ui.row {
 		w_full = true,
-		h = 24,
+		h = control.SCALE.xs,
 		px = "$space.2",
 		gap = "$space.2",
 		items = "center",
 		color = "$text.tertiary",
-		Icon { name = icon, size = 14 },
-		ui.text {
+		Icon { name = icon, size = "sm" },
+		Text {
 			words,
-			text_size = "$font.size.xs",
-			weight = "$font.weight.medium",
+			style = "label",
 			color = "$text.tertiary",
 		},
 		if meta
-			then ui.text {
+			then FadeText {
 				meta,
 				literal = true,
 				tabular = true,
-				truncate = true,
 				min_w = 0,
-				text_size = "$font.size.xs",
+				style = "footnote",
 				color = "$text.tertiary",
 			}
 			else nil,
@@ -405,13 +405,13 @@ local function head(icon: Icon.Name, words: any, meta: string?, at: number?): No
 			then ui.div { grow = 1 }
 			else nil,
 		if at
-			then ui.text {
+			then Text {
 				function(): string
 					return status.ago(status.since(at :: number))
 				end,
 				shrink = 0,
 				tabular = true,
-				text_size = "$font.size.xs",
+				style = "footnote",
 				color = "$text.tertiary",
 			}
 			else nil,
@@ -579,15 +579,15 @@ local AskCard = ui.component(function(p: { injected: Injected, at: number?, prop
 					gap = "$space.1",
 					items = "start",
 					color = "$text.tertiary",
-					ui.div { pt = ui.raw(2, "the icon on the words' first line"), shrink = 0, Icon { name = "chat-round-line", size = 12 } },
-					ui.text {
+					ui.div { pt = ui.raw(2, "the icon on the words' first line"), shrink = 0, Icon { name = "chat-round-line", size = "xs" } },
+					Text {
 						one_line(words),
 						literal = true,
 						grow = 1,
 						min_w = 0,
 						wrap = true,
 						class = "orch-ask-reply",
-						text_size = "$font.size.sm",
+						style = "caption",
 						color = "$text.secondary",
 					},
 				})
@@ -598,7 +598,7 @@ local AskCard = ui.component(function(p: { injected: Injected, at: number?, prop
 
 	local head_row = ui.row {
 		w_full = true,
-		h = 24,
+		h = control.SCALE.xs,
 		px = "$space.2",
 		gap = "$space.2",
 		items = "center",
@@ -611,22 +611,21 @@ local AskCard = ui.component(function(p: { injected: Injected, at: number?, prop
 				gap = "$space.2",
 				items = "center",
 				shrink = 0,
-				Icon { name = if done then "check-circle" else "status-input", size = 14 },
-				ui.text {
+				Icon { name = if done then "check-circle" else "status-input", size = "sm" },
+				Text {
 					locale.t(if done then "orch.injected.decision" else "orch.injected.needs_you"),
-					text_size = "$font.size.xs",
-					weight = "$font.weight.medium",
+					style = "label",
+					tone = "inherit",
 				},
 			}
 		end, { shrink = 0 }),
-		if named then ui.text { "\u{00B7}", text_size = "$font.size.xs", shrink = 0 } else nil,
-		ui.text {
+		if named then Text { "\u{00B7}", style = "footnote", tone = "inherit", shrink = 0 } else nil,
+		FadeText {
 			if named then thread else "",
 			literal = true,
-			truncate = true,
 			min_w = 0,
 			shrink = 1,
-			text_size = "$font.size.xs",
+			style = "footnote",
 		},
 		ui.div { grow = 1 },
 		ui.presence(function(): string
@@ -636,7 +635,7 @@ local AskCard = ui.component(function(p: { injected: Injected, at: number?, prop
 			local key, args, tone = state_chip(view:peek())
 			return Badge.Badge { locale.t(key, args), tone = tone, size = "sm", class = "orch-ask-state" }
 		end, { shrink = 0 }),
-		ui.text {
+		Text {
 			function(): string
 				local v = view:get()
 				local t = if v.state == "answered" and v.answered then v.answered else p.at
@@ -644,7 +643,8 @@ local AskCard = ui.component(function(p: { injected: Injected, at: number?, prop
 			end,
 			shrink = 0,
 			tabular = true,
-			text_size = "$font.size.xs",
+			style = "footnote",
+			tone = "inherit",
 		},
 		if chat and props.open_chat
 			then ui.button {
@@ -658,13 +658,14 @@ local AskCard = ui.component(function(p: { injected: Injected, at: number?, prop
 				items = "center",
 				rounded = "$radius.sm",
 				color = "$text.tertiary",
-				bg = "#00000000",
-				hover = { bg = "$hover", color = "$text.secondary" },
+				bg = "transparent",
+				hover = control.wash("$text.secondary"),
+				focus = control.ring,
 				on_click = function()
 					local go: any = props.open_chat
 					go(chat, view:peek().turn)
 				end,
-				Icon { name = "arrow-up-right", size = 14 },
+				Icon { name = "arrow-up-right", size = "sm" },
 			}
 			else nil,
 	}
@@ -680,9 +681,10 @@ local AskCard = ui.component(function(p: { injected: Injected, at: number?, prop
 		direction = "column",
 		rounded = ROW_RADIUS,
 		bg = function(): string
-			return if hovered:get() then "$hover" else "#00000000"
+			return if hovered:get() then "$hover" else "transparent"
 		end,
 		hover = {},
+		focus = control.ring,
 		active = { bg = "$pressed" },
 		on_hover = function(inside: boolean)
 			hovered:set(inside)
@@ -695,16 +697,14 @@ local AskCard = ui.component(function(p: { injected: Injected, at: number?, prop
 				props.open_chat(chat, v.turn)
 			end
 		end,
-		ui.text {
+		Text {
 			function(): string
 				return view:get().question
 			end,
 			literal = true,
 			w_full = true,
 			wrap = true,
-			text_size = "$font.size.sm",
-			line_height = "$font.line.sm",
-			weight = "$font.weight.medium",
+			style = "caption_strong",
 			color = "$text.primary",
 		},
 		option_chips(),
@@ -814,37 +814,38 @@ M.Over = ui.component(function(props: { injected: Injected }): Node
 				expanded = function(): boolean
 					return open:get()
 				end,
-				h = 24,
+				h = control.SCALE.xs,
 				px = "$space.2",
 				gap = "$space.1",
 				items = "center",
 				rounded = ROW_RADIUS,
 				color = "$text.tertiary",
-				bg = "#00000000",
-				hover = { bg = "$hover", color = "$text.secondary" },
+				bg = "transparent",
+				hover = control.wash("$text.secondary"),
+				focus = control.ring,
 				on_click = function()
 					open:set(not open:peek())
 				end,
-				Icon { name = "shield-check", size = 14 },
-				ui.text {
+				Icon { name = "shield-check", size = "sm" },
+				Text {
 					locale.t("orch.injected.crew_rules", { name = i.orchestrator or "" }),
-					text_size = "$font.size.xs",
-					weight = "$font.weight.medium",
+					style = "label",
+					tone = "inherit",
 				},
 				ui.div {
 					rotate = ui.spring(open, { from = 0, to = 90, stiffness = 380, damping = 30 }),
-					Icon { name = "alt-arrow-right", size = 12 },
+					Icon { name = "alt-arrow-right", size = "xs" },
 				},
 			},
 			ui.show(function(): boolean
 				return open:get()
-			end, ui.text {
+			end, Text {
 				i.rules or "",
 				literal = true,
 				max_w = "80%",
 				px = "$space.2",
 				pb = "$space.1",
-				text_size = "$font.size.sm",
+				style = "caption",
 				color = "$text.secondary",
 			}),
 		}
@@ -859,13 +860,11 @@ M.Over = ui.component(function(props: { injected: Injected }): Node
 			items = "center",
 			color = "$text.tertiary",
 			selectable = false,
-			Icon { name = "chat-round-line", size = 14 },
-			ui.text {
+			Icon { name = "chat-round-line", size = "sm" },
+			FadeText {
 				locale.t("orch.injected.quoted", { name = i.from or "" }),
-				truncate = true,
 				min_w = 0,
-				text_size = "$font.size.xs",
-				weight = "$font.weight.medium",
+				style = "label",
 			},
 		}
 	end

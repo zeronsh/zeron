@@ -30,6 +30,9 @@ local data = require("@self/orch_data")
 local Fit = require("@self/orch_crew_fit")
 -- (Each thread wears a face of its own in its orchestrator's colour.)
 local orch_hue = require("@self/orch_hue")
+local control = require("@self/control")
+local FadeText = require("@self/fade_text")
+local Text = require("@self/text")
 
 export type Member = { member: { [string]: any }, chat: { [string]: any }? }
 export type Props = {
@@ -184,11 +187,10 @@ local function part(icon: Node, text: () -> string, props: { [string]: any }?): 
 			return text() == ""
 		end,
 		ui.div { color = "$text.tertiary", shrink = 0, icon },
-		ui.text {
+		FadeText {
 			text,
 			min_w = 0,
-			truncate = true,
-			text_size = "$font.size.xs",
+			style = "footnote",
 			color = "$text.secondary",
 		},
 	}
@@ -261,24 +263,23 @@ function M.CrewList(props: Props): Node
 					label = id,
 				},
 			},
-			ui.text {
+			Text {
 				title,
 				class = "orch-crew-row-name",
 				grow = 1,
 				min_w = 0,
 				truncate = true,
-				text_size = "$font.size.sm",
-				weight = "$font.weight.medium",
+				style = "caption_strong",
 				color = "$text.primary",
 			},
-			ui.text {
+			Text {
 				function(): string
 					return status.ago(math.max(0, now_s() - since_of(m(), now_s(), asked:get())))
 				end,
 				class = "orch-crew-row-time",
 				shrink = 0,
 				tabular = true,
-				text_size = "$font.size.xs",
+				style = "footnote",
 				color = "$text.tertiary",
 			},
 		}
@@ -288,7 +289,7 @@ function M.CrewList(props: Props): Node
 			gap = "$space.3",
 			items = "center",
 			class = "orch-crew-row-line",
-			part(Icon { name = "monitor", size = 12 }, function(): string
+			part(Icon { name = "monitor", size = "xs" }, function(): string
 				local dev = chat().device
 				return (dev and props.device_name and props.device_name(dev)) or ""
 			end, { class = "orch-crew-row-machine" }),
@@ -304,15 +305,15 @@ function M.CrewList(props: Props): Node
 					return MARKS[chat().agent or ""] or ""
 				end, function(name: string): Node
 					if name == "" then
-						return ui.div { color = "$text.tertiary", Icon { name = "cpu", size = 12 } }
+						return ui.div { color = "$text.tertiary", Icon { name = "cpu", size = "xs" } }
 					end
 					return Mark { name = name, size = 12, bare = true }
 				end),
-				ui.text {
+				Text {
 					function(): string
 						return M.model_name(chat().model) or ""
 					end,
-					text_size = "$font.size.xs",
+					style = "footnote",
 					color = "$text.secondary",
 				},
 			},
@@ -326,7 +327,7 @@ function M.CrewList(props: Props): Node
 						end
 						return "chat-round-line"
 					end,
-					size = 12,
+					size = "xs",
 				},
 				function(): string
 					return M.doing(m(), asked:get())
@@ -347,8 +348,9 @@ function M.CrewList(props: Props): Node
 			gap = "$space.1",
 			items = "stretch",
 			rounded = "$radius.md",
-			bg = "#00000000",
-			hover = { bg = "$hover" },
+			bg = "transparent",
+			hover = control.wash(),
+			focus = control.ring,
 			active = { bg = "$pressed" },
 			on_resize = if sized
 				then function(size: any, _el: any)
@@ -372,13 +374,14 @@ function M.CrewList(props: Props): Node
 		return ui.button {
 			class = "orch-crew-more",
 			w_full = true,
-			h = 32,
+			h = control.SCALE.md,
 			px = "$space.2",
 			gap = "$space.2",
 			items = "center",
 			rounded = "$radius.md",
-			bg = "#00000000",
-			hover = { bg = "$hover" },
+			bg = "transparent",
+			hover = control.wash(),
+			focus = control.ring,
 			active = { bg = "$pressed" },
 			expanded = function(): boolean
 				return more:get()
@@ -397,15 +400,14 @@ function M.CrewList(props: Props): Node
 					name = function(): Icon.Name
 						return if more:get() then "alt-arrow-up" else "alt-arrow-down"
 					end,
-					size = 14,
+					size = "sm",
 				},
 			},
-			ui.text {
+			FadeText {
 				words,
 				class = "orch-crew-more-words",
 				min_w = 0,
-				truncate = true,
-				text_size = "$font.size.sm",
+				style = "caption",
 				color = "$text.primary",
 			},
 		}
@@ -465,24 +467,23 @@ function M.CrewList(props: Props): Node
 				hidden = function(): boolean
 					return props.open(key) or #all:get() == 0
 				end,
-				ui.text {
+				FadeText {
 					function(): string
 						local top = all:get()[1]
 						return if top then Name.crew(top.chat, Name.fallback(top.member, nil), top.member.chat_id) else ""
 					end,
 					min_w = 0,
-					truncate = true,
-					text_size = "$font.size.xs",
+					style = "footnote",
 					color = "$text.secondary",
 				},
-				ui.text {
+				Text {
 					function(): string
 						local top = all:get()[1]
 						return if top then status.ago(math.max(0, now_s() - since_of(top, now_s(), asked:get()))) else ""
 					end,
 					shrink = 0,
 					tabular = true,
-					text_size = "$font.size.xs",
+					style = "footnote",
 					color = "$text.tertiary",
 				},
 			}
@@ -534,12 +535,12 @@ function M.CrewList(props: Props): Node
 		end, ui.row {
 			class = "orch-crew-empty",
 			w_full = true,
-			h = 28,
+			h = control.SCALE.sm,
 			px = "$space.2",
 			gap = "$space.2",
 			items = "center",
-			ui.div { color = "$text.tertiary", Icon { name = "users-group-rounded", size = 14 } },
-			ui.text { locale.t("ds.orch.crew.empty"), text_size = "$font.size.sm", color = "$text.tertiary" },
+			ui.div { color = "$text.tertiary", Icon { name = "users-group-rounded", size = "sm" } },
+			Text { locale.t("ds.orch.crew.empty"), style = "caption", color = "$text.tertiary" },
 		}),
 		group("working", locale.t("ds.orch.crew_list.working"), nil),
 		group("waiting", locale.t("ds.orch.crew_list.waiting"), nil),

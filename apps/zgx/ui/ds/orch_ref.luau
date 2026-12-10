@@ -15,6 +15,7 @@
 
 local Icon = require("@self/icon")
 local glass = require("@self/glass")
+local FadeText = require("@self/fade_text")
 
 local M = {}
 
@@ -140,7 +141,7 @@ function M.Pill(ref: Ref): Node
 		items = "center",
 		rounded = "$radius.full",
 		ui.div { color = "$text.secondary", shrink = 0, Icon { name = M.ICON[ref.kind] or "tag", size = 13 } },
-		ui.text { M.token(ref), literal = true, max_w = 260, truncate = true, text_size = "$font.size.sm", color = "$text.primary" },
+		FadeText { M.token(ref), literal = true, max_w = 260, style = "caption", color = "$text.primary" },
 	}
 	glass.style(card :: any, "menu")
 	return ui.row(card :: any)

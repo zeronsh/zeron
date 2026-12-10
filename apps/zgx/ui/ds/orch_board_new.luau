@@ -12,6 +12,7 @@ local TextArea = require("@self/text_area")
 local hue = require("@self/orch_hue")
 local locale = require("@self/locale")
 local control = require("@self/control")
+local FadeText = require("@self/fade_text")
 
 local M = {}
 
@@ -59,7 +60,7 @@ M.Dialog = ui.component(function(props: Props): Node
 			bg = function(): string
 				return if on() then "$zeron.secondary.hover" else "$zeron.secondary.bg"
 			end,
-			hover = { bg = "$zeron.secondary.hover" },
+			hover = control.WASH_FILL,
 			active = { bg = "$zeron.secondary.active" },
 			outline = function(): number
 				return if on() then 1 else 0
@@ -71,7 +72,7 @@ M.Dialog = ui.component(function(props: Props): Node
 				whose:set(if on() then nil else o.id)
 			end,
 			hue.Dot { hue = o.hue, size = 7 },
-			ui.text { o.name, max_w = 200, truncate = true, text_size = "$font.size.sm", color = "$text.primary" },
+			FadeText { o.name, max_w = 200, style = "caption", color = "$text.primary" },
 		}
 	end
 	return Dialog.Dialog {

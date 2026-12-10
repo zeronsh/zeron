@@ -43,18 +43,18 @@ local function chip(props: Props, o: Option): Node
 		items = "center",
 		shrink = 0,
 		rounded = "$radius.full",
-		border = 1,
+		border = control.HAIRLINE,
 		border_color = function(): string
 			return if on() then "$zeron.accented.rail" else "$border.subtle"
 		end,
 		bg = function(): string
-			return if on() then "$zeron.selected.flat.bg" else "#00000000"
+			return if on() then "$zeron.selected.flat.bg" else "transparent"
 		end,
 		color = function(): string
 			return if on() then "$text.primary" else "$text.secondary"
 		end,
 		cursor = "pointer",
-		hover = { bg = "$hover" },
+		hover = control.wash(),
 		active = { bg = "$pressed" },
 		focus = control.ring,
 		on_click = function()

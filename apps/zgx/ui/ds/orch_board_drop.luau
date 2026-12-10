@@ -44,6 +44,7 @@ local Icon = require("@self/icon")
 local locale = require("@self/locale")
 local Ref = require("@self/orch_ref")
 local Ctx = require("@self/orch_board_ctx")
+local Text = require("@self/text")
 
 local M = {}
 
@@ -292,7 +293,7 @@ function M.make(ctx: Ctx.Ctx, act: any): Drop
 				end,
 				border_color = "$zeron.drop.ref.edge",
 				bg = function(): string
-					return if under(onto) then "$zeron.drop.ref.wash" else "#00000000"
+					return if under(onto) then "$zeron.drop.ref.wash" else "transparent"
 				end,
 			}
 		end)
@@ -329,14 +330,14 @@ function M.make(ctx: Ctx.Ctx, act: any): Drop
 						local x = v()
 						return if x.ok then x.icon or "check-circle" else "close-circle"
 					end,
-					size = 12,
+					size = "xs",
 				},
-				ui.text {
+				Text {
 					function(): string
 						return locale.s(v().key)
 					end,
-					text_size = "$font.size.xs",
-					weight = "$font.weight.medium",
+					style = "label",
+					tone = "inherit",
 				},
 			}
 		end)

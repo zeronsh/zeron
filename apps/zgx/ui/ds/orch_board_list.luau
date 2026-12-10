@@ -49,6 +49,9 @@ local trace = require("@self/orch_perf_trace")
 local reduce = require("@self/motion")
 local Motion = require("@self/orch_board_motion")
 local Asks = require("@self/orch_asks")
+local control = require("@self/control")
+local FadeText = require("@self/fade_text")
+local Text = require("@self/text")
 
 local M = {}
 
@@ -107,10 +110,10 @@ local function surface(props: any): Node
 		bg = function(): string
 			return if selected ~= nil and selected() then "$hover" else rest()
 		end,
-		hover = { bg = "$hover" },
-		border = 1,
+		hover = control.wash(),
+		border = control.HAIRLINE,
 		border_color = function(): string
-			return if selected ~= nil and selected() then "$focus.ring" else "#00000000"
+			return if selected ~= nil and selected() then "$focus.ring" else "transparent"
 		end,
 	}
 	for k, v in props do
@@ -225,8 +228,9 @@ local Row = ui.component(function(props: RowProps): Node
 		gap = "$space.2",
 		items = "center",
 		rounded = Card.RADIUS,
-		bg = "#00000000",
+		bg = "transparent",
 		hover = {},
+		focus = control.ring,
 		active = { bg = "$pressed" },
 		on_click = function()
 			ctx.open(id)
@@ -256,7 +260,7 @@ local Row = ui.component(function(props: RowProps): Node
 				},
 			}
 			else nil,
-		ui.text {
+		FadeText {
 			function(): string
 				local x = e()
 				return if x then x.item.title or "" else ""
@@ -265,13 +269,12 @@ local Row = ui.component(function(props: RowProps): Node
 			grow = 1,
 			basis = 0,
 			min_w = 64,
-			truncate = true,
-			text_size = "$font.size.sm",
+			style = "caption",
 			color = "$text.primary",
 		},
 		ui.show(function(): boolean
 			return words:get() ~= ""
-		end, ui.text {
+		end, FadeText {
 			function(): string
 				return words:get()
 			end,
@@ -279,22 +282,20 @@ local Row = ui.component(function(props: RowProps): Node
 			shrink = 4,
 			min_w = 0,
 			max_w = 220,
-			truncate = true,
-			text_size = "$font.size.xs",
+			style = "footnote",
 			color = "$text.secondary",
 		}),
 		ui.show(function(): boolean
 			return tail:get() ~= ""
-		end, ui.text {
+		end, FadeText {
 			function(): string
 				return tail:get()
 			end,
 			class = "orch-list-clock",
 			shrink = 0,
 			max_w = 160,
-			truncate = true,
 			tabular = true,
-			text_size = "$font.size.xs",
+			style = "footnote",
 			color = "$text.tertiary",
 		}),
 		Card.Threads {
@@ -335,7 +336,7 @@ local Row = ui.component(function(props: RowProps): Node
 			pr = "$space.2",
 			pb = "$space.2",
 			gap = "$space.1",
-			ui.text {
+			Text {
 				function(): string
 					local a = ask:get()
 					return if a then Card.plain(a.question or "") else ""
@@ -346,8 +347,7 @@ local Row = ui.component(function(props: RowProps): Node
 				wrap = true,
 				lines = 2,
 				truncate = true,
-				text_size = "$font.size.sm",
-				line_height = "$font.line.sm",
+				style = "caption",
 				color = "$text.secondary",
 			},
 			-- (Its expand control is in the head line.)
@@ -385,7 +385,7 @@ local Row = ui.component(function(props: RowProps): Node
 							run(x)
 						end
 					end,
-					Icon { name = "action-play", size = 12 },
+					Icon { name = "action-play", size = "xs" },
 					locale.t(key),
 				},
 			}
@@ -540,8 +540,9 @@ function M.SharedRows(ctx: Ctx.Ctx, act: Actions.Actions): Node
 			gap = "$space.2",
 			items = "center",
 			rounded = Card.RADIUS,
-			bg = "#00000000",
+			bg = "transparent",
 			hover = {},
+			focus = control.ring,
 			active = { bg = "$pressed" },
 			on_click = function()
 				local x = ask:peek()
@@ -571,7 +572,7 @@ function M.SharedRows(ctx: Ctx.Ctx, act: Actions.Actions): Node
 					},
 				}
 				else nil,
-			ui.text {
+			FadeText {
 				function(): string
 					local x = a()
 					return if x then Card.plain(x.question or "") else ""
@@ -580,8 +581,7 @@ function M.SharedRows(ctx: Ctx.Ctx, act: Actions.Actions): Node
 				grow = 1,
 				basis = 0,
 				min_w = 64,
-				truncate = true,
-				text_size = "$font.size.sm",
+				style = "caption",
 				color = "$text.primary",
 			},
 			if can_expand then expand_button(a, act.expand) else nil,
@@ -798,19 +798,20 @@ M.Sections = ui.component(function(props: SectionsProps): Node
 					focus_on_press = false,
 					items = "center",
 					rounded = "$radius.md",
-					bg = "#00000000",
-					hover = { bg = "$hover" },
+					bg = "transparent",
+					hover = control.wash(),
+					focus = control.ring,
 					active = { bg = "$pressed" },
 					color = "$text.tertiary",
 					on_click = function()
 						shown:set_key(place, cap_of(place) + CAP)
 					end,
-					ui.text {
+					Text {
 						function(): string
 							return locale.s("orch.board.show_more", { n = more:get() })
 						end,
-						text_size = "$font.size.xs",
-						weight = "$font.weight.medium",
+						style = "label",
+						tone = "inherit",
 					},
 				}
 			end),
@@ -906,9 +907,9 @@ M.Sections = ui.component(function(props: SectionsProps): Node
 						h = 30,
 						px = "$space.2",
 						items = "center",
-						ui.text {
+						Text {
 							locale.t(`orch.board.none.{place}`),
-							text_size = "$font.size.sm",
+							style = "caption",
 							color = "$text.tertiary",
 						},
 					}),

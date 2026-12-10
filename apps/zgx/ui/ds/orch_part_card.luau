@@ -19,6 +19,9 @@ local data = require("@self/orch_data")
 local HoverCard = require("@self/hover_card")
 local RouteMark = require("@self/orch_route_mark")
 local Markdown = require("@self/markdown")
+local control = require("@self/control")
+local FadeText = require("@self/fade_text")
+local Text = require("@self/text")
 
 export type Props = {
 	route: () -> any,
@@ -83,15 +86,13 @@ return ui.component(function(props: Props): Node
 			hue.Dot { hue = function(): number?
 				return t().hue
 			end, size = 7 },
-			ui.text {
+			FadeText {
 				function(): string
 					return t().label
 				end,
 				grow = 1,
 				min_w = 0,
-				truncate = true,
-				text_size = "$font.size.sm",
-				weight = "$font.weight.medium",
+				style = "caption_strong",
 				color = "$text.primary",
 			},
 			ui.div {
@@ -119,14 +120,14 @@ return ui.component(function(props: Props): Node
 						name = function(): Icon.Name
 							return INTENT_ICON[r().intent or "task"] or "checklist"
 						end,
-						size = 12,
+						size = "xs",
 					},
 				},
-				ui.text {
+				Text {
 					function(): string
 						return locale.s(`ds.orch.intent.{r().intent or "task"}`)
 					end,
-					text_size = "$font.size.xs",
+					style = "footnote",
 					color = "$text.secondary",
 				},
 			},
@@ -134,11 +135,11 @@ return ui.component(function(props: Props): Node
 				gap = "$space.1",
 				items = "center",
 				RouteMark.Mark { state = state, size = 12 },
-				ui.text {
+				Text {
 					function(): string
 						return locale.s(`ds.orch.route_state.{state()}`)
 					end,
-					text_size = "$font.size.xs",
+					style = "footnote",
 					color = "$text.secondary",
 				},
 			},
@@ -146,7 +147,7 @@ return ui.component(function(props: Props): Node
 		ui.show(function(): boolean
 			local m = r().message
 			return type(m) == "string" and m ~= ""
-		end, ui.text {
+		end, Text {
 			function(): string
 				return r().message or ""
 			end,
@@ -157,8 +158,7 @@ return ui.component(function(props: Props): Node
 			lines = 2,
 			truncate = true,
 			w_full = true,
-			text_size = "$font.size.sm",
-			line_height = "$font.line.sm",
+			style = "caption",
 			color = "$text.secondary",
 		}),
 		-- What came of it, in a line (the engine's, kept up as it goes),
@@ -185,7 +185,7 @@ return ui.component(function(props: Props): Node
 		end, ui.column {
 			w_full = true,
 			gap = "$space.2",
-			ui.div { w_full = true, h = 1, bg = "$border.subtle" },
+			ui.div { w_full = true, h = control.HAIRLINE, bg = "$border.subtle" },
 			ui.scroll {
 				class = "orch-part-answer",
 				w_full = true,
@@ -227,8 +227,9 @@ return ui.component(function(props: Props): Node
 				gap = "$zeron.space.hair",
 				items = "center",
 				rounded = "$radius.md",
-				bg = "#00000000",
-				hover = { bg = "$hover" },
+				bg = "transparent",
+				hover = control.wash(),
+				focus = control.ring,
 				on_click = function()
 					local tg = t()
 					if props.on_close then
@@ -236,8 +237,8 @@ return ui.component(function(props: Props): Node
 					end
 					props.on_open({ kind = tg.kind, id = tg.id })
 				end,
-				ui.text { locale.t("ds.orch.receipt.open_short"), text_size = "$font.size.xs", color = "$text.secondary" },
-				ui.div { color = "$text.tertiary", Icon { name = "arrow-up-right", size = 11 } },
+				Text { locale.t("ds.orch.receipt.open_short"), style = "footnote", color = "$text.secondary" },
+				ui.div { color = "$text.tertiary", Icon { name = "arrow-up-right", size = "xxs" } },
 			},
 		}),
 	}

@@ -36,6 +36,8 @@ local Name = require("@ds/orch_name")
 local data = require("@self/orch_data")
 local Cells = require("@self/orch_cells")
 local hold = require("@self/orch_hold")
+local FadeText = require("@self/fade_text")
+local Text = require("@self/text")
 
 export type Member = { member: { [string]: any }, chat: { [string]: any }? }
 export type Props = {
@@ -107,15 +109,14 @@ end
 local function small(text: () -> string, props: { [string]: any }?): Node
 	local p: { [any]: any } = {
 		text,
-		truncate = true,
 		min_w = 0,
-		text_size = "$font.size.xs",
+		style = "footnote",
 		color = "$text.tertiary",
 	}
 	for k, v in props or {} do
 		p[k] = v
 	end
-	return ui.text(p :: any)
+	return FadeText(p :: any)
 end
 
 return ui.component(function(props: Props): Node
@@ -229,7 +230,7 @@ return ui.component(function(props: Props): Node
 					return MARKS[chat().agent or ""] or ""
 				end, function(name: string): Node
 					if name == "" then
-						return Icon { name = "chat-round-line", size = 14 }
+						return Icon { name = "chat-round-line", size = "sm" }
 					end
 					return Mark { name = name, size = 15, bare = true }
 				end),
@@ -242,13 +243,11 @@ return ui.component(function(props: Props): Node
 					w_full = true,
 					gap = "$space.2",
 					items = "center",
-					ui.text {
+					FadeText {
 						title,
 						class = "orch-crew-title",
 						min_w = 0,
-						truncate = true,
-						text_size = "$font.size.sm",
-						weight = "$font.weight.medium",
+						style = "caption_strong",
 						color = "$text.primary",
 					},
 				},
@@ -258,7 +257,7 @@ return ui.component(function(props: Props): Node
 			},
 			ui.show(function(): boolean
 				return todo() ~= nil
-			end, ui.text {
+			end, Text {
 				function(): string
 					local t = todo()
 					return if t then locale.s("ds.orch.crew.todo", { done = t.done or 0, total = t.total or 0 }) else ""
@@ -266,8 +265,7 @@ return ui.component(function(props: Props): Node
 				class = "orch-crew-count",
 				shrink = 0,
 				tabular = true,
-				text_size = "$font.size.sm",
-				weight = "$font.weight.medium",
+				style = "caption_strong",
 				color = "$text.primary",
 			}),
 		}
@@ -287,13 +285,13 @@ return ui.component(function(props: Props): Node
 				gap = "$zeron.space.tight",
 				items = "center",
 				status.StatusIcon { kind = kind :: any, size = 14 },
-				ui.text {
+				Text {
 					function(): string
 						local k = kind()
 						local info = status.KINDS[k :: any]
 						return if info then info.long else ""
 					end,
-					text_size = "$font.size.sm",
+					style = "caption",
 					color = function(): string
 						return `$zeron.status.{kind()}`
 					end,
@@ -318,10 +316,10 @@ return ui.component(function(props: Props): Node
 						local a = activity()
 						return ((a and (data.ACTIVITY :: { [string]: string })[a.kind]) or "terminal") :: any
 					end,
-					size = 12,
+					size = "xs",
 				},
 			},
-			ui.text {
+			Text {
 				function(): string
 					local a = activity()
 					if not a then
@@ -336,8 +334,7 @@ return ui.component(function(props: Props): Node
 				grow = 1,
 				min_w = 0,
 				truncate = true,
-				font = "$font.mono",
-				text_size = "$font.size.xs",
+				style = "mono_small",
 				color = "$text.secondary",
 			},
 		})
@@ -390,15 +387,14 @@ return ui.component(function(props: Props): Node
 					class = "orch-crew-report-state",
 				}
 			end, { shrink = 0 }),
-			ui.text {
+			FadeText {
 				function(): string
 					local r = report()
 					return (r and r.summary) or ""
 				end,
 				grow = 1,
 				min_w = 0,
-				truncate = true,
-				text_size = "$font.size.xs",
+				style = "footnote",
 				color = "$text.secondary",
 			},
 			small(function(): string
@@ -420,8 +416,9 @@ return ui.component(function(props: Props): Node
 			gap = "$space.2",
 			items = "stretch",
 			rounded = "$radius.lg",
-			bg = "#00000000",
-			hover = { bg = "$hover" },
+			bg = "transparent",
+			hover = control.wash(),
+			focus = control.ring,
 			active = { bg = "$pressed" },
 			on_click = function()
 				if props.on_open then
@@ -454,10 +451,10 @@ return ui.component(function(props: Props): Node
 			function(): boolean
 				return #shown:get() == 0
 			end,
-			ui.text {
+			Text {
 				locale.t("ds.orch.crew.empty"),
 				class = "orch-crew-empty",
-				text_size = "$font.size.sm",
+				style = "caption",
 				color = "$text.tertiary",
 			}
 		),
@@ -469,7 +466,7 @@ return ui.component(function(props: Props): Node
 				ui.show(function(): boolean
 					local top = shown:get()[1]
 					return columns() == 1 and top ~= nil and top.member.chat_id ~= row:get().member.chat_id
-				end, ui.div { w_full = true, h = 1, my = "$space.1", bg = "$border.subtle" }),
+				end, ui.div { w_full = true, h = control.HAIRLINE, my = "$space.1", bg = "$border.subtle" }),
 				card(m, i, row),
 			}
 		end, {

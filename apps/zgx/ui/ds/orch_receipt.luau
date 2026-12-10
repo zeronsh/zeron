@@ -36,6 +36,9 @@ local PartCard = require("@self/orch_part_card")
 local IconButton = require("@self/icon_button").IconButton
 local Markdown = require("@self/markdown")
 local HoverCard = require("@self/hover_card")
+local control = require("@self/control")
+local FadeText = require("@self/fade_text")
+local Text = require("@self/text")
 
 export type Props = {
 	dump: () -> any,
@@ -371,7 +374,7 @@ return ui.component(function(props: Props): Node
 				if asked and lit_now >= asked then
 					return hue.canvas(looks[asked].hue, hue.wash_alpha() * 0.75)
 				end
-				return "#00000000"
+				return "transparent"
 			end
 			for k, piece in data.stripes(seg.text, #mine) do
 				local span: any = { piece, literal = true, radius = 3, bg = bg }
@@ -437,7 +440,7 @@ return ui.component(function(props: Props): Node
 				text_size = text_size,
 				line_height = line_height,
 				-- (Laid out, never seen: the paragraph over it draws the words.)
-				color = ui.raw("#00000000", "the hit layer's words, unseen"),
+				color = ui.raw("transparent", "the hit layer's words, unseen"),
 			}
 			if shown == "" then
 				-- (A break alone: no box.)
@@ -700,15 +703,16 @@ return ui.component(function(props: Props): Node
 			label = function(): string
 				return t().label
 			end,
-			h = 24,
+			h = control.SCALE.xs,
 			px = "$zeron.space.snug",
 			gap = "$space.1",
 			items = "center",
 			rounded = "$radius.full",
-			border = 1,
+			border = control.HAIRLINE,
 			border_color = "$border",
-			bg = "#00000000",
-			hover = { bg = "$hover" },
+			bg = "transparent",
+			hover = control.wash(),
+			focus = control.ring,
 			on_click = function()
 				props.on_reroute(dump_id(), row:peek().id, { kind = c.kind, id = c.id })
 			end,
@@ -716,12 +720,12 @@ return ui.component(function(props: Props): Node
 				return t().hue ~= nil
 			end, hue.Dot { hue = function(): number?
 				return t().hue
-			end, size = 7 }, ui.div { color = "$text.secondary", Icon { name = "plus", size = 12 } }),
-			ui.text {
+			end, size = 7 }, ui.div { color = "$text.secondary", Icon { name = "plus", size = "xs" } }),
+			Text {
 				function(): string
 					return t().label
 				end,
-				text_size = "$font.size.sm",
+				style = "caption",
 				color = "$text.primary",
 			},
 		}
@@ -761,7 +765,7 @@ return ui.component(function(props: Props): Node
 			gap = "$zeron.space.tight",
 			items = "center",
 			rounded = "$radius.full",
-			border = 1,
+			border = control.HAIRLINE,
 			border_color = function(): any
 				local lit_up = hot(row:get().id)
 				return if unsure() then (if lit_up then "$border.strong" else "$border") else hue.paint(t().hue, if lit_up then 0.85 else 0.3)
@@ -771,6 +775,7 @@ return ui.component(function(props: Props): Node
 				return if hot(row:get().id) then hue.wash(h) else hue.paint(h, hue.wash_alpha() * 0.35)
 			end,
 			hover = {},
+			focus = control.ring,
 			on_hover = function(inside: boolean)
 				if inside then
 					hover_on({ row:peek().id })
@@ -793,14 +798,12 @@ return ui.component(function(props: Props): Node
 				end, size = 7 },
 				unsure = ui.div { color = "$zeron.status.input", Icon { name = "status-input", size = 13 } },
 			}),
-			ui.text {
+			FadeText {
 				function(): string
 					return t().label
 				end,
-				text_size = "$font.size.sm",
-				weight = "$font.weight.medium",
+				style = "caption_strong",
 				color = "$text.primary",
-				truncate = true,
 				max_w = 200,
 			},
 			ui.div {
@@ -809,10 +812,10 @@ return ui.component(function(props: Props): Node
 					name = function(): Icon.Name
 						return INTENT_ICON[intent()] or "checklist"
 					end,
-					size = 12,
+					size = "xs",
 				},
 			},
-			ui.div { w = 1, h = 12, bg = "$border", shrink = 0 },
+			ui.div { w = control.HAIRLINE, h = 12, bg = "$border", shrink = 0 },
 			state_mark(row),
 		}
 		local function dump_id(): string
@@ -898,7 +901,7 @@ return ui.component(function(props: Props): Node
 		local line = ui.row {
 			class = "orch-answer",
 			w_full = true,
-			h = 24,
+			h = control.SCALE.xs,
 			gap = "$space.2",
 			items = "center",
 			on_hover = function(inside: boolean)
@@ -911,16 +914,14 @@ return ui.component(function(props: Props): Node
 			hue.Dot { hue = function(): number?
 				return t().hue
 			end, size = 6 },
-			ui.text {
+			FadeText {
 				function(): string
 					return t().label
 				end,
-				truncate = true,
 				min_w = 0,
 				max_w = 180,
 				shrink = 0,
-				text_size = "$font.size.sm",
-				weight = "$font.weight.medium",
+				style = "caption_strong",
 				color = "$text.secondary",
 			},
 			-- Into its thread, beside its name.
@@ -1051,7 +1052,7 @@ return ui.component(function(props: Props): Node
 				shrink = 0,
 				rounded = "$radius.md",
 				overflow = "hidden",
-				border = 1,
+				border = control.HAIRLINE,
 				border_color = "$zeron.composer.chip.edge",
 				border_over = true,
 				tooltip = name,
@@ -1060,7 +1061,7 @@ return ui.component(function(props: Props): Node
 					fit = "cover",
 					w_full = true,
 					h_full = true,
-					fallback = ui.div { w_full = true, h_full = true, items = "center", justify = "center", color = "$text.tertiary", Icon { name = "gallery", size = 16 } },
+					fallback = ui.div { w_full = true, h_full = true, items = "center", justify = "center", color = "$text.tertiary", Icon { name = "gallery", size = "md" } },
 				},
 			}
 		end
@@ -1073,8 +1074,8 @@ return ui.component(function(props: Props): Node
 			shrink = 0,
 			rounded = "$radius.md",
 			bg = "$hover",
-			ui.div { color = "$text.tertiary", Icon { name = if picture(name) then "gallery" else "document", size = 12 } },
-			ui.text { name, literal = true, truncate = true, max_w = 200, text_size = "$font.size.xs", color = "$text.secondary" },
+			ui.div { color = "$text.tertiary", Icon { name = if picture(name) then "gallery" else "document", size = "xs" } },
+			FadeText { name, literal = true, max_w = 200, style = "footnote", color = "$text.secondary" },
 		}
 	end
 
@@ -1097,7 +1098,7 @@ return ui.component(function(props: Props): Node
 			gap = "$space.2",
 			items = "center",
 			status.Spinner { size = 12, ink = "$text.tertiary" },
-			ui.text { locale.t("ds.orch.receipt.routing"), text_size = "$font.size.sm", color = "$text.tertiary" },
+			Text { locale.t("ds.orch.receipt.routing"), style = "caption", color = "$text.tertiary" },
 		}),
 		strip(),
 		ui.show(function(): boolean

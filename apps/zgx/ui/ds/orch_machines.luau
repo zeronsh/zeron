@@ -32,6 +32,9 @@ local Spark = require("@self/orch_spark")
 local Cells = require("@self/orch_cells")
 local hold = require("@self/orch_hold")
 local MachineHead = require("@self/orch_machine_head")
+local control = require("@self/control")
+local FadeText = require("@self/fade_text")
+local Text = require("@self/text")
 
 export type Props = {
 	devices: () -> { any },
@@ -132,9 +135,10 @@ local function thread_row(props: Props, _c: any, _j: number, crow: State<any>): 
 		px = "$space.2",
 		py = "$zeron.space.tight",
 		gap = "$zeron.space.hair",
-		bg = "#00000000",
+		bg = "transparent",
 		rounded = "$radius.md",
-		hover = { bg = "$hover" },
+		hover = control.wash(),
+		focus = control.ring,
 		on_click = function()
 			props.on_open_chat(crow:peek().id)
 		end,
@@ -143,12 +147,11 @@ local function thread_row(props: Props, _c: any, _j: number, crow: State<any>): 
 			gap = "$space.2",
 			items = "center",
 			status.StatusIcon { kind = kind, size = 14 },
-			ui.text {
+			FadeText {
 				title,
 				grow = 1,
 				min_w = 0,
-				truncate = true,
-				text_size = "$font.size.sm",
+				style = "caption",
 				color = "$text.primary",
 			},
 			hue.Dot { hue = function(): number?
@@ -187,10 +190,10 @@ local function thread_row(props: Props, _c: any, _j: number, crow: State<any>): 
 						local a = activity()
 						return (a and (data.ACTIVITY :: any)[a.kind]) or "terminal"
 					end,
-					size = 12,
+					size = "xs",
 				},
 			},
-			ui.text {
+			FadeText {
 				function(): string
 					local a = activity()
 					if not a then
@@ -201,19 +204,17 @@ local function thread_row(props: Props, _c: any, _j: number, crow: State<any>): 
 				class = "orch-machine-activity",
 				grow = 1,
 				min_w = 0,
-				truncate = true,
-				font = "$font.mono",
-				text_size = "$font.size.xs",
+				style = "mono_small",
 				color = "$text.secondary",
 			},
-			ui.text {
+			Text {
 				function(): string
 					local a = activity()
 					return if a and a.since then status.elapsed(status.since(a.since)) else ""
 				end,
 				tabular = true,
 				shrink = 0,
-				text_size = "$font.size.xs",
+				style = "footnote",
 				color = "$text.tertiary",
 			},
 		}),
@@ -337,7 +338,7 @@ local function device_row(props: Props, _d: any, _i: number, row: State<any>): N
 		w_full = true,
 		gap = "$space.2",
 		items = "center",
-		ui.text { locale.t("ds.orch.machines.memory_label"), shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary" },
+		Text { locale.t("ds.orch.machines.memory_label"), shrink = 0, style = "footnote", color = "$text.tertiary" },
 		-- (Drawn, not laid out: a new reading repaints it, nothing moves.)
 		ui.canvas {
 			grow = 1,
@@ -351,14 +352,14 @@ local function device_row(props: Props, _d: any, _i: number, row: State<any>): N
 				end
 			end,
 		},
-		ui.text {
+		Text {
 			function(): string
 				local l = load()
 				return if l and l.mem_total then locale.s("ds.orch.machines.memory", { used = gb(l.mem_used), total = gb(l.mem_total) }) else "–"
 			end,
 			tabular = true,
 			shrink = 0,
-			text_size = "$font.size.xs",
+			style = "footnote",
 			color = "$text.tertiary",
 		},
 	}
@@ -393,25 +394,26 @@ local function device_row(props: Props, _d: any, _i: number, row: State<any>): N
 				label = function(): string
 					return locale.s("ds.orch.more", { n = more() })
 				end,
-				h = 28,
+				h = control.SCALE.sm,
 				px = "$space.2",
 				gap = "$space.2",
 				items = "center",
 				self = "start",
 				rounded = "$radius.md",
-				bg = "#00000000",
-				hover = { bg = "$hover" },
+				bg = "transparent",
+				hover = control.wash(),
+				focus = control.ring,
 				on_click = function()
 					if props.on_more then
 						props.on_more(id())
 					end
 				end,
-				ui.div { color = "$text.tertiary", Icon { name = "map-arrow-right", size = 12 } },
-				ui.text {
+				ui.div { color = "$text.tertiary", Icon { name = "map-arrow-right", size = "xs" } },
+				Text {
 					function(): string
 						return locale.s("ds.orch.more", { n = more() })
 					end,
-					text_size = "$font.size.sm",
+					style = "caption",
 					color = "$text.secondary",
 				},
 			}),
@@ -446,7 +448,7 @@ return ui.component(function(props: Props): Node
 				ui.show(function(): boolean
 					local first = devices:get()[1]
 					return first ~= nil and first.id ~= row:get().id
-				end, ui.div { w_full = true, h = 1, my = "$space.4", bg = "$border.subtle" }),
+				end, ui.div { w_full = true, h = control.HAIRLINE, my = "$space.4", bg = "$border.subtle" }),
 				device_row(props, d, i, row),
 			}
 		end, { key = function(d: any): string

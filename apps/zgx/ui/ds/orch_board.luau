@@ -60,6 +60,9 @@ local Drop = require("@self/orch_board_drop")
 local trace = require("@self/orch_perf_trace")
 local reduce = require("@self/motion")
 local Motion = require("@self/orch_board_motion")
+local control = require("@self/control")
+local FadeText = require("@self/fade_text")
+local Text = require("@self/text")
 
 export type Props = Ctx.Props
 
@@ -164,7 +167,7 @@ local OrchBoard = ui.component(function(props: Props): Node
 								act.resume(e)
 							end
 						end,
-						Icon { name = "action-play", size = 12 },
+						Icon { name = "action-play", size = "xs" },
 						locale.t("orch.board.resume"),
 					}
 				end),
@@ -179,7 +182,7 @@ local OrchBoard = ui.component(function(props: Props): Node
 								act.continue_on(e)
 							end
 						end,
-						Icon { name = "action-play", size = 12 },
+						Icon { name = "action-play", size = "xs" },
 						locale.t("orch.board.continue"),
 					}
 				end),
@@ -240,20 +243,21 @@ local OrchBoard = ui.component(function(props: Props): Node
 					-- would be brought clear of the view's foot, nudging the page.)
 					focus_on_press = false,
 					rounded = "$radius.md",
-					bg = "#00000000",
-					hover = { bg = "$hover" },
+					bg = "transparent",
+					hover = control.wash(),
+					focus = control.ring,
 					active = { bg = "$pressed" },
 					color = "$text.tertiary",
 					on_click = function()
 						local step = if drawer then DRAWER_CAP else CAP
 						shown:set_key(place, cap_of(place) + step)
 					end,
-					ui.text {
+					Text {
 						function(): string
 							return locale.s("orch.board.show_more", { n = more:get() })
 						end,
-						text_size = "$font.size.xs",
-						weight = "$font.weight.medium",
+						style = "label",
+						tone = "inherit",
 					},
 				}
 			end),
@@ -326,16 +330,17 @@ local OrchBoard = ui.component(function(props: Props): Node
 					label = locale.t(`orch.board.place.{place}`),
 					expanded = open,
 					w_full = true,
-					h = 32,
+					h = control.SCALE.md,
 					px = "$space.2",
 					gap = "$space.2",
 					items = "center",
 					rounded = "$radius.md",
-					border = 1,
+					border = control.HAIRLINE,
 					border_color = "$border",
 					border_dash = { 3, 3 },
-					bg = "#00000000",
-					hover = { bg = "$hover" },
+					bg = "transparent",
+					hover = control.wash(),
+					focus = control.ring,
 					active = { bg = "$pressed" },
 					on_click = function()
 						drawers:set_key(place, not open())
@@ -350,29 +355,28 @@ local OrchBoard = ui.component(function(props: Props): Node
 							size = 13,
 						},
 					},
-					ui.text {
+					Text {
 						locale.t(`orch.board.place.{place}`),
 						class = "orch-drawer-title",
 						shrink = 0,
-						text_size = "$font.size.sm",
-						weight = "$font.weight.medium",
+						style = "caption_strong",
 						color = "$text.secondary",
 					},
-					ui.text {
+					Text {
 						function(): string
 							return tostring(count())
 						end,
 						class = "orch-drawer-count",
 						shrink = 0,
 						tabular = true,
-						text_size = "$font.size.sm",
+						style = "caption",
 						color = "$text.tertiary",
 					},
 					ui.div { grow = 1, min_w = 0 },
 					if place == "planned" then drop.Badge(place) else nil,
 					ui.show(function(): boolean
 						return not open() and hint:get() ~= "" and drop.over() ~= place
-					end, ui.text {
+					end, Text {
 						function(): string
 							return hint:get()
 						end,
@@ -380,7 +384,7 @@ local OrchBoard = ui.component(function(props: Props): Node
 						shrink = 1,
 						min_w = 0,
 						truncate = true,
-						text_size = "$font.size.xs",
+						style = "footnote",
 						color = "$text.tertiary",
 					}),
 					ui.show(function(): boolean
@@ -391,13 +395,14 @@ local OrchBoard = ui.component(function(props: Props): Node
 						gap = "$zeron.space.tight",
 						items = "center",
 						color = "$text.tertiary",
-						Icon { name = "clock-circle", size = 12 },
-						ui.text {
+						Icon { name = "clock-circle", size = "xs" },
+						Text {
 							function(): string
 								return back:get()
 							end,
 							tabular = true,
-							text_size = "$font.size.xs",
+							style = "footnote",
+							tone = "inherit",
 						},
 					}),
 				},
@@ -573,7 +578,7 @@ local OrchBoard = ui.component(function(props: Props): Node
 				drop.Badge(place),
 				-- (Done's: archive every closed card, Earlier's too.)
 				if place == "done" then Actions.archive_button(act) else nil,
-				ui.text {
+				Text {
 					-- (Needs you's: the one list's count, ds/orch_board_ctx; a
 					-- filter showing part of it says so, "6 of 16". Else its
 					-- shared asks' rows too.)
@@ -592,7 +597,7 @@ local OrchBoard = ui.component(function(props: Props): Node
 					end,
 					class = "orch-column-count",
 					tabular = true,
-					text_size = "$font.size.sm",
+					style = "caption",
 					color = "$text.tertiary",
 				},
 			},
@@ -611,7 +616,7 @@ local OrchBoard = ui.component(function(props: Props): Node
 					h = 44,
 					items = "center",
 					justify = "center",
-					ui.text {
+					Text {
 						locale.t(`orch.board.none.{place}`),
 						class = "orch-column-empty-words",
 						opacity = reduce.tween(
@@ -620,7 +625,7 @@ local OrchBoard = ui.component(function(props: Props): Node
 							end),
 							{ duration = Motion.FADE, ease = "linear" }
 						),
-						text_size = "$font.size.sm",
+						style = "caption",
 						color = "$text.tertiary",
 					},
 				}
@@ -790,13 +795,14 @@ local OrchBoard = ui.component(function(props: Props): Node
 				id = "orch-board-filter",
 				class = "orch-board-filter",
 				label = locale.t("orch.board.filter"),
-				h = 28,
+				h = control.SCALE.sm,
 				px = "$space.2",
 				gap = "$space.2",
 				items = "center",
 				rounded = "$radius.md",
-				bg = "#00000000",
-				hover = { bg = "$hover" },
+				bg = "transparent",
+				hover = control.wash(),
+				focus = control.ring,
 				active = { bg = "$pressed" },
 				color = "$text.secondary",
 				on_click = function()
@@ -804,24 +810,22 @@ local OrchBoard = ui.component(function(props: Props): Node
 				end,
 				ui.show(function(): boolean
 					return chosen() == nil
-				end, Icon { name = "tuning", size = 14 }, hue.Dot {
+				end, Icon { name = "tuning", size = "sm" }, hue.Dot {
 					hue = function(): number?
 						local o = chosen()
 						return o and o.hue
 					end,
 					size = 7,
 				}),
-				ui.text {
+				FadeText {
 					function(): string
 						local o = chosen()
 						return if o then o.name else locale.s("orch.board.filter")
 					end,
 					max_w = 180,
-					truncate = true,
-					text_size = "$font.size.sm",
-					weight = "$font.weight.medium",
+					style = "caption_strong",
 				},
-				ui.div { color = "$text.tertiary", Icon { name = "alt-arrow-down", size = 12 } },
+				ui.div { color = "$text.tertiary", Icon { name = "alt-arrow-down", size = "xs" } },
 			},
 		}) :: Node
 	end
@@ -921,7 +925,7 @@ local OrchBoard = ui.component(function(props: Props): Node
 				on_click = function()
 					new_open:set(true)
 				end,
-				Icon { name = "plus", size = 14 },
+				Icon { name = "plus", size = "sm" },
 				locale.t("orch.board.new_task"),
 			}
 			else nil,

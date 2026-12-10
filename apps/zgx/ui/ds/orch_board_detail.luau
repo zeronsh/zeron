@@ -34,6 +34,9 @@ local Status = require("@self/status")
 local Ctx = require("@self/orch_board_ctx")
 local Actions = require("@self/orch_board_actions")
 local Card = require("@self/orch_board_card")
+local control = require("@self/control")
+local FadeText = require("@self/fade_text")
+local Text = require("@self/text")
 
 local M = {}
 
@@ -68,7 +71,7 @@ local function fact(key: string, shown: (() -> boolean)?, value: Node): Node
 		class = "orch-detail-fact",
 		w_full = true,
 		min_w = 0,
-		min_h = 24,
+		min_h = control.SCALE.xs,
 		gap = "$space.3",
 		items = "start",
 		ui.text {
@@ -90,14 +93,14 @@ local function heading(key: string, count: (() -> number)?): Node
 		w_full = true,
 		gap = "$space.2",
 		items = "center",
-		ui.text { locale.t(key), text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.secondary" },
+		Text { locale.t(key), style = "caption_strong", color = "$text.secondary" },
 		if count
-			then ui.text {
+			then Text {
 				function(): string
 					return tostring(count())
 				end,
 				tabular = true,
-				text_size = "$font.size.sm",
+				style = "caption",
 				color = "$text.tertiary",
 			}
 			else nil,
@@ -152,14 +155,13 @@ M.Detail = ui.component(function(props: Props): Node
 			end,
 			size = 7,
 		},
-		ui.text {
+		FadeText {
 			function(): string
 				local o = owner:get()
 				return if o then o.name or "" else locale.s("orch.board.no_orchestrator")
 			end,
 			min_w = 0,
-			truncate = true,
-			text_size = "$font.size.sm",
+			style = "caption",
 			color = "$text.secondary",
 		},
 	}
@@ -213,7 +215,7 @@ M.Detail = ui.component(function(props: Props): Node
 			else nil,
 	}
 
-	local title = ui.text {
+	local title = Text {
 		function(): string
 			local x = e()
 			return if x then x.item.title or "" else ""
@@ -222,9 +224,7 @@ M.Detail = ui.component(function(props: Props): Node
 		w_full = true,
 		wrap = true,
 		selectable = true,
-		text_size = "$font.size.lg",
-		line_height = "$font.line.lg",
-		weight = "$font.weight.semibold",
+		style = "heading",
 		color = "$text.primary",
 	}
 	-- What it last said (a running one: what it's doing), never the
@@ -265,7 +265,7 @@ M.Detail = ui.component(function(props: Props): Node
 			p = "$space.3",
 			gap = "$space.2",
 			rounded = "$radius.lg",
-			border = 1,
+			border = control.HAIRLINE,
 			border_color = "$zeron.tone.warning.edge",
 			bg = "$zeron.tone.warning.wash",
 		}
@@ -285,7 +285,7 @@ M.Detail = ui.component(function(props: Props): Node
 					act.open_thread(x)
 				end
 			end,
-			Icon { name = "chat-round-line", size = 14 },
+			Icon { name = "chat-round-line", size = "sm" },
 			locale.t("orch.board.open_thread"),
 		}
 	end
@@ -339,7 +339,8 @@ M.Detail = ui.component(function(props: Props): Node
 						shrink = 0,
 						rounded = "$radius.full",
 						bg = "$zeron.secondary.bg",
-						hover = { bg = "$zeron.secondary.hover" },
+						hover = control.WASH_FILL,
+						focus = control.ring,
 						active = { bg = "$zeron.secondary.active" },
 						on_click = function()
 							local open = ctx.props.on_link
@@ -347,8 +348,8 @@ M.Detail = ui.component(function(props: Props): Node
 								open(l)
 							end
 						end,
-						ui.div { shrink = 0, color = "$text.tertiary", Icon { name = "pull-request", size = 12 } },
-						ui.text { l.label, literal = true, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.primary" },
+						ui.div { shrink = 0, color = "$text.tertiary", Icon { name = "pull-request", size = "xs" } },
+						Text { l.label, literal = true, style = "label", color = "$text.primary" },
 					}
 				end, {
 					key = function(l: any): string
@@ -392,7 +393,7 @@ M.Detail = ui.component(function(props: Props): Node
 								on_click = function()
 									snooze_open:set(true)
 								end,
-								Icon { name = "clock-circle", size = 12 },
+								Icon { name = "clock-circle", size = "xs" },
 								locale.t("orch.board.snooze"),
 							},
 						}) :: Node
@@ -408,7 +409,7 @@ M.Detail = ui.component(function(props: Props): Node
 									act.open_thread(x)
 								end
 							end,
-							Icon { name = "chat-round-line", size = 12 },
+							Icon { name = "chat-round-line", size = "xs" },
 							locale.t("orch.board.open_thread"),
 						}
 						else nil,
@@ -437,14 +438,14 @@ M.Detail = ui.component(function(props: Props): Node
 		snoozed = function(): Node
 			return box {
 				border_color = "$border.subtle",
-				bg = "#00000000",
+				bg = "transparent",
 				ui.row {
 					w_full = true,
 					min_w = 0,
 					gap = "$space.2",
 					items = "center",
-					ui.div { shrink = 0, color = "$text.tertiary", Icon { name = "clock-circle", size = 14 } },
-					ui.text {
+					ui.div { shrink = 0, color = "$text.tertiary", Icon { name = "clock-circle", size = "sm" } },
+					FadeText {
 						function(): string
 							local x = e()
 							if x and x.until_at then
@@ -454,8 +455,7 @@ M.Detail = ui.component(function(props: Props): Node
 						end,
 						grow = 1,
 						min_w = 0,
-						truncate = true,
-						text_size = "$font.size.sm",
+						style = "caption",
 						color = "$text.secondary",
 					},
 					if act.can("snooze")
@@ -505,7 +505,7 @@ M.Detail = ui.component(function(props: Props): Node
 								act.resume(x)
 							end
 						end,
-						Icon { name = "action-play", size = 14 },
+						Icon { name = "action-play", size = "sm" },
 						locale.t("orch.board.resume"),
 					}
 				end),
@@ -523,7 +523,7 @@ M.Detail = ui.component(function(props: Props): Node
 								act.continue_on(x)
 							end
 						end,
-						Icon { name = "action-play", size = 14 },
+						Icon { name = "action-play", size = "sm" },
 						locale.t("orch.board.continue"),
 					}
 				end),
@@ -541,7 +541,7 @@ M.Detail = ui.component(function(props: Props): Node
 								act.start(x)
 							end
 						end,
-						Icon { name = "action-play", size = 14 },
+						Icon { name = "action-play", size = "sm" },
 						locale.t("orch.board.start_now"),
 					}
 				end),
@@ -559,7 +559,7 @@ M.Detail = ui.component(function(props: Props): Node
 								act.reopen(x)
 							end
 						end,
-						Icon { name = "restart", size = 14 },
+						Icon { name = "restart", size = "sm" },
 						locale.t("orch.board.reopen"),
 					}
 				end),
@@ -582,27 +582,25 @@ M.Detail = ui.component(function(props: Props): Node
 			end,
 			size = 14,
 		},
-		ui.text {
+		FadeText {
 			function(): string
 				local x = e()
 				return if x then Card.words(x) else ""
 			end,
 			shrink = 1,
 			min_w = 0,
-			truncate = true,
-			text_size = "$font.size.sm",
+			style = "caption",
 			color = "$text.primary",
 		},
-		ui.text {
+		FadeText {
 			function(): string
 				local x = e()
 				return if x then Card.tail(ctx, x) else ""
 			end,
 			shrink = 2,
 			min_w = 0,
-			truncate = true,
 			tabular = true,
-			text_size = "$font.size.sm",
+			style = "caption",
 			color = "$text.tertiary",
 		},
 	}
@@ -621,13 +619,13 @@ M.Detail = ui.component(function(props: Props): Node
 				return locale.s("orch.board.open_thread_named", { title = (t and t.title) or chat })
 			end,
 			w_full = true,
-			min_h = 24,
+			min_h = control.SCALE.xs,
 			px = 0,
 			gap = "$space.2",
 			items = "center",
 			rounded = "$radius.sm",
-			bg = "#00000000",
-			hover = { bg = "$hover" },
+			bg = "transparent",
+			hover = control.wash(),
 			active = { bg = "$pressed" },
 			on_click = function()
 				local x = entry:peek()
@@ -635,18 +633,17 @@ M.Detail = ui.component(function(props: Props): Node
 					act.open_thread(x, chat)
 				end
 			end,
-			ui.text {
+			FadeText {
 				function(): string
 					local t = row()
 					return (t and t.title) or chat
 				end,
 				shrink = 1,
 				min_w = 0,
-				truncate = true,
-				text_size = "$font.size.sm",
+				style = "caption",
 				color = "$text.primary",
 			},
-			ui.text {
+			Text {
 				function(): string
 					-- (Its state's own name: ds/status.)
 					local t = row()
@@ -654,11 +651,11 @@ M.Detail = ui.component(function(props: Props): Node
 					return if k then k.label else ""
 				end,
 				shrink = 0,
-				text_size = "$font.size.sm",
+				style = "caption",
 				color = "$text.tertiary",
 			},
 			ui.div { grow = 1, min_w = 0 },
-			ui.div { shrink = 0, color = "$text.tertiary", Icon { name = "arrow-up-right", size = 12 } },
+			ui.div { shrink = 0, color = "$text.tertiary", Icon { name = "arrow-up-right", size = "xs" } },
 		}
 	end, {
 		key = function(chat: string): string
@@ -689,13 +686,13 @@ M.Detail = ui.component(function(props: Props): Node
 		return ui.button {
 			class = "orch-detail-ref",
 			label = l.label,
-			min_h = 24,
+			min_h = control.SCALE.xs,
 			px = 0,
 			gap = "$space.2",
 			items = "center",
 			rounded = "$radius.sm",
-			bg = "#00000000",
-			hover = { bg = "$hover" },
+			bg = "transparent",
+			hover = control.wash(),
 			active = { bg = "$pressed" },
 			on_click = function()
 				local open = ctx.props.on_link
@@ -704,7 +701,7 @@ M.Detail = ui.component(function(props: Props): Node
 				end
 			end,
 			ui.div { shrink = 0, color = "$text.tertiary", Icon { name = if l.kind == "pr" then "pull-request" else "git-branch", size = 13 } },
-			ui.text { l.label, min_w = 0, truncate = true, text_size = "$font.size.sm", color = "$text.primary" },
+			FadeText { l.label, min_w = 0, style = "caption", color = "$text.primary" },
 		}
 	end, {
 		key = function(l: any): string
@@ -721,14 +718,13 @@ M.Detail = ui.component(function(props: Props): Node
 		fact("orch.board.fact.status", nil, status_fact),
 		fact("orch.board.fact.orchestrator", function(): boolean
 			return owner:get() ~= nil
-		end, ui.row { min_h = 20, items = "center", min_w = 0, ui.text {
+		end, ui.row { min_h = 20, items = "center", min_w = 0, FadeText {
 			function(): string
 				local o = owner:get()
 				return if o then o.name or "" else ""
 			end,
 			min_w = 0,
-			truncate = true,
-			text_size = "$font.size.sm",
+			style = "caption",
 			color = "$text.primary",
 		} }),
 		fact("orch.board.fact.threads", function(): boolean
@@ -736,13 +732,13 @@ M.Detail = ui.component(function(props: Props): Node
 		end, threads_fact),
 		fact("orch.board.fact.done_when", function(): boolean
 			return card() ~= nil
-		end, ui.row { min_h = 20, items = "center", min_w = 0, ui.text {
+		end, ui.row { min_h = 20, items = "center", min_w = 0, Text {
 			function(): string
 				return done_when(card())
 			end,
 			w_full = true,
 			wrap = true,
-			text_size = "$font.size.sm",
+			style = "caption",
 			color = "$text.primary",
 		} }),
 		fact("orch.board.fact.branch", function(): boolean

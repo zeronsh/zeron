@@ -27,6 +27,8 @@
 -- measured off a drawn row (0.38).
 
 local material = require("@self/material")
+local control = require("@self/control")
+local Text = require("@self/text")
 
 local M = {}
 
@@ -62,11 +64,11 @@ function M.baseline(big: string, small: string): () -> number
 end
 
 function M.figure(text: string | () -> string, tone: string?): Node
-	return ui.text {
+	return Text {
 		text,
 		tabular = true,
 		shrink = 0,
-		text_size = "$font.size.xs",
+		style = "footnote",
 		color = if tone then `$zeron.status.{tone}` else "$text.tertiary",
 	}
 end
@@ -75,16 +77,15 @@ function M.Block(props: Props): Node
 	local row = ui.row {
 		class = "orch-block-head",
 		w_full = true,
-		h = 24,
+		h = control.SCALE.xs,
 		gap = "$space.2",
 		items = "center",
 		px = if props.flush then M.INSET else nil,
-		ui.text {
+		Text {
 			props.title,
 			class = "orch-block-title",
 			shrink = 0,
-			text_size = "$font.size.sm",
-			weight = "$font.weight.medium",
+			style = "caption_strong",
 			color = "$text.primary",
 		},
 		-- (Its figures, smaller, on the title's baseline.)
@@ -110,7 +111,7 @@ function M.Block(props: Props): Node
 		w_full = true,
 		rounded = RADIUS,
 		bg = material.pick("$zeron.settings.tint", "$zeron.settings.card"),
-		border = 1,
+		border = control.HAIRLINE,
 		border_color = "$zeron.settings.edge",
 		p = if props.flush then nil else M.INSET,
 		py = if props.flush then "$space.4" else nil,

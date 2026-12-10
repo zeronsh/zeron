@@ -21,6 +21,7 @@ local TextField = require("@self/text_field")
 local locale = require("@self/locale")
 local control = require("@self/control")
 local decide = require("@self/orch_decide")
+local FadeText = require("@self/fade_text")
 
 export type Props = {
 	ask: () -> any,
@@ -50,7 +51,7 @@ local function chip(props: Props, o: decide.Option): Node
 		max_w = 320,
 		rounded = "$radius.full",
 		bg = "$zeron.secondary.bg",
-		hover = { bg = "$zeron.secondary.hover" },
+		hover = control.WASH_FILL,
 		active = { bg = "$zeron.secondary.active" },
 		outline = if o.recommended then 1 else nil,
 		outline_color = if o.recommended then "$accent" else nil,
@@ -63,7 +64,9 @@ local function chip(props: Props, o: decide.Option): Node
 				decide.pick(a, { option = o.index }, props.on_answer)
 			end
 		end,
-		if o.recommended then ui.div { color = "$accent", shrink = 0, Icon { name = "star-bold", size = 10 } } else nil,
+		if o.recommended
+			then ui.div { color = "$accent", shrink = 0, Icon { name = "star-bold", size = "micro" } }
+			else nil,
 		ui.text {
 			o.label,
 			literal = true,
@@ -125,7 +128,7 @@ return ui.component(function(props: Props): Node
 		w_full = true,
 		gap = "$space.2",
 		items = "start",
-		ui.div { color = "$zeron.status.failed", shrink = 0, pt = ui.raw(2, "the icon on the words' first line"), Icon { name = "danger-triangle", size = 12 } },
+		ui.div { color = "$zeron.status.failed", shrink = 0, pt = ui.raw(2, "the icon on the words' first line"), Icon { name = "danger-triangle", size = "xs" } },
 		ui.text {
 			function(): string
 				local f = failed:get()
@@ -152,8 +155,8 @@ return ui.component(function(props: Props): Node
 			my = ui.raw(-4, "its words on the error's first line"),
 			shrink = 0,
 			rounded = "$radius.md",
-			bg = "#00000000",
-			hover = { bg = "$hover" },
+			bg = "transparent",
+			hover = control.wash(),
 			active = { bg = "$pressed" },
 			focus = control.ring,
 			on_click = function()
@@ -182,10 +185,9 @@ return ui.component(function(props: Props): Node
 			gap = "$space.2",
 			items = "center",
 			ui.text { locale.t("ds.orch.decide.sending"), shrink = 0, text_size = TEXT[size], weight = "$font.weight.medium", color = "$text.tertiary" },
-			ui.text {
+			FadeText {
 				label,
 				literal = true,
-				truncate = true,
 				min_w = 0,
 				grow = 1,
 				text_size = TEXT[size],
@@ -200,8 +202,8 @@ return ui.component(function(props: Props): Node
 				px = "$space.2",
 				shrink = 0,
 				rounded = "$radius.md",
-				bg = "#00000000",
-				hover = { bg = "$hover" },
+				bg = "transparent",
+				hover = control.wash(),
 				active = { bg = "$pressed" },
 				focus = control.ring,
 				on_click = function()
@@ -220,12 +222,11 @@ return ui.component(function(props: Props): Node
 			h = H[size],
 			gap = "$space.2",
 			items = "center",
-			ui.div { color = "$zeron.status.done", shrink = 0, Icon { name = "check", size = 12 } },
+			ui.div { color = "$zeron.status.done", shrink = 0, Icon { name = "check", size = "xs" } },
 			ui.text { locale.t("ds.orch.decide.answered"), shrink = 0, text_size = TEXT[size], weight = "$font.weight.medium", color = "$text.secondary" },
-			ui.text {
+			FadeText {
 				label,
 				literal = true,
-				truncate = true,
 				min_w = 0,
 				grow = 1,
 				text_size = TEXT[size],

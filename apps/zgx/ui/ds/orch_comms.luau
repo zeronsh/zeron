@@ -20,6 +20,9 @@ local locale = require("@self/locale")
 local hue = require("@self/orch_hue")
 local Block = require("@self/orch_block")
 local Ref = require("@self/orch_ref")
+local control = require("@self/control")
+local FadeText = require("@self/fade_text")
+local Text = require("@self/text")
 
 export type Props = {
 	comms: () -> { any },
@@ -82,7 +85,7 @@ return ui.component(function(props: Props): Node
 			end, hue.Dot { hue = function(): number?
 				return props.hue_of(id())
 			end, size = 6 }),
-			ui.text {
+			FadeText {
 				function(): string
 					local i = id()
 					if i == "you" then
@@ -95,10 +98,8 @@ return ui.component(function(props: Props): Node
 					local k = kind()
 					return locale.s(if k == "route" or k == "spawn" then "ds.orch.target.new_thread" else "ds.orch.target.chat")
 				end,
-				truncate = true,
 				min_w = 0,
-				text_size = "$font.size.sm",
-				weight = "$font.weight.medium",
+				style = "caption_strong",
 				color = function(): string
 					return if id() == "you" then "$text.secondary" else "$text.primary"
 				end,
@@ -134,7 +135,8 @@ return ui.component(function(props: Props): Node
 			end,
 			gap = "$space.2",
 			items = "stretch",
-			bg = "#00000000",
+			bg = "transparent",
+			focus = control.ring,
 			layout = "position",
 			layout_duration = 220,
 			on_click = function()
@@ -165,10 +167,10 @@ return ui.component(function(props: Props): Node
 				},
 				ui.div {
 					class = "orch-comm-thread",
-					w = 1,
+					w = control.HAIRLINE,
 					grow = 1,
 					bg = function(): string
-						return if item:get().last then "#00000000" else "$border"
+						return if item:get().last then "transparent" else "$border"
 					end,
 				},
 			},
@@ -187,14 +189,14 @@ return ui.component(function(props: Props): Node
 					end, function(): string?
 						return nil
 					end),
-					ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "arrow-right", size = 11 } },
+					ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "arrow-right", size = "xxs" } },
 					party(function(): string
 						return e().to or ""
 					end, function(): string?
 						return e().kind
 					end),
 					ui.div { grow = 1 },
-					ui.text {
+					Text {
 						function(): string
 							return if item:get().first then status.ago(status.since(e().at or 0)) else ""
 						end,
@@ -202,18 +204,17 @@ return ui.component(function(props: Props): Node
 						y = Block.baseline("$font.size.sm", "$font.size.xs"),
 						tabular = true,
 						shrink = 0,
-						text_size = "$font.size.xs",
+						style = "footnote",
 						color = "$text.tertiary",
 					},
 				},
-				ui.text {
+				FadeText {
 					function(): string
 						return e().summary or ""
 					end,
 					literal = true,
 					w_full = true,
-					truncate = true,
-					text_size = "$font.size.sm",
+					style = "caption",
 					color = "$text.secondary",
 				},
 			},
@@ -225,7 +226,7 @@ return ui.component(function(props: Props): Node
 		w_full = true,
 		ui.show(function(): boolean
 			return #rows:get() == 0
-		end, ui.text { locale.t("ds.orch.comms.none"), py = "$space.2", text_size = "$font.size.sm", color = "$text.tertiary" }),
+		end, Text { locale.t("ds.orch.comms.none"), py = "$space.2", style = "caption", color = "$text.tertiary" }),
 		ui.each(rows, row, { key = function(r: Row): string
 			return r.id
 		end, w_full = true }),
