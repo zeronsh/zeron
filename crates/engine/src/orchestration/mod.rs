@@ -64,6 +64,8 @@ pub(crate) async fn on(core: crate::EngineCore) -> crate::EngineCore {
     core
 }
 #[cfg(test)]
+mod bots_tests;
+#[cfg(test)]
 mod flow_tests;
 #[cfg(test)]
 mod switch_tests;

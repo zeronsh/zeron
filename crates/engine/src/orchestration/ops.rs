@@ -14,6 +14,7 @@ use zeron_proto::orchestration::{
     AnswerVia, Ask, AskOrigin, AskState, CheckWhy, Checking, CommKind, CrewChoice, CrewMember, CrewPolicy, Mover, OrchestrateOp,
     Orchestrator, OrchestratorKind, WorkItemPatch, WorkState, seed_hue,
 };
+use zeron_proto::orchestration::flow::RunState;
 use zeron_proto::{ChatConfig, ChildKind, SandboxLevel, SessionStatus, agent_messages};
 use zeron_rpc::{Caller, RpcError};
 
@@ -27,6 +28,13 @@ fn failed(message: impl Into<String>) -> RpcError {
 
 fn engine_failed(error: crate::EngineError) -> RpcError {
     RpcError::Failed(error.to_string())
+}
+
+/// The row of bot `id` (a standard one, not the Brain dump).
+fn standard_bot(doc: &zeron_doc::RegistryDoc, id: &str) -> Result<Orchestrator, RpcError> {
+    doc.orchestrator(id)
+        .filter(|o| o.kind == OrchestratorKind::Standard)
+        .ok_or_else(|| failed(format!("No bot {id}")))
 }
 
 /// An op this engine reads but doesn't do yet.
@@ -147,50 +155,46 @@ impl EngineRpc {
                 Ok(json!({ "id": id }))
             }
             OrchestrateOp::PromoteChat { chat_id, name } => {
-                let chat = self
-                    .workspace_host()
-                    .chat(&chat_id)
-                    .map_err(engine_failed)?
-                    .ok_or_else(|| failed(format!("No chat {chat_id}")))?;
-                if chat.parent_chat_id.is_some() {
-                    return Err(failed("Only a top-level chat becomes an orchestrator"));
-                }
-                if orch.orchestrator(&chat_id).is_some() {
-                    return Err(failed("That chat is already an orchestrator"));
-                }
-                if orch.crew_of(&chat_id).is_some() {
-                    return Err(failed("That chat is in a crew: release it first"));
-                }
-                let name = name.trim();
-                let name = if name.is_empty() {
-                    chat.title.clone().unwrap_or_else(|| "Orchestrator".into())
-                } else {
-                    name.to_owned()
-                };
-                let row = Orchestrator {
-                    id: chat_id.clone(),
-                    kind: OrchestratorKind::Standard,
-                    name,
-                    goal: String::new(),
-                    rules: String::new(),
-                    crew_rules: String::new(),
-                    notes: String::new(),
-                    hue: seed_hue(&chat_id),
-                    face: None,
-                    crew: Some(CrewPolicy::default()),
-                    wake: None,
-                    grants: Default::default(),
-                    limits: Default::default(),
-                    paused: false,
-                    archived: false,
-                    created_at: now,
-                    updated_at: now,
-                    workflow: None,
-                    flow_run: None,
-                };
-                orch.workspace()
-                    .write_orchestration(|doc| doc.upsert_orchestrator(&row));
+                self.make_bot(&chat_id, &name, Some(CrewPolicy::default()))?;
                 Ok(json!({ "id": chat_id }))
+            }
+            OrchestrateOp::MakeBot { chat_id } => {
+                self.make_bot(&chat_id, "", None)?;
+                Ok(json!({ "id": chat_id }))
+            }
+            OrchestrateOp::GiveCrew { orchestrator_id } => {
+                orch.workspace().write_orchestration(|doc| -> Result<(), RpcError> {
+                    let mut row = standard_bot(doc, &orchestrator_id)?;
+                    if row.crew.is_none() {
+                        row.crew = Some(CrewPolicy::default());
+                        row.updated_at = now;
+                        doc.upsert_orchestrator(&row);
+                    }
+                    Ok(())
+                })?;
+                Ok(json!({ "id": orchestrator_id }))
+            }
+            OrchestrateOp::RemoveCrew { orchestrator_id } => {
+                // Its threads released first (kept for history, top-level
+                // chats again), then the crew itself.
+                orch.workspace().write_orchestration(|doc| -> Result<(), RpcError> {
+                    let mut row = standard_bot(doc, &orchestrator_id)?;
+                    if row.flow_run.as_ref().is_some_and(|r| matches!(r.state, RunState::Running | RunState::Blocked)) {
+                        return Err(failed("Its flow is running: stop it first"));
+                    }
+                    for mut member in doc.read_crew().into_iter().filter(|m| m.orchestrator_id == orchestrator_id && !m.released) {
+                        member.released = true;
+                        doc.upsert_crew_member(&member);
+                        doc.set_chat_parent(&member.chat_id, None).map_err(|e| failed(e.to_string()))?;
+                    }
+                    if row.crew.is_some() {
+                        row.crew = None;
+                        row.updated_at = now;
+                        doc.upsert_orchestrator(&row);
+                    }
+                    Ok(())
+                })?;
+                Ok(json!({ "id": orchestrator_id }))
             }
             OrchestrateOp::UpdateOrchestrator {
                 id,
@@ -579,8 +583,6 @@ impl EngineRpc {
             | OrchestrateOp::FireTrigger { .. }
             | OrchestrateOp::TriggerLog { .. } => Err(not_yet("Triggers")),
             OrchestrateOp::PutFlow { .. } | OrchestrateOp::DeleteFlow { .. } => Err(not_yet("Flows of their own")),
-            OrchestrateOp::MakeBot { .. } => Err(not_yet("Making a chat a bot")),
-            OrchestrateOp::GiveCrew { .. } | OrchestrateOp::RemoveCrew { .. } => Err(not_yet("Giving or taking a crew")),
             OrchestrateOp::SetGrants { .. } => Err(not_yet("Grants")),
             OrchestrateOp::ResolveAction { .. } => Err(not_yet("Held actions")),
             OrchestrateOp::Report {
@@ -989,6 +991,9 @@ impl EngineRpc {
             if orchestrator.kind != OrchestratorKind::Standard {
                 return Err(failed("Only a standard orchestrator has a crew"));
             }
+            if !orchestrator.has_crew() {
+                return Err(failed(format!("{} has no crew: give it one first", orchestrator.name)));
+            }
             if doc.orchestrator(chat_id).is_some() {
                 return Err(failed("An orchestrator isn't in a crew"));
             }
@@ -1098,6 +1103,56 @@ impl EngineRpc {
             chat_id,
             title.as_deref().unwrap_or("joined the crew"),
         );
+        Ok(())
+    }
+
+    /// Make an existing top-level chat a bot (`crew`: an orchestrator), named
+    /// `name` (empty: as the chat is).
+    fn make_bot(&self, chat_id: &str, name: &str, crew: Option<CrewPolicy>) -> Result<(), RpcError> {
+        let orch = self.orchestration();
+        let chat = self
+            .workspace_host()
+            .chat(chat_id)
+            .map_err(engine_failed)?
+            .ok_or_else(|| failed(format!("No chat {chat_id}")))?;
+        if chat.parent_chat_id.is_some() {
+            return Err(failed("Only a top-level chat becomes a bot"));
+        }
+        if orch.orchestrator(chat_id).is_some() {
+            return Err(failed("That chat is already a bot"));
+        }
+        if orch.crew_of(chat_id).is_some() {
+            return Err(failed("That chat is in a crew: release it first"));
+        }
+        let name = name.trim();
+        let name = if name.is_empty() {
+            chat.title.clone().unwrap_or_else(|| if crew.is_some() { "Orchestrator" } else { "Bot" }.into())
+        } else {
+            name.to_owned()
+        };
+        let now = Utc::now();
+        let row = Orchestrator {
+            id: chat_id.to_owned(),
+            kind: OrchestratorKind::Standard,
+            name,
+            goal: String::new(),
+            rules: String::new(),
+            crew_rules: String::new(),
+            notes: String::new(),
+            hue: seed_hue(chat_id),
+            face: None,
+            crew,
+            wake: None,
+            grants: Default::default(),
+            limits: Default::default(),
+            paused: false,
+            archived: false,
+            created_at: now,
+            updated_at: now,
+            workflow: None,
+            flow_run: None,
+        };
+        orch.workspace().write_orchestration(|doc| doc.upsert_orchestrator(&row));
         Ok(())
     }
 
@@ -1402,6 +1457,9 @@ pub(crate) fn crew_join_permitted(
     };
     if id != orchestrator_id || caller != id {
         return refuse("Only an orchestrator adds threads, to its own crew");
+    }
+    if !rpc.orchestration().orchestrator(id).is_some_and(|o| o.has_crew()) {
+        return refuse("You have no crew: do the work yourself, or ask the person to give you one");
     }
     if zeron_proto::voice::is_orchestrator_chat(chat_id)
         || zeron_proto::orchestration::is_brain_dump_chat(chat_id)

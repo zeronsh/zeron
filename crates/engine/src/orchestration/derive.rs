@@ -132,6 +132,9 @@ pub(crate) struct Owner {
     /// It can be woken for the card: a standard orchestrator, not paused or
     /// archived, its chat there.
     pub wakeable: bool,
+    /// It has a crew. A bot without one works its cards in its own chat:
+    /// one it isn't on waits for its next turn, never stalled.
+    pub crew: bool,
     /// In a turn now.
     pub live: bool,
     /// When its latest turn started, and when its last one ended.
@@ -732,6 +735,13 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
     {
         return checking_d(acts, until);
     }
+    // A bot without a crew: its card waits for its next turn (its own
+    // chat is the card's worker), never nudged about.
+    if f.owner.as_ref().is_some_and(|o| !o.crew) {
+        clear_stall(&mut acts);
+        let note = Some(BOT_WAITING.to_owned());
+        return Derived { note, acts, recheck, ..Derived::at(Place::Planned, CardStatus::Idle, Why::Settling) };
+    }
     if stall.is_none() {
         acts.push(Act::StallBegin);
     }
@@ -781,6 +791,8 @@ pub(crate) const RESUMING_SHORTLY: &str = "Resuming shortly";
 pub(crate) const REPORTED_WAITING: &str = "Reported, waiting on its orchestrator";
 /// An idle card's note: its thread's turn ended without a report.
 pub(crate) const IDLE_WAITING: &str = "Waiting on its orchestrator";
+/// What a started card of a bot without a crew waits on.
+pub(crate) const BOT_WAITING: &str = "Waiting on its bot's next turn";
 
 /// How a question about a stall asked of the person before stalls became
 /// the orchestrator's alone is closed.

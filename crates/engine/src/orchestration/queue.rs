@@ -236,6 +236,28 @@ impl EngineRpc {
             }
             return Ok(json!({ "id": card.id, "threadId": thread }));
         }
+        // A bot without a crew works its cards itself: the card is sent to
+        // its own chat, which is its worker.
+        if let Some(bot) = owner.as_ref().filter(|o| !o.has_crew()) {
+            let now = Utc::now();
+            let known = self.known_change_requests();
+            orch.workspace().write_orchestration(|doc| -> Result<(), RpcError> {
+                let live_card = doc
+                    .work_item(&card.id)
+                    .filter(|i| !i.removed)
+                    .ok_or_else(|| failed(format!("No board item {}", card.id)))?;
+                Self::authorize_start_in_doc(doc, who, &live_card)?;
+                Self::with_card_in_doc(doc, &known, &card.id, now, |row, item| {
+                    item.waiting = None;
+                    item.state = zeron_proto::orchestration::WorkState::Active;
+                    row.held = false;
+                    row.work_at = Some(now);
+                });
+                Ok(())
+            })?;
+            deliver(self, &bot.id, &first_prompt(&card), None, When::Next, None)?;
+            return Ok(json!({ "id": card.id, "threadId": bot.id }));
+        }
         if let Some(o) = &owner
             && !force
             && let Some(waiting) = self.crew_full(o)

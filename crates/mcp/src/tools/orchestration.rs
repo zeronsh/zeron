@@ -64,6 +64,10 @@ pub enum Role {
     Orchestrator {
         id: String,
     },
+    /// A bot without a crew: an orchestrator's own tools, none for a crew.
+    Bot {
+        id: String,
+    },
     BrainDump {
         id: String,
     },
@@ -79,7 +83,8 @@ impl Role {
         if let Some(o) = state.orchestrators.iter().find(|o| o.id == chat) {
             return match o.kind {
                 OrchestratorKind::BrainDump => Role::BrainDump { id: o.id.clone() },
-                OrchestratorKind::Standard => Role::Orchestrator { id: o.id.clone() },
+                OrchestratorKind::Standard if o.has_crew() => Role::Orchestrator { id: o.id.clone() },
+                OrchestratorKind::Standard => Role::Bot { id: o.id.clone() },
                 OrchestratorKind::Other => Role::Plain,
             };
         }
@@ -96,8 +101,11 @@ impl Role {
         match tool {
             ASK | PROGRESS => true,
             REPORT => matches!(self, Role::Crew { .. }),
-            BOARD | ITEM_UPSERT | ITEM_CLOSE => matches!(self, Role::Orchestrator { .. } | Role::BrainDump { .. }),
-            CREW_ADD | CREW_RELEASE | NOTES_SET | ANSWER_ASK => matches!(self, Role::Orchestrator { .. }),
+            BOARD | ITEM_UPSERT | ITEM_CLOSE => {
+                matches!(self, Role::Orchestrator { .. } | Role::Bot { .. } | Role::BrainDump { .. })
+            }
+            NOTES_SET => matches!(self, Role::Orchestrator { .. } | Role::Bot { .. }),
+            CREW_ADD | CREW_RELEASE | ANSWER_ASK => matches!(self, Role::Orchestrator { .. }),
             WORLD | ROUTE | DUMP_DONE | ORCHESTRATOR_CREATE => matches!(self, Role::BrainDump { .. }),
             // The person's Scratchpad: the Brain dump keeps it, an
             // orchestrator and its crew read it.
@@ -111,6 +119,7 @@ impl Role {
         match self {
             Role::Plain => "plain",
             Role::Orchestrator { .. } => "orchestrator",
+            Role::Bot { .. } => "bot",
             Role::BrainDump { .. } => "brainDump",
             Role::Crew { .. } => "crew",
         }
@@ -643,7 +652,7 @@ fn finish_of(value: Value) -> Result<Finish, String> {
 /// with them. Pure (no lookups), so it's what the tests check.
 pub(super) fn op_for(tool: &str, args: Value, role: &Role) -> Result<Value, String> {
     let own = |role: &Role| match role {
-        Role::Orchestrator { id } | Role::BrainDump { id } => Some(id.clone()),
+        Role::Orchestrator { id } | Role::Bot { id } | Role::BrainDump { id } => Some(id.clone()),
         _ => None,
     };
     match tool {
@@ -748,7 +757,7 @@ pub(super) fn op_for(tool: &str, args: Value, role: &Role) -> Result<Value, Stri
             let orchestrator_id = match (&a.orchestrator, role) {
                 (Some(o), Role::BrainDump { .. }) => Some(Some(o.clone())),
                 (Some(_), _) => return Err("only the Brain dump sets an item's orchestrator".into()),
-                (None, Role::Orchestrator { id: mine }) if id.is_none() => Some(Some(mine.clone())),
+                (None, Role::Orchestrator { id: mine } | Role::Bot { id: mine }) if id.is_none() => Some(Some(mine.clone())),
                 (None, _) => None,
             };
             let item = WorkItemPatch {
@@ -897,6 +906,10 @@ pub fn role_prompt(role: &Role, chat: Option<&str>, state: &OrchestrationState) 
         Role::Orchestrator { id } => {
             let o = state.orchestrators.iter().find(|o| &o.id == id)?;
             Some(role_prompts::orchestrator(&o.name, &o.goal, &o.rules))
+        }
+        Role::Bot { id } => {
+            let o = state.orchestrators.iter().find(|o| &o.id == id)?;
+            Some(role_prompts::bot(&o.name, &o.goal, &o.rules))
         }
         Role::BrainDump { .. } => Some(role_prompts::BRAIN_DUMP.to_owned()),
         Role::Crew { orchestrator_id } => {
@@ -1210,7 +1223,7 @@ impl Tools {
         let state = self.orchestration_state().await?;
         let (chats, sessions) = tokio::try_join!(self.zeron.chats(), self.zeron.sessions())?;
         let mine = match role {
-            Role::Orchestrator { id } => Some(id.as_str()),
+            Role::Orchestrator { id } | Role::Bot { id } => Some(id.as_str()),
             _ => None,
         };
         let items = board_items(&state, mine, filter).map_err(anyhow::Error::msg)?;
@@ -1695,6 +1708,13 @@ mod tests {
         // A chat whose id looks like a Brain dump's is plain without a row.
         assert_eq!(Role::of(Some("brain-dump-abc"), &state), Role::Plain);
         assert_eq!(Role::of(None, &state), Role::Plain);
+        // A bot without a crew.
+        let mut bot = orchestrator("bot", OrchestratorKind::Standard);
+        bot.crew = None;
+        let state = OrchestrationState { orchestrators: vec![bot], ..Default::default() };
+        assert_eq!(Role::of(Some("bot"), &state), Role::Bot { id: "bot".into() });
+        let prompt = role_prompt(&Role::Bot { id: "bot".into() }, Some("bot"), &state).unwrap();
+        assert!(prompt.starts_with("You are a bot in Zeron: bot."), "{prompt}");
     }
 
     #[test]
@@ -1705,6 +1725,10 @@ mod tests {
         assert_eq!(
             offered(&Role::Orchestrator { id: "o".into() }),
             vec![ASK, BOARD, ITEM_UPSERT, ITEM_CLOSE, CREW_ADD, CREW_RELEASE, NOTES_SET, PROGRESS, ANSWER_ASK, SCRATCHPAD_READ]
+        );
+        assert_eq!(
+            offered(&Role::Bot { id: "o".into() }),
+            vec![ASK, BOARD, ITEM_UPSERT, ITEM_CLOSE, NOTES_SET, PROGRESS, SCRATCHPAD_READ]
         );
         assert_eq!(
             offered(&Role::BrainDump { id: "b".into() }),

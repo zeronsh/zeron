@@ -185,6 +185,7 @@ impl EngineRpc {
                                 self.orchestration().role_of(&calling.id),
                                 crate::orchestration::ChatRole::Orchestrator { .. }
                             )
+                            && self.orchestration().orchestrator(&calling.id).is_some_and(|o| o.has_crew())
                         {
                             params["childKind"] = json!(zeron_proto::ChildKind::Crew.as_str());
                         }

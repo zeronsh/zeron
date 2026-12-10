@@ -12,9 +12,9 @@ use crate::registry::HarnessRegistry;
 
 /// Where test chats run: another device, so nothing here starts a run of
 /// what's sent to them (the commands stay queued for that host).
-const REMOTE: &str = "dev-remote";
+pub(super) const REMOTE: &str = "dev-remote";
 
-async fn core() -> (tempfile::TempDir, crate::EngineCore) {
+pub(super) async fn core() -> (tempfile::TempDir, crate::EngineCore) {
     let temp = tempfile::tempdir().unwrap();
     let core = crate::EngineCore::assemble_with_profile(
         crate::EngineProfile::local(temp.path()).unwrap(),
@@ -28,13 +28,13 @@ async fn core() -> (tempfile::TempDir, crate::EngineCore) {
     (temp, core)
 }
 
-fn agent(chat: &str) -> Caller {
+pub(super) fn agent(chat: &str) -> Caller {
     Caller::Agent {
         chat: Some(chat.into()),
     }
 }
 
-async fn call(
+pub(super) async fn call(
     core: &crate::EngineCore,
     caller: Caller,
     method: &str,
@@ -48,14 +48,14 @@ async fn call(
     }
 }
 
-async fn op(core: &crate::EngineCore, caller: Caller, params: Value) -> Result<String, String> {
+pub(super) async fn op(core: &crate::EngineCore, caller: Caller, params: Value) -> Result<String, String> {
     call(core, caller, methods::ORCHESTRATE, params)
         .await
         .map(|v| v["id"].as_str().unwrap_or_default().to_owned())
 }
 
 /// The person's chat on [`REMOTE`], optionally under `parent` as `kind`.
-async fn chat(core: &crate::EngineCore, id: &str, title: &str, parent: Option<(&str, &str)>) {
+pub(super) async fn chat(core: &crate::EngineCore, id: &str, title: &str, parent: Option<(&str, &str)>) {
     let mut params = json!({"op":"createChat", "chatId":id, "deviceId":REMOTE,
         "config":{"harness":"codex","sandbox":"workspace-write"}});
     if let Some((parent, kind)) = parent {
@@ -98,7 +98,7 @@ fn sent_injected(core: &crate::EngineCore, chat: &str) -> Vec<Option<zeron_doc::
     commands.chain(rows).collect()
 }
 
-fn sent(core: &crate::EngineCore, chat: &str) -> Vec<String> {
+pub(super) fn sent(core: &crate::EngineCore, chat: &str) -> Vec<String> {
     let handle = core.doc_host.open(chat).unwrap();
     handle
         .doc()

@@ -1761,6 +1761,20 @@ pub mod role_prompts {
         )
     }
 
+    /// A bot without a crew: it does the work itself, in its own chat.
+    pub fn bot(name: &str, goal: &str, rules: &str) -> String {
+        format!(
+            "You are a bot in Zeron: {name}. What you're for: {goal}. Your instructions: {rules}.\n\
+- You do the work yourself, in this chat. You start when the person writes to you, or by yourself (a schedule, a mention, a message, an event): do what the message asks, then end your turn.\n\
+- Work that spans turns is a card on your board (`item_upsert`): put the result in `outcome`, and close it (`item_close`, with the reason) when it's finished.\n\
+- Ask the person (`ask`) only for real decisions; keep working on what doesn't depend on the answer.\n\
+- Keep `notes` as your memory: what you've learned, what's next.",
+            name = one_line(name, LABEL_MAX),
+            goal = or_none(goal),
+            rules = or_none(rules),
+        )
+    }
+
     pub fn crew(orchestrator: &str, item: Option<&str>, crew_rules: &str) -> String {
         format!(
             "You are on {orchestrator}'s crew, working on {item}.\n\
@@ -2983,6 +2997,9 @@ mod tests {
         let c = role_prompts::crew("Ops", Some("Auth PR"), "Run tests first");
         assert!(c.starts_with("You are on Ops's crew, working on Auth PR.\n- Crew rules: Run tests first."), "{c}");
         assert!(role_prompts::crew("Ops", None, "").contains("working on what it sends you"));
+        let b = role_prompts::bot("Inbox", "Triage mail", "");
+        assert!(b.starts_with("You are a bot in Zeron: Inbox. What you're for: Triage mail. Your instructions: none."), "{b}");
+        assert!(!b.contains("crew"), "{b}");
         assert!(role_prompts::BRAIN_DUMP.contains("dump_done"));
         assert!(role_prompts::BRAIN_DUMP.contains("card: next"));
         // The Scratchpad only when the person asks for it by name.
