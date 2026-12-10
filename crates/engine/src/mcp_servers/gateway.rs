@@ -136,7 +136,6 @@ impl ExternalMcpProxy for McpGateway {
             })?;
             let initial_binding = (
                 upstream.config_revision,
-                upstream.vault_config_revision,
                 upstream.url.clone(),
                 initial_origin,
                 upstream.transport,
@@ -160,10 +159,9 @@ impl ExternalMcpProxy for McpGateway {
                     Ok(refreshed) => {
                         let refreshed_origin = url_origin(&refreshed.url);
                         let same_target = refreshed.config_revision == initial_binding.0
-                            && refreshed.vault_config_revision == initial_binding.1
-                            && refreshed.url == initial_binding.2
-                            && refreshed_origin.as_deref() == Some(initial_binding.3.as_str())
-                            && refreshed.transport == initial_binding.4;
+                            && refreshed.url == initial_binding.1
+                            && refreshed_origin.as_deref() == Some(initial_binding.2.as_str())
+                            && refreshed.transport == initial_binding.3;
                         if !same_target {
                             return Err(format!(
                                 "MCP server '{}' target or configuration changed during OAuth refresh; retry request",

@@ -413,23 +413,43 @@ fn validate_release_override(value: &str) -> anyhow::Result<String> {
             && url.fragment().is_none(),
         "update feed must be a base URL without credentials, query, or fragment"
     );
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    let upstream_github = host == "github.com"
+        && url.path_segments().is_some_and(|mut parts| {
+            parts.next().is_some_and(|owner| owner.eq_ignore_ascii_case("zeronsh"))
+                && parts.next().is_some_and(|repo| {
+                    repo.eq_ignore_ascii_case("zeron") || repo.eq_ignore_ascii_case("comet")
+                })
+        });
+    anyhow::ensure!(
+        host != "zeron.sh" && !host.ends_with(".zeron.sh") && !upstream_github,
+        "configure the Fork's release feed"
+    );
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
-pub const RELEASES_PAGE: &str = "https://github.com/zeronsh/zeron/releases";
+pub const RELEASES_PAGE: &str = "your Zeron Direct release feed (set ZERON_RELEASES_URL)";
 
-pub const LATEST_RELEASE_PAGE: &str = "https://github.com/zeronsh/zeron/releases/latest";
+pub const LATEST_RELEASE_PAGE: &str = "your Zeron Direct release feed (set ZERON_RELEASES_URL)";
 
-fn release_base(edge_url: &str) -> anyhow::Result<String> {
+pub fn configured_release_feed() -> anyhow::Result<Option<String>> {
     if let Ok(url) = std::env::var("ZERON_RELEASES_URL")
         && !url.trim().is_empty()
     {
-        return validate_release_override(&url);
+        return validate_release_override(&url).map(Some);
     }
     #[cfg(windows)]
     if let Some(url) = windows::release_url()? {
-        return Ok(url.trim_end_matches('/').to_owned());
+        return validate_release_override(&url).map(Some);
     }
+    Ok(None)
+}
+
+fn release_base(edge_url: &str) -> anyhow::Result<String> {
+    if let Some(url) = configured_release_feed()? {
+        return Ok(url);
+    }
+    anyhow::ensure!(!edge_url.trim().is_empty(), "set ZERON_RELEASES_URL to the release feed URL");
     Ok(format!("{}/releases", edge_url.trim_end_matches('/')))
 }
 
@@ -618,7 +638,7 @@ pub struct UpdateAbility {
     pub manual_command: Option<String>,
 }
 
-const LINUX_INSTALL_COMMAND: &str = "curl -fsSL https://zeron.sh/install.sh | sh";
+const LINUX_INSTALL_COMMAND: &str = "sh scripts/install-linux.sh";
 
 impl UpdateAbility {
     fn refused(
@@ -4304,6 +4324,9 @@ mod tests {
             "https://user:password@example.com",
             "https://example.com?feed=x",
             "https://example.com/#fragment",
+            "https://zeron.sh/releases",
+            "https://edge.zeron.sh/releases",
+            "https://github.com/zeronsh/zeron/releases/latest/download",
         ] {
             assert!(validate_release_override(url).is_err(), "accepted {url}");
         }

@@ -1,135 +1,35 @@
-const QUIESCE_BUSY_EXIT: i32 = 75;
-
-pub async fn quiesce_cli(ipc_port: u16, data_dir: &std::path::Path) -> anyhow::Result<()> {
-    let client = zeron_rpc::connect_ipc(ipc_port, Some(data_dir))
-        .await
-        .map_err(|e| anyhow::anyhow!("no engine listening on 127.0.0.1:{ipc_port} ({e})"))?;
-    let reply = client
-        .call(zeron_rpc::methods::QUIESCE_FOR_SLEEP, serde_json::json!({}))
-        .await
-        .map_err(|e| anyhow::anyhow!("QuiesceForSleep failed: {e}"))?;
-    if reply["quiesced"].as_bool() == Some(true) {
-        println!("quiesced");
-        return Ok(());
+pub async fn direct_token(
+    command: zeron_cli::DirectTokenCommand,
+    port: u16,
+    data_dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    use zeron_cli::DirectTokenCommand::{Issue, Revoke};
+    let method = match command {
+        Issue => zeron_rpc::direct::ISSUE_TOKEN,
+        Revoke => zeron_rpc::direct::REVOKE_TOKEN,
+    };
+    let client = zeron_rpc::connect_ipc(port, Some(data_dir)).await?;
+    let reply = client.call(method, serde_json::json!({})).await?;
+    if matches!(command, Issue) {
+        let token = reply["token"].as_str().ok_or_else(|| anyhow::anyhow!("Engine did not return a direct token"))?;
+        println!("{token}");
     }
-    eprintln!(
-        "busy: {}",
-        reply["busy"].as_str().unwrap_or("the engine is busy")
-    );
-    std::process::exit(QUIESCE_BUSY_EXIT);
+    Ok(())
 }
 
-pub async fn sync_cli(ipc_port: u16, data_dir: &std::path::Path) -> anyhow::Result<()> {
-    let client = zeron_rpc::connect_ipc(ipc_port, Some(data_dir))
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!("no engine listening on 127.0.0.1:{ipc_port} ({e}) — is zeron running?")
-        })?;
-    let status = client
-        .call(zeron_rpc::methods::SYNC_STATUS, serde_json::json!({}))
-        .await
-        .map_err(|e| anyhow::anyhow!("SyncStatus failed: {e}"))?;
-    let now = status.get("nowMs").and_then(|v| v.as_i64()).unwrap_or(0);
-    let age = |ms: i64| -> String {
-        if ms <= 0 {
-            return "never".into();
-        }
-        let s = (now - ms).max(0) / 1000;
-        if s >= 3600 {
-            format!("{}h{}m ago", s / 3600, (s % 3600) / 60)
-        } else if s >= 60 {
-            format!("{}m{}s ago", s / 60, s % 60)
-        } else {
-            format!("{s}s ago")
-        }
+pub async fn status(port: u16, data_dir: &std::path::Path) -> anyhow::Result<()> {
+    println!("Data dir: {}", data_dir.display());
+    println!("Mode:     local only");
+    let Some(pid) = zeron_engine::InstanceLock::holder(data_dir) else {
+        println!("Engine:   not running");
+        return Ok(());
     };
-    let room_line = |room: Option<&serde_json::Value>| -> String {
-        let Some(room) = room else {
-            return "no room (dialing or edge-less)".into();
-        };
-        let get = |k: &str| room.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
-        let rejected = get("rejected");
-        format!(
-            "{} pushed {} · acked {} · rejoins {} probes {} resyncs {} drops {}{}",
-            if room.get("connected").and_then(|v| v.as_bool()) == Some(true) {
-                "connected ·"
-            } else {
-                "DISCONNECTED ·"
-            },
-            age(get("lastPushedMs")),
-            age(get("lastAckMs")),
-            get("rejoins"),
-            get("probes"),
-            get("fullResyncs"),
-            get("disconnects"),
-            if rejected > 0 {
-                format!(" REJECTED {rejected}")
-            } else {
-                String::new()
-            },
-        )
-    };
-    println!(
-        "Device:    {}",
-        status
-            .get("deviceId")
-            .and_then(|v| v.as_str())
-            .unwrap_or("?")
-    );
-    println!(
-        "Workspace: {}",
-        room_line(status.get("workspace").filter(|v| !v.is_null()))
-    );
-    let chats = status
-        .get("chats")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    if chats.is_empty() {
-        println!("Chats:     none open");
-    }
-    let chat_line = |room: Option<&serde_json::Value>| -> String {
-        let Some(room) = room else {
-            return "no room (dialing or edge-less)".into();
-        };
-        let get = |k: &str| room.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
-        let resets = get("serverResets");
-        let rejected = get("rejected");
-        format!(
-            "{} cursor {}/{} · pending {} · rows {} ({}KB) · rejoins {} drops {}{}{}",
-            if room.get("connected").and_then(|v| v.as_bool()) == Some(true) {
-                "connected ·"
-            } else {
-                "DISCONNECTED ·"
-            },
-            get("cursor"),
-            get("headSeq"),
-            get("pendingPushes"),
-            get("rowCount"),
-            get("rowBytes") / 1024,
-            get("rejoins"),
-            get("disconnects"),
-            if resets > 0 {
-                format!(" RESETS {resets}")
-            } else {
-                String::new()
-            },
-            if rejected > 0 {
-                format!(" REJECTED {rejected}")
-            } else {
-                String::new()
-            },
-        )
-    };
-    for chat in &chats {
-        println!(
-            "Chat {}: {}",
-            chat.get("chatId")
-                .and_then(|v| v.as_str())
-                .map(|s| &s[..s.len().min(8)])
-                .unwrap_or("?"),
-            chat_line(chat.get("room").filter(|v| !v.is_null()))
-        );
-    }
+    println!("Engine:   running (pid {pid})");
+    let client = zeron_rpc::connect_ipc(port, Some(data_dir)).await?;
+    let info: zeron_proto::EngineInfo = client
+        .call_as(zeron_rpc::methods::ENGINE_INFO, serde_json::json!({}))
+        .await?;
+    println!("IPC:      connected to 127.0.0.1:{port}");
+    println!("Device:   {}", info.device_id);
     Ok(())
 }

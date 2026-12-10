@@ -9,13 +9,11 @@ const SYSTEMD_UNIT: &str = "zeron.service";
 const CAPTURED_ENV: &[&str] = &[
     "PATH",
     "ZERON_DATA_DIR",
-    "ZERON_EDGE_URL",
-    "ZERON_EDGE_TOKEN",
-    "ZERON_ORG_ID",
-    "ZERON_WORKOS_CLIENT_ID",
-    "ZERON_WORKOS_API_BASE",
     "ZERON_IPC_PORT",
-    "ZERON_CALLBACK_PORT",
+    "ZERON_DIRECT_LISTEN",
+    "ZERON_DIRECT_TLS_CERT",
+    "ZERON_DIRECT_TLS_KEY",
+    "ZERON_RELEASES_URL",
     "ZERON_HARNESS",
     "ZERON_DEVICE_NAME",
     "RUST_LOG",
@@ -346,13 +344,13 @@ mod tests {
             Path::new("/usr/local/bin/zeron"),
             &[
                 ("PATH".into(), "/usr/bin:/bin".into()),
-                ("ZERON_EDGE_URL".into(), "https://edge.example".into()),
+                ("ZERON_DIRECT_LISTEN".into(), "100.64.0.1:27655".into()),
                 ("RUST_LOG".into(), "info,zeron=\"debug\"".into()),
             ],
         );
         assert!(unit.contains("ExecStart=/usr/local/bin/zeron headless\n"));
         assert!(unit.contains("Environment=\"PATH=/usr/bin:/bin\"\n"));
-        assert!(unit.contains("Environment=\"ZERON_EDGE_URL=https://edge.example\"\n"));
+        assert!(unit.contains("Environment=\"ZERON_DIRECT_LISTEN=100.64.0.1:27655\"\n"));
         assert!(unit.contains("Environment=\"RUST_LOG=info,zeron=\\\"debug\\\"\"\n"));
         assert!(unit.contains("StartLimitIntervalSec=60\n"));
         assert!(unit.contains("StartLimitBurst=5\n"));
@@ -365,7 +363,7 @@ mod tests {
 
     #[test]
     fn curl_installer_always_starts_the_local_capable_service() {
-        let installer = include_str!("../../../edge/src/install.sh").replace("\r\n", "\n");
+        let installer = include_str!("../../../scripts/install-linux.sh").replace("\r\n", "\n");
         assert!(!installer.contains("session.json"));
         assert!(installer.contains("StartLimitIntervalSec=60\n"));
         assert!(installer.contains("StartLimitBurst=5\n"));
@@ -395,7 +393,7 @@ mod tests {
     fn launchd_plist_shape() {
         let plist = render_launchd_plist(
             Path::new("/Users/x/zeron & co/zeron"),
-            &[("ZERON_EDGE_URL".into(), "https://e?a=1&b=2".into())],
+            &[("ZERON_RELEASES_URL".into(), "https://e?a=1&b=2".into())],
             Path::new("/Users/x/.zeron/daemon.log"),
         );
         assert!(plist.contains("<key>Label</key><string>sh.zeron.app</string>"));

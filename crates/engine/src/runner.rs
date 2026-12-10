@@ -1068,13 +1068,7 @@ fn store_recovered_at() -> Option<i64> {
     Some(STORE_RECOVERED_AT.load(std::sync::atomic::Ordering::SeqCst)).filter(|at| *at > 0)
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct HeartbeatReply {
-    #[serde(default, rename = "diskCapacityGiB")]
-    disk_capacity_gib: Option<f64>,
-}
 
-pub type DiskReader = Arc<dyn Fn() -> Option<crate::cloud_disk::DiskUsage> + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RunCounts {
@@ -1172,112 +1166,7 @@ pub fn passive(method: &str) -> bool {
         || method == zeron_rpc::methods::SET_VIEWPORT_FOCUS
 }
 
-pub fn spawn_heartbeat(
-    edge_url: &str,
-    tokens: Arc<dyn zeron_rpc::TokenSource>,
-    active_runs: ActiveRuns,
-    disk: DiskReader,
-    activity: RelayActivity,
-    every: Duration,
-    busy_every: Duration,
-) -> tokio::task::JoinHandle<()> {
-    let url = format!("{}/runner/heartbeat", edge_url.trim_end_matches('/'));
-    let look = HEARTBEAT_LOOK.min(busy_every).min(every);
-    tokio::spawn(async move {
-        let http = http_client();
-        let mut last: Option<(tokio::time::Instant, bool)> = None;
-        loop {
-            let runs = active_runs();
-            let working = runs.working();
-            let since = last.map(|(at, was)| (at.elapsed(), was));
-            if !beat_due(since, working, every, busy_every) {
-                tokio::time::sleep(look).await;
-                continue;
-            }
-            last = Some((tokio::time::Instant::now(), working));
-            let token = match tokens.token().await {
-                Ok(token) => token,
-                Err(err) => {
-                    tracing::debug!(error = %err, "runner: heartbeat skipped (no token)");
-                    continue;
-                }
-            };
-            let cadence = if working { busy_every } else { every };
-            let usage = disk();
-            let body = HeartbeatBody {
-                disk_used_bytes: usage.map(|usage| usage.used_bytes),
-                disk_total_bytes: usage.map(|usage| usage.total_bytes),
-                active_runs: runs.active,
-                clients: activity.take(),
-                background_runs: runs.background,
-                waiting_runs: runs.waiting,
-                every_secs: cadence.as_secs().max(1),
-                store_recovered_at: store_recovered_at(),
-            };
-            match http.post(&url).bearer_auth(token).json(&body).send().await {
-                Ok(res) if res.status().is_success() => {
-                    if let Ok(reply) = res.json::<HeartbeatReply>().await
-                        && let Some(capacity) = reply.disk_capacity_gib
-                    {
-                        crate::cloud_disk::set_capacity_gib(capacity);
-                    }
-                    tracing::debug!(
-                        active_runs = body.active_runs,
-                        clients = body.clients,
-                        background_runs = body.background_runs,
-                        waiting_runs = body.waiting_runs,
-                        "runner: heartbeat"
-                    );
-                }
-                Ok(res) => {
-                    activity.restore(body.clients);
-                    let status = res.status().as_u16();
-                    let detail = EdgeErrorBody::read(res).await.describe();
-                    tracing::warn!(status, %detail, "runner: heartbeat rejected");
-                }
-                Err(err) => {
-                    activity.restore(body.clients);
-                    tracing::debug!(error = %describe_http_error(err), "runner: heartbeat failed");
-                }
-            }
-        }
-    })
-}
 
-pub struct CloudRunner {
-    broker: crate::credentials::CredentialBroker,
-    activity: RelayActivity,
-    heartbeat: tokio::task::JoinHandle<()>,
-}
-
-impl CloudRunner {
-    pub fn new(
-        broker: crate::credentials::CredentialBroker,
-        activity: RelayActivity,
-        heartbeat: tokio::task::JoinHandle<()>,
-    ) -> Self {
-        Self {
-            broker,
-            activity,
-            heartbeat,
-        }
-    }
-
-    pub fn broker(&self) -> &crate::credentials::CredentialBroker {
-        &self.broker
-    }
-
-    pub fn activity(&self) -> &RelayActivity {
-        &self.activity
-    }
-}
-
-impl Drop for CloudRunner {
-    fn drop(&mut self) {
-        self.heartbeat.abort();
-        self.broker.shutdown();
-    }
-}
 
 #[cfg(test)]
 mod tests {

@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use zeron_rpc::{RpcError, RpcReply, RpcService, methods};
 
-use crate::{Engine, EngineConfig, InstanceLock, WorkspaceScope, deferred, desktop_notify};
+use crate::{Engine, EngineConfig, InstanceLock, deferred, desktop_notify};
 
 pub use zeron_launch::{
     APP_ENV, ENGINE_EXECUTABLES, ENGINE_SUBCOMMAND, MANAGED_ENV, app_path, engine_command,
@@ -20,10 +20,6 @@ pub fn launch(config: &EngineConfig, app_exe: &Path) -> std::io::Result<Child> {
         &zeron_launch::LaunchConfig {
             data_dir: config.data_dir.clone(),
             ipc_port: config.ipc_port,
-            edge_url: config.edge_url.clone(),
-            workos_client_id: config.workos_client_id.clone(),
-            edge_token: config.edge_token.clone(),
-            org_id: config.org_id.clone(),
         },
         app_exe,
     )
@@ -1289,7 +1285,7 @@ impl Engine {
         desktop_notify::enable();
         crate::sessions::expect_ipc_port(true);
 
-        let mut engine = deferred::DeferredEngine::prepare(&config).await?;
+        let mut engine = deferred::DeferredEngine::prepare(&config)?;
         let (stop_tx, mut stop_rx) = tokio::sync::mpsc::unbounded_channel();
         let quit = crate::keep_running::QuitWhenIdle::default();
         let service: Arc<dyn RpcService> = Arc::new(ManagedRpc {
@@ -1321,9 +1317,6 @@ impl Engine {
             stopped_for_update.clone(),
         ));
         let uninstalled_stop = stop_tx.clone();
-        if !engine.profile_is_resolved {
-            crate::update_trial::commit_without_a_profile(&config);
-        }
         let trial_config = config.clone();
         let boot = engine.spawn_boot(
             config.clone(),
@@ -1338,9 +1331,7 @@ impl Engine {
             },
         );
 
-        let mut auth_state = engine.auth.watch_state();
         let mut assembly = engine.state();
-        let synced = engine.workspace_scope == WorkspaceScope::Synced;
         let mut stop_requested = false;
         let outcome = tokio::select! {
             result = crate::shutdown_signal() => result.map_err(anyhow::Error::from),
@@ -1353,11 +1344,6 @@ impl Engine {
                 tracing::info!("the app quit and nothing is pending: stopping");
                 Ok(())
             }
-            _ = crate::wait_for_signed_out(&mut auth_state), if synced => {
-                tracing::info!("signed out; stopping the synced background engine");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                Ok(())
-            }
             failure = async {
                 match deferred::wait(&mut assembly).await {
                     Ok(()) => std::future::pending().await,
@@ -1368,9 +1354,7 @@ impl Engine {
         tracing::info!("background engine shutting down");
         server.abort();
         boot.abort();
-        engine.refresh_task.abort();
         let _ = tokio::time::timeout(Duration::from_secs(5), boot).await;
-        engine.auth.quiesce_refresh(Duration::from_secs(10)).await;
         let runtime = engine.runtime.lock().await.take();
         if let Some(runtime) = runtime {
             runtime.shutdown().await;

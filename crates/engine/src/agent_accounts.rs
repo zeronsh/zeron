@@ -4866,7 +4866,7 @@ impl AgentAccounts {
     }
 
     async fn claude_key_usage(&self, slot: &Slot) -> Result<UsageSnapshot, ProbeError> {
-        let base = crate::cloud_client::claude_base_url(true, slot.credentials["baseUrl"].as_str())
+        let base = api_keys::claude_base_url(true, slot.credentials["baseUrl"].as_str())
             .map_err(|_| ProbeError::UntrustedEndpoint)?
             .ok_or(ProbeError::NoCredentials { why: NoCredentials::ApiKey })?;
         let key = slot.credentials["key"].as_str()

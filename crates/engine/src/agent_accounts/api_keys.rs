@@ -2,6 +2,34 @@ use zeron_proto::providers::api_key_option;
 
 use super::*;
 
+pub(crate) fn claude_base_url(
+    claude: bool,
+    input: Option<&str>,
+) -> Result<Option<String>, EngineError> {
+    let Some(value) = input.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let invalid = || {
+        EngineError::Other(
+            "Use an HTTPS base URL, or HTTP on localhost, without credentials, a query, or a fragment."
+                .into(),
+        )
+    };
+    let url = reqwest::Url::parse(value).map_err(|_| invalid())?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !claude
+        || !url.has_host()
+        || !(url.scheme() == "https" || (local && url.scheme() == "http"))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(Some(url.as_str().trim_end_matches('/').to_owned()))
+}
+
 struct KeyCheck {
     vendor: &'static str,
     base: &'static str,
@@ -259,7 +287,7 @@ impl AgentAccounts {
         name: Option<&str>,
         base_url: Option<&str>,
     ) -> Result<AgentAccountsSnapshot, EngineError> {
-        let base_url = crate::cloud_client::claude_base_url(harness == HarnessId::ClaudeCode, base_url)?;
+        let base_url = claude_base_url(harness == HarnessId::ClaudeCode, base_url)?;
         let key = key.trim();
         let Some(option) = api_key_option(harness, provider) else {
             return Err(EngineError::Other(format!(

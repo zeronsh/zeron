@@ -38,12 +38,6 @@ fn open_in_app(app: Option<&Path>, target: &str) {
 fn run_engine(config: zeron_engine::EngineConfig) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async {
-        if std::env::var_os(zeron_engine::managed::APP_ENV).is_none() {
-            crate::crash::maybe_spawn_startup_upload(
-                config.data_dir.clone(),
-                config.edge_url.clone(),
-            );
-        }
         zeron_engine::Engine::new(config).run_managed().await
     })
 }
@@ -58,12 +52,6 @@ fn run_engine(config: zeron_engine::EngineConfig) -> anyhow::Result<()> {
                 .map_err(anyhow::Error::from)
                 .and_then(|runtime| {
                     runtime.block_on(async {
-                        if std::env::var_os(zeron_engine::managed::APP_ENV).is_none() {
-                            crate::crash::maybe_spawn_startup_upload(
-                                config.data_dir.clone(),
-                                config.edge_url.clone(),
-                            );
-                        }
                         zeron_engine::Engine::new(config).run_managed().await
                     })
                 });

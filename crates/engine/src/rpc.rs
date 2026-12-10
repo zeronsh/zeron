@@ -22,7 +22,6 @@ use zeron_rpc::{
 };
 
 use crate::agent_accounts::AgentAccounts;
-use crate::auth::Auth;
 use crate::change_requests::CheckoutChangeRequests;
 use crate::diff_sync::CheckoutDiffSync;
 use crate::doc_host::DocHost;
@@ -698,12 +697,6 @@ struct FetchToolBlobParams {
     blob_ref: String,
 }
 
-struct CloudHost {
-    device_id: String,
-    cwd: Option<String>,
-    row_written: bool,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum MutateParams {
@@ -727,6 +720,7 @@ enum MutateParams {
         #[serde(default)]
         cloud: bool,
         #[serde(default)]
+        #[allow(dead_code)]
         cloud_reach: Option<zeron_proto::CloudReach>,
     },
     #[serde(rename_all = "camelCase")]
@@ -818,7 +812,6 @@ pub struct EngineRpc {
     diff_sync: CheckoutDiffSync,
     uploads: Uploads,
     agent_accounts: AgentAccounts,
-    auth: Option<Auth>,
     links: Option<std::sync::Arc<LinkCache>>,
     updater: Option<zeron_update::Updater>,
     harness_updates: Option<crate::harness_updates::HarnessUpdateCoordinator>,
@@ -881,7 +874,6 @@ impl EngineRpc {
             diff_sync,
             uploads,
             agent_accounts,
-            auth: None,
             links: None,
             updater: None,
             harness_updates: None,
@@ -925,11 +917,6 @@ impl EngineRpc {
         self
     }
 
-    pub fn with_auth(mut self, auth: Auth) -> Self {
-        self.auth = Some(auth);
-        self
-    }
-
     pub fn with_links(mut self, links: std::sync::Arc<LinkCache>) -> Self {
         self.links = Some(links);
         self
@@ -969,33 +956,6 @@ impl EngineRpc {
         self
     }
 
-    fn auth(&self) -> Result<&Auth, RpcError> {
-        self.auth
-            .as_ref()
-            .ok_or_else(|| RpcError::Failed("auth unavailable".into()))
-    }
-
-    fn cloud(&self) -> crate::cloud_client::CloudClient {
-        use crate::cloud_client::CloudClient;
-        if self.engine_info.workspace_scope == WorkspaceScope::Local {
-            return CloudClient::unavailable();
-        }
-        let Some(edge) = self.workspace.edge() else {
-            return CloudClient::unavailable();
-        };
-        let org_id = match &self.auth {
-            Some(auth) if auth.workos_enabled() => match auth.state() {
-                crate::auth::AuthState::SignedIn {
-                    org_id: Some(org_id),
-                    ..
-                } => org_id,
-                _ => return CloudClient::unavailable(),
-            },
-            _ => self.workspace.org_id().to_string(),
-        };
-        CloudClient::new(edge.url.clone(), org_id, edge.token.clone())
-    }
-
     fn host_switches_providers(&self, chat_id: &str) -> bool {
         let Some(device_id) = self
             .workspace
@@ -1013,340 +973,6 @@ impl EngineRpc {
                         && device.supports(zeron_proto::capabilities::PROVIDER_SWITCH_V1)
                 })
             })
-    }
-
-    fn delete_cloud_machines(&self, chat_ids: Vec<String>) {
-        if chat_ids.is_empty() {
-            return;
-        }
-        let cloud = self.cloud();
-        tokio::spawn(async move {
-            for chat_id in chat_ids {
-                match cloud.delete_session(&chat_id).await {
-                    Ok(_) => tracing::info!(chat = %chat_id, "deleted chat's Cloud machine"),
-                    Err(err) => {
-                        tracing::warn!(chat = %chat_id, error = %err, "Cloud machine not deleted")
-                    }
-                }
-            }
-        });
-    }
-
-    fn is_cloud_account_device(&self, device_id: &str) -> bool {
-        if crate::cloud_accounts::is_cloud_accounts_target(device_id) {
-            return true;
-        }
-        self.workspace.read_devices().is_ok_and(|devices| {
-            devices.iter().any(|d| {
-                d.id == device_id
-                    && d.capabilities
-                        .iter()
-                        .any(|c| c == zeron_proto::CLOUD_ACCOUNT_CAPABILITY)
-            })
-        })
-    }
-
-    async fn answer_for_cloud(
-        &self,
-        target: &str,
-        method: &str,
-        params: &serde_json::Value,
-    ) -> Option<Result<RpcReply, RpcError>> {
-        let account = self.is_cloud_account_device(target);
-        let local = |drop: &[&str]| {
-            let mut params = params.clone();
-            if let Some(map) = params.as_object_mut() {
-                for key in ["targetDeviceId"].iter().chain(drop) {
-                    map.remove(*key);
-                }
-            }
-            params
-        };
-        match method {
-            methods::LIST_HARNESSES => {
-                let ready = crate::cloud_accounts::ready_harnesses(&self.cloud()).await;
-                let descriptors: Vec<_> = self
-                    .registry
-                    .descriptors()
-                    .into_iter()
-                    .filter(|d| crate::registry::CLOUD_HARNESS_IDS.contains(&d.id))
-                    .map(|mut d| {
-                        d.installed = true;
-                        d.enabled = Some(ready.as_ref().is_none_or(|ready| ready.contains(&d.id)));
-                        d
-                    })
-                    .collect();
-                Some(RpcReply::value(&descriptors))
-            }
-            methods::LIST_MODELS => {
-                let p: ListModelsParams = match parse_params(local(&[])) {
-                    Ok(p) => p,
-                    Err(e) => return Some(Err(e)),
-                };
-                if !crate::registry::CLOUD_HARNESS_IDS.contains(&p.harness) {
-                    return Some(Err(RpcError::Failed(format!(
-                        "{} doesn't run on Cloud",
-                        zeron_proto::providers::provider_name(p.harness)
-                    ))));
-                }
-                if let Some(models) = self.cloud_models(p.harness).await {
-                    return Some(RpcReply::value(&models));
-                }
-                let fallback = self
-                    .registry
-                    .resolve(p.harness)
-                    .map(|harness| harness.fallback_models())
-                    .unwrap_or_default();
-                if !fallback.is_empty() {
-                    tracing::info!(harness = p.harness.as_str(),
-                        "Cloud models: fallback list until Cloud discovers one");
-                    return Some(RpcReply::value(&fallback));
-                }
-                Some(self.handle(method, local(&[])).await)
-            }
-            methods::LIST_SKILLS | methods::LIST_COMMANDS if account => Some(
-                self.handle(method, local(&["chatId", "spaceId", "path"]))
-                    .await,
-            ),
-            methods::GET_NATIVE_SUBAGENTS
-            | methods::SET_NATIVE_SUBAGENTS
-            | methods::GET_CODE_MODE
-            | methods::SET_CODE_MODE
-            | methods::GET_ZERON_MCP_ONLY
-            | methods::SET_ZERON_MCP_ONLY
-                if !crate::runner::is_cloud_platform() =>
-            {
-                Some(self.cloud_agent_settings(method, local(&[])))
-            }
-            _ if account => Some(Err(RpcError::Failed(
-                crate::cloud_client::ACCOUNT_DEVICE_HAS_NO_ENGINE.into(),
-            ))),
-            _ => None,
-        }
-    }
-
-    fn cloud_agent_settings(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
-        use crate::registry::{CLOUD_HARNESS_IDS, CodeModeSettings, NativeSubagentSettings, ZeronMcpOnlySettings};
-        use zeron_doc::CloudAgentChoice;
-        let ws = &self.workspace;
-        let can = |supports: fn(HarnessId) -> bool| -> Vec<HarnessId> {
-            CLOUD_HARNESS_IDS.iter().copied().filter(|id| supports(*id)).collect()
-        };
-        let chosen = |of: &[HarnessId], choice: CloudAgentChoice, on: bool| -> Vec<HarnessId> {
-            of.iter().copied().filter(|id| ws.cloud_agent_choices(*id).get(choice) == Some(on)).collect()
-        };
-        let choice = match method {
-            methods::GET_NATIVE_SUBAGENTS | methods::SET_NATIVE_SUBAGENTS => CloudAgentChoice::NativeSubagents,
-            methods::GET_CODE_MODE | methods::SET_CODE_MODE => CloudAgentChoice::CodeMode,
-            _ => CloudAgentChoice::ZeronMcpOnly,
-        };
-        let supports: fn(HarnessId) -> bool = match choice {
-            CloudAgentChoice::NativeSubagents => zeron_harness::switches_native_subagents,
-            CloudAgentChoice::CodeMode => zeron_harness::supports_code_mode,
-            CloudAgentChoice::ZeronMcpOnly => zeron_harness::supports_zeron_mcp_only,
-        };
-        let agents = can(supports);
-        if matches!(method, methods::SET_NATIVE_SUBAGENTS | methods::SET_CODE_MODE | methods::SET_ZERON_MCP_ONLY) {
-            if !zeron_rpc::caller().is_local() {
-                return Err(RpcError::Failed(format!(
-                    "{method}: how agents run on Cloud is changed in Zeron's own window"
-                )));
-            }
-            let p: SetHarnessEnabledParams = parse_params(params)?;
-            if !agents.contains(&p.harness) {
-                return Err(RpcError::Failed(format!(
-                    "{} can't change that on Cloud",
-                    zeron_proto::providers::provider_name(p.harness)
-                )));
-            }
-            ws.set_cloud_agent_choice(p.harness, choice, p.enabled);
-        }
-        match choice {
-            CloudAgentChoice::NativeSubagents => RpcReply::value(&NativeSubagentSettings {
-                off: chosen(&agents, choice, false),
-                switchable: agents,
-            }),
-            CloudAgentChoice::CodeMode => RpcReply::value(&CodeModeSettings {
-                enabled: chosen(&agents, choice, true),
-                supported: agents,
-            }),
-            CloudAgentChoice::ZeronMcpOnly => RpcReply::value(&ZeronMcpOnlySettings {
-                on: chosen(&agents, choice, true),
-                supported: agents,
-            }),
-        }
-    }
-
-    async fn cloud_models(&self, harness: HarnessId) -> Option<Vec<zeron_proto::Model>> {
-        let key = serde_json::to_value(harness).ok()?.as_str()?.to_owned();
-        let path = self.repos.data_dir().join("cloud-models.json");
-        let cloud = self.cloud();
-        let (listed, accounts) = tokio::join!(
-            cloud.models(),
-            crate::cloud_accounts::active_accounts(&cloud, harness)
-        );
-        let listed = match listed {
-            Ok(listed) => {
-                if let Ok(bytes) = serde_json::to_vec(&listed) {
-                    if let Err(error) = std::fs::write(&path, bytes) {
-                        tracing::warn!(%error, "Could not keep Cloud's models");
-                    }
-                }
-                listed
-            }
-            Err(error) => {
-                tracing::debug!(%error, "Cloud's models: the last list kept");
-                let bytes = std::fs::read(&path).ok()?;
-                serde_json::from_slice::<crate::cloud_client::CloudModelLists>(&bytes).ok()?
-            }
-        };
-        let models = crate::cloud_client::cloud_models(listed.for_harness(&key, accounts.as_deref())?);
-        (!models.is_empty()).then_some(models)
-    }
-
-    async fn cloud_branches(&self, params: serde_json::Value) -> Result<RpcReply, RpcError> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct P {
-            repo: String,
-            #[serde(default)]
-            default_branch: Option<String>,
-        }
-        let p: P = parse_params(params)?;
-        let mut names = self
-            .cloud()
-            .github_branches(&p.repo)
-            .await
-            .map_err(|e| RpcError::Failed(e.to_string()))?;
-        if let Some(default) = &p.default_branch {
-            names.sort_by_key(|name| name != default);
-            if !names.contains(default) {
-                names.insert(0, default.clone());
-            }
-        }
-        let refs: Vec<zeron_proto::RepoRef> = names
-            .into_iter()
-            .map(|name| zeron_proto::RepoRef {
-                current: p.default_branch.as_deref() == Some(name.as_str()),
-                name,
-                worktree_path: None,
-            })
-            .collect();
-        RpcReply::value(&refs)
-    }
-
-    async fn cloud_chat_host(
-        &self,
-        chat_id: &str,
-        space_id: Option<&str>,
-        device_id: Option<&str>,
-        parent_chat_id: Option<&str>,
-        child_kind: Option<zeron_proto::ChildKind>,
-        branch: Option<&str>,
-        cloud: bool,
-        reach: Option<zeron_proto::CloudReach>,
-        config: Option<&ChatConfig>,
-    ) -> Result<Option<CloudHost>, RpcError> {
-        let failed = |e: crate::EngineError| RpcError::Failed(e.to_string());
-        let on_cloud = |device_id: &str| device_id.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX);
-        let elsewhere = |parent: &str| {
-            matches!(zeron_rpc::caller(), zeron_rpc::Caller::Agent { .. })
-                && device_id.is_some_and(|device| !device.is_empty() && device != parent)
-        };
-        if !cloud
-            && let Some(parent) = parent_chat_id
-            && let Some(parent) = self.workspace.chat(parent).map_err(failed)?
-            && on_cloud(&parent.device_id)
-            && !elsewhere(&parent.device_id)
-        {
-            return Ok(Some(CloudHost {
-                device_id: parent.device_id,
-                cwd: parent.cwd,
-                row_written: false,
-            }));
-        }
-        if !cloud {
-            return Ok(None);
-        }
-        if let Some(existing) = self.workspace.chat(chat_id).map_err(failed)?
-            && on_cloud(&existing.device_id)
-        {
-            return Ok(Some(CloudHost {
-                device_id: existing.device_id,
-                cwd: existing.cwd,
-                row_written: crate::runner::session().is_some(),
-            }));
-        }
-        if let Some(session) = crate::runner::session() {
-            let parent = parent_chat_id.ok_or_else(|| {
-                RpcError::Failed(
-                    "A Cloud machine starts Cloud chats only as children of its chat.".into(),
-                )
-            })?;
-            if parent != session.chat_id {
-                return Err(RpcError::Failed(
-                    "A Cloud machine starts Cloud chats only as children of the chat it runs."
-                        .into(),
-                ));
-            }
-            let started = self
-                .cloud()
-                .create_child_session(chat_id, parent, branch, config, child_kind)
-                .await
-                .map_err(|e| RpcError::Failed(format!("Couldn't start a Cloud session: {e}")))?;
-            self.await_chat_row(chat_id).await?;
-            return Ok(Some(CloudHost {
-                device_id: started.device_id,
-                cwd: started.path,
-                row_written: true,
-            }));
-        }
-        let space_id =
-            space_id.ok_or_else(|| RpcError::Failed("Cloud sessions run in a project.".into()))?;
-        let space = self
-            .workspace
-            .space(space_id)
-            .map_err(failed)?
-            .ok_or_else(|| RpcError::Failed("That project no longer exists.".into()))?;
-        let full_name = space.github_repo.ok_or_else(|| {
-            RpcError::Failed("This project has no GitHub repository for Cloud to clone.".into())
-        })?;
-        let cloud_client = self.cloud();
-        let repo = cloud_client
-            .github_repos(Some(&full_name))
-            .await
-            .map_err(failed)?
-            .into_iter()
-            .find(|repo| repo.full_name.eq_ignore_ascii_case(&full_name))
-            .ok_or_else(|| {
-                RpcError::Failed(format!(
-                    "Cloud can't reach {full_name} — install the Zeron GitHub App on it in Settings → Cloud."
-                ))
-            })?;
-        let session = cloud_client
-            .create_session(chat_id, space_id, &repo, branch, reach)
-            .await
-            .map_err(|e| RpcError::Failed(format!("Couldn't start a Cloud session: {e}")))?;
-        Ok(Some(CloudHost {
-            device_id: session.device_id,
-            cwd: session.path,
-            row_written: false,
-        }))
-    }
-
-    async fn await_chat_row(&self, chat_id: &str) -> Result<(), RpcError> {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
-            if self.workspace.chat(chat_id).ok().flatten().is_some() {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(RpcError::Failed(
-                    "The Cloud session started, but its chat hasn't synced here yet; try again shortly.".into(),
-                ));
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
     }
 
     fn updater(&self) -> Result<&zeron_update::Updater, RpcError> {
@@ -1734,7 +1360,7 @@ impl EngineRpc {
             return Err(RpcError::Failed("That looks like a key — give it a name instead.".into()));
         }
         if target.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX)
-            || crate::cloud_accounts::is_cloud_accounts_target(target)
+            || target == zeron_proto::CLOUD_ACCOUNTS_DEVICE
         {
             return Err(RpcError::Failed(CLOUD_KEYS_IN_VAULT.into()));
         }
@@ -2082,7 +1708,7 @@ impl EngineRpc {
             }
             MutateParams::DeleteSpace { space_id } => {
                 let chats = self.workspace.read_chats().unwrap_or_default();
-                let mut cloud_chats: Vec<String> = chats
+                let cloud_chats: Vec<String> = chats
                     .iter()
                     .filter(|chat| {
                         chat.space_id.as_deref() == Some(space_id.as_str())
@@ -2109,8 +1735,7 @@ impl EngineRpc {
                     }
                     self.doc_host.purge_chat(orphan);
                 }
-                cloud_chats.extend(orphans);
-                self.delete_cloud_machines(cloud_chats);
+                let _ = cloud_chats;
                 let sessions = self.sessions.clone();
                 let doc_host = self.doc_host.clone();
                 let chat_ids = deleted.chat_ids;
@@ -2217,9 +1842,7 @@ impl EngineRpc {
                     }
                     self.doc_host.purge_chat(child);
                 }
-                if on_cloud {
-                    self.delete_cloud_machines(std::iter::once(chat_id).chain(cloud_children).collect());
-                }
+                let _ = (on_cloud, cloud_children);
                 Ok(())
             }
             MutateParams::RenameDevice { device_id, name } => self
@@ -2993,147 +2616,6 @@ async fn opening_doc_messages_stream(
         .boxed())
 }
 
-#[derive(Clone)]
-pub struct AuthRpc {
-    auth: Auth,
-}
-
-impl AuthRpc {
-    pub fn new(auth: Auth) -> Self {
-        Self { auth }
-    }
-
-    pub fn handles(method: &str) -> bool {
-        matches!(
-            method,
-            methods::AUTH_STATUS
-                | methods::SIGN_IN
-                | methods::SIGN_IN_HEADLESS
-                | methods::COMPLETE_SIGN_IN
-                | methods::SIGN_OUT
-                | methods::ACCESS_TOKEN
-                | methods::STEP_UP
-                | methods::DELETE_ACCOUNT
-                | methods::LIST_ORGS
-                | methods::CREATE_ORG
-                | methods::SELECT_ORG
-        )
-    }
-}
-
-#[async_trait]
-impl RpcService for AuthRpc {
-    async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
-        match method {
-            methods::AUTH_STATUS => Ok(RpcReply::Stream(watch_stream(self.auth.watch_state()))),
-            methods::SIGN_IN => {
-                let options: crate::auth::SignInOptions = if params.is_null() {
-                    Default::default()
-                } else {
-                    parse_params(params)?
-                };
-                let url = self
-                    .auth
-                    .start_sign_in_with(options)
-                    .await
-                    .map_err(|e| RpcError::Failed(e.to_string()))?;
-                RpcReply::value(&serde_json::json!({ "url": url }))
-            }
-            methods::ACCESS_TOKEN => {
-                let (token, expires_at) = self
-                    .auth
-                    .access_token_with_expiry()
-                    .await
-                    .map_err(|e| RpcError::Failed(e.to_string()))?;
-                RpcReply::value(&serde_json::json!({ "token": token, "expiresAt": expires_at }))
-            }
-            methods::STEP_UP => {
-                let url = self
-                    .auth
-                    .start_step_up()
-                    .await
-                    .map_err(|e| RpcError::Failed(e.to_string()))?;
-                RpcReply::value(&serde_json::json!({ "url": url }))
-            }
-            methods::DELETE_ACCOUNT => {
-                #[derive(Deserialize)]
-                struct P {
-                    confirm: String,
-                }
-                let p: P = parse_params(params)?;
-                match self.auth.delete_account(&p.confirm).await {
-                    Ok(()) => RpcReply::value(&serde_json::json!({ "ok": true })),
-                    Err(error) => {
-                        let mut reply = serde_json::json!({
-                            "ok": false,
-                            "error": error.code(),
-                            "message": error.to_string(),
-                        });
-                        if let crate::auth::DeleteAccountError::Refused { organization: Some(org), .. } = &error {
-                            reply["organization"] = serde_json::json!(org);
-                        }
-                        RpcReply::value(&reply)
-                    }
-                }
-            }
-            methods::SIGN_IN_HEADLESS => {
-                let url = self.auth.start_headless_sign_in();
-                RpcReply::value(&serde_json::json!({ "url": url }))
-            }
-            methods::COMPLETE_SIGN_IN => {
-                #[derive(Deserialize)]
-                struct P {
-                    code: String,
-                }
-                let p: P = parse_params(params)?;
-                self.auth
-                    .complete_sign_in(&p.code)
-                    .await
-                    .map_err(|e| RpcError::Failed(e.to_string()))?;
-                RpcReply::value(&serde_json::json!({ "ok": true }))
-            }
-            methods::SIGN_OUT => {
-                self.auth.sign_out();
-                RpcReply::value(&serde_json::json!({ "ok": true }))
-            }
-            methods::LIST_ORGS => {
-                let orgs = self
-                    .auth
-                    .list_orgs()
-                    .await
-                    .map_err(|e| RpcError::Failed(e.to_string()))?;
-                RpcReply::value(&serde_json::json!({ "orgs": orgs }))
-            }
-            methods::CREATE_ORG => {
-                #[derive(Deserialize)]
-                struct P {
-                    name: String,
-                }
-                let p: P = parse_params(params)?;
-                self.auth
-                    .create_org(&p.name)
-                    .await
-                    .map_err(|e| RpcError::Failed(e.to_string()))?;
-                RpcReply::value(&serde_json::json!({ "ok": true }))
-            }
-            methods::SELECT_ORG => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase")]
-                struct P {
-                    organization_id: String,
-                }
-                let p: P = parse_params(params)?;
-                self.auth
-                    .select_org(&p.organization_id)
-                    .await
-                    .map_err(|e| RpcError::Failed(e.to_string()))?;
-                RpcReply::value(&serde_json::json!({ "ok": true }))
-            }
-            _ => Err(RpcError::UnknownMethod(method.to_string())),
-        }
-    }
-}
-
 #[async_trait]
 impl crate::remote_terminals::Relay for EngineRpc {
     async fn call(
@@ -3303,25 +2785,7 @@ impl RpcService for EngineRpc {
             if method == methods::ADD_AGENT_API_KEY {
                 return self.forward_api_key(&target, params).await;
             }
-            if crate::cloud_accounts::handles(method)
-                && (crate::cloud_accounts::is_cloud_accounts_target(&target)
-                    || (target.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX)
-                        && !crate::runner::is_cloud_platform()))
-            {
-                return Box::pin(crate::cloud_accounts::dispatch(
-                    self.cloud(),
-                    self.agent_accounts.clone(),
-                    method,
-                    params,
-                ))
-                .await;
-            }
-            if (target.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX)
-                || crate::cloud_accounts::is_cloud_accounts_target(&target))
-                && let Some(reply) = self.answer_for_cloud(&target, method, &params).await
-            {
-                return reply;
-            }
+
             if matches!(
                 method,
                 methods::START_AGENT_LOGIN
@@ -3362,9 +2826,7 @@ impl RpcService for EngineRpc {
         }
         if matches!(
             method,
-            methods::SIGN_OUT
-                | methods::SELECT_ORG
-                | methods::COMPLETE_AGENT_LOGIN
+            methods::COMPLETE_AGENT_LOGIN
                 | methods::ACTIVATE_AGENT_ACCOUNT
                 | methods::FORGET_AGENT_ACCOUNT
         ) {
@@ -3372,17 +2834,6 @@ impl RpcService for EngineRpc {
         }
         if voice_remote::handles(method) {
             return self.voice_remote(method, params).await;
-        }
-        if method == methods::SIGN_OUT
-            && self.auth().is_ok_and(|auth| !auth.is_runner())
-            && let Some(plugins) = self.plugins.clone()
-        {
-            Box::pin(plugins.retire_signing_key()).await;
-        }
-        if AuthRpc::handles(method) {
-            return AuthRpc::new(self.auth()?.clone())
-                .handle(method, params)
-                .await;
         }
         if crate::plugins::handles(method) {
             let Some(plugins) = self.plugins.clone() else {
@@ -3405,26 +2856,11 @@ impl RpcService for EngineRpc {
             ))
             .await;
         }
-        if crate::cloud_client::handles(method) {
-            if matches!(
-                method,
-                methods::CLOUD_SESSION_WAKE | methods::CLOUD_SESSION_RETRY
-            ) && let Ok(p) = serde_json::from_value::<ChatParams>(params.clone())
-                && let Err(err) = self.doc_host.restart_waiting_clocks(&p.chat_id)
-            {
-                tracing::warn!(chat = %p.chat_id, %err, "waiting messages not restarted for a wake");
-            }
-            return Box::pin(crate::cloud_client::dispatch(
-                self.cloud(),
-                &self.agent_accounts,
-                method,
-                params,
-            ))
-            .await;
-        }
         match method {
             methods::ENGINE_INFO => RpcReply::value(&self.engine_info),
-            methods::LIST_CLOUD_BRANCHES => Box::pin(self.cloud_branches(params)).await,
+            methods::LIST_CLOUD_BRANCHES => Err(RpcError::Failed(
+                "Cloud is unavailable in Zeron Direct.".into(),
+            )),
             methods::ENGINE_READY => RpcReply::value(&serde_json::json!({ "ready": true })),
             methods::LIST_HARNESSES => {
                 let include = include_registry(&params);
@@ -4146,11 +3582,6 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&serde_json::json!({ "sent": sent }))
             }
             methods::PROBE_SYNC => {
-                if params.get("retry").and_then(serde_json::Value::as_bool) == Some(true)
-                    && let Some(auth) = &self.auth
-                {
-                    auth.retry_refresh();
-                }
                 self.workspace.probe();
                 self.doc_host.probe_open_chats();
                 self.doc_host.probe_edge_reachability();
@@ -4459,58 +3890,10 @@ impl RpcService for EngineRpc {
             }
             methods::MUTATE => {
                 let p: MutateParams = parse_params(params)?;
-                if let MutateParams::CreateChat {
-                    chat_id,
-                    space_id,
-                    device_id,
-                    config,
-                    branch,
-                    cwd,
-                    parent_chat_id,
-                    child_kind,
-                    cloud,
-                    cloud_reach,
-                } = &p
-                    && let Some(host) = Box::pin(self.cloud_chat_host(
-                        chat_id,
-                        space_id.as_deref(),
-                        device_id.as_deref(),
-                        parent_chat_id.as_deref(),
-                        *child_kind,
-                        branch.as_deref().filter(|b| !b.is_empty()),
-                        *cloud,
-                        cloud_reach.filter(|_| zeron_rpc::caller().is_local()),
-                        config.as_ref(),
-                    ))
-                    .await?
-                {
-                    if host.row_written {
-                        return RpcReply::value(&serde_json::json!({
-                            "ok": true, "deviceId": host.device_id, "cwd": host.cwd,
-                        }));
-                    }
-                    let failed = |e: crate::EngineError| RpcError::Failed(e.to_string());
-                    let cwd = host.cwd.clone().or_else(|| cwd.clone());
-                    self.workspace
-                        .create_chat_hosted(
-                            chat_id,
-                            space_id.as_deref(),
-                            device_id.as_deref(),
-                            Some(&host.device_id),
-                            config.clone(),
-                            cwd.clone(),
-                            parent_chat_id.clone(),
-                            *child_kind,
-                        )
-                        .map_err(failed)?;
-                    if let Some(branch) = branch.as_deref().filter(|b| !b.is_empty()) {
-                        self.workspace
-                            .set_chat_branch(chat_id, branch)
-                            .map_err(failed)?;
-                    }
-                    return RpcReply::value(&serde_json::json!({
-                        "ok": true, "deviceId": host.device_id, "cwd": cwd,
-                    }));
+                if matches!(&p, MutateParams::CreateChat { cloud: true, .. }) {
+                    return Err(RpcError::Failed(
+                        "Cloud sessions are unavailable in Zeron Direct.".into(),
+                    ));
                 }
                 let sidebar_pins = matches!(&p, MutateParams::ChangeSidebarPin { .. });
                 let created = match &p {
@@ -5091,9 +4474,11 @@ impl RpcService for EngineRpc {
                         .list_github_repos(p.query.as_deref())
                         .await
                         .map_err(RpcError::Failed)?,
-                    None => Box::pin(self.cloud().github_repos(p.query.as_deref()))
-                        .await
-                        .map_err(|e| RpcError::Failed(e.to_string()))?,
+                    None => {
+                        return Err(RpcError::Failed(
+                            "GitHub repository listing requires Cloud credentials.".into(),
+                        ));
+                    }
                 };
                 RpcReply::value(&serde_json::json!({ "repos": repos }))
             }

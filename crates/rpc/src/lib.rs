@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 mod caller;
 mod client;
 pub mod device_room;
+pub mod direct;
 pub mod ipc_auth;
 mod server;
 mod ws;

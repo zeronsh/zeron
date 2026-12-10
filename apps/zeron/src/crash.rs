@@ -15,9 +15,6 @@ use zeron_cli::ErrorLogRecord;
 const MAX_MESSAGE_BYTES: usize = 4 * 1024;
 const MAX_STACK_BYTES: usize = 32 * 1024;
 const MAX_SPOOL_FILES: usize = 32;
-const MAX_SPOOL_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const MAX_BATCH: usize = 10;
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(6);
 const ERROR_DEDUP_SLOTS: usize = 16;
 const ERROR_DEDUP_WINDOW: Duration = Duration::from_secs(5 * 60);
 const MAX_SESSION_ENGINE_ERRORS: usize = 20;
@@ -206,155 +203,6 @@ fn hash_error_signature(target: &str, location: Option<&str>, message: &str) -> 
     let prefix_len = head.len().min(120);
     feed(&mut h, &head.as_bytes()[..prefix_len]);
     h
-}
-
-pub fn maybe_spawn_startup_upload(data_dir: PathBuf, edge_url: String) {
-    if !reporting_enabled_for(&data_dir) {
-        return;
-    }
-    let crash_dir = data_dir.join("crash-reports");
-    if !has_spooled_json(&crash_dir) {
-        return;
-    }
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        if !reporting_enabled_for(&data_dir) {
-            return;
-        }
-        drain_spool_async(&data_dir, &crash_dir, &edge_url).await;
-    });
-}
-
-fn has_spooled_json(crash_dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(crash_dir) else {
-        return false;
-    };
-    entries
-        .flatten()
-        .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
-}
-
-fn resolve_upload_edge_url(data_dir: &Path, default_edge_url: &str) -> String {
-    if let Ok(raw) = std::fs::read_to_string(data_dir.join("runner.json"))
-        && let Ok(parsed) = serde_json::from_str::<Json>(&raw)
-        && let Some(url) = parsed
-            .get("edge_url")
-            .or_else(|| parsed.get("edgeUrl"))
-            .and_then(|v| v.as_str())
-        && !url.trim().is_empty()
-    {
-        return url.trim().to_string();
-    }
-    default_edge_url.to_string()
-}
-
-fn read_optional_session_bearer(data_dir: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(data_dir.join("session.json")).ok()?;
-    let parsed: Json = serde_json::from_str(&raw).ok()?;
-    parsed
-        .get("access_token")
-        .or_else(|| parsed.get("accessToken"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-}
-
-async fn drain_spool_async(data_dir: &Path, crash_dir: &Path, default_edge_url: &str) {
-    let Ok(entries) = std::fs::read_dir(crash_dir) else {
-        return;
-    };
-    let now = SystemTime::now();
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-        .collect();
-    if files.is_empty() {
-        return;
-    }
-    files.sort();
-    if files.len() > MAX_SPOOL_FILES {
-        let excess = files.len() - MAX_SPOOL_FILES;
-        for old in files.drain(..excess) {
-            let _ = std::fs::remove_file(old);
-        }
-    }
-
-    let mut fresh = Vec::new();
-    for path in files {
-        let expired = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-            .is_some_and(|age| age > MAX_SPOOL_AGE);
-        if expired {
-            let _ = std::fs::remove_file(&path);
-        } else {
-            fresh.push(path);
-        }
-    }
-    if fresh.is_empty() {
-        return;
-    }
-
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(UPLOAD_TIMEOUT)
-        .pool_max_idle_per_host(0)
-        .build()
-    else {
-        return;
-    };
-    let edge_url = resolve_upload_edge_url(data_dir, default_edge_url);
-    let url = format!("{}/telemetry/errors", edge_url.trim_end_matches('/'));
-    let bearer = read_optional_session_bearer(data_dir);
-
-    for chunk in fresh.chunks(MAX_BATCH) {
-        if !reporting_enabled_for(data_dir) {
-            break;
-        }
-        let mut events = Vec::with_capacity(chunk.len());
-        let mut valid_paths = Vec::with_capacity(chunk.len());
-        for path in chunk {
-            let Ok(bytes) = std::fs::read(path) else {
-                continue;
-            };
-            match serde_json::from_slice::<Json>(&bytes) {
-                Ok(ev) => {
-                    events.push(ev);
-                    valid_paths.push(path.clone());
-                }
-                Err(_) => {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-        }
-        if events.is_empty() {
-            continue;
-        }
-        let payload = if events.len() == 1 {
-            events[0].clone()
-        } else {
-            json!({ "events": events })
-        };
-        let mut req = client.post(&url).json(&payload);
-        if let Some(token) = &bearer {
-            req = req.bearer_auth(token);
-        }
-        match req.send().await {
-            Ok(resp) => {
-                let code = resp.status().as_u16();
-                if (200..300).contains(&code) || ((400..500).contains(&code) && code != 429) {
-                    for path in valid_paths {
-                        let _ = std::fs::remove_file(path);
-                    }
-                } else {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
 }
 
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -597,24 +445,6 @@ mod tests {
         }
         assert_eq!(accepted, MAX_SESSION_ENGINE_ERRORS);
         assert!(ring.entries.len() <= ERROR_DEDUP_SLOTS);
-    }
-
-    #[test]
-    fn detects_cloud_runner_source_and_edge_url() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(detect_engine_source(dir.path()), "engine");
-        assert!(!has_spooled_json(dir.path()));
-
-        std::fs::write(
-            dir.path().join("runner.json"),
-            r#"{"edge_url":"https://edge-staging.zeron.sh"}"#,
-        )
-        .unwrap();
-        assert_eq!(detect_engine_source(dir.path()), "cloud");
-        assert_eq!(
-            resolve_upload_edge_url(dir.path(), "https://edge.zeron.sh"),
-            "https://edge-staging.zeron.sh"
-        );
     }
 
     #[test]

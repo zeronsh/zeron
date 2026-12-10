@@ -12,13 +12,18 @@ fn free_port() -> u16 {
 #[test]
 fn background_engine_serves_its_port_and_stops_on_request() {
     let dir = tempfile::tempdir().unwrap();
+    let edge = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    edge.set_nonblocking(true).unwrap();
+    let legacy_session = dir.path().join("session.json");
+    let saved_session = br#"{"refreshToken":"legacy-test","user":{"id":"u_1","email":"u@example.com"},"orgId":"org_1"}"#;
+    std::fs::write(&legacy_session, saved_session).unwrap();
     let port = free_port();
     let mut child = Command::new(env!("CARGO_BIN_EXE_zeron-engine"))
         .env("ZERON_DATA_DIR", dir.path())
         .env("ZERON_IPC_PORT", port.to_string())
-        .env("ZERON_WORKOS_CLIENT_ID", "")
-        .env_remove("ZERON_EDGE_TOKEN")
-        .env("ZERON_EDGE_URL", "http://127.0.0.1:1")
+        .env("ZERON_WORKOS_CLIENT_ID", "legacy-test")
+        .env("ZERON_EDGE_TOKEN", "legacy-test")
+        .env("ZERON_EDGE_URL", format!("http://{}", edge.local_addr().unwrap()))
         .env("ZERON_DISABLE_NOTIFICATIONS", "1")
         .env("ZERON_AUTO_UPDATE", "0")
         .spawn()
@@ -40,6 +45,9 @@ fn background_engine_serves_its_port_and_stops_on_request() {
             .call(zeron_rpc::methods::ENGINE_INFO, serde_json::json!({}))
             .await
             .map_err(|err| format!("EngineInfo: {err}"))?;
+        if info["workspaceScope"] != "local" {
+            return Err(format!("unexpected workspace scope: {}", info["workspaceScope"]));
+        }
         let capabilities: Vec<&str> = info["capabilities"]
             .as_array()
             .map(|list| list.iter().filter_map(|v| v.as_str()).collect())
@@ -82,4 +90,6 @@ fn background_engine_serves_its_port_and_stops_on_request() {
     };
     assert!(status.success(), "engine exited with {status}");
     std::net::TcpListener::bind(("127.0.0.1", port)).expect("port released");
+    assert_eq!(edge.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(std::fs::read(legacy_session).unwrap(), saved_session);
 }

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -293,21 +294,34 @@ async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>, tokens
             return;
         }
     };
-    let (out_tx, out_rx) = mpsc::channel::<String>(256);
-    let (in_tx, in_rx) = mpsc::channel::<String>(256);
-
-    let pump = tokio::spawn(async move {
-        if let Some(reason) = crate::ws::pump(ws, out_rx, in_tx).await {
-            tracing::warn!(%reason, "rpc: lost a viewport connection");
-        }
-    });
-
     let service: Arc<dyn RpcService> = match scope.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
         Some(chat) => Arc::new(AgentGuard { inner: service, chat, pinned: false }),
         None => service,
     };
-    serve_connection(service, out_tx, in_rx).await;
-    pump.abort();
+    serve_websocket(ws, service, std::future::pending()).await;
+}
+
+pub(crate) async fn serve_websocket<S>(
+    ws: tokio_tungstenite::WebSocketStream<S>,
+    service: Arc<dyn RpcService>,
+    revoked: impl Future<Output = ()> + Send + 'static,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let (out_tx, out_rx) = mpsc::channel::<String>(256);
+    let (in_tx, in_rx) = mpsc::channel::<String>(256);
+    let pump = async move {
+        tokio::select! {
+            biased;
+            () = revoked => {}
+            reason = crate::ws::pump(ws, out_rx, in_tx) => {
+                if let Some(reason) = reason {
+                    tracing::warn!(%reason, "rpc: lost a viewport connection");
+                }
+            }
+        }
+    };
+    tokio::join!(serve_connection(service, out_tx, in_rx), pump);
 }
 
 #[cfg(test)]

@@ -228,15 +228,6 @@ async fn list_inner_with_claude_config(
     lease: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
     claude_config_override: Option<&Path>,
 ) -> Result<Vec<Model>, HarnessError> {
-    let hosted = crate::hosted_models::HostedModels::shared(root);
-    let overlay = |catalog: ModelCatalog, cli: Option<&str>| {
-        let source = if catalog.source == "static" {
-            crate::hosted_models::Source::BuiltIn
-        } else {
-            crate::hosted_models::Source::Cli
-        };
-        hosted.apply(harness.id(), catalog.models, cli, source)
-    };
     let initial_budget = if force {
         Duration::from_millis(1500)
     } else {
@@ -344,7 +335,7 @@ async fn list_inner_with_claude_config(
                 model_count = catalog.models.len(),
                 "Model discovery"
             );
-            return Ok(overlay(catalog, cli.as_deref()));
+            return Ok(catalog.models);
         }
         return tokio::spawn({
             let harness = harness.clone();
@@ -355,7 +346,7 @@ async fn list_inner_with_claude_config(
         })
         .await
         .map_err(|error| HarnessError::Protocol(format!("model discovery task failed: {error}")))?
-        .map(|catalog| overlay(catalog, None));
+        .map(|catalog| catalog.models);
     };
     enum RefreshOutcome {
         Done(Result<ModelCatalog, HarnessError>),
@@ -506,7 +497,7 @@ async fn list_inner_with_claude_config(
         }
     };
     tracing::info!(harness = ?harness.id(), source = catalog.source, binary_path = %context.binary_path.display(), binary_version = ?context.binary_version, model_count = catalog.models.len(), "Model discovery");
-    Ok(overlay(catalog, context.binary_version.as_deref()))
+    Ok(catalog.models)
 }
 
 #[cfg(test)]

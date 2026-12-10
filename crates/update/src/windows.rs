@@ -2624,22 +2624,6 @@ fn remove_whole(dir: &Path) -> bool {
     true
 }
 
-fn leave_github_feed(directory: &Path) {
-    let config = directory.join(CONFIG);
-    let on_github = std::fs::read(&config)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Config>(&bytes).ok())
-        .is_some_and(|c| c.releases_url.trim().trim_end_matches('/') == GITHUB_LATEST);
-    if !on_github {
-        return;
-    }
-    let new = directory.join(format!(".{CONFIG}.new"));
-    let json = serde_json::json!({ "releases_url": EDGE_FEED }).to_string();
-    if std::fs::write(&new, json).and_then(|()| std::fs::rename(&new, &config)).is_err() {
-        let _ = std::fs::remove_file(&new);
-    }
-}
-
 /// Remove every version's folder but `keep`'s (and any pending staged-move
 /// version in `preserve`), best-effort: an engine that's still running keeps
 /// its own executable until it stops.
@@ -3246,9 +3230,6 @@ pub async fn complete_install(
     Ok(Completion::Updated(latest))
 }
 
-const GITHUB_LATEST: &str = "https://github.com/zeronsh/zeron/releases/latest/download";
-const EDGE_FEED: &str = "https://zeron.sh/releases";
-
 async fn pinned_release(edge_url: &str, version: &str) -> Option<(String, super::Manifest)> {
     let channel = super::Channel::of_version(version);
     let feed = super::release_base(edge_url).ok()?;
@@ -3845,7 +3826,6 @@ pub fn cleanup_previous_image() {
             let beta = super::Channel::of_version(own) == super::Channel::Beta;
             cleanup_installation_directory(directory, (beta || packaged()).then_some(own));
             if packaged() {
-                leave_github_feed(directory);
             }
         }
     }
@@ -4171,18 +4151,6 @@ mod tests {
         drop(lock);
         remove_version_files(install.path(), Some("0.2.139"));
         assert!(!running.exists());
-    }
-
-    #[test]
-    fn only_the_old_app_s_github_feed_moves_to_the_edge() {
-        let install = tempfile::tempdir().unwrap();
-        let config = install.path().join(CONFIG);
-        std::fs::write(&config, format!(r#"{{"releases_url":"{GITHUB_LATEST}/"}}"#)).unwrap();
-        leave_github_feed(install.path());
-        assert!(std::fs::read_to_string(&config).unwrap().contains(EDGE_FEED));
-        std::fs::write(&config, r#"{"releases_url":"https://example.com/feed"}"#).unwrap();
-        leave_github_feed(install.path());
-        assert!(std::fs::read_to_string(&config).unwrap().contains("example.com"));
     }
 
     #[test]

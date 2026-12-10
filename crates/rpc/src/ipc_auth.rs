@@ -152,7 +152,7 @@ pub(crate) fn bearer_matches(expected: &str, header: Option<&[u8]>) -> bool {
     constant_time_eq(presented, expected.as_bytes())
 }
 
-fn strip_bearer(header: &[u8]) -> Option<&[u8]> {
+pub(crate) fn strip_bearer(header: &[u8]) -> Option<&[u8]> {
     const SCHEME: &[u8] = b"bearer ";
     if header.len() < SCHEME.len() || !header[..SCHEME.len()].eq_ignore_ascii_case(SCHEME) {
         return None;

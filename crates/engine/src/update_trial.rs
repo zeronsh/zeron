@@ -1,13 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use zeron_proto::WorkspaceScope;
 use zeron_update::transaction;
 
 use crate::{EngineConfig, EngineCore, InstanceLock};
 
 const HANDOFF: Duration = Duration::from_secs(60);
-const EDGE_PROOF: Duration = Duration::from_secs(3 * 60);
 const SETTLE: Duration = Duration::from_secs(5);
 const TIDY_AFTER: Duration = Duration::from_secs(2);
 const TRIAL_FAILED_EXIT: i32 = 75;
@@ -56,24 +54,10 @@ async fn answers_on_its_port(port: u16, data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-async fn edge_answers(edge_url: &str) -> bool {
-    let url = format!("{}/releases/latest.txt", edge_url.trim_end_matches('/'));
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-    else {
-        return false;
-    };
-    client.get(url).send().await.is_ok_and(|reply| reply.status().is_success())
-}
-
 struct Proof {
     workspace: crate::workspace_host::WorkspaceHost,
-    auth: crate::Auth,
-    scope: WorkspaceScope,
     port: u16,
     data_dir: PathBuf,
-    edge_url: String,
 }
 
 impl Proof {
@@ -82,25 +66,6 @@ impl Proof {
             .read_chats()
             .map_err(|err| format!("it couldn't read its data ({err})"))?;
         answers_on_its_port(self.port, &self.data_dir).await?;
-        if self.scope != WorkspaceScope::Synced {
-            return Ok(());
-        }
-        let deadline = tokio::time::Instant::now() + EDGE_PROOF;
-        loop {
-            if !self.auth.state().is_signed_in()
-                || self.workspace.sync_status().is_some_and(|room| room.connected)
-            {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        if edge_answers(&self.edge_url).await {
-            return Err("it couldn't connect to Zeron's servers".into());
-        }
-        tracing::warn!("no network during the update trial; not holding that against it");
         Ok(())
     }
 }
@@ -111,11 +76,8 @@ pub(crate) fn prove_and_commit(core: &EngineCore, config: &EngineConfig) {
     };
     let proof = Proof {
         workspace: core.workspace.clone(),
-        auth: core.auth(),
-        scope: core.workspace_scope(),
         port: config.ipc_port,
         data_dir: config.data_dir.clone(),
-        edge_url: config.edge_url.clone(),
     };
     let doc_host = core.doc_host.clone();
     let sessions = core.sessions.clone();
@@ -141,38 +103,9 @@ pub(crate) fn prove_and_commit(core: &EngineCore, config: &EngineConfig) {
             Ok(Err(err)) => tracing::error!(error = %err, "stale-session recovery failed"),
             Err(err) => tracing::error!(error = %err, "stale-session recovery panicked"),
         }
-        crate::wake_update::finished("updated");
         doc_host.lift_quiesce();
         tokio::time::sleep(TIDY_AFTER).await;
         transaction::tidy_latest(&proof.data_dir);
-    });
-}
-
-pub(crate) fn commit_without_a_profile(config: &EngineConfig) {
-    if !transaction::in_trial() {
-        return;
-    }
-    let (port, data_dir) = (config.ipc_port, config.data_dir.clone());
-    tokio::spawn(async move {
-        let client = zeron_rpc::connect_ipc(port, Some(&data_dir)).await;
-        let answered = match client {
-            Ok(client) => client
-                .call(zeron_rpc::methods::ENGINE_INFO, serde_json::json!({}))
-                .await
-                .map(drop)
-                .map_err(|err| err.to_string()),
-            Err(err) => Err(err.to_string()),
-        };
-        if let Err(why) = answered {
-            fail(&data_dir, &format!("The new version started, but it isn't answering on its port ({why})."));
-        }
-        tokio::time::sleep(SETTLE).await;
-        if let Err(err) = transaction::commit_trial() {
-            tracing::error!(error = %format!("{err:#}"), "couldn't commit the update");
-            fail(&data_dir, "The new version couldn't be saved as the current one.");
-        }
-        tokio::time::sleep(TIDY_AFTER).await;
-        transaction::tidy_latest(&data_dir);
     });
 }
 

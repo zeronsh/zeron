@@ -112,12 +112,15 @@ pub async fn update(edge_url: &str, check_only: bool) -> anyhow::Result<()> {
             Ok(())
         }
         InstallKind::Unmanaged => {
+            let feed = zeron_update::configured_release_feed()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| zeron_update::LATEST_RELEASE_PAGE.to_owned());
             bail!(
                 "this binary is not update-managed (source build or hand-copied).\n\
-                 Linux: curl -fsSL https://zeron.sh/install.sh | sh, or run install.sh from the release tarball\n\
-                 macOS: download the new Zeron.app dmg, or rebuild from source.\n\
-                 Windows: install with the Zeron setup .exe from {}, or rebuild from source.",
-                zeron_update::LATEST_RELEASE_PAGE
+                 Linux: run `scripts/install-linux.sh` (or `install.sh` from your Zeron Direct release tarball)\n\
+                 macOS: download the new Zeron Direct .dmg from {feed}, or rebuild from source.\n\
+                 Windows: install with the Zeron Direct setup .exe from {feed}, or rebuild from source."
             )
         }
     }

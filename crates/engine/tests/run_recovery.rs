@@ -8,10 +8,7 @@ use futures::stream::BoxStream;
 use zeron_doc::{
     MessagePart, MessageRole, MessageStatus, SessionCommandPayload, SessionDoc, SessionMessageEntry,
 };
-use zeron_engine::{
-    Auth, AuthConfig, AuthState, EngineCore, EngineProfile, HarnessRegistry, RunJournal,
-    WorkspaceScope,
-};
+use zeron_engine::{EngineCore, HarnessRegistry, RunJournal};
 use zeron_harness::{Harness, HarnessError, RunControls};
 use zeron_proto::{
     AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel,
@@ -772,66 +769,6 @@ async fn a_shutdown_mark_over_a_finished_turn_is_ignored() {
     core.shutdown().await;
 }
 
-fn assemble_signed_out(dir: &std::path::Path, scope: WorkspaceScope) -> EngineCore {
-    let registry = HarnessRegistry::new();
-    registry.register(Arc::new(HoldingHarness {
-        ask: false,
-        on_interrupt: OnInterrupt::End,
-    }));
-    let profile = match scope {
-        WorkspaceScope::Synced => EngineProfile::synced(dir, "dev-org", "dev-user"),
-        _ => EngineProfile::development(dir, "dev-org", "dev-user"),
-    };
-    let core =
-        EngineCore::assemble_with_profile(profile, Arc::new(registry), HarnessId::Mock, None)
-            .expect("engine core assembles");
-    core.sessions.set_ipc_port(27699);
-    let mut config = AuthConfig::new("http://127.0.0.1:9", dir.join("auth"));
-    config.workos_client_id = Some("client_test".into());
-    let auth = Auth::new(config);
-    assert!(matches!(auth.state(), AuthState::SignedOut));
-    core.set_auth(auth);
-    core
-}
-
-#[tokio::test]
-async fn a_shutdown_after_sign_out_is_not_revived() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = data_dir(&tmp);
-    let core = hold_a_turn_in(assemble_signed_out(&dir, WorkspaceScope::Synced), false).await;
-    core.shutdown().await;
-    drop(core);
-    assert!(journal(&dir).shutdown_interrupts().unwrap().is_empty());
-
-    let requests: RequestLog = Default::default();
-    let core = assemble(&dir, ScriptedHarness::completing(&requests, "hs-held"));
-    settle().await;
-    assert!(requests.lock().unwrap().is_empty());
-    core.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_signed_out_local_engine_still_revives_after_shutdown() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = data_dir(&tmp);
-    let core = hold_a_turn_in(
-        assemble_signed_out(&dir, WorkspaceScope::Development),
-        false,
-    )
-    .await;
-    core.shutdown().await;
-    drop(core);
-
-    let requests: RequestLog = Default::default();
-    let core = assemble(&dir, ScriptedHarness::completing(&requests, "hs-held"));
-    wait_for(
-        || complete_assistant_count(&core) == 1,
-        "the interrupted turn to be picked back up",
-    )
-    .await;
-    assert_eq!(requests.lock().unwrap().len(), 1);
-    core.shutdown().await;
-}
 
 fn refusing(
     requests: &RequestLog,

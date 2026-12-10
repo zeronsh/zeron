@@ -435,16 +435,22 @@ async fn dial(url: &str, token: Option<&str>) -> Result<RpcClient, DialError> {
         }
         other => DialError::Other(RpcError::Transport(other.to_string())),
     })?;
+    Ok(from_websocket(ws, url.to_owned()))
+}
+
+pub(crate) fn from_websocket<S>(ws: tokio_tungstenite::WebSocketStream<S>, url: String) -> RpcClient
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
     let (out_tx, out_rx) = mpsc::channel::<String>(256);
     let (in_tx, in_rx) = mpsc::channel::<String>(256);
     let client = RpcClient::new(out_tx, in_rx);
     let close_reason = client.close_reason.clone();
-    let url = url.to_owned();
     tokio::spawn(async move {
         if let Some(reason) = crate::ws::pump(ws, out_rx, in_tx).await {
             tracing::warn!(%reason, %url, "rpc: lost the connection");
             let _ = close_reason.set(reason);
         }
     });
-    Ok(client)
+    client
 }

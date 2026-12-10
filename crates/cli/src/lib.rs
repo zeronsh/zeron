@@ -6,10 +6,7 @@ pub mod update_cli;
 
 use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 
-pub use env::{
-    DEFAULT_EDGE_URL, DEFAULT_IPC_PORT, DEFAULT_WORKOS_CLIENT_ID, edge_url_from_env, ipc_port_from,
-    ipc_port_from_env, workos_client_id_from_env,
-};
+pub use env::{DEFAULT_IPC_PORT, ipc_port_from, ipc_port_from_env};
 pub use logging::{
     ErrorLogRecord, RotatingLog, init_logging, long_running_setup, open_log_file,
     set_error_log_sink, should_capture_error_log,
@@ -38,28 +35,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    #[command(about = "Run the engine without a UI (local-only unless a saved session enables sync).")]
+    #[command(about = "Run the local workspace engine without a UI.")]
     Headless,
+    #[command(about = "Manage the running Headless Engine's remote access token over local IPC.")]
+    DirectToken {
+        #[command(subcommand)]
+        command: DirectTokenCommand,
+    },
     #[command(
         hide = true,
         about = "The desktop app's background engine (`zeron-engine` where it ships separately): started by the app, it keeps sessions running with the app closed."
     )]
     Engine,
-    #[command(about = "Sign in and enable sync on the next engine start.")]
-    Login,
-    #[command(about = "Remove the saved session and return to local-only on the next start.")]
-    Logout,
-    #[command(about = "Show workspace mode, optional auth, and engine status.")]
+    #[command(about = "Show local workspace and engine status.")]
     Status,
-    #[command(
-        about = "Live sync introspection from the running engine: per-room connection state, last pushed-frame/ack ages, rejoin/probe/resync counters."
-    )]
-    Sync,
-    #[command(
-        hide = true,
-        about = "Cloud sleep handshake: ask the running engine to start no new work. Exits 0 when quiesced, 75 when busy (a turn in flight, a message waiting) — the edge then keeps the machine awake."
-    )]
-    Quiesce,
     #[cfg(target_os = "linux")]
     #[command(about = "Trigger an Appshot in the running headed instance (desktop shortcut fallback).")]
     Appshot,
@@ -117,6 +106,14 @@ enum Command {
         #[arg(help = "The agent (`antigravity`, `grok`, …).")]
         harness: String,
     },
+}
+
+#[derive(Subcommand)]
+pub enum DirectTokenCommand {
+    #[command(about = "Issue a token, replace the previous token, and print the new value once.")]
+    Issue,
+    #[command(about = "Revoke the token and disconnect its active remote clients.")]
+    Revoke,
 }
 
 #[derive(Subcommand)]
@@ -385,12 +382,9 @@ fn non_empty(text: &str) -> Result<String, String> {
 
 pub enum EngineCommand {
     Headless,
+    DirectToken(DirectTokenCommand),
     Engine,
-    Login,
-    Logout,
     Status,
-    Sync,
-    Quiesce,
     Mcp,
     McpServers(McpCommand),
     McpPool(Vec<String>),
@@ -464,7 +458,8 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
             matches!(
                 &cli.command,
                 Some(
-                    Command::Mcp { .. }
+                    Command::DirectToken { .. }
+                        | Command::Mcp { .. }
                         | Command::Tool { .. }
                         | Command::Plugin { .. }
                         | Command::Template { .. }
@@ -483,12 +478,9 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
     };
     match cli.command {
         Some(Command::Headless) => engine(EngineCommand::Headless),
+        Some(Command::DirectToken { command }) => engine(EngineCommand::DirectToken(command)),
         Some(Command::Engine) => engine(EngineCommand::Engine),
-        Some(Command::Login) => engine(EngineCommand::Login),
-        Some(Command::Logout) => engine(EngineCommand::Logout),
         Some(Command::Status) => engine(EngineCommand::Status),
-        Some(Command::Sync) => engine(EngineCommand::Sync),
-        Some(Command::Quiesce) => engine(EngineCommand::Quiesce),
         Some(Command::Mcp { command: None }) => engine(EngineCommand::Mcp),
         Some(Command::Mcp { command: Some(McpCommand::Servers { args }) }) => {
             let mut full = vec!["servers".to_owned()];
@@ -520,7 +512,7 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
         Some(Command::Update { check }) => Launch::Done(
             tokio::runtime::Runtime::new()
                 .map_err(anyhow::Error::from)
-                .and_then(|runtime| runtime.block_on(update_cli::update(&edge_url_from_env(), check))),
+                .and_then(|runtime| runtime.block_on(update_cli::update("", check))),
         ),
         Some(Command::UpdateWatchdog) => Launch::Done(zeron_update::transaction::run_watchdog()),
         Some(Command::Daemon { command }) => Launch::Done(match command {
@@ -542,12 +534,9 @@ impl Command {
     fn runs_engine(&self) -> bool {
         match self {
             Self::Headless
+            | Self::DirectToken { .. }
             | Self::Engine
-            | Self::Login
-            | Self::Logout
             | Self::Status
-            | Self::Sync
-            | Self::Quiesce
             | Self::Mcp { .. }
             | Self::Tool { .. }
             | Self::Plugin { .. }
@@ -623,11 +612,7 @@ mod tests {
         for expected in [
             &["headless"][..],
             &["engine"],
-            &["login"],
-            &["logout"],
             &["status"],
-            &["sync"],
-            &["quiesce"],
             &["mcp"],
             &["mcp", "list"],
             &["mcp", "add"],
@@ -657,11 +642,7 @@ mod tests {
         for args in [
             &["headless"][..],
             &["engine"],
-            &["login"],
-            &["logout"],
             &["status"],
-            &["sync"],
-            &["quiesce"],
             &["mcp"],
             &["plugin", "list"],
             &["plugin", "export", "focus"],
