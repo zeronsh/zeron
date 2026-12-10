@@ -5372,8 +5372,7 @@
       "edit_short": "编辑",
       "add": "添加时间或事件",
       "fuse_title": "今天的 {n} 次启动已用完",
-      "fuse_body": "它明天会再次启动。你可以在设置中提高上限。",
-      "fuse_change": "更改上限"
+      "fuse_body": "它明天会再次启动。"
     },
     "can_use": {
       "not_on": "不在 {machine} 上",

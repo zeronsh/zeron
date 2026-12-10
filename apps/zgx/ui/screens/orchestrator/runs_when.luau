@@ -5,8 +5,7 @@
 -- its fields, its last starts, Run now, Delete) and its switch. Add is its
 -- profile's bar's (screens/orchestrator/panel_tabs). With none, what starts
 -- it now (you, writing to it) and how to add one.
--- When its fuse has tripped (the day's starts used up), it says so first,
--- with the way to change the limit.
+-- When its fuse has tripped (the day's starts used up), it says so first.
 --
 --   RunsWhen { of = fn -> bot id }
 
@@ -18,7 +17,6 @@ local words = require("@app/screens/orchestrator/bot_words")
 local toast = require("@ds/toast")
 local rows = require("@account/rows")
 local editor = require("@app/screens/orchestrator/trigger_editor")
-local actions = require("@app/screens/orchestrator/actions")
 
 local M = {}
 
@@ -155,16 +153,8 @@ function M.RunsWhen(props: { of: () -> string? }): Node
 					local _, limit = M.starts_today(props.of())
 					return s("bots.runs.fuse_title", { n = limit or 0 })
 				end,
+				-- (No way to its limit yet: its settings show it, not change it.)
 				body = ui.t("bots.runs.fuse_body") :: any,
-				action = {
-					label = ui.t("bots.runs.fuse_change") :: any,
-					on_click = function()
-						local id = props.of()
-						if id then
-							actions.settings(id)
-						end
-					end,
-				},
 			},
 		}),
 		ds.Settings.Each(list, row, { key = function(t: any): string

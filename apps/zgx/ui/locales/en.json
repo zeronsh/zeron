@@ -5370,8 +5370,7 @@
       "edit_short": "Edit",
       "add": "Add a time or event",
       "fuse_title": "{n, plural, one {Today's start is used up} other {Today's # starts are used up}}",
-      "fuse_body": "It starts again tomorrow. You can raise the limit in its settings.",
-      "fuse_change": "Change the limit"
+      "fuse_body": "It starts again tomorrow."
     },
     "can_use": {
       "not_on": "Not on {machine}",

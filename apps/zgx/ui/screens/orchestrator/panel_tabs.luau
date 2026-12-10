@@ -561,7 +561,8 @@ local Tab = ui.component(function(props: TabProps): Node
 				ui.column {
 					w_full = true,
 					on_resize = measure(content),
-					px = "$space.2",
+					-- (On the edge Tasks' sections and the bar's back start on.)
+					px = "$space.3",
 					pt = "$space.2",
 					pb = "$space.6",
 					CrewList.CrewList {

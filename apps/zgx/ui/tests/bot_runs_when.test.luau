@@ -144,7 +144,7 @@ test("runs when: Run now starts it; Delete asks once, in place", function()
 	expect(calls(app)).to_contain("deleteTrigger:id=tr-vigie-mention")
 end)
 
-test("runs when: a tripped fuse says so first, with the way to change it", function()
+test("runs when: a tripped fuse says so first", function()
 	local app = open()
 	expect(shown(app, "#bot-runs-fuse")).to_be(false)
 	app:command("bot.scout")
@@ -155,10 +155,8 @@ test("runs when: a tripped fuse says so first, with the way to change it", funct
 	expect(app:has('#bot-runs-fuse >> "Today\'s 20 starts are used up"')).to_be(true)
 	-- Its skipped start says why on its row.
 	expect(app:has('#orch-panel-runs >> ~"the day\'s starts are used up"')).to_be(true)
-	app:click('#bot-runs-fuse >> role:button "Change the limit"')
-	settle(app)
-	expect(app:state("orch_settings_open")).to_be(true)
-	expect(app:has("#orch-settings")).to_be(true)
+	-- (No way to its limit offered: none can change it yet.)
+	expect(app:has('#bot-runs-fuse >> role:button')).to_be(false)
 end)
 
 test("runs when: the keys reach Edit, Enter opens it, Escape closes it", function()
