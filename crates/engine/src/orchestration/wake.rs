@@ -404,7 +404,7 @@ pub(crate) fn fire(
             TriggerThen::StartFlow { flow_id } => {
                 let task = event.map_or_else(|| format!("Started by its trigger ({})", source_word(&trigger.source)), str::to_owned);
                 let by = zeron_proto::orchestration::flow::StartedBy::Trigger { id: trigger.id.clone() };
-                match rpc.start_flow(&bot.id, Some(flow_id), &task, by) {
+                match rpc.start_flow(&bot.id, Some(flow_id), &task, by, super::actions::Taint::of(Some(taint))) {
                     Ok(_) => TriggerResult::Fired,
                     Err(error) => skipped(error.to_string()),
                 }
@@ -653,7 +653,7 @@ pub(crate) fn send_event(
     }
     if let TriggerThen::StartFlow { flow_id } = &trigger.then {
         let by = zeron_proto::orchestration::flow::StartedBy::Trigger { id: trigger.id.clone() };
-        let result = match rpc.start_flow(&bot.id, Some(flow_id), event, by) {
+        let result = match rpc.start_flow(&bot.id, Some(flow_id), event, by, super::actions::Taint::of(Some(taint))) {
             Ok(_) => TriggerResult::Fired,
             Err(error) => TriggerResult::Skipped { reason: error.to_string() },
         };

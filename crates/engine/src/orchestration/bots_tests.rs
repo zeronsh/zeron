@@ -286,6 +286,7 @@ async fn a_bot_runs_several_flows_each_once_at_a_time_and_ends_a_bot_step_by_rep
 async fn an_action_steps_write_is_held_and_its_answer_ends_the_step() {
     use zeron_proto::orchestration::flow::RunState;
     let (_temp, core) = core().await;
+    connector_with_id(&core, "slack").await;
     let bot = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Notify","goal":"g","deviceId":core.device_id,"crew":false}))
         .await
         .unwrap();
@@ -386,6 +387,7 @@ async fn until<T>(mut f: impl FnMut() -> Option<T>) -> T {
 async fn a_write_asks_the_person_first_and_their_answer_is_applied_by_the_host() {
     use zeron_proto::orchestration::{ActionState, AskState};
     let (_temp, core) = core().await;
+    connector_with_id(&core, "gmail").await;
     let bot = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Mail","goal":"g","deviceId":core.device_id,"crew":false}))
         .await
         .unwrap();
@@ -408,8 +410,8 @@ async fn a_write_asks_the_person_first_and_their_answer_is_applied_by_the_host()
     let cloud = Caller::Peer { device: Some(format!("{}x", zeron_proto::CLOUD_DEVICE_PREFIX)) };
     assert!(op(&core, cloud, resolve(&head.digest, json!({"kind":"approve"}))).await.unwrap_err().contains("Cloud"));
     assert!(op(&core, Caller::Local, resolve("other", json!({"kind":"approve"}))).await.unwrap_err().contains("changed"));
-    // Approved: run here with this machine's connectors (none named gmail):
-    // it didn't go through, and the bot is told.
+    // Approved: run here with this machine's connectors (its gmail, a
+    // program that exits): it didn't go through, and the bot is told.
     op(&core, Caller::Local, resolve(&head.digest, json!({"kind":"approve"}))).await.unwrap();
     let closed = until(|| core.orchestration.state().asks.into_iter().find(|a| a.id == ask.id && a.state == AskState::Answered)).await;
     assert_eq!(closed.action.unwrap().state, ActionState::Failed);
@@ -422,6 +424,7 @@ async fn a_write_asks_the_person_first_and_their_answer_is_applied_by_the_host()
 #[tokio::test]
 async fn grants_refuse_allow_or_hold_and_an_outside_event_makes_a_write_ask() {
     let (_temp, core) = core().await;
+    connector_with_id(&core, "gmail").await;
     let bot = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Mail","goal":"g","deviceId":core.device_id,"crew":false}))
         .await
         .unwrap();
@@ -443,5 +446,166 @@ async fn grants_refuse_allow_or_hold_and_an_outside_event_makes_a_write_ask() {
     // A plain chat isn't a bot's: never gated.
     chat(&core, "plain", "Plain", None).await;
     assert_eq!(decide(&core, "plain", "send", &none).await, zeron_mcp::Gate::Go);
+    core.sessions.shutdown().await;
+}
+
+/// A local program connector named `name` on this machine: its id and the
+/// name the pool advertises it by.
+async fn stdio_connector(core: &crate::EngineCore, name: &str) -> (String, String) {
+    let reply = core
+        .mcp_servers
+        .handle_rpc(zeron_rpc::methods::UPSERT_MCP_SERVER, json!({"name":name,"transport":"stdio","command":"/bin/false"}))
+        .await
+        .unwrap();
+    let zeron_rpc::RpcReply::Value(_) = reply else { panic!("a snapshot") };
+    let view = core.mcp_servers.snapshot().servers.into_iter().find(|s| s.name == name).unwrap();
+    assert!(!view.agent_name.is_empty());
+    (view.id, view.agent_name)
+}
+
+/// A bot hosted here whose grants turn connector `id` off.
+async fn bot_with_off(core: &crate::EngineCore, id: &str, crew: bool) -> String {
+    let bot = op(core, Caller::Local, json!({"op":"createOrchestrator","name":"Ops","goal":"g","deviceId":core.device_id,"crew":crew}))
+        .await
+        .unwrap();
+    op(core, Caller::Local, json!({"op":"setGrants","orchestratorId":bot,"grants":{"connectors":{id:{"reads":"off","writes":"off"}}}}))
+        .await
+        .unwrap();
+    bot
+}
+
+fn refused(gate: &zeron_mcp::Gate) -> bool {
+    matches!(gate, zeron_mcp::Gate::Refuse(_))
+}
+
+#[tokio::test]
+async fn the_gate_judges_a_connector_by_its_id_however_the_run_names_it() {
+    let (_temp, core) = core().await;
+    let (id, advertised) = stdio_connector(&core, "Linear Personal").await;
+    let bot = bot_with_off(&core, &id, false).await;
+    let none = json!({});
+    for name in [id.clone(), format!("id:{id}"), advertised.clone(), advertised.to_uppercase(), "linear personal".to_owned()] {
+        let gate = { let _rpc = core.rpc_service(); super::actions::decide(&core.orchestration, &bot, &name, "list_issues", &none, None).await };
+        assert!(refused(&gate), "{name}: {gate:?}");
+    }
+    // A connector that can't be told: refused, never let through.
+    let gate = { let _rpc = core.rpc_service(); super::actions::decide(&core.orchestration, &bot, "nobody", "x", &none, None).await };
+    assert!(matches!(&gate, zeron_mcp::Gate::Refuse(why) if why.contains("not found")), "{gate:?}");
+    // The pool, by the name it advertises, and Zeron's own mcp_call.
+    let _rpc = core.rpc_service();
+    let scope = zeron_mcp::pool::SessionScope { chat_id: Some(bot.clone()), cwd: None, revocation: None };
+    let pool = core.mcp_servers.external_pool();
+    let called = pool.call_tool(&scope, advertised.clone(), "list_issues".into(), json!({})).await;
+    assert!(called.unwrap_err().contains("off"));
+    let origin = zeron_mcp::Origin { chat_id: Some(bot.clone()), allow_external_pool_calls: true, ..Default::default() };
+    let tools = zeron_mcp::Tools::with_pool(
+        std::sync::Arc::new(zeron_mcp::Zeron::with_client(
+            zeron_rpc::memory_client(zeron_rpc::agent_service(core.rpc_service(), bot.clone())),
+            origin,
+        )),
+        Some(pool),
+    );
+    let called = tools.call("mcp_call", json!({"server": advertised, "tool": "list_issues", "arguments": {}})).await;
+    assert!(format!("{called:?}").contains("off"), "{called:?}");
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_bots_children_crew_and_its_chat_with_orchestrators_off_are_all_judged() {
+    let (_temp, core) = core().await;
+    let (id, _) = stdio_connector(&core, "Mail").await;
+    let bot = bot_with_off(&core, &id, true).await;
+    let none = json!({});
+    let decide = |chat: String| {
+        let core = &core;
+        let none = &none;
+        let id = id.clone();
+        async move {
+            let _rpc = core.rpc_service();
+            super::actions::decide(&core.orchestration, &chat, &id, "send", none, None).await
+        }
+    };
+    // A plain child it made, and a crew thread.
+    chat(&core, "child", "Child", Some((bot.as_str(), "subagent"))).await;
+    chat(&core, "helper", "Helper", None).await;
+    op(&core, Caller::Local, json!({"op":"addToCrew","orchestratorId":bot,"chatId":"helper"})).await.unwrap();
+    chat(&core, "grandchild", "Grandchild", Some(("child", "subagent"))).await;
+    for chat in [bot.clone(), "child".into(), "grandchild".into(), "helper".into()] {
+        assert!(refused(&decide(chat.clone()).await), "{chat}");
+    }
+    // Not a bot's: let through.
+    chat(&core, "plain", "Plain", None).await;
+    assert_eq!(decide("plain".into()).await, zeron_mcp::Gate::Go);
+    // Orchestrators off: its grants still hold.
+    core.set_orchestrators(false).await;
+    assert!(refused(&decide(bot.clone()).await));
+    assert!(refused(&decide("child".into()).await));
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_local_program_connector_a_bot_may_not_call_freely_is_never_handed_to_its_run() {
+    let (_temp, core) = core().await;
+    let (id, advertised) = stdio_connector(&core, "Notes").await;
+    let bot = bot_with_off(&core, &id, false).await;
+    chat(&core, "plain", "Plain", None).await;
+    let names = |chat: &str| {
+        let _rpc = core.rpc_service();
+        core.mcp_servers.extra_mcp_server_descriptors(None, Some(chat)).into_iter().map(|s| s.name).collect::<Vec<_>>()
+    };
+    assert!(!names(&bot).contains(&advertised), "withheld from the bot");
+    let view = core.mcp_servers.snapshot().servers.into_iter().find(|s| s.id == id).unwrap();
+    assert!(!view.enforced, "a local program: a shell can run it past any gate");
+    assert!(names("plain").contains(&advertised), "a plain chat's as before");
+    // Allowed in full: handed to the bot as well.
+    op(&core, Caller::Local, json!({"op":"setGrants","orchestratorId":bot,"grants":{"connectors":{id.clone():{"reads":"allowed","writes":"allowed"}}}}))
+        .await
+        .unwrap();
+    op(&core, Caller::Local, json!({"op":"setGrants","grants":{"connectors":{id:{"reads":"allowed","writes":"allowed"}}}}))
+        .await
+        .unwrap();
+    assert!(names(&bot).contains(&advertised));
+    core.sessions.shutdown().await;
+}
+
+/// A local program connector whose id is `id`.
+async fn connector_with_id(core: &crate::EngineCore, id: &str) {
+    core.mcp_servers
+        .handle_rpc(zeron_rpc::methods::UPSERT_MCP_SERVER, json!({"id":id,"name":id,"transport":"stdio","command":"/bin/false"}))
+        .await
+        .unwrap();
+    assert!(core.mcp_servers.snapshot().servers.iter().any(|s| s.id == id), "{id}");
+}
+
+#[tokio::test]
+async fn an_outside_event_taints_the_bots_whole_turn_its_crew_children_and_flow_steps() {
+    let (_temp, core) = core().await;
+    connector_with_id(&core, "gmail").await;
+    let bot = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Ops","goal":"g","deviceId":core.device_id}))
+        .await
+        .unwrap();
+    // Every write Allowed: only a taint makes one ask.
+    op(&core, Caller::Local, json!({"op":"setGrants","grants":{"connectors":{"gmail":{"reads":"allowed","writes":"allowed"}}}}))
+        .await
+        .unwrap();
+    chat(&core, "helper", "Helper", None).await;
+    op(&core, Caller::Local, json!({"op":"addToCrew","orchestratorId":bot,"chatId":"helper"})).await.unwrap();
+    chat(&core, "child", "Child", Some((bot.as_str(), "subagent"))).await;
+    let none = json!({});
+    for chat in [bot.as_str(), "helper", "child"] {
+        assert_eq!(decide(&core, chat, "send", &none).await, zeron_mcp::Gate::Go, "{chat}");
+    }
+    // A GitHub event, then the person's word in the same turn: still tainted.
+    turn_with(&core, &bot, zeron_doc::Injected::trigger("t", None, zeron_doc::injected::EXTERNAL, 0));
+    turn_with(&core, &bot, zeron_doc::Injected::of("steer"));
+    for chat in [bot.as_str(), "helper", "child"] {
+        assert!(matches!(decide(&core, chat, "send", &none).await, zeron_mcp::Gate::Held(_)), "{chat}");
+    }
+    // A flow run a GitHub trigger started: its action step is judged tainted.
+    let _rpc = core.rpc_service();
+    let gate = super::actions::decide_on(&core.rpc_service(), "plain-none", "gmail", "send", &none, None, super::actions::Taint::External).await;
+    assert_eq!(gate, zeron_mcp::Gate::Go, "not a bot's");
+    let gate = super::actions::decide_on(&core.rpc_service(), &bot, "gmail", "send", &none, None, super::actions::Taint::External).await;
+    assert!(matches!(gate, zeron_mcp::Gate::Held(_)));
     core.sessions.shutdown().await;
 }

@@ -216,6 +216,10 @@ pub struct FlowRun {
     pub bot_id: String,
     #[serde(default, skip_serializing_if = "StartedBy::is_person")]
     pub started_by: StartedBy,
+    /// How far what started it is trusted ("person", "agent", "external"):
+    /// every step of the run carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taint: Option<String>,
     /// The flow as it was when the run started (later edits don't change it).
     pub flow: Workflow,
     /// What the run is for, in the person's words.

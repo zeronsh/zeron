@@ -1793,7 +1793,7 @@ impl SessionsEngine {
             code_mode,
             zeron_mcp_only,
             delegation,
-            extra_mcp_key: self.inner.expected_extra_mcp_key(harness_id, &request),
+            extra_mcp_key: self.inner.expected_extra_mcp_key(harness_id, Some(&chat_id), &request),
             tools_mode: self.inner.zeron_tools_mode(harness_id, &request),
         });
         enum FreshBail {
@@ -2043,7 +2043,7 @@ impl SessionsEngine {
         if self.turn_in_flight(chat_id) || self.holds_background_work(chat_id) {
             return false;
         }
-        let current = self.inner.expected_extra_mcp_key(harness_id, request);
+        let current = self.inner.expected_extra_mcp_key(harness_id, Some(chat_id), request);
         if &current == started {
             return false;
         }
@@ -4166,11 +4166,7 @@ impl Inner {
         origin: Option<&zeron_mcp::Origin>,
         include_managed_external: bool,
     ) -> (Vec<zeron_proto::McpServer>, Vec<zeron_mcp::http::Grant>) {
-        let mut out = self
-            .plugins
-            .get()
-            .map(crate::plugins::Plugins::native_mcp_servers)
-            .unwrap_or_default();
+        let mut out = self.plugin_mcp_servers(origin.and_then(|o| o.chat_id.as_deref()));
         let mut grants = Vec::new();
         let mut seen: std::collections::HashSet<String> = out
             .iter()
@@ -4194,19 +4190,28 @@ impl Inner {
         (out, grants)
     }
 
+    /// The plugins' own MCP servers for `chat`'s run. A plugin's server runs
+    /// past every gate: a bot's run is handed one only when its grants allow
+    /// all of it.
+    fn plugin_mcp_servers(&self, chat: Option<&str>) -> Vec<zeron_proto::McpServer> {
+        let mut out = self.plugins.get().map(crate::plugins::Plugins::native_mcp_servers).unwrap_or_default();
+        if let (Some(chat), Some(servers)) = (chat, self.mcp_servers.get()) {
+            use zeron_mcp::ActionGate as _;
+            out.retain(|s| !servers.withholds(chat, &s.name));
+        }
+        out
+    }
+
     pub(super) fn expected_extra_mcp_key(
         &self,
         harness_id: HarnessId,
+        chat: Option<&str>,
         request: &RunRequest,
     ) -> [u8; 32] {
         let access = request.effective_access();
         let mode = self.zeron_tools_mode_for_access(harness_id, access);
         let include = self.include_managed_external_mcp_for(mode, access);
-        let mut out = self
-            .plugins
-            .get()
-            .map(crate::plugins::Plugins::native_mcp_servers)
-            .unwrap_or_default();
+        let mut out = self.plugin_mcp_servers(chat);
         let mut seen: std::collections::HashSet<String> =
             out.iter().map(|s| s.name.clone()).collect();
         seen.insert("zeron".to_owned());
@@ -4214,7 +4219,7 @@ impl Inner {
             && let Some(mcp_servers) = self.mcp_servers.get()
         {
             let endpoint = lock(&self.mcp_endpoint).clone();
-            for server in mcp_servers.extra_mcp_server_descriptors(endpoint.as_deref()) {
+            for server in mcp_servers.extra_mcp_server_descriptors(endpoint.as_deref(), chat) {
                 if seen.insert(server.name.clone()) {
                     out.push(server);
                 }
@@ -6250,7 +6255,7 @@ async fn drive_run(
     inner.refresh_mcp_servers_for_run().await;
     let expected_access = request.effective_access();
     let expected_tools_mode = inner.zeron_tools_mode_for_access(harness_id, expected_access);
-    let expected_extra_mcp_key = inner.expected_extra_mcp_key(harness_id, &request);
+    let expected_extra_mcp_key = inner.expected_extra_mcp_key(harness_id, Some(&chat_id), &request);
     let expected_instructions = inner.zeron_system_instructions(
         &chat_id,
         expected_tools_mode,
@@ -10803,7 +10808,7 @@ pub(crate) mod tests {
             assert_eq!(
                 sessions
                     .inner
-                    .expected_extra_mcp_key(HarnessId::Codex, &sandboxed_req),
+                    .expected_extra_mcp_key(HarnessId::Codex, None, &sandboxed_req),
                 extra_mcp_digest(&stamped_auto),
                 "expected and stamped extra_mcp digests must match identically for restricted Codex"
             );
@@ -10821,6 +10826,7 @@ pub(crate) mod tests {
             assert_eq!(
                 sessions.inner.expected_extra_mcp_key(
                     HarnessId::ClaudeCode,
+                    None,
                     &RunRequest {
                         prompt: "hi".into(),
                         harness: Some(HarnessId::ClaudeCode),

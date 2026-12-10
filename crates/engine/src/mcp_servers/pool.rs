@@ -757,6 +757,13 @@ impl McpClientPool {
         Arc::new(Self { inner })
     }
 
+    /// The id of the connector `query` names, resolved as every call
+    /// resolves it (its agent name, `id:<id>`, its id, or its one display
+    /// name).
+    pub fn resolve_id(&self, query: &str) -> Result<String, String> {
+        self.inner.resolve_server(query).map(|view| view.id)
+    }
+
     pub fn invalidate_server(&self, server_id: &str) {
         let removed_catalogs: Vec<Arc<CatalogSlot>> = {
             let mut map = lock(&self.inner.catalogs);

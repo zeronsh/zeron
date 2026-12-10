@@ -213,7 +213,14 @@ impl EngineRpc {
     /// `startFlow`: run bot `id`'s flow `flow_id` (absent: its only one)
     /// for `task` (see the module doc). A flow runs once at a time. Replies
     /// `{run}`.
-    pub(crate) fn start_flow(&self, id: &str, flow_id: Option<&str>, task: &str, by: model::StartedBy) -> Result<Value, RpcError> {
+    pub(crate) fn start_flow(
+        &self,
+        id: &str,
+        flow_id: Option<&str>,
+        task: &str,
+        by: model::StartedBy,
+        taint: super::actions::Taint,
+    ) -> Result<Value, RpcError> {
         let orch = self.orchestration().clone();
         let _flow = orch.lock_flow();
         let task = task.trim();
@@ -266,6 +273,7 @@ impl EngineRpc {
                 flow_id: chosen.id.clone(),
                 bot_id: id.to_owned(),
                 started_by: by,
+                taint: Some(taint.word().to_owned()),
                 flow: flow.clone(),
                 task: task.to_owned(),
                 state: RunState::Running,
@@ -609,7 +617,9 @@ impl EngineRpc {
         self.step_is_on(bot, run_id, &step.id, card_id, now);
         // (Its `report` names the step's card: a bot has no crew row saying it.)
         let prompt = format!("{prompt} Give `item` {card_id} with it.");
-        deliver(self, bot, &prompt, None, When::Next, Some(zeron_doc::Injected::on_card(card_id)))?;
+        // (The run's taint rides its step: the bot's turn is judged by it.)
+        let said = zeron_doc::Injected { taint: run.taint.clone(), ..zeron_doc::Injected::on_card(card_id) };
+        deliver(self, bot, &prompt, None, When::Next, Some(said))?;
         self.derive_cards(&[card_id.to_owned()], Mover::Engine, now);
         Ok(())
     }
@@ -650,6 +660,7 @@ impl EngineRpc {
             return Err(failed("The engine is stopping"));
         };
         let (bot, card) = (bot.to_owned(), card_id.to_owned());
+        let taint = super::actions::Taint::of(run.taint.as_deref());
         let summary_of = |text: &str| one_line(text, 140);
         orch.spawn(async move {
             let outcome = match (elsewhere, servers) {
@@ -658,7 +669,7 @@ impl EngineRpc {
                 (None, Some(servers)) => {
                     // (What the bot may use decides: held, the step waits
                     // for the person, whose answer ends it.)
-                    match super::actions::decide_on(&rpc, &bot, &call.server, &call.tool, &args, Some(&card)).await {
+                    match super::actions::decide_on(&rpc, &bot, &call.server, &call.tool, &args, Some(&card), taint).await {
                         zeron_mcp::Gate::Held(_) => return,
                         zeron_mcp::Gate::Refuse(why) => Err(why),
                         zeron_mcp::Gate::Go => {
@@ -1045,6 +1056,7 @@ mod tests {
             flow_id: String::new(),
             bot_id: String::new(),
             started_by: Default::default(),
+            taint: None,
             flow,
             task: "Ship it".into(),
             state: RunState::Running,
@@ -1143,11 +1155,11 @@ mod tests {
         let (rt1, rt2) = (rt.clone(), rt);
         let t1 = std::thread::spawn(move || {
             let _g = rt1.enter();
-            r1.start_flow(&id1, None, "Ship feature", Default::default())
+            r1.start_flow(&id1, None, "Ship feature", Default::default(), super::super::actions::Taint::Person)
         });
         let t2 = std::thread::spawn(move || {
             let _g = rt2.enter();
-            r2.start_flow(&id2, None, "Ship feature", Default::default())
+            r2.start_flow(&id2, None, "Ship feature", Default::default(), super::super::actions::Taint::Person)
         });
         let results = [t1.join().unwrap(), t2.join().unwrap()];
         let winners: Vec<String> = results
@@ -1211,7 +1223,7 @@ mod tests {
         );
 
         // Start replacement run 2; a stale report from run 1 must not affect run 2.
-        let run2_id = rpc.start_flow(&orch_id, None, "Replacement task", Default::default()).unwrap()["run"]
+        let run2_id = rpc.start_flow(&orch_id, None, "Replacement task", Default::default(), super::super::actions::Taint::Person).unwrap()["run"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -1277,7 +1289,7 @@ mod tests {
             row.workflow = Some(gated_flow);
             doc.upsert_orchestrator(&row);
         });
-        let run3_id = rpc.start_flow(&orch_id, None, "Gated task", Default::default()).unwrap()["run"]
+        let run3_id = rpc.start_flow(&orch_id, None, "Gated task", Default::default(), super::super::actions::Taint::Person).unwrap()["run"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -1352,7 +1364,7 @@ mod tests {
             row.workflow = Some(review());
             doc.upsert_orchestrator(&row);
         });
-        rpc.start_flow(&orch_id, None, "Ship feature", Default::default()).unwrap();
+        rpc.start_flow(&orch_id, None, "Ship feature", Default::default(), super::super::actions::Taint::Person).unwrap();
         let run = core.orchestration.orchestrator(&orch_id).unwrap().flow_run.unwrap();
         let (card, thread) = (run.cards["2"].clone(), run.threads["2"].clone());
         let report = |id: &str, state: ReportState, summary: &str| Report {

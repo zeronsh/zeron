@@ -66,62 +66,174 @@ impl zeron_mcp::ActionGate for Gate {
             (self.orchestration.clone(), chat_id.to_owned(), server.to_owned(), tool.to_owned(), arguments.clone());
         Box::pin(async move { decide(&orchestration, &chat, &server, &tool, &args, None).await })
     }
+
+    fn governs(&self, chat_id: &str) -> bool {
+        governed(&self.orchestration, chat_id)
+    }
+
+    fn withholds(&self, chat_id: &str, server_id: &str) -> bool {
+        match self.orchestration.rpc() {
+            Some(rpc) => withholds(&rpc, chat_id, server_id),
+            None => governed(&self.orchestration, chat_id),
+        }
+    }
+
+    fn off(&self, chat_id: &str, server_id: &str, tool: &str, read_only: Option<bool>) -> bool {
+        self.orchestration.rpc().is_some_and(|rpc| off(&rpc, chat_id, server_id, tool, read_only))
+    }
 }
 
-/// The bot whose grants `chat`'s runs work under: its own row, or its
-/// crew's orchestrator.
-fn bot_of(orchestration: &Orchestration, chat: &str) -> Option<Orchestrator> {
-    let id = match orchestration.role_of(chat) {
-        super::ChatRole::Orchestrator { id } | super::ChatRole::Crew { orchestrator_id: id, .. } => id,
-        _ => return None,
+/// How far a turn is trusted, the weakest first: the strongest one met on
+/// the way to a call is the call's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Taint {
+    Person,
+    Agent,
+    External,
+}
+
+impl Taint {
+    pub(crate) fn of(word: Option<&str>) -> Taint {
+        match word {
+            Some(zeron_doc::injected::EXTERNAL) => Taint::External,
+            Some(zeron_doc::injected::AGENT) => Taint::Agent,
+            _ => Taint::Person,
+        }
+    }
+
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Taint::Person => zeron_doc::injected::PERSON,
+            Taint::Agent => zeron_doc::injected::AGENT,
+            Taint::External => zeron_doc::injected::EXTERNAL,
+        }
+    }
+}
+
+/// What a chat's calls answer to: the bot whose grants judge them, and the
+/// strongest taint met on the way.
+pub(crate) struct Governor {
+    pub bot: Orchestrator,
+    pub taint: Taint,
+}
+
+/// The most chats walked to find a chat's bot.
+const CHAIN_MAX: usize = 16;
+
+/// The stamps on `chat`'s current turn: the strongest taint, and the chat
+/// that sent it, when another chat did.
+fn turn_of(rpc: &EngineRpc, chat: &str) -> (Taint, Option<String>) {
+    let started = rpc
+        .sessions_ref()
+        .watch_sessions()
+        .borrow()
+        .iter()
+        .find(|s| s.chat_id == chat && matches!(s.status, zeron_proto::SessionStatus::Working | zeron_proto::SessionStatus::AwaitingInput))
+        .and_then(|s| s.started_at);
+    let Ok(handle) = rpc.doc_host_ref().open(chat) else { return (Taint::Person, None) };
+    let Ok(entries) = handle.doc().read_entries_shared() else { return (Taint::Person, None) };
+    // Its turn: the messages since its run began; not running, those after
+    // its last answer (what its next turn starts with).
+    let turn: Vec<_> = match started {
+        Some(at) => entries
+            .iter()
+            .rev()
+            .take_while(|e| e.created_at >= at.timestamp_millis())
+            .filter(|e| e.role == zeron_doc::MessageRole::User)
+            .collect(),
+        None => entries.iter().rev().take_while(|e| e.role == zeron_doc::MessageRole::User).collect(),
     };
-    orchestration.orchestrator(&id).filter(|o| o.kind == OrchestratorKind::Standard)
+    let mut taint = Taint::Person;
+    let mut sender = None;
+    for e in turn {
+        for p in &e.parts {
+            if let zeron_doc::MessagePart::Injected { injected, .. } = p {
+                taint = taint.max(Taint::of(injected.taint.as_deref()));
+                if sender.is_none() && matches!(injected.kind.as_str(), zeron_doc::injected::BOT_MESSAGE | zeron_doc::injected::TRIGGER) {
+                    sender = injected.by.clone().filter(|by| by != YOU && by != chat);
+                }
+            }
+        }
+    }
+    (taint, sender)
 }
 
-/// A connector, by the id or the name a run gave it: its id, and its
-/// tool's read-only hint.
-async fn connector(rpc: &EngineRpc, chat: &str, server: &str, tool: &str) -> (String, Option<bool>) {
-    let Some(servers) = rpc.mcp_servers() else { return (server.to_owned(), None) };
+/// The taint of the flow run whose step `chat` works (a crew thread's card).
+fn run_taint(orchestration: &Orchestration, chat: &str) -> Taint {
+    let Some(card) = orchestration.crew_of(chat).and_then(|m| m.item_id).and_then(|i| orchestration.item(&i)) else {
+        return Taint::Person;
+    };
+    let Some(step) = card.flow else { return Taint::Person };
+    let run = orchestration.workspace().read_orchestration_with(|doc| doc.flow_run(&step.run));
+    Taint::of(run.and_then(|r| r.taint).as_deref())
+}
+
+/// The bot `chat`'s calls answer to: its own, its crew's orchestrator, or
+/// (walking up) that of the chat whose message its turn carries, else its
+/// parent's. With the strongest taint met on the way. `None`: no bot's.
+pub(crate) fn governor(rpc: &EngineRpc, chat: &str) -> Option<Governor> {
+    let orchestration = rpc.orchestration();
+    let mut taint = Taint::Person;
+    let mut at = chat.to_owned();
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..CHAIN_MAX {
+        if !seen.insert(at.clone()) {
+            return None;
+        }
+        let (here, sender) = turn_of(rpc, &at);
+        taint = taint.max(here).max(run_taint(orchestration, &at));
+        let bot = match orchestration.role_of(&at) {
+            super::ChatRole::Orchestrator { id } => Some(id),
+            // (A crew thread works for its bot's turn: that turn's taint too.)
+            super::ChatRole::Crew { orchestrator_id: id, .. } => {
+                taint = taint.max(turn_of(rpc, &id).0);
+                Some(id)
+            }
+            _ => None,
+        };
+        if let Some(bot) = bot.and_then(|id| orchestration.orchestrator(&id)).filter(|o| o.kind == OrchestratorKind::Standard) {
+            return Some(Governor { bot, taint });
+        }
+        let parent = || rpc.workspace_host().chat(&at).ok().flatten().and_then(|c| c.parent_chat_id);
+        at = sender.or_else(parent)?;
+    }
+    None
+}
+
+/// Whether `chat` is a bot's (its calls are judged): without the engine's
+/// services, by its own row only.
+pub(crate) fn governed(orchestration: &Orchestration, chat: &str) -> bool {
+    match orchestration.rpc() {
+        Some(rpc) => governor(&rpc, chat).is_some(),
+        None => orchestration.role_of(chat).orchestrator_id().is_some(),
+    }
+}
+
+/// A connector, by the id or name a run gave it, resolved as the pool
+/// resolves it: its id, and its tool's read-only hint. `Err`: no such
+/// connector here.
+async fn connector(rpc: &EngineRpc, chat: &str, server: &str, tool: &str) -> Result<(String, Option<bool>), String> {
+    let servers = rpc.mcp_servers().ok_or("this machine has no connectors")?;
     let pool = servers.pool();
-    let id = zeron_mcp::ExternalMcpPool::list_servers(&*pool)
-        .await
-        .into_iter()
-        .find(|s| s.id == server || s.name == server)
-        .map_or_else(|| server.to_owned(), |s| s.id);
+    let id = pool.resolve_id(server)?;
     let scope = zeron_mcp::pool::SessionScope { chat_id: Some(chat.to_owned()), cwd: None, revocation: None };
-    let read_only = zeron_mcp::ExternalMcpPool::list_tools(&*pool, &scope, Some(server.to_owned()), None, false)
+    let read_only = zeron_mcp::ExternalMcpPool::list_tools(&*pool, &scope, Some(format!("id:{id}")), None, false)
         .await
         .ok()
         .and_then(|tools| tools.into_iter().find(|t| t.name == tool))
         .and_then(|t| t.read_only);
-    (id, read_only)
+    Ok((id, read_only))
 }
 
-/// Whether `chat`'s current turn carries an outside event.
-fn tainted(rpc: &EngineRpc, chat: &str) -> bool {
-    let Ok(handle) = rpc.doc_host_ref().open(chat) else { return false };
-    let Ok(entries) = handle.doc().read_entries_shared() else { return false };
-    entries
-        .iter()
-        .rev()
-        .find(|e| e.role == zeron_doc::MessageRole::User)
-        .is_some_and(|e| {
-            e.parts.iter().any(|p| {
-                matches!(p, zeron_doc::MessagePart::Injected { injected, .. } if injected.taint.as_deref() == Some(zeron_doc::injected::EXTERNAL))
-            })
-        })
-}
-
-/// The level of `tool` on `server` for `bot`, as its run in `chat` meets it.
-async fn level_for(rpc: &EngineRpc, chat: &str, bot: &Orchestrator, server: &str, tool: &str) -> (String, Level) {
-    let (id, read_only) = connector(rpc, chat, server, tool).await;
+/// The level `governor`'s bot has for `tool` on connector `id`.
+fn level_of(rpc: &EngineRpc, governor: &Governor, id: &str, tool: &str, read_only: Option<bool>, taint: Taint) -> Level {
     let defaults = rpc.orchestration().workspace().read_orchestration_with(|doc| doc.default_grants());
-    let level = Grants::effective(&defaults, &bot.grants).level(&id, tool, read_only, tainted(rpc, chat));
-    (id, level)
+    Grants::effective(&defaults, &governor.bot.grants).level(id, tool, read_only, taint == Taint::External)
 }
 
 /// The gate's say on `chat`'s call of `tool` on `server` (`card`: a flow's
-/// action step's card, whose result the call ends).
+/// action step's card, whose result the call ends). Grants apply whether
+/// Orchestrators is on or off; whatever can't be judged is refused.
 pub(crate) async fn decide(
     orchestration: &Orchestration,
     chat: &str,
@@ -130,16 +242,14 @@ pub(crate) async fn decide(
     args: &Value,
     card: Option<&str>,
 ) -> zeron_mcp::Gate {
-    if !orchestration.is_on() || bot_of(orchestration, chat).is_none() {
-        return zeron_mcp::Gate::Go;
-    }
     match orchestration.rpc() {
-        Some(rpc) => decide_on(&rpc, chat, server, tool, args, card).await,
-        None => zeron_mcp::Gate::Refuse("Zeron is stopping: a bot's calls wait for it".into()),
+        Some(rpc) => decide_on(&rpc, chat, server, tool, args, card, Taint::Person).await,
+        None if governed(orchestration, chat) => zeron_mcp::Gate::Refuse("Zeron is stopping: a bot's calls wait for it".into()),
+        None => zeron_mcp::Gate::Go,
     }
 }
 
-/// [`decide`], on `rpc`.
+/// [`decide`], on `rpc`; `taint`: the run's, when the call is a flow's.
 pub(crate) async fn decide_on(
     rpc: &EngineRpc,
     chat: &str,
@@ -147,23 +257,38 @@ pub(crate) async fn decide_on(
     tool: &str,
     args: &Value,
     card: Option<&str>,
+    taint: Taint,
 ) -> zeron_mcp::Gate {
-    let orchestration = rpc.orchestration();
-    if !orchestration.is_on() {
-        return zeron_mcp::Gate::Go;
-    }
-    let Some(bot) = bot_of(orchestration, chat) else {
+    let Some(governor) = governor(rpc, chat) else {
         return zeron_mcp::Gate::Go;
     };
-    let (id, level) = level_for(rpc, chat, &bot, server, tool).await;
-    match level {
+    let (id, read_only) = match connector(rpc, chat, server, tool).await {
+        Ok(found) => found,
+        Err(why) => return zeron_mcp::Gate::Refuse(format!("{tool}: {why}")),
+    };
+    match level_of(rpc, &governor, &id, tool, read_only, governor.taint.max(taint)) {
         Level::Allowed => zeron_mcp::Gate::Go,
-        Level::Ask => match hold(rpc, chat, &bot, &id, tool, args, card, Utc::now()) {
+        Level::Ask => match hold(rpc, chat, &governor.bot, &id, tool, args, card, Utc::now()) {
             Ok(said) => zeron_mcp::Gate::Held(said),
             Err(error) => zeron_mcp::Gate::Refuse(format!("{tool} asks the person first, and couldn't be held: {error}")),
         },
-        Level::Off | Level::Other => zeron_mcp::Gate::Refuse(format!("{tool} on {server} is off for {}", bot.name)),
+        Level::Off | Level::Other => zeron_mcp::Gate::Refuse(format!("{tool} on {server} is off for {}", governor.bot.name)),
     }
+}
+
+/// Whether `chat` (a bot's) mustn't be handed connector `server_id` to call
+/// directly: some level of it asks or is off, which only a gated route
+/// keeps.
+pub(crate) fn withholds(rpc: &EngineRpc, chat: &str, server_id: &str) -> bool {
+    let Some(governor) = governor(rpc, chat) else { return false };
+    let defaults = rpc.orchestration().workspace().read_orchestration_with(|doc| doc.default_grants());
+    Grants::effective(&defaults, &governor.bot.grants).restricts(server_id) || governor.taint == Taint::External
+}
+
+/// Whether `tool` of connector `server_id` is off for `chat` (a bot's): it
+/// isn't offered.
+pub(crate) fn off(rpc: &EngineRpc, chat: &str, server_id: &str, tool: &str, read_only: Option<bool>) -> bool {
+    governor(rpc, chat).is_some_and(|g| matches!(level_of(rpc, &g, server_id, tool, read_only, g.taint), Level::Off | Level::Other))
 }
 
 /// `args` as the person is shown them: long texts cut.
@@ -397,8 +522,11 @@ async fn apply(rpc: &EngineRpc, chat: &str, mut action: HeldAction) {
     }
     match &resolution.verdict {
         ActionVerdict::Approve => {
-            let level = match &bot {
-                Some(bot) => level_for(rpc, chat, bot, &action.server, &action.tool).await.1,
+            let level = match governor(rpc, chat) {
+                Some(g) => match connector(rpc, chat, &format!("id:{}", action.server), &action.tool).await {
+                    Ok((id, read_only)) => level_of(rpc, &g, &id, &action.tool, read_only, Taint::Person),
+                    Err(_) => Level::Off,
+                },
                 None => Level::Off,
             };
             if !matches!(level, Level::Ask | Level::Allowed) {

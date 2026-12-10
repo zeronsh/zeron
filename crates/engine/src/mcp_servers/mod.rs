@@ -169,6 +169,18 @@ impl zeron_mcp::ActionGate for McpServers {
             None => Box::pin(async { zeron_mcp::Gate::Go }),
         }
     }
+
+    fn governs(&self, chat_id: &str) -> bool {
+        self.action_gate.get().is_some_and(|g| g.governs(chat_id))
+    }
+
+    fn withholds(&self, chat_id: &str, server_id: &str) -> bool {
+        self.action_gate.get().is_some_and(|g| g.withholds(chat_id, server_id))
+    }
+
+    fn off(&self, chat_id: &str, server_id: &str, tool: &str, read_only: Option<bool>) -> bool {
+        self.action_gate.get().is_some_and(|g| g.off(chat_id, server_id, tool, read_only))
+    }
 }
 
 impl zeron_mcp::ExternalMcpPool for GatedPool {
@@ -187,7 +199,22 @@ impl zeron_mcp::ExternalMcpPool for GatedPool {
         search: Option<String>,
         refresh: bool,
     ) -> zeron_mcp::PoolFuture<Result<Vec<zeron_mcp::PooledToolSummary>, String>> {
-        self.servers.pool().list_tools(scope, server, search, refresh)
+        use zeron_mcp::ActionGate as _;
+        let (servers, scope) = (self.servers.clone(), scope.clone());
+        Box::pin(async move {
+            let pool = servers.pool();
+            let tools = pool.list_tools(&scope, server, search, refresh).await?;
+            // (A bot isn't offered a tool that is off for it.)
+            let Some(chat) = scope.chat_id.as_deref().filter(|c| !c.is_empty() && servers.governs(c)) else {
+                return Ok(tools);
+            };
+            Ok(tools
+                .into_iter()
+                .filter(|t| {
+                    pool.resolve_id(&t.server).is_ok_and(|id| !servers.off(chat, &id, &t.name, t.read_only))
+                })
+                .collect())
+        })
     }
 
     fn tool_schema(
@@ -1018,20 +1045,24 @@ impl McpServers {
         endpoint: Option<&zeron_mcp::http::McpHttpServer>,
         origin: Option<&zeron_mcp::Origin>,
     ) -> (Vec<McpServer>, Vec<zeron_mcp::http::Grant>) {
-        self.build_extra_mcp_servers(endpoint, origin, true)
+        let chat = origin.and_then(|o| o.chat_id.as_deref());
+        self.build_extra_mcp_servers(endpoint, origin, chat, true)
     }
 
+    /// What [`Self::extra_mcp_servers`] hands `chat`'s run, without grants.
     pub fn extra_mcp_server_descriptors(
         &self,
         endpoint: Option<&zeron_mcp::http::McpHttpServer>,
+        chat: Option<&str>,
     ) -> Vec<McpServer> {
-        self.build_extra_mcp_servers(endpoint, None, false).0
+        self.build_extra_mcp_servers(endpoint, None, chat, false).0
     }
 
     fn build_extra_mcp_servers(
         &self,
         endpoint: Option<&zeron_mcp::http::McpHttpServer>,
         origin: Option<&zeron_mcp::Origin>,
+        chat: Option<&str>,
         mint_grants: bool,
     ) -> (Vec<McpServer>, Vec<zeron_mcp::http::Grant>) {
         let mut out = Vec::new();
@@ -1056,6 +1087,10 @@ impl McpServers {
                 .unwrap_or_else(|| id.to_owned())
         };
 
+        let withheld = |id: &str| {
+            use zeron_mcp::ActionGate as _;
+            chat.is_some_and(|chat| self.withholds(chat, id))
+        };
         let make_gateway_server =
             |id: &str| -> Option<(McpServer, Option<zeron_mcp::http::Grant>)> {
                 let ep = endpoint?;
@@ -1127,6 +1162,12 @@ impl McpServers {
                     let Some(command) = server.command.filter(|c| !c.trim().is_empty()) else {
                         continue;
                     };
+                    // A local program runs past every gate: a bot whose
+                    // grants ask or refuse anything of it reaches it only
+                    // through Zeron's pool, which judges each call.
+                    if withheld(&server.id) {
+                        continue;
+                    }
                     if !seen.insert(server.id.clone()) {
                         continue;
                     }

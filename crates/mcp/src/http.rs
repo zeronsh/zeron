@@ -90,6 +90,7 @@ pub enum Gate {
 /// grant), asked where a call's name and arguments are read: the gateway's
 /// `tools/call` here, and every call of the engine's pool.
 pub trait ActionGate: Send + Sync {
+    /// `server`: a connector's id (`id:<id>`) or a name it is known by.
     fn gate(
         &self,
         chat_id: &str,
@@ -97,6 +98,18 @@ pub trait ActionGate: Send + Sync {
         tool: &str,
         arguments: &Value,
     ) -> Pin<Box<dyn Future<Output = Gate> + Send>>;
+
+    /// Whether `chat_id`'s calls are judged at all (a bot's): what can't be
+    /// read of one is refused.
+    fn governs(&self, chat_id: &str) -> bool;
+
+    /// Whether `chat_id` mustn't be handed connector `server_id` to call
+    /// directly, past every gate.
+    fn withholds(&self, chat_id: &str, server_id: &str) -> bool;
+
+    /// Whether `tool` of connector `server_id` is off for `chat_id`: not
+    /// offered.
+    fn off(&self, chat_id: &str, server_id: &str, tool: &str, read_only: Option<bool>) -> bool;
 }
 
 struct InFlightCall {
@@ -852,6 +865,15 @@ struct Inner {
 }
 
 impl Inner {
+    /// Whether `grant`'s chat is a bot's, its calls judged.
+    fn governs(&self, grant: &GrantState) -> bool {
+        let gate = lock(&self.action_gate).clone();
+        match (gate, grant.origin.chat_id.as_deref().filter(|c| !c.is_empty())) {
+            (Some(gate), Some(chat)) => gate.governs(chat),
+            _ => false,
+        }
+    }
+
     /// The engine's say on `grant`'s call of `tool` on `server` (go, with no
     /// gate or no chat).
     async fn gate(&self, grant: &GrantState, server: &str, tool: &str, arguments: &Value) -> Gate {
@@ -2052,16 +2074,29 @@ impl hyper::body::Body for RevocableBody {
 }
 
 /// The JSON-RPC answer to a `tools/call` in `body` the engine holds or
-/// refuses (`None`: the body goes on as it is).
+/// refuses (`None`: the body goes on as it is). A bot's chat's body that
+/// can't be read, or that is a batch, is refused whole.
 async fn gated_call(inner: &Inner, grant: &GrantState, server: &str, body: &Bytes) -> Option<Value> {
-    let call: Value = serde_json::from_slice(body).ok()?;
+    let governed = inner.governs(grant);
+    let refused = |id: Value, why: &str| {
+        Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32600, "message": why } }))
+    };
+    let call: Value = match serde_json::from_slice(body) {
+        Ok(call) => call,
+        Err(_) if governed && !body.is_empty() => return refused(Value::Null, "A bot's request must be one readable JSON-RPC message"),
+        Err(_) => return None,
+    };
+    if call.is_array() && governed {
+        return refused(Value::Null, "A bot's calls go one at a time: batched requests are refused");
+    }
     if call.get("method").and_then(Value::as_str) != Some("tools/call") {
         return None;
     }
-    let params = call.get("params")?;
-    let tool = params.get("name").and_then(Value::as_str)?;
-    let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-    let (text, is_error) = match inner.gate(grant, server, tool, &arguments).await {
+    let Some(tool) = call.pointer("/params/name").and_then(Value::as_str) else {
+        return governed.then(|| refused(call.get("id").cloned().unwrap_or(Value::Null), "A tool call names its tool")).flatten();
+    };
+    let arguments = call.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
+    let (text, is_error) = match inner.gate(grant, &format!("id:{server}"), tool, &arguments).await {
         Gate::Go => return None,
         Gate::Refuse(why) => (why, true),
         Gate::Held(said) => (said, false),

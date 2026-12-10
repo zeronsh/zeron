@@ -269,6 +269,7 @@ impl LocalMcpServer {
             last_error: self.last_error.clone(),
             scopes,
             updated_at: self.updated_at,
+            enforced: self.transport != McpTransport::Stdio,
         }
     }
 }

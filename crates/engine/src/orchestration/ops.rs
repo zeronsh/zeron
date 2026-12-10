@@ -578,7 +578,7 @@ impl EngineRpc {
                 started
             }
             OrchestrateOp::StartFlow { orchestrator_id, flow_id, task } => {
-                self.start_flow(&orchestrator_id, flow_id.as_deref(), &task, Default::default())
+                self.start_flow(&orchestrator_id, flow_id.as_deref(), &task, Default::default(), super::actions::Taint::Person)
             }
             OrchestrateOp::StopFlow { orchestrator_id, run_id } => self.stop_flow(&orchestrator_id, run_id.as_deref()),
             OrchestrateOp::PutTrigger { trigger } => self.put_trigger(trigger, now),
