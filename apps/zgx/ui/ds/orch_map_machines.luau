@@ -10,6 +10,9 @@
 --   Machines { world, chat, on_open_chat, on_open_orchestrator }
 
 local Icon = require("@self/icon")
+local Text = require("@self/text")
+local FadeText = require("@self/fade_text")
+local control = require("@self/control")
 local status = require("@self/status")
 local locale = require("@self/locale")
 local material = require("@self/material")
@@ -26,7 +29,7 @@ local M = {}
 
 local MIN_W = 300
 local GAP = 16
-local ROW_H = 28
+local ROW_H = control.SCALE.sm
 
 -- A CPU line's range to draw it in: its own, padded, a fifth at least.
 local function range_of(l: any): (number, number)
@@ -169,8 +172,9 @@ M.View = ui.component(function(props: {
 			items = "center",
 			rounded = "$radius.md",
 			relative = true,
-			bg = "#00000000",
-			hover = { bg = "$hover" },
+			bg = "transparent",
+			hover = control.wash(),
+			focus = control.ring_inset,
 			-- (Fading out: finished a while ago, ds/orch_map_visibility.)
 			opacity = function(): number
 				return t().opacity or 1
@@ -221,19 +225,18 @@ M.View = ui.component(function(props: {
 					orch = hue.Dot { hue = function(): number?
 						return line:get().hue
 					end, size = 9 },
-					idle = ui.div { w = 7, h = 7, rounded = "$radius.full", border = 1, border_color = "$text.tertiary" },
+					idle = ui.div { w = 7, h = 7, rounded = "$radius.full", border = control.HAIRLINE, border_color = "$text.tertiary" },
 					state = status.StatusIcon { kind = function(): any
 						return st()
 					end, size = 14 },
 				}),
 			},
-			ui.text {
+			FadeText {
 				function(): string
 					return t().title or ""
 				end,
 				min_w = 0,
 				shrink = 1,
-				truncate = true,
 				text_size = "$font.size.sm",
 				weight = if is_orch then "$font.weight.semibold" else nil,
 				color = function(): string
@@ -314,13 +317,13 @@ M.View = ui.component(function(props: {
 				pt = 6,
 				gap = "$space.1",
 				items = "center",
-				ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "folder", size = 12 } },
-				ui.text {
+				ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "folder", size = "xs" } },
+				Text {
 					function(): string
 						return line:get().name or ""
 					end,
-					text_size = "$font.size.xs",
-					color = "$text.tertiary",
+					style = "footnote",
+					tone = "tertiary",
 				},
 			}
 		elseif kind == "away" then
@@ -334,13 +337,12 @@ M.View = ui.component(function(props: {
 				hue.Dot { hue = function(): number?
 					return line:get().hue
 				end, size = 7 },
-				ui.text {
+				Text {
 					function(): string
 						return line:get().name or ""
 					end,
-					text_size = "$font.size.xs",
-					weight = "$font.weight.medium",
-					color = "$text.secondary",
+					style = "label",
+					tone = "secondary",
 				},
 			}
 		end
@@ -365,7 +367,7 @@ M.View = ui.component(function(props: {
 			gap = "$space.3",
 			rounded = "$radius.xl",
 			bg = material.pick("$zeron.settings.tint", "$zeron.settings.card"),
-			border = 1,
+			border = control.HAIRLINE,
 			border_color = "$zeron.settings.edge",
 			opacity = function(): number
 				return if m().online == false then 0.55 else 1
@@ -414,7 +416,7 @@ M.View = ui.component(function(props: {
 			}),
 			ui.show(function(): boolean
 				return (m().count or 0) == 0
-			end, ui.text { locale.t("ds.orch.map.idle"), text_size = "$font.size.xs", color = "$text.tertiary", pl = 4 }),
+			end, Text { locale.t("ds.orch.map.idle"), style = "footnote", tone = "tertiary", pl = 4 }),
 			ui.column {
 				w_full = true,
 				ui.each(lines, line_row, { key = function(l: Line): string

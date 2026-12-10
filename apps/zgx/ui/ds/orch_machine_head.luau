@@ -19,6 +19,8 @@
 --   MachineHead.word(d)   its platform, as a word
 
 local Icon = require("@self/icon")
+local Text = require("@self/text")
+local control = require("@self/control")
 local locale = require("@self/locale")
 local Counter = require("@self/orch_counter")
 local Block = require("@self/orch_block")
@@ -104,15 +106,15 @@ function M.MachineHead(props: Props): Node
 				name = function(): Icon.Name
 					return M.icon(props.device())
 				end,
-				size = 14,
+				size = "sm",
 			},
 			-- This device: a dot on its mark's corner, ringed in the card's
 			-- colour so it reads on any.
 			ui.show(props.here, ui.div {
 				class = "orch-machine-head-here",
 				absolute = true,
-				right = -3,
-				top = -3,
+				right = control.DOT_OUTSET,
+				top = control.DOT_OUTSET,
 				w = 8,
 				h = 8,
 				rounded = "$radius.full",
@@ -123,7 +125,7 @@ function M.MachineHead(props: Props): Node
 				tooltip = Tooltip { locale.t("ds.orch.map.this_device") },
 			}),
 		},
-		ui.text {
+		Text {
 			function(): string
 				return (props.device() or {}).name or ""
 			end,
@@ -131,9 +133,8 @@ function M.MachineHead(props: Props): Node
 			shrink = 0,
 			max_w = 220,
 			truncate = true,
-			text_size = "$font.size.sm",
-			weight = "$font.weight.medium",
-			color = "$text.primary",
+			style = "caption_strong",
+			tone = "primary",
 		},
 		-- Its platform: the first to give way.
 		ui.text {

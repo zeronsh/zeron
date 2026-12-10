@@ -11,6 +11,7 @@
 local face = require("@self/orch_face")
 local hue = require("@self/orch_hue")
 local Segmented = require("@self/segmented")
+local control = require("@self/control")
 
 local M = {}
 
@@ -33,10 +34,10 @@ local function tile(props: { id: string, hue: () -> number, value: () -> string,
 		items = "center",
 		justify = "center",
 		bg = function(): string
-			return if on() then "$zeron.selected.flat.bg" else "#00000000"
+			return if on() then "$zeron.selected.flat.bg" else "transparent"
 		end,
 		cursor = "pointer",
-		hover = { bg = "$hover" },
+		hover = control.wash(),
 		focus = { outline = 1, outline_offset = 1, outline_color = "$focus.ring" },
 		on_click = function()
 			props.on_pick(look)
@@ -101,10 +102,10 @@ function M.ColourChoice(props: { id: string, value: () -> number, on_pick: (numb
 				rounded = "$radius.full",
 				items = "center",
 				justify = "center",
-				bg = "#00000000",
-				border = 2,
+				bg = "transparent",
+				border = control.RING,
 				border_color = function(): string
-					return if chosen() then "$text.primary" else "#00000000"
+					return if chosen() then "$text.primary" else "transparent"
 				end,
 				cursor = "pointer",
 				hover = { border_color = "$border" },

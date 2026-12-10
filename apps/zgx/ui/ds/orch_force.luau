@@ -25,6 +25,7 @@ local IconButton = require("@self/icon_button").IconButton
 local HoverCard = require("@self/hover_card")
 local ForceCard = require("@self/orch_force_card")
 local Segmented = require("@self/segmented")
+local FadeText = require("@self/fade_text")
 local status = require("@self/status")
 local locale = require("@self/locale")
 local motion = require("@self/motion")
@@ -2643,7 +2644,7 @@ M.View = ui.component(function(props: {
 			gap = "$space.1",
 			items = "center",
 			ui.div { w = 8, h = 8, shrink = 0, rounded = "$radius.full", bg = if item.hue then ui.raw(item.color, "an orchestrator's own hue, in the machines' soft tone (ds/orch_hue)") else item.color },
-			ui.text { item.name or item.id, text_size = "$font.size.xs", color = "$text.secondary", truncate = true, max_w = 140 },
+			FadeText { item.name or item.id, style = "footnote", tone = "secondary", max_w = 140 },
 		}
 	end
 
