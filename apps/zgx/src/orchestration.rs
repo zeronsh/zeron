@@ -53,7 +53,7 @@
 //!                  images = { path_or_url }, recommendation? = { option? (1-based),
 //!                  label?, why? }, links = { { kind, label, target } }, context?,
 //!                  deferred_until?, action? = { id, label, server, tool, args_preview,
-//!                  exec_on, expires, digest, state = "held" | "running" | "done" |
+//!                  truncated, exec_on, expires, digest, state = "held" | "running" | "done" |
 //!                  "failed" | "expired" | "refused", outcome? } } },
 //!       dumps = { { id, text, state, routes = { { id, excerpt, span? = { from, to },
 //!                   target = { kind, id? }, intent, message, state,
@@ -70,6 +70,9 @@
 //!                      created, updated } },
 //!       trigger_states = { { trigger_id, last_fired?, next_due?, last_result? = { kind =
 //!                            "fired" | "skipped", reason? }, fired_today, updated } },
+//!       bot_states = { { bot_id, enforced, reasons = { text }, device, updated } }
+//!                    (whether a bot's approvals are enforced, as its host says; a bot
+//!                    with none: its machine hasn't said, maybe an older Zeron),
 //!       flows = { { id, bot_id, workflow, enabled, archived, created, updated } },
 //!       flow_runs = { flow_run (as above) } (every live run, and each flow's latest ended),
 //!       defaults = { connectors = { [server id] = { reads?, writes?, tools = { [tool] = level } } },
@@ -120,8 +123,8 @@ use zeron_proto::orchestration::frames::{Followed, Follower, Heard, Keyed, ListD
 use zeron_proto::orchestration::flow::{Flow, FlowEdge, FlowNode, FlowRun, Workflow};
 use zeron_proto::orchestration::board::{BoardCard, CardEvent};
 use zeron_proto::orchestration::{
-    ActionHead, Ask, CommEvent, CrewMember, DeviceLoad, Dump, Grants, MessageGrant, OrchestrationState, Orchestrator,
-    Route, RouteTarget, Score, Trigger, TriggerState, WorkItem, WorkLink,
+    ActionHead, Ask, BotState, CommEvent, CrewMember, DeviceLoad, Dump, Grants, MessageGrant, OrchestrationState, Orchestrator, Route,
+    RouteTarget, Score, Trigger, TriggerState, WorkItem, WorkLink,
 };
 use zgx_script::{ScriptHost, Value};
 
@@ -564,6 +567,9 @@ const PERSON_OPS: &[&str] = &[
     // dismissed.)
     "heldArgs",
     "resolveAction",
+    // (An expired held action asked again; a bot proposed from a sentence.)
+    "askAgain",
+    "proposeBot",
     "addToCrew",
     "releaseFromCrew",
     // (A chat put on the board: its card, made if it has none open.)
@@ -871,6 +877,7 @@ fn loading_value() -> Value {
         ("dumps", none()),
         ("triggers", none()),
         ("trigger_states", none()),
+        ("bot_states", none()),
         ("flows", none()),
         ("flow_runs", none()),
     ])
@@ -946,6 +953,7 @@ struct RowValues {
     dumps: Collection,
     triggers: Collection,
     trigger_states: Collection,
+    bot_states: Collection,
     flows: Collection,
     flow_runs: Collection,
 }
@@ -960,6 +968,7 @@ impl RowValues {
         self.dumps.forget(delta.dumps.as_ref());
         self.triggers.forget(delta.triggers.as_ref());
         self.trigger_states.forget(delta.trigger_states.as_ref());
+        self.bot_states.forget(delta.bot_states.as_ref());
         self.flows.forget(delta.flows.as_ref());
         self.flow_runs.forget(delta.flow_runs.as_ref());
     }
@@ -977,6 +986,7 @@ impl RowValues {
             ("settings", settings_value(s)),
             ("triggers", self.triggers.value(&s.triggers, trigger_value)),
             ("trigger_states", self.trigger_states.value(&s.trigger_states, trigger_state_value)),
+            ("bot_states", self.bot_states.value(&s.bot_states, bot_state_value)),
             ("flows", self.flows.value(&s.flows, flow_value)),
             ("flow_runs", self.flow_runs.value(&s.flow_runs, run_value)),
             ("defaults", grants_value(&s.defaults)),
@@ -1106,7 +1116,8 @@ fn workflow_value(w: &Workflow) -> Value {
 
 /// A flow's run: `{ id, flow_id, bot_id, started_by, flow, task, state,
 /// cards = { [step] = card }, returns = { ["from>to"] = n }, at?, reason?,
-/// started, ended? }`.
+/// taint?, started, ended? }` (`taint`: "person" | "agent" | "external",
+/// how far what started it is trusted).
 fn run_value(r: &FlowRun) -> Value {
     Value::record([
         ("id", Value::from(r.id.as_str())),
@@ -1120,6 +1131,7 @@ fn run_value(r: &FlowRun) -> Value {
         ("returns", Value::record(r.returns.iter().map(|(k, v)| (k.as_str(), Value::from(f64::from(*v)))))),
         ("at", opt_str(r.at.as_deref())),
         ("reason", opt_str(r.reason.as_deref())),
+        ("taint", opt_str(r.taint.as_deref())),
         ("started", secs(&r.started_at)),
         ("ended", opt(r.ended_at.as_ref(), secs)),
     ])
@@ -1149,6 +1161,19 @@ fn trigger_value(t: &Trigger) -> Value {
         ("then", tagged(&t.then)),
         ("created", secs(&t.created_at)),
         ("updated", secs(&t.updated_at)),
+    ])
+}
+
+/// Whether a bot's approvals are enforced, as its host says: `{ bot_id,
+/// enforced, reasons = { text }, device, updated }`. A bot with none: its
+/// machine hasn't said (it may run a Zeron from before bots).
+fn bot_state_value(b: &BotState) -> Value {
+    Value::record([
+        ("bot_id", Value::from(b.bot_id.as_str())),
+        ("enforced", Value::Bool(b.enforced)),
+        ("reasons", strings(&b.reasons)),
+        ("device", Value::from(b.device_id.as_str())),
+        ("updated", secs(&b.updated_at)),
     ])
 }
 
@@ -1191,6 +1216,8 @@ fn action_value(a: &ActionHead) -> Value {
         ("server", Value::from(a.server.as_str())),
         ("tool", Value::from(a.tool.as_str())),
         ("args_preview", crate::plugins::json_value(&a.args_preview)),
+        // (Its preview cut a long text: `heldArgs` reads it whole.)
+        ("truncated", Value::Bool(a.truncated)),
         ("exec_on", Value::from(a.exec_on.as_str())),
         ("expires", secs(&a.expires_at)),
         ("digest", Value::from(a.digest.as_str())),
@@ -2658,7 +2685,7 @@ mod tests {
         assert_eq!(text(action.field("args_preview").unwrap().field("to")).as_deref(), Some("ana@example.com"));
         assert_eq!(num(action.field("expires")), Some((NOW + 3600) as f64));
         // The new ops are the person's.
-        for op in ["makeBot", "giveCrew", "putTrigger", "setGrants", "resolveAction"] {
+        for op in ["makeBot", "giveCrew", "putTrigger", "setGrants", "resolveAction", "askAgain", "proposeBot"] {
             assert!(person_op(&json!({ "op": op })).is_ok(), "{op}");
         }
     }

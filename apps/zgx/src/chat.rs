@@ -1208,7 +1208,7 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
                     }
                 }
             }
-            sent.map(|_| Value::Nil).map_err(String::from)
+            sent.map(|reply| sent_value(&reply)).map_err(String::from)
         } }
     });
     host.async_action("chat.interrupt", move |id| async move {
@@ -4260,7 +4260,9 @@ impl View {
         self.session.set(value);
     }
 
-    async fn send(self: &Rc<Self>, req: Value) -> Result<(), Outcome> {
+    /// The engine's reply to the send (`Null` when it waits for its chat to
+    /// be made).
+    async fn send(self: &Rc<Self>, req: Value) -> Result<Json, Outcome> {
         let chats = CHATS.with(Rc::clone);
         let id = req.field("session").map(text).filter(|s| !s.is_empty()).ok_or("missing")?;
         let fresh = req.field("fresh").is_some_and(Value::truthy);
@@ -4334,7 +4336,7 @@ impl View {
         self.publish_messages();
         if !fresh && chats.creating.borrow().contains_key(&id) {
             chats.after_create.borrow_mut().entry(id).or_default().push(req);
-            return Ok(());
+            return Ok(Json::Null);
         }
         let Carried { paths, images, sent_as, transfers } = match carry(&req, target.as_deref()).await {
             Ok(carried) => carried,
@@ -4385,11 +4387,7 @@ impl View {
             {
                 params["config"] = config;
             }
-            return engine::get()
-                .call("QueueMessage", params)
-                .await
-                .map(|_| ())
-                .map_err(|e| engine::outcome(&e));
+            return engine::get().call("QueueMessage", params).await.map_err(|e| engine::outcome(&e));
         }
         if fresh && config["harness"].is_null() {
             eprintln!("zeron-zgx: chat: {id}: no agent to send with (the chat isn't known here yet)");
@@ -4418,7 +4416,9 @@ impl View {
         let sent = match set_config {
             Some(params) => {
                 let engine = engine::get();
-                match first_send(switching, engine.call("Mutate", params), command_with(&id, run.clone(), &transfers)).await {
+                match first_send(switching, engine.call("Mutate", params), command_reply(&id, run.clone(), &transfers))
+                    .await
+                {
                     Ok(sent) => sent,
                     Err(e) => {
                         eprintln!("zeron-zgx: chat: {id}: a new chat's agent wasn't set: {e}");
@@ -4429,7 +4429,7 @@ impl View {
                     }
                 }
             }
-            None => command_with(&id, run.clone(), &transfers).await,
+            None => command_reply(&id, run.clone(), &transfers).await,
         };
         if sent.is_err() {
             if let Some(pending) = self.pending.borrow_mut().get_mut(&id)
@@ -5090,18 +5090,31 @@ async fn both<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
 }
 
 async fn command_with(chat: &str, command: Json, transfers: &[Json]) -> Result<(), Outcome> {
+    command_reply(chat, command, transfers).await.map(|_| ())
+}
+
+/// [`command_with`], with the engine's reply.
+async fn command_reply(chat: &str, command: Json, transfers: &[Json]) -> Result<Json, Outcome> {
     let mut params = json!({ "chatId": chat, "command": command });
     if !transfers.is_empty() {
         params["transfers"] = json!(transfers);
     }
-    engine::get()
-        .call("QueueCommand", params)
-        .await
-        .map(|_| ())
-        .map_err(|e| {
-            eprintln!("zeron-zgx: chat: {} for {chat} wasn't taken: {e}", command["kind"]);
-            engine::outcome(&e)
-        })
+    engine::get().call("QueueCommand", params).await.map_err(|e| {
+        eprintln!("zeron-zgx: chat: {} for {chat} wasn't taken: {e}", command["kind"]);
+        engine::outcome(&e)
+    })
+}
+
+/// What `chat.send` gives scripts of the engine's reply: `{ id?, delivery =
+/// "sent" | "held" | "flow", run? }` (`held`: kept until its bot or card
+/// is resumed; `flow`: a trigger started the bot's flow `run` instead).
+fn sent_value(reply: &Json) -> Value {
+    let id = reply["commandId"].as_str().or_else(|| reply["id"].as_str()).filter(|s| !s.is_empty());
+    Value::record([
+        ("id", id.map_or(Value::Nil, Value::from)),
+        ("delivery", Value::from(reply["delivery"].as_str().unwrap_or("sent"))),
+        ("run", reply["run"].as_str().map_or(Value::Nil, Value::from)),
+    ])
 }
 
 const MAX_ATTACHMENT_BYTES: u64 = 24 * 1024 * 1024;
