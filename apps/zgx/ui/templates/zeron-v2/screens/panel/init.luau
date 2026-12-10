@@ -433,7 +433,10 @@ local function title_of(tab: Tab): (string, boolean)
 		return Lanes.title(tab), false
 	end
 	if tab.kind == "plugin" then
-		return tab.title or ui.t("panel.tab.plugin"):get(), false
+		-- (A bot's card or workflow: its name as it is now.)
+		local orch = if tab.plugin == "orchestrators" then plugins.module("orchestrators") else nil
+		local live: string? = if orch then orch.panel_tabs.title(tab.plugin_kind, tab.data) else nil
+		return live or tab.title or ui.t("panel.tab.plugin"):get(), false
 	end
 	if tab.kind == "browser" then
 		local t = if Browser then Browser.title(tab) else nil

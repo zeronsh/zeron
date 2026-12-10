@@ -10,6 +10,8 @@
 --                                  "crew", "workflows", "runs", "can_use",
 --                                  "memory"; "flow" with { flow = id };
 --                                  "card" with { item = id }
+--   tabs.title(kind, data)         a card's or a workflow's tab's name, as
+--                                  it is now
 --   tabs.Tab { kind, data, close } a tab's content (screens/panel draws it
 --                                  for a tab of plugin "orchestrators")
 --   tabs.Home { session }          the panel home's rows for a bot's chat
@@ -89,34 +91,47 @@ local function shell_view(): any
 	return if ok then found else nil
 end
 
+-- A tab's name as it is now (tracked): a workflow's or a card's own, which
+-- may change while its tab is open; nil for the others, named once.
+function M.title(kind: string?, d: { [string]: any }?): string?
+	if not d then
+		return nil
+	end
+	if kind == "flow" then
+		for _, e in flows.list(d.bot) do
+			if e.id == d.flow and e.name ~= "" then
+				return e.name
+			end
+		end
+		-- (Just made: held here before the engine lists it.)
+		local f: any = if type(d.flow) == "string" then flows.row_of(d.flow) else nil
+		return if type(f) == "table" and type(f.name) == "string" and f.name ~= "" then f.name else nil
+	elseif kind == "card" then
+		local it = rows.item(d.item)
+		return if it and type(it.title) == "string" and it.title ~= "" then it.title else nil
+	end
+	return nil
+end
+
 function M.open(bot: string?, kind: string, extra: { [string]: any }?)
 	local k = KINDS[kind]
 	local p: any = panel()
 	if not bot or not k or p == nil or p.open_plugin_tab == nil then
 		return
 	end
-	local title = locale.s(k.title)
 	local key = kind
 	local d: { [string]: any } = { bot = bot }
 	if kind == "flow" then
 		local flow = if extra then extra.flow else nil
 		d.flow = flow
 		key = `flow:{flow or ""}`
-		for _, e in flows.list(bot) do
-			if e.id == flow and e.name ~= "" then
-				title = e.name
-			end
-		end
 	elseif kind == "card" then
 		local item = if extra then extra.item else nil
 		d.item = item
 		key = `card:{item or ""}`
-		local it = rows.item(item)
-		if it and type(it.title) == "string" and it.title ~= "" then
-			title = it.title
-		end
 	end
 	d.key = key
+	local title = M.title(kind, d) or locale.s(k.title)
 	local open_tab: any = p.open_plugin_tab
 	open_tab(bot, { plugin = M.PLUGIN, kind = kind, title = title, icon = k.icon, data = d })
 	-- (A workflow's canvas wants the room: the panel over the conversation,
