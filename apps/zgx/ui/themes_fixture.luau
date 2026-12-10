@@ -139,6 +139,26 @@ ui.command { id = "read", title = "Read what's worn", run = function()
 	slots_said:set(`{if slots.light then slots.light.id else "zeron"} {if slots.dark then slots.dark.id or "ledger" else "zeron"}`)
 end }
 
+local shape_said = ui.state("shape", "")
+for _, which in { "none", "good", "bad" } do
+	ui.command { id = `wear_shape_{which}`, title = `Wear the template's values: {which}`, run = function()
+		local own = if which == "good" then data.LEDGER_SHAPE elseif which == "bad" then data.BAD_SHAPE else nil
+		palettes.wear(palettes.slots(data.LEDGER_FILE :: any), palettes.template_tokens(own))
+		ui.theme.follow_system(false)
+		ui.theme.current:set(palettes.scheme.dark)
+	end }
+end
+ui.command { id = "choose_dracula", title = "Choose Dracula for dark", run = function()
+	model.chosen.dark = "dracula"
+	publish()
+end }
+ui.command { id = "read_shape", title = "Read the template's values", run = function()
+	local same = function(a: string, b: string): string
+		return tostring(ui.theme.get(a) == ui.theme.get(b))
+	end
+	shape_said:set(`{ui.theme.get("zeron.menu.blur")} {ui.theme.get("font.size.xl")} {ui.theme.get("zeron.window")} {same("zeron.dropdown.chip.ink", "text.tertiary")}{same("zeron.dropdown.chip.ink_hover", "text.secondary")}{same("zeron.dropdown.chip.detail", "text.disabled")}`)
+end }
+
 publish()
 
 return ui.scroll {

@@ -19,7 +19,7 @@ export type Template = {
 	update: { version: string, refused: string? }?,
 	look: Look?,
 }
-export type Scheme = { theme: { type: string?, extends: string?, tokens: any }?, palette: any? }
+export type Scheme = { theme: { type: string?, extends: string?, tokens: any }?, palette: any?, tokens: any? }
 export type Look = { stamp: string, light: Scheme?, dark: Scheme? }
 export type Pending = { pending: string, name: string, source: string?, files: number?, ignored: { string }?, here: boolean? }
 export type Now = { state: string, active: string?, dir: string?, list: { Template }?, pending: { Pending }? }
@@ -49,16 +49,27 @@ local function wear(id: string, look: Look, base: { light: string, dark: string 
 		if entry then
 			local name = `preview-{id}-{scheme}`
 			local under = (base :: any)[scheme]
+			local values = if entry.tokens then palettes.template_tokens({ tokens = entry.tokens }) else nil
 			if entry.theme then
-				local file = if entry.palette then `{name}-file` else name
+				local file = if entry.palette or values then `{name}-file` else name
 				local theme = entry.theme :: any
 				register(file, look.stamp, { name = file, type = theme.type or scheme, extends = theme.extends or `zgx-{scheme}`, tokens = theme.tokens or {} })
 				under = file
 			end
 			if entry.palette then
+				local layer = if values then `{name}-palette` else name
 				local p = table.clone(entry.palette)
 				p.kind = scheme
-				register(name, look.stamp, { name = name, type = scheme, extends = under, tokens = (palettes.tokens(p)) or {} })
+				register(layer, look.stamp, { name = layer, type = scheme, extends = under, tokens = (palettes.tokens(p)) or {} })
+				under = layer
+			end
+			if values then
+				if not pcall(register, name, look.stamp, { name = name, type = scheme, extends = under, tokens = values }) then
+					registered[name] = nil
+					register(name, look.stamp, { name = name, type = scheme, extends = under, tokens = {} })
+				end
+			elseif not entry.theme and not entry.palette then
+				continue
 			end
 			table.insert(names, name)
 		end
