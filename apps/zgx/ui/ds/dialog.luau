@@ -12,7 +12,8 @@ local text_styles = require("@self/text_styles")
 
 local M = {}
 
-export type Action = { label: string | Message | () -> string, on_click: (() -> ())?, keep_open: boolean?, busy: (() -> boolean)?, disabled: (() -> boolean)? }
+-- (`hidden` is the aside's alone: a step's own way, Back on a second step.)
+export type Action = { label: string | Message | () -> string, on_click: (() -> ())?, keep_open: boolean?, busy: (() -> boolean)?, disabled: (() -> boolean)?, hidden: (() -> boolean)? }
 export type DialogProps = {
 	open: State<boolean>,
 	title: string | Message | () -> string,
@@ -269,15 +270,23 @@ local DialogBody = ui.component(function(args: { props: DialogProps, close: () -
 				then ui.div {
 					grow = 1,
 					min_w = 0,
+					hidden = props.aside.hidden,
 					Button {
 						props.aside.label,
 						tone = "ghost",
+						disabled = props.aside.disabled,
 						on_click = function()
 							if not args.still and not props.open:peek() then
 								return
 							end
-							close()
-							local run = (props.aside :: Action).on_click
+							local aside = props.aside :: Action
+							if aside.disabled and aside.disabled() then
+								return
+							end
+							if not aside.keep_open then
+								close()
+							end
+							local run = aside.on_click
 							if run then
 								run()
 							end

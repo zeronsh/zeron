@@ -145,6 +145,9 @@ local function NewBotDialog(): Node
 	-- Sent on with the step's field empty: the field says what it needs,
 	-- until it's filled.
 	local missing = ui.state("bot_new_missing", false)
+	-- The sentence the proposal was made from: back to it and on again
+	-- unchanged, the proposal stays as the person left it.
+	local proposed_from = ui.state("bot_new_proposed_from", "")
 
 	local function from(): string?
 		return actions.bot_from:get()
@@ -160,6 +163,7 @@ local function NewBotDialog(): Node
 		ui.batch(function()
 			busy:set(false)
 			missing:set(false)
+			proposed_from:set("")
 			looks:set(false)
 			crew:set(false)
 			request:set(string.format("bot-new-%d-%d", os.time(), math.random(0, 0xffffff)))
@@ -187,9 +191,12 @@ local function NewBotDialog(): Node
 		end
 		ui.batch(function()
 			missing:set(false)
-			goal:set(text)
-			name:set(M.propose_name(text))
-			start:set("mention")
+			if text ~= proposed_from:peek() then
+				proposed_from:set(text)
+				goal:set(text)
+				name:set(M.propose_name(text))
+				start:set("mention")
+			end
 			step:set("proposal")
 		end)
 	end
@@ -419,6 +426,23 @@ local function NewBotDialog(): Node
 			return if step:get() == "sentence" then s("bots.new.body") else s("bots.new.proposal_body")
 		end,
 		size = "lg",
+		-- Back to the sentence from Zeron's proposal (a chat's has none).
+		aside = {
+			label = ui.t("common.back") :: any,
+			keep_open = true,
+			hidden = function(): boolean
+				return from() ~= nil or step:get() ~= "proposal"
+			end,
+			disabled = function(): boolean
+				return busy:get()
+			end,
+			on_click = function()
+				ui.batch(function()
+					missing:set(false)
+					step:set("sentence")
+				end)
+			end,
+		},
 		confirm = {
 			label = function(): string
 				if step:get() == "sentence" then
