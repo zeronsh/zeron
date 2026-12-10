@@ -50,6 +50,7 @@ pub fn handles(method: &str) -> bool {
         method,
         methods::WATCH_MCP_SERVERS
             | methods::LIST_MCP_SERVERS
+            | methods::LIST_MCP_SERVER_TOOLS
             | methods::UPSERT_MCP_SERVER
             | methods::SET_MCP_SERVER_ENABLED
             | methods::DELETE_MCP_SERVER
@@ -1182,6 +1183,18 @@ impl McpServers {
                 let snap = self.refresh().await;
                 to_unary(&shown_to(&caller, snap))
             }
+            methods::LIST_MCP_SERVER_TOOLS => {
+                #[derive(serde::Deserialize)]
+                struct Params {
+                    id: String,
+                }
+                let p: Params = parse_params(params)?;
+                let pool = self.pool();
+                let tools = zeron_mcp::ExternalMcpPool::list_tools(&*pool, &Default::default(), Some(p.id), None, false)
+                    .await
+                    .map_err(RpcError::Failed)?;
+                to_unary(&tools)
+            }
             methods::UPSERT_MCP_SERVER => {
                 let req: UpsertMcpServerRequest = parse_params(params)?;
                 let snap = self
@@ -2200,6 +2213,15 @@ mod tests {
             assert!(handles(m), "expected handles({m}) == true");
         }
         assert!(!handles(methods::LIST_PLUGINS));
+    }
+
+    #[tokio::test]
+    async fn a_connectors_tools_are_listed_by_its_id_and_an_unknown_one_is_refused() {
+        let (_dir, mgr) = local_manager();
+        assert!(handles(methods::LIST_MCP_SERVER_TOOLS));
+        let refused = mgr.handle_rpc(methods::LIST_MCP_SERVER_TOOLS, serde_json::json!({ "id": "nope" })).await;
+        assert!(refused.is_err());
+        assert!(mgr.handle_rpc(methods::LIST_MCP_SERVER_TOOLS, serde_json::json!({})).await.is_err(), "an id");
     }
 
     #[tokio::test]

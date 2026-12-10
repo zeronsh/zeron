@@ -302,6 +302,9 @@ pub mod methods {
 
     pub const WATCH_MCP_SERVERS: &str = "WatchMcpServers";
     pub const LIST_MCP_SERVERS: &str = "ListMcpServers";
+    /// A connector's tools on this machine (`{ id }`): each one's name,
+    /// description and read-only hint.
+    pub const LIST_MCP_SERVER_TOOLS: &str = "ListMcpServerTools";
     pub const UPSERT_MCP_SERVER: &str = "UpsertMcpServer";
     pub const SET_MCP_SERVER_ENABLED: &str = "SetMcpServerEnabled";
     pub const DELETE_MCP_SERVER: &str = "DeleteMcpServer";

@@ -2791,6 +2791,7 @@ fn forwardable(method: &str) -> bool {
             | methods::UPDATE_PLUGIN
             | methods::PLUGIN_STATUS
             | methods::LIST_MCP_SERVERS
+            | methods::LIST_MCP_SERVER_TOOLS
             | methods::WATCH_MCP_SERVERS
             | methods::REFRESH_MCP_SERVERS
     )
