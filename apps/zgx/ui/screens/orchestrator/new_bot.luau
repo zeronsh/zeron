@@ -293,16 +293,13 @@ local function NewBotDialog(): Node
 				shrink = 0,
 				items = "center",
 				gap = "$space.2",
-				orch_hue.Face {
+				-- (The New orchestrator dialog's face, as it shows one.)
+				FaceChoice.Preview {
 					hue = function(): number
 						return hue:get()
 					end,
 					face = function(): string
 						return face:get()
-					end,
-					w = 56,
-					state = function(): string
-						return "idle"
 					end,
 				},
 				ds.Button {
