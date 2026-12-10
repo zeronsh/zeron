@@ -4818,7 +4818,6 @@
       "device_here": "This device",
       "model": "Model",
       "model_default": "Default model",
-      "settings_title": "Orchestrator",
       "save": "Save",
       "rules": "Orchestrator rules",
       "rules_hint": "Only the orchestrator follows these. Its crew doesn't see them.",
@@ -5395,11 +5394,8 @@
       "workflows": "Workflows"
     },
     "page": {
-      "can_use_none": "No connectors",
       "can_use_more": "{names} +{n}",
-      "can_use_label": "Can use: {what}",
       "next": "Next {when}",
-      "next_label": "Runs when: next {when}",
       "first_hint": "Tell it what to do. It can also start by itself: open Runs when to choose how."
     },
     "new": {
@@ -5612,18 +5608,12 @@
       "from": "From {name}"
     },
     "settings": {
-      "groups": "Settings groups",
       "identity": "Identity",
       "brain": "Brain",
-      "knows": "Knows",
-      "does": "Does",
       "runs": "Runs",
       "crew": "Crew",
       "instructions": "Instructions",
       "instructions_hint": "What it follows every turn, on top of what it's for.",
-      "open": "Open",
-      "flows_count": "{n, plural, =0 {No workflows yet} one {# workflow} other {# workflows}}",
-      "runs_count": "{n, plural, =0 {Only when you write to it} one {# way to start} other {# ways to start}}",
       "limit_default": "Zeron's default",
       "starts_per_day": "Starts a day",
       "turns_per_day": "Turns a day",
@@ -5638,7 +5628,6 @@
       "fact": "Bot"
     },
     "home": {
-      "heading": "Bot",
       "task": "Task",
       "workflow": "Workflow"
     }

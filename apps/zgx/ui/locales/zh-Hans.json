@@ -4853,7 +4853,6 @@
       "device_here": "This device",
       "model": "Model",
       "model_default": "Default",
-      "settings_title": "Orchestrator",
       "save": "Save",
       "rules": "Orchestrator rules",
       "rules_hint": "Only the orchestrator follows these. Its crew doesn't see them.",
@@ -5397,11 +5396,8 @@
       "workflows": "工作流"
     },
     "page": {
-      "can_use_none": "没有连接器",
       "can_use_more": "{names} +{n}",
-      "can_use_label": "可以使用：{what}",
       "next": "下次 {when}",
-      "next_label": "运行时机：下次 {when}",
       "first_hint": "告诉它要做什么。它也能自行启动：打开“运行时机”选择方式。"
     },
     "new": {
@@ -5614,18 +5610,12 @@
       "from": "来自 {name}"
     },
     "settings": {
-      "groups": "设置分组",
       "identity": "身份",
       "brain": "思考",
-      "knows": "知识",
-      "does": "能做",
       "runs": "运行",
       "crew": "团队",
       "instructions": "指令",
       "instructions_hint": "除了用途之外，它每一轮都要遵循的内容。",
-      "open": "打开",
-      "flows_count": "{n} 个工作流",
-      "runs_count": "{n} 种启动方式",
       "limit_default": "Zeron 默认",
       "starts_per_day": "每天启动次数",
       "turns_per_day": "每天轮数",
@@ -5640,7 +5630,6 @@
       "fact": "机器人"
     },
     "home": {
-      "heading": "机器人",
       "task": "任务",
       "workflow": "工作流"
     }
