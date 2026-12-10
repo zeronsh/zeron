@@ -172,30 +172,47 @@ fn run_taint(orchestration: &Orchestration, chat: &str) -> Taint {
 /// (walking up) that of the chat whose message its turn carries, else its
 /// parent's. With the strongest taint met on the way. `None`: no bot's.
 pub(crate) fn governor(rpc: &EngineRpc, chat: &str) -> Option<Governor> {
+    walk(rpc, chat, Taint::Person, &mut std::collections::HashSet::new())
+}
+
+/// [`governor`] from `at`, `taint` met so far, `seen` the chats walked.
+fn walk(rpc: &EngineRpc, at: &str, taint: Taint, seen: &mut std::collections::HashSet<String>) -> Option<Governor> {
+    if seen.len() >= CHAIN_MAX || !seen.insert(at.to_owned()) {
+        return None;
+    }
     let orchestration = rpc.orchestration();
-    let mut taint = Taint::Person;
+    let (here, sender) = turn_of(rpc, at);
+    let mut taint = taint.max(here).max(run_taint(orchestration, at));
+    let bot = match orchestration.role_of(at) {
+        super::ChatRole::Orchestrator { id } => Some(id),
+        // (A crew thread works for its bot's turn: that turn's taint too.)
+        super::ChatRole::Crew { orchestrator_id: id, .. } => {
+            taint = taint.max(turn_of(rpc, &id).0);
+            Some(id)
+        }
+        _ => None,
+    };
+    if let Some(bot) = bot.and_then(|id| orchestration.orchestrator(&id)).filter(|o| o.kind == OrchestratorKind::Standard) {
+        return Some(Governor { bot, taint });
+    }
+    // The chat whose message its turn carries, else its parent.
+    if let Some(found) = sender.and_then(|s| walk(rpc, &s, taint, seen)) {
+        return Some(found);
+    }
+    let parent = rpc.workspace_host().chat(at).ok().flatten()?.parent_chat_id?;
+    walk(rpc, &parent, taint, seen)
+}
+
+/// The bot `chat` belongs to by what it is: its own row, its crew's
+/// orchestrator, else its parent's (whatever its turn carries).
+pub(crate) fn owner(rpc: &EngineRpc, chat: &str) -> Option<Orchestrator> {
+    let orchestration = rpc.orchestration();
     let mut at = chat.to_owned();
-    let mut seen = std::collections::HashSet::new();
     for _ in 0..CHAIN_MAX {
-        if !seen.insert(at.clone()) {
-            return None;
+        if let Some(id) = orchestration.role_of(&at).orchestrator_id() {
+            return orchestration.orchestrator(id).filter(|o| o.kind == OrchestratorKind::Standard);
         }
-        let (here, sender) = turn_of(rpc, &at);
-        taint = taint.max(here).max(run_taint(orchestration, &at));
-        let bot = match orchestration.role_of(&at) {
-            super::ChatRole::Orchestrator { id } => Some(id),
-            // (A crew thread works for its bot's turn: that turn's taint too.)
-            super::ChatRole::Crew { orchestrator_id: id, .. } => {
-                taint = taint.max(turn_of(rpc, &id).0);
-                Some(id)
-            }
-            _ => None,
-        };
-        if let Some(bot) = bot.and_then(|id| orchestration.orchestrator(&id)).filter(|o| o.kind == OrchestratorKind::Standard) {
-            return Some(Governor { bot, taint });
-        }
-        let parent = || rpc.workspace_host().chat(&at).ok().flatten().and_then(|c| c.parent_chat_id);
-        at = sender.or_else(parent)?;
+        at = rpc.workspace_host().chat(&at).ok().flatten()?.parent_chat_id?;
     }
     None
 }

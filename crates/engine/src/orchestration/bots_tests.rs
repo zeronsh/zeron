@@ -924,3 +924,140 @@ async fn a_message_stamped_by_another_device_is_recorded_once_whatever_its_clock
     assert_eq!(state.fired_today, 2, "each once, neither dropped");
     core.sessions.shutdown().await;
 }
+
+/// A run sent by `caller` to `chat`.
+async fn send_run(core: &crate::EngineCore, caller: Caller, chat: &str, text: &str) -> Result<serde_json::Value, String> {
+    let run = json!({"kind":"run","messageId":uuid::Uuid::new_v4().to_string(),
+        "request":{"prompt":text,"cwd":"~","sandbox":"workspace-write"}});
+    call(core, caller, methods::QUEUE_COMMAND, json!({"chatId":chat,"command":run})).await
+}
+
+/// A bot on [`REMOTE`] (nothing runs here), with a crew when asked.
+async fn remote_bot(core: &crate::EngineCore, name: &str, crew: bool) -> String {
+    op(core, Caller::Local, json!({"op":"createOrchestrator","name":name,"goal":"g","deviceId":REMOTE,"crew":crew}))
+        .await
+        .unwrap()
+}
+
+fn last_mark(core: &crate::EngineCore, chat: &str) -> Option<zeron_doc::Injected> {
+    sent_injected(core, chat).into_iter().flatten().last()
+}
+
+#[tokio::test]
+async fn a_bots_crew_and_children_are_stamped_capped_and_held_to_its_message_grant() {
+    let (_temp, core) = core().await;
+    let a = remote_bot(&core, "A", true).await;
+    let b = remote_bot(&core, "B", false).await;
+    chat(&core, "helper", "Helper", None).await;
+    op(&core, Caller::Local, json!({"op":"addToCrew","orchestratorId":a,"chatId":"helper"})).await.unwrap();
+    chat(&core, "kid", "Kid", Some((b.as_str(), "subagent"))).await;
+    // A's crew thread writes to B: stamped as A's, its hop counted.
+    send_run(&core, agent("helper"), &b, "from A's crew").await.unwrap();
+    let mark = last_mark(&core, &b).unwrap();
+    assert_eq!((mark.by.as_deref(), mark.hops), (Some("helper"), Some(1)));
+    // B's child, its turn the fourth in a row, writes to A's crew: refused.
+    turn_with(&core, "kid", zeron_doc::Injected::bot_message("x", 4));
+    let refused = send_run(&core, agent("kid"), "helper", "and back").await.unwrap_err();
+    assert!(refused.contains("4 messages between bots"), "{refused}");
+    // A may message no bot: its crew can't either.
+    op(&core, Caller::Local, json!({"op":"setGrants","orchestratorId":a,"grants":{"message":"none"}})).await.unwrap();
+    assert!(send_run(&core, agent("helper"), &b, "again").await.unwrap_err().contains("may not message"));
+    // A plain chat it writes to carries its mark (its turn is A's).
+    chat(&core, "plain", "Plain", None).await;
+    send_run(&core, agent("helper"), "plain", "do this").await.unwrap();
+    assert_eq!(last_mark(&core, "plain").unwrap().by.as_deref(), Some("helper"));
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_paused_bot_keeps_messages_and_a_bot_past_its_fuses_or_the_hourly_cap_is_refused() {
+    let (_temp, core) = core().await;
+    let a = remote_bot(&core, "A", false).await;
+    let b = remote_bot(&core, "B", false).await;
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":b,"paused":true})).await.unwrap();
+    let held = send_run(&core, agent(&a), &b, "while you rest").await.unwrap();
+    assert_eq!(held["delivery"], "held");
+    assert!(sent(&core, &b).is_empty(), "no turn runs on it");
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":b,"paused":false})).await.unwrap();
+    // One turn a day, and it had one: refused.
+    core.workspace.write_orchestration(|doc| {
+        let mut row = doc.orchestrator(&b).unwrap();
+        row.limits.turns_per_day = Some(1);
+        doc.upsert_orchestrator(&row);
+    });
+    turn_with(&core, &b, zeron_doc::Injected::of("x"));
+    assert!(send_run(&core, agent(&a), &b, "more").await.unwrap_err().contains("isn't taking messages"));
+    core.workspace.write_orchestration(|doc| {
+        let mut row = doc.orchestrator(&b).unwrap();
+        row.limits.turns_per_day = None;
+        doc.upsert_orchestrator(&row);
+    });
+    // Twenty an hour from one bot to another, then refused.
+    let c = remote_bot(&core, "C", false).await;
+    for i in 0..20 {
+        send_run(&core, agent(&a), &c, &format!("{i}")).await.unwrap();
+    }
+    assert!(send_run(&core, agent(&a), &c, "one more").await.unwrap_err().contains("this hour"));
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_message_trigger_does_what_it_says_past_its_rule() {
+    let (_temp, core) = core().await;
+    let a = remote_bot(&core, "A", false).await;
+    let b = remote_bot(&core, "B", false).await;
+    put_flow(&core, &b, "triage", one_step("Triage", "bot", json!({}))).await;
+    let trigger = |then: serde_json::Value, gate: serde_json::Value| {
+        json!({"op":"putTrigger","trigger":{"id":"","botId":b,"source":{"kind":"message","from":a},"then":then,"gate":gate,
+            "createdAt":"2026-12-10T00:00:00Z","updatedAt":"2026-12-10T00:00:00Z"}})
+    };
+    let urgent = json!({"matches":[{"field":"text","value":"*urgent*"}]});
+    let flow_trigger = op(&core, Caller::Local, trigger(json!({"kind":"startFlow","flowId":"triage"}), urgent.clone())).await.unwrap();
+    // Past its rule: the flow starts, no turn is sent.
+    let started = send_run(&core, agent(&a), &b, "urgent: the build is red").await.unwrap();
+    assert_eq!(started["delivery"], "flow");
+    let run = run_of(&core, started["run"].as_str().unwrap());
+    assert_eq!(run.task, "urgent: the build is red");
+    assert!(sent(&core, &b).iter().all(|p| !p.starts_with("[Message from")), "the message itself isn't a turn");
+    // Not past it: an ordinary message.
+    send_run(&core, agent(&a), &b, "fyi, lunch").await.unwrap();
+    assert_eq!(last_mark(&core, &b).unwrap().kind, zeron_doc::injected::BOT_MESSAGE);
+    // A wake trigger puts its prompt first.
+    op(&core, Caller::Local, json!({"op":"deleteTrigger","id":flow_trigger})).await.unwrap();
+    op(&core, Caller::Local, trigger(json!({"kind":"wake","prompt":"Triage this:"}), json!(null))).await.unwrap();
+    send_run(&core, agent(&a), &b, "a new issue").await.unwrap();
+    let last = sent(&core, &b).last().unwrap().clone();
+    assert!(last.starts_with("Triage this:\n\n") && last.ends_with("a new issue"), "{last}");
+    assert_eq!(last_mark(&core, &b).unwrap().kind, zeron_doc::injected::TRIGGER);
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_mention_follows_the_senders_grant_the_rule_and_only_a_send_that_was_made() {
+    let (_temp, core) = core().await;
+    let a = remote_bot(&core, "A", false).await;
+    let m = remote_bot(&core, "M", false).await;
+    let b = remote_bot(&core, "B", false).await;
+    op(&core, Caller::Local, json!({"op":"putTrigger","trigger":{"id":"","botId":m,"source":{"kind":"mention"},
+        "gate":{"matches":[{"field":"text","value":"*please*"}]},
+        "then":{"kind":"wake","prompt":""},"createdAt":"2026-12-10T00:00:00Z","updatedAt":"2026-12-10T00:00:00Z"}}))
+        .await
+        .unwrap();
+    chat(&core, "plain", "Plain", None).await;
+    let link = zeron_proto::chat_mentions::chat_mention_link(&m, "M").unwrap();
+    // Not past its rule: nothing.
+    send_run(&core, Caller::Local, "plain", &format!("{link} look")).await.unwrap();
+    assert!(sent(&core, &m).is_empty());
+    send_run(&core, Caller::Local, "plain", &format!("{link} please look")).await.unwrap();
+    assert_eq!(sent(&core, &m).len(), 1);
+    // A send refused (past the hop cap): no mention.
+    turn_with(&core, &a, zeron_doc::Injected::bot_message("x", 4));
+    assert!(send_run(&core, agent(&a), &b, &format!("{link} please")).await.is_err());
+    assert_eq!(sent(&core, &m).len(), 1);
+    // A bot whose grants don't let it message M: its mention isn't sent.
+    let c = remote_bot(&core, "C", false).await;
+    op(&core, Caller::Local, json!({"op":"setGrants","orchestratorId":c,"grants":{"message":"none"}})).await.unwrap();
+    send_run(&core, agent(&c), "plain", &format!("{link} please")).await.unwrap();
+    assert_eq!(sent(&core, &m).len(), 1);
+    core.sessions.shutdown().await;
+}

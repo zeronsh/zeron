@@ -577,6 +577,11 @@ pub(crate) fn wake_due(orchestration: &Orchestration, rpc: &crate::rpc::EngineRp
             record(orchestration, &firing.trigger, &result, "", now);
             continue;
         }
+        // (Its rule, as every source's: the time is what it sees.)
+        if firing.trigger.gate.as_ref().is_some_and(|g| !g.passes(&serde_json::json!({ "at": now }))) {
+            record(orchestration, &firing.trigger, &TriggerResult::Skipped { reason: "didn't match its rule".into() }, "", now);
+            continue;
+        }
         if fire(orchestration, rpc, &firing, None, injected::PERSON, true, now) == TriggerResult::Fired {
             woken.push(firing.bot.id.clone());
         }

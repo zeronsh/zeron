@@ -285,6 +285,12 @@ impl EngineRpc {
                     doc.upsert_orchestrator(&row);
                     Ok::<_, RpcError>(())
                 })?;
+                // Resumed: the messages other bots sent it meanwhile go on.
+                if paused == Some(false)
+                    && let Err(error) = self.doc_host_ref().release_queue(&id).await
+                {
+                    tracing::warn!(bot = %id, %error, "a resumed bot's held messages weren't released");
+                }
                 Ok(json!({ "id": id }))
             }
             OrchestrateOp::AddToCrew {

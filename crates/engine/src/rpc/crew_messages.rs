@@ -57,95 +57,204 @@ fn text_slot<'a>(method: &str, params: &'a mut Value) -> Option<&'a mut Value> {
     }
 }
 
+/// A mention a send raises, sent once the send is made.
+pub(super) struct Mention {
+    trigger: zeron_proto::orchestration::Trigger,
+    bot: zeron_proto::orchestration::Orchestrator,
+    by: String,
+    event: String,
+    taint: crate::orchestration::actions::Taint,
+    hops: u8,
+}
+
+/// What an agent's send becomes ([`EngineRpc::bot_send`]).
+pub(super) enum BotSend {
+    /// Sent, with the engine's mark, its text as it now reads when changed.
+    Send { mark: Option<zeron_doc::Injected>, text: Option<String> },
+    /// Kept in the paused receiver's queue.
+    Held,
+    /// The receiver's flow started instead (`{ run }`).
+    Flow(Value),
+}
+
+/// The most messages one bot sends another in an hour.
+pub(super) const PAIR_PER_HOUR: usize = 20;
+
+/// Count a message from bot `from` to bot `to` at `now`: false when the
+/// last hour's are at [`PAIR_PER_HOUR`] already (this one isn't counted).
+fn pair_sent(from: &str, to: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    static SENT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(String, String), Vec<chrono::DateTime<chrono::Utc>>>>> =
+        std::sync::OnceLock::new();
+    let mut sent = SENT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let hour_ago = now - chrono::Duration::hours(1);
+    sent.retain(|_, times| {
+        times.retain(|t| *t > hour_ago);
+        !times.is_empty()
+    });
+    let times = sent.entry((from.to_owned(), to.to_owned())).or_default();
+    if times.len() >= PAIR_PER_HOUR {
+        return false;
+    }
+    times.push(now);
+    true
+}
+
 impl EngineRpc {
-    /// A send that mentions bots (`[title](zeron-chat:id)`): each one's
-    /// mention triggers sent the event, stamped with who it came from.
-    pub(super) fn notice_mentions(&self, method: &str, params: &Value) {
+    /// The mention events a send will raise (`[title](zeron-chat:id)` of a
+    /// bot with a mention trigger), sent with [`Self::send_mentions`] once
+    /// the send is made. A sender a bot governs mentions only the bots its
+    /// grants let it message, within the hop cap; a bot past its fuses, or
+    /// whose trigger's rule doesn't let the mention through, isn't sent it.
+    pub(super) fn mentions_in(&self, method: &str, params: &Value) -> Vec<Mention> {
+        use crate::orchestration::{actions, wake};
+        use zeron_proto::orchestration::{OrchestratorKind, TriggerSource};
         let (Some(target), Some(text)) = (params["chatId"].as_str(), sent_text(method, params)) else {
-            return;
+            return Vec::new();
         };
-        let mentions = zeron_proto::chat_mentions::chat_mention_links(&text);
-        if mentions.is_empty() {
-            return;
+        let links = zeron_proto::chat_mentions::chat_mention_links(&text);
+        if links.is_empty() {
+            return Vec::new();
         }
         let caller = match zeron_rpc::caller() {
             Caller::Agent { chat: Some(chat) } => Some(chat),
             _ => None,
         };
-        let (taint, hops) = match &caller {
-            Some(chat) => (zeron_doc::injected::AGENT, crate::orchestration::wake::hops_of(self, chat).saturating_add(1)),
-            None => (zeron_doc::injected::PERSON, 0),
+        let sender = caller.as_deref().and_then(|c| actions::governor(self, c));
+        let (taint, hops) = match (&caller, &sender) {
+            (Some(chat), Some(s)) => (s.taint.max(actions::Taint::Agent), wake::hops_of(self, chat).saturating_add(1)),
+            (Some(chat), None) => (actions::Taint::Agent, wake::hops_of(self, chat).saturating_add(1)),
+            (None, _) => (actions::Taint::Person, 0),
         };
-        if hops > crate::orchestration::wake::MAX_HOPS {
-            return;
-        }
         let place = self.workspace_host().chat(target).ok().flatten().and_then(|c| c.title).unwrap_or_else(|| target.to_owned());
         let event = format!("[Mentioned in {place}] {}", zeron_proto::orchestration::prompt_text::one_line(&text, 400));
-        let state = self.orchestration().scan(|s| (s.orchestrators.clone(), s.triggers.clone()));
-        for link in mentions {
+        let payload = serde_json::json!({ "by": caller, "chat": target, "text": text });
+        let orchestration = self.orchestration();
+        let defaults = orchestration.workspace().read_orchestration_with(|doc| doc.default_grants());
+        let triggers = orchestration.scan(|s| s.triggers.clone());
+        let now = chrono::Utc::now();
+        let mut out = Vec::new();
+        for link in links {
             if link.chat_id == target || caller.as_deref() == Some(link.chat_id.as_str()) {
                 continue;
             }
-            let Some(bot) = state.0.iter().find(|o| {
-                o.id == link.chat_id && o.kind == zeron_proto::orchestration::OrchestratorKind::Standard
-            }) else {
+            let Some(bot) = orchestration.orchestrator(&link.chat_id).filter(|o| o.kind == OrchestratorKind::Standard) else {
                 continue;
             };
-            let mentioned = state.1.iter().filter(|t| {
-                t.bot_id == bot.id && matches!(t.source, zeron_proto::orchestration::TriggerSource::Mention)
-            });
-            for trigger in mentioned {
-                if let Err(error) = crate::orchestration::wake::send_event(self, trigger, bot, target, &event, taint, hops) {
-                    tracing::warn!(trigger = %trigger.id, %error, "mention not sent to its bot");
+            if let Some(s) = sender.as_ref().filter(|s| s.bot.id != bot.id) {
+                let grants = zeron_proto::orchestration::Grants::effective(&defaults, &s.bot.grants);
+                if !grants.message.allows(&bot.id) || hops > wake::MAX_HOPS {
+                    continue;
                 }
+            }
+            if wake::refusal(orchestration, self, &bot, &TriggerSource::Mention, now).is_some() {
+                continue;
+            }
+            for trigger in triggers.iter().filter(|t| t.bot_id == bot.id && t.enabled && matches!(t.source, TriggerSource::Mention)) {
+                if trigger.gate.as_ref().is_none_or(|g| g.passes(&payload)) {
+                    out.push(Mention { trigger: trigger.clone(), bot: bot.clone(), by: target.to_owned(), event: event.clone(), taint, hops });
+                }
+            }
+        }
+        out
+    }
+
+    /// The mention events of a send that was made.
+    pub(super) fn send_mentions(&self, mentions: Vec<Mention>) {
+        for m in mentions {
+            if let Err(error) = crate::orchestration::wake::send_event(self, &m.trigger, &m.bot, &m.by, &m.event, m.taint.word(), m.hops) {
+                tracing::warn!(trigger = %m.trigger.id, %error, "mention not sent to its bot");
             }
         }
     }
 
-    /// The engine's mark on a bot's message to another bot: how many
-    /// messages between bots led to it, and the receiver's message trigger
-    /// it fires. Refused past [`MAX_HOPS`](crate::orchestration::wake::MAX_HOPS)
-    /// in a row, or when the sender's grants don't let it message that bot.
-    /// `None` for every other send.
-    pub(super) fn bot_message_mark(&self, target: &str) -> Result<Option<zeron_doc::Injected>, RpcError> {
-        use zeron_proto::orchestration::{OrchestratorKind, TriggerSource};
+    /// What an agent's send of `text` to `target` becomes when a bot
+    /// governs the sender (its own chat, its crew, a chat below it): marked
+    /// with who sent it, how far it is trusted and how many messages between
+    /// bots led to it. To another bot it must be allowed by the sender's
+    /// message grant, within [`MAX_HOPS`](crate::orchestration::wake::MAX_HOPS)
+    /// in a row and [`PAIR_PER_HOUR`] an hour between the two, and within
+    /// the receiver's fuses; a receiver that is paused keeps it until it is
+    /// resumed; its message trigger (past its rule) starts its flow, or puts
+    /// its prompt first. Every other send goes as it is.
+    pub(super) fn bot_send(&self, target: &str, text: &str) -> Result<BotSend, RpcError> {
+        use crate::orchestration::{actions, wake};
+        use zeron_proto::orchestration::{TriggerSource, TriggerThen};
         let Caller::Agent { chat: Some(caller) } = zeron_rpc::caller() else {
-            return Ok(None);
-        };
-        let Some(orchestration) = self.active_orchestration() else {
-            return Ok(None);
+            return Ok(BotSend::Send { mark: None, text: None });
         };
         if caller == target {
-            return Ok(None);
+            return Ok(BotSend::Send { mark: None, text: None });
         }
-        let bot = |id: &str| orchestration.orchestrator(id).filter(|o| o.kind == OrchestratorKind::Standard);
-        let Some(from) = bot(&caller) else { return Ok(None) };
-        let Some(to) = bot(target) else { return Ok(None) };
+        let Some(sender) = actions::governor(self, &caller) else {
+            return Ok(BotSend::Send { mark: None, text: None });
+        };
+        let hops = wake::hops_of(self, &caller).saturating_add(1);
+        let taint = sender.taint.max(actions::Taint::Agent);
+        let plain = || {
+            let mut mark = zeron_doc::Injected::bot_message(&caller, hops);
+            mark.taint = Some(taint.word().to_owned());
+            BotSend::Send { mark: Some(mark), text: None }
+        };
+        let Some(to) = actions::owner(self, target).filter(|b| b.id != sender.bot.id) else {
+            return Ok(plain());
+        };
+        let refuse = |why: String| Err(RpcError::Failed(why));
+        let orchestration = self.orchestration();
         let defaults = orchestration.workspace().read_orchestration_with(|doc| doc.default_grants());
-        if !from.grants.message.min(&defaults.message).allows(&to.id) {
-            return Err(RpcError::Failed(format!("{} may not message {}: what it may use says so", from.name, to.name)));
+        if !zeron_proto::orchestration::Grants::effective(&defaults, &sender.bot.grants).message.allows(&to.id) {
+            return refuse(format!("{} may not message {}: what it may use says so", sender.bot.name, to.name));
         }
-        let hops = crate::orchestration::wake::hops_of(self, &caller).saturating_add(1);
-        if hops > crate::orchestration::wake::MAX_HOPS {
-            return Err(RpcError::Failed(format!(
+        if hops > wake::MAX_HOPS {
+            return refuse(format!(
                 "Refused: {} messages between bots in a row already. Finish your turn, or ask the person.",
-                crate::orchestration::wake::MAX_HOPS
-            )));
+                wake::MAX_HOPS
+            ));
         }
+        let now = chrono::Utc::now();
+        if !pair_sent(&sender.bot.id, &to.id, now) {
+            return refuse(format!("Refused: {} has sent {} {PAIR_PER_HOUR} messages this hour.", sender.bot.name, to.name));
+        }
+        let source = TriggerSource::Message { from: Some(sender.bot.id.clone()) };
+        if let Some(why) = wake::refusal(orchestration, self, &to, &source, now).filter(|why| why != "paused") {
+            return refuse(format!("{} isn't taking messages now: {why}", to.name));
+        }
+        if to.paused && target == to.id {
+            return Ok(BotSend::Held);
+        }
+        // (The sender's own words, not the header the MCP writes on them.)
+        let body = zeron_proto::agent_messages::agent_message_sender(text).map_or(text, |(_, body)| body);
+        let payload = serde_json::json!({ "from": sender.bot.id, "chat": caller, "text": body });
         let trigger = orchestration.scan(|s| {
             s.triggers
                 .iter()
                 .find(|t| {
                     t.bot_id == to.id
                         && t.enabled
-                        && matches!(&t.source, TriggerSource::Message { from } if from.as_deref().is_none_or(|f| f == caller))
+                        && matches!(&t.source, TriggerSource::Message { from } if from.as_deref().is_none_or(|f| f == sender.bot.id))
+                        && t.gate.as_ref().is_none_or(|g| g.passes(&payload))
                 })
                 .cloned()
         });
-        Ok(Some(match trigger {
-            Some(t) => zeron_doc::Injected::trigger(&t.id, Some(&caller), zeron_doc::injected::AGENT, hops),
-            None => zeron_doc::Injected::bot_message(&caller, hops),
-        }))
+        let Some(trigger) = trigger else { return Ok(plain()) };
+        Ok(match &trigger.then {
+            TriggerThen::StartFlow { flow_id } => {
+                let by = zeron_proto::orchestration::flow::StartedBy::Trigger { id: trigger.id.clone() };
+                let result = self.start_flow(&to.id, Some(flow_id), body, by, taint);
+                let recorded = match &result {
+                    Ok(_) => zeron_proto::orchestration::TriggerResult::Fired,
+                    Err(e) => zeron_proto::orchestration::TriggerResult::Skipped { reason: e.to_string() },
+                };
+                wake::record(orchestration, &trigger, &recorded, body, now);
+                BotSend::Flow(result?)
+            }
+            then => {
+                let prompt = match then {
+                    TriggerThen::Wake { prompt } if !prompt.trim().is_empty() => Some(format!("{}\n\n{text}", prompt.trim())),
+                    _ => None,
+                };
+                BotSend::Send { mark: Some(zeron_doc::Injected::trigger(&trigger.id, Some(&caller), taint.word(), hops)), text: prompt }
+            }
+        })
     }
 
     /// An agent's message to another chat, for the comms feed.

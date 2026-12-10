@@ -3438,6 +3438,18 @@ impl EngineRpc {
 #[async_trait]
 impl RpcService for EngineRpc {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        // (A mention reaches its bot only when the send was made.)
+        let mentions = if self.orchestration_on() { self.mentions_in(method, &params) } else { Vec::new() };
+        let reply = self.dispatch(method, params).await;
+        if reply.is_ok() {
+            self.send_mentions(mentions);
+        }
+        reply
+    }
+}
+
+impl EngineRpc {
+    async fn dispatch(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
         let orchestrating = self.orchestration_on();
         if !orchestrating && crate::orchestration::switch::METHODS.contains(&method) {
             return Err(crate::orchestration::switch::off_error());
@@ -3462,7 +3474,6 @@ impl RpcService for EngineRpc {
         }
         if orchestrating {
             self.note_agent_message(method, &params);
-            self.notice_mentions(method, &params);
             if let Some(reply) = self.held_for_paused_card(method, &params)? {
                 return Ok(reply);
             }
@@ -3814,8 +3825,32 @@ impl RpcService for EngineRpc {
                 }
                 // What the engine's own deliveries say they are (`injected`)
                 // is never a caller's to claim, the local UI's included; a
-                // bot's message to another bot is marked by the engine.
-                let command = p.command.with_injected(self.bot_message_mark(&p.chat_id)?);
+                // bot's send is marked by the engine (`bot_send`).
+                let mut command = p.command.without_injected();
+                let text = match &mut command {
+                    zeron_doc::SessionCommandPayload::Run { request, .. } => Some(&mut request.prompt),
+                    zeron_doc::SessionCommandPayload::Steer { prompt, .. } => Some(prompt),
+                    _ => None,
+                };
+                if let Some(text) = text {
+                    match self.bot_send(&p.chat_id, text)? {
+                        crew_messages::BotSend::Send { mark, text: rewritten } => {
+                            if let Some(rewritten) = rewritten {
+                                *text = rewritten;
+                            }
+                            command = command.with_injected(mark);
+                        }
+                        crew_messages::BotSend::Held => {
+                            let text = text.clone();
+                            self.doc_host.hold_queue(&p.chat_id);
+                            let id = self.doc_host.queue_message(&p.chat_id, &text, Vec::new()).map_err(|e| RpcError::Failed(e.to_string()))?;
+                            return RpcReply::value(&serde_json::json!({ "commandId": id, "delivery": "held" }));
+                        }
+                        crew_messages::BotSend::Flow(run) => {
+                            return RpcReply::value(&serde_json::json!({ "commandId": "", "delivery": "flow", "run": run["run"] }));
+                        }
+                    }
+                }
                 let command_id = self
                     .doc_host
                     .queue_command_with_transfers(&p.chat_id, command, p.transfers)
@@ -4164,13 +4199,22 @@ impl RpcService for EngineRpc {
                         ));
                     }
                 }
-                // (A bot's message to another bot carries how many led to it.)
-                let injected = self.bot_message_mark(&p.chat_id)?;
+                // (A bot's send is marked by the engine: `bot_send`.)
+                let (injected, text) = match self.bot_send(&p.chat_id, &p.text)? {
+                    crew_messages::BotSend::Send { mark, text } => (mark, text.unwrap_or(p.text)),
+                    crew_messages::BotSend::Held => {
+                        self.doc_host.hold_queue(&p.chat_id);
+                        (None, p.text)
+                    }
+                    crew_messages::BotSend::Flow(run) => {
+                        return RpcReply::value(&serde_json::json!({ "id": "", "delivery": "flow", "run": run["run"] }));
+                    }
+                };
                 let id = self
                     .doc_host
                     .queue_message_with_config(
                         &p.chat_id,
-                        &p.text,
+                        &text,
                         p.attachments,
                         p.hold_for_turn_end,
                         p.transfers,
