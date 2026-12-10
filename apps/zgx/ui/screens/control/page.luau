@@ -1456,7 +1456,7 @@ local function head(): Node
 			y = Block.baseline("$font.size.lg", "$font.size.sm"),
 			ds.Text {
 				function(): string
-					return locale.s("control.head.orchestrators", { n = tally.orchestrators() })
+					return locale.s("control.head.bots", { n = tally.orchestrators() })
 				end,
 				style = "caption",
 				tone = "tertiary",

@@ -510,7 +510,7 @@ return function(props: Props): Node
 				return orch.control_page.Page()
 			end)
 		end
-		return boundary.screen(boundary.named("shell.boundary.screen.orchestrator"), "@app/builtin/orchestrators", function(orch): Node
+		return boundary.screen(boundary.named("shell.boundary.screen.bot"), "@app/builtin/orchestrators", function(orch): Node
 			return orch.orchestrator_page.Page {
 				id = function(): string?
 					return route.current:get().orchestrator

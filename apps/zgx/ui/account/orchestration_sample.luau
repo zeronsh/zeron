@@ -295,6 +295,243 @@ table.sort(comms, function(a: any, b: any): boolean
 	return a.at < b.at
 end)
 
+-- Bots (the engine's bots contract: crates/proto orchestration/{grants,
+-- trigger,flow}.rs, as src/orchestration.rs gives them to scripts). In
+-- `now`: every row its grants and limits, Exnomic VPN's wake read into a
+-- schedule trigger, and the account's default grants (`defaults`). Levels
+-- are "off" | "ask" | "allowed"; a message grant is `{ kind = "all" |
+-- "bots" | "none", bots? }`.
+--
+-- Two bots without a crew (`crew = nil`), Vigie and Scout, come apart, so
+-- the worlds the other screens are drawn and counted against stay as they
+-- were: what starts each (`triggers`) and how each stands as its host
+-- published it (`trigger_states`), their workflows (`flows`) and runs
+-- (`flow_runs`), and an Approval holding an action (`asks[…].action`).
+--
+--   sample.bots         { orchestrators, chats, asks, triggers,
+--                       trigger_states, flows, flow_runs }
+--   sample.with_bots(w) a copy of world `w` (sample, or sample.at(t)) with
+--                       them in its `now` and `chats`
+--   sample.connectors   mcp.now:get().servers to pair with it (by id)
+--   sample.tools        each connector's tools as `mcp.tools` gives them
+--                       (`{ server, name, description, readOnly? }`), by id
+--   sample.skills       skill names on each device, by device id
+local function grants(connectors: { [string]: any }?, message: any?): any
+	return { connectors = connectors or {}, plugins = {}, message = message or { kind = "all" } }
+end
+for _, o in orchestrators :: { any } do
+	o.grants = grants()
+	o.limits = {}
+end
+local bot_rows: { any } = {}
+table.insert(bot_rows, {
+	id = "bot-vigie",
+	kind = "standard",
+	name = "Vigie",
+	goal = "Watch support@ and draft the replies.",
+	rules = "Draft, never send without asking. Keep replies short and kind; sign as the Zeron team.",
+	crew_rules = "",
+	notes = "- Lena (video export) prefers French\n- Refunds go to Ana, never answered here",
+	hue = 14,
+	face = "kawaii",
+	paused = false,
+	archived = false,
+	grants = grants({
+		gmail = { reads = "allowed", writes = "ask", tools = { delete_email = "off" } },
+		sentry = { reads = "allowed", writes = "off", tools = {} },
+	}),
+	limits = { starts_per_day = 24 },
+	created = ago(86400 * 4),
+	updated = ago(600),
+})
+table.insert(bot_rows, {
+	id = "bot-scout",
+	kind = "standard",
+	name = "Scout",
+	goal = "Label new issues on zeronsh/zeron and flag the urgent ones.",
+	rules = "",
+	crew_rules = "",
+	notes = "",
+	hue = 162,
+	paused = false,
+	archived = false,
+	grants = grants({ github = { reads = "allowed", writes = "allowed", tools = { close_issue = "off" } } }, { kind = "bots", bots = { "bot-vigie" } }),
+	limits = { starts_per_day = 20 },
+	created = ago(86400 * 2),
+	updated = ago(5000),
+})
+local bot_chats: { any } = {}
+table.insert(bot_chats, { id = "bot-vigie", title = "Vigie", device = "dev-desk", updated = ago(600), created = ago(86400 * 4), agent = "claude", model = "claude-sonnet-5-5" })
+table.insert(bot_chats, { id = "bot-scout", title = "Scout", device = "dev-cloud", updated = ago(5000), created = ago(86400 * 2), agent = "claude", model = "claude-haiku-5-5" })
+
+local bot_asks: { any } = {}
+table.insert(bot_asks, {
+	id = "ak-vigie-1",
+	from_chat = "bot-vigie",
+	orchestrator_id = "bot-vigie",
+	kind = "approval",
+	question = "Send this reply to Lena Fischer?",
+	options = {},
+	urgent = false,
+	state = "open",
+	origin = "tool",
+	quiet = false,
+	images = {},
+	links = {},
+	created = ago(1800),
+	context = "Lena wrote that video export fails at 92% on macOS 15. The fix shipped in 0.42.3.",
+	action = {
+		id = "act-1",
+		label = "Send an email to Lena Fischer",
+		server = "gmail",
+		tool = "send_email",
+		args_preview = {
+			to = "lena.fischer@example.com",
+			subject = "Re: Video export stops at 92%",
+			body = "Bonjour Lena,\n\nMerci pour le rapport. La correction est dans la 0.42.3, sortie ce matin : mettez à jour et relancez l'export.\n\nL'équipe Zeron",
+		},
+		exec_on = "dev-desk",
+		expires = NOW + 3600 * 23,
+		digest = "9f2c41d07ab35e18",
+		state = "held",
+	},
+})
+
+-- What starts each bot. Exnomic VPN's wake, read once into a schedule.
+local function trigger(id: string, bot: string, source: any, then_: any, extra: any?): any
+	local t: any = { id = id, bot_id = bot, enabled = true, source = source, ["then"] = then_, created = ago(86400), updated = ago(86400) }
+	for k, v in extra or {} do
+		t[k] = v
+	end
+	return t
+end
+-- (Exnomic VPN's, from its wake.)
+local triggers = {
+	trigger("tr-vpn-wake", "orc-vpn", { kind = "schedule", at = { "09:00" }, weekdays_only = true, tz = "" },
+		{ kind = "wake", prompt = "Check node health and report." }),
+}
+local bot_triggers = {
+	trigger("tr-vigie-morning", "bot-vigie", { kind = "schedule", at = { "09:00" }, weekdays_only = true, tz = "Europe/Paris" },
+		{ kind = "wake", prompt = "Read the new mail in support@ and draft the replies." }),
+	trigger("tr-vigie-mention", "bot-vigie", { kind = "mention" }, { kind = "wake", prompt = "" }),
+	trigger("tr-vigie-digest", "bot-vigie", { kind = "schedule", at = { "18:00" }, weekdays_only = false, tz = "Europe/Paris" },
+		{ kind = "start_flow", flow_id = "fl-vigie-digest" }, { enabled = false }),
+	trigger("tr-scout-issues", "bot-scout", { kind = "github", repo = "zeronsh/zeron", event = "issue.opened" },
+		{ kind = "start_flow", flow_id = "fl-scout-triage" },
+		{ gate = { dedupe_key = "issue.number", matches = { { field = "issue.labels", value = "" } } } }),
+	trigger("tr-scout-vigie", "bot-scout", { kind = "message", from = "bot-vigie" }, { kind = "wake", prompt = "" }),
+}
+local trigger_states = {
+	{ trigger_id = "tr-vpn-wake", last_fired = ago(34200), next_due = NOW + 52200, last_result = { kind = "fired" }, fired_today = 1, updated = ago(34200) },
+}
+local bot_trigger_states = {
+	{ trigger_id = "tr-vigie-morning", last_fired = ago(34200), next_due = NOW + 52200, last_result = { kind = "fired" }, fired_today = 1, updated = ago(34200) },
+	{ trigger_id = "tr-vigie-mention", last_fired = ago(7200), last_result = { kind = "fired" }, fired_today = 3, updated = ago(7200) },
+	-- (Its fuse tripped: the day's twenty starts used up.)
+	{ trigger_id = "tr-scout-issues", last_fired = ago(5000), last_result = { kind = "skipped", reason = "the day's starts are used up" }, fired_today = 20, updated = ago(240) },
+}
+
+-- Their workflows: Scout's triage (a GitHub event starts it: its bot sorts
+-- the issue, an action labels it), Vigie's evening digest (its action set
+-- to run on the macbook, where Slack, this desk's own, isn't: flagged).
+local function node(id: string, kind: string, name: string, y: number, extra: any?): any
+	local n: any = { id = id, kind = kind, name = name, x = 0, y = y, instructions = "", harness = "", model = "" }
+	for k, v in extra or {} do
+		n[k] = v
+	end
+	return n
+end
+local triage = {
+	version = 2,
+	name = "Triage",
+	next_id = 5,
+	nodes = {
+		node("1", "chief", "Starts when", 0),
+		node("2", "bot", "Sort the issue", 120, {
+			instructions = "Read the issue. Pick its labels from the repository's (bug, ui, engine, docs) and say whether it is urgent.",
+			uses = { skills = { "triage" }, connectors = { "github" } },
+		}),
+		node("3", "action", "Label it", 240, { action = { server = "github", tool = "add_labels", args = { labels = "{{steps.2.output}}" } } }),
+		node("4", "finish", "Finish", 360),
+	},
+	edges = { { from = "1", to = "2", condition = "always" }, { from = "2", to = "3", condition = "always" }, { from = "3", to = "4", condition = "always" } },
+}
+local digest = {
+	version = 2,
+	name = "Evening digest",
+	next_id = 5,
+	nodes = {
+		node("1", "chief", "Starts when", 0),
+		node("2", "bot", "Sum up the day", 120, { instructions = "Sum up today's support mail in five lines: what came in, what's answered, what waits." }),
+		node("3", "action", "Post to #support", 240, {
+			action = { server = "slack", tool = "post_message", args = { channel = "#support", text = "{{steps.2.output}}" } },
+			device_id = "dev-mac",
+		}),
+		node("4", "finish", "Finish", 360),
+	},
+	edges = { { from = "1", to = "2", condition = "always" }, { from = "2", to = "3", condition = "always" }, { from = "3", to = "4", condition = "always" } },
+}
+local flows = {
+	{ id = "fl-scout-triage", bot_id = "bot-scout", workflow = triage, enabled = true, archived = false, created = ago(86400 * 2), updated = ago(86400) },
+	{ id = "fl-vigie-digest", bot_id = "bot-vigie", workflow = digest, enabled = true, archived = false, created = ago(86400 * 3), updated = ago(86400 * 3) },
+}
+local flow_runs = {
+	{
+		id = "run-scout-41", flow_id = "fl-scout-triage", bot_id = "bot-scout", started_by = { kind = "trigger", id = "tr-scout-issues" },
+		flow = triage, task = "#1712 Sidebar flickers when a bot wakes", state = "finished", cards = {}, returns = {},
+		started = ago(5100), ended = ago(5000),
+	},
+	{
+		id = "run-vigie-7", flow_id = "fl-vigie-digest", bot_id = "bot-vigie", started_by = { kind = "person" },
+		flow = digest, task = "Today's digest", state = "finished", cards = {}, returns = {},
+		started = ago(86400 + 600), ended = ago(86400),
+	},
+}
+
+-- The account's defaults: what every bot starts from.
+local defaults = grants({ gmail = { reads = "allowed", writes = "ask", tools = {} } })
+
+-- The connectors they name, as Settings → MCP has them (Slack and Sentry
+-- kept by this desk's engine alone, the rest in the vault), and each one's
+-- tools.
+local connectors = {
+	{ id = "gmail", name = "Gmail", transport = "http", url = "https://gmail.mcp.example.com", args = {}, envKeys = {}, authKind = "oauth", headerKeys = {}, enabled = true, storage = "vault", status = "connected", scopes = {}, updatedAt = ago(86400) },
+	{ id = "github", name = "GitHub", transport = "http", url = "https://api.githubcopilot.com/mcp/", args = {}, envKeys = {}, authKind = "oauth", headerKeys = {}, enabled = true, storage = "vault", status = "connected", scopes = {}, updatedAt = ago(86400) },
+	{ id = "slack", name = "Slack", transport = "http", url = "https://mcp.slack.com/mcp", args = {}, envKeys = {}, authKind = "oauth", headerKeys = {}, enabled = true, storage = "local", status = "connected", scopes = {}, updatedAt = ago(86400) },
+	{ id = "sentry", name = "Sentry", transport = "stdio", command = "npx", args = { "@sentry/mcp-server" }, envKeys = { "SENTRY_TOKEN" }, authKind = "none", headerKeys = {}, enabled = true, storage = "local", status = "connected", scopes = {}, updatedAt = ago(86400) },
+}
+local function tool(server: string, name: string, description: string, read_only: boolean?): any
+	return { server = server, name = name, description = description, readOnly = read_only }
+end
+local tools = {
+	gmail = {
+		tool("gmail", "search_email", "Search the mailbox", true),
+		tool("gmail", "read_email", "Read one email", true),
+		tool("gmail", "draft_email", "Write a draft", false),
+		tool("gmail", "send_email", "Send an email", false),
+		tool("gmail", "delete_email", "Delete an email", false),
+	},
+	github = {
+		tool("github", "get_issue", "Read an issue", true),
+		tool("github", "list_issues", "List issues", true),
+		tool("github", "add_labels", "Add labels to an issue or pull request", false),
+		tool("github", "close_issue", "Close an issue", false),
+	},
+	slack = {
+		tool("slack", "read_channel", "Read a channel's messages", true),
+		tool("slack", "post_message", "Post a message to a channel"),
+	},
+	sentry = {
+		tool("sentry", "list_issues", "List Sentry issues", true),
+		tool("sentry", "resolve_issue", "Resolve an issue", false),
+	},
+}
+local skills = {
+	["dev-desk"] = { "triage", "release-notes" },
+	["dev-mac"] = { "triage" },
+	["dev-cloud"] = { "triage" },
+}
+
 local sample = {
 	NOW = NOW,
 	now = {
@@ -304,11 +541,28 @@ local sample = {
 		items = items,
 		asks = asks,
 		dumps = dumps,
+		triggers = triggers,
+		trigger_states = trigger_states,
+		flows = {},
+		flow_runs = {},
+		defaults = defaults,
 	},
 	loads = loads,
 	comms = comms,
 	devices = devices,
 	chats = hosted(chats),
+	connectors = connectors,
+	tools = tools,
+	skills = skills,
+	bots = {
+		orchestrators = bot_rows,
+		chats = bot_chats,
+		asks = bot_asks,
+		triggers = bot_triggers,
+		trigger_states = bot_trigger_states,
+		flows = flows,
+		flow_runs = flow_runs,
+	},
 }
 
 local TIME_KEYS = {
@@ -317,6 +571,8 @@ local TIME_KEYS = {
 	started = true, last_step = true, note_at = true, tool_since = true,
 	-- (The Scratchpad's.)
 	updated_at = true, edited_at = true,
+	-- (Bots': a trigger's clocks, a held action's expiry, a run's end.)
+	last_fired = true, next_due = true, expires = true, ended = true,
 }
 
 local function shifted(v, by)
@@ -343,7 +599,30 @@ function sample.at(t: number)
 	copy.NOW = t
 	copy.at = sample.at
 	copy.fleet_at = sample.fleet_at
+	copy.with_bots = sample.with_bots
 	return copy
+end
+
+-- World `w` (this sample, or a copy `at` a time: its bots shifted with it)
+-- with the bots in its `now` and its chats; `w` itself unchanged.
+function sample.with_bots(w: any): any
+	local out = table.clone(w)
+	local now = table.clone(w.now)
+	local b = w.bots
+	for _, name in { "orchestrators", "asks", "triggers", "trigger_states", "flows", "flow_runs" } do
+		local list = table.clone(now[name] or {})
+		for _, row in b[name] do
+			table.insert(list, row)
+		end
+		now[name] = list
+	end
+	out.now = now
+	local chats = table.clone(w.chats)
+	for _, c in b.chats do
+		table.insert(chats, c)
+	end
+	out.chats = chats
+	return out
 end
 
 -- A busier world, for the Map's three views: four machines (this desk, a

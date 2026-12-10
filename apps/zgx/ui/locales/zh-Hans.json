@@ -500,7 +500,10 @@
       "paused": "Paused",
       "crew_of": "Started by {name}",
       "archived_orchestrator": "Archived",
-      "capabilities": "能力"
+      "capabilities": "能力",
+      "bots": "机器人",
+      "new_bot": "新建机器人",
+      "bot_actions": "机器人操作"
     },
     "git": {
       "pull_request": "拉取请求",
@@ -3162,7 +3165,8 @@
         "new_project": "新建项目",
         "control": "The Control room",
         "orchestrator": "The orchestrator's page",
-        "capabilities": "能力"
+        "capabilities": "能力",
+        "bot": "机器人页面"
       }
     },
     "title_bar": {
@@ -4780,20 +4784,23 @@
         "widgets": "Widgets…",
         "map": "Default map view",
         "brain_model": "Brain dump model…",
-        "auto_archive": "Auto-archive idle chats"
+        "auto_archive": "Auto-archive idle chats",
+        "bots": "机器人"
       }
     },
     "palette": {
       "new_orchestrator": "New orchestrator",
       "control_room": "Open control room",
       "orchestrators": "Orchestrators",
-      "go": "Open"
+      "go": "Open",
+      "bots": "机器人"
     },
     "actions": {
       "update_failed": "Couldn't change the orchestrator",
       "promote_failed": "Couldn't make it an orchestrator",
       "create_failed": "Couldn't create the orchestrator",
-      "untitled": "Orchestrator"
+      "untitled": "Orchestrator",
+      "bot_update_failed": "无法更改这个机器人"
     },
     "page": {
       "needs_you": "Needs you",
@@ -4817,7 +4824,8 @@
       "resume_tip": "继续：团队重新接手新工作",
       "settings_tip": "设置：目标、规则、机器",
       "resize": "调整面板宽度",
-      "first_hint": "告诉它先做什么。它会规划工作并启动团队。"
+      "first_hint": "告诉它先做什么。它会规划工作并启动团队。",
+      "bot_missing": "这个机器人不在这里"
     },
     "dialog": {
       "new_title": "New orchestrator",
@@ -5105,7 +5113,8 @@
     "head": {
       "orchestrators": "{n} 个编排者",
       "working": "{n} 个在运行",
-      "needs": "{n} 项需要你"
+      "needs": "{n} 项需要你",
+      "bots": "{n} 个机器人"
     },
     "tabs": {
       "label": "控制室标签页",

@@ -59,6 +59,40 @@
 --   orchestration.check(chat)    its note made fresh now: a promise of its
 --                                row (`refreshing` while the note is on its
 --                                way)
+--
+-- Bots (an orchestrator row with no crew is a bot; with one, an
+-- orchestrator: the engine's bots contract, crates/proto orchestration/
+-- {grants,trigger,flow}.rs). What the host adds to `now` (each nil from an
+-- engine from before bots, so every reader takes `or {}`):
+--
+--   now.triggers        { { id, bot_id, enabled, source = { kind, … },
+--                         gate?, then = { kind = "wake" | "start_flow",
+--                         prompt?, flow_id? }, created, updated } }
+--   now.trigger_states  { { trigger_id, last_fired?, next_due?,
+--                         last_result? = { kind, reason? }, fired_today } }
+--   now.flows           { { id, bot_id, workflow, enabled, archived, … } }
+--   now.flow_runs       { flow_run } (every live run, each flow's last)
+--   now.defaults        the account's grants
+--   an orchestrator's   crew? (nil: a bot), grants, limits
+--   an ask's            action? (an Approval's held action)
+--
+--   orchestration.has_crew(o)          whether a row is an orchestrator
+--   orchestration.triggers_of(id)      a bot's triggers (tracked)
+--   orchestration.trigger_state(id)    a trigger's state, or nil (tracked)
+--   orchestration.flows_of(id)         a bot's flows not archived (tracked)
+--   orchestration.flow(id)             a flow row, or nil (tracked)
+--   orchestration.runs_of(flow)        a flow's runs, newest first (tracked)
+--   orchestration.make_bot(chat)       `makeBot`: a promise of `{ id }`
+--   orchestration.give_crew(id) / remove_crew(id)
+--   orchestration.put_trigger(t) / delete_trigger(id) / fire_trigger(id)
+--   orchestration.trigger_log(id, before?)  a promise of `{ entries }`
+--   orchestration.put_flow(f) / delete_flow(id)
+--   orchestration.start_flow(bot, flow?, task) / stop_flow(bot, run?)
+--   orchestration.set_grants(bot?, grants)  nil: the account's defaults
+--   orchestration.resolve_action(ask, verdict, words?, args?)
+--                                      the person's answer to a held action:
+--                                      "approve" (with `args` when edited),
+--                                      "send_back" (with `words`) or "dismiss"
 
 local M = {}
 
@@ -69,6 +103,10 @@ M.now = ui.shared("orchestration", {
 	items = {},
 	asks = {},
 	dumps = {},
+	triggers = {},
+	trigger_states = {},
+	flows = {},
+	flow_runs = {},
 } :: any)
 M.loads = ui.shared("orchestration.loads", {} :: { [string]: any })
 M.comms = ui.shared("orchestration.comms", {} :: { any })
@@ -625,6 +663,150 @@ do
 		end
 		return worn[1], worn[2]
 	end
+end
+
+-- ── Bots ────────────────────────────────────────────────────────────────
+
+-- Whether a row is an orchestrator (a bot given a crew). A row from an
+-- engine from before bots always has its crew.
+function M.has_crew(o: any): boolean
+	return type(o) == "table" and type(o.crew) == "table"
+end
+
+-- A list part of `now` (nil from an engine from before bots: empty).
+local function part(name: string): { any }
+	local v = (M.now:get() or {})[name]
+	return if type(v) == "table" then v else {}
+end
+
+function M.triggers_of(bot_id: string?): { any }
+	local out: { any } = {}
+	for _, t in part("triggers") do
+		if t.bot_id == bot_id and not t.archived then
+			table.insert(out, t)
+		end
+	end
+	return out
+end
+
+function M.trigger_state(trigger_id: string?): any
+	for _, s in part("trigger_states") do
+		if s.trigger_id == trigger_id then
+			return s
+		end
+	end
+	return nil
+end
+
+-- A bot's flows (not archived), oldest first: its first is the one an older
+-- row had.
+function M.flows_of(bot_id: string?): { any }
+	local out: { any } = {}
+	for _, f in part("flows") do
+		if f.bot_id == bot_id and not f.archived then
+			table.insert(out, f)
+		end
+	end
+	table.sort(out, function(a: any, b: any): boolean
+		if (a.created or 0) ~= (b.created or 0) then
+			return (a.created or 0) < (b.created or 0)
+		end
+		return tostring(a.id) < tostring(b.id)
+	end)
+	return out
+end
+
+function M.flow(id: string?): any
+	for _, f in part("flows") do
+		if f.id == id then
+			return f
+		end
+	end
+	return nil
+end
+
+function M.runs_of(flow_id: string?): { any }
+	local out: { any } = {}
+	for _, r in part("flow_runs") do
+		if r.flow_id == flow_id then
+			table.insert(out, r)
+		end
+	end
+	table.sort(out, function(a: any, b: any): boolean
+		return (a.started or 0) > (b.started or 0)
+	end)
+	return out
+end
+
+-- The account's default grants (none from the engine: none set).
+function M.defaults(): any
+	local d = (M.now:get() or {}).defaults
+	return if type(d) == "table" then d else {}
+end
+
+local wire = require("@account/bots_wire")
+M.wire_grants = wire.grants
+M.wire_trigger = wire.trigger
+M.wire_workflow = wire.workflow
+M.wire_flow = wire.flow
+
+function M.make_bot(chat_id: string): any
+	return M.op({ op = "makeBot", chatId = chat_id })
+end
+
+function M.give_crew(id: string): any
+	return M.op({ op = "giveCrew", orchestratorId = id })
+end
+
+function M.remove_crew(id: string): any
+	return M.op({ op = "removeCrew", orchestratorId = id })
+end
+
+function M.put_trigger(t: any): any
+	return M.op({ op = "putTrigger", trigger = wire.trigger(t) })
+end
+
+function M.delete_trigger(id: string): any
+	return M.op({ op = "deleteTrigger", id = id })
+end
+
+function M.fire_trigger(id: string): any
+	return M.op({ op = "fireTrigger", id = id })
+end
+
+-- A trigger's log, newest first (before `before`, Unix seconds): a promise
+-- of `{ entries = { { triggerId, at, result = { kind, reason? }, summary,
+-- count? } } }`, the reply as the wire has it.
+function M.trigger_log(id: string, before: number?): any
+	return M.op({ op = "triggerLog", triggerId = id, before = if before then wire.iso(before) else nil })
+end
+
+function M.put_flow(f: any): any
+	return M.op({ op = "putFlow", flow = wire.flow(f) })
+end
+
+function M.delete_flow(id: string): any
+	return M.op({ op = "deleteFlow", id = id })
+end
+
+function M.start_flow(bot_id: string, flow_id: string?, task: string): any
+	return M.op({ op = "startFlow", orchestratorId = bot_id, flowId = flow_id, task = task })
+end
+
+function M.stop_flow(bot_id: string, run_id: string?): any
+	return M.op({ op = "stopFlow", orchestratorId = bot_id, runId = run_id })
+end
+
+-- A bot's grants, or (no bot) the account's defaults, whole.
+function M.set_grants(bot_id: string?, grants: any): any
+	return M.op({ op = "setGrants", orchestratorId = bot_id, grants = wire.grants(grants) })
+end
+
+-- The person's answer to a held action (its ask's `action`): approve it
+-- (`args`: their edits), send it back with `words`, or dismiss it. Its
+-- digest is the one they were shown.
+function M.resolve_action(ask: any, verdict: string, words: string?, args: any?): any
+	return M.op(wire.resolve(ask, verdict, words, args))
 end
 
 -- A hue for a colour picked for `id`: the colour's own angle, or the nearest

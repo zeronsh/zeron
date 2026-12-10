@@ -500,7 +500,10 @@
       "paused": "Paused",
       "crew_of": "Started by {name}",
       "archived_orchestrator": "Archived",
-      "capabilities": "Capabilities"
+      "capabilities": "Capabilities",
+      "bots": "Bots",
+      "new_bot": "New bot",
+      "bot_actions": "Bot actions"
     },
     "git": {
       "pull_request": "Pull request",
@@ -3127,7 +3130,8 @@
         "new_project": "New project",
         "control": "The Control room",
         "orchestrator": "The orchestrator's page",
-        "capabilities": "Capabilities"
+        "capabilities": "Capabilities",
+        "bot": "The bot's page"
       }
     },
     "title_bar": {
@@ -4745,20 +4749,23 @@
         "widgets": "Widgets…",
         "map": "Default map view",
         "brain_model": "Brain dump model…",
-        "auto_archive": "Auto-archive idle chats"
+        "auto_archive": "Auto-archive idle chats",
+        "bots": "Bots"
       }
     },
     "palette": {
       "new_orchestrator": "New orchestrator",
       "control_room": "Open control room",
       "orchestrators": "Orchestrators",
-      "go": "Open"
+      "go": "Open",
+      "bots": "Bots"
     },
     "actions": {
       "update_failed": "Couldn't change the orchestrator",
       "promote_failed": "Couldn't make it an orchestrator",
       "create_failed": "Couldn't create the orchestrator",
-      "untitled": "Orchestrator"
+      "untitled": "Orchestrator",
+      "bot_update_failed": "Couldn't change the bot"
     },
     "page": {
       "needs_you": "Needs you",
@@ -4782,7 +4789,8 @@
       "resume_tip": "Resume: the crew picks up new work again",
       "settings_tip": "Settings: goal, rules, machines",
       "resize": "Resize the panel",
-      "first_hint": "Tell it what to work on first. It plans the work and starts its crew."
+      "first_hint": "Tell it what to work on first. It plans the work and starts its crew.",
+      "bot_missing": "This bot isn't here"
     },
     "dialog": {
       "new_title": "New orchestrator",
@@ -5068,7 +5076,8 @@
     "head": {
       "orchestrators": "{n, plural, one {# orchestrator} other {# orchestrators}}",
       "working": "{n} working",
-      "needs": "{n} need you"
+      "needs": "{n} need you",
+      "bots": "{n, plural, one {# bot} other {# bots}}"
     },
     "tabs": {
       "label": "Control room tabs",

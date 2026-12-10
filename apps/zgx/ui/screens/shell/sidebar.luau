@@ -1564,7 +1564,7 @@ local function view_more(more: any): { Node }
 	-- then, the menu's first opening missed its time budget.)
 	return {
 		Menu.Group {
-			heading = locale.s("orch.sidebar.view.orchestrators"),
+			heading = locale.s("orch.sidebar.view.bots"),
 			Menu.Row {
 				icon = "plus",
 				label = locale.s("orch.sidebar.view.new"),

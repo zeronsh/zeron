@@ -572,9 +572,9 @@ local function root(): { Item }
 				table.insert(out, {
 					id = `orchestrator:{id}`,
 					label = o.name,
-					section = locale.s("orch.palette.orchestrators"),
+					section = locale.s("orch.palette.bots"),
 					icon = "users-group-rounded",
-					keywords = `orchestrator {o.goal or ""}`,
+					keywords = `bot orchestrator {o.goal or ""}`,
 					verb = locale.s("orch.palette.go"),
 					run = function()
 						orch_actions.open(id)

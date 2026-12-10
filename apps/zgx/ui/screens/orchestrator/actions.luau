@@ -63,7 +63,7 @@ function M.update(id: string, fields: { [string]: any }): any
 		op[k] = v
 	end
 	local p = orchestration.op(op)
-	p:after(function() end, failed("orch.actions.update_failed"))
+	p:after(function() end, failed("orch.actions.bot_update_failed"))
 	return p
 end
 
