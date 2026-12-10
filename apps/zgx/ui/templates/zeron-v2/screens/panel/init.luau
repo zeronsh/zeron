@@ -8,6 +8,7 @@ local FadeText = require("@ds/fade_text")
 local TabStrip = require("@ds/tab_strip")
 local IconButton = require("@ds/icon_button").IconButton
 local state = require("@app/screens/panel/state")
+local plugins = require("@account/plugins")
 require("@app/screens/panel/lanes_seen")
 local Files = require("@app/screens/files")
 local FilePaths = require("@app/screens/files/paths")
@@ -1046,6 +1047,18 @@ M.Panel = ui.component(function(props: Props): Node
 		end
 		if tab.kind == "plugin" then
 			local plugin = tab.plugin or ""
+			-- A bot's things (screens/orchestrator/panel_tabs): Orchestrators'
+			-- screens are the app's own, drawn here rather than placed.
+			local orch = if plugin == "orchestrators" then plugins.module("orchestrators") else nil
+			if orch then
+				return orch.panel_tabs.Tab {
+					kind = tab.plugin_kind or "",
+					data = tab.data,
+					close = function()
+						state.close(k, tab.id)
+					end,
+				}
+			end
 			return ui.column {
 				grow = 1,
 				w_full = true,
