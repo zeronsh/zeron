@@ -502,6 +502,29 @@ export type SectionProps = {
 	trail_shown: (() -> boolean)?,
 }
 
+-- A head that folds and holds no control of its own (no `trail`): to the
+-- keys and assistive technology a button named by its title that says
+-- whether it's open, one Tab stop, Enter or Space folding it as a click
+-- does (ListRow's keys), its ring inside its box. Its look at rest is
+-- unchanged. (A head with a control in it would take that control's
+-- Enter too: the keys reach every ancestor before a button's own press.)
+local function fold_keys(name: any, open: () -> boolean, toggle: () -> ()): { [string]: any }
+	return {
+		role = "button",
+		label = name,
+		focusable = true,
+		expanded = open,
+		focus = control.ring_inset,
+		on_key = function(e: any): boolean?
+			if (e.key == "Enter" or e.key == " " or e.key == "Space") and not (e.cmd or e.ctrl or e.alt or e.editing) then
+				toggle()
+				return true
+			end
+			return nil
+		end,
+	}
+end
+
 M.TITLE = 24
 function M.Section(props: SectionProps): Node
 	local open = props.open
@@ -539,6 +562,11 @@ function M.Section(props: SectionProps): Node
 	}
 	if trail then
 		table.insert(row, ui.show(trailing, trail))
+	end
+	if foldable and not trail then
+		for k, v in fold_keys(props.title, open :: () -> boolean, props.on_toggle :: () -> ()) do
+			row[k] = v
+		end
 	end
 	for k, v in props.frame or { w_full = true } do
 		row[k] = v
