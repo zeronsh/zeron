@@ -181,8 +181,10 @@ function M.create(f: Fields): any
 		op.crewRules = f.crew_rules
 	end
 	local c = f.crew
-	if c == false then
-		op.crew = false
+	if type(c) == "boolean" then
+		-- (On or off, the engine's default policy: never an empty table,
+		-- which reads as a list.)
+		op.crew = c
 	elseif type(c) == "table" then
 		op.crew = {
 			devices = if c.devices and #c.devices > 0 then c.devices else nil,

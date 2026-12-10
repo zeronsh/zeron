@@ -245,7 +245,7 @@ local function NewBotDialog(): Node
 				name = string.sub(n, 1, 80),
 				goal = trim(goal:peek()),
 				device = if d ~= "" and d ~= sessions.now:peek().here then d else nil,
-				crew = if crew:peek() then {} else false,
+				crew = crew:peek(),
 				request_id = req,
 			})
 			:after(function(reply: any)

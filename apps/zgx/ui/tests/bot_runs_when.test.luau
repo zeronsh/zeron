@@ -175,3 +175,21 @@ test("runs when: the keys reach Edit, Enter opens it, Escape closes it", functio
 	settle(app)
 	expect(app:state("bot_trigger_open")).to_be(false)
 end)
+
+test("runs when: a start this version doesn't know is kept as it is, never made one of ours", function()
+	local app = open()
+	local n = table.clone(app:state("orchestration") :: any)
+	local list = {}
+	for _, t in n.triggers do
+		if t.id == "tr-vigie-mention" then
+			t = table.clone(t)
+			t.source = { kind = "other" }
+		end
+		table.insert(list, t)
+	end
+	n.triggers = list
+	app:set_state("orchestration", n)
+	settle(app)
+	expect(app:has('#orch-panel-runs >> "A source this version doesn\'t know"')).to_be(true)
+	expect(app:tree('#orch-panel-runs >> role:switch "A source this version doesn\'t know"')).to_contain("disabled")
+end)

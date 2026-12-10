@@ -173,9 +173,15 @@ function M.edit(t: any)
 	end)
 end
 
+local SOURCES = { "schedule", "mention", "message", "github", "plugin", "webhook" }
+
 -- The trigger as the fields say it, or nil and what's wrong.
 local function built(): (any, { field: string, key: string }?)
 	local kind = f.kind:peek()
+	-- (A newer engine's source: kept as it is, never made one of ours.)
+	if not table.find(SOURCES, kind) then
+		return nil, { field = "kind", key = "bots.trigger.error.unknown" }
+	end
 	local source: { [string]: any } = { kind = kind }
 	if kind == "schedule" then
 		local list = M.times(f.at:peek())
@@ -248,7 +254,6 @@ local function save()
 	end)
 end
 
-local SOURCES = { "schedule", "mention", "message", "github", "plugin", "webhook" }
 local function source_options(): { any }
 	local out = {}
 	for _, k in SOURCES do
@@ -664,6 +669,7 @@ function M.Dialog(): Node
 					value = f.kind,
 					label = ui.t("bots.trigger.kind_label") :: any,
 					options = source_options,
+					error = error_for("kind"),
 					w_full = true,
 				} },
 				ui.row { h = "$control.height", items = "center", ds.Switch { value = f.enabled, label = ui.t("bots.trigger.on") :: any } },

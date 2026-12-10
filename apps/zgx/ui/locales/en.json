@@ -5482,7 +5482,8 @@
         "times": "Write times as 09:00, separated by commas",
         "when": "Give it a time, or how often",
         "repo": "Write the repository as owner/name",
-        "flow": "Choose a workflow"
+        "flow": "Choose a workflow",
+        "unknown": "This kind of start can't be changed here yet"
       },
       "kind": {
         "schedule": "On a schedule",

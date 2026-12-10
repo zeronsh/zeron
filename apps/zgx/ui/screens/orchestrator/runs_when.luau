@@ -119,6 +119,11 @@ function M.RunsWhen(props: { of: () -> string? }): Node
 					on_change = function(on: boolean)
 						set_enabled(now:peek(), on)
 					end,
+					-- (A newer engine's source: left as it is.)
+					disabled = function(): boolean
+						local kind = (cur().source or {}).kind
+						return kind == nil or kind == "other"
+					end,
 					size = "sm",
 				},
 			},
