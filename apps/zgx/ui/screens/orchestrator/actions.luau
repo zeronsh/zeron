@@ -120,7 +120,9 @@ end
 
 function M.archive(id: string)
 	M.update(id, { archived = true })
-	if route.current:peek().name == "orchestrator" and route.current:peek().orchestrator == id then
+	-- (Its page is its chat: archived from there, to the Control room.)
+	local at = route.current:peek()
+	if at.name == "session" and at.session == id then
 		route.control()
 	end
 end
