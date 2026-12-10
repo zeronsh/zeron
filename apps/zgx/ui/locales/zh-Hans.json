@@ -4836,7 +4836,6 @@
       "working_of": "{total} 个中 {working} 个在运行",
       "pause_tip": "暂停：不派新的任务，不再唤醒",
       "resume_tip": "继续：团队重新接手新工作",
-      "settings_tip": "设置：目标、规则、机器",
       "first_hint": "告诉它先做什么。它会规划工作并启动团队。"
     },
     "dialog": {
@@ -5354,7 +5353,7 @@
       "empty_title": "还没有记住任何内容",
       "empty_body": "它会在工作时记下学到的东西。你也可以补充。",
       "write": "写点什么",
-      "edit": "编辑",
+      "edit": "编辑记忆",
       "label": "记忆",
       "hint": "每轮开始前它都会读这里，并随时更新。",
       "save": "保存"
@@ -5398,7 +5397,9 @@
     "page": {
       "can_use_more": "{names} +{n}",
       "next": "下次 {when}",
-      "first_hint": "告诉它要做什么。它也能自行启动：打开“运行时机”选择方式。"
+      "first_hint": "告诉它要做什么。它也能自行启动：打开“运行时机”选择方式。",
+      "pause_tip": "暂停：它不会自行启动",
+      "resume_tip": "继续：它会再次自行启动"
     },
     "new": {
       "fallback_name": "新机器人",
@@ -5545,7 +5546,6 @@
       },
       "new_name": "新工作流",
       "menu": "{name}：更多",
-      "open": "打开",
       "delete": "删除",
       "delete_confirm": "删除这个工作流？",
       "delete_failed": "无法删除工作流",
@@ -5610,9 +5610,6 @@
       "from": "来自 {name}"
     },
     "settings": {
-      "identity": "身份",
-      "brain": "思考",
-      "runs": "运行",
       "crew": "团队",
       "instructions": "指令",
       "instructions_hint": "除了用途之外，它每一轮都要遵循的内容。",

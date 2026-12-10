@@ -194,7 +194,7 @@ test("can use: a connector's level and its tools', never looser than your defaul
 	expect(op.grants.connectors.gmail.writes).to_be("off")
 	-- (Its other connectors kept as they were.)
 	expect(op.grants.connectors.sentry.writes).to_be("off")
-	app:click("#bot-can-use-back")
+	app:click("#bot-profile-back")
 	settle(app)
 	expect(shown(app, "#bot-can-use-list")).to_be(true)
 end)

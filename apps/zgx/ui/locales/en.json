@@ -4801,7 +4801,6 @@
       "working_of": "{working} of {total} running",
       "pause_tip": "Pause: no new crew work, no wakes",
       "resume_tip": "Resume: the crew picks up new work again",
-      "settings_tip": "Settings: goal, rules, machines",
       "first_hint": "Tell it what to work on first. It plans the work and starts its crew."
     },
     "dialog": {
@@ -5352,7 +5351,7 @@
       "empty_title": "Nothing remembered yet",
       "empty_body": "It writes down what it learns as it works. You can add to it too.",
       "write": "Write something",
-      "edit": "Edit",
+      "edit": "Edit memory",
       "label": "Memory",
       "hint": "It reads this before each turn and keeps it up to date.",
       "save": "Save"
@@ -5396,7 +5395,9 @@
     "page": {
       "can_use_more": "{names} +{n}",
       "next": "Next {when}",
-      "first_hint": "Tell it what to do. It can also start by itself: open Runs when to choose how."
+      "first_hint": "Tell it what to do. It can also start by itself: open Runs when to choose how.",
+      "pause_tip": "Pause: it won't start by itself",
+      "resume_tip": "Resume: it starts by itself again"
     },
     "new": {
       "fallback_name": "New bot",
@@ -5543,7 +5544,6 @@
       },
       "new_name": "New workflow",
       "menu": "{name}: more",
-      "open": "Open",
       "delete": "Delete",
       "delete_confirm": "Delete this workflow?",
       "delete_failed": "Couldn't delete the workflow",
@@ -5608,9 +5608,6 @@
       "from": "From {name}"
     },
     "settings": {
-      "identity": "Identity",
-      "brain": "Brain",
-      "runs": "Runs",
       "crew": "Crew",
       "instructions": "Instructions",
       "instructions_hint": "What it follows every turn, on top of what it's for.",

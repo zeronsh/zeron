@@ -939,15 +939,19 @@ export type Props = Ctx.Props
 M.List = ui.component(function(props: Props): Node
 	local ctx = Ctx.make(props)
 	local act = Actions.make(ctx)
-	-- Its own menu (ds/orch_board_actions `board_menu`): a "…" over the
-	-- sections at its end, and a secondary click around its rows.
+	-- Its own menu (ds/orch_board_actions `board_menu`): a "…" at the end
+	-- of the first section's head, never a row of its own, and a secondary
+	-- click around its rows.
 	local more_open = ui.use_state(false)
 	local more: Node? = nil
 	if act.board_menu() ~= nil then
 		more = ui.row {
 			class = "orch-list-head",
-			w_full = true,
-			justify = "end",
+			absolute = true,
+			top = 0,
+			inset_end = 0,
+			h = control.SCALE.md,
+			items = "center",
 			ContextMenu {
 				open = more_open,
 				label = locale.t("orch.board.menu"),
@@ -976,7 +980,8 @@ M.List = ui.component(function(props: Props): Node
 		class = "orch-board-list",
 		w_full = true,
 		min_w = 0,
-		more,
+		-- (Its "…" placed over its first head.)
+		relative = true,
 		ContextMenu {
 			label = locale.t("orch.board.menu"),
 			w_full = true,
@@ -986,6 +991,7 @@ M.List = ui.component(function(props: Props): Node
 			end,
 			M.Sections { ctx = ctx, act = act, tab = props.tab, fold = props.fold },
 		},
+		more,
 		ctx.motion.host(),
 	}
 end)

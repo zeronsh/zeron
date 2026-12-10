@@ -2,8 +2,9 @@
 -- A bot's Runs when tab: what starts it by itself, one row a trigger (its
 -- source in plain words, what it does then, its next or last start as its
 -- host published it), each with Edit (screens/orchestrator/trigger_editor:
--- its fields, its last starts, Run now, Delete) and its switch; then Add.
--- With none, what starts it now (you, writing to it) and how to add one.
+-- its fields, its last starts, Run now, Delete) and its switch. Add is its
+-- profile's bar's (screens/orchestrator/panel_tabs). With none, what starts
+-- it now (you, writing to it) and how to add one.
 -- When its fuse has tripped (the day's starts used up), it says so first,
 -- with the way to change the limit.
 --
@@ -177,12 +178,6 @@ function M.RunsWhen(props: { of: () -> string? }): Node
 			title = ui.t("bots.runs.empty_title") :: any,
 			body = ui.t("bots.runs.empty_body") :: any,
 			action = { label = ui.t("bots.runs.add") :: any, icon = "plus", on_click = add },
-		}),
-		ui.show(function(): boolean
-			return #list:get() > 0
-		end, ui.row {
-			id = "bot-runs-add",
-			ds.Button { ds.Icon { name = "plus", size = "sm" }, ui.t("bots.runs.add") :: any, tone = "secondary", size = "sm", on_click = add },
 		}),
 	}
 end

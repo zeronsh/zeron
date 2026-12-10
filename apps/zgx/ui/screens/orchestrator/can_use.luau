@@ -4,13 +4,16 @@
 -- Reads, Asks you, Allowed), "Changed" where the bot's own differs from the
 -- account's; one this bot's machine doesn't have greyed, saying where it is;
 -- one Zeron can't hold the calls of (a local program) "Approval not
--- enforced", or, while any of its levels asks you or is off, not given to it. A row opens the connector's levels here (screens/orchestrator/
--- grant_editor: its level, each tool's), with the way back; its page in
--- Capabilities is one link away. Then which bots it may message (every one,
+-- enforced", or, while any of its levels asks you or is off, not given to
+-- it. A row opens the connector's levels in its profile's place
+-- (`Connector`: screens/orchestrator/grant_editor, its level and each
+-- tool's), with the way back; its page in Capabilities is one link away. Then which bots it may message (every one,
 -- only these, none). (Skills aren't offered: the engine doesn't hold a bot to
 -- them yet.) Every change is the bot's own grants, whole (`setGrants`).
 --
---   CanUse { of = fn -> bot id }
+--   CanUse { of = fn -> bot id, on_open = fn(connector id) }
+--   Connector { of = fn -> bot id, server = connector id }
+--   can_use.server(id)        a connector, as the account has it
 
 local ds = require("@ds")
 local locale = require("@ds/locale")
@@ -190,9 +193,49 @@ local function Messages(props: { of: () -> string? }): Node
 	}
 end
 
-function M.CanUse(props: { of: () -> string? }): Node
-	-- The connector open (its levels), else the list.
-	local open = ui.use_state(nil :: string?)
+-- A connector by its id, as the account has it (tracked).
+function M.server(id: string?): any
+	for _, sv in mcp.now:get().servers or {} do
+		if sv.id == id then
+			return sv
+		end
+	end
+	return nil
+end
+
+-- One connector's levels for bot `of` (grant_editor), opened in its
+-- profile's place over the list (its bar names it, and its page in
+-- Capabilities is the bar's).
+function M.Connector(props: { of: () -> string?, server: string }): Node
+	local function server(): any
+		return M.server(props.server)
+	end
+	return ui.column {
+		id = "bot-can-use-detail",
+		w_full = true,
+		Levels.Levels {
+			server = server,
+			own = function(): any
+				return own(props.of())
+			end,
+			base = function(): any
+				return orchestration.defaults()
+			end,
+			bot = function(): any
+				return rows.orchestrator(props.of())
+			end,
+			device = function(): string?
+				local host = M.host_of(props.of())
+				return if host and host ~= sessions.now:get().here then host else nil
+			end,
+			on_change = function(g: any)
+				save(props.of(), g)
+			end,
+		},
+	}
+end
+
+function M.CanUse(props: { of: () -> string?, on_open: (server: string) -> () }): Node
 	local servers = ui.computed(function(): { any }
 		local out: { any } = {}
 		for _, server in mcp.now:get().servers or {} do
@@ -219,123 +262,42 @@ function M.CanUse(props: { of: () -> string? }): Node
 				return not M.on_machine(cur(), M.host_of(props.of()))
 			end,
 			on_click = function()
-				open:set(now:peek().id)
+				props.on_open(now:peek().id)
 			end,
 		}
 	end
-	local function server(): any
-		local want = open:get()
-		for _, sv in mcp.now:get().servers or {} do
-			if sv.id == want then
-				return sv
-			end
-		end
-		return nil
-	end
-	local detail = ui.column {
-		id = "bot-can-use-detail",
-		w_full = true,
-		gap = "$space.4",
-		ui.row {
-			w_full = true,
-			gap = "$space.2",
-			items = "center",
-			ds.Button {
-				ds.Icon { name = "alt-arrow-left", size = "sm" },
-				ui.t("bots.panel.can_use") :: any,
-				id = "bot-can-use-back",
-				tone = "ghost",
-				size = "xs",
-				on_click = function()
-					open:set(nil)
-				end,
-			},
-			ui.div { grow = 1 },
-			ds.Button {
-				ui.t("bots.grants.in_capabilities") :: any,
-				tone = "ghost",
-				size = "xs",
-				on_click = function()
-					local id = open:peek()
-					if id then
-						route.capability("connectors", id)
-					end
-				end,
-			},
-		},
-		ds.Text {
-			function(): string
-				local sv = server()
-				return if sv then sv.name else ""
-			end,
-			literal = true,
-			style = "heading",
-		},
-		ui.presence(function(): string
-			return open:get() or ""
-		end, function(id: string): Node
-			if id == "" then
-				return ui.div {}
-			end
-			return Levels.Levels {
-				server = server,
-				own = function(): any
-					return own(props.of())
-				end,
-				base = function(): any
-					return orchestration.defaults()
-				end,
-				bot = function(): any
-					return rows.orchestrator(props.of())
-				end,
-				device = function(): string?
-					local host = M.host_of(props.of())
-					return if host and host ~= sessions.now:get().here then host else nil
-				end,
-				on_change = function(g: any)
-					save(props.of(), g)
-				end,
-			}
-		end, { w_full = true }),
-	}
-	local list = ui.column {
-		id = "bot-can-use-list",
-		w_full = true,
-		gap = "$space.5",
-		ds.Settings.Section {
-			title = ui.t("bots.can_use.connectors") :: any,
-			ds.Settings.Each(servers, row, { key = function(server: any): string
-				return server.id
-			end }),
-			ui.show(function(): boolean
-				return #servers:get() == 0
-			end, ds.EmptyState {
-				icon = "plug-circle",
-				size = "sm",
-				title = ui.t("bots.can_use.none_title") :: any,
-				body = ui.t("bots.can_use.none_body") :: any,
-				action = {
-					label = ui.t("bots.can_use.open_capabilities") :: any,
-					on_click = function()
-						route.capabilities()
-					end,
-				},
-			}),
-		},
-		ds.Settings.Section {
-			title = ui.t("bots.can_use.message") :: any,
-			Messages { of = props.of },
-		},
-	}
 	return ui.column {
 		id = "bot-can-use",
 		w_full = true,
-		ui.show(function(): boolean
-			return open:get() == nil
-		end, list),
-		ui.show(function(): boolean
-			return open:get() ~= nil
-		end, detail),
+		ui.column {
+			id = "bot-can-use-list",
+			w_full = true,
+			gap = "$space.5",
+			ds.Settings.Section {
+				title = ui.t("bots.can_use.connectors") :: any,
+				ds.Settings.Each(servers, row, { key = function(server: any): string
+					return server.id
+				end }),
+				ui.show(function(): boolean
+					return #servers:get() == 0
+				end, ds.EmptyState {
+					icon = "plug-circle",
+					size = "sm",
+					title = ui.t("bots.can_use.none_title") :: any,
+					body = ui.t("bots.can_use.none_body") :: any,
+					action = {
+						label = ui.t("bots.can_use.open_capabilities") :: any,
+						on_click = function()
+							route.capabilities()
+						end,
+					},
+				}),
+			},
+			ds.Settings.Section {
+				title = ui.t("bots.can_use.message") :: any,
+				Messages { of = props.of },
+			},
+		},
 	}
 end
 

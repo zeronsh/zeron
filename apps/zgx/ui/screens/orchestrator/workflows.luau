@@ -1,11 +1,14 @@
 --!strict
 -- A bot's Workflows tab: its flows, one row each (its name; what starts it:
 -- the triggers that start it, else by hand; its last run), a click or Enter
--- opening it in the page's Flow view (the shipped editor); then New
--- workflow. A row's ⋯ (pointer only, as Capabilities' rows: the flow's own
--- view holds the same) deletes it, asked once.
+-- opening it in its profile (the shipped editor). New workflow is its
+-- profile's bar's (screens/orchestrator/panel_tabs). A row's ⋯ (pointer
+-- only, as Capabilities' rows: the flow's own view holds the same) deletes
+-- it, asked once.
 --
 --   Workflows { of = fn -> bot id, on_open = fn(flow id) }
+--   workflows.create(bot, on_open)   a new one, opened
+--   workflows.can_add(bot)           New workflow offered beside the list
 --   workflows.starts(bot, flow id)   what starts it, in words
 --   workflows.last_run(flow id)      its last run, in words ("" with none)
 
@@ -70,6 +73,21 @@ function M.starter(): any
 	return f
 end
 
+-- A new workflow for bot `bot`, opened.
+function M.create(bot: string, on_open: (flow_id: string) -> ())
+	local made = flows.create(bot, M.starter())
+	on_open(made.id)
+	made:after(function() end, function()
+		toast.show { title = s("bots.flows.create_failed"), tone = "danger" }
+	end)
+end
+
+-- Whether New workflow is offered beside its list (the empty one offers
+-- it itself; an engine from before workflow rows has its one).
+function M.can_add(bot: string?): boolean
+	return #flows.list(bot) > 0 and flows.rows()
+end
+
 function M.Workflows(props: { of: () -> string?, on_open: (flow_id: string) -> () }): Node
 	local list = ui.computed(function(): { any }
 		return flows.list(props.of())
@@ -127,10 +145,6 @@ function M.Workflows(props: { of: () -> string?, on_open: (flow_id: string) -> (
 					end,
 					items = function(): { any }
 						return {
-							{ label = s("bots.flows.open"), icon = "arrow-up-right", on_select = function()
-								props.on_open(now:peek().id)
-							end },
-							{ separator = true },
 							{
 								label = s("bots.flows.delete"),
 								icon = "trash-bin-minimalistic",
@@ -150,14 +164,9 @@ function M.Workflows(props: { of: () -> string?, on_open: (flow_id: string) -> (
 	end
 	local function create()
 		local bot = props.of()
-		if not bot then
-			return
+		if bot then
+			M.create(bot, props.on_open)
 		end
-		local made = flows.create(bot, M.starter())
-		props.on_open(made.id)
-		made:after(function() end, function()
-			toast.show { title = s("bots.flows.create_failed"), tone = "danger" }
-		end)
 	end
 	return ui.column {
 		id = "bot-workflows",
@@ -174,12 +183,6 @@ function M.Workflows(props: { of: () -> string?, on_open: (flow_id: string) -> (
 			title = ui.t("bots.flows.empty_title") :: any,
 			body = ui.t("bots.flows.empty_body") :: any,
 			action = { label = ui.t("bots.flows.new") :: any, icon = "plus", on_click = create },
-		}),
-		ui.show(function(): boolean
-			return #list:get() > 0 and flows.rows()
-		end, ui.row {
-			id = "bot-flows-new",
-			ds.Button { ds.Icon { name = "plus", size = "sm" }, ui.t("bots.flows.new") :: any, tone = "secondary", size = "sm", on_click = create },
 		}),
 	}
 end

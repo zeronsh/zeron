@@ -58,6 +58,7 @@ local folds = require("@app/screens/orchestrator/panel_state")
 local words = require("@app/screens/orchestrator/bot_words")
 local actions = require("@app/screens/orchestrator/actions")
 local dialogs = require("@app/screens/orchestrator/dialogs")
+local TriggerEditor = require("@app/screens/orchestrator/trigger_editor")
 
 local M = {}
 
@@ -72,6 +73,7 @@ local KINDS: { [string]: { title: string, icon: string } } = {
 	can_use = { title = "bots.panel.can_use", icon = "plug-circle" },
 	memory = { title = "bots.panel.memory", icon = "lightbulb-minimalistic" },
 	flow = { title = "bots.home.workflow", icon = "widget" },
+	connector = { title = "bots.panel.can_use", icon = "plug-circle" },
 	card = { title = "bots.home.task", icon = "checklist" },
 }
 M.KINDS = KINDS
@@ -115,6 +117,9 @@ function M.title(kind: string?, d: { [string]: any }?): string?
 	elseif kind == "card" then
 		local it = rows.item(d.item)
 		return if it and type(it.title) == "string" and it.title ~= "" then it.title else nil
+	elseif kind == "connector" then
+		local sv = CanUse.server(d.server)
+		return if sv and type(sv.name) == "string" and sv.name ~= "" then sv.name else nil
 	end
 	return nil
 end
@@ -122,9 +127,9 @@ end
 -- What's open in each bot's profile, by its id: a stack, its top shown in
 -- the home's place (kept as the panel's tabs are: across a reload).
 local stacks = ui.state("orch_profile_open", {} :: { [string]: { { [string]: any } } })
--- A card or a workflow opens over what it was opened from; anything else
--- opens from the profile.
-local DETAIL: { [string]: boolean } = { card = true, flow = true }
+-- A card, a workflow or a connector opens over what it was opened from;
+-- anything else opens from the profile.
+local DETAIL: { [string]: boolean } = { card = true, flow = true, connector = true }
 
 local function top_of(id: string, peek: boolean?): { [string]: any }?
 	local all = if peek then stacks:peek() else stacks:get()
@@ -175,6 +180,9 @@ function M.open(bot: string?, kind: string, extra: { [string]: any }?)
 	elseif kind == "card" then
 		d.item = if extra then extra.item else nil
 		d.key = `card:{d.item or ""}`
+	elseif kind == "connector" then
+		d.server = if extra then extra.server else nil
+		d.key = `connector:{d.server or ""}`
 	end
 	local stack = table.clone(stacks:peek()[bot] or {})
 	local top = stack[#stack]
@@ -192,6 +200,8 @@ function M.open(bot: string?, kind: string, extra: { [string]: any }?)
 		if actions.settings_of:peek() == bot then
 			actions.settings_open:set(false)
 		end
+		-- (Its memory opens to be read, never on an edit left open.)
+		Memory.cancel()
 	end)
 	reveal(bot, function()
 		-- (A workflow's canvas wants the room: the panel over the
@@ -211,7 +221,10 @@ end
 function M.back(bot: string)
 	local stack = table.clone(stacks:peek()[bot] or {})
 	table.remove(stack)
-	stacks:set_key(bot, if #stack > 0 then stack else nil)
+	ui.batch(function()
+		stacks:set_key(bot, if #stack > 0 then stack else nil)
+		Memory.cancel()
+	end)
 end
 
 -- A bot's tab's content, scrolled.
@@ -449,9 +462,37 @@ local Tab = ui.component(function(props: TabProps): Node
 	elseif kind == "runs" then
 		return scrolled("orch-panel-runs", RunsWhen.RunsWhen { of = of })
 	elseif kind == "can_use" then
-		return scrolled("orch-panel-can_use", CanUse.CanUse { of = of })
+		return scrolled(
+			"orch-panel-can_use",
+			CanUse.CanUse {
+				of = of,
+				on_open = function(server: string)
+					M.open(id, "connector", { server = server })
+				end,
+			}
+		)
+	elseif kind == "connector" then
+		return scrolled("orch-panel-connector", CanUse.Connector { of = of, server = d.server or "" })
 	elseif kind == "memory" then
-		return scrolled("orch-panel-memory", Memory.Memory { of = of })
+		-- Read, or edited with Save and Cancel at its foot, as its settings are.
+		return ui.column {
+			w_full = true,
+			grow = 1,
+			min_h = 0,
+			scrolled("orch-panel-memory", Memory.Memory { of = of }),
+			ui.show(
+				function(): boolean
+					return Memory.editing:get() == id
+				end,
+				dialogs.Foot {
+					id = "bot-memory",
+					on_cancel = Memory.cancel,
+					on_save = function()
+						Memory.save(id)
+					end,
+				}
+			),
+		}
 	end
 
 	local chats = ui.computed(function(): { [string]: any }
@@ -812,7 +853,7 @@ local Profile = ui.component(function(props: { bot: string }): Node
 						id = "orch-pause",
 						tone = "secondary",
 						size = "xs",
-						tooltip = locale.s("orch.page.resume_tip"),
+						tooltip = locale.s(if crewed(id) then "orch.page.resume_tip" else "bots.page.resume_tip"),
 						on_click = toggle_paused,
 					}
 				end
@@ -820,7 +861,9 @@ local Profile = ui.component(function(props: { bot: string }): Node
 					id = "orch-pause",
 					icon = "action-pause",
 					label = ui.t("orch.page.pause") :: any,
-					tooltip = locale.s("orch.page.pause_tip"),
+					tooltip = function(): string
+						return locale.s(if crewed(id) then "orch.page.pause_tip" else "bots.page.pause_tip")
+					end,
 					tooltip_side = "bottom",
 					size = "sm",
 					tone = "quiet",
@@ -831,7 +874,6 @@ local Profile = ui.component(function(props: { bot: string }): Node
 				id = "orch-settings",
 				icon = "settings",
 				label = ui.t("orch.page.settings") :: any,
-				tooltip = locale.s("orch.page.settings_tip"),
 				tooltip_side = "bottom",
 				size = "sm",
 				tone = "quiet",
@@ -937,8 +979,85 @@ function M.Profile(props: { session: string }): Node
 	end)
 end
 
+-- The one thing to do in what's open, at its bar's end, where the panel's
+-- own actions sit: add to its list, edit its memory, its connector's page
+-- in Capabilities. (An empty list's own empty state offers it instead.)
+local function bar_action(id: string, d: { [string]: any }?): Node?
+	local kind = if d then d.kind else nil
+	local function button(p: { id: string, icon: string, label: any, on_click: () -> () }): Node
+		return ds.IconButton {
+			id = p.id,
+			icon = p.icon :: any,
+			label = p.label,
+			tooltip_side = "bottom",
+			size = "sm",
+			tone = "quiet",
+			on_click = p.on_click,
+		}
+	end
+	if kind == "runs" then
+		return ui.show(
+			function(): boolean
+				return #orchestration.triggers_of(id) > 0
+			end,
+			button {
+				id = "bot-runs-add",
+				icon = "plus",
+				label = ui.t("bots.runs.add"),
+				on_click = function()
+					TriggerEditor.add(id)
+				end,
+			}
+		)
+	elseif kind == "workflows" then
+		return ui.show(
+			function(): boolean
+				return Workflows.can_add(id)
+			end,
+			button {
+				id = "bot-flows-new",
+				icon = "plus",
+				label = ui.t("bots.flows.new"),
+				on_click = function()
+					Workflows.create(id, function(flow: string)
+						M.open(id, "flow", { flow = flow })
+					end)
+				end,
+			}
+		)
+	elseif kind == "memory" then
+		return ui.show(
+			function(): boolean
+				return Memory.editing:get() ~= id and Memory.notes(id) ~= ""
+			end,
+			button {
+				id = "bot-memory-edit",
+				icon = "pen",
+				label = ui.t("bots.memory.edit"),
+				on_click = function()
+					Memory.edit(id)
+				end,
+			}
+		)
+	elseif kind == "connector" and d then
+		local server = d.server
+		return button {
+			id = "bot-can-use-capabilities",
+			icon = "arrow-up-right",
+			label = ui.t("bots.grants.in_capabilities"),
+			on_click = function()
+				if server then
+					require("@app/screens/shell/route").capability("connectors", server)
+				end
+			end,
+		}
+	end
+	return nil
+end
+
 -- What's open in the profile's place: a thing (`d`), else its settings;
--- the way back over it, and its name.
+-- the way back over it, its name, and what's done there. Escape goes back
+-- too (what's open inside it, a field's edit or a menu, closing first).
 local function Opened(id: string, d: { [string]: any }?): Node
 	local function back()
 		if d then
@@ -951,6 +1070,13 @@ local function Opened(id: string, d: { [string]: any }?): Node
 		w_full = true,
 		grow = 1,
 		min_h = 0,
+		on_key = function(e: any): boolean?
+			if e.key == "Escape" and not (e.cmd or e.ctrl or e.alt or e.shift) then
+				back()
+				return true
+			end
+			return nil
+		end,
 		ui.row {
 			id = "bot-profile-bar",
 			w_full = true,
@@ -978,9 +1104,11 @@ local function Opened(id: string, d: { [string]: any }?): Node
 				end,
 				style = "heading",
 				tone = "primary",
+				grow = 1,
 				shrink = 1,
 				min_w = 0,
 			},
+			bar_action(id, d),
 		},
 		if d then Tab { kind = d.kind, data = d } else dialogs.Settings { bot = id, close = back },
 	}

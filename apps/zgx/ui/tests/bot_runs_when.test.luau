@@ -69,7 +69,7 @@ end)
 
 test("runs when: a new one is checked before it goes, and says why", function()
 	local app = open()
-	app:click("#bot-runs-add >> role:button")
+	app:click("#bot-runs-add")
 	settle(app)
 	expect(app:has('role:dialog >> "When should it run?"')).to_be(true)
 	-- A time that isn't one.

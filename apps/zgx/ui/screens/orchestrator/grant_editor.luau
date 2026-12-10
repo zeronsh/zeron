@@ -229,20 +229,29 @@ function M.Levels(props: Props): Node
 					return s(`bots.grants.level_hint.{level:get()}`)
 				end,
 				control_width = "md",
-				control = ds.Select {
-					value = level,
-					name = ui.t("bots.grants.level") :: any,
-					options = level_options,
-					on_change = function(v: any)
-						set_level(v)
-					end,
+				-- (A bot's own, changed: the way back to yours beside it.)
+				control = ui.row {
+					gap = "$space.2",
+					items = "center",
+					ui.show(changed, ds.IconButton {
+						id = "bot-levels-reset",
+						icon = "restart",
+						label = ui.t("bots.grants.reset") :: any,
+						size = "sm",
+						tone = "quiet",
+						on_click = reset,
+					}),
+					ds.Select {
+						value = level,
+						name = ui.t("bots.grants.level") :: any,
+						options = level_options,
+						on_change = function(v: any)
+							set_level(v)
+						end,
+					},
 				},
 			},
 		},
-		ui.show(changed, ui.row {
-			id = "bot-levels-reset",
-			ds.Button { ui.t("bots.grants.reset") :: any, tone = "secondary", size = "sm", on_click = reset },
-		}),
 		ui.presence(function(): string
 			return tools().state or "loading"
 		end, function(kind: string): Node

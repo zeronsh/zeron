@@ -23,6 +23,7 @@ local data = require("@ds/orch_data")
 local FaceChoice = require("@ds/orch_face_choice")
 local orch_hue = require("@ds/orch_hue")
 local orch_face = require("@ds/orch_face")
+local Field = require("@ds/field")
 
 local M = {}
 
@@ -206,45 +207,57 @@ local function FaceSection(id: string, face: State<string>, hue: State<number>, 
 	return ui.column {
 		id = id,
 		w_full = true,
-		gap = "$space.3",
-		ds.SectionTitle { ui.t("orch.dialog.face") :: any },
-		ui.row {
+		gap = "$zeron.space.tight",
+		Field.label(ui.t("orch.dialog.face")),
+		ui.column {
 			w_full = true,
-			gap = "$space.4",
-			items = "center",
-			FaceChoice.Preview { hue = hue_now, face = function(): string
-				return face:get()
-			end },
-			ui.column {
-				grow = 1,
-				min_w = 0,
-				gap = "$space.2",
-				ds.Text { ui.t("orch.dialog.colour") :: any, style = "caption", tone = "secondary" },
-				FaceChoice.ColourChoice {
-					id = `{id}-colour`,
-					value = hue_now,
-					on_pick = function(angle: number)
-						hue:set(orchestration.free_hue(owner(), angle))
-					end,
-				},
-				ds.Text { ui.t("orch.dialog.material") :: any, style = "caption", tone = "secondary" },
-				ui.row {
-					gap = "$space.3",
-					items = "center",
-					FaceChoice.MaterialChoice { id = `{id}-material` },
-					ds.Text { ui.t("orch.dialog.material_hint") :: any, style = "caption", tone = "tertiary" },
+			gap = "$space.3",
+			ui.row {
+				w_full = true,
+				gap = "$space.4",
+				items = "center",
+				FaceChoice.Preview { hue = hue_now, face = function(): string
+					return face:get()
+				end },
+				ui.column {
+					grow = 1,
+					min_w = 0,
+					gap = "$space.2",
+					ds.Text { ui.t("orch.dialog.colour") :: any, style = "caption", tone = "secondary" },
+					FaceChoice.ColourChoice {
+						id = `{id}-colour`,
+						value = hue_now,
+						on_pick = function(angle: number)
+							hue:set(orchestration.free_hue(owner(), angle))
+						end,
+					},
+					ds.Text { ui.t("orch.dialog.material") :: any, style = "caption", tone = "secondary" },
+					ui.row {
+						w_full = true,
+						gap = "$space.3",
+						items = "center",
+						FaceChoice.MaterialChoice { id = `{id}-material` },
+						ds.Text {
+							ui.t("orch.dialog.material_hint") :: any,
+							style = "caption",
+							tone = "tertiary",
+							wrap = true,
+							grow = 1,
+							min_w = 0,
+						},
+					},
 				},
 			},
-		},
-		FaceChoice.FaceChoice {
-			id = `{id}-faces`,
-			hue = hue_now,
-			value = function(): string
-				return face:get()
-			end,
-			on_pick = function(look: string)
-				face:set(look)
-			end,
+			FaceChoice.FaceChoice {
+				id = `{id}-faces`,
+				hue = hue_now,
+				value = function(): string
+					return face:get()
+				end,
+				on_pick = function(look: string)
+					face:set(look)
+				end,
+			},
 		},
 	}
 end
@@ -665,6 +678,21 @@ local function NewDialog(): Node
 	}
 end
 
+-- A form's foot in a bot's profile (its settings, its memory): Cancel and
+-- Save at its end, under what scrolls.
+function M.Foot(props: { id: string, on_cancel: () -> (), on_save: () -> () }): Node
+	return ui.row {
+		id = `{props.id}-foot`,
+		w_full = true,
+		shrink = 0,
+		justify = "end",
+		gap = "$space.2",
+		p = "$space.3",
+		ds.Button { ui.t("common.cancel") :: any, id = `{props.id}-cancel`, tone = "ghost", on_click = props.on_cancel },
+		ds.Button { ui.t("orch.dialog.save") :: any, id = `{props.id}-save`, tone = "primary", on_click = props.on_save },
+	}
+end
+
 -- A field of the orchestrator open in settings, as it is now.
 local function of(id: string?): any
 	if not id then
@@ -713,10 +741,10 @@ local function crew_devices(list: { string }, own: string?): { string }
 end
 
 -- Its settings, edited in its profile (screens/orchestrator/panel_tabs),
--- in groups: Identity (its name, face and colour, what it's for), Brain
--- (what it follows every turn), Runs (where it runs, its fuses, archive),
--- and an orchestrator's Crew (its rules, where and how it runs), else a
--- bot's way to one. What starts it, what it can use, its memory and its
+-- in groups set apart by room, under the profile's bar that names them:
+-- who it is (its name, face and colour, what it's for), what it follows
+-- every turn, where it runs (its fuses, archive), and an orchestrator's
+-- Crew, named (its rules, where and how it runs), else a bot's way to one. What starts it, what it can use, its memory and its
 -- workflows are its profile's own rows. Saved together, Save and Cancel at
 -- its foot; only what changed is sent. Filled as it opens, and kept as
 -- typed while it stays open (the panel on another tab, then back).
@@ -870,13 +898,15 @@ function M.Settings(props: { bot: string, close: () -> () }): Node
 	local function crewed(): boolean
 		return orchestration.has_crew(bot())
 	end
-	local function part(g: string, title: string, children: { Node }): Node
+	-- A group, set apart by room alone; only an orchestrator's crew, a
+	-- thing of its own, is named.
+	local function part(g: string, title: string?, children: { Node }): Node
 		local col: { [any]: any } = {
 			id = `orch-settings-{g}`,
 			w_full = true,
 			gap = "$space.4",
 			pt = if g == "identity" then nil else "$space.4",
-			ds.SectionTitle { ui.t(title) :: any },
+			if title then ds.SectionTitle { ui.t(title) :: any } else nil,
 		}
 		for _, c in children do
 			table.insert(col, c)
@@ -1031,7 +1061,7 @@ function M.Settings(props: { bot: string, close: () -> () }): Node
 				pb = "$space.4",
 				gap = "$space.4",
 				-- Who it is.
-				part("identity", "bots.settings.identity", {
+				part("identity", nil, {
 					ds.TextField { value = name, label = ui.t("orch.dialog.name"), w_full = true },
 					FaceSection("orch-settings-face", face, hue, function(): string?
 						return id
@@ -1039,7 +1069,7 @@ function M.Settings(props: { bot: string, close: () -> () }): Node
 					ds.TextArea { value = goal, label = ui.t("orch.dialog.what_for") :: any, rows = 2, max_rows = 4, w_full = true },
 				}),
 				-- How it thinks: what it follows every turn.
-				part("brain", "bots.settings.brain", {
+				part("brain", nil, {
 					ds.TextArea {
 						value = rules,
 						label = function(): string
@@ -1055,7 +1085,7 @@ function M.Settings(props: { bot: string, close: () -> () }): Node
 					},
 				}),
 				-- Where it runs, how much, archived.
-				part("runs", "bots.settings.runs", {
+				part("runs", nil, {
 					ui.show(legacy_wake, wake),
 					ds.Settings.Group {
 						ds.Settings.Row {
@@ -1116,16 +1146,7 @@ function M.Settings(props: { bot: string, close: () -> () }): Node
 				}),
 			},
 		},
-		ui.row {
-			id = "orch-settings-foot",
-			w_full = true,
-			shrink = 0,
-			justify = "end",
-			gap = "$space.2",
-			p = "$space.3",
-			ds.Button { ui.t("common.cancel") :: any, id = "orch-settings-cancel", tone = "ghost", on_click = props.close },
-			ds.Button { ui.t("orch.dialog.save") :: any, id = "orch-settings-save", tone = "primary", on_click = save },
-		},
+		M.Foot { id = "orch-settings", on_cancel = props.close, on_save = save },
 	}
 end
 

@@ -138,6 +138,9 @@ M.Detail = ui.component(function(props: Props): Node
 	end)
 	local menu_open = ui.use_state(false)
 	local snooze_open = ui.use_state(false)
+	-- In its owner's panel, under the panel's bar that names it: no title
+	-- or owner of its own, its menu at its summary's end.
+	local flat = props.flat == true
 
 	local owner = ui.computed(function(): any?
 		local x = e()
@@ -168,7 +171,8 @@ M.Detail = ui.component(function(props: Props): Node
 
 	local head = ui.row {
 		class = "orch-detail-head",
-		w_full = true,
+		w_full = not flat,
+		shrink = 0,
 		min_w = 0,
 		gap = "$space.1",
 		items = "center",
@@ -182,7 +186,7 @@ M.Detail = ui.component(function(props: Props): Node
 				on_click = props.on_back,
 			}
 			else nil,
-		ui.div { grow = 1, basis = 0, min_w = 0, owner_mark },
+		if flat then nil else ui.div { grow = 1, basis = 0, min_w = 0, owner_mark },
 		(ContextMenu {
 			open = menu_open,
 			label = locale.t("orch.board.card_actions"),
@@ -717,7 +721,7 @@ M.Detail = ui.component(function(props: Props): Node
 		gap = "$zeron.space.hair",
 		fact("orch.board.fact.status", nil, status_fact),
 		fact("bots.board.fact", function(): boolean
-			return owner:get() ~= nil
+			return not flat and owner:get() ~= nil
 		end, ui.row { min_h = 20, items = "center", min_w = 0, FadeText {
 			function(): string
 				local o = owner:get()
@@ -828,7 +832,6 @@ M.Detail = ui.component(function(props: Props): Node
 		}),
 	})
 
-	local flat = props.flat == true
 	return ui.column {
 		id = `orch-detail-{id}`,
 		class = "orch-detail",
@@ -839,8 +842,9 @@ M.Detail = ui.component(function(props: Props): Node
 		gap = "$space.3",
 		rounded = if flat then nil else "$radius.xl",
 		bg = if flat then nil else material.pick("$zeron.settings.tint", "$zeron.settings.group"),
-		head,
-		ui.column { w_full = true, min_w = 0, gap = "$space.2", title, summary },
+		if flat
+			then ui.row { w_full = true, min_w = 0, gap = "$space.2", items = "start", ui.div { grow = 1, basis = 0, min_w = 0, summary }, head }
+			else ui.column { w_full = true, min_w = 0, gap = "$space.3", head, ui.column { w_full = true, min_w = 0, gap = "$space.2", title, summary } },
 		needs_box,
 		facts,
 		timeline,

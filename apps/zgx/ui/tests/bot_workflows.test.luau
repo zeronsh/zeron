@@ -141,7 +141,7 @@ end)
 
 test("workflows: New workflow makes one of the bot's own and opens it", function()
 	local app = open("bot.scout")
-	app:click("#bot-flows-new >> role:button")
+	app:click("#bot-flows-new")
 	settle(app)
 	expect(calls(app)).to_contain("putFlow:flow=")
 	expect(shown(app, "#orch-flow-view")).to_be(true)
