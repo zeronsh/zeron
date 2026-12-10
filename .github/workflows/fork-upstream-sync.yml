@@ -1,0 +1,503 @@
+name: Fork Upstream Sync
+
+on:
+  schedule:
+    # Run every 3 days at 04:17 UTC to conserve GitHub Actions quota.
+    - cron: '17 4 */3 * *'
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Optional upstream branch, release tag, or commit SHA (defaults to policy upstream.branch)'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Run merge and verification without pushing branches or opening a PR'
+        required: false
+        default: false
+        type: boolean
+      auto_merge:
+        description: 'Auto-merge low-risk passing PRs using merge commit (auto/true/false)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - 'true'
+          - 'false'
+      verify_mode:
+        description: 'Verification depth (quick recommended for scheduled runs)'
+        required: false
+        default: quick
+        type: choice
+        options:
+          - quick
+          - full
+          - static
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: fork-upstream-sync
+  cancel-in-progress: false
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  LUAU_CXXFLAGS: -DNDEBUG
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      proceed: ${{ steps.gate.outputs.proceed }}
+      status: ${{ steps.sync.outputs.status }}
+      target_sha: ${{ steps.sync.outputs.target_sha }}
+      base_sha: ${{ steps.sync.outputs.base_sha }}
+      sync_commit_sha: ${{ steps.sync.outputs.sync_commit_sha }}
+      sync_branch: ${{ steps.sync.outputs.sync_branch }}
+      branch_ready: ${{ steps.sync.outputs.branch_ready }}
+      auto_merge_allowed: ${{ steps.sync.outputs.auto_merge_allowed }}
+    steps:
+      - name: Checkout fork main (full history)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Snapshot trusted pre-merge policy and sync scripts
+        id: trusted
+        run: |
+          trusted_dir="$(mktemp -d "$RUNNER_TEMP/trusted-fork-sync.XXXXXX")"
+          mkdir -p "$trusted_dir/scripts"
+          cp .fork/sync-policy.yml "$trusted_dir/sync-policy.yml"
+          cp -R scripts/fork "$trusted_dir/scripts/fork"
+          echo "dir=$trusted_dir" >> "$GITHUB_OUTPUT"
+          echo "policy=$trusted_dir/sync-policy.yml" >> "$GITHUB_OUTPUT"
+          echo "script=$trusted_dir/scripts/fork/sync_upstream.py" >> "$GITHUB_OUTPUT"
+
+      - name: Check for existing open upstream sync PR
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRUSTED_POLICY: ${{ steps.trusted.outputs.policy }}
+          TRUSTED_DIR: ${{ steps.trusted.outputs.dir }}
+          INPUT_REF: ${{ inputs.upstream_ref }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          python3 -I - <<'PY'
+          import json, os, pathlib, subprocess, sys
+          sys.path.insert(0, os.path.join(os.environ["TRUSTED_DIR"], "scripts", "fork"))
+          from policy import load_policy
+          from sync_upstream import validate_upstream_ref
+
+          policy = load_policy(os.environ["TRUSTED_POLICY"])
+          upstream_url = policy["upstream"]["repository"]
+          default_branch = policy["upstream"]["branch"]
+          prefix = policy["upstream"].get("sync_branch_prefix", "sync/upstream-")
+          target_ref = os.environ.get("INPUT_REF", "").strip() or default_branch
+          validate_upstream_ref(pathlib.Path.cwd(), target_ref)
+          dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          summary_path = os.environ["GITHUB_STEP_SUMMARY"]
+
+          def emit(k, v):
+              with open(out_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"{k}={v}\n")
+
+          # Check open sync PRs to avoid creating competing branches (skipped for dry-run).
+          if not dry_run:
+              pr_proc = subprocess.run(
+                  ["gh", "pr", "list", "--state", "open", "--base", "main", "--json", "number,headRefName,url"],
+                  capture_output=True, text=True, check=False,
+              )
+              if pr_proc.returncode:
+                  raise SystemExit("Could not check for an existing sync PR")
+              if pr_proc.stdout.strip():
+                  prs = json.loads(pr_proc.stdout)
+                  open_sync = [p for p in prs if p.get("headRefName", "").startswith(prefix)]
+                  if open_sync:
+                      pr = open_sync[0]
+                      emit("proceed", "false")
+                      emit("skip_reason", "open_sync_pr")
+                      with open(summary_path, "a", encoding="utf-8") as fh:
+                          fh.write(
+                              f"## Upstream Sync Skipped\n\n"
+                              f"An open upstream sync PR already exists: #{pr['number']} (`{pr['headRefName']}`): {pr['url']}\n"
+                          )
+                      raise SystemExit(0)
+
+          # Cheap pre-check: fetch target commit and test ancestry before installing Rust/apt/CLI.
+          fetch = subprocess.run(
+              ["git", "fetch", "--no-tags", "--", upstream_url, target_ref],
+              capture_output=True, text=True, check=False,
+          )
+          if fetch.returncode != 0:
+              # Let full sync script handle tag/ref fallback and structured failure reporting.
+              emit("proceed", "true")
+              emit("skip_reason", "")
+              raise SystemExit(0)
+
+          target_sha = subprocess.check_output(
+              ["git", "rev-parse", "FETCH_HEAD^{commit}"], text=True
+          ).strip()
+          base_sha = subprocess.check_output(
+              ["git", "rev-parse", "HEAD^{commit}"], text=True
+          ).strip()
+          is_anc = subprocess.run(
+              ["git", "merge-base", "--is-ancestor", target_sha, base_sha],
+              check=False,
+          ).returncode
+          if is_anc not in (0, 1):
+              raise SystemExit("Could not determine upstream ancestry")
+
+          if is_anc == 0:
+              emit("proceed", "false")
+              emit("skip_reason", "no_update")
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(
+                      f"## Upstream Sync (`no_update`)\n\n"
+                      f"Upstream ref `{target_ref}` (`{target_sha}`) is already merged into `main` (`{base_sha[:12]}`).\n"
+                  )
+              raise SystemExit(0)
+
+          emit("proceed", "true")
+          emit("skip_reason", "")
+          emit("target_sha", target_sha)
+          PY
+
+      - name: Restore apt packages
+        if: steps.gate.outputs.proceed == 'true' && inputs.verify_mode != 'static'
+        id: apt-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/apt-debs/*.deb
+          key: fork-sync-apt-debs-${{ hashFiles('scripts/ci/apt-install.sh') }}
+
+      - name: Install Linux build packages
+        if: steps.gate.outputs.proceed == 'true' && inputs.verify_mode != 'static'
+        run: >-
+          bash scripts/ci/apt-install.sh
+          libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev
+          libx11-xcb-dev libfontconfig1-dev libfreetype-dev libasound2-dev libvulkan-dev
+          pkg-config cmake libwebkit2gtk-4.1-dev libjson-glib-dev
+          mesa-vulkan-drivers mold
+
+      - name: Save apt packages
+        if: steps.gate.outputs.proceed == 'true' && inputs.verify_mode != 'static' && steps.apt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/apt-debs/*.deb
+          key: fork-sync-apt-debs-${{ hashFiles('scripts/ci/apt-install.sh') }}
+
+      - name: Setup Rust toolchain and fast linker
+        if: steps.gate.outputs.proceed == 'true' && inputs.verify_mode != 'static'
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          if command -v mold >/dev/null 2>&1; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
+
+      - name: Restore Rust cache
+        if: steps.gate.outputs.proceed == 'true' && inputs.verify_mode != 'static'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: fork-upstream-sync
+          workspaces: |
+            . -> target
+          save-if: false
+
+      - name: Configure Pi agent and custom API
+        id: pi_cfg
+        if: steps.gate.outputs.proceed == 'true'
+        env:
+          PI_BASE_URL: ${{ vars.ZERON_SYNC_PI_BASE_URL }}
+          PI_MODEL: ${{ vars.ZERON_SYNC_PI_MODEL }}
+          PI_API: ${{ vars.ZERON_SYNC_PI_API }}
+          PI_THINKING: ${{ vars.ZERON_SYNC_PI_THINKING }}
+          PI_MODELS_JSON: ${{ vars.ZERON_SYNC_PI_MODELS_JSON }}
+        run: |
+          python3 -I - <<'PY'
+          import json, os, pathlib, shlex
+
+          pi_base_url = os.environ.get("PI_BASE_URL", "").strip()
+          pi_model = os.environ.get("PI_MODEL", "").strip()
+          pi_api = os.environ.get("PI_API", "").strip() or "openai-completions"
+          pi_thinking = os.environ.get("PI_THINKING", "").strip()
+          pi_models_json = os.environ.get("PI_MODELS_JSON", "").strip()
+          runner_temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+
+          pi_agent_dir = ""
+          if pi_models_json or pi_base_url:
+              agent_dir = runner_temp / "pi-agent"
+              agent_dir.mkdir(parents=True, exist_ok=True)
+              models_path = agent_dir / "models.json"
+              if pi_models_json:
+                  parsed = json.loads(pi_models_json)
+                  models_path.write_text(json.dumps(parsed, indent=2) + "\n", encoding="utf-8")
+              else:
+                  if not pi_model:
+                      raise SystemExit(
+                          "ZERON_SYNC_PI_MODEL is required when ZERON_SYNC_PI_BASE_URL is set."
+                      )
+                  cfg = {
+                      "$schema": "https://pi.dev/schemas/models.schema.json",
+                      "providers": {
+                          "custom": {
+                              "baseUrl": pi_base_url,
+                              "api": pi_api,
+                              "apiKey": "$ZERON_SYNC_AGENT_API_KEY",
+                              "models": [{"id": pi_model}],
+                          }
+                      },
+                  }
+                  models_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+              models_path.chmod(0o600)
+              pi_agent_dir = str(agent_dir)
+
+          effective_cmd = ""
+          if pi_agent_dir:
+              if not pi_model:
+                  raise SystemExit(
+                      "Set ZERON_SYNC_PI_MODEL (e.g. glm-5.4 or custom/glm-5.4)."
+                  )
+              if any(c.isspace() for c in pi_model + pi_thinking):
+                  raise SystemExit("Pi model and thinking level must be single values.")
+              model_spec = pi_model if "/" in pi_model else f"custom/{pi_model}"
+              parts = [
+                  "pi",
+                  "--print",
+                  "--no-session",
+                  "--no-approve",
+                  "--offline",
+                  "--no-extensions",
+                  "--no-skills",
+                  "--no-prompt-templates",
+                  "--no-themes",
+                  "--no-mcp",
+                  "--no-context-files",
+                  "--tools",
+                  "read,bash,edit,write",
+                  "--model",
+                  model_spec,
+              ]
+              if pi_thinking:
+                  parts.extend(["--thinking", pi_thinking])
+              effective_cmd = shlex.join(parts)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"agent_cmd={effective_cmd}\n")
+              out.write(f"pi_enabled={'true' if effective_cmd else 'false'}\n")
+              out.write(f"pi_agent_dir={pi_agent_dir}\n")
+          PY
+
+      - name: Setup Node.js 22 for Pi CLI
+        if: steps.gate.outputs.proceed == 'true' && steps.pi_cfg.outputs.pi_enabled == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      - name: Install Pi CLI
+        if: steps.gate.outputs.proceed == 'true' && steps.pi_cfg.outputs.pi_enabled == 'true'
+        run: |
+          set -euo pipefail
+          npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.9.0
+
+      - name: Run upstream sync orchestrator
+        id: sync
+        if: steps.gate.outputs.proceed == 'true'
+        continue-on-error: true
+        env:
+          ZERON_SYNC_AGENT_CMD: ${{ steps.pi_cfg.outputs.agent_cmd }}
+          PI_AGENT_DIR: ${{ steps.pi_cfg.outputs.pi_agent_dir }}
+          ZERON_SYNC_AGENT_API_KEY: ${{ secrets.ZERON_SYNC_AGENT_API_KEY }}
+          REPO_AUTO_MERGE: ${{ vars.ZERON_SYNC_AUTO_MERGE }}
+          INPUT_AUTO_MERGE: ${{ inputs.auto_merge || 'auto' }}
+          INPUT_REF: ${{ inputs.upstream_ref }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
+          INPUT_VERIFY_MODE: ${{ inputs.verify_mode || 'quick' }}
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          if [ -n "${PI_AGENT_DIR:-}" ]; then
+            export PI_CODING_AGENT_DIR="$PI_AGENT_DIR"
+          fi
+          git config user.name "zeron-fork-sync[bot]"
+          git config user.email "zeron-fork-sync[bot]@users.noreply.github.com"
+
+          effective_auto_merge="$INPUT_AUTO_MERGE"
+          if [ "$effective_auto_merge" = "auto" ] && [ "${REPO_AUTO_MERGE:-}" = "false" ]; then
+            effective_auto_merge="false"
+          fi
+
+          args=(
+            --repo-root .
+            --trusted-policy "${{ steps.trusted.outputs.policy }}"
+            --base-branch main
+            --verify-mode "$INPUT_VERIFY_MODE"
+            --auto-merge "$effective_auto_merge"
+            --report-json "$RUNNER_TEMP/sync-report.json"
+            --report-md "$RUNNER_TEMP/sync-report.md"
+            --github-output "$GITHUB_OUTPUT"
+          )
+          if [ -n "$INPUT_REF" ]; then
+            args+=(--upstream-ref "$INPUT_REF")
+          fi
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+
+          python3 -I "${{ steps.trusted.outputs.script }}" "${args[@]}"
+
+      - name: Append report to GitHub Step Summary
+        if: always() && steps.gate.outputs.proceed == 'true'
+        run: |
+          if [ -f "$RUNNER_TEMP/sync-report.md" ]; then
+            cat "$RUNNER_TEMP/sync-report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload sync report artifacts
+        if: always() && steps.gate.outputs.proceed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: upstream-sync-report-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/sync-report.json
+            ${{ runner.temp }}/sync-report.md
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Package verified sync commit
+        if: steps.sync.outputs.branch_ready == 'true' && inputs.dry_run != true
+        env:
+          BASE_SHA: ${{ steps.sync.outputs.base_sha }}
+          SYNC_BRANCH: ${{ steps.sync.outputs.sync_branch }}
+          CANDIDATE_SHA: ${{ steps.sync.outputs.sync_commit_sha }}
+        run: |
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git check-ref-format "refs/heads/$SYNC_BRANCH"
+          test "$(git rev-parse "refs/heads/$SYNC_BRANCH")" = "$CANDIDATE_SHA"
+          git bundle create "$RUNNER_TEMP/sync-candidate.bundle" "refs/heads/$SYNC_BRANCH" "^$BASE_SHA"
+
+      - name: Upload verified sync commit
+        if: steps.sync.outputs.branch_ready == 'true' && inputs.dry_run != true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: upstream-sync-candidate
+          path: ${{ runner.temp }}/sync-candidate.bundle
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Fail job when sync failed
+        if: always() && (steps.sync.outcome == 'failure' || steps.sync.outputs.status == 'failed')
+        run: |
+          echo "Upstream sync failed. Inspect the sync report and job logs." >&2
+          exit 1
+
+  publish:
+    needs: sync
+    if: >-
+      always() && !cancelled() && needs.sync.outputs.proceed == 'true' &&
+      inputs.dry_run != true && needs.sync.outputs.status != 'no_update'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout trusted fork main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download candidate
+        if: needs.sync.result == 'success' && needs.sync.outputs.branch_ready == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: upstream-sync-candidate
+          path: ${{ runner.temp }}/sync-candidate
+
+      - name: Check candidate and classify publication
+        id: candidate
+        if: needs.sync.result == 'success' && needs.sync.outputs.branch_ready == 'true'
+        env:
+          BASE_SHA: ${{ needs.sync.outputs.base_sha }}
+          TARGET_SHA: ${{ needs.sync.outputs.target_sha }}
+          CANDIDATE_SHA: ${{ needs.sync.outputs.sync_commit_sha }}
+          SYNC_BRANCH: ${{ needs.sync.outputs.sync_branch }}
+          INPUT_REF: ${{ inputs.upstream_ref }}
+        run: |
+          python3 -I scripts/fork/check_publication.py "$RUNNER_TEMP/sync-candidate/sync-candidate.bundle"
+
+      - name: Publish validated sync candidate and create PR
+        if: steps.candidate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.FORK_SYNC_PAT || github.token }}
+          MIRROR_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ needs.sync.outputs.sync_commit_sha }}
+          TARGET_SHA: ${{ needs.sync.outputs.target_sha }}
+          SYNC_BRANCH: ${{ needs.sync.outputs.sync_branch }}
+          MIRROR_BRANCH: ${{ steps.candidate.outputs.mirror_branch }}
+          AUTO_MERGE_ALLOWED: ${{ needs.sync.outputs.auto_merge_allowed == 'true' && steps.candidate.outputs.low_risk == 'true' && inputs.verify_mode != 'static' }}
+        run: |
+          git_auth=(-c credential.helper= -c 'credential.helper=!gh auth git-credential')
+          GH_TOKEN="$MIRROR_TOKEN" git "${git_auth[@]}" push --force origin "$TARGET_SHA:refs/heads/$MIRROR_BRANCH"
+          git "${git_auth[@]}" push origin "$CANDIDATE_SHA:refs/heads/$SYNC_BRANCH"
+
+          report_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          printf 'Verified sync commit `%s`.\n\n[Sync report](%s)\n' "$CANDIDATE_SHA" "$report_url" > "$RUNNER_TEMP/sync-pr.md"
+          pr_url="$(gh pr list --state open --head "$SYNC_BRANCH" --base main --json url --jq '.[0].url // empty')"
+          if [ -z "$pr_url" ]; then
+            pr_url="$(gh pr create --base main --head "$SYNC_BRANCH" \
+              --title "chore(sync): merge upstream ${TARGET_SHA:0:12}" --body-file "$RUNNER_TEMP/sync-pr.md")"
+          fi
+
+          if [ "$AUTO_MERGE_ALLOWED" = "true" ]; then
+            rules="$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/main" --jq \
+              '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]] | length' 2>/dev/null || true)"
+            classic="$(gh api "repos/$GITHUB_REPOSITORY/branches/main/protection/required_status_checks" \
+              --jq '[(.contexts // [])[], (.checks // [])[]] | length' 2>/dev/null || true)"
+            if [[ "$rules" =~ ^[1-9][0-9]*$ || "$classic" =~ ^[1-9][0-9]*$ ]]; then
+              if gh pr merge "$pr_url" --merge --auto --match-head-commit "$CANDIDATE_SHA"; then
+                exit 0
+              fi
+            else
+              echo "::notice::Auto-merge requires a required status check on main."
+            fi
+          fi
+          gh label create needs-manual-review --color D93F0B --force
+          gh pr edit "$pr_url" --add-label needs-manual-review
+
+      - name: Report sync requiring intervention
+        if: always() && !cancelled() && steps.candidate.outputs.publish != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ needs.sync.outputs.target_sha }}
+        run: |
+          title="Upstream sync requires manual intervention"
+          if [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            title+=" (${TARGET_SHA:0:12})"
+          fi
+          report_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          printf 'See the [sync run](%s) for the verification report and publication diagnostics.\n' "$report_url" > "$RUNNER_TEMP/sync-issue.md"
+          existing="$(gh issue list --state open --search "\"$title\" in:title" --json title,number \
+            | jq -r --arg title "$title" 'map(select(.title == $title)) | .[0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file "$RUNNER_TEMP/sync-issue.md"
+          else
+            gh issue create --title "$title" --body-file "$RUNNER_TEMP/sync-issue.md"
+          fi

@@ -3,6 +3,8 @@ schema_version: 1
 upstream:
   repository: https://github.com/zeronsh/zeron
   branch: main
+  mirror_branch: upstream-mirror
+  sync_branch_prefix: sync/upstream-
 
 always_remove:
   - edge/
@@ -74,16 +76,114 @@ protected_paths:
   - scripts/fork/
   - .github/workflows/fork-upstream-sync.yml
 
-strategy:
-  default: upstream_first
-  excluded_paths: delete
-  fork_paths: preserve
-  conflicts: agent
+fork_owned_paths:
+  - crates/rpc/src/direct.rs
+  - crates/engine/src/direct.rs
+  - crates/client/src/direct.rs
+  - apps/zeron/tests/direct_engine.rs
+  - apps/zgx/src/engine/direct.rs
+  - apps/zgx/src/hosts.rs
+  - apps/zgx/ui/account/hosts.luau
+  - apps/zgx/ui/screens/settings/devices.luau
+  - apps/zgx/ui/tests/startup_local.test.luau
 
-manual_review:
-  - authentication
-  - authorization
-  - transport_security
-  - database_migration
-  - release_security
-  - automation_policy
+budget:
+  max_rounds: 3
+  max_agent_calls: 3
+  round_timeout_seconds: 900
+  total_timeout_seconds: 2400
+
+auto_merge:
+  enabled: true
+  method: merge
+  max_changed_files: 80
+
+high_risk_rules:
+  authentication:
+    - crates/rpc/src/direct.rs
+    - crates/rpc/src/ipc_auth.rs
+    - crates/engine/src/direct.rs
+    - crates/engine/src/agent_accounts/
+    - crates/engine/src/credentials.rs
+    - crates/engine/src/credentials/
+    - apps/zgx/src/auth.rs
+    - apps/zgx/src/engine/direct.rs
+    - apps/zgx/src/hosts.rs
+  authorization:
+    - crates/engine/src/plugins/authority_tests.rs
+    - crates/engine/src/plugins/capability.rs
+    - crates/engine/src/plugins/keys.rs
+    - crates/engine/src/plugins/signing.rs
+    - crates/plugin-guard/
+  transport_security:
+    - crates/rpc/src/server.rs
+    - crates/rpc/src/client.rs
+    - crates/client/src/direct.rs
+    - apps/zgx/src/engine/rpc.rs
+    - apps/zgx/src/engine/mod.rs
+    - apps/zgx/src/terminal.rs
+  database_migration:
+    - crates/sync/src/store.rs
+    - crates/sync/src/store_recovery.rs
+    - crates/engine/src/chat_persistence.rs
+    - crates/engine/src/change_request_store.rs
+    - crates/doc/src/schema.rs
+    - apps/zgx/src/plugins/db.rs
+  remote_execution:
+    - crates/engine/src/runner.rs
+    - crates/engine/src/remote_terminals.rs
+    - crates/engine/src/terminals.rs
+    - crates/engine/src/terminals/
+  core_rpc:
+    - crates/engine/src/rpc.rs
+    - crates/engine/src/rpc/
+    - crates/proto/
+    - crates/rpc/src/lib.rs
+  release_security:
+    - crates/update/
+    - crates/cli/src/update_cli.rs
+    - scripts/install-linux.sh
+    - scripts/package-*
+    - .github/workflows/release*.yml
+    - .github/workflows/zgx-build.yml
+    - .github/workflows/zgx-beta.yml
+    - .github/workflows/macos.yml
+    - .github/workflows/windows.yml
+    - .github/workflows/android.yml
+  automation_policy:
+    - .fork/
+    - scripts/fork/
+    - scripts/ci/
+    - .cargo/
+    - .gitattributes
+    - .gitmodules
+    - .github/actions/
+    - .github/workflows/
+
+static_checks:
+  scan_roots:
+    - crates
+    - apps/zeron
+    - apps/zgx/src
+    - apps/zgx/ui
+    - apps/ios
+    - apps/android
+    - .github/workflows
+    - scripts/install-linux.sh
+    - scripts/package-linux.sh
+    - scripts/package-zgx-macos.sh
+    - scripts/package-windows.ps1
+  ignore_paths:
+    - .fork/
+    - scripts/fork/
+    - scripts/tests/
+    - apps/zgx/ui/demos/
+    - apps/zgx/ui/tests/
+    - apps/zgx/plugins-dev/
+    - apps/landing/
+  forbidden_patterns:
+    - https?://(?:edge|auth|cloud|releases)\.zeron\.sh
+    - https?://[^/\s"']*workos\.com
+    - https?://zeron\.sh/install
+    - \bmod\s+(?:auth_cli|cloud_accounts|cloud_client|cloud_disk|hosted_models|vault_client|model_publish|wake_update)\s*;
+    - \buse\s+(?:crate::)?(?:auth_cli|cloud_accounts|cloud_client|cloud_disk|hosted_models|vault_client)\b
