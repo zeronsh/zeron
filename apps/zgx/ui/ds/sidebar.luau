@@ -25,6 +25,7 @@ local trace = require("@self/perf_trace")
 local bare_input = require("@self/field").bare
 local Text = require("@self/text")
 local Kbd = require("@self/kbd")
+local Tooltip = require("@self/tooltip")
 local control = require("@self/control")
 local sizes = require("@self/sizes")
 
@@ -2257,7 +2258,8 @@ return ui.component(function(props: Props): Node
 				label = function(): string
 					return cur().name
 				end,
-				tooltip = ui.text { function(): string
+				-- (In the tooltips' frame: a bare text node would float unframed.)
+				tooltip = Tooltip { function(): string
 					return cur().name
 				end },
 				relative = true,
