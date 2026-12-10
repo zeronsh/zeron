@@ -275,7 +275,9 @@ function M.Each<T>(list: any, key: (item: T) -> string, row: (now: State<T>) -> 
 			ui.show(function(): boolean
 				local first = list:get()[1]
 				return first ~= nil and key(first) ~= key(item)
-			end, ds.Settings.Rule),
+			end, function(): Node
+				return ds.Settings.Rule()
+			end),
 			row(now),
 		}
 	end, { key = key, w_full = true })

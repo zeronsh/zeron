@@ -313,7 +313,7 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 					w_full = true,
 					gap = "$space.2",
 					items = "center",
-					if o.index <= 9 then Kbd { text = tostring(o.index), size = "sm", tone = "quiet" } else nil,
+					if o.index <= 9 then Kbd { text = tostring(o.index), tone = "quiet" } else nil,
 					ui.text {
 						o.label,
 						literal = true,
