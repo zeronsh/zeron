@@ -415,6 +415,73 @@ end
 
 -- A server's detail: its state and actions, then how it connects, as whom,
 -- and where it is.
+-- The account's defaults for a connector: every bot's starting point, each
+-- bot's own narrowing it (screens/orchestrator/grant_editor); then the bots
+-- whose own differ, each opening its page.
+local function BotDefaults(id: string, get: () -> mcp.Server?): Node
+	local plugins = require("@account/plugins")
+	if not plugins.on("orchestrators") then
+		return ui.div {}
+	end
+	local orchestration = require("@account/orchestration")
+	local grants = require("@account/bots_grants")
+	local Levels = require("@app/screens/orchestrator/grant_editor")
+	local toast = require("@ds/toast")
+	local changed = ui.computed(function(): { any }
+		local out: { any } = {}
+		local defaults = orchestration.defaults()
+		for _, o in (orchestration.now:get() or {}).orchestrators or {} do
+			if o.kind == "standard" and not o.archived and grants.changed(defaults, o.grants, id) then
+				table.insert(out, o)
+			end
+		end
+		return out
+	end)
+	return ui.column {
+		id = "capabilities-bot-defaults",
+		w_full = true,
+		gap = "$space.5",
+		ds.Settings.Section {
+			title = ui.t("bots.grants.defaults_title"),
+			description = ui.t("bots.grants.defaults_body"),
+			Levels.Levels {
+				server = function(): any
+					return get()
+				end,
+				own = function(): any
+					return orchestration.defaults()
+				end,
+				on_change = function(g: any)
+					orchestration.set_grants(nil, g):after(function() end, function()
+						toast.show { title = t("bots.grants.failed"), tone = "danger" }
+					end)
+				end,
+			},
+		},
+		ui.show(function(): boolean
+			return #changed:get() > 0
+		end, ds.Settings.Section {
+			title = ui.t("bots.grants.overrides"),
+			ds.Settings.Each(changed, function(o: any, _i: number, now: State<any>): Node
+				return ds.Settings.Row {
+					label = function(): string
+						return now:get().name
+					end,
+					description = function(): string
+						local eff = grants.effective(orchestration.defaults(), now:get().grants)
+						return require("@app/screens/orchestrator/bot_words").level(grants.connector_level(eff, id))
+					end,
+					on_click = function()
+						route.orchestrator(now:peek().id)
+					end,
+				}
+			end, { key = function(o: any): string
+				return o.id
+			end }),
+		}),
+	}
+end
+
 local function ServerDetail(props: { id: string }): Node
 	local id = props.id
 	local function get(): mcp.Server?
@@ -600,6 +667,9 @@ local function ServerDetail(props: { id: string }): Node
 				},
 			},
 		},
+		-- What bots may do with it (the account's defaults) and the bots with
+		-- their own, while Orchestrators is on.
+		BotDefaults(id, get),
 		parts.Section {
 			title = ui.t("capabilities.connectors.connection"),
 			parts.Fact {

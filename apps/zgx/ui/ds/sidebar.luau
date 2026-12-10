@@ -2213,7 +2213,7 @@ return ui.component(function(props: Props): Node
 			local menu = o.menu
 			if menu then
 				body = ContextMenu {
-					label = locale.t("ds.sidebar.orchestrator_actions"),
+					label = locale.t("ds.sidebar.bot_actions"),
 					ring = "$radius.md",
 					w_full = true,
 					shrink = 0,
@@ -2300,7 +2300,7 @@ return ui.component(function(props: Props): Node
 			local menu = o.menu
 			if menu then
 				body = ContextMenu {
-					label = locale.t("ds.sidebar.orchestrator_actions"),
+					label = locale.t("ds.sidebar.bot_actions"),
 					ring = "$radius.lg",
 					shrink = 0,
 					items = function()
@@ -2353,7 +2353,7 @@ return ui.component(function(props: Props): Node
 				color = "$text.tertiary",
 				cursor = "pointer",
 				hover = { color = "$text.secondary" },
-				label = locale.t("ds.sidebar.orchestrators"),
+				label = locale.t("ds.sidebar.bots"),
 				on_hover = function(inside: boolean)
 					hovered:set(inside)
 				end,
@@ -2361,12 +2361,12 @@ return ui.component(function(props: Props): Node
 					orch_open:set(not orch_open:peek())
 				end,
 				Text {
-					locale.t("ds.sidebar.orchestrators"),
+					locale.t("ds.sidebar.bots"),
 					style = "label",
 					tone = "inherit",
 					grow = 1,
 				},
-				if o.on_new then ui.div { class = "orchestrators-new", corner("ds.sidebar.new_orchestrator", "plus", o.on_new) } else nil,
+				if o.on_new then ui.div { class = "orchestrators-new", corner("ds.sidebar.new_bot", "plus", o.on_new) } else nil,
 			}
 		local first = if railed() or not o.on_new
 			then nil
@@ -2376,12 +2376,12 @@ return ui.component(function(props: Props): Node
 				end,
 				row {
 					name = function(): string
-						return locale.s("ds.sidebar.new_orchestrator")
+						return locale.s("ds.sidebar.new_bot")
 					end,
 					class = "orchestrators-first",
 					lead = ui.div { color = "$text.tertiary", Icon { name = "plus", size = "md" } },
 					words = line(label(function(): string
-						return locale.s("ds.sidebar.new_orchestrator")
+						return locale.s("ds.sidebar.new_bot")
 					end, function(): boolean
 						return false
 					end, nil, nil, "$text.tertiary")),

@@ -89,7 +89,7 @@ test("the head counts what the page shows, no glyphs between", function()
 	end
 	expect(app:count("#control-needs-float >> .orch-need")).to_be(3)
 	expect(head).to_contain('"3 need you"')
-	-- Orchestrators: each of yours not archived (the Brain dump isn't one).
-	expect(head).to_contain('"3 orchestrators"')
+	-- Bots: each of yours not archived (the Brain dump isn't one).
+	expect(head).to_contain('"3 bots"')
 	expect(head).never.to_contain("·")
 end)

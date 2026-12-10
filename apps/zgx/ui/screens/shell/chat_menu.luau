@@ -332,13 +332,14 @@ function M.entries_of(wanted: { string }, opts: Options?): { any }?
 		not side and activity.on:peek() and sleep_entry(h, chats),
 		stop_waiting_entry(chats),
 		stop_delegated_entry(chats),
-		-- (A chat of its own, not yet one: it becomes an orchestrator, its
-		-- transcript kept. Orchestrators off: neither of these.)
+		-- (A chat of its own, not yet one: it becomes a bot, its transcript
+		-- kept; with a crew, an orchestrator. Orchestrators off: neither of
+		-- these.)
 		orch ~= nil and not side and not h.is_orchestrator(ids[1]) and {
-			label = locale.s("orch.sidebar.make_orchestrator"),
-			icon = "users-group-rounded",
+			label = locale.s("bots.sidebar.make_bot"),
+			icon = "bot",
 			on_select = function()
-				orch.actions.promote(ids[1])
+				orch.actions.make_bot(ids[1])
 			end,
 		},
 		-- (Not an orchestrator's own chat, nor one with a card not done.)

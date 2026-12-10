@@ -270,7 +270,7 @@ function M.Pivot(): Node
 		value = M.pivot,
 		label = locale.t("ds.orch.map.pivot"),
 		options = {
-			{ value = "orchestrator", label = locale.t("ds.orch.map.pivot_orchestrators") },
+			{ value = "orchestrator", label = locale.t("ds.orch.map.pivot_bots") },
 			{ value = "machine", label = locale.t("ds.orch.map.pivot_machines") },
 		},
 	}

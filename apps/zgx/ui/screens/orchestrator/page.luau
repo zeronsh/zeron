@@ -1,5 +1,13 @@
--- An orchestrator's page (`/orchestrator/:id`): its head (its hue, name and
--- goal; how many of its crew are working; its model; paused; its
+-- A bot's page (`/orchestrator/:id`), one page for both of a bot's layers.
+--
+-- A bot without a crew opens on its conversation alone: its head (its face,
+-- name and what it's for; chips that say when it next starts, what it can
+-- use and the machine it runs on, each opening its tab; its panel's switch,
+-- pause and settings), its side panel shut until asked for. Open where
+-- there's no room for both, the panel shows alone.
+--
+-- An orchestrator (a bot with a crew) is what shipped: its head (its hue,
+-- name and goal; how many of its crew are working; its model; paused; its
 -- settings), then its conversation beside its side panel. The conversation
 -- is its chat, transcript and composer, as a side chat's lane draws one
 -- (screens/chat/lane_tab), where its crew's reports come in as Crew updates
@@ -37,6 +45,10 @@ local FlowEditor = require("@ds/orch_flow_editor")
 local flows = require("@app/screens/orchestrator/flows")
 local store = require("@app/screens/chat/store")
 local toast = require("@ds/toast")
+local material = require("@ds/material")
+local words = require("@app/screens/orchestrator/bot_words")
+local Steps = require("@app/screens/orchestrator/steps")
+local CanUse = require("@app/screens/orchestrator/can_use")
 
 local M = {}
 
@@ -48,6 +60,10 @@ M.mode = ui.state("orch_page_mode", "chat")
 -- What the page shows: its work (the conversation and live state) or its
 -- flow, to edit (ds/orch_flow_editor).
 M.view = ui.state("orch_page_view", "work")
+
+-- The flow the Flow view shows (a bot has any number: screens/orchestrator/
+-- flows), chosen from its Workflows tab or the head's picker; nil: its first.
+M.flow_open = ui.state("orch_page_flow", nil :: string?)
 
 -- The models the composer's device offers, as `harness/model`, grouped by
 -- agent: a flow block's choices.
@@ -70,10 +86,13 @@ end
 M.place = ui.state("orch_page_scroll", 0)
 
 -- The narrowest the conversation and the panel go side by side; narrower
--- than both, Split shows the conversation.
+-- than both, Split shows the conversation (a bot's, its panel alone).
 local CHAT_MIN, PANEL_MIN = SeamDrag.CHAT_MIN, SeamDrag.PANEL_MIN
 -- The panel's share of a split page until it's dragged, and its bounds then.
 local SIDE_SHARE, SIDE_LEAST, SIDE_MOST = 0.4, 360, 560
+-- The page's least width for a bot's chips in its head (an orchestrator's
+-- head holds more, so they show only past its own).
+local CHIPS_BOT, CHIPS_ORCHESTRATOR = 640, 1180
 -- Under way: the crew counts these as working.
 local WORKING: { [string]: boolean } = { working = true, connecting = true, waiting = true }
 
@@ -161,6 +180,11 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 		local id = props.of()
 		return if id then chats:get()[id] else nil
 	end
+	-- A bot without a crew (not an orchestrator).
+	local function is_bot(): boolean
+		local o = orchestrator()
+		return o ~= nil and not orchestration.has_crew(o)
+	end
 	local function hue_now(): number?
 		local o = orchestrator()
 		return if o then o.hue else nil
@@ -178,26 +202,32 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 		end
 		return nil
 	end
-	-- Its mode as kept, else Split: the full layout from the start, an
-	-- empty orchestrator's panel saying what's empty.
-	local function kept_mode(kept: any): string
+	-- Its mode as kept, else an orchestrator's Split (the full layout from
+	-- the start, an empty orchestrator's panel saying what's empty) and a
+	-- bot's conversation alone, its panel shut.
+	local function kept_mode(kept: any, bot: boolean): string
 		local k = kept and kept.mode
 		if k == "chat" or k == "split" or k == "live" then
 			return k
 		end
-		return "split"
+		return if bot then "chat" else "split"
 	end
+	-- (Its kept mode alone: a change to what else the panel keeps, its tab
+	-- set by a head chip just before its mode, isn't one to follow.)
+	local kept = ui.computed(function(): string
+		return kept_mode(panel_state.get(props.of()), is_bot())
+	end)
 	ui.effect(function()
-		local m = kept_mode(panel_state.get(props.of()))
+		local m = kept:get()
 		if M.mode:peek() ~= m then
 			M.mode:set(m)
 		end
 	end)
-	-- Chosen in the head: kept for this orchestrator.
+	-- Chosen in the head: kept for this bot.
 	ui.effect(function()
 		local m = M.mode:get()
 		local id = props.of()
-		if id and m ~= kept_mode(panel_state.peek(id)) then
+		if id and m ~= kept_mode(panel_state.peek(id), is_bot()) then
 			panel_state.set(id, "mode", m)
 		end
 	end)
@@ -205,12 +235,31 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 		return width:get() >= CHAT_MIN + PANEL_MIN + 1
 	end
 	-- What shows: as chosen; Split too narrow for both, the conversation.
+	-- A bot's panel is open or shut: open, it's beside the conversation, or
+	-- alone where there's no room for both.
 	local function shows(): string
 		local m = M.mode:get()
+		if is_bot() then
+			if m == "chat" then
+				return "chat"
+			end
+			return if fits() then "split" else "live"
+		end
 		if m == "split" and not fits() then
 			return "chat"
 		end
 		return m
+	end
+	-- A head chip: the panel open on its tab.
+	local function open_tab(tab: string)
+		local id = props.of()
+		if not id then
+			return
+		end
+		panel_state.set(id, "tab", tab)
+		if shows() == "chat" then
+			M.mode:set("split")
+		end
 	end
 	-- The panel's width split: as dragged, else its share; within bounds.
 	local function panel_w(): number
@@ -236,6 +285,163 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 			lanes.watch(watched, nil)
 		end
 	end)
+
+	-- The flow its Flow view shows: the one chosen, else its first (nil:
+	-- none yet).
+	local function flow_entry(): any
+		local list = flows.list(props.of())
+		local want = M.flow_open:get()
+		for _, e in list do
+			if e.id == want then
+				return e
+			end
+		end
+		return list[1]
+	end
+	-- That flow's latest run (a row's from `flow_runs`, else the
+	-- orchestrator's own).
+	local function latest_run(): any
+		local e = flow_entry()
+		if e and not e.legacy then
+			return orchestration.runs_of(e.id)[1]
+		end
+		local o = orchestrator()
+		return o and o.flow_run
+	end
+	-- In the Flow view: its flows to pick from (more than one), and a bot's
+	-- way back to its conversation.
+	local function flow_head(): Node
+		local function flow_options(): { any }
+			local out = {}
+			for _, e in flows.list(props.of()) do
+				table.insert(out, { value = e.id, label = if e.name ~= "" then e.name else locale.s("bots.flows.untitled") })
+			end
+			return out
+		end
+		local picked = ui.use_state("")
+		ui.effect(function()
+			local e = flow_entry()
+			local id = if e then e.id else ""
+			if picked:peek() ~= id then
+				picked:set(id)
+			end
+		end)
+		return ui.row {
+			id = "bot-flow-head",
+			shrink = 0,
+			gap = "$space.2",
+			items = "center",
+			hidden = function(): boolean
+				return M.view:get() ~= "flow"
+			end,
+			ui.div {
+				shrink = 0,
+				hidden = function(): boolean
+					return #flows.list(props.of()) < 2
+				end,
+				ds.Select {
+					value = picked,
+					name = ui.t("bots.flows.pick") :: any,
+					options = flow_options,
+					size = "sm",
+					width = "md",
+					on_change = function(v: any)
+						M.flow_open:set(v)
+					end,
+				},
+			},
+			ui.div {
+				shrink = 0,
+				hidden = function(): boolean
+					return not is_bot()
+				end,
+				ds.Button {
+					ds.Icon { name = "alt-arrow-left", size = "sm" },
+					ui.t("bots.flows.back") :: any,
+					id = "bot-flow-back",
+					tone = "secondary",
+					size = "xs",
+					on_click = function()
+						M.view:set("work")
+					end,
+				},
+			},
+		}
+	end
+
+	-- A chip of the head: its glyph and words, a click opening its tab.
+	local function chip(id: string, icon: string, text: () -> string, label: () -> string, run: () -> ()): Node
+		return ds.Tag {
+			text,
+			id = id,
+			icon = icon :: any,
+			size = "sm",
+			label = label :: any,
+			tooltip = ui.text { label },
+			on_click = run,
+		}
+	end
+	local function chips(): Node
+		local function next_start(): string?
+			return words.next_start(props.of())
+		end
+		local function can_use(): string
+			local names = CanUse.names(props.of())
+			if #names == 0 then
+				return locale.s("bots.page.can_use_none")
+			elseif #names <= 2 then
+				return table.concat(names, ", ")
+			end
+			return locale.s("bots.page.can_use_more", { names = `{names[1]}, {names[2]}`, n = #names - 2 })
+		end
+		local function host(): string?
+			local c = own_chat()
+			return if c and c.device then device_name(c.device) else nil
+		end
+		return ui.row {
+			id = "bot-chips",
+			shrink = 0,
+			gap = "$space.2",
+			items = "center",
+			hidden = function(): boolean
+				return width:get() < (if is_bot() then CHIPS_BOT else CHIPS_ORCHESTRATOR)
+			end,
+			ui.div {
+				shrink = 0,
+				hidden = function(): boolean
+					return next_start() == nil
+				end,
+				chip("bot-chip-next", "clock-circle", function(): string
+					return locale.s("bots.page.next", { when = next_start() or "" })
+				end, function(): string
+					return locale.s("bots.page.next_label", { when = next_start() or "" })
+				end, function()
+					open_tab("runs")
+				end),
+			},
+			chip("bot-chip-can-use", "plug-circle", can_use, function(): string
+				return locale.s("bots.page.can_use_label", { what = can_use() })
+			end, function()
+				open_tab("can_use")
+			end),
+			ui.div {
+				shrink = 0,
+				hidden = function(): boolean
+					return not is_bot() or host() == nil
+				end,
+				chip("bot-chip-host", "monitor", function(): string
+					return host() or ""
+				end, function(): string
+					return locale.s("bots.page.runs_on", { machine = host() or "" })
+				end, function()
+					local id = props.of()
+					if id then
+						actions.settings(id)
+					end
+				end),
+			},
+		}
+	end
 
 	local function head(): Node
 		return ui.row {
@@ -306,6 +512,9 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 					tabular = true,
 				},
 			},
+			-- What it does next, what it can use and where it runs: each opens
+			-- its tab.
+			chips(),
 			-- Its model.
 			ui.row {
 				id = "orch-model",
@@ -314,7 +523,7 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 				shrink = 0,
 				hidden = function(): boolean
 					local c = own_chat()
-					return c == nil or c.model == nil
+					return is_bot() or c == nil or c.model == nil
 				end,
 				ui.presence(function(): string
 					local c = own_chat()
@@ -331,9 +540,13 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 					tone = "secondary",
 				},
 			},
+			-- In its Flow view: which of its flows, and (a bot, with no Work |
+			-- Flow) the way back to its conversation.
+			flow_head(),
 			-- Its work or its flow.
 			ui.div {
 				shrink = 0,
+				hidden = is_bot,
 				ds.Segmented {
 					id = "orch-view",
 					value = M.view,
@@ -349,7 +562,7 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 				id = "orch-mode",
 				shrink = 0,
 				hidden = function(): boolean
-					return M.view:get() == "flow"
+					return is_bot() or M.view:get() == "flow"
 				end,
 				ds.Segmented {
 					value = M.mode,
@@ -359,6 +572,26 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 						{ value = "split", label = ui.t("orch.page.split") :: any },
 						{ value = "live", label = ui.t("orch.page.live") :: any },
 					},
+				},
+			},
+			-- A bot's panel, open or shut.
+			ui.div {
+				id = "bot-panel-toggle",
+				shrink = 0,
+				hidden = function(): boolean
+					return not is_bot()
+				end,
+				ds.ToggleButton {
+					icon = "split-columns",
+					label = ui.t("bots.page.panel") :: any,
+					tooltip = locale.s("bots.page.panel"),
+					size = "sm",
+					on = function(): boolean
+						return shows() ~= "chat"
+					end,
+					on_change = function(on: boolean)
+						M.mode:set(if on then "split" else "chat")
+					end,
 				},
 			},
 			-- Paused: a word to resume it by; else its pause, a glyph.
@@ -454,7 +687,9 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 					pointer_events = "none",
 					px = "$space.6",
 					ds.Text {
-						locale.t("orch.page.first_hint"),
+						function(): string
+							return locale.s(if is_bot() then "bots.page.first_hint" else "orch.page.first_hint")
+						end,
 						style = "body",
 						tone = "tertiary",
 						wrap = true,
@@ -550,6 +785,39 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 				hidden = function(): boolean
 					return shows() == "live"
 				end,
+				-- A bot's (its panel shut by default): what it needs from you,
+				-- over its conversation, Needs you's own rows (an Approval opening
+				-- whole in the shipped overlay).
+				ui.column {
+					id = "bot-needs",
+					w_full = true,
+					shrink = 0,
+					px = "$space.5",
+					pt = "$space.2",
+					hidden = function(): boolean
+						return not is_bot() or needs:get() == 0
+					end,
+					ui.column {
+						w_full = true,
+						px = "$space.3",
+						rounded = "$radius.xl",
+						bg = material.card(),
+						border = control.HAIRLINE,
+						border_color = "$border.subtle",
+						NeedsYou.Asks {
+							now = function(): any
+								return orchestration.now:get()
+							end,
+							sessions = function(): any
+								return sessions.now:get()
+							end,
+							orchestrator = props.of,
+							name_of = name_of,
+							recent = false,
+							limit = 2,
+						},
+					},
+				},
 				conversation(),
 			},
 			seam_node(),
@@ -582,6 +850,12 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 					device_name = device_name,
 					open_link = open_link,
 					place = M.place,
+					open_flow = function(flow_id: string)
+						ui.batch(function()
+							M.flow_open:set(flow_id)
+							M.view:set("flow")
+						end)
+					end,
 				},
 			},
 		}
@@ -590,8 +864,7 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 	-- Its flow's run as the editor shows it: its state, the step it's at
 	-- and its name, and the steps whose cards are done.
 	local function flow_run(): any
-		local o = orchestrator()
-		local r = o and o.flow_run
+		local r = latest_run()
 		if type(r) ~= "table" then
 			return nil
 		end
@@ -618,7 +891,17 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 	local function flow_view(): Node
 		local function set(f: any)
 			local id = props.of()
-			if id then
+			if not id then
+				return
+			end
+			local e = flow_entry()
+			if e and not e.legacy then
+				flows.set_row(e.id, f)
+			elseif not e and flows.rows() then
+				-- (Its first: a row of its own.)
+				local made = flows.create(id, f)
+				M.flow_open:set(made.id)
+			else
 				flows.set(id, f)
 			end
 		end
@@ -632,9 +915,29 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 			min_h = 0,
 			FlowEditor.FlowEditor {
 				flow = function(): any
+					local e = flow_entry()
+					if e and not e.legacy then
+						return flows.row_of(e.id)
+					end
 					return flows.of(props.of())
 				end,
 				on_change = set,
+				-- A bot's own steps, and its crew's when it has one.
+				kinds = function(): { string }
+					return if is_bot() then Flow.BOT_STEPS else Flow.STEPS
+				end,
+				inspect = function(nid: string, n: any, change: ((any) -> ()) -> ()): Node?
+					local e = flow_entry()
+					return Steps.inspect(props.of(), if e and not e.legacy then e.id else nil, nid, n, change)
+				end,
+				flags = function(): { [string]: string }
+					local e = flow_entry()
+					local f = if e and not e.legacy then flows.row_of(e.id) else flows.of(props.of())
+					return Steps.flags(props.of(), f)
+				end,
+				step_line = function(n: any): string?
+					return Steps.line(props.of(), n)
+				end,
 				hue = hue_now,
 				scope = props.of,
 				models = model_options,
@@ -648,6 +951,14 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 						return
 					end
 					-- (Its last edit there first: the run follows the flow as shown.)
+					local e = flow_entry()
+					if e and not e.legacy then
+						flows.flush_row(e.id)
+						orchestration.start_flow(id, e.id, task):after(function() end, function()
+							said("orch.flow.run.failed", "danger")
+						end)
+						return
+					end
 					flows.flush(id)
 					orchestration.op({ op = "startFlow", orchestratorId = id, task = task }):after(function() end, function()
 						said("orch.flow.run.failed", "danger")
@@ -655,11 +966,20 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 				end,
 				on_stop = function()
 					local id = props.of()
-					if id then
-						orchestration.op({ op = "stopFlow", orchestratorId = id }):after(function() end, function()
+					if not id then
+						return
+					end
+					local e = flow_entry()
+					if e and not e.legacy then
+						local r = latest_run()
+						orchestration.stop_flow(id, r and r.id):after(function() end, function()
 							said("orch.flow.run.stop_failed", "danger")
 						end)
+						return
 					end
+					orchestration.op({ op = "stopFlow", orchestratorId = id }):after(function() end, function()
+						said("orch.flow.run.stop_failed", "danger")
+					end)
 				end,
 				on_import = function()
 					flows.import_file(function(f: any, err: string?)
@@ -716,7 +1036,7 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 					icon = "users-group-rounded",
 					size = "sm",
 					fill = true,
-					title = ui.t("orch.page.missing") :: any,
+					title = ui.t("orch.page.bot_missing") :: any,
 					action = {
 						label = ui.t("orch.page.to_control") :: any,
 						on_click = function()

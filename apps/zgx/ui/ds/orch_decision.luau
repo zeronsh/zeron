@@ -26,7 +26,19 @@
 --     on_defer = function(ask, until_ms) end,
 --     on_open = function(chat, message?) end,
 --     on_link = function(link) end,
+--     on_action = function(ask, verdict, words?, args?, digest?) end,
+--                                                -- a promise
+--     connector_name = function(server) end, device_name = function(id) end,
+--     on_full_args = function(ask) end,          -- a promise of `{ args,
+--                                                -- digest }`, them whole
 --   }
+--
+-- An Approval holding an action (`ask.action`, ds/orch_action) shows what
+-- will be sent over its options, and its foot is the action's: Dismiss,
+-- Edit (its fields to change; Approve then sends them), and Approve; words
+-- in the reply make the primary Send back (they go back with it). Defer and
+-- the thread stay. Cut short, Show all comes before Approve. Past held, it
+-- says what came of it, and Dismiss alone.
 --
 -- The same overlay holds a Q&A entry whole (`Decision.Answer`): its
 -- question, the answer as the thread wrote it (markdown), who answered and
@@ -65,6 +77,8 @@ local decide = require("@self/orch_decide")
 local FadeText = require("@self/fade_text")
 local Text = require("@self/text")
 local text_styles = require("@self/text_styles")
+local Action = require("@self/orch_action")
+local toast = require("@self/toast")
 
 export type Props = {
 	ask: () -> any,
@@ -74,6 +88,10 @@ export type Props = {
 	on_defer: (ask: any, until_ms: number) -> (),
 	on_open: (chat: string, message: string?) -> (),
 	on_link: ((link: any) -> ())?,
+	on_action: ((ask: any, verdict: string, words: string?, args: any?, digest: string?) -> any)?,
+	connector_name: ((server: string) -> string?)?,
+	device_name: ((id: string) -> string?)?,
+	on_full_args: ((ask: any) -> any)?,
 }
 
 local KIND_STATUS: { [string]: status.Kind } = {
@@ -196,6 +214,89 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 	local body_h = ui.use_state(0)
 	-- A key the reply heard first is its own (a digit typed).
 	local typing = false
+	-- Its held action, being edited, its edits, and its arguments whole once
+	-- shown (a cut one's).
+	local editing = ui.use_state(false)
+	local edits = ui.use_state({} :: { [string]: string })
+	local full = ui.use_state(nil :: any)
+	local acting = ui.use_state(false)
+	local action_defer_open = ui.use_state(false)
+	local function action(): any
+		local a = ask()
+		return if a and type(a.action) == "table" then a.action else nil
+	end
+	local function held(): boolean
+		local x = action()
+		return x ~= nil and x.state == "held"
+	end
+	local function whole(): any
+		local f = full:get()
+		return if type(f) == "table" then f.args else nil
+	end
+	local function complete(): boolean
+		return Action.complete(action(), whole())
+	end
+	local function said_back(): boolean
+		return string.match(reply:get(), "%S") ~= nil
+	end
+	-- The arguments Approve sends: the edits over what was shown, or none
+	-- (as held).
+	local function edited(): any
+		if not editing:peek() then
+			return nil
+		end
+		local f = full:peek()
+		local base = (if type(f) == "table" then f.args else nil) or (action() or {}).args_preview
+		local out: { [string]: any } = if type(base) == "table" then table.clone(base) else {}
+		for k, text in edits:peek() do
+			out[k] = Action.value_of(text, out[k])
+		end
+		return out
+	end
+	local function act(verdict: string)
+		local a = ask()
+		local on = props.on_action
+		if not a or not on or acting:peek() then
+			return
+		end
+		local words = if verdict == "send_back" then (string.match(reply:peek(), "^%s*(.-)%s*$") or "") else nil
+		local args = if verdict == "approve" then edited() else nil
+		-- (Shown whole: the digest of what was shown.)
+		local f = full:peek()
+		local digest = if type(f) == "table" and type(f.digest) == "string" then f.digest else nil
+		acting:set(true)
+		local p: any = on(a, verdict, words, args, digest)
+		local function done()
+			acting:set(false)
+			decide.hide()
+		end
+		if p ~= nil and p.after ~= nil then
+			local q: any = p
+			q:after(done, function(err: any)
+				acting:set(false)
+				local why = if type(err) == "table" and type(err.message) == "string" then err.message else tostring(err)
+				toast.show { title = locale.s("ds.orch.action.answer_failed"), body = why, tone = "danger" }
+			end)
+		else
+			done()
+		end
+	end
+	local function show_all()
+		local a = ask()
+		local fetch = props.on_full_args
+		if not a or not fetch then
+			return
+		end
+		local p: any = fetch(a)
+		if p ~= nil and p.after ~= nil then
+			local q: any = p
+			q:after(function(v: any)
+				full:set(v)
+			end, function()
+				toast.show { title = locale.s("ds.orch.action.full_failed"), tone = "danger" }
+			end)
+		end
+	end
 
 	local opts = ui.computed(function(): { decide.Option }
 		return decide.options(ask())
@@ -634,6 +735,18 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 						return thumb(`decision:{(ask() or {}).id or ""}:own`, own_images:peek(), i, 144, 90, 8)
 					end, { direction = "row", gap = "$space.2" }),
 				}),
+				-- A held action: what will be sent.
+				ui.show(function(): boolean
+					return action() ~= nil
+				end, Action.Held {
+					action = action,
+					connector_name = props.connector_name,
+					device_name = props.device_name,
+					editing = editing,
+					edits = edits,
+					full = whole,
+					on_full = if props.on_full_args then show_all else nil,
+				}),
 				ui.div {
 					class = "orch-decision-options",
 					w_full = true,
@@ -680,7 +793,14 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 				w_full = true,
 				on_key = function(e: any): boolean?
 					if e.key == "Enter" and not (e.shift or e.cmd or e.alt or e.ctrl or e.meta) then
-						go()
+						-- (A held action's words send it back.)
+						if action() then
+							if held() and said_back() then
+								act("send_back")
+							end
+						else
+							go()
+						end
 						return true
 					end
 					-- (A digit is the reply's, not a choice.)
@@ -688,10 +808,123 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 					return false
 				end,
 			},
+			-- (A held action: what words there do.)
+			ui.show(held, Text {
+				locale.t("ds.orch.action.reply"),
+				id = "orch-action-reply-hint",
+				style = "caption",
+				tone = "tertiary",
+				wrap = true,
+			}),
+			-- A held action's ways out.
+			ui.show(function(): boolean
+				return action() ~= nil
+			end, ui.row {
+				id = "orch-action-foot",
+				w_full = true,
+				gap = "$space.2",
+				items = "center",
+				Button {
+					tone = "ghost",
+					size = "sm",
+					on_click = open_thread,
+					ui.div { color = "$text.tertiary", Icon { name = "chat-round-line", size = "sm" } },
+					locale.t("ds.orch.decide.open_thread"),
+				},
+				ui.div { grow = 1 },
+				ui.show(held, ContextMenu {
+					items = function(): { any }
+						return defer_items()
+					end,
+					open = action_defer_open,
+					label = locale.t("ds.orch.decide.defer"),
+					Button {
+						tone = "ghost",
+						size = "sm",
+						on_click = function()
+							action_defer_open:set(true)
+						end,
+						ui.div { color = "$text.tertiary", Icon { name = "clock-circle", size = "sm" } },
+						locale.t("ds.orch.decide.defer"),
+					},
+				}),
+				Button {
+					id = "orch-action-dismiss",
+					tone = "secondary",
+					size = "sm",
+					on_click = function()
+						act("dismiss")
+					end,
+					locale.t("ds.orch.action.dismiss"),
+				},
+				ui.show(function(): boolean
+					return held() and not said_back() and not editing:get()
+				end, Button {
+					id = "orch-action-edit",
+					tone = "secondary",
+					size = "sm",
+					disabled = function(): boolean
+						return not complete()
+					end,
+					on_click = function()
+						editing:set(true)
+					end,
+					locale.t("ds.orch.action.edit"),
+				}),
+				-- (Editing: back to what was held, the edits let go.)
+				ui.show(function(): boolean
+					return held() and not said_back() and editing:get()
+				end, Button {
+					id = "orch-action-undo-edits",
+					tone = "secondary",
+					size = "sm",
+					on_click = function()
+						ui.batch(function()
+							editing:set(false)
+							edits:set({})
+						end)
+					end,
+					locale.t("ds.orch.action.undo_edits"),
+				}),
+				ui.show(function(): boolean
+					return held() and said_back()
+				end, Button {
+					id = "orch-action-send-back",
+					tone = "primary",
+					size = "sm",
+					busy = function(): boolean
+						return acting:get()
+					end,
+					on_click = function()
+						act("send_back")
+					end,
+					locale.t("ds.orch.action.send_back"),
+				}),
+				ui.show(function(): boolean
+					return held() and not said_back()
+				end, Button {
+					id = "orch-action-approve",
+					tone = "primary",
+					size = "sm",
+					busy = function(): boolean
+						return acting:get()
+					end,
+					disabled = function(): boolean
+						return not complete()
+					end,
+					on_click = function()
+						act("approve")
+					end,
+					locale.t("ds.orch.action.approve"),
+				}),
+			}),
 			ui.row {
 				w_full = true,
 				gap = "$space.2",
 				items = "center",
+				hidden = function(): boolean
+					return action() ~= nil
+				end,
 				Button {
 					tone = "ghost",
 					size = "sm",

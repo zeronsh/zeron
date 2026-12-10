@@ -31,6 +31,11 @@ export type Thread = {
 	started: boolean?,
 	order: number,
 	paused: boolean,
+	-- A bot's hub: whether it has a crew (an orchestrator; nil from an
+	-- engine before bots, which always has one), and its soonest next start
+	-- (Unix seconds) as its host published it.
+	crewed: boolean?,
+	next_due: number?,
 	-- How strongly it shows (1; less while it fades out, ds/orch_map_visibility).
 	opacity: number?,
 }
@@ -181,6 +186,22 @@ local function fleet_full(world: any, seen: { [string]: { verdict: string, opaci
 			orphaned[m.chat_id] = true
 		end
 	end
+	-- Each bot's soonest next start, from its triggers that are on.
+	local next_due: { [string]: number } = {}
+	do
+		local due_of: { [string]: number } = {}
+		for _, st in now.trigger_states or {} do
+			if type(st.next_due) == "number" then
+				due_of[st.trigger_id] = st.next_due
+			end
+		end
+		for _, t in now.triggers or {} do
+			local due = due_of[t.id]
+			if due and t.enabled ~= false and (next_due[t.bot_id] == nil or due < next_due[t.bot_id]) then
+				next_due[t.bot_id] = due
+			end
+		end
+	end
 	for _, o in now.orchestrators or {} do
 		if not o.archived and not archived(o.id) then
 			orchestrators[o.id] = o
@@ -198,6 +219,8 @@ local function fleet_full(world: any, seen: { [string]: { verdict: string, opaci
 				kind = "orchestrator",
 				order = order,
 				paused = o.paused == true,
+				crewed = o.crew ~= nil,
+				next_due = next_due[o.id],
 			}
 		end
 	end

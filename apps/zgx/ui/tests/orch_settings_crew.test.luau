@@ -16,6 +16,9 @@ local function open(id: string): any
 	app:set_state("orch_settings_of", id)
 	app:set_state("orch_settings_open", true)
 	settle(app)
+	-- (Its Crew group, jumped to.)
+	app:click('#orch-settings-groups >> role:tab "Crew"')
+	settle(app)
 	return app
 end
 

@@ -641,7 +641,7 @@ return function(): Node
 			ui.show(function(): boolean
 				return plugins.on("orchestrators")
 			end, function(): Node
-				return boundary.screen(boundary.named("shell.boundary.screen.orchestrator"), "@app/builtin/orchestrators", function(orch): Node
+				return boundary.screen(boundary.named("shell.boundary.screen.bot"), "@app/builtin/orchestrators", function(orch): Node
 					return orch.dialogs.Dialogs()
 				end)
 			end),

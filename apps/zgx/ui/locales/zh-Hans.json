@@ -500,7 +500,10 @@
       "paused": "Paused",
       "crew_of": "Started by {name}",
       "archived_orchestrator": "Archived",
-      "capabilities": "能力"
+      "capabilities": "能力",
+      "bots": "机器人",
+      "new_bot": "新建机器人",
+      "bot_actions": "机器人操作"
     },
     "git": {
       "pull_request": "拉取请求",
@@ -1321,6 +1324,7 @@
           "n_now": "{n} 个进行中",
           "n_review": "{n} 个待审核",
           "n_blocked": "{n} 个受阻",
+          "next_start": "下次启动 {when}",
           "idle": "Idle",
           "last_step": "last step {ago}",
           "eta": "about {eta} left",
@@ -1352,6 +1356,7 @@
           "ago": "{ago} ago",
           "seconds": "{n}s"
         },
+        "pivot_bots": "机器人枢纽",
         "pivot": "Hubs",
         "pivot_orchestrators": "Orchestrator hubs",
         "pivot_machines": "Machine hubs",
@@ -1496,6 +1501,29 @@
         "waiting": "等你处理",
         "idle": "空闲",
         "idle_word": "空闲"
+      },
+      "action": {
+        "on": "在 {machine} 上",
+        "expires": "{t} 后过期",
+        "expired_short": "已过期",
+        "value": "值",
+        "cut": "部分内容被截断",
+        "cut_body": "批准或编辑前请查看全部内容。",
+        "cut_later": "批准前请查看全部内容。暂时还无法显示全部。",
+        "show_all": "显示全部",
+        "running": "正在发送。",
+        "done": "已发送。",
+        "failed": "无法发送。",
+        "expired": "已过期，未发送任何内容。",
+        "refused": "已拒绝，未发送任何内容。",
+        "dismiss": "忽略",
+        "edit": "编辑",
+        "undo_edits": "撤销编辑",
+        "send_back": "退回",
+        "approve": "批准",
+        "reply": "在这里写的话会连同它一起退回，而不是批准。",
+        "answer_failed": "无法答复这个审批",
+        "full_failed": "无法显示全部内容"
       }
     },
     "limit": {
@@ -3162,7 +3190,8 @@
         "new_project": "新建项目",
         "control": "The Control room",
         "orchestrator": "The orchestrator's page",
-        "capabilities": "能力"
+        "capabilities": "能力",
+        "bot": "机器人页面"
       }
     },
     "title_bar": {
@@ -4780,20 +4809,23 @@
         "widgets": "Widgets…",
         "map": "Default map view",
         "brain_model": "Brain dump model…",
-        "auto_archive": "Auto-archive idle chats"
+        "auto_archive": "Auto-archive idle chats",
+        "bots": "机器人"
       }
     },
     "palette": {
       "new_orchestrator": "New orchestrator",
       "control_room": "Open control room",
       "orchestrators": "Orchestrators",
-      "go": "Open"
+      "go": "Open",
+      "bots": "机器人"
     },
     "actions": {
       "update_failed": "Couldn't change the orchestrator",
       "promote_failed": "Couldn't make it an orchestrator",
       "create_failed": "Couldn't create the orchestrator",
-      "untitled": "Orchestrator"
+      "untitled": "Orchestrator",
+      "bot_update_failed": "无法更改这个机器人"
     },
     "page": {
       "needs_you": "Needs you",
@@ -4817,7 +4849,8 @@
       "resume_tip": "继续：团队重新接手新工作",
       "settings_tip": "设置：目标、规则、机器",
       "resize": "调整面板宽度",
-      "first_hint": "告诉它先做什么。它会规划工作并启动团队。"
+      "first_hint": "告诉它先做什么。它会规划工作并启动团队。",
+      "bot_missing": "这个机器人不在这里"
     },
     "dialog": {
       "new_title": "New orchestrator",
@@ -5105,7 +5138,8 @@
     "head": {
       "orchestrators": "{n} 个编排者",
       "working": "{n} 个在运行",
-      "needs": "{n} 项需要你"
+      "needs": "{n} 项需要你",
+      "bots": "{n} 个机器人"
     },
     "tabs": {
       "label": "控制室标签页",
@@ -5288,5 +5322,339 @@
     "back": "返回{page}",
     "gone": "这里已经没有内容",
     "gone_body": "它已被移除，或不在所列的机器上。"
+  },
+  "bots": {
+    "when": {
+      "zone": "{city}时间",
+      "and": "{first}和{last}"
+    },
+    "source": {
+      "schedule": {
+        "every_and_at_weekdays": "工作日每 {n} 分钟，以及 {times}",
+        "every_and_at_every_day": "每 {n} 分钟，以及 {times}",
+        "every_weekdays": "工作日每 {n} 分钟",
+        "every_every_day": "每 {n} 分钟",
+        "at_weekdays": "工作日 {times}",
+        "at_every_day": "每天 {times}",
+        "unset": "尚未设定时间的日程"
+      },
+      "mention": "在聊天中提到它时",
+      "message": "其他机器人给它发消息时",
+      "message_from": "{bot} 给它发消息时",
+      "github": {
+        "pr_opened": "{repo} 上有新的拉取请求",
+        "issue_opened": "{repo} 上有新的议题",
+        "check_failed": "{repo} 上有检查失败",
+        "comment": "有人在 {repo} 上评论",
+        "release": "{repo} 发布了新版本",
+        "other": "{repo} 上的 {event}"
+      },
+      "plugin": "{plugin}：{event}",
+      "webhook": "调用它的 Webhook",
+      "other": "此版本无法识别的来源"
+    },
+    "then": {
+      "flow": "启动 {name}",
+      "flow_gone": "启动一个已不存在的工作流",
+      "wake": "开始一轮"
+    },
+    "level": {
+      "off": "关闭",
+      "reads": "只读",
+      "ask": "先问你",
+      "allowed": "允许"
+    },
+    "memory": {
+      "empty_title": "还没有记住任何内容",
+      "empty_body": "它会在工作时记下学到的东西。你也可以补充。",
+      "write": "写点什么",
+      "edit": "编辑",
+      "label": "记忆",
+      "hint": "每轮开始前它都会读这里，并随时更新。",
+      "save": "保存"
+    },
+    "runs": {
+      "off": "已关闭",
+      "not_yet": "暂不可用",
+      "next": "下次 {when}",
+      "last": "上次 {ago}",
+      "skipped": "已跳过：{reason}",
+      "change_failed": "无法更改它的启动方式",
+      "not_yet_badge": "暂未支持",
+      "empty_title": "你给它写信时它才运行",
+      "empty_body": "添加日程、提及或事件，让它自行启动。",
+      "edit": "编辑：{what}",
+      "edit_short": "编辑",
+      "add": "添加时间或事件",
+      "fuse_title": "今天的 {n} 次启动已用完",
+      "fuse_body": "它明天会再次启动。你可以在设置中提高上限。",
+      "fuse_change": "更改上限"
+    },
+    "can_use": {
+      "not_on": "不在 {machine} 上",
+      "changed": "已更改",
+      "not_enforced": "无法强制审批",
+      "message_all": "所有机器人",
+      "message_none": "不允许",
+      "connectors": "连接器",
+      "none_title": "还没有连接器",
+      "none_body": "在“能力”中连接一项服务，再选择这个机器人可以用它做什么。",
+      "open_capabilities": "打开“能力”",
+      "message": "可以发消息给",
+      "withheld": "未提供给它：无法强制审批"
+    },
+    "panel": {
+      "runs": "运行时机",
+      "can_use": "可以使用",
+      "memory": "记忆",
+      "label": "侧边面板",
+      "workflows": "工作流"
+    },
+    "page": {
+      "panel": "侧边面板",
+      "can_use_none": "没有连接器",
+      "can_use_more": "{names} +{n}",
+      "can_use_label": "可以使用：{what}",
+      "next": "下次 {when}",
+      "next_label": "运行时机：下次 {when}",
+      "runs_on": "运行于 {machine}",
+      "first_hint": "告诉它要做什么。它也能自行启动：打开“运行时机”选择方式。"
+    },
+    "new": {
+      "fallback_name": "新机器人",
+      "start": {
+        "mention": "提到它时",
+        "weekday_morning": "工作日 09:00",
+        "every_morning": "每天 09:00",
+        "hourly": "每小时",
+        "none": "仅在你给它写信时"
+      },
+      "trigger_failed": "机器人已创建，但无法保存它的启动方式",
+      "make_failed": "无法把它变成机器人",
+      "sentence": "它应该做什么？",
+      "sentence_placeholder": "盯着 support@ 并起草回复",
+      "sentence_hint": "一句话就够了。之后都可以改。",
+      "change_look": "更改",
+      "name": "名称",
+      "what_for": "它的用途",
+      "what_for_placeholder": "保持发布说明是最新的",
+      "runs_when": "运行时机",
+      "runs_when_hint": "更多启动方式在“运行时机”标签页",
+      "can_use": "可以使用",
+      "can_use_defaults": "你的默认设置",
+      "can_use_hint": "读取你允许的内容；对外发送前先问你",
+      "runs_on": "运行于",
+      "runs_on_hint": "只要这台机器开着，它就会运行",
+      "crew": "团队",
+      "crew_hint": "用于更大的工作：任务看板，以及由它运行的线程",
+      "make_title": "变成机器人",
+      "make_body": "它保留这个聊天及其记录，并能自行启动。",
+      "title": "新建机器人",
+      "body": "说说它应该做什么，其余由 Zeron 提议。",
+      "proposal_title": "你的新机器人",
+      "proposal_body": "随意修改，然后创建。",
+      "next": "下一步",
+      "make": "变成机器人",
+      "create": "创建机器人"
+    },
+    "crew": {
+      "title": "给 {name} 配一个团队？",
+      "body": "之后它可以把工作交给团队线程、维护任务看板，并运行包含团队步骤的工作流。它现有的一切都会保留。",
+      "confirm": "配一个团队",
+      "failed": "无法给它配团队"
+    },
+    "sidebar": {
+      "new_bot": "新建机器人…",
+      "give_crew": "配一个团队…",
+      "make_bot": "变成机器人…"
+    },
+    "palette": {
+      "new_bot": "新建机器人"
+    },
+    "invite": {
+      "title": "从一个机器人开始",
+      "body": "机器人替你守着一份工作：它会按日程、提及或事件自行启动，只使用你允许的东西，对外发送任何内容前都会先问你。",
+      "create": "新建机器人"
+    },
+    "trigger": {
+      "error": {
+        "times": "时间写成 09:00，用逗号分隔",
+        "when": "请给出时间或频率",
+        "repo": "仓库写成 owner/name",
+        "flow": "请选择一个工作流",
+        "unknown": "这种启动方式暂时无法在这里更改"
+      },
+      "kind": {
+        "schedule": "按日程",
+        "mention": "提到它时",
+        "message": "其他机器人给它发消息时",
+        "github": "发生 GitHub 事件时",
+        "plugin": "来自插件（暂不可用）",
+        "webhook": "来自 Webhook（暂不可用）"
+      },
+      "event": "事件",
+      "zone_machine": "其所在机器的时间",
+      "any_bot": "任意机器人",
+      "log": {
+        "title": "最近的启动",
+        "skipped": "已跳过：{reason}",
+        "fired": "已启动",
+        "times": "{when}，{n} 次",
+        "loading": "正在加载最近的启动",
+        "unavailable": "它的历史暂不可用",
+        "failed": "无法加载最近的启动",
+        "retry": "重试",
+        "empty": "它还没有以这种方式启动过",
+        "older": "显示更早的"
+      },
+      "at": "时间",
+      "minutes": "分钟",
+      "every": "每隔",
+      "every_off": "关闭",
+      "weekdays": "仅工作日",
+      "zone": "时区",
+      "mention_hint": "当你在其他聊天中写 @{name} 时，它会带着那条消息启动。",
+      "from": "来自",
+      "repo": "仓库",
+      "rule": "仅当",
+      "match_field": "字段",
+      "match_value": "等于",
+      "dedupe": "跳过重复的",
+      "dedupe_hint": "用来标识事件的字段，同一事件不会让它启动两次",
+      "then": "然后",
+      "then_wake": "开始一轮",
+      "then_flow": "启动工作流",
+      "prompt": "告诉它",
+      "prompt_placeholder": "阅读新邮件并起草回复",
+      "no_flows": "它还没有工作流",
+      "flow": "工作流",
+      "flow_pick": "选择一个工作流",
+      "delete": "删除",
+      "delete_ask": "它将不再以这种方式启动。",
+      "new_title": "它应该何时运行？",
+      "body": "选择启动它的方式，以及之后做什么。",
+      "run_now": "立即运行",
+      "fired": "已启动",
+      "fire_failed": "无法启动它",
+      "save": "保存",
+      "add": "添加",
+      "on": "开启",
+      "kind_label": "启动方式"
+    },
+    "flow": {
+      "kind": {
+        "bot": "机器人步骤",
+        "action": "操作"
+      },
+      "issue": {
+        "action": "请选择连接器及其工具"
+      },
+      "flagged": "{n} 个步骤无法在设定的位置运行",
+      "run_flagged": "{n} 个步骤不会在设定的位置运行"
+    },
+    "flows": {
+      "by_hand": "手动",
+      "run": {
+        "running": "运行中，{ago}开始",
+        "waiting": "自{ago}起等你处理",
+        "finished": "上次运行于{ago}",
+        "stopped": "{ago}停止",
+        "never": "从未运行"
+      },
+      "new_name": "新工作流",
+      "menu": "{name}：更多",
+      "open": "打开",
+      "delete": "删除",
+      "delete_confirm": "删除这个工作流？",
+      "delete_failed": "无法删除工作流",
+      "create_failed": "无法创建工作流",
+      "empty_title": "还没有工作流",
+      "empty_body": "工作流是一组步骤：它自己的步骤、在连接器上的操作，以及在你需要时的审批。",
+      "new": "新建工作流",
+      "pick": "工作流",
+      "untitled": "未命名工作流",
+      "back": "对话"
+    },
+    "step": {
+      "not_on": "{what} 不在 {machine} 上",
+      "on": "在 {machine} 上",
+      "own_chat": "在它自己的聊天中",
+      "choose_tool": "选择一个工具",
+      "own_machine": "它自己的机器（{machine}）",
+      "runs_on": "运行于",
+      "starts_when": "启动时机",
+      "may_use": "此步骤可以使用",
+      "connector": "连接器",
+      "connector_pick": "选择一个连接器",
+      "tools_loading": "正在加载工具",
+      "tools_unavailable": "它的工具暂不可用",
+      "tools_failed": "无法加载它的工具",
+      "tool": "工具",
+      "tool_pick": "选择一个工具",
+      "waits": "运行前会等待你的审批",
+      "off": "这个机器人不能使用此工具，该步骤会被拒绝",
+      "runs": "无需询问即可运行",
+      "args": "参数",
+      "args_hint": "每行一个，格式为 名称: 值。{example} 表示第 2 步的输出。",
+      "args_placeholder": "channel: #support",
+      "args_error": "每行请写成 名称: 值"
+    },
+    "grants": {
+      "tool_level": "{tool} 的级别",
+      "as_connector": "与连接器相同",
+      "reads": "读取",
+      "reads_hint": "只读取的工具，不会改变任何东西。",
+      "writes": "写入",
+      "writes_hint": "会发送、更改或删除的工具。“先问你”会把每次调用留给你审批。",
+      "level": "级别",
+      "ceiling": "你的默认设置最多允许 {level}",
+      "level_hint": {
+        "off": "它不能使用这个连接器",
+        "reads": "它可以读取，但绝不发送或更改",
+        "ask": "它可以随意读取，发送或更改前会先问你",
+        "allowed": "它可以读取、发送和更改，无需询问"
+      },
+      "reset": "使用你的默认设置",
+      "failed": "无法更改它可以使用的内容",
+      "message_these": "仅这些机器人",
+      "in_capabilities": "在“能力”中打开",
+      "defaults_title": "机器人可以做什么",
+      "defaults_body": "每个机器人都从这里开始。机器人自己的设置只能更严格。",
+      "overrides": "有自己设置的机器人",
+      "claims_read": "连接器声称它只读取",
+      "local_body": "这个连接器是其所在机器上的程序：带 shell 的运行可以自己启动它，所以 Zeron 无法替你拦下它的调用。",
+      "withheld_body": "这个连接器是其所在机器上的程序，Zeron 无法拦下它的调用。只要它有任何级别为“先问你”或“关闭”，就完全不会交给这个机器人。"
+    },
+    "injected": {
+      "started": "已启动",
+      "started_by": "已启动：{what}",
+      "from": "来自 {name}"
+    },
+    "settings": {
+      "groups": "设置分组",
+      "identity": "身份",
+      "brain": "思考",
+      "knows": "知识",
+      "does": "能做",
+      "runs": "运行",
+      "crew": "团队",
+      "instructions": "指令",
+      "instructions_hint": "除了用途之外，它每一轮都要遵循的内容。",
+      "open": "打开",
+      "flows_count": "{n} 个工作流",
+      "runs_count": "{n} 种启动方式",
+      "limit_default": "Zeron 默认",
+      "starts_per_day": "每天启动次数",
+      "turns_per_day": "每天轮数",
+      "limits_hint": "一道保险：超过后它会等到明天。暂时还不能更改。",
+      "archive": "归档",
+      "archive_hint": "从侧边栏移出，保留它的一切。"
+    },
+    "board": {
+      "filter": "机器人",
+      "all": "所有机器人",
+      "none": "无机器人",
+      "fact": "机器人"
+    }
   }
 }

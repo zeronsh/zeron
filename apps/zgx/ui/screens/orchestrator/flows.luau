@@ -21,6 +21,24 @@
 --   flows.import_file(done)      done(flow?, error key?) from a file the
 --                                person picks
 --   flows.export_file(f, done)   done(saved, error key?), where they pick
+--
+-- A bot's flows as rows of their own (the engine's `flows`, any number a
+-- bot), each edited, held and sent as the orchestrator's one is, by its
+-- flow id (`putFlow`). An engine from before rows has none in its state:
+-- an orchestrator's one flow is then its `workflow`, as above.
+--
+--   flows.rows()                 whether the engine keeps flows as rows
+--   flows.list(bot)              its flows as the page lists them, oldest
+--                                first: `{ id, name, row?, legacy? }` (a
+--                                legacy one: the orchestrator's own, by its
+--                                id) (tracked)
+--   flows.row_of(flow id)        a row's flow, an edit not yet in what the
+--                                engine says first (tracked)
+--   flows.set_row(flow id, f)    its flow kept here and sent (`putFlow`)
+--                                once the edits rest
+--   flows.flush_row(flow id)     its last edit sent now
+--   flows.create(bot, f)         a new row for it: a promise of its id
+--   flows.remove_row(flow id)    `deleteFlow` (kept, archived)
 
 local flow = require("@ds/orch_flow")
 local locale = require("@ds/locale")
@@ -290,6 +308,151 @@ function M.export_file(f: any, done: (boolean, string?) -> ())
 			done(false, "orch.flow.export.failed")
 		end
 	end)
+end
+
+-- ── Rows ────────────────────────────────────────────────────────────────
+
+function M.rows(): boolean
+	return type((orchestration.now:get() or {}).flows) == "table"
+end
+
+-- Edits made here the engine doesn't say yet, by flow id.
+local row_pending = ui.state("bot_flow_pending", {} :: { [string]: any })
+local row_edits: { [string]: number } = {}
+local row_sent: { [string]: number } = {}
+
+-- A row's workflow as a flow (nil: not one), made once a table the host gives.
+local function row_engine(flow_id: string): any
+	local r = orchestration.flow(flow_id)
+	local w = r and r.workflow
+	if type(w) ~= "table" then
+		return nil
+	end
+	local f = made[w]
+	if f == nil then
+		f = flow.import(w) or false
+		made[w] = f
+	end
+	return f or nil
+end
+
+local function row_settle(flow_id: string)
+	if row_pending:peek()[flow_id] == nil then
+		return
+	end
+	local left = table.clone(row_pending:peek())
+	left[flow_id] = nil
+	row_pending:set(left)
+end
+
+ui.effect(function()
+	for id, f in row_pending:get() do
+		local e = row_engine(id)
+		if e and same(flow.export(e), flow.export(f)) then
+			ui.after(0, function()
+				row_settle(id)
+			end)
+		end
+	end
+end)
+
+function M.row_of(flow_id: string?): any
+	if not flow_id then
+		return nil
+	end
+	return row_pending:get()[flow_id] or row_engine(flow_id)
+end
+
+local function row_send(flow_id: string, n: number)
+	if row_edits[flow_id] ~= n or row_sent[flow_id] == n then
+		return
+	end
+	local f = row_pending:peek()[flow_id]
+	local r = orchestration.flow(flow_id)
+	if not f or not r then
+		return
+	end
+	row_sent[flow_id] = n
+	local row = table.clone(r)
+	row.workflow = f
+	row.updated = os.time()
+	orchestration.put_flow(row):after(function()
+		ui.after(SETTLE_AFTER, function()
+			if row_edits[flow_id] == n then
+				row_settle(flow_id)
+			end
+		end)
+	end, function()
+		toast.show { title = locale.s("orch.flow.sync_failed"), tone = "danger" }
+	end)
+end
+
+function M.set_row(flow_id: string, f: any)
+	row_pending:set_key({ flow_id }, flow.copy(f))
+	local n = (row_edits[flow_id] or 0) + 1
+	row_edits[flow_id] = n
+	ui.after(SEND_AFTER, function()
+		row_send(flow_id, n)
+	end)
+end
+
+function M.flush_row(flow_id: string)
+	local n = row_edits[flow_id]
+	if n then
+		row_send(flow_id, n)
+	end
+end
+
+function M.list(bot_id: string?): { any }
+	local out: { any } = {}
+	for _, r in orchestration.flows_of(bot_id) do
+		local f = M.row_of(r.id)
+		table.insert(out, { id = r.id, name = (f and f.name) or (r.workflow and r.workflow.name) or "", row = r })
+	end
+	-- (An engine from before rows: the orchestrator's own, if it has one.)
+	if #out == 0 and bot_id and not M.rows() then
+		local f = M.of(bot_id)
+		if f then
+			table.insert(out, { id = bot_id, name = f.name, legacy = true })
+		end
+	end
+	return out
+end
+
+function M.create(bot_id: string, f: any): any
+	local now = os.time()
+	local row = {
+		id = string.format("fl-%x%06x", now, math.random(0, 0xffffff)),
+		bot_id = bot_id,
+		workflow = f,
+		enabled = true,
+		archived = false,
+		created = now,
+		updated = now,
+	}
+	-- (Shown at once: held until the engine says it.)
+	row_pending:set_key({ row.id }, flow.copy(f))
+	local p = orchestration.put_flow(row)
+	return {
+		after = function(_self: any, done: ((any) -> ())?, failed: ((any) -> ())?): any
+			p:after(function()
+				if done then
+					done(row.id)
+				end
+			end, function(err: any)
+				row_settle(row.id)
+				if failed then
+					failed(err)
+				end
+			end)
+			return _self
+		end,
+		id = row.id,
+	}
+end
+
+function M.remove_row(flow_id: string): any
+	return orchestration.delete_flow(flow_id)
 end
 
 return M
