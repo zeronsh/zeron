@@ -5413,6 +5413,8 @@
       "sentence": "What should it do?",
       "sentence_placeholder": "Watch support@ and draft the replies",
       "sentence_hint": "One sentence is enough. You can change everything after.",
+      "sentence_needed": "Say what it should do",
+      "name_needed": "Give it a name",
       "change_look": "Change",
       "name": "Name",
       "what_for": "What it's for",

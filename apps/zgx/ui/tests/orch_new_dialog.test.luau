@@ -1,7 +1,7 @@
 -- The New orchestrator dialog (screens/orchestrator/dialogs) in the sample
 -- world (ui/orchestrator_fixture.luau, whose ops answer at once; this
 -- computer is "desk", the other "macbook"). Its fields in order, labelled;
--- Create waiting for a name and saying so; each field reaching
+-- Create with no name saying what's missing; each field reaching
 -- createOrchestrator; its defaults (this device's crew, 3 at once, the
 -- crew on the same model, the optional part folded); then, created, the
 -- new orchestrator's page with its composer taking the keys and one line
@@ -103,26 +103,26 @@ test("orch new: its defaults are this device's crew, 3 at once, the same model",
 	expect(checked(app, "#orch-new-devices-dev-desk")).to_be(true)
 end)
 
-test("orch new: Create waits for a name, and says so", function()
+test("orch new: Create with no name creates nothing, and the name says it needs one", function()
 	local app = open()
-	expect(disabled(app, CREATE)).to_be(true)
-	expect(words(app)).to_contain("Give it a name to create it.")
+	-- Enabled, and nothing said before it's pressed.
+	expect(disabled(app, CREATE)).to_be(false)
+	expect(string.find(words(app), "Give it a name", 1, true)).to_be(nil)
 	app:click(CREATE)
-	app:key("Enter")
 	settle(app)
 	expect(#creates(app)).to_be(0)
 	expect(app:state("orch_new_open")).to_be(true)
+	expect(words(app)).to_contain("Give it a name to create it.")
 	-- Spaces alone aren't a name.
 	app:type(NAME, "   ")
 	settle(app)
-	expect(disabled(app, CREATE)).to_be(true)
 	app:key("Enter")
 	settle(app)
 	expect(#creates(app)).to_be(0)
-	-- A name: Create takes it, and the line goes.
+	expect(words(app)).to_contain("Give it a name to create it.")
+	-- A name: the line goes.
 	app:type(NAME, "Release train")
 	settle(app)
-	expect(disabled(app, CREATE)).to_be(false)
 	expect(string.find(words(app), "Give it a name", 1, true)).to_be(nil)
 end)
 

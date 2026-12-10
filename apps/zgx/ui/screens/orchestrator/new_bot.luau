@@ -142,6 +142,9 @@ local function NewBotDialog(): Node
 	-- (This opening's request: the engine answers the same one again with
 	-- the bot the first made.)
 	local request = ui.state("bot_new_request", "")
+	-- Sent on with the step's field empty: the field says what it needs,
+	-- until it's filled.
+	local missing = ui.state("bot_new_missing", false)
 
 	local function from(): string?
 		return actions.bot_from:get()
@@ -156,6 +159,7 @@ local function NewBotDialog(): Node
 		local seed = actions.bot_seed:peek()
 		ui.batch(function()
 			busy:set(false)
+			missing:set(false)
 			looks:set(false)
 			crew:set(false)
 			request:set(string.format("bot-new-%d-%d", os.time(), math.random(0, 0xffffff)))
@@ -178,9 +182,11 @@ local function NewBotDialog(): Node
 	local function to_proposal()
 		local text = trim(sentence:peek())
 		if text == "" then
+			missing:set(true)
 			return
 		end
 		ui.batch(function()
+			missing:set(false)
 			goal:set(text)
 			name:set(M.propose_name(text))
 			start:set("mention")
@@ -205,7 +211,11 @@ local function NewBotDialog(): Node
 	local function create()
 		local n = trim(name:peek())
 		local req = request:peek()
-		if n == "" or busy:peek() or req == "" then
+		if n == "" then
+			missing:set(true)
+			return
+		end
+		if busy:peek() or req == "" then
 			return
 		end
 		ui.batch(function()
@@ -274,6 +284,9 @@ local function NewBotDialog(): Node
 			label = ui.t("bots.new.sentence") :: any,
 			placeholder = ui.t("bots.new.sentence_placeholder") :: any,
 			hint = ui.t("bots.new.sentence_hint") :: any,
+			error = function(): string?
+				return if missing:get() and trim(sentence:get()) == "" then s("bots.new.sentence_needed") else nil
+			end,
 			rows = 3,
 			max_rows = 6,
 			autofocus = true,
@@ -316,7 +329,14 @@ local function NewBotDialog(): Node
 				grow = 1,
 				min_w = 0,
 				gap = "$space.3",
-				ds.TextField { value = name, label = ui.t("bots.new.name"), w_full = true },
+				ds.TextField {
+					value = name,
+					label = ui.t("bots.new.name"),
+					error = function(): string?
+						return if missing:get() and trim(name:get()) == "" then s("bots.new.name_needed") else nil
+					end,
+					w_full = true,
+				},
 				ds.TextArea {
 					value = goal,
 					label = ui.t("bots.new.what_for") :: any,
@@ -410,12 +430,7 @@ local function NewBotDialog(): Node
 			busy = function(): boolean
 				return busy:get()
 			end,
-			disabled = function(): boolean
-				if step:get() == "sentence" then
-					return trim(sentence:get()) == ""
-				end
-				return trim(name:get()) == ""
-			end,
+			-- (Never disabled: sent on empty, the field says what it needs.)
 			on_click = function()
 				if step:peek() == "sentence" then
 					to_proposal()

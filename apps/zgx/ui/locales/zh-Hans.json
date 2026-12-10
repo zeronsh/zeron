@@ -5415,6 +5415,8 @@
       "sentence": "它应该做什么？",
       "sentence_placeholder": "盯着 support@ 并起草回复",
       "sentence_hint": "一句话就够了。之后都可以改。",
+      "sentence_needed": "说说它应该做什么",
+      "name_needed": "请填写名称",
       "change_look": "更改",
       "name": "名称",
       "what_for": "它的用途",

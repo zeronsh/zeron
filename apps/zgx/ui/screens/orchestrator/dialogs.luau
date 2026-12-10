@@ -265,6 +265,8 @@ local function NewDialog(): Node
 	local crew_rules = ui.state("orch_new_crew_rules", "")
 	local crew_model = ui.state("orch_new_crew_model", SAME :: string)
 	local busy = ui.state("orch_new_busy", false)
+	-- Create pressed with no name: the name says it needs one, until it has.
+	local unnamed = ui.state("orch_new_unnamed", false)
 	-- Its face and colour: drawn afresh each opening, changed if you like.
 	local face = ui.state("orch_new_face", "kawaii")
 	local hue = ui.state("orch_new_hue", 285)
@@ -292,6 +294,7 @@ local function NewDialog(): Node
 					end
 				end
 				busy:set(false)
+				unnamed:set(false)
 				request:set(request_id())
 				local pick = orch_hue.FACE_HUES[math.random(1, #orch_hue.FACE_HUES)]
 				hue:set(orchestration.free_hue(nil, pick[1] :: number))
@@ -318,6 +321,10 @@ local function NewDialog(): Node
 	local function go()
 		local n = trim(name:peek())
 		local req = request:peek()
+		if n == "" and actions.new_open:peek() then
+			unnamed:set(true)
+			return
+		end
 		if n == "" or busy:peek() or req == "" or not actions.new_open:peek() then
 			return
 		end
@@ -513,10 +520,7 @@ local function NewDialog(): Node
 			busy = function(): boolean
 				return busy:get()
 			end,
-			-- (Nothing to call it yet: the name's line says so.)
-			disabled = function(): boolean
-				return not named()
-			end,
+			-- (Never disabled: pressed with no name, the name says it needs one.)
 		},
 		-- (Taller than the window, with its optional part open: its fields
 		-- scroll, its title and buttons staying put.)
@@ -538,24 +542,18 @@ local function NewDialog(): Node
 				id = "orch-new-dialog",
 				w_full = true,
 				gap = "$space.4",
-				-- Its name, and while there's none, why Create waits. (Its own
-				-- line, gone once it's named: a field's hint keeps its room.)
-				ui.column {
+				ds.TextField {
+					value = name,
+					label = ui.t("orch.dialog.name"),
+					placeholder = function(): string
+						return locale.s("orch.dialog.name_placeholder")
+					end,
+					error = function(): string?
+						return if unnamed:get() and not named() then locale.s("orch.dialog.name_needed") else nil
+					end,
+					autofocus = true,
 					w_full = true,
-					gap = "$zeron.space.tight",
-					ds.TextField {
-						value = name,
-						label = ui.t("orch.dialog.name"),
-						placeholder = function(): string
-							return locale.s("orch.dialog.name_placeholder")
-						end,
-						autofocus = true,
-						w_full = true,
-						-- (Enter is the dialog's own: its Create.)
-					},
-					ui.show(function(): boolean
-						return not named()
-					end, ui.div { id = "orch-new-name-needed", ds.Hint { ui.t("orch.dialog.name_needed") :: any } }),
+					-- (Enter is the dialog's own: its Create.)
 				},
 				FaceSection("orch-new-face", face, hue, function(): string?
 					return nil
