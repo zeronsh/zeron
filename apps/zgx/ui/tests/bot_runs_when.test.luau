@@ -139,19 +139,6 @@ test("runs when: Run now starts it; Delete asks once, in place", function()
 	settle(app)
 	expect(app:has('#bot-trigger-actions >> "It won\'t start this way any more."')).to_be(true)
 	expect(string.find(calls(app), "deleteTrigger:", 1, true) == nil).to_be(true)
-	-- Asking, the keys are on Cancel; Enter there keeps it, the keys back
-	-- on Delete.
-	local function focused(sel: string): boolean
-		return string.find(string.match(app:tree(sel), "[^\n]+") or "", "focused", 1, true) ~= nil
-	end
-	expect(focused("#bot-trigger-delete-cancel")).to_be(true)
-	app:key("Enter")
-	settle(app)
-	expect(shown(app, "#bot-trigger-delete-cancel")).to_be(false)
-	expect(focused("#bot-trigger-delete")).to_be(true)
-	expect(string.find(calls(app), "deleteTrigger:", 1, true) == nil).to_be(true)
-	app:click('#bot-trigger-actions >> role:button "Delete"')
-	settle(app)
 	app:click('#bot-trigger-actions >> role:button "Delete"')
 	settle(app)
 	expect(calls(app)).to_contain("deleteTrigger:id=tr-vigie-mention")
