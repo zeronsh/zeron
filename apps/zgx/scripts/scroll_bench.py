@@ -255,6 +255,9 @@ class StderrCollector:
         r"(?:\s+t2s_ms=([-0-9.]+))?"
         r"(?:\s+skipped=(\d+))?"
     )
+    SCROLL_PHASE_RE = re.compile(
+        r"PRESENT\s+([0-9.]+)\s+scroll-received\b.*phase=(Started|Ended)"
+    )
 
     def __init__(self, stream):
         self.stream = stream
@@ -263,6 +266,7 @@ class StderrCollector:
         self.gpu_stats: list[tuple[float, dict[str, Any]]] = []
         self.drawables_summaries: list[tuple[float, dict[str, Any]]] = []
         self.drawable_frames: list[tuple[float, dict[str, Any]]] = []
+        self.scroll_phases: list[tuple[float, float, str]] = []
         self.present_events: list[tuple[float, str]] = []
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -336,6 +340,10 @@ class StderrCollector:
                         },
                     ))
                     continue
+                ms = self.SCROLL_PHASE_RE.search(s)
+                if ms:
+                    self.scroll_phases.append((ts, float(ms.group(1)), ms.group(2)))
+                    continue
                 if "present:" in s or "scroll_copy" in s or "drawable" in s or "tile" in s:
                     self.present_events.append((ts, s))
 
@@ -344,8 +352,15 @@ class StderrCollector:
             gpu = [d for ts, d in self.gpu_stats if t0 <= ts <= t1 + 1.1]
             ds = [d for ts, d in self.drawables_summaries if t0 <= ts <= t1 + 0.6]
             df = [d for ts, d in self.drawable_frames if t0 <= ts <= t1 + 0.6]
+            sp = [(host, ph) for ts, host, ph in self.scroll_phases if t0 - 0.1 <= ts <= t1 + 0.6]
             ev = [s for ts, s in self.present_events if t0 <= ts <= t1 + 0.6]
-        return {"gpu": gpu, "drawables_summaries": ds, "drawable_frames": df, "present_events": ev}
+        return {
+            "gpu": gpu,
+            "drawables_summaries": ds,
+            "drawable_frames": df,
+            "scroll_phases": sp,
+            "present_events": ev,
+        }
 
 
 def aggregate_gpu(samples: list[dict[str, Any]]) -> dict[str, Any]:
@@ -440,19 +455,68 @@ def extract_trace_metrics(
 def extract_hardware_metrics(stderr_slice: dict[str, Any]) -> dict[str, Any]:
     frames = stderr_slice["drawable_frames"]
     summaries = stderr_slice["drawables_summaries"]
+    scroll_phases = stderr_slice.get("scroll_phases") or []
     if frames:
-        # Separate active finger-driven scroll frames (`input_to_shown_ms` present,
-        # excluding >80ms pauses between up/down legs) from sub-pixel coast-tail stop.
-        active_frames = [f for f in frames if f.get("input_to_shown_ms") is not None]
-        if len(active_frames) >= 20:
-            active_gaps = [f["gap_ms"] for f in active_frames if 1.0 < f["gap_ms"] < 80.0]
-            s2s = [f["start_to_shown_ms"] for f in active_frames if f["start_to_shown_ms"] > 0.0]
-            t2s = [f["t2s_ms"] for f in active_frames if f.get("t2s_ms") is not None and f["t2s_ms"] > 0.0]
-            i2s = [f["input_to_shown_ms"] for f in active_frames if f["input_to_shown_ms"] > 0.0]
+        # Pair input replay Started -> Ended scroll legs in the host clock so
+        # intentional inter-leg / inter-case pauses are excluded by input
+        # timeline rather than by capping gap duration (so any >=80 ms freeze
+        # inside an active scroll leg is always caught).
+        legs: list[tuple[float, float]] = []
+        cur_start: float | None = None
+        for host_t, phase in scroll_phases:
+            if phase == "Started":
+                cur_start = host_t
+            elif phase == "Ended" and cur_start is not None:
+                if host_t > cur_start:
+                    legs.append((cur_start, host_t))
+                cur_start = None
+
+        active_frames = [
+            f for f in frames if f.get("input_to_shown_ms") is not None
+        ]
+        if legs and len(active_frames) >= 20:
+            active_gaps: list[float] = []
+            leg_active_frames: list[dict[str, Any]] = []
+            for leg_start, leg_end in legs:
+                # Match every presented frame whose triggering input fell inside
+                # this scroll leg, keeping skipped frames (presented == 0) too.
+                in_leg = [
+                    f
+                    for f in active_frames
+                    if f["presented"] > 0.0
+                    and (leg_start - 0.005)
+                    <= (f["presented"] - f["input_to_shown_ms"] / 1000.0)
+                    <= (leg_end + 0.025)
+                ]
+                in_leg.sort(key=lambda f: f["presented"])
+                leg_active_frames.extend(in_leg)
+                if not in_leg:
+                    if (leg_end - leg_start) > 0.1:
+                        active_gaps.append((leg_end - leg_start) * 1000.0)
+                    continue
+                # Catch a catastrophic freeze at the start or end of a leg.
+                first_inp = in_leg[0]["presented"] - in_leg[0]["input_to_shown_ms"] / 1000.0
+                if (first_inp - leg_start) > 0.080:
+                    active_gaps.append((first_inp - leg_start) * 1000.0)
+                for i in range(1, len(in_leg)):
+                    dt_ms = (in_leg[i]["presented"] - in_leg[i - 1]["presented"]) * 1000.0
+                    if dt_ms > 1.0:
+                        active_gaps.append(dt_ms)
+                last_inp = in_leg[-1]["presented"] - in_leg[-1]["input_to_shown_ms"] / 1000.0
+                if (leg_end - last_inp) > 0.050:
+                    active_gaps.append((leg_end - last_inp) * 1000.0)
+
+            s2s = [f["start_to_shown_ms"] for f in leg_active_frames if f["start_to_shown_ms"] > 0.0]
+            t2s = [f["t2s_ms"] for f in leg_active_frames if f.get("t2s_ms") is not None and f["t2s_ms"] > 0.0]
+            i2s = [f["input_to_shown_ms"] for f in leg_active_frames if f["input_to_shown_ms"] > 0.0]
             skipped_active = sum(f.get("skipped", 0) for f in active_frames)
-            source_label = "per_drawable_active"
+            shown_count = len(leg_active_frames)
+            source_label = "per_drawable_legs"
         else:
-            active_gaps = [f["gap_ms"] for f in frames if 1.0 < f["gap_ms"] < 80.0]
+            # Fallback when scroll_phases weren't captured: drop only frame 0's
+            # inter-case gap and keep ALL subsequent gaps with no upper cap.
+            shown_frames = [f for f in frames if f["presented"] > 0.0]
+            active_gaps = [f["gap_ms"] for f in shown_frames[1:] if f["gap_ms"] > 1.0]
             s2s = [f["start_to_shown_ms"] for f in frames if f["start_to_shown_ms"] > 0.0]
             t2s = [f["t2s_ms"] for f in frames if f.get("t2s_ms") is not None and f["t2s_ms"] > 0.0]
             i2s = [
@@ -461,6 +525,7 @@ def extract_hardware_metrics(stderr_slice: dict[str, Any]) -> dict[str, Any]:
                 if f.get("input_to_shown_ms") is not None and f["input_to_shown_ms"] > 0.0
             ]
             skipped_active = sum(f.get("skipped", 0) for f in frames)
+            shown_count = len(frames)
             source_label = "per_drawable"
         if active_gaps:
             median_gap = percentile(active_gaps, 50)
@@ -468,7 +533,8 @@ def extract_hardware_metrics(stderr_slice: dict[str, Any]) -> dict[str, Any]:
             fps = 1000.0 / (sum(active_gaps) / len(active_gaps))
             return {
                 "source": source_label,
-                "shown": len(active_frames) if source_label == "per_drawable_active" else len(frames),
+                "legs": len(legs),
+                "shown": shown_count,
                 "shown_total": len(frames),
                 "skipped": skipped_active,
                 "skipped_total": sum(f.get("skipped", 0) for f in frames),
@@ -897,6 +963,8 @@ def main() -> int:
                 if hw.get("source") == "none":
                     failures.append(f"{c}: missing hardware presentation telemetry")
                     continue
+                if hw.get("source") == "per_drawable_legs" and (hw.get("legs") or 0) < 2:
+                    failures.append(f"{c}: captured only {hw.get('legs')} scroll legs (expected >= 2)")
                 if (hw.get("fps") or 0.0) < 119.5:
                     failures.append(f"{c}: HW FPS {hw.get('fps')} < 119.5")
                 if (hw.get("gap_p95_ms") or 99.0) > 8.5:
