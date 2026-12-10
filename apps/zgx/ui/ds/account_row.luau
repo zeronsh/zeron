@@ -8,8 +8,8 @@ export type Props = {
 	name: () -> string,
 	id: (() -> string?)?,
 	avatar: (() -> string?)?,
-	on_user: () -> (),
-	user_open: () -> boolean,
+	on_user: (() -> ())?,
+	user_open: (() -> boolean)?,
 	on_settings: () -> (),
 	settings_open: () -> boolean,
 }

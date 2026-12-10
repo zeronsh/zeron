@@ -3,6 +3,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     future::Future,
+    io::{Read, Write},
     net::{SocketAddr, TcpStream},
     path::Path,
     pin::Pin,
@@ -14,13 +15,84 @@ use std::{
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
+use super::direct;
+
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub enum DialError {
     Refused,
     Unauthorized,
+    Tls(String),
+    Incompatible(String),
     Other(String),
+}
+
+impl DialError {
+    pub fn describe(&self) -> String {
+        match self {
+            DialError::Refused => "Connection refused or timed out.".into(),
+            DialError::Unauthorized => "Authentication failed. Check or re-issue the remote Engine access token.".into(),
+            DialError::Tls(msg) => msg.clone(),
+            DialError::Incompatible(msg) => msg.clone(),
+            DialError::Other(msg) => msg.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Stream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Stream {
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.as_tcp().set_read_timeout(timeout)
+    }
+
+    pub fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+        self.as_tcp().set_nonblocking(nonblocking)
+    }
+
+    pub fn as_tcp(&self) -> &TcpStream {
+        match self {
+            Stream::Plain(tcp) => tcp,
+            Stream::Tls(tls) => tls.get_ref(),
+        }
+    }
+
+    pub(crate) fn tls_wants_write(&self) -> bool {
+        match self {
+            Stream::Plain(_) => false,
+            Stream::Tls(tls) => tls.conn.wants_write(),
+        }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Plain(tcp) => tcp.read(buf),
+            Stream::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Plain(tcp) => tcp.write(buf),
+            Stream::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Stream::Plain(tcp) => tcp.flush(),
+            Stream::Tls(tls) => tls.flush(),
+        }
+    }
 }
 
 pub fn read_token(data_dir: &Path) -> Option<String> {
@@ -96,7 +168,7 @@ impl Frames {
     }
 }
 
-type Socket = tungstenite::WebSocket<TcpStream>;
+type Socket = tungstenite::WebSocket<Stream>;
 
 fn dial(port: u16, token: Option<&str>) -> Result<Socket, DialError> {
     dial_within(port, token, DIAL_TIMEOUT)
@@ -127,7 +199,7 @@ fn dial_within(port: u16, token: Option<&str>, within: Duration) -> Result<Socke
     let config = tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(LIMIT))
         .max_frame_size(Some(LIMIT));
-    match tungstenite::client::client_with_config(request, stream, Some(config)) {
+    match tungstenite::client::client_with_config(request, Stream::Plain(stream), Some(config)) {
         Ok((socket, _)) => Ok(socket),
         Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response)))
             if response.status().as_u16() == 401 =>
@@ -149,7 +221,7 @@ pub fn call_blocking(
     let mut socket = dial(port, token.as_deref()).map_err(|error| match error {
         DialError::Refused => "offline".to_string(),
         DialError::Unauthorized => "unauthorized".to_string(),
-        DialError::Other(error) => error,
+        DialError::Tls(error) | DialError::Incompatible(error) | DialError::Other(error) => error,
     })?;
     let _ = socket.get_mut().set_read_timeout(Some(timeout));
     let frame = serde_json::json!({ "id": 1, "method": method, "params": params });
@@ -234,7 +306,12 @@ pub(crate) fn poll_fd(fd: &impl AsRawFd, events: libc::c_short) -> libc::pollfd 
 #[cfg(unix)]
 const QUIET_MS: libc::c_int = 2000;
 
-fn serve(mut socket: Socket, rx: mpsc::Receiver<String>, frames: Frames, #[cfg(unix)] heard: OwnedFd) {
+enum Outgoing {
+    Text(String),
+    Close,
+}
+
+fn serve(mut socket: Socket, rx: mpsc::Receiver<Outgoing>, frames: Frames, #[cfg(unix)] heard: OwnedFd) {
     #[cfg(unix)]
     let _ = socket.get_ref().set_nonblocking(true);
     #[cfg(not(unix))]
@@ -245,17 +322,18 @@ fn serve(mut socket: Socket, rx: mpsc::Receiver<String>, frames: Frames, #[cfg(u
     loop {
         loop {
             match rx.try_recv() {
-                Ok(text) => match socket.write(tungstenite::Message::text(text)) {
+                Ok(Outgoing::Text(text)) => match socket.write(tungstenite::Message::text(text)) {
                     Ok(()) => {}
                     Err(error) if would_block(&error) => {}
                     Err(error) => return fail(error),
                 },
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
+                Ok(Outgoing::Close) | Err(mpsc::TryRecvError::Disconnected) => {
                     let _ = socket.close(None);
                     let _ = socket.flush();
+                    frames.push(None, Some("switched".into()));
                     return;
                 }
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
         let unsent = match socket.flush() {
@@ -287,8 +365,8 @@ fn serve(mut socket: Socket, rx: mpsc::Receiver<String>, frames: Frames, #[cfg(u
         }
         #[cfg(unix)]
         {
-            let out = if unsent { libc::POLLOUT } else { 0 };
-            let mut fds = [poll_fd(socket.get_ref(), libc::POLLIN | out), poll_fd(&heard, libc::POLLIN)];
+            let out = if unsent || socket.get_ref().tls_wants_write() { libc::POLLOUT } else { 0 };
+            let mut fds = [poll_fd(socket.get_ref().as_tcp(), libc::POLLIN | out), poll_fd(&heard, libc::POLLIN)];
             let woken = unsafe {
                 libc::poll(
                     fds.as_mut_ptr(),
@@ -310,9 +388,35 @@ fn serve(mut socket: Socket, rx: mpsc::Receiver<String>, frames: Frames, #[cfg(u
 }
 
 pub fn connect(port: u16, token: Option<String>) -> impl Future<Output = Result<Rpc, DialError>> {
+    connect_with("zeron-ipc", move || dial(port, token.as_deref()).map(|s| (s, ())))
+        .map_ok(|(rpc, ())| rpc)
+}
+
+pub fn connect_direct(
+    address: String,
+    token: String,
+    trust: direct::Trust,
+    expected_device_id: Option<String>,
+) -> impl Future<Output = Result<(Rpc, direct::RemoteEngineInfo), DialError>> {
+    connect_with("zeron-direct", move || {
+        direct::dial_wss(&address, &token, &trust, expected_device_id.as_deref())
+    })
+}
+
+trait FutureMapOk<T, E>: Future<Output = Result<T, E>> + Sized {
+    fn map_ok<U>(self, f: impl FnOnce(T) -> U) -> impl Future<Output = Result<U, E>> {
+        async move { self.await.map(f) }
+    }
+}
+impl<T, E, F: Future<Output = Result<T, E>>> FutureMapOk<T, E> for F {}
+
+fn connect_with<M: Send + 'static>(
+    thread_name: &'static str,
+    dial_fn: impl FnOnce() -> Result<(Socket, M), DialError> + Send + 'static,
+) -> impl Future<Output = Result<(Rpc, M), DialError>> {
     let frames = Frames(Arc::default());
-    let (tx, rx) = mpsc::channel::<String>();
-    let opened = Arc::new(Mutex::new((None::<Result<(), DialError>>, None::<Waker>)));
+    let (tx, rx) = mpsc::channel::<Outgoing>();
+    let opened = Arc::new(Mutex::new((None::<Result<M, DialError>>, None::<Waker>)));
     #[cfg(unix)]
     let (heard, bell) = match pipe() {
         Ok((heard, bell)) => (Some(heard), Some(Arc::new(bell))),
@@ -322,7 +426,7 @@ pub fn connect(port: u16, token: Option<String>) -> impl Future<Output = Result<
         }
     };
     let (thread_frames, thread_opened) = (frames.clone(), opened.clone());
-    let open = move |result: Result<(), DialError>| {
+    let open = move |result: Result<M, DialError>| {
         let waker = {
             let mut state = thread_opened.lock().unwrap();
             state.0 = Some(result);
@@ -337,15 +441,18 @@ pub fn connect(port: u16, token: Option<String>) -> impl Future<Output = Result<
     #[cfg(not(unix))]
     let ready = true;
     let spawned = ready.then(|| {
-        std::thread::Builder::new().name("zeron-ipc".into()).spawn(move || {
-            let socket = match dial(port, token.as_deref()) {
-                Ok(socket) => socket,
+        std::thread::Builder::new().name(thread_name.into()).spawn(move || {
+            let (socket, meta) = match dial_fn() {
+                Ok(pair) => pair,
                 Err(error) => {
                     open(Err(error));
                     return;
                 }
             };
-            open(Ok(()));
+            if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+                return;
+            }
+            open(Ok(meta));
             #[cfg(unix)]
             if let Some(heard) = heard {
                 serve(socket, rx, thread_frames, heard);
@@ -364,17 +471,20 @@ pub fn connect(port: u16, token: Option<String>) -> impl Future<Output = Result<
     std::future::poll_fn(move |cx| {
         let mut state = opened.lock().unwrap();
         match state.0.take() {
-            Some(Ok(())) => {
+            Some(Ok(meta)) => {
                 let (tx, frames) = client.take().expect("polled after completion");
-                Poll::Ready(Ok(Rpc(Rc::new(Inner {
-                    tx,
-                    #[cfg(unix)]
-                    bell: bell.take().expect("a bell, as the thread was started"),
-                    frames,
-                    next_id: Cell::new(1),
-                    pending: RefCell::default(),
-                    closed: Cell::new(false),
-                }))))
+                Poll::Ready(Ok((
+                    Rpc(Rc::new(Inner {
+                        tx,
+                        #[cfg(unix)]
+                        bell: bell.take().expect("a bell, as the thread was started"),
+                        frames,
+                        next_id: Cell::new(1),
+                        pending: RefCell::default(),
+                        closed: Cell::new(false),
+                    })),
+                    meta,
+                )))
             }
             Some(Err(error)) => Poll::Ready(Err(error)),
             None => {
@@ -398,7 +508,7 @@ struct Watching {
 }
 
 struct Inner {
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<Outgoing>,
     #[cfg(unix)]
     bell: Arc<OwnedFd>,
     frames: Frames,
@@ -443,7 +553,14 @@ impl Rpc {
     }
 
     fn post(&self, text: String) {
-        let _ = self.0.tx.send(text);
+        let _ = self.0.tx.send(Outgoing::Text(text));
+        #[cfg(unix)]
+        ring(&self.0.bell);
+    }
+
+    pub fn close(&self) {
+        self.0.closed.set(true);
+        let _ = self.0.tx.send(Outgoing::Close);
         #[cfg(unix)]
         ring(&self.0.bell);
     }
@@ -556,13 +673,36 @@ impl Rpc {
                     return reason;
                 }
             };
+            if self.0.closed.get() {
+                let pending: Vec<Pending> = self.0.pending.borrow_mut().drain().map(|(_, p)| p).collect();
+                for pending in pending {
+                    match pending {
+                        Pending::Call(reply) => {
+                            let mut slot = reply.borrow_mut();
+                            slot.0 = Some(Err("closed".into()));
+                            if let Some(waker) = slot.1.take() {
+                                waker.wake();
+                            }
+                        }
+                        Pending::Watch(Watching { on_end: Some(on_end), .. }) => on_end("closed".into()),
+                        Pending::Watch(_) => {}
+                    }
+                }
+                return "closed".into();
+            }
             for frame in frames {
+                if self.0.closed.get() {
+                    break;
+                }
                 self.route(frame);
             }
         }
     }
 
     fn route(&self, mut frame: Value) {
+        if self.0.closed.get() {
+            return;
+        }
         let Some(id) = frame.get("id").and_then(Value::as_u64) else {
             return;
         };
@@ -612,58 +752,6 @@ impl Rpc {
             None => {}
         }
     }
-}
-
-pub type Again = Box<dyn FnOnce()>;
-
-pub struct SetUpWatch(Rc<RefCell<Option<Watch>>>);
-
-impl Rpc {
-    pub fn watch_set_up(
-        &self,
-        method: &str,
-        params: Value,
-        on_item: impl FnMut(Value) + 'static,
-        wait: impl Fn(Again) + 'static,
-    ) -> SetUpWatch {
-        let slot: Rc<RefCell<Option<Watch>>> = Rc::default();
-        let on_item: Rc<RefCell<dyn FnMut(Value)>> = Rc::new(RefCell::new(on_item));
-        let wait: Rc<dyn Fn(Again)> = Rc::new(wait);
-        let watch = set_up_watch(self.clone(), method.to_string(), params, on_item, wait, Rc::downgrade(&slot));
-        *slot.borrow_mut() = Some(watch);
-        SetUpWatch(slot)
-    }
-}
-
-fn set_up_watch(
-    rpc: Rpc,
-    method: String,
-    params: Value,
-    on_item: Rc<RefCell<dyn FnMut(Value)>>,
-    wait: Rc<dyn Fn(Again)>,
-    slot: std::rc::Weak<RefCell<Option<Watch>>>,
-) -> Watch {
-    let heard = on_item.clone();
-    let (again_rpc, again_method, again_params) = (rpc.clone(), method.clone(), params.clone());
-    rpc.watch_ending(
-        &method,
-        params,
-        move |item| (heard.borrow_mut())(item),
-        move |why| {
-            if !why.contains("setup_incomplete") {
-                return;
-            }
-            let w = wait.clone();
-            wait(Box::new(move || {
-                let Some(held) = slot.upgrade() else { return };
-                if again_rpc.is_closed() {
-                    return;
-                }
-                let watch = set_up_watch(again_rpc, again_method, again_params, on_item, w, Rc::downgrade(&held));
-                *held.borrow_mut() = Some(watch);
-            }));
-        },
-    )
 }
 
 pub struct Watch {
@@ -728,7 +816,7 @@ mod tests {
 
     fn loopback() -> (Rpc, Frames, OwnedFd) {
         let (heard, bell) = pipe().unwrap();
-        let (tx, _rx) = mpsc::channel::<String>();
+        let (tx, _rx) = mpsc::channel::<Outgoing>();
         let frames = Frames(Arc::default());
         let rpc = Rpc(Rc::new(Inner {
             tx,
@@ -771,37 +859,6 @@ mod tests {
         let waker = std::task::Waker::noop();
         assert!(pump.as_mut().poll(&mut std::task::Context::from_waker(waker)).is_ready());
         assert_eq!(*ended.borrow(), vec!["no checkout".to_string(), "closed".to_string()]);
-    }
-
-    #[test]
-    fn a_watch_answered_setup_incomplete_is_watched_again_once_set_up() {
-        let (rpc, _frames, _heard) = loopback();
-        let heard: Rc<RefCell<Vec<Value>>> = Rc::default();
-        let waiting: Rc<RefCell<Vec<Again>>> = Rc::default();
-        let (h, w) = (heard.clone(), waiting.clone());
-        let watch = rpc.watch_set_up("WatchPlugins", json!({}), move |v| h.borrow_mut().push(v), move |again| w.borrow_mut().push(again));
-        let first = watch.0.borrow().as_ref().unwrap().id;
-        rpc.route(json!({ "id": first, "err": "capability error: setup_incomplete" }));
-        assert!(heard.borrow().is_empty());
-        assert_eq!(waiting.borrow().len(), 1, "waits for setup");
-        let again = waiting.borrow_mut().pop().unwrap();
-        again();
-        let second = watch.0.borrow().as_ref().unwrap().id;
-        assert_ne!(first, second, "a new watch");
-        rpc.route(json!({ "id": second, "item": { "plugins": [{ "id": "git", "status": "on" }] } }));
-        assert_eq!(heard.borrow().len(), 1);
-        assert_eq!(heard.borrow()[0]["plugins"][0]["id"], "git");
-        rpc.route(json!({ "id": second, "err": "offline" }));
-        assert!(waiting.borrow().is_empty());
-        let (h, w) = (heard.clone(), waiting.clone());
-        let dropped = rpc.watch_set_up("WatchPlugins", json!({}), move |v| h.borrow_mut().push(v), move |again| w.borrow_mut().push(again));
-        let id = dropped.0.borrow().as_ref().unwrap().id;
-        rpc.route(json!({ "id": id, "err": "setup_incomplete" }));
-        drop(dropped);
-        let again = waiting.borrow_mut().pop().unwrap();
-        let before = rpc.0.next_id.get();
-        again();
-        assert_eq!(rpc.0.next_id.get(), before, "nothing asked");
     }
 
     #[test]

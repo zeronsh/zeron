@@ -108,18 +108,6 @@ test("a repository picked is a Cloud project, and a new chat there runs on Cloud
 	expect(app:state("chat_device")).to_be("cloud")
 end)
 
-test("without GitHub, Cloud's page leads to connecting it", function()
-	local app = open()
-	app:command("cloud_stub.no_github")
-	app:frames(10)
-	new_project(app)
-	choose(app, "Cloud")
-	expect(shows(app, "GitHub isn't connected")).to_be(true)
-	choose(app, "Connect GitHub")
-	app:frames(30)
-	expect(app:state("shell_route_path")).to_be("/settings/cloud")
-end)
-
 test("with no repository chosen, Cloud's page says so; a read that fails says why", function()
 	local app = open()
 	app:command("cloud_stub.no_repos")

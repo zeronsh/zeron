@@ -108,7 +108,7 @@ fn the_title_bar_moves_the_window_across_its_width() {
     app.click("#titlebar >> role:button \"Toggle sidebar\"");
     app.frames(40);
 
-    app.click("#shell-sidebar >> role:button \"Local\"");
+    app.click("#shell-sidebar >> role:checkbox \"Settings\"");
     app.frames(30);
     assert!(app.find("#settings").is_some(), "settings opened");
     dead.push(("settings' strip", dead_zones(&mut app, BAR)));
@@ -263,7 +263,7 @@ fn the_places_plugins_target_are_there() {
     assert!(app.find("#sidebar-actions >> role:button \"New chat\"").is_some(), "New chat isn't in #sidebar-actions");
     assert!(app.find("#shell-sidebar >> #sidebar").is_some(), "#sidebar isn't the sidebar's");
     assert!(app.find("#rail").is_none(), "a rail with the rail off");
-    app.click("#shell-sidebar >> role:button \"Local\"");
+    app.click("#shell-sidebar >> role:checkbox \"Settings\"");
     app.frames(30);
     for target in ["#settings-nav", "#settings-page"] {
         assert!(app.find(target).is_some(), "no {target}:\n{}", app.tree());
@@ -708,5 +708,48 @@ fn a_tab_carried_near_an_end_of_its_strip_scrolls_it() {
     app.ui.dispatch(InputEvent::PointerUp { x: x + 100., y: y + 300., button });
     app.ui.input.forget_clicks();
     app.frames(60);
+    assert_eq!(app.error(), None);
+}
+
+#[test]
+fn remote_engines_settings_and_add_host_dialog_render() {
+    let mut app = mount();
+    app.click("#shell-sidebar >> role:checkbox \"Settings\"");
+    app.frames(30);
+    assert!(app.find("#settings-nav").is_some(), "settings nav opened");
+    app.click("#settings-nav >> role:tab \"Devices\"");
+    app.frames(30);
+    assert!(
+        app.find("\"Remote Engines\"").is_some(),
+        "Remote Engines section renders:\n{}",
+        app.tree()
+    );
+    assert!(
+        app.find("\"Local Engine\"").is_some(),
+        "Local Engine row renders:\n{}",
+        app.tree()
+    );
+    assert!(
+        app.find("role:button \"Add host\"").is_some(),
+        "Add host button renders:\n{}",
+        app.tree()
+    );
+    app.click("role:button \"Add host\"");
+    app.frames(30);
+    assert!(
+        app.find("role:button \"Inspect server certificate\"").is_some(),
+        "Inspect server certificate button renders in Add Host dialog:\n{}",
+        app.tree()
+    );
+    assert!(
+        app.find("role:button \"Test connection\"").is_some(),
+        "Test connection button renders in Add Host dialog:\n{}",
+        app.tree()
+    );
+    assert!(
+        app.find("\"Full host access\"").is_some(),
+        "Security warning renders in Add Host dialog:\n{}",
+        app.tree()
+    );
     assert_eq!(app.error(), None);
 }

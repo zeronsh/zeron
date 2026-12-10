@@ -1,9 +1,11 @@
+pub mod direct;
 pub mod lists;
 pub mod manager;
 pub mod rpc;
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -11,12 +13,21 @@ use std::{
 use serde_json::{Value as Json, json};
 use zgx_desktop::{TaskSpawner, WindowContext};
 
+use direct::HostRuntimeState;
 use manager::{Config, Spawner};
 use rpc::{DialError, Rpc};
 
 const CONNECT_WAIT: Duration = Duration::from_secs(20);
+const SWITCH_POLL: Duration = Duration::from_millis(100);
 
 type Listener = Rc<dyn Fn(&Rpc)>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveTarget {
+    Local,
+    Remote(String),
+    Disconnected(String),
+}
 
 pub async fn local_device(rpc: &Rpc) -> Option<String> {
     ask_until_answered(
@@ -54,10 +65,13 @@ where
 pub struct Engine {
     config: Result<Config, manager::Refusal>,
     rpc: RefCell<Option<Rpc>>,
-    scope: RefCell<Option<String>>,
-    signed_in: Cell<bool>,
-    restarting: Cell<bool>,
+    target: RefCell<ActiveTarget>,
+    target_epoch: Cell<u64>,
+    switch_wakers: RefCell<Vec<std::task::Waker>>,
+    host_states: RefCell<HashMap<String, HostRuntimeState>>,
     listeners: RefCell<Vec<Listener>>,
+    reset_listeners: RefCell<Vec<Rc<dyn Fn()>>>,
+    host_listeners: RefCell<Vec<Rc<dyn Fn()>>>,
     answered: Cell<bool>,
     down_since: Cell<Instant>,
     unreachable_listeners: RefCell<Vec<Rc<dyn Fn()>>>,
@@ -108,8 +122,7 @@ impl Drop for Supervising {
 
 impl Engine {
     fn new() -> Self {
-        let account = crate::auth::endpoint();
-        let config = Config::from_env(&account.edge, &account.client, account.port);
+        let config = Config::from_env();
         match &config {
             Ok(config) => eprintln!("zeron-zgx: engine: {}", config.describe()),
             Err(why) => eprintln!("zeron-zgx: engine: refused ({why}); nothing that needs it works"),
@@ -117,16 +130,158 @@ impl Engine {
         Self {
             config,
             rpc: RefCell::default(),
-            scope: RefCell::default(),
-            signed_in: Cell::new(false),
-            restarting: Cell::new(false),
+            target: RefCell::new(ActiveTarget::Local),
+            target_epoch: Cell::new(0),
+            switch_wakers: RefCell::default(),
+            host_states: RefCell::default(),
             listeners: RefCell::default(),
+            reset_listeners: RefCell::default(),
+            host_listeners: RefCell::default(),
             answered: Cell::new(false),
             down_since: Cell::new(Instant::now()),
             unreachable_listeners: RefCell::default(),
             tasks: RefCell::default(),
             supervising: Cell::new(false),
             spawner: RefCell::new(Spawner::new()),
+        }
+    }
+
+    pub fn active_target(&self) -> ActiveTarget {
+        self.target.borrow().clone()
+    }
+
+    pub fn active_remote_host(&self) -> Option<String> {
+        match &*self.target.borrow() {
+            ActiveTarget::Remote(id) => Some(id.clone()),
+            ActiveTarget::Local | ActiveTarget::Disconnected(_) => None,
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        !matches!(*self.target.borrow(), ActiveTarget::Local)
+    }
+
+    pub fn host_state(&self, id: &str) -> HostRuntimeState {
+        self.host_states
+            .borrow()
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| HostRuntimeState { status: "disconnected".into(), ..Default::default() })
+    }
+
+    pub fn set_host_state(&self, id: &str, state: HostRuntimeState) {
+        self.host_states.borrow_mut().insert(id.to_owned(), state);
+        self.notify_hosts();
+    }
+
+    pub fn clear_host_state(&self, id: &str) {
+        self.host_states.borrow_mut().remove(id);
+        self.notify_hosts();
+    }
+
+    pub fn on_reset(&self, listener: impl Fn() + 'static) {
+        self.reset_listeners.borrow_mut().push(Rc::new(listener));
+    }
+
+    pub fn on_host_change(&self, listener: impl Fn() + 'static) {
+        self.host_listeners.borrow_mut().push(Rc::new(listener));
+    }
+
+    fn notify_hosts(&self) {
+        let listeners = self.host_listeners.borrow().clone();
+        for listener in listeners {
+            listener();
+        }
+    }
+
+    fn bump_epoch(&self) {
+        self.target_epoch.set(self.target_epoch.get().wrapping_add(1));
+        for waker in self.switch_wakers.borrow_mut().drain(..) {
+            waker.wake();
+        }
+    }
+
+    async fn race_switch<F: std::future::Future>(&self, epoch: u64, fut: F) -> Option<F::Output> {
+        let mut fut = std::pin::pin!(fut);
+        std::future::poll_fn(|cx| {
+            if self.target_epoch.get() != epoch {
+                return std::task::Poll::Ready(None);
+            }
+            if let std::task::Poll::Ready(out) = fut.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Some(out));
+            }
+            self.switch_wakers.borrow_mut().push(cx.waker().clone());
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
+    fn switch_target(&self, next: ActiveTarget) {
+        let prev = self.target.borrow().clone();
+        if prev == next {
+            return;
+        }
+        if let ActiveTarget::Remote(old_id) = &prev {
+            let mut st = self.host_state(old_id);
+            st.status = "disconnected".into();
+            st.error = None;
+            self.host_states.borrow_mut().insert(old_id.clone(), st);
+        }
+        *self.target.borrow_mut() = next.clone();
+        self.bump_epoch();
+        self.answered.set(false);
+        self.down_since.set(Instant::now());
+        if let Some(old_rpc) = self.rpc.borrow_mut().take() {
+            old_rpc.close();
+        }
+        // Clear host-owned caches before the next host connects so identical session IDs never mix.
+        let reset = self.reset_listeners.borrow().clone();
+        for listener in reset {
+            listener();
+        }
+        if let ActiveTarget::Remote(id) = &next {
+            let mut st = self.host_state(id);
+            st.status = "connecting".into();
+            st.error = None;
+            self.host_states.borrow_mut().insert(id.clone(), st);
+        } else if let ActiveTarget::Disconnected(id) = &next {
+            let mut st = self.host_state(id);
+            st.status = "disconnected".into();
+            self.host_states.borrow_mut().insert(id.clone(), st);
+        }
+        self.notify_hosts();
+    }
+
+    pub fn switch_to_local(&self) {
+        self.switch_target(ActiveTarget::Local);
+    }
+
+    pub fn switch_to_remote(&self, host_id: String) {
+        self.switch_target(ActiveTarget::Remote(host_id));
+    }
+
+    pub fn disconnect_remote(&self) {
+        let current = self.target.borrow().clone();
+        if let ActiveTarget::Remote(id) = current {
+            self.switch_target(ActiveTarget::Disconnected(id));
+        }
+    }
+
+    pub fn reconnect_remote(&self, host_id: String) {
+        let current = self.target.borrow().clone();
+        if current == ActiveTarget::Remote(host_id.clone()) {
+            // Force a fresh dial even if already targeting this host.
+            self.bump_epoch();
+            if let Some(old_rpc) = self.rpc.borrow_mut().take() {
+                old_rpc.close();
+            }
+            let mut st = self.host_state(&host_id);
+            st.status = "connecting".into();
+            st.error = None;
+            self.host_states.borrow_mut().insert(host_id, st);
+            self.notify_hosts();
+        } else {
+            self.switch_target(ActiveTarget::Remote(host_id));
         }
     }
 
@@ -143,6 +298,10 @@ impl Engine {
     }
 
     pub async fn stop(&self) -> Result<(), String> {
+        if self.is_remote() {
+            self.disconnect_remote();
+            return Ok(());
+        }
         let Some(rpc) = self.rpc.borrow().clone() else {
             return Err("offline".into());
         };
@@ -185,7 +344,7 @@ impl Engine {
     }
 
     pub fn can_start(&self) -> bool {
-        self.config.as_ref().is_ok_and(|config| config.startable().is_some())
+        !self.is_remote() && self.config.as_ref().is_ok_and(|config| config.startable().is_some())
     }
 
     pub async fn connection(&self, wait: Duration) -> Option<Rpc> {
@@ -229,44 +388,25 @@ impl Engine {
         rpc.call(method, params).await
     }
 
-    pub fn session(&self, signed_in: bool) {
-        self.signed_in.set(signed_in);
-        self.follow_session();
-    }
-
-    pub fn keeps_chats_local(&self) -> bool {
-        self.data_dir().is_some_and(|dir| zeron_proto::keeps_chats_local(&dir))
-    }
-
-    pub fn keep_chats_local(&self, on: bool) -> Result<(), String> {
-        let dir = self.data_dir().ok_or("offline")?;
-        zeron_proto::set_keep_chats_local(&dir, on).map_err(|error| error.to_string())?;
-        self.follow_session();
-        Ok(())
-    }
-
-    fn follow_session(&self) {
-        let scope = self.scope.borrow().clone();
-        let keep_local = self.keeps_chats_local();
-        if self.restarting.get() || !manager::needs_restart(scope.as_deref(), self.signed_in.get(), keep_local) {
-            return;
-        }
-        let Some(rpc) = self.rpc.borrow().clone() else {
-            return;
-        };
-        self.restarting.set(true);
-        if keep_local {
-            eprintln!("zeron-zgx: engine: chats kept on this device; starting it again on the local workspace");
-        } else {
-            eprintln!("zeron-zgx: engine: signed in on a local workspace; starting it again to sync");
-        }
-        self.spawn(async move {
-            if let Err(error) = rpc.call("StopEngine", json!({})).await
-                && error != "closed"
-            {
-                eprintln!("zeron-zgx: engine: didn't stop: {error}");
+    async fn sleep_unless_switched(&self, delay: Duration, epoch: u64, poll_token: Option<(&std::path::Path, &Option<Option<String>>)>) {
+        let waited = Instant::now();
+        loop {
+            if self.target_epoch.get() != epoch {
+                break;
             }
-        });
+            let left = delay.saturating_sub(waited.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            if self.race_switch(epoch, zgx::timer::sleep(left.min(SWITCH_POLL))).await.is_none() {
+                break;
+            }
+            if let Some((data_dir, refused)) = poll_token
+                && refused.as_ref().is_some_and(|was| *was != rpc::read_token(data_dir))
+            {
+                break;
+            }
+        }
     }
 
     async fn supervise(self: Rc<Self>) {
@@ -278,82 +418,218 @@ impl Engine {
         let mut said = None::<String>;
         let mut said_unreachable = false;
         let mut refused = None::<Option<String>>;
+        let mut last_epoch = self.target_epoch.get();
         loop {
-            let token = rpc::read_token(&config.data_dir);
-            let stale = refused.as_ref() == Some(&token);
-            let mut refused_now = false;
-            if !zeron_launch::data_dir_held(&config.data_dir) {
-                self.spawner.borrow_mut().start_if_due(config);
+            let epoch = self.target_epoch.get();
+            if epoch != last_epoch {
+                last_epoch = epoch;
+                delay = Duration::from_millis(250);
+                said = None;
+                said_unreachable = false;
+                refused = None;
             }
-            match rpc::connect(config.port, token.clone()).await {
-                Ok(rpc) => {
-                    delay = Duration::from_millis(250);
-                    said = None;
-                    said_unreachable = false;
-                    refused = None;
-                    self.answered.set(true);
-                    eprintln!("zeron-zgx: engine: connected");
-                    *self.rpc.borrow_mut() = Some(rpc.clone());
-                    self.scope.borrow_mut().take();
-                    self.restarting.set(false);
-                    let (me, info) = (self.clone(), rpc.clone());
-                    self.spawn(async move {
-                        if let Ok(answer) = info.call("EngineInfo", json!({})).await {
-                            *me.scope.borrow_mut() = answer["workspaceScope"].as_str().map(Into::into);
-                            me.follow_session();
+            match self.active_target() {
+                ActiveTarget::Local => {
+                    let token = rpc::read_token(&config.data_dir);
+                    let stale = refused.as_ref() == Some(&token);
+                    let mut refused_now = false;
+                    if !zeron_launch::data_dir_held(&config.data_dir) {
+                        self.spawner.borrow_mut().start_if_due(config);
+                    }
+                    match rpc::connect(config.port, token.clone()).await {
+                        Ok(rpc) => {
+                            if self.target_epoch.get() != epoch {
+                                rpc.close();
+                                continue;
+                            }
+                            delay = Duration::from_millis(250);
+                            said = None;
+                            said_unreachable = false;
+                            refused = None;
+                            self.answered.set(true);
+                            eprintln!("zeron-zgx: engine: connected (local)");
+                            *self.rpc.borrow_mut() = Some(rpc.clone());
+                            self.notify_hosts();
+                            let listeners = self.listeners.borrow().clone();
+                            for listener in listeners {
+                                listener(&rpc);
+                            }
+                            let reason = rpc.pump().await;
+                            if self.rpc.borrow().as_ref().is_some_and(|cur| cur.same(&rpc)) {
+                                self.rpc.borrow_mut().take();
+                            }
+                            self.down_since.set(Instant::now());
+                            self.notify_hosts();
+                            eprintln!("zeron-zgx: engine: connection ended ({reason})");
                         }
-                    });
-                    let listeners = self.listeners.borrow().clone();
-                    for listener in listeners {
-                        listener(&rpc);
+                        Err(DialError::Refused) => {
+                            refused = None;
+                            let mut spawner = self.spawner.borrow_mut();
+                            if spawner.start_if_due(config) || spawner.held() || spawner.starting() {
+                                delay = Duration::from_millis(100);
+                            }
+                        }
+                        Err(DialError::Unauthorized) => {
+                            if stale && said.as_deref() != Some(STALE_TOKEN) {
+                                eprintln!(
+                                    "zeron-zgx: engine: {STALE_TOKEN} ({}): trying it again less often",
+                                    config.data_dir.join("ipc-token").display()
+                                );
+                                said = Some(STALE_TOKEN.to_string());
+                            }
+                            refused = Some(token);
+                            refused_now = true;
+                        }
+                        Err(DialError::Tls(error) | DialError::Incompatible(error) | DialError::Other(error)) => {
+                            refused = None;
+                            if said.as_deref() != Some(&error) {
+                                eprintln!("zeron-zgx: engine: can't connect: {error}");
+                                said = Some(error);
+                            }
+                        }
                     }
-                    let reason = rpc.pump().await;
-                    self.rpc.borrow_mut().take();
-                    self.down_since.set(Instant::now());
-                    eprintln!("zeron-zgx: engine: connection ended ({reason})");
+                    if self.target_epoch.get() != epoch {
+                        continue;
+                    }
+                    if !said_unreachable && self.rpc.borrow().is_none() && self.unreachable() {
+                        said_unreachable = true;
+                        let listeners = self.unreachable_listeners.borrow().clone();
+                        for listener in listeners {
+                            listener();
+                        }
+                    }
+                    self.sleep_unless_switched(delay, epoch, Some((&config.data_dir, &refused))).await;
+                    delay = next_delay(delay, stale && refused_now);
                 }
-                Err(DialError::Refused) => {
-                    refused = None;
-                    let mut spawner = self.spawner.borrow_mut();
-                    if spawner.start_if_due(config) || spawner.held() || spawner.starting() {
-                        delay = Duration::from_millis(100);
+                ActiveTarget::Remote(host_id) => {
+                    let mut connecting = self.host_state(&host_id);
+                    connecting.status = "connecting".into();
+                    self.set_host_state(&host_id, connecting);
+
+                    let data_dir = config.data_dir.clone();
+                    let load_id = host_id.clone();
+                    let Some(loaded) = self
+                        .race_switch(
+                            epoch,
+                            run_blocking_result(move || direct::load_host_credentials(&data_dir, &load_id)),
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    let (host, token, trust) = match loaded {
+                        Ok(tuple) => tuple,
+                        Err(err) => {
+                            if self.target_epoch.get() != epoch {
+                                continue;
+                            }
+                            self.set_host_state(
+                                &host_id,
+                                HostRuntimeState {
+                                    status: "error".into(),
+                                    error: Some(err),
+                                    ..self.host_state(&host_id)
+                                },
+                            );
+                            self.sleep_unless_switched(Duration::from_secs(5), epoch, None).await;
+                            continue;
+                        }
+                    };
+                    let expected_device = host.last_device_id.clone();
+                    let Some(dialed) = self
+                        .race_switch(
+                            epoch,
+                            rpc::connect_direct(host.address.clone(), token, trust, expected_device),
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    match dialed {
+                        Ok((rpc, info)) => {
+                            if self.target_epoch.get() != epoch {
+                                rpc.close();
+                                continue;
+                            }
+                            delay = Duration::from_secs(1);
+                            said = None;
+                            said_unreachable = false;
+                            self.answered.set(true);
+                            let _ = direct::HostStore::in_data_dir(&config.data_dir)
+                                .update_device_id(&host_id, &info.device_id);
+                            self.set_host_state(
+                                &host_id,
+                                HostRuntimeState {
+                                    status: "connected".into(),
+                                    error: None,
+                                    version: Some(info.version.clone()),
+                                    compatible: Some(true),
+                                    device_id: Some(info.device_id.clone()),
+                                },
+                            );
+                            eprintln!("zeron-zgx: engine: connected to remote host `{}` (v{})", host.name, info.version);
+                            *self.rpc.borrow_mut() = Some(rpc.clone());
+                            let listeners = self.listeners.borrow().clone();
+                            for listener in listeners {
+                                listener(&rpc);
+                            }
+                            let reason = rpc.pump().await;
+                            if self.rpc.borrow().as_ref().is_some_and(|cur| cur.same(&rpc)) {
+                                self.rpc.borrow_mut().take();
+                            }
+                            self.down_since.set(Instant::now());
+                            if self.target_epoch.get() == epoch {
+                                let mut st = self.host_state(&host_id);
+                                st.status = "reconnecting".into();
+                                st.error = Some(format!("Connection lost ({reason}); reconnecting…"));
+                                self.set_host_state(&host_id, st);
+                            }
+                            eprintln!("zeron-zgx: engine: remote connection ended ({reason})");
+                        }
+                        Err(err) => {
+                            if self.target_epoch.get() != epoch {
+                                continue;
+                            }
+                            let (status, compatible, slow) = match &err {
+                                DialError::Unauthorized => ("auth_error", None, true),
+                                DialError::Tls(_) => ("tls_error", None, true),
+                                DialError::Incompatible(_) => ("incompatible", Some(false), true),
+                                DialError::Refused | DialError::Other(_) => ("reconnecting", None, false),
+                            };
+                            let msg = err.describe();
+                            if said.as_deref() != Some(&msg) {
+                                eprintln!("zeron-zgx: engine: remote host `{}` failed: {msg}", host.name);
+                                said = Some(msg.clone());
+                            }
+                            let mut st = self.host_state(&host_id);
+                            st.status = status.into();
+                            st.error = Some(msg);
+                            if compatible.is_some() {
+                                st.compatible = compatible;
+                            }
+                            self.set_host_state(&host_id, st);
+                            if slow {
+                                delay = delay.max(Duration::from_secs(15));
+                            }
+                        }
                     }
+                    if self.target_epoch.get() != epoch {
+                        continue;
+                    }
+                    if !said_unreachable && self.rpc.borrow().is_none() && self.unreachable() {
+                        said_unreachable = true;
+                        let listeners = self.unreachable_listeners.borrow().clone();
+                        for listener in listeners {
+                            listener();
+                        }
+                    }
+                    self.sleep_unless_switched(delay, epoch, None).await;
+                    delay = (delay * 2).min(Duration::from_secs(30));
                 }
-                Err(DialError::Unauthorized) => {
-                    if stale && said.as_deref() != Some(STALE_TOKEN) {
-                        eprintln!(
-                            "zeron-zgx: engine: {STALE_TOKEN} ({}): trying it again less often",
-                            config.data_dir.join("ipc-token").display()
-                        );
-                        said = Some(STALE_TOKEN.to_string());
-                    }
-                    refused = Some(token);
-                    refused_now = true;
-                }
-                Err(DialError::Other(error)) => {
-                    refused = None;
-                    if said.as_deref() != Some(&error) {
-                        eprintln!("zeron-zgx: engine: can't connect: {error}");
-                        said = Some(error);
-                    }
+                ActiveTarget::Disconnected(_) => {
+                    self.sleep_unless_switched(Duration::from_secs(60), epoch, None).await;
                 }
             }
-            if !said_unreachable && self.rpc.borrow().is_none() && self.unreachable() {
-                said_unreachable = true;
-                let listeners = self.unreachable_listeners.borrow().clone();
-                for listener in listeners {
-                    listener();
-                }
-            }
-            let waited = Instant::now();
-            loop {
-                zgx::timer::sleep(delay.min(TOKEN_LOOK)).await;
-                let changed = refused.as_ref().is_some_and(|was| *was != rpc::read_token(&config.data_dir));
-                if changed || waited.elapsed() >= delay {
-                    break;
-                }
-            }
-            delay = next_delay(delay, stale && refused_now);
         }
     }
 }
@@ -361,6 +637,19 @@ impl Engine {
 const STALE_TOKEN: &str = "the engine refuses this window's token";
 const TOKEN_LOOK: Duration = Duration::from_secs(3);
 const STALE_TOKEN_WAIT: Duration = Duration::from_secs(60);
+
+async fn run_blocking_result<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, mut rx) = zgx::task::latest::<Result<T, String>>();
+    std::thread::Builder::new()
+        .name("zeron-direct-load".into())
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .map_err(|e| e.to_string())?;
+    rx.recv().await.ok_or_else(|| "Operation cancelled.".to_owned())?
+}
 
 fn next_delay(delay: Duration, stale_token: bool) -> Duration {
     (delay * 2).min(if stale_token { STALE_TOKEN_WAIT } else { Duration::from_secs(3) })

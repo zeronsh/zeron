@@ -111,10 +111,13 @@ async fn start(arg: Value) -> Result<Value, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let claim = dir.join(format!("{}-{}", std::process::id(), operation_nonce()));
     let open = base64::engine::general_purpose::STANDARD.encode(Json::Object(params).to_string());
+    let endpoint_flags = match engine::get().active_remote_host() {
+        Some(host_id) => format!("--host {} --data {}", quote(&host_id), quote(&data.to_string_lossy())),
+        None => format!("--port {port} --data {}", quote(&data.to_string_lossy())),
+    };
     let line = runnable(format!(
-        "{} terminal-bridge --port {port} --data {} --open {} --claim {}",
+        "{} terminal-bridge {endpoint_flags} --open {} --claim {}",
         quote(&exe.to_string_lossy()),
-        quote(&data.to_string_lossy()),
         quote(&open),
         quote(&claim.to_string_lossy()),
     ));
@@ -208,10 +211,13 @@ fn command(arg: Value, device: Option<String>) -> Result<Value, String> {
     if id.is_empty() {
         return Err("no terminal".into());
     }
+    let endpoint_flags = match engine::get().active_remote_host() {
+        Some(host_id) => format!("--host {} --data {}", quote(&host_id), quote(&data.to_string_lossy())),
+        None => format!("--port {port} --data {}", quote(&data.to_string_lossy())),
+    };
     let mut line = format!(
-        "{} terminal-bridge --port {port} --data {} --terminal {}",
+        "{} terminal-bridge {endpoint_flags} --terminal {}",
         quote(&exe.to_string_lossy()),
-        quote(&data.to_string_lossy()),
         quote(&id),
     );
     if let Some(device) = device {
@@ -244,7 +250,8 @@ fn attach_console() {
 }
 
 struct Args {
-    port: u16,
+    port: Option<u16>,
+    host: Option<String>,
     data: PathBuf,
     terminal: Option<String>,
     open: Option<Map<String, Json>>,
@@ -254,6 +261,7 @@ struct Args {
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let mut port = None;
+    let mut host = None;
     let mut data = None;
     let mut terminal = None;
     let mut open = None;
@@ -264,6 +272,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
             "--port" => port = value.parse().ok(),
+            "--host" => host = Some(value.clone()),
             "--data" => data = Some(PathBuf::from(value)),
             "--terminal" => terminal = Some(value.clone()),
             "--open" => {
@@ -281,8 +290,12 @@ fn parse(args: &[String]) -> Result<Args, String> {
     if terminal.is_none() && (open.is_none() || claim.is_none()) {
         return Err("--terminal, or --open with --claim, is needed".into());
     }
+    if port.is_none() && host.is_none() {
+        return Err("--port or --host is needed".into());
+    }
     Ok(Args {
-        port: port.ok_or("--port is needed")?,
+        port,
+        host,
         data: data.ok_or("--data is needed")?,
         terminal,
         open,
@@ -291,7 +304,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     })
 }
 
-type Socket = tungstenite::WebSocket<TcpStream>;
+type Socket = tungstenite::WebSocket<rpc::Stream>;
 
 fn dial(port: u16, token: Option<&str>) -> Result<Socket, String> {
     use tungstenite::client::IntoClientRequest;
@@ -303,7 +316,20 @@ fn dial(port: u16, token: Option<&str>) -> Result<Socket, String> {
         let value = tungstenite::http::HeaderValue::from_str(&format!("Bearer {token}")).map_err(|e| e.to_string())?;
         request.headers_mut().insert(tungstenite::http::header::AUTHORIZATION, value);
     }
-    let (socket, _) = tungstenite::client::client(request, stream).map_err(|e| e.to_string())?;
+    let (socket, _) = tungstenite::client::client(request, rpc::Stream::Plain(stream)).map_err(|e| e.to_string())?;
+    let _ = socket.get_ref().set_read_timeout(Some(Duration::from_millis(15)));
+    Ok(socket)
+}
+
+fn dial_remote(data: &std::path::Path, host_id: &str) -> Result<Socket, String> {
+    let (host, token, trust) = engine::direct::load_host_credentials(data, host_id)?;
+    let (socket, _) = engine::direct::dial_wss(
+        &host.address,
+        &token,
+        &trust,
+        host.last_device_id.as_deref(),
+    )
+    .map_err(|e| e.describe())?;
     let _ = socket.get_ref().set_read_timeout(Some(Duration::from_millis(15)));
     Ok(socket)
 }
@@ -526,14 +552,27 @@ pub fn bridge(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let token = rpc::read_token(&args.data);
-    let mut socket = match dial(args.port, token.as_deref()) {
-        Ok(socket) => socket,
-        Err(why) => {
-            print!("\r\nZeron can't be reached right now ({why}).\r\n");
-            let _ = std::io::stdout().flush();
-            return 1;
+    let mut socket = match (&args.host, args.port) {
+        (Some(host_id), _) => match dial_remote(&args.data, host_id) {
+            Ok(socket) => socket,
+            Err(why) => {
+                print!("\r\nRemote Engine can't be reached right now ({why}).\r\n");
+                let _ = std::io::stdout().flush();
+                return 1;
+            }
+        },
+        (None, Some(port)) => {
+            let token = rpc::read_token(&args.data);
+            match dial(port, token.as_deref()) {
+                Ok(socket) => socket,
+                Err(why) => {
+                    print!("\r\nZeron can't be reached right now ({why}).\r\n");
+                    let _ = std::io::stdout().flush();
+                    return 1;
+                }
+            }
         }
+        (None, None) => return 2,
     };
     let mut device = args.device.clone();
     #[cfg(any(unix, windows))]
@@ -685,10 +724,10 @@ pub fn bridge(args: &[String]) -> i32 {
         }
         #[cfg(unix)]
         {
-            let out = if unsent { libc::POLLOUT } else { 0 };
+            let out = if unsent || socket.get_ref().tls_wants_write() { libc::POLLOUT } else { 0 };
             let stdin = std::io::stdin();
             let mut fds = [
-                rpc::poll_fd(socket.get_ref(), libc::POLLIN | out),
+                rpc::poll_fd(socket.get_ref().as_tcp(), libc::POLLIN | out),
                 rpc::poll_fd(&stdin, libc::POLLIN),
                 rpc::poll_fd(&resized, libc::POLLIN),
             ];
@@ -714,7 +753,9 @@ pub fn bridge(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, quote, quote_posix, quote_windows, said};
+    #[cfg(windows)]
+    use super::quote;
+    use super::{parse, quote_posix, quote_windows, said};
     #[cfg(windows)]
     use std::path::PathBuf;
 
@@ -773,10 +814,19 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         let parsed = parse(&args).unwrap();
-        assert_eq!(parsed.port, 27897);
+        assert_eq!(parsed.port, Some(27897));
+        assert_eq!(parsed.host, None);
         assert_eq!(parsed.terminal.as_deref(), Some("t1"));
         assert_eq!(parsed.device.as_deref(), Some("dev"));
         assert!(parse(&["--port".to_string()]).is_err());
+        let host_args: Vec<String> = ["--host", "nas-1", "--data", "/tmp/d", "--terminal", "t2"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let parsed_host = parse(&host_args).unwrap();
+        assert_eq!(parsed_host.port, None);
+        assert_eq!(parsed_host.host.as_deref(), Some("nas-1"));
+        assert_eq!(parsed_host.terminal.as_deref(), Some("t2"));
         let args: Vec<String> = ["--port", "1", "--data", "/d", "--open", r#"{"chatId":"c1"}"#, "--claim", "/tmp/x"]
             .iter()
             .map(|s| s.to_string())

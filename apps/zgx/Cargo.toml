@@ -38,6 +38,11 @@ sha2 = "0.10"
 miniz_oxide = "0.8"
 open = "5"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+webpki-roots = "1"
+url = "2"
+hex = "0.4"
 libc = "0.2"
 base64 = "0.22"
 zatex = { path = "../../crates/zatex", features = ["bundled"] }

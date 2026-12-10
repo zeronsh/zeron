@@ -2,13 +2,12 @@
 
 local ds = require("@ds")
 local sessions = require("@account/sessions")
+local hosts = require("@account/hosts")
 local project_calls = require("@account/projects")
 local project_editor_used = ui.state("shell_project_editor_used", false)
 local function project_editor(): any
 	return require("@app/screens/shell/project_editor")
 end
-local auth = require("@account/auth")
-local PrivateText = require("@ds/private_text")
 local status = require("@ds/status")
 local route = require("@app/screens/shell/route")
 local view = require("@app/screens/shell/view")
@@ -578,17 +577,6 @@ end
 
 type User = { id: string?, name: string }
 local function user(): User
-	local u = auth.user:get()
-	if u then
-		local name = if u.first_name then (u.first_name :: string):match("^%s*(.-)%s*$") else nil
-		local fallback = if PrivateText.hidden:get() then locale.s("shell.sidebar.you") else u.email
-		local settings_store: any = boundary.load("@app/screens/settings/store")
-		local avatar = if settings_store then settings_store.photo_file(settings_store.photo()) else ""
-		return { id = u.id, name = if name and name ~= "" then name else fallback, avatar = if avatar ~= "" then avatar else nil }
-	end
-	if auth.state:get() == "restoring" then
-		return { name = "" }
-	end
 	return { name = locale.s("shell.sidebar.local") }
 end
 
@@ -788,13 +776,6 @@ local M = {}
 
 M.user = user
 M.account = {
-	on_user = function()
-		route.settings("profile")
-	end,
-	user_open = function(): boolean
-		local c = route.current:get()
-		return c.name == "settings" and c.page == "profile"
-	end,
 	on_settings = function()
 		local c = route.current:peek()
 		if c.name == "settings" and c.page ~= "profile" then
@@ -1463,6 +1444,55 @@ local function rename_dialog(): Node
 	}
 end
 
+local function host_switcher(): Node
+	return ui.show(function(): boolean
+		return #hosts.list:get() > 0 or hosts.active:get() ~= "local"
+	end, ui.component(function(): Node
+		local chosen = ui.use_state(hosts.active:peek())
+		ui.effect(function()
+			local current = hosts.active:get()
+			if current ~= chosen:peek() then
+				chosen:set(current)
+			end
+		end)
+		return ui.row {
+			w_full = true,
+			px = "$space.2",
+			ds.Select {
+				value = chosen,
+				name = ui.t("settings.devices.hosts.switcher_label"),
+				size = "sm",
+				w_full = true,
+				options = function(): { any }
+					local opts: { any } = {
+						{
+							value = "local",
+							label = ui.t("settings.devices.hosts.local_name"):get(),
+							icon = "laptop",
+						},
+					}
+					for _, h in hosts.list:get() do
+						table.insert(opts, {
+							value = h.id,
+							label = h.name,
+							icon = "remote-server",
+							description = h.address,
+						})
+					end
+					return opts
+				end,
+				on_change = function(next_id: string)
+					if next_id == "local" then
+						hosts.switch_local()
+					else
+						hosts.connect(next_id)
+					end
+				end,
+			},
+		}
+	end)({}))
+end
+
 M.Sidebar = ui.component(function(props: Props): Node
 	if not props.island then
 		M.card:set(nil)
@@ -1520,8 +1550,6 @@ M.Sidebar = ui.component(function(props: Props): Node
 		on_search = function()
 			view.palette:set(true)
 		end,
-		on_user = M.account.on_user,
-		user_open = M.account.user_open,
 		on_settings = M.account.on_settings,
 		settings_open = M.account.settings_open,
 		menu = menu,
@@ -1533,7 +1561,7 @@ M.Sidebar = ui.component(function(props: Props): Node
 		end,
 		notice = if props.island
 			then nil
-			else ui.column { w_full = true, gap = "$zeron.list.gap", project_filter(), filter_notice() },
+			else ui.column { w_full = true, gap = "$zeron.list.gap", host_switcher(), project_filter(), filter_notice() },
 		tip = if props.island then nil else foot_notes(),
 		offset = if props.island then nil else shared.offset,
 		folded = if props.island then nil else shared.folded,

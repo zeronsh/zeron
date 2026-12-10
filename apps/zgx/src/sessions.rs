@@ -606,6 +606,11 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         }
     });
     if !s.watching.replace(true) {
+        let weak_reset = Rc::downgrade(&s);
+        engine::get().on_reset(move || {
+            let Some(s) = weak_reset.upgrade() else { return };
+            s.reset_for_host_switch();
+        });
         let weak = Rc::downgrade(&s);
         engine::get().on_connect(move |rpc| {
             let Some(s) = weak.upgrade() else { return };
@@ -796,6 +801,35 @@ enum Slot {
 }
 
 impl Sessions {
+    fn reset_for_host_switch(&self) {
+        self.watches.borrow_mut().clear();
+        self.listening.borrow_mut().clear();
+        self.heard.set(false);
+        *self.here.borrow_mut() = None;
+        *self.chats.borrow_mut() = Json::Null;
+        *self.spaces.borrow_mut() = Json::Null;
+        *self.devices.borrow_mut() = Json::Null;
+        *self.live.borrow_mut() = Json::Null;
+        *self.connectivity.borrow_mut() = Json::Null;
+        *self.confirmed.borrow_mut() = Places::default();
+        self.places_ready.set(false);
+        *self.expected.borrow_mut() = Places::default();
+        self.queue.borrow_mut().clear();
+        *self.chats_at.borrow_mut() = lists::Index::default();
+        *self.live_at.borrow_mut() = lists::Index::default();
+        *self.devices_at.borrow_mut() = lists::Index::default();
+        *self.live_rows.borrow_mut() = LiveRows::default();
+        self.wakes.borrow_mut().clear();
+        *self.layout.borrow_mut() = None;
+        self.dirty_rows.borrow_mut().clear();
+        self.due.set(None);
+        self.rows.borrow_mut().clear();
+        self.shown_live.borrow_mut().clear();
+        self.shown_at.set(None);
+        *self.shown_devices.borrow_mut() = None;
+        self.publish();
+    }
+
     fn heard_list(&self, slot: Slot, frame: &lists::Frame) {
         let Some(touched) = frame.touched() else {
             return self.heard(slot, frame.list.clone());
@@ -1785,7 +1819,7 @@ fn workspace_locator(scope: &str, device: Option<&str>, signed_in: Option<(Strin
 pub(crate) async fn current_locator() -> Option<String> {
     let info = engine::get().call("EngineInfo", json!({})).await.ok()?;
     let scope = info["workspaceScope"].as_str().unwrap_or_default();
-    workspace_locator(scope, info["deviceId"].as_str(), crate::auth::signed_in())
+    workspace_locator(scope, info["deviceId"].as_str(), None)
 }
 
 use zeron_notify::links::conversation_link;

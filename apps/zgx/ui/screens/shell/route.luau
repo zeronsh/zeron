@@ -388,7 +388,7 @@ local settings_page = ui.persist("shell_settings_page", nil :: string?)
 ui.effect(function()
 	local r = here()
 	local page: string = r.params.page
-	if r.name ~= "settings" or page == "profile" then
+	if r.name ~= "settings" then
 		return
 	end
 	if settings_page:peek() ~= page then

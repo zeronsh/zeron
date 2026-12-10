@@ -348,13 +348,6 @@ ui.command {
 	end,
 }
 ui.command {
-	id = "cloud_stub.last_7_days",
-	title = "Usage over the last 7 days",
-	run = function()
-		require("@app/screens/settings/cloud").range:set("7d")
-	end,
-}
-ui.command {
 	id = "cloud_stub.no_github",
 	title = "GitHub isn't connected for Cloud",
 	run = function()

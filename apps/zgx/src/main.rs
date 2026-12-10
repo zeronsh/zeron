@@ -9,7 +9,6 @@ mod appshots;
 mod auth;
 mod carried_settings;
 mod chat;
-mod cloud;
 mod dev;
 mod dictation;
 mod completion;
@@ -21,9 +20,9 @@ mod errors;
 mod favicons;
 mod files;
 mod fonts;
-mod github;
 mod haptics;
 mod heap;
+mod hosts;
 mod images;
 mod intro_handoff;
 mod links;
@@ -224,7 +223,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         windows_install::show_missing_files(&message);
         return Err(message.into());
     }
-    errors::init();
     let mut screen = Screen::Intro;
     let mut asked_for_intro = false;
     let mut inspect = false;
@@ -250,6 +248,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    errors::init();
     inspect |= dev::inspect_asked();
     if inspect {
         if std::env::var_os("ZGX_LAYOUT_WARNINGS").is_none() {
@@ -257,13 +256,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if matches!(screen, Screen::Intro) && !asked_for_intro {
-        let session = auth::session_exists();
-        match opening(session, session && finished_setup_before(), welcomed(), onboarded()) {
-            Opening::Intro => {}
-            Opening::Welcome => WELCOME.store(true, std::sync::atomic::Ordering::Relaxed),
-            Opening::Setup => screen = Screen::Onboarding,
-            Opening::Main => screen = Screen::Main,
-        }
+        screen = Screen::Main;
     }
 
     compile_ahead(&screen);
@@ -619,16 +612,6 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         windows.open(main_window(), move |cx| open_main(cx, false));
         window.close();
     });
-    let (window, windows) = (cx.window.clone(), cx.windows.clone());
-    let left = std::cell::Cell::new(false);
-    host.action("app.onboard", move |_| {
-        if left.replace(true) {
-            return;
-        }
-        WELCOME.store(false, std::sync::atomic::Ordering::Relaxed);
-        windows.open(onboarding_window(), move |cx| open(cx, "app.luau", false));
-        window.close();
-    });
     host.action("open_url", |url| {
         if plugins::preview::current().is_some() {
             plugins::host_bar::links_need_keeping();
@@ -670,12 +653,11 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
     mermaid::install(&host);
     haptics::install(&host);
     if entry != "intro.luau" {
-        auth::install(cx, &host);
+        engine::install(cx);
+        hosts::install(cx, &host);
         agents::install(&host);
         mcp::install(&host);
         acp_registry::install(cx, &host);
-        github::install(cx, &host);
-        cloud::install(cx, &host);
         sessions::install(cx, &host);
         updates::install(&host);
         projects::install(&host);

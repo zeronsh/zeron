@@ -926,6 +926,12 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
     chats.views.borrow_mut().push(Rc::downgrade(&view));
     if chats.views.borrow().len() == 1 {
         let weak = Rc::downgrade(&chats);
+        engine::get().on_reset(move || {
+            if let Some(chats) = weak.upgrade() {
+                chats.reset_for_host_switch();
+            }
+        });
+        let weak = Rc::downgrade(&chats);
         engine::get().on_connect(move |rpc| {
             if let Some(chats) = weak.upgrade() {
                 chats.connected(rpc);
@@ -1203,6 +1209,43 @@ fn refs_value(found: &Json) -> Value {
 }
 
 impl Chats {
+    fn reset_for_host_switch(self: &Rc<Self>) {
+        self.listening.borrow_mut().clear();
+        *self.held_watch.borrow_mut() = None;
+        *self.rpc.borrow_mut() = None;
+        self.held.borrow_mut().clear();
+        self.chats.borrow_mut().clear();
+        self.chats_heard.set(false);
+        self.sessions.borrow_mut().clear();
+        *self.here.borrow_mut() = None;
+        self.harnesses.borrow_mut().clear();
+        self.models.borrow_mut().clear();
+        self.harness_revisions.borrow_mut().clear();
+        self.preserved_inconclusive.borrow_mut().clear();
+        self.catalog_state.set(CatalogState::Looking);
+        self.advance_catalog_turn();
+        self.advance_connect_turn();
+        self.made_here.borrow_mut().clear();
+        self.creating.borrow_mut().clear();
+        self.made_hosts.borrow_mut().clear();
+        self.starting.borrow_mut().clear();
+        self.after_create.borrow_mut().clear();
+        self.asks.borrow_mut().clear();
+        self.ask_parts.borrow_mut().clear();
+        self.ask_tries.borrow_mut().clear();
+        self.answered.borrow_mut().clear();
+        self.ask_looks.borrow_mut().clear();
+        *self.remote.borrow_mut() = None;
+        self.known_remotes.borrow_mut().clear();
+        self.pending_switches.borrow_mut().clear();
+        for view in self.views() {
+            *view.rpc.borrow_mut() = None;
+            view.pending.borrow_mut().clear();
+            view.open_chat(None);
+        }
+        self.publish_views();
+    }
+
     fn connected(self: &Rc<Self>, rpc: &Rpc) {
         let mut listening = Vec::new();
         let weak = Rc::downgrade(self);

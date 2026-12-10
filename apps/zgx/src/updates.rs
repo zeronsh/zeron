@@ -219,7 +219,7 @@ impl Updates {
                 },
             ));
         }
-        if self.here.borrow().as_deref() != Some(id) {
+        if !crate::engine::get().is_remote() && self.here.borrow().as_deref() != Some(id) {
             let (weak, device) = (Rc::downgrade(self), id.to_owned());
             let (ended, gone) = (weak.clone(), device.clone());
             watches.push(rpc.watch_ending(

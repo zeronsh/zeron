@@ -103,10 +103,6 @@ local TITLE_KEYS: { [string]: { string } } = {
 	mcp = { "MCP", "settings.mcp.title" },
 	devices = { "Devices", "settings.devices.title" },
 	projects = { "Projects", "settings.projects.title" },
-	members = { "Members", "settings.members.title" },
-	profile = { "Account", "settings.profile.title" },
-	cloud = { "Cloud", "settings.cloud.title" },
-	billing = { "Billing", "settings.billing.title" },
 	about = { "About & updates", "settings.about.title" },
 	archived = { "Archived", "settings.archived.title" },
 	plugins = { "Plugins", "plugins.page.title" },
@@ -301,8 +297,6 @@ function M.View(props: { inset: boolean?, collapsed: State<boolean>? }?): Node
 						avatar = function(): string?
 							return (sidebar.user() :: any).avatar
 						end,
-						on_user = sidebar.account.on_user,
-						user_open = sidebar.account.user_open,
 						on_settings = sidebar.account.on_settings,
 						settings_open = sidebar.account.settings_open,
 					}

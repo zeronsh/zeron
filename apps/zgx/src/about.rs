@@ -74,6 +74,14 @@ struct Desktop {
 
 impl Desktop {
     fn start() -> Option<Rc<Self>> {
+        match zeron_update::configured_release_feed() {
+            Ok(Some(_)) => {}
+            Ok(None) => return None,
+            Err(error) => {
+                eprintln!("zeron-zgx: updates: {error}");
+                return None;
+            }
+        }
         let install = zeron_update::detect_install();
         if !install.supports_desktop_update() {
             return None;
@@ -94,7 +102,7 @@ impl Desktop {
                 Err(error) => eprintln!("zeron-zgx: updates: couldn't leave the beta channel: {error}"),
             }
         }
-        let edge = crate::auth::endpoint().edge;
+        let edge = String::new();
         let checker = {
             let _runtime = tokio().enter();
             Updater::spawn_desktop(edge.clone())
@@ -285,7 +293,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                 desktop.status_heard(status);
                 return Ok(Value::record([("latest", Value::from(latest.as_str())), ("available", Value::Bool(available))]));
             }
-            let manifest = on_tokio(async { zeron_update::fetch_latest_on(zeron_cli::DEFAULT_EDGE_URL, Channel::Stable).await })
+            let manifest = on_tokio(async { zeron_update::fetch_latest_on("", Channel::Stable).await })
                 .await
                 .ok_or("failed")?
                 .map_err(|err| feed_outcome(&format!("{err:#}")))?;
@@ -347,6 +355,9 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                 let version = desktop.available().unwrap_or_default();
                 return Ok(Value::record([("version", Value::from(version.as_str()))]));
             }
+            if engine::get().is_remote() {
+                return Err("Remote Engine updates are managed directly on the remote host.".to_string());
+            }
             match engine::get().call("ApplyUpdate", json!({})).await {
                 Ok(answer) => Ok(Value::record([("version", Value::from(answer["version"].as_str().unwrap_or("")))])),
                 Err(error) => Err(apply_outcome(&error).to_string()),
@@ -394,17 +405,21 @@ fn start(about: &Rc<About>) {
     let weak = Rc::downgrade(about);
     engine::get().on_connect(move |rpc| {
         let Some(about) = weak.upgrade() else { return };
-        let heard = Rc::downgrade(&about);
-        let watch = rpc.watch("UpdateStatus", json!({}), move |item| {
-            if let Some(about) = heard.upgrade() {
-                if let Some(version) = item["currentVersion"].as_str() {
-                    crate::errors::set_engine_version(Some(version.to_owned()));
+        if !engine::get().is_remote() {
+            let heard = Rc::downgrade(&about);
+            let watch = rpc.watch("UpdateStatus", json!({}), move |item| {
+                if let Some(about) = heard.upgrade() {
+                    if let Some(version) = item["currentVersion"].as_str() {
+                        crate::errors::set_engine_version(Some(version.to_owned()));
+                    }
+                    *about.status.borrow_mut() = item;
+                    about.publish();
                 }
-                *about.status.borrow_mut() = item;
-                about.publish();
-            }
-        });
-        *about.watch.borrow_mut() = Some(watch);
+            });
+            *about.watch.borrow_mut() = Some(watch);
+        } else {
+            *about.watch.borrow_mut() = None;
+        }
         let (me, rpc) = (about.clone(), rpc.clone());
         engine::get().spawn(async move {
             if let Ok(info) = rpc.call("EngineInfo", json!({})).await {

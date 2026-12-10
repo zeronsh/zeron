@@ -66,6 +66,22 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     host.function("files.frames", move |arg| f.frames_since(&arg));
     if !files.started.get() {
         files.started.set(true);
+        let f_reset = files.clone();
+        engine::get().on_reset(move || {
+            f_reset.device.borrow_mut().take();
+            f_reset.watches.borrow_mut().clear();
+            f_reset.statuses.borrow_mut().clear();
+            f_reset.frames.borrow_mut().clear();
+            f_reset.next.borrow_mut().clear();
+            let ev = f_reset.events_value();
+            for s in f_reset.events.borrow().iter() {
+                s.set(ev.clone());
+            }
+            let git = f_reset.git_value();
+            for s in f_reset.git.borrow().iter() {
+                s.set(git.clone());
+            }
+        });
         let f = files.clone();
         engine::get().on_connect(move |_| {
             f.device.borrow_mut().take();
