@@ -49,20 +49,17 @@ impl Level {
 }
 
 /// A connector's levels: for its read-only tools, for the rest, and per
-/// tool by name (which wins over both).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// tool by name, which only ever narrows its class's. A class left out is
+/// the default: reads Allowed, writes Asks you.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectorGrant {
-    #[serde(default = "allowed")]
-    pub reads: Level,
-    #[serde(default = "allowed")]
-    pub writes: Level,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<Level>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes: Option<Level>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, Level>,
-}
-
-fn allowed() -> Level {
-    Level::Allowed
 }
 
 /// Which bots a bot may send a message to.
@@ -127,21 +124,27 @@ impl Grants {
     }
 
     /// What a bot may use: the account's defaults (`account`) and its own
-    /// (`bot`) level by level, the stricter winning. A connector neither
-    /// names reads as the account's default: reads Allowed, writes Asks you.
-    /// The one function behind what a bot is offered, what is held for the
-    /// person, and what is refused.
+    /// (`bot`) level by level, the stricter winning at every level. A
+    /// connector the account doesn't name has the default (reads Allowed,
+    /// writes Asks you); one the bot doesn't name is left as the account
+    /// has it. The one function behind what a bot is offered, what is held
+    /// for the person, and what is refused.
     pub fn effective(account: &Grants, bot: &Grants) -> Grants {
         let mut connectors = BTreeMap::new();
         for server in account.connectors.keys().chain(bot.connectors.keys()) {
-            let a = account.connectors.get(server).cloned().unwrap_or_else(ConnectorGrant::account_default);
-            let b = bot.connectors.get(server).cloned().unwrap_or_else(ConnectorGrant::open);
+            let a = account.connectors.get(server).map_or_else(ConnectorGrant::default_classes, ConnectorGrant::classes);
+            let b = bot.connectors.get(server).map_or((Level::Allowed, Level::Allowed), ConnectorGrant::classes);
             let mut tools = BTreeMap::new();
-            for tool in a.tools.keys().chain(b.tools.keys()) {
-                let level = a.tools.get(tool).copied().unwrap_or(Level::Allowed).min(b.tools.get(tool).copied().unwrap_or(Level::Allowed));
-                tools.insert(tool.clone(), level);
+            for grant in [account.connectors.get(server), bot.connectors.get(server)].into_iter().flatten() {
+                for (tool, level) in &grant.tools {
+                    let was = tools.get(tool).copied().unwrap_or(Level::Allowed);
+                    tools.insert(tool.clone(), was.min(level.known()));
+                }
             }
-            connectors.insert(server.clone(), ConnectorGrant { reads: a.reads.min(b.reads), writes: a.writes.min(b.writes), tools });
+            connectors.insert(
+                server.clone(),
+                ConnectorGrant { reads: Some(a.0.min(b.0)), writes: Some(a.1.min(b.1)), tools },
+            );
         }
         let skills = match (&account.skills, &bot.skills) {
             (Some(a), Some(b)) => Some(a.iter().filter(|s| b.contains(s)).cloned().collect()),
@@ -156,27 +159,37 @@ impl Grants {
     }
 
     /// The level of `tool` on connector `server` under these (effective)
-    /// grants: its own, else its connector's for reads (`read_only`, from
-    /// the tool's read-only hint; unknown counts as a write) or writes. In a
+    /// grants: its connector's for reads (`read_only`, the tool's own hint;
+    /// unknown counts as a write) or writes, narrowed by its own. In a
     /// tainted turn (one that carries an outside event) an Allowed write
     /// asks you.
     pub fn level(&self, server: &str, tool: &str, read_only: Option<bool>, tainted: bool) -> Level {
-        let grant = self.connectors.get(server).cloned().unwrap_or_else(ConnectorGrant::account_default);
         let read = read_only == Some(true);
-        let level = grant.tools.get(tool).copied().unwrap_or(if read { grant.reads } else { grant.writes }).known();
+        let (reads, writes) = self.connectors.get(server).map_or_else(ConnectorGrant::default_classes, ConnectorGrant::classes);
+        let own = self.connectors.get(server).and_then(|g| g.tools.get(tool)).copied().unwrap_or(Level::Allowed);
+        let level = own.known().min(if read { reads } else { writes });
         if tainted && !read && level == Level::Allowed { Level::Ask } else { level }
+    }
+
+    /// Whether any level of connector `server` is Asks you or Off: the call
+    /// must be judged before it is made.
+    pub fn restricts(&self, server: &str) -> bool {
+        let (reads, writes) = self.connectors.get(server).map_or_else(ConnectorGrant::default_classes, ConnectorGrant::classes);
+        let tools = self.connectors.get(server).into_iter().flat_map(|g| g.tools.values().copied());
+        std::iter::once(reads).chain(std::iter::once(writes)).chain(tools).any(|l| l.known() != Level::Allowed)
     }
 }
 
 impl ConnectorGrant {
-    /// The account's default for a connector: reads Allowed, writes Asks you.
-    pub fn account_default() -> Self {
-        ConnectorGrant { reads: Level::Allowed, writes: Level::Ask, tools: BTreeMap::new() }
+    /// The default classes: reads Allowed, writes Asks you.
+    fn default_classes() -> (Level, Level) {
+        (Level::Allowed, Level::Ask)
     }
 
-    /// A bot's own when it says nothing: no narrower than the account's.
-    fn open() -> Self {
-        ConnectorGrant { reads: Level::Allowed, writes: Level::Allowed, tools: BTreeMap::new() }
+    /// Its reads' and writes' levels, the default for one left out.
+    fn classes(&self) -> (Level, Level) {
+        let (reads, writes) = Self::default_classes();
+        (self.reads.map_or(reads, Level::known), self.writes.map_or(writes, Level::known))
     }
 }
 
@@ -321,32 +334,49 @@ mod tests {
         assert_eq!(some.min(&MessageGrant::None), MessageGrant::None);
     }
 
+    fn grant(reads: Option<Level>, writes: Option<Level>, tools: &[(&str, Level)]) -> ConnectorGrant {
+        ConnectorGrant { reads, writes, tools: tools.iter().map(|(t, l)| ((*t).to_owned(), *l)).collect() }
+    }
+
+    fn with(server: &str, g: ConnectorGrant) -> Grants {
+        Grants { connectors: BTreeMap::from([(server.to_owned(), g)]), ..Default::default() }
+    }
+
     #[test]
-    fn effective_grants_take_the_stricter_and_default_writes_to_asking() {
+    fn effective_grants_take_the_stricter_at_every_level() {
         let none = Grants::default();
         let e = Grants::effective(&none, &none);
         assert_eq!(e.level("gmail", "search", Some(true), false), Level::Allowed);
         assert_eq!(e.level("gmail", "send", Some(false), false), Level::Ask);
         assert_eq!(e.level("gmail", "send", None, false), Level::Ask, "no hint: a write");
-        let mut account = Grants::default();
-        account.connectors.insert("gmail".into(), ConnectorGrant { reads: Level::Allowed, writes: Level::Allowed, tools: BTreeMap::new() });
-        let mut bot = Grants::default();
-        bot.connectors.insert(
-            "gmail".into(),
-            ConnectorGrant { reads: Level::Allowed, writes: Level::Ask, tools: BTreeMap::from([("delete".into(), Level::Off)]) },
-        );
-        let e = Grants::effective(&account, &bot);
-        assert_eq!(e.level("gmail", "send", Some(false), false), Level::Ask, "the bot's stricter");
-        assert_eq!(e.level("gmail", "delete", Some(false), false), Level::Off);
+        // A tool's own level never loosens its class, on either side.
+        let account_off = with("gmail", grant(None, Some(Level::Off), &[]));
+        let bot_allows_send = with("gmail", grant(None, None, &[("send", Level::Allowed)]));
+        assert_eq!(Grants::effective(&account_off, &bot_allows_send).level("gmail", "send", None, false), Level::Off);
+        let account_allows_send = with("gmail", grant(None, Some(Level::Allowed), &[("send", Level::Allowed)]));
+        let bot_off = with("gmail", grant(None, Some(Level::Off), &[]));
+        assert_eq!(Grants::effective(&account_allows_send, &bot_off).level("gmail", "send", None, false), Level::Off);
+        // A grant that leaves writes out has the default writes: Asks you.
+        for partial in [grant(None, None, &[("x", Level::Off)]), grant(Some(Level::Off), None, &[])] {
+            assert_eq!(Grants::effective(&with("gmail", partial), &none).level("gmail", "send", None, false), Level::Ask);
+        }
+        // Allowed only when said; the bot narrows, per tool too.
+        let account = with("gmail", grant(None, Some(Level::Allowed), &[]));
         assert_eq!(Grants::effective(&account, &none).level("gmail", "send", None, false), Level::Allowed);
+        let bot = with("gmail", grant(None, Some(Level::Allowed), &[("delete", Level::Off)]));
+        let e = Grants::effective(&account, &bot);
+        assert_eq!(e.level("gmail", "send", None, false), Level::Allowed);
+        assert_eq!(e.level("gmail", "delete", None, false), Level::Off);
+        assert!(e.restricts("gmail") && !Grants::effective(&account, &none).restricts("gmail"));
+        assert!(Grants::effective(&none, &none).restricts("other"), "writes ask by default");
         // A tainted turn asks before an Allowed write, never a read.
         assert_eq!(Grants::effective(&account, &none).level("gmail", "send", None, true), Level::Ask);
         assert_eq!(e.level("gmail", "search", Some(true), true), Level::Allowed);
-        // Skills: both lists; plugins and messages: the stricter.
-        account.skills = Some(vec!["a".into(), "b".into()]);
-        bot.skills = Some(vec!["b".into(), "c".into()]);
-        bot.message = MessageGrant::None;
-        let e = Grants::effective(&account, &bot);
+        // Skills: both lists; messages: the stricter.
+        let mut a = Grants { skills: Some(vec!["a".into(), "b".into()]), ..Default::default() };
+        let b = Grants { skills: Some(vec!["b".into(), "c".into()]), message: MessageGrant::None, ..Default::default() };
+        a.message = MessageGrant::All;
+        let e = Grants::effective(&a, &b);
         assert_eq!(e.skills, Some(vec!["b".to_owned()]));
         assert_eq!(e.message, MessageGrant::None);
         let d = digest("gmail", "send", &serde_json::json!({ "to": "a" }));
@@ -367,9 +397,9 @@ mod tests {
         assert_eq!(grants.connectors["gmail"].tools["send"], Level::Off);
         assert!(grants.message.allows("bot-2") && !grants.message.allows("bot-3"));
         assert_eq!(serde_json::to_value(&grants).unwrap(), json);
-        // A connector grant that names only writes leaves reads alone.
+        // A connector grant that names only writes leaves reads out.
         let one: ConnectorGrant = serde_json::from_str(r#"{"writes":"off"}"#).unwrap();
-        assert_eq!((one.reads, one.writes), (Level::Allowed, Level::Off));
+        assert_eq!((one.reads, one.writes), (None, Some(Level::Off)));
         // A newer peer's level reads, as Off.
         let newer: Level = serde_json::from_str(r#""always""#).unwrap();
         assert_eq!(newer.known(), Level::Off);

@@ -3318,7 +3318,7 @@ mod tests {
         row.crew = None;
         row.grants.connectors.insert(
             "gmail".into(),
-            ConnectorGrant { reads: Level::Allowed, writes: Level::Ask, tools: Default::default() },
+            ConnectorGrant { reads: Some(Level::Allowed), writes: Some(Level::Ask), tools: Default::default() },
         );
         row.limits.turns_per_day = Some(40);
         let json = serde_json::to_value(&row).unwrap();

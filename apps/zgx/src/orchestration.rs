@@ -72,7 +72,7 @@
 //!                            "fired" | "skipped", reason? }, fired_today, updated } },
 //!       flows = { { id, bot_id, workflow, enabled, archived, created, updated } },
 //!       flow_runs = { flow_run (as above) } (every live run, and each flow's latest ended),
-//!       defaults = { connectors = { [server id] = { reads, writes, tools = { [tool] = level } } },
+//!       defaults = { connectors = { [server id] = { reads?, writes?, tools = { [tool] = level } } },
 //!                    skills? = { name }, plugins = { [plugin id] = level },
 //!                    message = { kind = "all" | "bots" | "none", bots? = { bot id } } }
 //!                  (levels "off" | "ask" | "allowed"): the account's default grants }
@@ -1166,7 +1166,8 @@ fn trigger_state_value(t: &TriggerState) -> Value {
 fn grants_value(g: &Grants) -> Value {
     let connectors = g.connectors.iter().map(|(server, c)| {
         let tools = Value::record(c.tools.iter().map(|(tool, level)| (tool.as_str(), word(level))));
-        (server.as_str(), Value::record([("reads", word(&c.reads)), ("writes", word(&c.writes)), ("tools", tools)]))
+        // (A class left out is nil: the default, reads Allowed, writes Asks you.)
+        (server.as_str(), Value::record([("reads", opt(c.reads.as_ref(), word)), ("writes", opt(c.writes.as_ref(), word)), ("tools", tools)]))
     });
     let message = match &g.message {
         MessageGrant::Bots(ids) => Value::record([("kind", Value::from("bots")), ("bots", strings(ids))]),
