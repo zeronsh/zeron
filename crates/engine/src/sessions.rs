@@ -94,6 +94,11 @@ struct HarnessSessionRef {
     harness: Option<HarnessId>,
 }
 
+/// The sandbox and access `request`'s run has.
+fn live_access(request: &RunRequest) -> (zeron_proto::SandboxLevel, zeron_proto::AccessMode) {
+    (request.sandbox, request.effective_access())
+}
+
 #[derive(Clone)]
 struct RuntimeConfig {
     harness_id: HarnessId,
@@ -1221,9 +1226,18 @@ impl SessionsEngine {
             } else {
                 1
             };
-            if lock(&self.inner.runs)
+            let live = lock(&self.inner.runs)
                 .get(chat_id)
-                .is_some_and(|h| h.tier < wants)
+                .map(|h| (h.tier, live_access(&h.runtime_config.request)));
+            if live.is_some_and(|(tier, _)| tier < wants) {
+                return true;
+            }
+            // (Or one running with more than that bot has.)
+            if let Some((_, live)) = live
+                && self
+                    .inner
+                    .access_ceiling(chat_id, &stamp.bots)
+                    .is_some_and(|c| zeron_proto::cap_access(live, c).2)
             {
                 return true;
             }
@@ -1473,8 +1487,22 @@ impl SessionsEngine {
             tracing::info!(chat = %chat_id, "auto-resume skipped: the chat moved on");
             return Ok(Some(String::new()));
         }
-        if !idle {
+        // A turn a bot's message started (or joined) runs with no more than
+        // that bot has: the strictest of the chat's own and its bots'.
+        let ceiling = if idle {
+            None
+        } else {
             self.note_turn_message(chat_id, message_id.as_deref());
+            self.inner.access_ceiling(chat_id, &[])
+        };
+        if let Some(ceiling) = ceiling {
+            let (sandbox, access, capped) =
+                zeron_proto::cap_access((request.sandbox, request.effective_access()), ceiling);
+            if capped {
+                request.sandbox = sandbox;
+                request.access = access;
+                request.auto_approve = false;
+            }
         }
         let mut already_admitted = false;
         request.mcp = None;
@@ -1504,6 +1532,7 @@ impl SessionsEngine {
                 h.extra_mcp_key.clone(),
                 h.tools_mode,
                 h.tier,
+                live_access(&h.runtime_config.request),
             )
         });
         if let Some((
@@ -1526,6 +1555,7 @@ impl SessionsEngine {
             extra_mcp_key,
             tools_mode,
             tier,
+            live,
         )) = routed
         {
             if idle {
@@ -1548,6 +1578,7 @@ impl SessionsEngine {
                 || self.extra_mcp_changed(chat_id, harness_id, &request, &extra_mcp_key)
                 || self.tools_mode_changed(chat_id, harness_id, &request, tools_mode)
                 || self.inner.governance_tier(chat_id) > tier
+                || ceiling.is_some_and(|c| zeron_proto::cap_access(live, c).2)
             {
                 None
             } else {
@@ -2227,6 +2258,7 @@ impl SessionsEngine {
                     h.fork_history_sent.clone(),
                     h.retiring.clone(),
                     h.tier,
+                    live_access(&h.runtime_config.request),
                 )
             });
         let Some((
@@ -2239,6 +2271,7 @@ impl SessionsEngine {
             history_sent,
             retiring,
             tier,
+            live,
         )) = target
         else {
             return Ok(SteerOutcome::NotSteerable);
@@ -2246,7 +2279,12 @@ impl SessionsEngine {
         // A message a bot's grants judge more strictly than this run was
         // started for: a run of its own, set up for it.
         self.note_turn_message(chat_id, message_id.as_deref());
-        if self.inner.governance_tier(chat_id) > tier {
+        if self.inner.governance_tier(chat_id) > tier
+            || self
+                .inner
+                .access_ceiling(chat_id, &[])
+                .is_some_and(|c| zeron_proto::cap_access(live, c).2)
+        {
             return Ok(SteerOutcome::NotSteerable);
         }
         zeron_proto::invocation::validate_harness_invocations(prompt, harness_id)
@@ -3806,6 +3844,19 @@ impl Inner {
 
     pub(super) fn zeron_mcp_only(&self, harness_id: HarnessId) -> bool {
         self.registry.zeron_mcp_only(harness_id)
+    }
+
+    /// The most a run of `chat_id`'s turn may do, by the bots it answers to
+    /// (and `also`): see `ActionGate::ceiling`.
+    pub(super) fn access_ceiling(
+        &self,
+        chat_id: &str,
+        also: &[String],
+    ) -> Option<(zeron_proto::SandboxLevel, zeron_proto::AccessMode)> {
+        use zeron_mcp::ActionGate as _;
+        self.mcp_servers
+            .get()
+            .and_then(|servers| servers.ceiling(chat_id, also))
     }
 
     /// How strictly a bot's grants judge `chat_id`'s turn now (0 none, 1 a

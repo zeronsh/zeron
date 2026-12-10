@@ -485,6 +485,10 @@ pub(crate) type IncomingMessages = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>
 /// bot paused, or past its fuses), judged by the chat's host as it drains.
 pub(crate) type InboxWaits = Arc<dyn Fn(&str, &zeron_doc::Injected) -> bool + Send + Sync>;
 
+/// Why a bot's message isn't sent now.
+const BOT_WAITS: &str =
+    "this bot is paused or past its limits: its messages wait until it takes them";
+
 pub(crate) fn queued_message_prompt(text: &str, attachments: &[String]) -> String {
     if attachments.is_empty() {
         return text.to_string();
@@ -2345,28 +2349,20 @@ impl DocHost {
                 return Ok(None);
             }
             let queue = handle.doc.read_queue()?;
-            let Some(head) = queue.first() else {
+            if queue.is_empty() {
                 handle.queue_paused.store(false, Ordering::Release);
                 handle.publish_queue();
                 return Ok(Some(0));
+            }
+            // (A bot's message to a paused bot, or one past its fuses, waits
+            // even when let go by hand: resuming the bot lets it go. What
+            // was queued behind it goes on.)
+            let Some(head) = self.first_due(chat_id, &queue) else {
+                return Err(EngineError::Other(BOT_WAITS.into()));
             };
             if head.delivery_gate.is_some() {
                 return Err(EngineError::Other(
                     "queued message is blocked for editing or review".into(),
-                ));
-            }
-            // (A bot's message to a paused bot, or one past its fuses, waits
-            // even when let go by hand: resuming the bot lets it go.)
-            if let Some(stamp) = self.trusted_row_injected(head).filter(|s| s.governs())
-                && self
-                    .inner
-                    .inbox_waits
-                    .get()
-                    .is_some_and(|waits| waits(chat_id, stamp))
-            {
-                return Err(EngineError::Other(
-                    "this bot is paused or past its limits: its messages wait until it takes them"
-                        .into(),
                 ));
             }
             current_hold_gen
@@ -2393,10 +2389,13 @@ impl DocHost {
                 return Ok(None);
             }
             let queue = handle.doc.read_queue()?;
-            let Some(head) = queue.first() else {
+            if queue.is_empty() {
                 handle.queue_paused.store(false, Ordering::Release);
                 handle.publish_queue();
                 return Ok(Some(0));
+            }
+            let Some(head) = self.first_due(chat_id, &queue) else {
+                return Err(EngineError::Other(BOT_WAITS.into()));
             };
             if head.delivery_gate.is_some() {
                 return Err(EngineError::Other(
@@ -2494,7 +2493,7 @@ impl DocHost {
                         let Ok(queue) = handle.doc.read_queue() else {
                             return false;
                         };
-                        let Some(head) = queue.first() else {
+                        let Some(head) = host.first_due(&handle.chat_id, &queue) else {
                             return false;
                         };
                         if head.id != head_id || head.delivery_gate.is_some() {
@@ -5217,6 +5216,29 @@ impl DocHost {
         engine.then_some(injected)
     }
 
+    /// Whether queued `row` is a bot's message to a bot that is paused or
+    /// past its fuses: it waits until the bot takes it, even sent by hand.
+    fn row_waits(&self, chat_id: &str, row: &QueuedMessage) -> bool {
+        self.trusted_row_injected(row)
+            .filter(|s| s.governs())
+            .is_some_and(|stamp| {
+                self.inner
+                    .inbox_waits
+                    .get()
+                    .is_some_and(|waits| waits(chat_id, stamp))
+            })
+    }
+
+    /// The first row of `queue` that goes next: the head, past a bot's
+    /// messages that wait ([`Self::row_waits`]).
+    fn first_due<'a>(
+        &self,
+        chat_id: &str,
+        queue: &'a [QueuedMessage],
+    ) -> Option<&'a QueuedMessage> {
+        queue.iter().find(|row| !self.row_waits(chat_id, row))
+    }
+
     fn trusted_row_injected<'a>(&self, row: &'a QueuedMessage) -> Option<&'a zeron_doc::Injected> {
         if row.edited_at.is_some() {
             return None;
@@ -5741,6 +5763,9 @@ impl DocHost {
                 "queued message is blocked for editing or review".into(),
             ));
         }
+        if self.row_waits(chat_id, &candidate) {
+            return Err(EngineError::Other(BOT_WAITS.into()));
+        }
         let Some(item) = handle.doc.take_queued(id)? else {
             return Ok(false);
         };
@@ -5786,6 +5811,9 @@ impl DocHost {
             return Err(EngineError::Other(
                 "queued message is blocked for editing or review".into(),
             ));
+        }
+        if self.row_waits(chat_id, &candidate) {
+            return Err(EngineError::Other(BOT_WAITS.into()));
         }
         if self.sessions().is_some_and(|sessions| {
             sessions.defers_to_turn_end(chat_id, None, self.trusted_row_injected(&candidate))
@@ -5836,7 +5864,14 @@ impl DocHost {
             return;
         }
         loop {
-            let Ok(Some(head)) = handle.doc.read_queue().map(|q| q.into_iter().next()) else {
+            // A bot's or a trigger's message to a bot that is paused or past
+            // its fuses waits, whoever sent it and from where; what was
+            // queued behind it goes on.
+            let Ok(Some(head)) = handle
+                .doc
+                .read_queue()
+                .map(|q| self.first_due(&handle.chat_id, &q).cloned())
+            else {
                 return;
             };
             match &head.delivery_gate {
@@ -5870,17 +5905,6 @@ impl DocHost {
                 None => {}
             }
             if sessions.turn_in_flight(&handle.chat_id) {
-                return;
-            }
-            // A bot's or a trigger's message to a bot that is paused or past
-            // its fuses waits, whoever sent it and from where.
-            if let Some(stamp) = self.trusted_row_injected(&head).filter(|s| s.governs())
-                && self
-                    .inner
-                    .inbox_waits
-                    .get()
-                    .is_some_and(|waits| waits(&handle.chat_id, stamp))
-            {
                 return;
             }
             if sessions.holds_background_work(&handle.chat_id) {
@@ -7625,8 +7649,20 @@ impl DocHost {
                     .turn_started_ms(chat_id)
                     .is_some_and(|started| entry.issued_at < started)
                     && self.live_turn_sent_earlier(handle, entry, message_id);
+                // (A bot's message to a bot that is paused or past its fuses
+                // waits in its queue, sent from whichever device.)
+                let waits = handle
+                    .injected_for(message_id)
+                    .filter(|s| s.governs())
+                    .is_some_and(|stamp| {
+                        self.inner
+                            .inbox_waits
+                            .get()
+                            .is_some_and(|waits| waits(chat_id, &stamp))
+                    });
                 if other_provider
                     || sent_before_turn
+                    || waits
                     || sessions.transport_restart_blocked_by_busy(chat_id, harness, &request)
                     || sessions.defers_to_turn_end(
                         chat_id,

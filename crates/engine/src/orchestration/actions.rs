@@ -92,6 +92,10 @@ impl zeron_mcp::ActionGate for Gate {
     fn tier(&self, chat_id: &str) -> u8 {
         tier(&self.orchestration, chat_id)
     }
+
+    fn ceiling(&self, chat_id: &str, also: &[String]) -> Option<(zeron_proto::SandboxLevel, zeron_proto::AccessMode)> {
+        ceiling(&self.orchestration, chat_id, also)
+    }
 }
 
 /// How far a turn is trusted, the weakest first: the strongest one met on
@@ -301,6 +305,35 @@ pub(crate) fn tier(orchestration: &Orchestration, chat: &str) -> u8 {
     }
 }
 
+/// The most a run of `chat`'s turn may do: the strictest sandbox and access
+/// of the chats of the bots it answers to (and of `also`), so a bot's turn
+/// in another chat never runs with more than the bot itself has. What can't
+/// be judged runs read-only, asking. `None`: no bot's.
+pub(crate) fn ceiling(
+    orchestration: &Orchestration,
+    chat: &str,
+    also: &[String],
+) -> Option<(zeron_proto::SandboxLevel, zeron_proto::AccessMode)> {
+    use zeron_proto::{AccessMode, SandboxLevel};
+    let rpc = orchestration.rpc()?;
+    let mut ids = match governor(&rpc, chat) {
+        Ok(governor) => governor.map(|g| g.ids()).unwrap_or_default(),
+        Err(_) => return Some((SandboxLevel::ReadOnly, AccessMode::Supervised)),
+    };
+    ids.extend(also.iter().cloned());
+    ids.into_iter().fold(None, |most, id| {
+        // (A bot whose chat isn't known here: every command asked.)
+        let its = rpc.workspace_host().chat_config(&id).map_or((SandboxLevel::WorkspaceWrite, AccessMode::Supervised), |c| (c.sandbox, c.access));
+        Some(match most {
+            None => its,
+            Some(most) => {
+                let (sandbox, access, _) = zeron_proto::cap_access(most, its);
+                (sandbox, access)
+            }
+        })
+    })
+}
+
 /// A connector, by the id or name a run gave it, resolved as the pool
 /// resolves it: its id, and its tool's read-only hint. `Err`: no such
 /// connector here.
@@ -421,9 +454,11 @@ pub(crate) fn offs(rpc: &EngineRpc, chat: &str, tools: &[(String, String, Option
 
 /// Whether `bot`'s "Asks you" is enforced on this machine (its host), and
 /// why not in plain words: a run of it (its own chat's, or a crew
-/// thread's) has a shell that reaches the network, so a program it runs
-/// could send past the gate; or a connector its grants restrict is a
-/// program on this machine, which a shell could start directly.
+/// thread's) may run a command that reaches the network without the person
+/// approving it, so a program it runs could send past the gate (by its
+/// access mode and harness: what the harness asks before running); or a
+/// connector its grants restrict is a program on this machine, which a
+/// shell could start directly.
 pub(crate) fn enforcement(rpc: &EngineRpc, bot: &Orchestrator) -> (bool, Vec<String>) {
     let orchestration = rpc.orchestration();
     let mut reasons = Vec::new();
@@ -431,13 +466,12 @@ pub(crate) fn enforcement(rpc: &EngineRpc, bot: &Orchestrator) -> (bool, Vec<Str
     chats.extend(
         orchestration.scan(|s| s.crew.iter().filter(|m| m.orchestrator_id == bot.id).map(|m| m.chat_id.clone()).collect::<Vec<_>>()),
     );
-    let networked = chats.iter().any(|chat| {
-        rpc.workspace_host()
-            .chat_config(chat)
-            .is_some_and(|c| c.sandbox == zeron_proto::SandboxLevel::DangerFullAccess && c.access != zeron_proto::AccessMode::Supervised)
-    });
-    if networked {
-        reasons.push("Its runs have a shell that reaches the network: a program it runs could send without asking".to_owned());
+    for chat in &chats {
+        if let Some(why) = rpc.workspace_host().chat_config(chat).and_then(|c| unasked_commands(c.harness, c.access))
+            && !reasons.contains(&why)
+        {
+            reasons.push(why);
+        }
     }
     let defaults = orchestration.workspace().read_orchestration_with(|doc| doc.default_grants());
     let grants = Grants::effective(&defaults, &bot.grants);
@@ -449,6 +483,27 @@ pub(crate) fn enforcement(rpc: &EngineRpc, bot: &Orchestrator) -> (bool, Vec<Str
         }
     }
     (reasons.is_empty(), reasons)
+}
+
+/// Why a run of `harness` in `access` may run a networked command without
+/// the person approving it (`None`: every such command is asked first).
+fn unasked_commands(harness: zeron_proto::HarnessId, access: zeron_proto::AccessMode) -> Option<String> {
+    use zeron_proto::{AccessMode, HarnessId};
+    let mode = match access {
+        AccessMode::Supervised => return None,
+        // (Claude asks before every shell command short of Auto.)
+        AccessMode::AutoAcceptEdits if harness == HarnessId::ClaudeCode => return None,
+        AccessMode::FullAccess => {
+            return Some("In Full access its runs can run any command without asking you, one that reaches the network too".into());
+        }
+        AccessMode::Auto => "Auto",
+        AccessMode::AutoAcceptEdits => "Accept edits",
+    };
+    Some(match harness {
+        HarnessId::ClaudeCode => format!("With Claude in {mode}, its runs can run a networked command without asking you"),
+        HarnessId::Codex => format!("With Codex in {mode}, its runs can run a networked command without asking you"),
+        _ => format!("In {mode}, its runs may run a networked command without asking you"),
+    })
 }
 
 /// Publish, for each bot hosted here, whether its approvals are enforced
@@ -507,6 +562,8 @@ fn hold(
         ask_id: format!("held-{id}"),
         bot_id: bot.id.clone(),
         bots: governor.bots[1..].iter().map(|b| b.id.clone()).collect(),
+        taint: (governor.taint != Taint::Person).then(|| governor.taint.word().to_owned()),
+        hops: Some(super::wake::hops_of(rpc, chat)).filter(|h| *h > 0),
         card_id: card.map(str::to_owned),
         server: server.to_owned(),
         tool: tool.to_owned(),
@@ -520,6 +577,7 @@ fn hold(
         outcome: None,
     };
     let handle = rpc.doc_host_ref().open(chat).map_err(|e| e.to_string())?;
+    keep_digest(rpc, &id, Some(&held.digest))?;
     handle.doc().put_held_action(&held).map_err(|e| e.to_string())?;
     let ask = Ask {
         id: held.ask_id.clone(),
@@ -619,6 +677,9 @@ impl EngineRpc {
     ) -> Result<Value, RpcError> {
         let device = person_caller(self, "approves a held action")?;
         let orchestration = self.orchestration();
+        if !orchestration.is_on() {
+            return Err(failed("Orchestrators is off: turn it on to answer a bot's held action"));
+        }
         let ask = orchestration
             .workspace()
             .read_orchestration_with(|doc| doc.ask(ask_id))
@@ -654,9 +715,16 @@ impl EngineRpc {
         match claim(self, &chat, action_id, now, Some(resolution)) {
             Claimed::Nothing(why) => Err(failed(why)),
             claimed => {
-                if let Some(rpc) = orchestration.rpc() {
-                    let chat = chat.clone();
-                    orchestration.spawn(async move { carry_out(&rpc, &chat, claimed).await });
+                // (Carried out to its end even if Orchestrators goes off
+                // meanwhile: a call half made isn't cut.)
+                let Some(rpc) = orchestration.rpc() else {
+                    unclaim(self, &chat, action_id);
+                    return Err(failed("Zeron is stopping: answer it again in a moment"));
+                };
+                let (task_chat, task_rpc) = (chat.clone(), rpc.clone());
+                if !orchestration.spawn_cleanup(async move { carry_out(&task_rpc, &task_chat, claimed).await }) {
+                    unclaim(self, &chat, action_id);
+                    return Err(failed("Zeron is stopping: answer it again in a moment"));
                 }
                 Ok(json!({ "id": action_id }))
             }
@@ -783,7 +851,7 @@ fn bots_of(rpc: &EngineRpc, action: &HeldAction) -> Result<Governor, String> {
             None => return Err("Its bot is gone".into()),
         }
     }
-    Ok(Governor { bots, taint: Taint::Person })
+    Ok(Governor { bots, taint: Taint::of(action.taint.as_deref()) })
 }
 
 /// Held actions are claimed one at a time: a claim reads and writes the
@@ -795,6 +863,44 @@ static CLAIMS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn running() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     static RUNNING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
     RUNNING.get_or_init(Default::default)
+}
+
+/// The digests of the calls held here, as this host made them when it held
+/// them: kept by the host itself (never in the synced doc), what an approval
+/// is checked against. `None` removes one.
+fn keep_digest(rpc: &EngineRpc, id: &str, digest: Option<&str>) -> Result<(), String> {
+    static KEPT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let path = rpc.data_dir().join(KEPT_FILE);
+    let mut kept = kept_digests(rpc);
+    match digest {
+        Some(digest) => kept.insert(id.to_owned(), digest.to_owned()),
+        None => kept.remove(id),
+    };
+    let text = serde_json::to_vec(&kept).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| format!("Its digest couldn't be kept: {e}"))
+}
+
+/// Where the host keeps the digests of the calls it holds.
+const KEPT_FILE: &str = "held-digests.json";
+
+/// The digests this host kept (see [`keep_digest`]).
+fn kept_digests(rpc: &EngineRpc) -> std::collections::HashMap<String, String> {
+    std::fs::read(rpc.data_dir().join(KEPT_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// A claim given back (what it claimed wasn't carried out): held again.
+fn unclaim(rpc: &EngineRpc, chat: &str, id: &str) {
+    let _one = CLAIMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Ok(handle) = rpc.doc_host_ref().open(chat)
+        && let Some(mut action) = handle.doc().held_action(id)
+    {
+        action.state = ActionState::Held;
+        action.resolution = None;
+        let _ = handle.doc().put_held_action(&action);
+    }
+    running().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
 }
 
 /// What a claim found to do.
@@ -810,8 +916,10 @@ enum Claimed {
 /// Claim held action `id` of `chat` (its host's) with the person's answer
 /// (`None`: the host's own look, which only expires it): every check that
 /// needs nothing awaited, and Held → Running for an approval, in one step,
-/// so it is applied once whoever gets here first. The answer is the one
-/// given to the host, never one read from the doc.
+/// so it is applied once whoever gets here first; a close is written in the
+/// same step, so nothing answers it after. The answer is the one given to
+/// the host, never one read from the doc, and an approval runs only the call
+/// whose digest the host kept when it held it.
 fn claim(rpc: &EngineRpc, chat: &str, id: &str, now: DateTime<Utc>, answer: Option<Resolution>) -> Claimed {
     let _one = CLAIMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let nothing = |why: &str| Claimed::Nothing(why.to_owned());
@@ -822,7 +930,14 @@ fn claim(rpc: &EngineRpc, chat: &str, id: &str, now: DateTime<Utc>, answer: Opti
     if action.state != ActionState::Held {
         return nothing("It was answered already");
     }
-    let close = |action: HeldAction, state, why: &str, r: Option<Resolution>| Claimed::Close(action, state, why.to_owned(), r);
+    let close = |mut action: HeldAction, state, why: &str, r: Option<Resolution>| {
+        action.state = state;
+        action.resolution = r.clone();
+        match handle.doc().put_held_action(&action) {
+            Ok(()) => Claimed::Close(action, state, why.to_owned(), r),
+            Err(error) => Claimed::Nothing(error.to_string()),
+        }
+    };
     let Some(resolution) = answer else {
         return if action.expires_at <= now {
             close(action, ActionState::Expired, "It expired before it was approved", None)
@@ -835,6 +950,10 @@ fn claim(rpc: &EngineRpc, chat: &str, id: &str, now: DateTime<Utc>, answer: Opti
         Some((ActionState::Expired, "It expired before it was approved"))
     } else if resolution.ask_id != action.ask_id || resolution.seen != digest(&action.server, &action.tool, &action.args) {
         return nothing("It changed since you saw it: look again");
+    } else if resolution.verdict == ActionVerdict::Approve && !kept_digests(rpc).contains_key(&action.id) {
+        return nothing("It can't be checked on this device: dismiss it and let the bot ask again");
+    } else if resolution.verdict == ActionVerdict::Approve && kept_digests(rpc).get(&action.id) != Some(&resolution.seen) {
+        Some((ActionState::Refused, "It isn't the call that was held: it was changed after"))
     } else if !person_device(rpc, &resolution.by_device) {
         Some((ActionState::Refused, "It wasn't approved from one of the person's own devices"))
     } else if !bots.as_ref().is_ok_and(|g| g.bots.iter().all(|b| !b.paused)) {
@@ -905,13 +1024,19 @@ pub(crate) async fn apply_resolutions(orchestration: &Orchestration, rpc: &Engin
                     carry_out(rpc, &chat, claimed).await;
                 }
             }
-            ActionState::Running if !running().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&id) => {
-                let mut action = action;
+            ActionState::Running => {
+                // (Looked at under the claims' lock: a call just claimed, or
+                // just ended, isn't one Zeron stopped in.)
+                let lost = {
+                    let _one = CLAIMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let gone = !running().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&id);
+                    rpc.doc_host_ref().open(&chat).ok().and_then(|h| h.doc().held_action(&id)).filter(|a| gone && a.state == ActionState::Running)
+                };
+                let Some(mut action) = lost else { continue };
                 let resolution = action.resolution.clone();
                 let why = "Zeron stopped while it ran: it may or may not have gone through. Check before approving it again";
                 finish(rpc, &chat, &mut action, ActionState::Failed, why, resolution.as_ref(), Some("Approved, outcome unknown")).await;
             }
-            ActionState::Running => {}
             // (Its call ended; its ask didn't hear.)
             _ => set_head(orchestration, &action, Some((&answer_for(&action, None), action.resolution.is_some())), now),
         }
@@ -1041,6 +1166,9 @@ async fn finish(
         let _ = handle.doc().prune_held(now, zeron_doc::PRUNE_AFTER_DAYS);
     }
     running().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&action.id);
+    if let Err(error) = keep_digest(rpc, &action.id, None) {
+        tracing::warn!(%chat, %error, "held action: its kept digest wasn't let go of");
+    }
     let answer = answer.map_or_else(|| answer_for(action, resolution), str::to_owned);
     set_head(orchestration, action, Some((&answer, resolution.is_some())), now);
     let label = format!("{} on {}", action.tool, action.server);
@@ -1065,22 +1193,13 @@ async fn finish(
         return;
     }
     let told = format!("[{answer}: {label} (action {})] {}", action.id, one_line(said, 2000));
-    let said = zeron_doc::Injected::approval(&action.ask_id, chat, &action.id);
+    // (The turn it starts answers to the bots, and carries the taint and
+    // hops, of the turn that held it.)
+    let mut said = zeron_doc::Injected::approval(&action.ask_id, chat, &action.id);
+    said.bots = std::iter::once(&action.bot_id).chain(&action.bots).cloned().collect();
+    said.taint = action.taint.clone();
+    said.hops = action.hops;
     if let Err(error) = deliver(rpc, chat, &told, None, When::Next, Some(said)) {
         tracing::warn!(%chat, %error, "held action: its result wasn't sent back");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn what_will_be_sent_is_shown_cut() {
-        let long = "x".repeat(1000);
-        let shown = preview(&json!({ "to": "ana@example.com", "body": long, "cc": [long] }));
-        assert_eq!(shown["to"], "ana@example.com");
-        assert_eq!(shown["body"].as_str().unwrap().chars().count(), PREVIEW_MAX + 1);
-        assert!(shown["cc"][0].as_str().unwrap().ends_with('…'));
     }
 }

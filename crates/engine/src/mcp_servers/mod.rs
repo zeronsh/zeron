@@ -186,6 +186,14 @@ impl zeron_mcp::ActionGate for McpServers {
         self.action_gate.get().map_or(0, |g| g.tier(chat_id))
     }
 
+    fn ceiling(
+        &self,
+        chat_id: &str,
+        also: &[String],
+    ) -> Option<(zeron_proto::SandboxLevel, zeron_proto::AccessMode)> {
+        self.action_gate.get().and_then(|g| g.ceiling(chat_id, also))
+    }
+
     fn offs(&self, chat_id: &str, tools: &[(String, String, Option<bool>)]) -> Vec<bool> {
         match self.action_gate.get() {
             Some(gate) => gate.offs(chat_id, tools),

@@ -157,7 +157,7 @@ impl EngineRpc {
         }
         let id = new_brain_dump_chat_id();
         debug_assert!(id.starts_with(BRAIN_DUMP_CHAT_PREFIX));
-        self.create_chat_for(&id, None, Some(&device), None, None, None)?;
+        self.create_chat_for(&id, None, Some(&device), None, None, None, None)?;
         self.workspace_host()
             .rename_chat(&id, BRAIN_DUMP_TITLE)
             .map_err(|e| failed(e.to_string()))?;
@@ -802,6 +802,9 @@ impl EngineRpc {
                         device_id: route.device_id.clone(),
                         harness: None,
                         model: None,
+                        // (As before bots: the Brain dump doesn't know the
+                        // account's default.)
+                        access: zeron_proto::AccessMode::FullAccess,
                         crew: Some(CrewPolicy::default()),
                     })?
                 };
@@ -829,6 +832,7 @@ impl EngineRpc {
                         &id,
                         route.space_id.as_deref(),
                         route.device_id.as_deref(),
+                        None,
                         None,
                         None,
                         None,
