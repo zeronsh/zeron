@@ -244,6 +244,8 @@ impl EngineRpc {
                 workflow,
                 limits,
             } => {
+                // (A bot's page is its chat: renamed, its chat is too.)
+                let renamed = name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned);
                 orch.workspace().write_orchestration(|doc| {
                     if let Who::Agent { chat, .. } = who {
                         let live_role = super::Orchestration::role_in_doc(doc, chat);
@@ -329,6 +331,11 @@ impl EngineRpc {
                     }
                     Ok::<_, RpcError>(())
                 })?;
+                if let Some(title) = renamed
+                    && let Err(error) = self.workspace_host().rename_chat(&id, &title)
+                {
+                    tracing::warn!(bot = %id, %error, "a renamed bot's chat kept its old title");
+                }
                 // Resumed: the messages other bots sent it meanwhile go on.
                 if paused == Some(false)
                     && let Err(error) = self.doc_host_ref().release_queue(&id).await
