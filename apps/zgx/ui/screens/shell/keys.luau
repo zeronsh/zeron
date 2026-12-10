@@ -32,7 +32,7 @@ M.LIST = {
 	-- (Orchestrators', while it's on: the Control room's composer, wherever
 	-- it shows. ⌘K is Search's.)
 	{ id = "control.focus_capture", title = "Focus Capture", key = "cmd+shift+k", group = "Go", menu = "Go", reserved = true, plugin = "orchestrators" },
-	-- (Its tabs: Overview, Board, Chat.)
+	-- (Its tabs: Map, Board, Notes, Chat.)
 	{ id = "control.tab_map", title = "Control room: Map", key = "cmd+alt+1", group = "Go", menu = "Go", reserved = true, plugin = "orchestrators" },
 	{ id = "control.tab_board", title = "Control room: Board", key = "cmd+alt+2", group = "Go", menu = "Go", reserved = true, plugin = "orchestrators" },
 	{ id = "control.tab_notes", title = "Control room: Notes", key = "cmd+alt+3", group = "Go", menu = "Go", reserved = true, plugin = "orchestrators" },

@@ -1,24 +1,26 @@
 -- The Control room (`/control`): the Brain dump's home, and the one place
--- that shows everything orchestration is doing. Three tabs (`control_tab`,
--- kept on this device; ⌘⌥1–3):
+-- that shows everything orchestration is doing. Four tabs in its head
+-- (`control_tab`, kept on this device; ⌘⌥1–4):
 --
--- Overview: its widgets, in order: Capture (dump anything; the newest
--- dump's receipt under it, older ones folded), Needs you, Q&A (the
--- person's questions and their answers), Progress, the Map, the Scratchpad
--- (the person's notes and drawings, opened to a page of its own in place),
--- Machines and Comms. Two columns from 1100 points (Capture, the Map and
--- the Scratchpad on the left; the rest on the right), one below that. Each
--- widget can be hidden and moved; that's this device's (`control_widgets`).
--- Plugins add widgets of their own at `slot:zeron.orchestration.widgets`.
+-- Map: the Map at the page's size (the Graph, or the Machines from its
+-- menu).
 --
--- Board: the Board, the page's whole width.
+-- Board: the Board across the page (compact on a narrow page, a card's
+-- detail then in its place).
+--
+-- Notes: the Q&A (the person's questions and their answers), Progress and
+-- the Scratchpad (the person's notes and drawings, opened to a page of its
+-- own in place), side by side from 1100 points; plugins add theirs at
+-- `slot:zeron.orchestration.widgets`.
 --
 -- Chat: the Brain dump's chat as a chat reads (its transcript, the chat
 -- view's own), watched only while the tab shows.
 --
--- Only the tab shown is built. Capture's composer floats at the page's
--- foot on Board and Chat, and on Overview once Capture is scrolled away:
--- one composer, the same draft, chips and model everywhere.
+-- The tab shown is built first, the others in the background once the
+-- page has settled, each kept once built. Capture's composer floats at the
+-- page's foot on every tab (one composer, the same draft, chips and model),
+-- its history behind a pill beside it; Needs you floats on every tab but
+-- the Board, which has it as cards.
 --
 --   Page()    the page, as the shell mounts it
 
