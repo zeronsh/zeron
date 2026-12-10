@@ -1,0 +1,89 @@
+schema_version: 1
+
+upstream:
+  repository: https://github.com/zeronsh/zeron
+  branch: main
+
+always_remove:
+  - edge/
+  - apps/admin-web/
+  - apps/card-web/
+  - apps/www-redirect/
+  - .github/workflows/deploy.yml
+  - .github/workflows/preview-tests.yml
+  - .github/workflows/testflight.yml
+  - scripts/cloud-dev.sh
+  - apps/zeron/src/auth_cli.rs
+  - apps/zgx/src/cloud.rs
+  - apps/zgx/src/github.rs
+  - apps/zgx/ui/screens/settings/billing.luau
+  - apps/zgx/ui/screens/settings/cloud.luau
+  - apps/zgx/ui/screens/settings/members.luau
+  - apps/zgx/ui/screens/settings/profile.luau
+  - apps/zgx/ui/screens/settings/signing_keys.luau
+  - apps/zgx/ui/tests/cloud_billing.test.luau
+  - apps/zgx/ui/tests/cloud_github_accounts.test.luau
+  - apps/zgx/ui/tests/startup_account.test.luau
+  - apps/android/app/src/main/java/sh/zeron/android/core/Cloud.kt
+  - apps/android/app/src/main/java/sh/zeron/android/ui/BillingScreen.kt
+  - apps/android/app/src/main/java/sh/zeron/android/ui/CloudRepoPicker.kt
+  - apps/android/app/src/main/java/sh/zeron/android/ui/CloudSettingsScreen.kt
+  - apps/android/app/src/main/java/sh/zeron/android/ui/GitHubConnect.kt
+  - apps/android/app/src/main/java/sh/zeron/android/ui/OnboardingScreen.kt
+  - apps/ios/Zeron/Cloud/BillingViewController.swift
+  - apps/ios/Zeron/Cloud/CloudRepoPickerViewController.swift
+  - apps/ios/Zeron/Cloud/CloudRoutes.swift
+  - apps/ios/Zeron/Cloud/CloudSettingsViewController.swift
+  - apps/ios/Zeron/Cloud/CloudStore.swift
+  - apps/ios/Zeron/Cloud/GitHubConnectViewController.swift
+  - apps/ios/Zeron/Cloud/OnboardingViewController.swift
+  - crates/client/src/auth.rs
+  - crates/client/src/cloud.rs
+  - crates/client/src/cloud_stage.rs
+  - crates/client/src/live/
+  - crates/client/src/provider_login.rs
+  - crates/client/tests/cloud_attachments.rs
+  - crates/client/tests/live.rs
+  - crates/client/tests/relay.rs
+  - crates/client/tests/support/
+  - crates/mobile/src/client_ffi/cloud.rs
+  - crates/engine/src/auth.rs
+  - crates/engine/src/cloud_accounts.rs
+  - crates/engine/src/cloud_client.rs
+  - crates/engine/src/cloud_disk.rs
+  - crates/engine/src/hosted_models.rs
+  - crates/engine/src/hosted_models_tests.rs
+  - crates/engine/src/mcp_servers/vault_client.rs
+  - crates/engine/src/model_publish.rs
+  - crates/engine/src/wake_update.rs
+  - crates/engine/tests/auth.rs
+  - crates/engine/tests/big_remote_chats.rs
+  - crates/engine/tests/cloud_attachments.rs
+  - crates/engine/tests/cloud_delegates.rs
+  - crates/engine/tests/cloud_killed_turn.rs
+  - crates/engine/tests/cloud_rpc.rs
+  - crates/engine/tests/cloud_runner.rs
+  - crates/engine/tests/cloud_side_chats.rs
+  - crates/engine/tests/cloud_sleep_quiesce.rs
+  - crates/engine/tests/cloud_wake_update.rs
+  - crates/engine/tests/plugin_services.rs
+  - crates/engine/tests/relay_delivery.rs
+
+protected_paths:
+  - .fork/
+  - scripts/fork/
+  - .github/workflows/fork-upstream-sync.yml
+
+strategy:
+  default: upstream_first
+  excluded_paths: delete
+  fork_paths: preserve
+  conflicts: agent
+
+manual_review:
+  - authentication
+  - authorization
+  - transport_security
+  - database_migration
+  - release_security
+  - automation_policy
