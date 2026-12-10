@@ -8,8 +8,9 @@
 //!   the plain stream sends it. First, and again now and then (a reader that
 //!   lost track is set right).
 //! - `{"frame": "delta", "version": n, "items": {…}, …}`: per collection that
-//!   changed (`orchestrators`, `crew`, `items`, `asks`, `dumps`, `cards`), a
-//!   [`ListDelta`]; and `settings`, whole, when they changed.
+//!   changed (`orchestrators`, `crew`, `items`, `asks`, `dumps`, `cards`,
+//!   `triggers`, `triggerStates`, `flows`, `flowRuns`), a [`ListDelta`]; and
+//!   `settings` and `defaults`, whole, when they changed.
 //!
 //! `version` counts the frames of one subscription (the snapshot is 1). A
 //! reader that sees a delta whose version isn't the one after the last it
@@ -21,7 +22,11 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Ask, BoardCard, CrewMember, Dump, OrchestrationSettings, OrchestrationState, Orchestrator, WorkItem};
+use super::flow::{Flow, FlowRun};
+use super::{
+    Ask, BoardCard, BotState, CrewMember, Dump, Grants, OrchestrationSettings, OrchestrationState, Orchestrator,
+    Trigger, TriggerState, WorkItem,
+};
 
 /// A row's key in its collection: its `id`, a crew row's `chatId`.
 pub trait Keyed {
@@ -49,6 +54,32 @@ impl Keyed for Ask {
     }
 }
 impl Keyed for Dump {
+    fn key(&self) -> &str {
+        &self.id
+    }
+}
+impl Keyed for Trigger {
+    fn key(&self) -> &str {
+        &self.id
+    }
+}
+impl Keyed for BotState {
+    fn key(&self) -> &str {
+        &self.bot_id
+    }
+}
+
+impl Keyed for TriggerState {
+    fn key(&self) -> &str {
+        &self.trigger_id
+    }
+}
+impl Keyed for Flow {
+    fn key(&self) -> &str {
+        &self.id
+    }
+}
+impl Keyed for FlowRun {
     fn key(&self) -> &str {
         &self.id
     }
@@ -178,6 +209,18 @@ pub struct OrchestrationDelta {
     /// one row per card that moved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cards: Option<ListDelta<BoardCard>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triggers: Option<ListDelta<Trigger>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_states: Option<ListDelta<TriggerState>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flows: Option<ListDelta<Flow>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_runs: Option<ListDelta<FlowRun>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults: Option<Grants>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_states: Option<ListDelta<BotState>>,
 }
 
 impl OrchestrationDelta {
@@ -191,6 +234,12 @@ impl OrchestrationDelta {
             dumps: diff_list(&old.dumps, &new.dumps),
             settings: (old.settings != new.settings).then(|| new.settings.clone()),
             cards: diff_list(&old.cards, &new.cards),
+            triggers: diff_list(&old.triggers, &new.triggers),
+            trigger_states: diff_list(&old.trigger_states, &new.trigger_states),
+            flows: diff_list(&old.flows, &new.flows),
+            flow_runs: diff_list(&old.flow_runs, &new.flow_runs),
+            defaults: (old.defaults != new.defaults).then(|| new.defaults.clone()),
+            bot_states: diff_list(&old.bot_states, &new.bot_states),
         };
         (!delta.is_empty()).then_some(delta)
     }
@@ -221,6 +270,24 @@ impl OrchestrationDelta {
         }
         if let Some(d) = &self.cards {
             apply_list(&mut state.cards, d);
+        }
+        if let Some(d) = &self.triggers {
+            apply_list(&mut state.triggers, d);
+        }
+        if let Some(d) = &self.trigger_states {
+            apply_list(&mut state.trigger_states, d);
+        }
+        if let Some(d) = &self.flows {
+            apply_list(&mut state.flows, d);
+        }
+        if let Some(d) = &self.flow_runs {
+            apply_list(&mut state.flow_runs, d);
+        }
+        if let Some(g) = &self.defaults {
+            state.defaults = g.clone();
+        }
+        if let Some(d) = &self.bot_states {
+            apply_list(&mut state.bot_states, d);
         }
     }
 }

@@ -64,6 +64,10 @@ pub enum Role {
     Orchestrator {
         id: String,
     },
+    /// A bot without a crew: an orchestrator's own tools, none for a crew.
+    Bot {
+        id: String,
+    },
     BrainDump {
         id: String,
     },
@@ -79,7 +83,8 @@ impl Role {
         if let Some(o) = state.orchestrators.iter().find(|o| o.id == chat) {
             return match o.kind {
                 OrchestratorKind::BrainDump => Role::BrainDump { id: o.id.clone() },
-                OrchestratorKind::Standard => Role::Orchestrator { id: o.id.clone() },
+                OrchestratorKind::Standard if o.has_crew() => Role::Orchestrator { id: o.id.clone() },
+                OrchestratorKind::Standard => Role::Bot { id: o.id.clone() },
                 OrchestratorKind::Other => Role::Plain,
             };
         }
@@ -95,9 +100,13 @@ impl Role {
     pub fn offers(&self, tool: &str) -> bool {
         match tool {
             ASK | PROGRESS => true,
-            REPORT => matches!(self, Role::Crew { .. }),
-            BOARD | ITEM_UPSERT | ITEM_CLOSE => matches!(self, Role::Orchestrator { .. } | Role::BrainDump { .. }),
-            CREW_ADD | CREW_RELEASE | NOTES_SET | ANSWER_ASK => matches!(self, Role::Orchestrator { .. }),
+            // (A bot, an orchestrator: a bot step of its own flow.)
+            REPORT => matches!(self, Role::Crew { .. } | Role::Bot { .. } | Role::Orchestrator { .. }),
+            BOARD | ITEM_UPSERT | ITEM_CLOSE => {
+                matches!(self, Role::Orchestrator { .. } | Role::Bot { .. } | Role::BrainDump { .. })
+            }
+            NOTES_SET => matches!(self, Role::Orchestrator { .. } | Role::Bot { .. }),
+            CREW_ADD | CREW_RELEASE | ANSWER_ASK => matches!(self, Role::Orchestrator { .. }),
             WORLD | ROUTE | DUMP_DONE | ORCHESTRATOR_CREATE => matches!(self, Role::BrainDump { .. }),
             // The person's Scratchpad: the Brain dump keeps it, an
             // orchestrator and its crew read it.
@@ -111,6 +120,7 @@ impl Role {
         match self {
             Role::Plain => "plain",
             Role::Orchestrator { .. } => "orchestrator",
+            Role::Bot { .. } => "bot",
             Role::BrainDump { .. } => "brainDump",
             Role::Crew { .. } => "crew",
         }
@@ -643,7 +653,7 @@ fn finish_of(value: Value) -> Result<Finish, String> {
 /// with them. Pure (no lookups), so it's what the tests check.
 pub(super) fn op_for(tool: &str, args: Value, role: &Role) -> Result<Value, String> {
     let own = |role: &Role| match role {
-        Role::Orchestrator { id } | Role::BrainDump { id } => Some(id.clone()),
+        Role::Orchestrator { id } | Role::Bot { id } | Role::BrainDump { id } => Some(id.clone()),
         _ => None,
     };
     match tool {
@@ -748,7 +758,7 @@ pub(super) fn op_for(tool: &str, args: Value, role: &Role) -> Result<Value, Stri
             let orchestrator_id = match (&a.orchestrator, role) {
                 (Some(o), Role::BrainDump { .. }) => Some(Some(o.clone())),
                 (Some(_), _) => return Err("only the Brain dump sets an item's orchestrator".into()),
-                (None, Role::Orchestrator { id: mine }) if id.is_none() => Some(Some(mine.clone())),
+                (None, Role::Orchestrator { id: mine } | Role::Bot { id: mine }) if id.is_none() => Some(Some(mine.clone())),
                 (None, _) => None,
             };
             let item = WorkItemPatch {
@@ -898,6 +908,10 @@ pub fn role_prompt(role: &Role, chat: Option<&str>, state: &OrchestrationState) 
             let o = state.orchestrators.iter().find(|o| &o.id == id)?;
             Some(role_prompts::orchestrator(&o.name, &o.goal, &o.rules))
         }
+        Role::Bot { id } => {
+            let o = state.orchestrators.iter().find(|o| &o.id == id)?;
+            Some(role_prompts::bot(&o.name, &o.goal, &o.rules))
+        }
         Role::BrainDump { .. } => Some(role_prompts::BRAIN_DUMP.to_owned()),
         Role::Crew { orchestrator_id } => {
             let o = state.orchestrators.iter().find(|o| &o.id == orchestrator_id)?;
@@ -919,7 +933,7 @@ pub(super) fn crew_refusal(orchestrator: &zeron_proto::orchestration::Orchestrat
     if orchestrator.paused {
         return Some(format!("{} is paused: no new crew work starts until the person resumes it.", orchestrator.name));
     }
-    match orchestrator.crew.max_running {
+    match orchestrator.crew.as_ref().and_then(|c| c.max_running) {
         Some(max) if starts && running >= max as usize => Some(format!(
             "{}'s crew is full: {running} of {max} threads are working. Wait for one to report done (or release one with crew_release), then start the next.",
             orchestrator.name
@@ -931,7 +945,7 @@ pub(super) fn crew_refusal(orchestrator: &zeron_proto::orchestration::Orchestrat
 /// Why a new crew thread waits in Planned instead of starting, or `None`: its
 /// crew already runs `running` threads, its limit.
 pub(super) fn crew_queues(orchestrator: &zeron_proto::orchestration::Orchestrator, running: usize, starts: bool) -> Option<String> {
-    match orchestrator.crew.max_running {
+    match orchestrator.crew.as_ref().and_then(|c| c.max_running) {
         Some(max) if starts && !orchestrator.paused && running >= max as usize => {
             Some(format!("{}'s crew is full: {running} of {max} working", orchestrator.name))
         }
@@ -983,7 +997,9 @@ impl Tools {
         let Some(row) = state.orchestrators.iter().find(|o| o.id == orchestrator) else {
             return Ok(None);
         };
-        let policy = &row.crew;
+        let Some(policy) = row.crew.as_ref() else {
+            anyhow::bail!("{} has no crew: the person gives it one first (\"Give it a crew\")", row.name);
+        };
         if let Some(item) = args.item.as_deref().map(str::trim).filter(|i| !i.is_empty()) {
             anyhow::ensure!(
                 state.items.iter().any(|i| i.id == item && i.orchestrator_id.as_deref() == Some(orchestrator)),
@@ -1208,7 +1224,7 @@ impl Tools {
         let state = self.orchestration_state().await?;
         let (chats, sessions) = tokio::try_join!(self.zeron.chats(), self.zeron.sessions())?;
         let mine = match role {
-            Role::Orchestrator { id } => Some(id.as_str()),
+            Role::Orchestrator { id } | Role::Bot { id } => Some(id.as_str()),
             _ => None,
         };
         let items = board_items(&state, mine, filter).map_err(anyhow::Error::msg)?;
@@ -1519,8 +1535,11 @@ mod tests {
             crew_rules: String::new(),
             notes: String::new(),
             hue: 0,
-            crew: CrewPolicy::default(),
+            face: None,
+            crew: Some(CrewPolicy::default()),
             wake: None,
+            grants: Default::default(),
+            limits: Default::default(),
             paused: false,
             workflow: None,
             flow_run: None,
@@ -1605,7 +1624,7 @@ mod tests {
     fn a_full_or_paused_crew_refuses_new_work_clearly() {
         let mut o = orchestrator("o1", OrchestratorKind::Standard);
         assert_eq!(crew_refusal(&o, 9, true), None, "no limit");
-        o.crew.max_running = Some(2);
+        o.crew.as_mut().unwrap().max_running = Some(2);
         assert_eq!(crew_refusal(&o, 1, true), None);
         let full = crew_refusal(&o, 2, true).unwrap();
         assert!(full.contains("2 of 2 threads are working"), "{full}");
@@ -1619,7 +1638,7 @@ mod tests {
         let mut o = orchestrator("o1", OrchestratorKind::Standard);
         o.name = "Ops".into();
         assert_eq!(crew_queues(&o, 9, true), None, "no limit");
-        o.crew.max_running = Some(2);
+        o.crew.as_mut().unwrap().max_running = Some(2);
         assert_eq!(crew_queues(&o, 1, true), None);
         assert_eq!(crew_queues(&o, 2, true).as_deref(), Some("Ops's crew is full: 2 of 2 working"));
         assert_eq!(crew_queues(&o, 2, false), None, "a thread that doesn't start yet is fine");
@@ -1690,6 +1709,13 @@ mod tests {
         // A chat whose id looks like a Brain dump's is plain without a row.
         assert_eq!(Role::of(Some("brain-dump-abc"), &state), Role::Plain);
         assert_eq!(Role::of(None, &state), Role::Plain);
+        // A bot without a crew.
+        let mut bot = orchestrator("bot", OrchestratorKind::Standard);
+        bot.crew = None;
+        let state = OrchestrationState { orchestrators: vec![bot], ..Default::default() };
+        assert_eq!(Role::of(Some("bot"), &state), Role::Bot { id: "bot".into() });
+        let prompt = role_prompt(&Role::Bot { id: "bot".into() }, Some("bot"), &state).unwrap();
+        assert!(prompt.starts_with("You are a bot in Zeron: bot."), "{prompt}");
     }
 
     #[test]
@@ -1699,7 +1725,11 @@ mod tests {
         assert_eq!(offered(&Role::Crew { orchestrator_id: "o".into() }), vec![REPORT, ASK, PROGRESS, SCRATCHPAD_READ]);
         assert_eq!(
             offered(&Role::Orchestrator { id: "o".into() }),
-            vec![ASK, BOARD, ITEM_UPSERT, ITEM_CLOSE, CREW_ADD, CREW_RELEASE, NOTES_SET, PROGRESS, ANSWER_ASK, SCRATCHPAD_READ]
+            vec![REPORT, ASK, BOARD, ITEM_UPSERT, ITEM_CLOSE, CREW_ADD, CREW_RELEASE, NOTES_SET, PROGRESS, ANSWER_ASK, SCRATCHPAD_READ]
+        );
+        assert_eq!(
+            offered(&Role::Bot { id: "o".into() }),
+            vec![REPORT, ASK, BOARD, ITEM_UPSERT, ITEM_CLOSE, NOTES_SET, PROGRESS, SCRATCHPAD_READ]
         );
         assert_eq!(
             offered(&Role::BrainDump { id: "b".into() }),
@@ -2078,16 +2108,16 @@ mod tests {
     #[test]
     fn an_orchestrators_on_limit_is_read_and_kept() {
         let mut o = orchestrator("o", OrchestratorKind::Standard);
-        o.crew.on_limit = zeron_proto::usage_limit::LimitPolicy { switch_account: true, switch_harness: false };
+        o.crew.as_mut().unwrap().on_limit = zeron_proto::usage_limit::LimitPolicy { switch_account: true, switch_harness: false };
         let wire = serde_json::to_value(&o).unwrap();
         assert_eq!(wire["crew"]["onLimit"], json!({ "switchAccount": true, "switchHarness": false }));
         let read: zeron_proto::orchestration::Orchestrator = serde_json::from_value(wire).unwrap();
-        assert_eq!(read.crew.on_limit, o.crew.on_limit);
+        assert_eq!(read.crew.unwrap().on_limit, o.crew.as_ref().unwrap().on_limit);
         // An older row has none: off.
         let mut old = serde_json::to_value(&o).unwrap();
         old["crew"].as_object_mut().unwrap().remove("onLimit");
         let read: zeron_proto::orchestration::Orchestrator = serde_json::from_value(old).unwrap();
-        assert_eq!(read.crew.on_limit, Default::default());
+        assert_eq!(read.crew.unwrap().on_limit, Default::default());
     }
 
     #[test]

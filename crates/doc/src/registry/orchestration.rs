@@ -18,9 +18,10 @@
 
 use serde::de::DeserializeOwned;
 use serde_json::Map;
+use zeron_proto::orchestration::flow::{Flow, FlowRun, RunState};
 use zeron_proto::orchestration::{
-    Ask, AskState, BoardCard, CrewMember, Dump, OrchestrationSettings, OrchestrationState, Orchestrator, Progress, Route,
-    WorkItem,
+    ActionHead, Ask, AskState, BoardCard, BotState, CrewMember, Dump, Grants, Limits, OrchestrationSettings, OrchestrationState,
+    Orchestrator, Progress, Route, Trigger, TriggerLogEntry, TriggerState, WorkItem,
 };
 
 use super::*;
@@ -45,8 +46,37 @@ pub const KIND_PROGRESS: &str = "progress";
 /// the fields it doesn't know.
 pub const KIND_BOARD_CARDS: &str = "boardCards";
 
+/// The bots' triggers (`Trigger`), written by the person; and how each
+/// stands (`TriggerState`, keyed by trigger id), written by its bot's host.
+pub const KIND_TRIGGERS: &str = "triggers";
+pub const KIND_TRIGGER_STATES: &str = "triggerStates";
+/// The bots' flows (`Flow`), written by the person; and their runs
+/// (`FlowRun`), written by the bot's host.
+pub const KIND_FLOWS: &str = "flows";
+pub const KIND_FLOW_RUNS: &str = "flowRuns";
+/// Each trigger's log (`TriggerLogEntry`s, newest first, at most
+/// [`TRIGGER_LOG_MAX`]), keyed by trigger id, written by its bot's host.
+/// Not one of [`ORCHESTRATION_KINDS`]: read by the `triggerLog` op only.
+pub const KIND_TRIGGER_LOGS: &str = "triggerLogs";
+/// The most lines a trigger's log keeps.
+pub const TRIGGER_LOG_MAX: usize = 50;
+
+/// What makes a bot more than an orchestrator row (its grants, its fuses,
+/// and whether it has a crew), keyed by its id; the account's default
+/// grants (one row, [`DEFAULTS_ROW`]); and each ask's held action, keyed by
+/// the ask's id. Kinds of their own, not fields of those rows: a build from
+/// before bots writes those rows back without the fields it doesn't know.
+pub const KIND_BOTS: &str = "bots";
+pub const KIND_GRANT_DEFAULTS: &str = "grantDefaults";
+pub const KIND_ASK_ACTIONS: &str = "askActions";
+/// Whether each bot's approvals are enforced (`BotState`, keyed by bot id),
+/// written by its host.
+pub const KIND_BOT_STATES: &str = "botStates";
+/// The default grants' row id.
+pub const DEFAULTS_ROW: &str = "defaults";
+
 /// Every orchestration kind (publishers watch their versions together).
-pub const ORCHESTRATION_KINDS: [&str; 7] = [
+pub const ORCHESTRATION_KINDS: [&str; 15] = [
     KIND_ORCHESTRATORS,
     KIND_CREW,
     KIND_WORK_ITEMS,
@@ -54,7 +84,23 @@ pub const ORCHESTRATION_KINDS: [&str; 7] = [
     KIND_DUMPS,
     KIND_SETTINGS,
     KIND_BOARD_CARDS,
+    KIND_TRIGGERS,
+    KIND_TRIGGER_STATES,
+    KIND_FLOWS,
+    KIND_FLOW_RUNS,
+    KIND_BOTS,
+    KIND_GRANT_DEFAULTS,
+    KIND_ASK_ACTIONS,
+    KIND_BOT_STATES,
 ];
+
+/// The ended runs of each flow the state carries, newest first (every live
+/// one too). Older ones stay in the registry until pruned.
+pub const ENDED_RUNS_IN_STATE: usize = 10;
+/// What [`RegistryDoc::prune_bots`] leaves: a flow's ended runs past its
+/// [`ENDED_RUNS_IN_STATE`] newest go once ended this long ago, as do the
+/// held actions of asks closed this long ago.
+pub const PRUNE_AFTER_DAYS: i64 = 30;
 
 /// `WatchOrchestration` sends at most this many dumps, newest first.
 pub const MAX_DUMPS_IN_STATE: usize = 50;
@@ -105,6 +151,70 @@ impl Entity for Orchestrator {
     fn row_id(&self) -> &str {
         &self.id
     }
+
+    /// Without what its [`BotRow`] keeps.
+    fn to_fields(&self) -> Map<String, Value> {
+        let mut map = match serde_json::to_value(self) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        map.remove("grants");
+        map.remove("limits");
+        map
+    }
+}
+
+/// What an orchestrator row is joined with to be a bot: whether it has a
+/// crew (an older build writes its row back with a crew policy, which a
+/// bot without one ignores), its grants and its fuses.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BotRow {
+    id: String,
+    crew: bool,
+    #[serde(default)]
+    grants: Grants,
+    #[serde(default)]
+    limits: Limits,
+}
+
+impl Entity for BotRow {
+    const KIND: &'static str = KIND_BOTS;
+    const REQUIRED: &'static [&'static str] = &["id", "crew"];
+    fn row_id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// The account's default grants as their row holds them.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+struct DefaultsRow {
+    id: String,
+    #[serde(default)]
+    grants: Grants,
+}
+
+impl Entity for DefaultsRow {
+    const KIND: &'static str = KIND_GRANT_DEFAULTS;
+    const REQUIRED: &'static [&'static str] = &["id"];
+    fn row_id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// An ask's held action as its row holds it.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+struct AskActionRow {
+    id: String,
+    action: ActionHead,
+}
+
+impl Entity for AskActionRow {
+    const KIND: &'static str = KIND_ASK_ACTIONS;
+    const REQUIRED: &'static [&'static str] = &["id", "action"];
+    fn row_id(&self) -> &str {
+        &self.id
+    }
 }
 
 impl Entity for CrewMember {
@@ -139,6 +249,16 @@ impl Entity for Ask {
     fn row_id(&self) -> &str {
         &self.id
     }
+
+    /// Without its action, kept in its [`AskActionRow`].
+    fn to_fields(&self) -> Map<String, Value> {
+        let mut map = match serde_json::to_value(self) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        map.remove("action");
+        map
+    }
 }
 
 /// The settings as their row holds them: the settings and the row's id.
@@ -152,6 +272,63 @@ struct SettingsRow {
 impl Entity for SettingsRow {
     const KIND: &'static str = KIND_SETTINGS;
     const REQUIRED: &'static [&'static str] = &["id"];
+    fn row_id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Entity for Trigger {
+    const KIND: &'static str = KIND_TRIGGERS;
+    const REQUIRED: &'static [&'static str] = &["id", "botId", "source", "then", "createdAt", "updatedAt"];
+    fn row_id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Entity for BotState {
+    const KIND: &'static str = KIND_BOT_STATES;
+    const REQUIRED: &'static [&'static str] = &["botId", "deviceId", "updatedAt"];
+    fn row_id(&self) -> &str {
+        &self.bot_id
+    }
+}
+
+impl Entity for TriggerState {
+    const KIND: &'static str = KIND_TRIGGER_STATES;
+    const REQUIRED: &'static [&'static str] = &["triggerId", "updatedAt"];
+    fn row_id(&self) -> &str {
+        &self.trigger_id
+    }
+}
+
+/// A trigger's log as its row holds it.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TriggerLogRow {
+    trigger_id: String,
+    #[serde(default)]
+    entries: Vec<TriggerLogEntry>,
+}
+
+impl Entity for TriggerLogRow {
+    const KIND: &'static str = KIND_TRIGGER_LOGS;
+    const REQUIRED: &'static [&'static str] = &["triggerId"];
+    fn row_id(&self) -> &str {
+        &self.trigger_id
+    }
+}
+
+impl Entity for Flow {
+    const KIND: &'static str = KIND_FLOWS;
+    const REQUIRED: &'static [&'static str] = &["id", "botId", "workflow", "createdAt", "updatedAt"];
+    fn row_id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Entity for FlowRun {
+    const KIND: &'static str = KIND_FLOW_RUNS;
+    const REQUIRED: &'static [&'static str] = &["id", "flow", "task", "state", "startedAt"];
     fn row_id(&self) -> &str {
         &self.id
     }
@@ -234,6 +411,14 @@ impl Entity for Dump {
         );
         fields
     }
+}
+
+/// `ask` with its held action from `actions`, when it has one.
+fn joined_ask(mut ask: Ask, actions: &std::collections::HashMap<String, ActionHead>) -> Ask {
+    if let Some(action) = actions.get(&ask.id) {
+        ask.action = Some(action.clone());
+    }
+    ask
 }
 
 /// Decode `fields` as `T`, passing over any field that doesn't read; `None`
@@ -388,17 +573,49 @@ impl RegistryDoc {
 
     // ── orchestrators ───────────────────────────────────────────────────────
 
+    /// Its row, and its [`BotRow`].
     pub fn upsert_orchestrator(&mut self, orchestrator: &Orchestrator) {
         self.write_entity(orchestrator);
+        let bot = BotRow {
+            id: orchestrator.id.clone(),
+            crew: orchestrator.crew.is_some(),
+            grants: orchestrator.grants.clone(),
+            limits: orchestrator.limits.clone(),
+        };
+        let known = self.read_entity::<BotRow>(&bot.id);
+        // (A row from before bots, never touched by this build: its crew is
+        // its row's; nothing to write until it says something new.)
+        let unchanged = known.as_ref().map_or(bot.crew && bot.grants.is_default() && bot.limits.is_default(), |k| {
+            k.crew == bot.crew && k.grants == bot.grants && k.limits == bot.limits
+        });
+        if !unchanged {
+            self.write_entity(&bot);
+        }
+    }
+
+    /// `orchestrator` with its [`BotRow`]'s.
+    fn joined(&self, mut orchestrator: Orchestrator) -> Orchestrator {
+        if let Some(bot) = self.read_entity::<BotRow>(&orchestrator.id) {
+            orchestrator.crew = match (bot.crew, orchestrator.crew) {
+                (false, _) => None,
+                (true, crew) => Some(crew.unwrap_or_default()),
+            };
+            orchestrator.grants = bot.grants;
+            orchestrator.limits = bot.limits;
+        } else {
+            // (A row from before bots: an orchestrator with its crew.)
+            orchestrator.crew = Some(orchestrator.crew.unwrap_or_default());
+        }
+        orchestrator
     }
 
     pub fn orchestrator(&self, id: &str) -> Option<Orchestrator> {
-        self.read_entity(id)
+        self.read_entity(id).map(|o| self.joined(o))
     }
 
     /// Oldest first.
     pub fn read_orchestrators(&self) -> Vec<Orchestrator> {
-        let mut all: Vec<Orchestrator> = self.read_entities();
+        let mut all: Vec<Orchestrator> = self.read_entities::<Orchestrator>().into_iter().map(|o| self.joined(o)).collect();
         all.sort_by(|a, b| {
             a.created_at
                 .cmp(&b.created_at)
@@ -491,10 +708,18 @@ impl RegistryDoc {
     /// The asks `pick` takes, oldest first (only those are copied; every
     /// ask the registry holds is passed to `pick`, closed long ago or not).
     pub fn asks_where(&self, pick: impl Fn(&Ask) -> bool) -> Vec<Ask> {
+        let actions = self.ask_actions();
         self.read_entities_with(|rows: &std::collections::HashMap<String, Ask>| {
-            let mut out: Vec<Ask> = rows.values().filter(|a| pick(a)).cloned().collect();
+            let mut out: Vec<Ask> = rows.values().map(|a| joined_ask(a.clone(), &actions)).filter(|a| pick(a)).collect();
             out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
             out
+        })
+    }
+
+    /// Every ask's held action, by the ask's id.
+    fn ask_actions(&self) -> std::collections::HashMap<String, ActionHead> {
+        self.read_entities_with(|rows: &std::collections::HashMap<String, AskActionRow>| {
+            rows.values().map(|r| (r.id.clone(), r.action.clone())).collect()
         })
     }
 
@@ -560,17 +785,25 @@ impl RegistryDoc {
 
     // ── asks ────────────────────────────────────────────────────────────────
 
+    /// Its row, and its held action's (never cleared: an ask read without
+    /// it keeps it).
     pub fn upsert_ask(&mut self, ask: &Ask) {
         self.write_entity(ask);
+        if let Some(action) = &ask.action {
+            self.write_entity(&AskActionRow { id: ask.id.clone(), action: action.clone() });
+        }
     }
 
     pub fn ask(&self, id: &str) -> Option<Ask> {
-        self.read_entity(id)
+        let mut ask: Ask = self.read_entity(id)?;
+        ask.action = self.read_entity::<AskActionRow>(id).map(|r| r.action);
+        Some(ask)
     }
 
     /// Oldest first.
     pub fn read_asks(&self) -> Vec<Ask> {
-        let mut all: Vec<Ask> = self.read_entities();
+        let actions = self.ask_actions();
+        let mut all: Vec<Ask> = self.read_entities::<Ask>().into_iter().map(|a| joined_ask(a, &actions)).collect();
         all.sort_by(|a, b| {
             a.created_at
                 .cmp(&b.created_at)
@@ -633,6 +866,177 @@ impl RegistryDoc {
         self.read_entity::<SettingsRow>(SETTINGS_ROW).map(|row| row.settings.migrated()).unwrap_or_default()
     }
 
+    /// Write the account's default grants.
+    pub fn set_default_grants(&mut self, defaults: &Grants) {
+        self.write_entity(&DefaultsRow { id: DEFAULTS_ROW.to_owned(), grants: defaults.clone() });
+    }
+
+    /// The account's default grants (none until written).
+    pub fn default_grants(&self) -> Grants {
+        self.read_entity::<DefaultsRow>(DEFAULTS_ROW).map(|row| row.grants).unwrap_or_default()
+    }
+
+    // ── triggers ────────────────────────────────────────────────────────────
+
+    pub fn upsert_trigger(&mut self, trigger: &Trigger) {
+        self.write_entity(trigger);
+    }
+
+    pub fn trigger(&self, id: &str) -> Option<Trigger> {
+        self.read_entity(id)
+    }
+
+    /// The triggers not deleted, oldest first.
+    pub fn read_triggers(&self) -> Vec<Trigger> {
+        let mut all: Vec<Trigger> = self.read_entities();
+        all.retain(|t| !t.archived);
+        all.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        all
+    }
+
+    /// Writes the fields that changed (the bot's host's own row).
+    pub fn upsert_bot_state(&mut self, state: &BotState) {
+        self.write_entity(state);
+    }
+
+    pub fn bot_state(&self, bot_id: &str) -> Option<BotState> {
+        self.read_entity(bot_id)
+    }
+
+    /// By bot id.
+    pub fn read_bot_states(&self) -> Vec<BotState> {
+        let mut all: Vec<BotState> = self.read_entities();
+        all.sort_by(|a, b| a.bot_id.cmp(&b.bot_id));
+        all
+    }
+
+    /// Writes the fields that changed (the bot's host's own row).
+    pub fn upsert_trigger_state(&mut self, state: &TriggerState) {
+        self.write_entity(state);
+    }
+
+    pub fn trigger_state(&self, trigger_id: &str) -> Option<TriggerState> {
+        self.read_entity(trigger_id)
+    }
+
+    /// By trigger id.
+    pub fn read_trigger_states(&self) -> Vec<TriggerState> {
+        let mut all: Vec<TriggerState> = self.read_entities();
+        all.sort_by(|a, b| a.trigger_id.cmp(&b.trigger_id));
+        all
+    }
+
+    /// A line on a trigger's log: folded into the newest when it says the
+    /// same (its count up, its time the latest); the oldest dropped past
+    /// [`TRIGGER_LOG_MAX`].
+    pub fn log_trigger(&mut self, entry: TriggerLogEntry) {
+        let mut row = self
+            .read_entity::<TriggerLogRow>(&entry.trigger_id)
+            .unwrap_or_else(|| TriggerLogRow { trigger_id: entry.trigger_id.clone(), entries: Vec::new() });
+        match row.entries.first_mut() {
+            Some(newest) if newest.result == entry.result && newest.summary == entry.summary => {
+                newest.count = newest.count.saturating_add(entry.count.max(1));
+                newest.at = newest.at.max(entry.at);
+            }
+            _ => row.entries.insert(0, entry),
+        }
+        row.entries.truncate(TRIGGER_LOG_MAX);
+        self.write_entity(&row);
+    }
+
+    /// A trigger's log, newest first.
+    pub fn trigger_log(&self, trigger_id: &str) -> Vec<TriggerLogEntry> {
+        self.read_entity::<TriggerLogRow>(trigger_id).map(|row| row.entries).unwrap_or_default()
+    }
+
+    // ── flows ───────────────────────────────────────────────────────────────
+
+    pub fn upsert_flow(&mut self, flow: &Flow) {
+        self.write_entity(flow);
+    }
+
+    pub fn flow(&self, id: &str) -> Option<Flow> {
+        self.read_entity(id)
+    }
+
+    /// Oldest first (archived ones too).
+    pub fn read_flows(&self) -> Vec<Flow> {
+        let mut all: Vec<Flow> = self.read_entities();
+        all.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        all
+    }
+
+    pub fn upsert_flow_run(&mut self, run: &FlowRun) {
+        self.write_entity(run);
+    }
+
+    pub fn flow_run(&self, id: &str) -> Option<FlowRun> {
+        self.read_entity(id)
+    }
+
+    /// Delete what bots no longer need (bounds: [`PRUNE_AFTER_DAYS`]): each
+    /// flow's ended runs past its [`ENDED_RUNS_IN_STATE`] newest, and the
+    /// held actions of asks closed, both that long ago. Live runs, recent
+    /// ones and every ask row stay.
+    pub fn prune_bots(&mut self, now: DateTime<Utc>) {
+        let before = now - chrono::TimeDelta::days(PRUNE_AFTER_DAYS);
+        let runs: Vec<String> = self.read_entities_with(|rows: &std::collections::HashMap<String, FlowRun>| {
+            let mut ended: Vec<&FlowRun> =
+                rows.values().filter(|r| !matches!(r.state, RunState::Running | RunState::Blocked)).collect();
+            ended.sort_by(|a, b| b.started_at.cmp(&a.started_at).then_with(|| a.id.cmp(&b.id)));
+            let mut kept: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+            ended
+                .into_iter()
+                .filter(|r| {
+                    let n = kept.entry(r.flow_id.as_str()).or_default();
+                    *n += 1;
+                    *n > ENDED_RUNS_IN_STATE && r.ended_at.unwrap_or(r.started_at) < before
+                })
+                .map(|r| r.id.clone())
+                .collect()
+        });
+        let closed: Vec<String> = self.read_entities_with(|rows: &std::collections::HashMap<String, Ask>| {
+            rows.values()
+                .filter(|a| a.state != AskState::Open && a.answered_at.unwrap_or(a.created_at) < before)
+                .map(|a| a.id.clone())
+                .collect()
+        });
+        let actions: Vec<String> = self.ask_actions().into_keys().filter(|id| closed.contains(id)).collect();
+        let keys: Vec<(&str, &str)> = runs
+            .iter()
+            .map(|id| (KIND_FLOW_RUNS, id.as_str()))
+            .chain(actions.iter().map(|id| (KIND_ASK_ACTIONS, id.as_str())))
+            .collect();
+        if !keys.is_empty() {
+            self.delete_row_ops(&keys);
+        }
+    }
+
+    /// The runs the state carries, oldest first: every live one, and each
+    /// flow's newest [`ENDED_RUNS_IN_STATE`] ended ones.
+    pub fn read_current_flow_runs(&self) -> Vec<FlowRun> {
+        self.read_entities_with(|rows: &std::collections::HashMap<String, FlowRun>| {
+            let live = |r: &FlowRun| matches!(r.state, RunState::Running | RunState::Blocked);
+            let mut all: Vec<&FlowRun> = rows.values().collect();
+            all.sort_by(|a, b| b.started_at.cmp(&a.started_at).then_with(|| a.id.cmp(&b.id)));
+            let mut ended: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+            let mut kept: Vec<FlowRun> = all
+                .into_iter()
+                .filter(|r| {
+                    if live(r) {
+                        return true;
+                    }
+                    let n = ended.entry(r.flow_id.as_str()).or_default();
+                    *n += 1;
+                    *n <= ENDED_RUNS_IN_STATE
+                })
+                .cloned()
+                .collect();
+            kept.reverse();
+            kept
+        })
+    }
+
     /// Changes whenever a progress row may have changed.
     pub fn progress_version(&self) -> u64 {
         self.kind_version(KIND_PROGRESS)
@@ -656,6 +1060,7 @@ impl RegistryDoc {
     /// and the closed ones from the last [`CLOSED_ASKS_IN_STATE_DAYS`] or among
     /// the newest [`CLOSED_ASKS_IN_STATE_AT_LEAST`] closed.
     pub fn read_current_asks(&self, now: DateTime<Utc>) -> Vec<Ask> {
+        let actions = self.ask_actions();
         let since = now - chrono::TimeDelta::days(CLOSED_ASKS_IN_STATE_DAYS);
         let closed_at = |a: &Ask| a.answered_at.or(a.updated_at).unwrap_or(a.created_at);
         self.read_entities_with(|rows: &std::collections::HashMap<String, Ask>| {
@@ -671,6 +1076,9 @@ impl RegistryDoc {
             asks.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
             asks
         })
+        .into_iter()
+        .map(|a| joined_ask(a, &actions))
+        .collect()
     }
 
     /// Everything, as `WatchOrchestration` sends it: the newest
@@ -691,6 +1099,12 @@ impl RegistryDoc {
             dumps: self.read_newest_dumps(MAX_DUMPS_IN_STATE),
             settings: self.orchestration_settings(),
             cards,
+            triggers: self.read_triggers(),
+            trigger_states: self.read_trigger_states(),
+            flows: self.read_flows(),
+            flow_runs: self.read_current_flow_runs(),
+            defaults: self.default_grants(),
+            bot_states: self.read_bot_states(),
         }
     }
 }
@@ -705,6 +1119,136 @@ mod tests {
         DateTime::from_timestamp_millis(ms).unwrap()
     }
 
+    /// A row as a build from before bots writes it back: the fields its
+    /// types know, every other one cleared.
+    fn old_write<T: Serialize>(doc: &mut RegistryDoc, kind: &str, id: &str, value: &T) {
+        #[derive(Debug, Clone, Serialize, serde::Deserialize)]
+        struct Old(Map<String, Value>);
+        let fields = match serde_json::to_value(value).unwrap() {
+            Value::Object(map) => map,
+            _ => unreachable!(),
+        };
+        let current = doc.overlay_row(kind, id).map(|r| r.fields).unwrap_or_default();
+        let mut set: BTreeMap<String, Value> = fields.clone().into_iter().collect();
+        for key in current.keys() {
+            if !fields.contains_key(key) {
+                set.insert(key.clone(), Value::Null);
+            }
+        }
+        let hlc = doc.next_hlc();
+        doc.enqueue_ops(vec![RowOp { kind: kind.to_owned(), id: id.to_owned(), op: OpKind::Upsert, set: Some(set), hlc, clocks: None }]);
+    }
+
+    #[test]
+    fn an_older_builds_writes_keep_a_bots_grants_its_crewlessness_the_defaults_and_held_actions() {
+        let mut doc = RegistryDoc::new("dev-a");
+        let mut bot = orchestrator("b1");
+        bot.crew = None;
+        bot.grants.skills = Some(vec!["triage".into()]);
+        bot.limits.turns_per_day = Some(9);
+        doc.upsert_orchestrator(&bot);
+        let defaults = Grants { skills: Some(vec![]), ..Default::default() };
+        doc.set_default_grants(&defaults);
+        doc.upsert_orchestration_settings(&OrchestrationSettings::default());
+        // An older build renames it: its type has a crew policy, no grants.
+        let mut old = serde_json::to_value(&bot).unwrap();
+        old["name"] = json!("Renamed");
+        old["crew"] = json!({});
+        for gone in ["grants", "limits"] {
+            old.as_object_mut().unwrap().remove(gone);
+        }
+        old_write(&mut doc, KIND_ORCHESTRATORS, "b1", &old);
+        let read = doc.orchestrator("b1").unwrap();
+        assert_eq!(read.name, "Renamed");
+        assert!(read.crew.is_none(), "still a bot without a crew");
+        assert_eq!((read.grants, read.limits), (bot.grants.clone(), bot.limits.clone()));
+        // Its settings and an ask, written back without what it doesn't know.
+        old_write(&mut doc, KIND_SETTINGS, SETTINGS_ROW, &json!({ "id": SETTINGS_ROW, "crewAutoArchive": false }));
+        assert_eq!(doc.default_grants(), defaults);
+        let head = ActionHead {
+            id: "act".into(),
+            label: "send".into(),
+            server: "gmail".into(),
+            tool: "send".into(),
+            args_preview: json!({}),
+            exec_on: "dev-a".into(),
+            expires_at: ts(9_000),
+            digest: "d".into(),
+            state: ActionState::Held,
+            outcome: None,
+            truncated: false,
+        };
+        let ask: Ask = serde_json::from_value(json!({ "id": "a1", "fromChat": "b1", "kind": "approval", "question": "Send?",
+            "state": "open", "createdAt": "2026-12-10T08:00:00Z" })).unwrap();
+        doc.upsert_ask(&Ask { action: Some(head.clone()), ..ask.clone() });
+        old_write(&mut doc, KIND_ASKS, "a1", &json!({ "id": "a1", "fromChat": "b1", "kind": "approval", "question": "Send?",
+            "state": "open", "createdAt": "2026-12-10T08:00:00Z", "urgent": true }));
+        assert_eq!(doc.ask("a1").unwrap().action, Some(head.clone()));
+        assert_eq!(doc.read_orchestration().asks[0].action, Some(head));
+        // A row from before bots, with no bot row: an orchestrator.
+        let mut legacy = serde_json::to_value(orchestrator("o2")).unwrap();
+        legacy.as_object_mut().unwrap().remove("crew");
+        old_write(&mut doc, KIND_ORCHESTRATORS, "o2", &legacy);
+        assert!(doc.orchestrator("o2").unwrap().has_crew());
+    }
+
+    #[test]
+    fn old_ended_runs_and_old_closed_approvals_held_actions_are_let_go_of() {
+        use zeron_proto::orchestration::flow::{FlowRun, RunState, Workflow};
+        let mut doc = RegistryDoc::new("dev-a");
+        let now = Utc::now();
+        let run = |i: i64, state: RunState, days: i64| FlowRun {
+            id: format!("r{i}"),
+            flow_id: "f".into(),
+            bot_id: "b".into(),
+            started_by: Default::default(),
+            taint: None,
+            flow: Workflow { version: 2, name: "F".into(), next_id: 1, nodes: vec![], edges: vec![] },
+            task: "T".into(),
+            state,
+            cards: Default::default(),
+            returns: Default::default(),
+            threads: Default::default(),
+            asks: Default::default(),
+            at: None,
+            reason: None,
+            started_at: now - chrono::TimeDelta::days(days) + chrono::TimeDelta::minutes(i),
+            ended_at: None,
+        };
+        for i in 0..14 {
+            doc.upsert_flow_run(&run(i, RunState::Finished, 60));
+        }
+        doc.upsert_flow_run(&run(99, RunState::Running, 90));
+        let head = |id: &str| ActionHead {
+            id: id.into(),
+            label: "l".into(),
+            server: "s".into(),
+            tool: "t".into(),
+            args_preview: json!({}),
+            truncated: false,
+            exec_on: "dev-a".into(),
+            expires_at: now,
+            digest: "d".into(),
+            state: ActionState::Done,
+            outcome: None,
+        };
+        let ask = |id: &str, open: bool, days: i64| -> Ask {
+            let mut a: Ask = serde_json::from_value(json!({ "id": id, "fromChat": "b", "kind": "approval", "question": "?",
+                "state": if open { "open" } else { "answered" }, "createdAt": now - chrono::TimeDelta::days(days) })).unwrap();
+            a.action = Some(head(id));
+            a
+        };
+        doc.upsert_ask(&ask("old", false, 60));
+        doc.upsert_ask(&ask("open", true, 60));
+        doc.upsert_ask(&ask("recent", false, 1));
+        doc.prune_bots(now);
+        let left: Vec<String> = (0..14).map(|i| format!("r{i}")).filter(|id| doc.flow_run(id).is_some()).collect();
+        assert_eq!(left.len(), 10, "the ten newest ended: {left:?}");
+        assert!(doc.flow_run("r99").is_some(), "a live run stays");
+        assert!(doc.ask("old").unwrap().action.is_none());
+        assert!(doc.ask("open").unwrap().action.is_some() && doc.ask("recent").unwrap().action.is_some());
+    }
+
     fn orchestrator(id: &str) -> Orchestrator {
         Orchestrator {
             id: id.into(),
@@ -716,8 +1260,10 @@ mod tests {
             notes: String::new(),
             hue: seed_hue(id),
             face: None,
-            crew: CrewPolicy::default(),
+            crew: Some(CrewPolicy::default()),
             wake: None,
+            grants: Default::default(),
+            limits: Default::default(),
             paused: false,
             archived: false,
             created_at: ts(1_000),
@@ -875,6 +1421,7 @@ mod tests {
             links: Vec::new(),
             context: None,
             deferred_until: None,
+            action: None,
         };
         doc.upsert_ask(&ask);
         let mut d = dump("d1");

@@ -259,6 +259,7 @@ mod tests {
             links: Vec::new(),
             context: None,
             deferred_until: None,
+            action: None,
         };
         assert!(check_ask_image_count(&big_ask).is_err());
 

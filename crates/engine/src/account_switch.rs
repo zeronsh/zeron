@@ -164,7 +164,7 @@ impl EngineRpc {
         }
 
         let configs = (to_harness != harness).then(|| {
-            let crew = self.limit_orchestrator(chat_id).map(|o| o.crew);
+            let crew = self.limit_orchestrator(chat_id).map(|o| o.crew_policy());
             let model = crew.filter(|c| c.harness.as_deref() == Some(to_harness.as_str())).and_then(|c| c.model);
             let set = zeron_proto::ChatConfig {
                 harness: to_harness,
@@ -314,7 +314,7 @@ impl EngineRpc {
     }
 
     fn limit_policy(&self, chat_id: &str) -> Option<LimitPolicy> {
-        self.limit_orchestrator(chat_id).map(|o| o.crew.on_limit)
+        self.limit_orchestrator(chat_id).map(|o| o.crew_policy().on_limit)
     }
 
     /// This device's accounts, with usage probed again first when any of

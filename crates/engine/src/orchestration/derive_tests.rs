@@ -90,7 +90,7 @@ pub(crate) fn finished(at: DateTime<Utc>) -> ThreadFact {
 }
 
 pub(crate) fn owner() -> Owner {
-    Owner { wakeable: true, live: false, started_at: None, ended_at: None, nudged_at: None }
+    Owner { wakeable: true, crew: true, live: false, started_at: None, ended_at: None, nudged_at: None }
 }
 
 pub(crate) fn ask(id: &str, origin: AskOrigin, at: DateTime<Utc>) -> Ask {
@@ -1428,4 +1428,20 @@ fn a_usage_limit_whose_reset_passed_says_its_resume_is_queued() {
     assert_eq!((d.place, d.status), (Place::Running, CardStatus::Limited));
     assert_eq!(d.until, None, "never a time in the past");
     assert_eq!(d.note.as_deref(), Some(RESUMING_SHORTLY));
+}
+
+#[test]
+fn a_bot_without_a_crew_waits_on_its_next_turn_and_is_never_nudged() {
+    // The bot worked the card in its own chat (its worker, counted only
+    // while in a turn), then rested.
+    let mut c = Case::new();
+    c.item.threads = vec![];
+    c.owner = Some(Owner { crew: false, ended_at: Some(mins(5)), ..owner() });
+    for at in [mins(10), mins(60), mins(600)] {
+        let d = c.step(at);
+        assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Idle), "{at}");
+        assert_eq!(d.note.as_deref(), Some(BOT_WAITING));
+        assert!(!d.acts.iter().any(|a| matches!(a, Act::StallBegin | Act::Nudge)), "{at}: {:?}", d.acts);
+    }
+    assert!(c.row.stall.is_none() && c.asks.is_empty());
 }

@@ -304,6 +304,7 @@ pub(crate) fn plan(
         links: found.links.clone(),
         context: found.context.clone(),
         deferred_until: None,
+        action: None,
     })
 }
 

@@ -185,6 +185,7 @@ impl VaultConnectionView {
             last_error: self.last_error.clone(),
             scopes: self.scopes.clone(),
             updated_at: self.updated_at,
+            enforced: true,
         }
     }
 }

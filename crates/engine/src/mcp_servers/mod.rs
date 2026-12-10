@@ -50,6 +50,7 @@ pub fn handles(method: &str) -> bool {
         method,
         methods::WATCH_MCP_SERVERS
             | methods::LIST_MCP_SERVERS
+            | methods::LIST_MCP_SERVER_TOOLS
             | methods::UPSERT_MCP_SERVER
             | methods::SET_MCP_SERVER_ENABLED
             | methods::DELETE_MCP_SERVER
@@ -144,6 +145,135 @@ pub struct McpServers {
     answering: Mutex<std::collections::HashSet<String>>,
     windows: Arc<std::sync::atomic::AtomicUsize>,
     pool: std::sync::OnceLock<Arc<pool::McpClientPool>>,
+    /// The engine's say on a run's connector calls (what its bot may use).
+    action_gate: std::sync::OnceLock<Arc<dyn zeron_mcp::ActionGate>>,
+}
+
+/// The pool with the engine's gate before every call: a call the run's bot
+/// may not make is refused, one that asks the person is held (its answer
+/// what the agent reads).
+struct GatedPool {
+    servers: Arc<McpServers>,
+}
+
+impl zeron_mcp::ActionGate for McpServers {
+    fn gate(
+        &self,
+        chat_id: &str,
+        server: &str,
+        tool: &str,
+        arguments: &Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = zeron_mcp::Gate> + Send>> {
+        match self.action_gate.get() {
+            Some(gate) => gate.gate(chat_id, server, tool, arguments),
+            None => Box::pin(async { zeron_mcp::Gate::Go }),
+        }
+    }
+
+    fn governs(&self, chat_id: &str) -> bool {
+        self.action_gate.get().is_some_and(|g| g.governs(chat_id))
+    }
+
+    fn withholds(&self, chat_id: &str, server_id: &str) -> bool {
+        self.action_gate.get().is_some_and(|g| g.withholds(chat_id, server_id))
+    }
+
+    fn off(&self, chat_id: &str, server_id: &str, tool: &str, read_only: Option<bool>) -> bool {
+        self.action_gate.get().is_some_and(|g| g.off(chat_id, server_id, tool, read_only))
+    }
+
+    fn tier(&self, chat_id: &str) -> u8 {
+        self.action_gate.get().map_or(0, |g| g.tier(chat_id))
+    }
+
+    fn offs(&self, chat_id: &str, tools: &[(String, String, Option<bool>)]) -> Vec<bool> {
+        match self.action_gate.get() {
+            Some(gate) => gate.offs(chat_id, tools),
+            None => vec![false; tools.len()],
+        }
+    }
+}
+
+impl zeron_mcp::ExternalMcpPool for GatedPool {
+    fn list_servers(&self) -> zeron_mcp::PoolFuture<Vec<zeron_mcp::PooledServerInfo>> {
+        self.servers.pool().list_servers()
+    }
+
+    fn ready_server_names(&self) -> Vec<String> {
+        self.servers.pool().ready_server_names()
+    }
+
+    fn list_tools(
+        &self,
+        scope: &zeron_mcp::pool::SessionScope,
+        server: Option<String>,
+        search: Option<String>,
+        refresh: bool,
+    ) -> zeron_mcp::PoolFuture<Result<Vec<zeron_mcp::PooledToolSummary>, String>> {
+        use zeron_mcp::ActionGate as _;
+        let (servers, scope) = (self.servers.clone(), scope.clone());
+        Box::pin(async move {
+            let pool = servers.pool();
+            let tools = pool.list_tools(&scope, server, search, refresh).await?;
+            // (A bot isn't offered a tool that is off for it.)
+            let Some(chat) = scope.chat_id.as_deref().filter(|c| !c.is_empty() && servers.governs(c)) else {
+                return Ok(tools);
+            };
+            // (Its turn is judged once for them all.)
+            let ids: Vec<Option<String>> = tools
+                .iter()
+                .map(|t| pool.resolve_id(&t.server).ok())
+                .collect();
+            let asked: Vec<(String, String, Option<bool>)> = tools
+                .iter()
+                .zip(&ids)
+                .filter_map(|(t, id)| Some((id.clone()?, t.name.clone(), t.read_only)))
+                .collect();
+            let mut off = servers.offs(chat, &asked).into_iter();
+            Ok(tools
+                .into_iter()
+                .zip(ids)
+                .filter(|(_, id)| id.is_some() && !off.next().unwrap_or(true))
+                .map(|(t, _)| t)
+                .collect())
+        })
+    }
+
+    fn tool_schema(
+        &self,
+        scope: &zeron_mcp::pool::SessionScope,
+        server: String,
+        tool: String,
+    ) -> zeron_mcp::PoolFuture<Result<zeron_mcp::PooledToolSchema, String>> {
+        self.servers.pool().tool_schema(scope, server, tool)
+    }
+
+    fn call_tool(
+        &self,
+        scope: &zeron_mcp::pool::SessionScope,
+        server: String,
+        tool: String,
+        arguments: Value,
+    ) -> zeron_mcp::PoolFuture<Result<zeron_mcp::PooledCallResult, String>> {
+        use zeron_mcp::ActionGate as _;
+        let (servers, scope) = (self.servers.clone(), scope.clone());
+        Box::pin(async move {
+            if let Some(chat) = scope.chat_id.as_deref().filter(|c| !c.is_empty()) {
+                match servers.gate(chat, &server, &tool, &arguments).await {
+                    zeron_mcp::Gate::Go => {}
+                    zeron_mcp::Gate::Refuse(why) => return Err(why),
+                    zeron_mcp::Gate::Held(said) => {
+                        return Ok(zeron_mcp::PooledCallResult {
+                            content: vec![serde_json::json!({ "type": "text", "text": said })],
+                            structured_content: None,
+                            is_error: false,
+                        });
+                    }
+                }
+            }
+            servers.pool().call_tool(&scope, server, tool, arguments).await
+        })
+    }
 }
 
 impl McpServers {
@@ -207,6 +337,7 @@ impl McpServers {
             answering: Mutex::default(),
             windows: Arc::default(),
             pool: std::sync::OnceLock::new(),
+            action_gate: std::sync::OnceLock::new(),
         });
 
         manager.publish_snapshot();
@@ -252,6 +383,7 @@ impl McpServers {
             answering: Mutex::default(),
             windows: Arc::default(),
             pool: std::sync::OnceLock::new(),
+            action_gate: std::sync::OnceLock::new(),
         });
         manager.publish_snapshot();
         manager
@@ -321,15 +453,21 @@ impl McpServers {
             .clone()
     }
 
+    /// The pool a run's calls go through: each call passes the engine's
+    /// gate first ([`Self::set_action_gate`]).
     pub fn external_pool(self: &Arc<Self>) -> Arc<dyn zeron_mcp::ExternalMcpPool> {
-        self.pool()
+        Arc::new(GatedPool { servers: self.clone() })
+    }
+
+    pub fn set_action_gate(&self, gate: Arc<dyn zeron_mcp::ActionGate>) {
+        let _ = self.action_gate.set(gate);
     }
 
     pub(super) fn local_server(&self, id: &str) -> Option<LocalMcpServer> {
         self.local_store.get(id)
     }
 
-    pub(super) fn config_revision(&self, id: &str) -> Option<u64> {
+    pub(crate) fn config_revision(&self, id: &str) -> Option<u64> {
         if let Some(local) = self.local_store.get(id) {
             return Some(local.config_revision);
         }
@@ -929,20 +1067,24 @@ impl McpServers {
         endpoint: Option<&zeron_mcp::http::McpHttpServer>,
         origin: Option<&zeron_mcp::Origin>,
     ) -> (Vec<McpServer>, Vec<zeron_mcp::http::Grant>) {
-        self.build_extra_mcp_servers(endpoint, origin, true)
+        let chat = origin.and_then(|o| o.chat_id.as_deref());
+        self.build_extra_mcp_servers(endpoint, origin, chat, true)
     }
 
+    /// What [`Self::extra_mcp_servers`] hands `chat`'s run, without grants.
     pub fn extra_mcp_server_descriptors(
         &self,
         endpoint: Option<&zeron_mcp::http::McpHttpServer>,
+        chat: Option<&str>,
     ) -> Vec<McpServer> {
-        self.build_extra_mcp_servers(endpoint, None, false).0
+        self.build_extra_mcp_servers(endpoint, None, chat, false).0
     }
 
     fn build_extra_mcp_servers(
         &self,
         endpoint: Option<&zeron_mcp::http::McpHttpServer>,
         origin: Option<&zeron_mcp::Origin>,
+        chat: Option<&str>,
         mint_grants: bool,
     ) -> (Vec<McpServer>, Vec<zeron_mcp::http::Grant>) {
         let mut out = Vec::new();
@@ -967,6 +1109,10 @@ impl McpServers {
                 .unwrap_or_else(|| id.to_owned())
         };
 
+        let withheld = |id: &str| {
+            use zeron_mcp::ActionGate as _;
+            chat.is_some_and(|chat| self.withholds(chat, id))
+        };
         let make_gateway_server =
             |id: &str| -> Option<(McpServer, Option<zeron_mcp::http::Grant>)> {
                 let ep = endpoint?;
@@ -1038,6 +1184,12 @@ impl McpServers {
                     let Some(command) = server.command.filter(|c| !c.trim().is_empty()) else {
                         continue;
                     };
+                    // A local program runs past every gate: a bot whose
+                    // grants ask or refuse anything of it reaches it only
+                    // through Zeron's pool, which judges each call.
+                    if withheld(&server.id) {
+                        continue;
+                    }
                     if !seen.insert(server.id.clone()) {
                         continue;
                     }
@@ -1093,6 +1245,30 @@ impl McpServers {
                 let caller = zeron_rpc::caller();
                 let snap = self.refresh().await;
                 to_unary(&shown_to(&caller, snap))
+            }
+            methods::LIST_MCP_SERVER_TOOLS => {
+                #[derive(serde::Deserialize)]
+                struct Params {
+                    id: String,
+                }
+                let p: Params = parse_params(params)?;
+                let pool = self.pool();
+                let tools = zeron_mcp::ExternalMcpPool::list_tools(&*pool, &Default::default(), Some(format!("id:{}", p.id)), None, false)
+                    .await
+                    .map_err(RpcError::Failed)?;
+                // (A tool's read-only hint is its server's own claim, not
+                // checked: the app says so where it decides a default.)
+                let tools: Vec<Value> = tools
+                    .into_iter()
+                    .map(|t| {
+                        let mut v = serde_json::to_value(&t).unwrap_or_default();
+                        if t.read_only.is_some() {
+                            v["readOnlyFrom"] = serde_json::json!("server");
+                        }
+                        v
+                    })
+                    .collect();
+                to_unary(&tools)
             }
             methods::UPSERT_MCP_SERVER => {
                 let req: UpsertMcpServerRequest = parse_params(params)?;
@@ -2112,6 +2288,15 @@ mod tests {
             assert!(handles(m), "expected handles({m}) == true");
         }
         assert!(!handles(methods::LIST_PLUGINS));
+    }
+
+    #[tokio::test]
+    async fn a_connectors_tools_are_listed_by_its_id_and_an_unknown_one_is_refused() {
+        let (_dir, mgr) = local_manager();
+        assert!(handles(methods::LIST_MCP_SERVER_TOOLS));
+        let refused = mgr.handle_rpc(methods::LIST_MCP_SERVER_TOOLS, serde_json::json!({ "id": "nope" })).await;
+        assert!(refused.is_err());
+        assert!(mgr.handle_rpc(methods::LIST_MCP_SERVER_TOOLS, serde_json::json!({})).await.is_err(), "an id");
     }
 
     #[tokio::test]

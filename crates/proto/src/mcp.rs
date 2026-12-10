@@ -97,6 +97,12 @@ pub struct McpServerView {
     pub last_error: Option<String>,
     pub scopes: Vec<String>,
     pub updated_at: i64,
+    /// A bot's calls of it are always judged against its grants (held for
+    /// the person, or refused): it is reached through Zeron's gateway or
+    /// pool. A local program isn't: a run with a shell can start it itself,
+    /// so the app says approval isn't enforced for it.
+    #[serde(default)]
+    pub enforced: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -216,6 +216,19 @@ pub struct Injected {
     pub route_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// An event for a bot: the trigger it fired, how far it is trusted
+    /// ("person", "agent", "external"), and how many messages between bots
+    /// led to it. Stamped by the engine from the caller, never the payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hops: Option<u8>,
+    /// The bots whose grants judged the turn that sent it: they judge the
+    /// turn it starts too (the strictest of them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bots: Vec<String>,
 }
 
 pub mod injected {
@@ -230,6 +243,15 @@ pub mod injected {
     pub const BOARD_CHECK: &str = "board_check";
     pub const RESUMED: &str = "resumed";
     pub const LIMIT_RESET: &str = "limit_reset";
+    pub const TRIGGER: &str = "trigger";
+    pub const BOT_MESSAGE: &str = "bot_message";
+    /// What came of a held action the person answered (approved, sent
+    /// back, dismissed, expired).
+    pub const APPROVAL: &str = "approval";
+    /// How far an event is trusted.
+    pub const PERSON: &str = "person";
+    pub const AGENT: &str = "agent";
+    pub const EXTERNAL: &str = "external";
 }
 
 impl Injected {
@@ -289,6 +311,48 @@ impl Injected {
     }
     pub fn scheduled() -> Self {
         Self::of(injected::SCHEDULED)
+    }
+    /// What a bot's trigger fired with (`by`: the chat it came from).
+    pub fn trigger(trigger_id: &str, by: Option<&str>, taint: &str, hops: u8) -> Self {
+        Self {
+            trigger_id: Some(trigger_id.to_owned()),
+            by: by.map(str::to_owned),
+            taint: Some(taint.to_owned()),
+            hops: Some(hops),
+            ..Self::of(injected::TRIGGER)
+        }
+    }
+    /// A bot's message to another bot, no trigger of the receiver's on it.
+    pub fn bot_message(by: &str, hops: u8) -> Self {
+        Self {
+            by: Some(by.to_owned()),
+            taint: Some(injected::AGENT.to_owned()),
+            hops: Some(hops),
+            ..Self::of(injected::BOT_MESSAGE)
+        }
+    }
+    /// What came of held action `action_id` (its ask `ask_id`) of `chat_id`.
+    pub fn approval(ask_id: &str, chat_id: &str, action_id: &str) -> Self {
+        Self {
+            ask_id: Some(ask_id.to_owned()),
+            chat_id: Some(chat_id.to_owned()),
+            item_id: Some(action_id.to_owned()),
+            by: Some("you".to_owned()),
+            ..Self::of(injected::APPROVAL)
+        }
+    }
+    /// Whether a turn this starts answers to a bot: it came from a bot or a
+    /// trigger, or past the person.
+    pub fn governs(&self) -> bool {
+        !self.bots.is_empty()
+            || matches!(
+                self.kind.as_str(),
+                injected::BOT_MESSAGE | injected::TRIGGER
+            )
+            || matches!(
+                self.taint.as_deref(),
+                Some(injected::AGENT | injected::EXTERNAL)
+            )
     }
     pub fn board_check<I: IntoIterator<Item = S>, S: Into<String>>(item_ids: I) -> Self {
         Self {

@@ -223,7 +223,7 @@ impl EngineRpc {
         let Some(orch) = self.active_orchestration() else { return LimitPolicy::default() };
         let role = orch.role_of(chat);
         let Some(id) = role.orchestrator_id() else { return LimitPolicy::default() };
-        orch.orchestrator(id).filter(|o| !o.archived).map(|o| o.crew.on_limit).unwrap_or_default()
+        orch.orchestrator(id).filter(|o| !o.archived).map(|o| o.crew_policy().on_limit).unwrap_or_default()
     }
 
     async fn limit_switch(&self, chat: &str, limit: &SessionLimit) -> Option<SwitchedAccount> {

@@ -29,6 +29,7 @@ use zeron_proto::orchestration::{
 
 use crate::workspace_host::WorkspaceHost;
 
+pub(crate) mod actions;
 pub(crate) mod ask_images;
 pub(crate) mod brain;
 pub(crate) mod crew_archive;
@@ -40,6 +41,7 @@ pub(crate) mod ops;
 pub(crate) mod one_shots;
 pub(crate) mod queue;
 pub(crate) mod progress;
+pub(crate) mod propose;
 pub mod report;
 pub(crate) mod board;
 pub(crate) mod board_cards;
@@ -64,9 +66,13 @@ pub(crate) async fn on(core: crate::EngineCore) -> crate::EngineCore {
     core
 }
 #[cfg(test)]
+mod bots_tests;
+#[cfg(test)]
 mod flow_tests;
 #[cfg(test)]
 mod switch_tests;
+#[cfg(test)]
+mod turns_tests;
 
 pub use comms::CommBus;
 pub use switch::OrchestrationSwitch;

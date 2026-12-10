@@ -131,7 +131,7 @@ impl EngineRpc {
         if o.paused {
             return Some(format!("{} is paused", o.name));
         }
-        let max = o.crew.max_running?;
+        let max = o.crew.as_ref()?.max_running?;
         let running = self.crew_running(&o.id);
         (running >= max as usize).then(|| format!("{}'s crew is full: {running} of {max} working", o.name))
     }
@@ -236,6 +236,28 @@ impl EngineRpc {
             }
             return Ok(json!({ "id": card.id, "threadId": thread }));
         }
+        // A bot without a crew works its cards itself: the card is sent to
+        // its own chat, which is its worker.
+        if let Some(bot) = owner.as_ref().filter(|o| !o.has_crew()) {
+            let now = Utc::now();
+            let known = self.known_change_requests();
+            orch.workspace().write_orchestration(|doc| -> Result<(), RpcError> {
+                let live_card = doc
+                    .work_item(&card.id)
+                    .filter(|i| !i.removed)
+                    .ok_or_else(|| failed(format!("No board item {}", card.id)))?;
+                Self::authorize_start_in_doc(doc, who, &live_card)?;
+                Self::with_card_in_doc(doc, &known, &card.id, now, |row, item| {
+                    item.waiting = None;
+                    item.state = zeron_proto::orchestration::WorkState::Active;
+                    row.held = false;
+                    row.work_at = Some(now);
+                });
+                Ok(())
+            })?;
+            deliver(self, &bot.id, &first_prompt(&card), None, When::Next, None)?;
+            return Ok(json!({ "id": card.id, "threadId": bot.id }));
+        }
         if let Some(o) = &owner
             && !force
             && let Some(waiting) = self.crew_full(o)
@@ -270,7 +292,8 @@ impl EngineRpc {
         let (harness, model) = agent.unwrap_or_else(|| {
             owner
                 .as_ref()
-                .map(|o| (o.crew.harness.clone(), o.crew.model.clone()))
+                .and_then(|o| o.crew.as_ref())
+                .map(|c| (c.harness.clone(), c.model.clone()))
                 .unwrap_or_default()
         });
         self.create_chat_for(
@@ -379,7 +402,8 @@ impl EngineRpc {
     /// best project for its text.
     fn card_place(&self, card: &WorkItem, owner: Option<&Orchestrator>, text: &str) -> (Option<String>, Option<String>) {
         let allowed = |device: &Option<String>| {
-            owner.is_none_or(|o| o.crew.devices.is_empty() || device.as_ref().is_some_and(|d| o.crew.devices.contains(d)))
+            owner.and_then(|o| o.crew.as_ref())
+                .is_none_or(|c| c.devices.is_empty() || device.as_ref().is_some_and(|d| c.devices.contains(d)))
         };
         if card.space_id.is_some() || card.device_id.is_some() {
             match self.place(text, card.space_id.clone(), card.device_id.clone()) {
@@ -389,7 +413,7 @@ impl EngineRpc {
             }
         }
         if let Some(o) = owner {
-            if let Some(device) = o.crew.devices.first() {
+            if let Some(device) = o.crew.as_ref().and_then(|c| c.devices.first()) {
                 return (None, Some(device.clone()));
             }
             if let Ok(Some(chat)) = self.workspace_host().chat(&o.id) {
@@ -408,7 +432,7 @@ impl EngineRpc {
         if o.kind != OrchestratorKind::Standard || o.archived || o.paused {
             return Vec::new();
         }
-        let Some(max) = o.crew.max_running else {
+        let Some(max) = o.crew.as_ref().and_then(|c| c.max_running) else {
             return Vec::new();
         };
         let free = (max as usize).saturating_sub(self.crew_running(orchestrator));
@@ -468,7 +492,7 @@ pub(crate) fn start_due(orchestration: &Orchestration, rpc: &EngineRpc) -> Vec<S
         state
             .orchestrators
             .iter()
-            .filter(|o| o.crew.max_running.is_some() && !next_up(&state.items, &state.cards, &o.id).is_empty())
+            .filter(|o| o.crew.as_ref().is_some_and(|c| c.max_running.is_some()) && !next_up(&state.items, &state.cards, &o.id).is_empty())
             .map(|o| o.id.clone())
             .collect()
     });

@@ -4,8 +4,11 @@
 //! JSON of Orchestrator Builder, the Zeron plugin by Master0fFate, so a team
 //! made there runs here; a Gate step (the person's approval) is Zeron's own.
 //!
-//! The flow is the orchestrator's (`Orchestrator::workflow`); a run of it
-//! (`Orchestrator::flow_run`) is a card per step on its board, each step's
+//! A bot has any number of flows, each a row of its own ([`Flow`], registry
+//! kind `flows`), and runs of them ([`FlowRun`], registry kind `flowRuns`,
+//! written by the bot's host); an older row's one flow and run
+//! (`Orchestrator::workflow`, `Orchestrator::flow_run`) are read once into
+//! the first of each. A run is a card per step on its board, each step's
 //! card carrying where it stands in the flow (`WorkItem::flow`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -59,6 +62,38 @@ pub struct FlowNode {
     /// Its thread's model ("" = the crew's).
     #[serde(default)]
     pub model: String,
+    /// What a bot or crew step may use for this step (never more than the
+    /// bot has); `None` = all the bot may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uses: Option<StepUses>,
+    /// An Action step's call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ActionCall>,
+    /// The device the step runs on; `None` = the bot's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+}
+
+/// The skills (by name) and connectors (by server id) a step may use.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepUses {
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub connectors: Vec<String>,
+}
+
+/// One tool of a connector, run without a model. A string argument may take
+/// an earlier step's output: `{{steps.<step id>.output}}`, or the run's task,
+/// `{{task}}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionCall {
+    pub server: String,
+    pub tool: String,
+    #[serde(default)]
+    pub args: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -75,20 +110,28 @@ pub enum NodeKind {
     Researcher,
     /// The person approves before it goes on.
     Gate,
+    /// The bot does it, in its own chat.
+    Bot,
+    /// One connector tool, run without a model ([`FlowNode::action`]).
+    Action,
     Finish,
     #[serde(other)]
     Other,
 }
 
 impl NodeKind {
-    /// A step a crew thread works (not the entry, a gate or the finish).
+    /// A step a crew thread works: one of the crew step's presets (not the
+    /// entry, a gate, the finish, a bot or an action step).
     pub fn is_role(self) -> bool {
-        !matches!(self, NodeKind::Entry | NodeKind::Gate | NodeKind::Finish | NodeKind::Other)
+        !matches!(
+            self,
+            NodeKind::Entry | NodeKind::Gate | NodeKind::Finish | NodeKind::Bot | NodeKind::Action | NodeKind::Other
+        )
     }
 
     /// A step that gets a card on the board.
     pub fn has_card(self) -> bool {
-        self.is_role() || self == NodeKind::Gate
+        self.is_role() || matches!(self, NodeKind::Gate | NodeKind::Bot | NodeKind::Action)
     }
 }
 
@@ -120,11 +163,63 @@ pub enum FlowResult {
     Fail,
 }
 
-/// A run of an orchestrator's flow.
+/// One of a bot's flows. Synced (registry kind `flows`), written by the
+/// person.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Flow {
+    pub id: String,
+    pub bot_id: String,
+    /// Its steps (its name is the workflow's).
+    pub workflow: Workflow,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Who started a run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum StartedBy {
+    #[default]
+    Person,
+    /// The trigger of this id.
+    Trigger { id: String },
+    #[serde(other)]
+    Other,
+}
+
+impl StartedBy {
+    fn is_person(&self) -> bool {
+        *self == StartedBy::Person
+    }
+}
+
+/// A run of a bot's flow. Synced (registry kind `flowRuns`), written by the
+/// bot's host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlowRun {
     pub id: String,
+    /// Its flow's and its bot's ids ("" in a run read from an older row's
+    /// `flowRun`, before it was given them).
+    #[serde(default)]
+    pub flow_id: String,
+    #[serde(default)]
+    pub bot_id: String,
+    #[serde(default, skip_serializing_if = "StartedBy::is_person")]
+    pub started_by: StartedBy,
+    /// How far what started it is trusted ("person", "agent", "external"):
+    /// every step of the run carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taint: Option<String>,
     /// The flow as it was when the run started (later edits don't change it).
     pub flow: Workflow,
     /// What the run is for, in the person's words.
@@ -328,8 +423,13 @@ pub fn check(flow: &Workflow) -> Vec<String> {
         if !reached.contains(n.id.as_str()) {
             out.push(format!("{}: not reached from the entry", n.name));
         }
-        if n.kind.is_role() && n.instructions.trim().is_empty() {
+        if (n.kind.is_role() || n.kind == NodeKind::Bot) && n.instructions.trim().is_empty() {
             out.push(format!("{}: add instructions", n.name));
+        }
+        if n.kind == NodeKind::Action
+            && n.action.as_ref().is_none_or(|a| a.server.trim().is_empty() || a.tool.trim().is_empty())
+        {
+            out.push(format!("{}: choose a connector's tool", n.name));
         }
         if !n.model.is_empty() && n.harness.is_empty() {
             out.push(format!("{}: choose an agent for this model", n.name));
@@ -415,6 +515,9 @@ mod tests {
             instructions: if kind.is_role() { format!("Do the {name} part") } else { String::new() },
             harness: String::new(),
             model: String::new(),
+            uses: None,
+            action: None,
+            device_id: None,
         }
     }
 
@@ -464,6 +567,56 @@ mod tests {
         assert_eq!(flow.nodes[0].kind, NodeKind::Entry);
         assert_eq!(flow.edges[2].max_retries, Some(2));
         assert_eq!(serde_json::to_value(NodeKind::Entry).unwrap(), "chief");
+    }
+
+    #[test]
+    fn bot_and_action_steps_read_and_are_checked() {
+        let json = r#"{"version":2,"name":"Triage","next_id":5,"nodes":[
+            {"id":"1","kind":"chief","name":"Starts when"},
+            {"id":"2","kind":"bot","name":"Sort","instructions":"Sort the new issues",
+             "uses":{"skills":["triage"],"connectors":["github"]}},
+            {"id":"3","kind":"action","name":"Notify","action":{"server":"slack","tool":"post",
+             "args":{"text":"{{steps.2.output}}"}},"deviceId":"dev-mac"},
+            {"id":"4","kind":"finish","name":"Finish"}],
+            "edges":[{"from":"1","to":"2"},{"from":"2","to":"3"},{"from":"3","to":"4"}]}"#;
+        let flow: Workflow = serde_json::from_str(json).unwrap();
+        assert_eq!(flow.nodes[1].kind, NodeKind::Bot);
+        assert_eq!(flow.nodes[2].action.as_ref().unwrap().tool, "post");
+        assert_eq!(flow.nodes[2].device_id.as_deref(), Some("dev-mac"));
+        assert!(check(&flow).is_empty(), "{:?}", check(&flow));
+        assert!(!NodeKind::Bot.is_role() && NodeKind::Bot.has_card() && NodeKind::Action.has_card());
+        let back: Workflow = serde_json::from_value(serde_json::to_value(&flow).unwrap()).unwrap();
+        assert_eq!(back, flow);
+        let mut bare = flow.clone();
+        bare.nodes[2].action = None;
+        bare.nodes[1].instructions.clear();
+        let issues = check(&bare);
+        assert!(issues.iter().any(|i| i == "Notify: choose a connector's tool"), "{issues:?}");
+        assert!(issues.iter().any(|i| i == "Sort: add instructions"), "{issues:?}");
+    }
+
+    #[test]
+    fn a_run_from_an_older_row_reads_and_a_flow_row_round_trips() {
+        let run: FlowRun = serde_json::from_value(serde_json::json!({
+            "id": "run-1", "flow": plan_build_review(), "task": "T", "state": "running",
+            "startedAt": "2026-12-10T08:00:00Z",
+        }))
+        .unwrap();
+        assert_eq!((run.flow_id.as_str(), run.bot_id.as_str(), &run.started_by), ("", "", &StartedBy::Person));
+        let by = serde_json::to_value(StartedBy::Trigger { id: "tr-1".into() }).unwrap();
+        assert_eq!(by, serde_json::json!({ "kind": "trigger", "id": "tr-1" }));
+        let row = Flow {
+            id: "fl-1".into(),
+            bot_id: "bot-1".into(),
+            workflow: plan_build_review(),
+            enabled: true,
+            archived: false,
+            created_at: run.started_at,
+            updated_at: run.started_at,
+        };
+        let json = serde_json::to_value(&row).unwrap();
+        assert!(json.get("archived").is_none());
+        assert_eq!(serde_json::from_value::<Flow>(json).unwrap(), row);
     }
 
     #[test]

@@ -345,12 +345,17 @@ pub(crate) fn stall_notice(name: &str, why: CantAct, cards: &[String]) -> (Strin
 }
 
 /// A card's chats: its threads, else (none left) the chats it links: a
-/// thread the crew archive took off it works on it again when messaged.
-fn chats_of(item: &WorkItem) -> Vec<String> {
+/// thread the crew archive took off it works on it again when messaged;
+/// else, for a bot without a crew, the bot's own chat (its worker).
+fn chats_of(item: &WorkItem, owner: Option<&zeron_proto::orchestration::Orchestrator>) -> Vec<String> {
     if !item.threads.is_empty() {
         return item.threads.clone();
     }
-    item.links.iter().filter(|l| l.kind == LinkKind::Chat).map(|l| l.target.clone()).collect()
+    let links: Vec<String> = item.links.iter().filter(|l| l.kind == LinkKind::Chat).map(|l| l.target.clone()).collect();
+    match owner.filter(|o| !o.has_crew() && o.kind == OrchestratorKind::Standard) {
+        Some(bot) if links.is_empty() => vec![bot.id.clone()],
+        _ => links,
+    }
 }
 
 fn rows_of(doc: &zeron_doc::RegistryDoc, id: &str) -> Option<Rows> {
@@ -397,7 +402,7 @@ fn rows_of(doc: &zeron_doc::RegistryDoc, id: &str) -> Option<Rows> {
     }
     let pr_ask = doc.ask(&pr_ask_id(item.orchestrator_id.as_deref()));
     let mut progress = HashMap::new();
-    for chat in chats_of(&item).iter().chain(item.orchestrator_id.iter()) {
+    for chat in chats_of(&item, owner.as_ref()).iter().chain(item.orchestrator_id.iter()) {
         if let Some(p) = doc.progress(chat) {
             progress.insert(chat.clone(), p);
         }
@@ -790,7 +795,7 @@ impl EngineRpc {
         }
         // The chats these cards read: their threads and orchestrators.
         let mut wanted: HashSet<&str> = HashSet::new();
-        let linked: Vec<Vec<String>> = all.iter().map(|r| chats_of(&r.item)).collect();
+        let linked: Vec<Vec<String>> = all.iter().map(|r| chats_of(&r.item, r.owner.as_ref())).collect();
         for (r, chats) in all.iter().zip(&linked) {
             wanted.extend(chats.iter().map(String::as_str));
             wanted.extend(r.item.orchestrator_id.as_deref());
@@ -962,6 +967,7 @@ impl EngineRpc {
                 });
                 Owner {
                     wakeable: o.kind == OrchestratorKind::Standard && !o.paused && !archived && !stopped,
+                    crew: o.has_crew() || o.kind != OrchestratorKind::Standard,
                     live: standing.live(),
                     started_at: session.and_then(|s| s.started_at),
                     ended_at: session.filter(|_| !turn).and_then(|s| s.last_turn_outcome.map(|o| o.finished_at)),
@@ -1199,6 +1205,7 @@ impl EngineRpc {
                             links: item.links.iter().filter(|l| matches!(l.kind, LinkKind::Pr | LinkKind::Branch)).cloned().collect(),
                             context,
                             deferred_until: None,
+                            action: None,
                         };
                         doc.upsert_ask(&ask);
                         new_asks.push(ask.id.clone());
@@ -1460,6 +1467,7 @@ impl EngineRpc {
                     links: Vec::new(),
                     context: None,
                     deferred_until: None,
+                    action: None,
                 },
             };
             if ask.question == question && ask.context.as_deref() == Some(context.as_str()) && ask.links == links {
@@ -1588,6 +1596,7 @@ impl EngineRpc {
                     links: Vec::new(),
                     context: None,
                     deferred_until: None,
+                    action: None,
                 },
             };
             let kind = if options.is_empty() { AskKind::Blocker } else { AskKind::Decision };

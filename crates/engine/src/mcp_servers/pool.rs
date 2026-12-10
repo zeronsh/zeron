@@ -154,6 +154,7 @@ struct RawMcpTool {
     name: String,
     description: String,
     input_schema: Value,
+    read_only: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -754,6 +755,13 @@ impl McpClientPool {
             reaper_wake: Notify::new(),
         });
         Arc::new(Self { inner })
+    }
+
+    /// The id of the connector `query` names, resolved as every call
+    /// resolves it (its agent name, `id:<id>`, its id, or its one display
+    /// name).
+    pub fn resolve_id(&self, query: &str) -> Result<String, String> {
+        self.inner.resolve_server(query).map(|view| view.id)
     }
 
     pub fn invalidate_server(&self, server_id: &str) {
@@ -2808,6 +2816,7 @@ impl PoolInner {
                         name: name.to_owned(),
                         description,
                         input_schema,
+                        read_only: item.pointer("/annotations/readOnlyHint").and_then(Value::as_bool),
                     });
                 }
                 cursor = result
@@ -2990,6 +2999,7 @@ impl ExternalMcpPool for McpClientPool {
                             out.push(PooledToolSummary {
                                 server: server_name.clone(),
                                 name: tool.name.clone(),
+                                read_only: tool.read_only,
                                 description: summarize_description(
                                     &tool.description,
                                     SUMMARY_MAX_CHARS,

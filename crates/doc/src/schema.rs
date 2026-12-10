@@ -6,6 +6,13 @@ use crate::commands::{SessionCommandEntry, SessionCommandStatus};
 use crate::constants::{SESSION_SCHEMA_VERSION, TAIL_MESSAGE_COUNT};
 use crate::parts::{MessagePart, MessageStatus, SubagentStatus};
 
+/// The ended held actions a chat always keeps, however old.
+pub const HELD_KEPT: usize = 50;
+/// The most outside event ids a bot's chat keeps per trigger.
+pub const SEEN_EVENTS_KEPT: usize = 1000;
+/// The most message ids a bot's chat keeps of what its triggers recorded.
+pub const TRIGGERED_KEPT: usize = 500;
+
 pub const SENT_BY_KEPT: usize = 200;
 
 #[derive(Debug, thiserror::Error)]
@@ -710,6 +717,141 @@ impl SessionDoc {
         self.doc
             .get_map("meta")
             .insert("sentBy", serde_json::to_string(&all)?.as_str())?;
+        self.commit();
+        Ok(())
+    }
+
+    /// The messages (by id) a trigger of this bot's chat was recorded for
+    /// (`triggered`, the latest [`TRIGGERED_KEPT`]): each is recorded once.
+    pub fn triggered(&self) -> std::collections::BTreeSet<String> {
+        match self.doc.get_map("meta").get("triggered") {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => {
+                serde_json::from_str::<Vec<String>>(&s).unwrap_or_default().into_iter().collect()
+            }
+            _ => Default::default(),
+        }
+    }
+
+    pub fn note_triggered(&self, ids: &[String]) -> Result<(), DocError> {
+        let mut kept: Vec<String> = match self.doc.get_map("meta").get("triggered") {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => serde_json::from_str(&s).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        kept.extend(ids.iter().cloned());
+        let drop = kept.len().saturating_sub(TRIGGERED_KEPT);
+        kept.drain(..drop);
+        self.doc.get_map("meta").insert("triggered", serde_json::to_string(&kept)?.as_str())?;
+        self.commit();
+        Ok(())
+    }
+
+    /// The outside events (by their own ids) trigger `trigger` of this bot's
+    /// chat has seen (`seenEvents`, the latest [`SEEN_EVENTS_KEPT`]).
+    pub fn seen_events(&self, trigger: &str) -> Vec<String> {
+        match self.doc.get_map("seenEvents").get(trigger) {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => serde_json::from_str(&s).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn note_seen_events(&self, trigger: &str, ids: &[String]) -> Result<(), DocError> {
+        let mut kept = self.seen_events(trigger);
+        kept.extend(ids.iter().cloned());
+        let drop = kept.len().saturating_sub(SEEN_EVENTS_KEPT);
+        kept.drain(..drop);
+        self.doc.get_map("seenEvents").insert(trigger, serde_json::to_string(&kept)?.as_str())?;
+        self.commit();
+        Ok(())
+    }
+
+    /// The dedupe keys trigger `trigger`'s rule let through in this bot's
+    /// chat (`seenKeys`, the latest [`SEEN_EVENTS_KEPT`]): an event whose
+    /// key is among them doesn't fire it again, whichever poll sees it.
+    pub fn seen_keys(&self, trigger: &str) -> Vec<String> {
+        match self.doc.get_map("seenKeys").get(trigger) {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => {
+                serde_json::from_str(&s).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn note_seen_keys(&self, trigger: &str, keys: &[String]) -> Result<(), DocError> {
+        let mut kept = self.seen_keys(trigger);
+        kept.retain(|k| !keys.contains(k));
+        kept.extend(keys.iter().cloned());
+        let drop = kept.len().saturating_sub(SEEN_EVENTS_KEPT);
+        kept.drain(..drop);
+        self.doc
+            .get_map("seenKeys")
+            .insert(trigger, serde_json::to_string(&kept)?.as_str())?;
+        self.commit();
+        Ok(())
+    }
+
+    /// When this bot's chat last sent bot `to` a message (`pairSent`, ms):
+    /// the hour's count between the two, kept across restarts.
+    pub fn pair_sends(&self, to: &str) -> Vec<i64> {
+        match self.doc.get_map("pairSent").get(to) {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => {
+                serde_json::from_str(&s).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn set_pair_sends(&self, to: &str, at: &[i64]) -> Result<(), DocError> {
+        self.doc
+            .get_map("pairSent")
+            .insert(to, serde_json::to_string(at)?.as_str())?;
+        self.commit();
+        Ok(())
+    }
+
+    /// The held actions of this chat's runs (`held`, by id): calls kept for
+    /// the person's approval.
+    pub fn held_actions(&self) -> Vec<zeron_proto::orchestration::HeldAction> {
+        let map = self.doc.get_map("held");
+        map.keys()
+            .filter_map(|id| match map.get(&id) {
+                Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => serde_json::from_str(&s).ok(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn held_action(&self, id: &str) -> Option<zeron_proto::orchestration::HeldAction> {
+        match self.doc.get_map("held").get(id) {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => serde_json::from_str(&s).ok(),
+            _ => None,
+        }
+    }
+
+    /// Forget the held actions that ended (done, failed, expired, refused)
+    /// more than `days` before `now`, past the newest [`HELD_KEPT`] ended.
+    pub fn prune_held(&self, now: chrono::DateTime<chrono::Utc>, days: i64) -> Result<(), DocError> {
+        use zeron_proto::orchestration::ActionState;
+        let mut ended: Vec<_> = self
+            .held_actions()
+            .into_iter()
+            .filter(|a| !matches!(a.state, ActionState::Held | ActionState::Running))
+            .collect();
+        ended.sort_by(|a, b| b.held_at.cmp(&a.held_at));
+        let before = now - chrono::Duration::days(days);
+        let gone: Vec<String> = ended.into_iter().skip(HELD_KEPT).filter(|a| a.held_at < before).map(|a| a.id).collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let map = self.doc.get_map("held");
+        for id in gone {
+            map.delete(&id)?;
+        }
+        self.commit();
+        Ok(())
+    }
+
+    pub fn put_held_action(&self, action: &zeron_proto::orchestration::HeldAction) -> Result<(), DocError> {
+        self.doc.get_map("held").insert(&action.id, serde_json::to_string(action)?.as_str())?;
         self.commit();
         Ok(())
     }

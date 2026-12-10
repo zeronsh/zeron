@@ -6,7 +6,7 @@ use std::{
 };
 use zgx_script::testing::TestApp;
 
-type Sending = Pin<Box<dyn Future<Output = Result<(), Outcome>>>>;
+type Sending = Pin<Box<dyn Future<Output = Result<Json, Outcome>>>>;
 
 fn pending_chat() -> (TestApp, Rc<View>, Sending) {
     let app = TestApp::new(|runtime| {

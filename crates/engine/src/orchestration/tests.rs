@@ -12,9 +12,9 @@ use crate::registry::HarnessRegistry;
 
 /// Where test chats run: another device, so nothing here starts a run of
 /// what's sent to them (the commands stay queued for that host).
-const REMOTE: &str = "dev-remote";
+pub(super) const REMOTE: &str = "dev-remote";
 
-async fn core() -> (tempfile::TempDir, crate::EngineCore) {
+pub(super) async fn core() -> (tempfile::TempDir, crate::EngineCore) {
     let temp = tempfile::tempdir().unwrap();
     let core = crate::EngineCore::assemble_with_profile(
         crate::EngineProfile::local(temp.path()).unwrap(),
@@ -28,19 +28,41 @@ async fn core() -> (tempfile::TempDir, crate::EngineCore) {
     (temp, core)
 }
 
-fn agent(chat: &str) -> Caller {
+pub(super) fn agent(chat: &str) -> Caller {
     Caller::Agent {
         chat: Some(chat.into()),
     }
 }
 
-async fn call(
+/// A new RPC service of `core`'s for one use; the long-lived one a test
+/// keeps (as the app keeps its own) is the engine's again after it.
+pub(super) struct OneRpc {
+    pub rpc: std::sync::Arc<crate::rpc::EngineRpc>,
+    kept: Option<std::sync::Arc<crate::rpc::EngineRpc>>,
+    orchestration: crate::orchestration::Orchestration,
+}
+
+impl Drop for OneRpc {
+    fn drop(&mut self) {
+        if let Some(kept) = &self.kept {
+            self.orchestration.attach_rpc(kept);
+        }
+    }
+}
+
+pub(super) fn one_rpc(core: &crate::EngineCore) -> OneRpc {
+    let kept = core.orchestration.rpc();
+    OneRpc { rpc: core.rpc_service(), kept, orchestration: core.orchestration.clone() }
+}
+
+pub(super) async fn call(
     core: &crate::EngineCore,
     caller: Caller,
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
-    let rpc = core.rpc_service();
+    let one = one_rpc(core);
+    let rpc = one.rpc.clone();
     match with_caller(caller, rpc.handle(method, params)).await {
         Ok(RpcReply::Value(value)) => Ok(value),
         Ok(RpcReply::Stream(mut stream)) => Ok(stream.next().await.unwrap_or(Value::Null)),
@@ -48,14 +70,14 @@ async fn call(
     }
 }
 
-async fn op(core: &crate::EngineCore, caller: Caller, params: Value) -> Result<String, String> {
+pub(super) async fn op(core: &crate::EngineCore, caller: Caller, params: Value) -> Result<String, String> {
     call(core, caller, methods::ORCHESTRATE, params)
         .await
         .map(|v| v["id"].as_str().unwrap_or_default().to_owned())
 }
 
 /// The person's chat on [`REMOTE`], optionally under `parent` as `kind`.
-async fn chat(core: &crate::EngineCore, id: &str, title: &str, parent: Option<(&str, &str)>) {
+pub(super) async fn chat(core: &crate::EngineCore, id: &str, title: &str, parent: Option<(&str, &str)>) {
     let mut params = json!({"op":"createChat", "chatId":id, "deviceId":REMOTE,
         "config":{"harness":"codex","sandbox":"workspace-write"}});
     if let Some((parent, kind)) = parent {
@@ -88,7 +110,7 @@ async fn orchestrator(core: &crate::EngineCore, name: &str) -> String {
 
 /// What was sent to a chat as runs or steers, oldest first.
 /// What the engine said each of `chat`'s sends is (`Injected`), in order.
-fn sent_injected(core: &crate::EngineCore, chat: &str) -> Vec<Option<zeron_doc::Injected>> {
+pub(super) fn sent_injected(core: &crate::EngineCore, chat: &str) -> Vec<Option<zeron_doc::Injected>> {
     let handle = core.doc_host.open(chat).unwrap();
     let commands = handle.doc().read_commands().unwrap().into_iter().filter_map(|c| match c.payload {
         SessionCommandPayload::Run { injected, .. } | SessionCommandPayload::Steer { injected, .. } => Some(injected),
@@ -98,7 +120,7 @@ fn sent_injected(core: &crate::EngineCore, chat: &str) -> Vec<Option<zeron_doc::
     commands.chain(rows).collect()
 }
 
-fn sent(core: &crate::EngineCore, chat: &str) -> Vec<String> {
+pub(super) fn sent(core: &crate::EngineCore, chat: &str) -> Vec<String> {
     let handle = core.doc_host.open(chat).unwrap();
     handle
         .doc()
@@ -167,7 +189,7 @@ async fn an_orchestrator_is_a_chat_with_a_row_and_its_first_prompt_runs() {
     );
     let row = core.orchestration.orchestrator(&id).unwrap();
     assert_eq!(
-        (row.kind, row.hue, row.crew.max_running),
+        (row.kind, row.hue, row.crew_policy().max_running),
         (OrchestratorKind::Standard, seed_hue(&id), Some(2))
     );
     assert_eq!(
@@ -1721,7 +1743,7 @@ async fn a_thread_with_finished_cards_that_asks_waits_on_its_newest_card_and_non
         urgent: false, state: AskState::Open, answer: None, created_at: chrono::Utc::now(), answered_at: None,
         dump_id: Some(dump.clone()), route_id: None, quiet: true, origin: AskOrigin::Tool, turn_id: None,
         updated_at: None, escalated_at: None, answered_via: None,
-        images: Vec::new(), recommendation: None, links: Vec::new(), context: None, deferred_until: None,
+        images: Vec::new(), recommendation: None, links: Vec::new(), context: None, deferred_until: None, action: None,
     };
     // Its newest work ends on a question for the person; the chase opened
     // during that turn (an engine's, not the thread's own `ask`).

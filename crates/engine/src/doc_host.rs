@@ -284,6 +284,7 @@ struct DocHostInner {
     workspace: OnceLock<WorkspaceHost>,
     progress_checks: OnceLock<Arc<dyn Fn(&str) + Send + Sync>>,
     incoming_messages: OnceLock<IncomingMessages>,
+    inbox_waits: OnceLock<InboxWaits>,
     orchestration: OnceLock<crate::orchestration::OrchestrationSwitch>,
     repos: OnceLock<crate::repos::Repos>,
     project_action_runtime: OnceLock<(ProjectActionsStore, Terminals)>,
@@ -480,6 +481,9 @@ const ATTACHMENT_ONLY_PROMPT: &str = "See the attached image(s).";
 const ATTACHMENT_PROMPT_HEADER: &str = "Attached images (local files — open them to view):";
 
 pub(crate) type IncomingMessages = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+/// Whether a message a bot or a trigger sent waits in a chat's queue (its
+/// bot paused, or past its fuses), judged by the chat's host as it drains.
+pub(crate) type InboxWaits = Arc<dyn Fn(&str, &zeron_doc::Injected) -> bool + Send + Sync>;
 
 pub(crate) fn queued_message_prompt(text: &str, attachments: &[String]) -> String {
     if attachments.is_empty() {
@@ -1525,8 +1529,22 @@ impl ChatDocHandle {
         }
     }
 
-    fn injected_for(&self, message_id: &str) -> Option<zeron_doc::Injected> {
+    pub(crate) fn injected_for(&self, message_id: &str) -> Option<zeron_doc::Injected> {
         lock(&self.injected_pending).get(message_id).cloned()
+    }
+
+    /// The engine's stamp on message `message_id`: still to be written with
+    /// it, or on its entry.
+    pub(crate) fn stamp_of(&self, message_id: &str) -> Option<zeron_doc::Injected> {
+        if let Some(stamp) = self.injected_for(message_id) {
+            return Some(stamp);
+        }
+        let entries = self.doc.read_entries_shared().ok()?;
+        let entry = entries.iter().rev().find(|e| e.id == message_id)?;
+        entry.parts.iter().find_map(|p| match p {
+            MessagePart::Injected { injected, .. } => Some(injected.clone()),
+            _ => None,
+        })
     }
 
     pub fn write_user_message(
@@ -1744,6 +1762,7 @@ impl DocHost {
                 workspace: OnceLock::new(),
                 progress_checks: OnceLock::new(),
                 incoming_messages: OnceLock::new(),
+                inbox_waits: OnceLock::new(),
                 orchestration: OnceLock::new(),
                 repos: OnceLock::new(),
                 project_action_runtime: OnceLock::new(),
@@ -2336,6 +2355,20 @@ impl DocHost {
                     "queued message is blocked for editing or review".into(),
                 ));
             }
+            // (A bot's message to a paused bot, or one past its fuses, waits
+            // even when let go by hand: resuming the bot lets it go.)
+            if let Some(stamp) = self.trusted_row_injected(head).filter(|s| s.governs())
+                && self
+                    .inner
+                    .inbox_waits
+                    .get()
+                    .is_some_and(|waits| waits(chat_id, stamp))
+            {
+                return Err(EngineError::Other(
+                    "this bot is paused or past its limits: its messages wait until it takes them"
+                        .into(),
+                ));
+            }
             current_hold_gen
         };
         let Some(sessions) = self.sessions() else {
@@ -2377,6 +2410,9 @@ impl DocHost {
             }
             let head_id = head.id.clone();
             let count = queue.len();
+            // (Its stamp known before the run is set up: what judges its
+            // turn reads it there, before the message is written.)
+            handle.expect_injected(&head_id, self.trusted_row_injected(head));
             if self.taken_by_orchestration(chat_id, &head.text) {
                 let _ = handle.doc.take_queued(&head_id)?;
                 handle.queue_paused.store(false, Ordering::Release);
@@ -2585,6 +2621,10 @@ impl DocHost {
 
     pub(crate) fn set_progress_checks(&self, check: Arc<dyn Fn(&str) + Send + Sync>) {
         let _ = self.inner.progress_checks.set(check);
+    }
+
+    pub(crate) fn set_inbox_waits(&self, waits: InboxWaits) {
+        let _ = self.inner.inbox_waits.set(waits);
     }
 
     pub(crate) fn set_incoming_messages(&self, take: IncomingMessages) {
@@ -5243,8 +5283,9 @@ impl DocHost {
         hold_for_turn_end: bool,
         transfers: Vec<crate::uploads::AttachmentTransfer>,
         config: Option<zeron_proto::ChatConfig>,
+        injected: Option<zeron_doc::Injected>,
     ) -> Result<String, EngineError> {
-        self.queue_message_with(chat_id, text, attachments, hold_for_turn_end, transfers, None, config)
+        self.queue_message_with(chat_id, text, attachments, hold_for_turn_end, transfers, injected, config)
     }
 
     /// The row both of those queue: the engine's `injected` mark and the
@@ -5747,7 +5788,7 @@ impl DocHost {
             ));
         }
         if self.sessions().is_some_and(|sessions| {
-            sessions.defers_to_turn_end(chat_id, None)
+            sessions.defers_to_turn_end(chat_id, None, self.trusted_row_injected(&candidate))
                 || candidate
                     .config
                     .as_ref()
@@ -5829,6 +5870,17 @@ impl DocHost {
                 None => {}
             }
             if sessions.turn_in_flight(&handle.chat_id) {
+                return;
+            }
+            // A bot's or a trigger's message to a bot that is paused or past
+            // its fuses waits, whoever sent it and from where.
+            if let Some(stamp) = self.trusted_row_injected(&head).filter(|s| s.governs())
+                && self
+                    .inner
+                    .inbox_waits
+                    .get()
+                    .is_some_and(|waits| waits(&handle.chat_id, stamp))
+            {
                 return;
             }
             if sessions.holds_background_work(&handle.chat_id) {
@@ -7576,7 +7628,11 @@ impl DocHost {
                 if other_provider
                     || sent_before_turn
                     || sessions.transport_restart_blocked_by_busy(chat_id, harness, &request)
-                    || sessions.defers_to_turn_end(chat_id, Some((harness, &request)))
+                    || sessions.defers_to_turn_end(
+                        chat_id,
+                        Some((harness, &request)),
+                        handle.injected_for(message_id).as_ref(),
+                    )
                 {
                     self.hold_until_turn_end(
                         handle,
@@ -7886,7 +7942,15 @@ impl DocHost {
         let unsteerable_turn =
             sessions.turn_in_flight(chat_id) && !sessions.live_run_steerable(chat_id);
         if !prompt.trim().is_empty()
-            && (unsteerable_turn || sessions.defers_to_turn_end(chat_id, None))
+            && (unsteerable_turn
+                || sessions.defers_to_turn_end(
+                    chat_id,
+                    None,
+                    message_id
+                        .as_deref()
+                        .and_then(|id| handle.injected_for(id))
+                        .as_ref(),
+                ))
         {
             let id = message_id.unwrap_or_else(new_id);
             self.hold_until_turn_end(handle, &id, &prompt, issued_at, true, None)?;

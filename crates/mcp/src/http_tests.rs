@@ -1338,3 +1338,65 @@ async fn grant_revocation_closes_observer_queue_atomically_for_mid_body_pool_cal
     drop(child);
 }
 
+
+/// A gate that holds every call of chat "bot" and judges no other chat.
+struct HoldingGate;
+
+impl crate::http::ActionGate for HoldingGate {
+    fn gate(
+        &self,
+        chat_id: &str,
+        server: &str,
+        tool: &str,
+        _arguments: &Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::http::Gate> + Send>> {
+        let said = format!("held {chat_id} {server} {tool}");
+        Box::pin(async move { crate::http::Gate::Held(said) })
+    }
+
+    fn governs(&self, chat_id: &str) -> bool {
+        chat_id == "bot"
+    }
+
+    fn withholds(&self, _chat_id: &str, _server_id: &str) -> bool {
+        false
+    }
+
+    fn off(&self, _chat_id: &str, _server_id: &str, _tool: &str, _read_only: Option<bool>) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn the_gateway_judges_a_bots_single_call_and_refuses_its_batches_and_unreadable_bodies() {
+    let proxy = Arc::new(RecordingProxy::default());
+    let server = McpHttpServer::bind_with_external(factory(Arc::default()), Some(proxy.clone())).await.unwrap();
+    server.set_action_gate(Arc::new(HoldingGate));
+    let bot = server.grant_external_server(origin("bot"), "linear").unwrap();
+    let person = server.grant_external_server(origin("chat-a"), "linear").unwrap();
+    let port = server.port();
+    let call = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"create_issue","arguments":{"title":"x"}}});
+    let post = |grant: &crate::http::Grant, body: String| {
+        let token = grant.token().to_owned();
+        async move {
+            exchange_path(port, "POST", "/mcp/server/linear", &[bearer(&token), ("mcp-protocol-version", "2025-03-26".into())], &body).await
+        }
+    };
+    // One call: held, answered here as the tool's result, with its id.
+    let (status, _, body) = post(&bot, call.to_string()).await;
+    assert_eq!(status, 200, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["id"], 7);
+    assert_eq!(reply["result"]["content"][0]["text"], "held bot id:linear create_issue");
+    // A batch, and a body that isn't JSON: refused whole.
+    for refused in [json!([call.clone()]).to_string(), "{not json".to_owned()] {
+        let (status, _, body) = post(&bot, refused).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(serde_json::from_str::<Value>(&body).unwrap()["error"]["message"].is_string(), "{body}");
+    }
+    assert!(lock(&proxy.seen).is_empty(), "nothing of the bot's reached the upstream");
+    // A chat no bot governs: forwarded as before.
+    let (status, ..) = post(&person, json!([call]).to_string()).await;
+    assert_eq!(status, 200);
+    assert_eq!(lock(&proxy.seen).len(), 1);
+}

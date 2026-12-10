@@ -1,6 +1,9 @@
-//! An orchestrator's flow, run (`startFlow`): a card per step on its board,
-//! and the engine leading the run from one step to the next
-//! (docs in `zeron_proto::orchestration::flow`).
+//! A bot's flows, run (`startFlow`): a card per step on its board, and the
+//! engine leading each run from one step to the next (docs in
+//! `zeron_proto::orchestration::flow`). A bot has any number of flows (rows
+//! of their own) and several may run at once, each flow once at a time.
+//! The flow a bot's row held before flows were rows is read into its first
+//! flow ([`legacy_flow_id`]), whose runs its row still shows for older apps.
 //!
 //! - **Start**: the flow is checked (what the Flow view checks); each step
 //!   that gets a card gets one, planned, waiting on the cards before it;
@@ -9,6 +12,12 @@
 //!   its card, with the step's agent and model, its first prompt the task,
 //!   its instructions and what the steps before it reported. Coming back
 //!   to it (a fail's return) messages the same thread.
+//! - **A bot step** is the bot's own: its prompt is sent to the bot's chat,
+//!   which ends it with `report` as a thread would.
+//! - **An action step** calls one connector tool, no model: its arguments
+//!   take the task (`{{task}}`) and earlier steps' outcomes
+//!   (`{{steps.<id>.output}}`); the call's result is its outcome, a pass,
+//!   or a fail when the tool says it failed.
 //! - **A step ends** with its thread's `report` `done`: a step with a pass
 //!   and a fail way on gives `result`. Its card is closed with the report
 //!   as its outcome, and the run takes the matching way on. A fail that
@@ -55,6 +64,81 @@ enum ClaimedGo {
     Finish(String),
     Gate { card_id: String, question: String },
     Role(FlowRun, FlowNode, String),
+}
+
+/// The id of a bot's first flow: the one its row held before flows were
+/// rows of their own.
+pub(crate) fn legacy_flow_id(bot: &str) -> String {
+    format!("flow-{bot}")
+}
+
+/// Read (and again when an older app changed it): `bot`'s own flow into
+/// its first flow row, so it shows as a flow at once. The flow row and the
+/// bot's own are kept equal both ways (`putFlow` writes both), so neither
+/// can drift or loop; one the person deleted stays deleted.
+pub(crate) fn read_legacy(doc: &mut zeron_doc::RegistryDoc, bot: &zeron_proto::orchestration::Orchestrator, now: DateTime<Utc>) {
+    let Some(workflow) = &bot.workflow else { return };
+    let id = legacy_flow_id(&bot.id);
+    let existing = doc.flow(&id);
+    // (The same already, or deleted by the person: never brought back.)
+    if existing.as_ref().is_some_and(|f| f.workflow == *workflow || f.archived) {
+        return;
+    }
+    doc.upsert_flow(&model::Flow {
+        id,
+        bot_id: bot.id.clone(),
+        workflow: workflow.clone(),
+        enabled: existing.as_ref().is_none_or(|f| f.enabled),
+        archived: false,
+        created_at: existing.map_or(bot.created_at, |f| f.created_at),
+        updated_at: now,
+    });
+}
+
+/// Run `run_id` of bot `bot`: its row, else (a run from before runs were
+/// rows) the one its bot's row holds.
+fn read_run(doc: &zeron_doc::RegistryDoc, bot: &str, run_id: &str) -> Option<FlowRun> {
+    if let Some(run) = doc.flow_run(run_id).filter(|r| r.bot_id == bot) {
+        return Some(run);
+    }
+    let mut run = doc.orchestrator(bot)?.flow_run.filter(|r| r.id == run_id)?;
+    run.flow_id = legacy_flow_id(bot);
+    run.bot_id = bot.to_owned();
+    Some(run)
+}
+
+/// `run` written: its row, and (a run of its bot's first flow) its bot's
+/// row, which older apps read.
+fn write_run(doc: &mut zeron_doc::RegistryDoc, run: &FlowRun, now: DateTime<Utc>) {
+    doc.upsert_flow_run(run);
+    if run.flow_id == legacy_flow_id(&run.bot_id)
+        && let Some(mut bot) = doc.orchestrator(&run.bot_id)
+    {
+        bot.flow_run = Some(run.clone());
+        bot.updated_at = now;
+        doc.upsert_orchestrator(&bot);
+    }
+}
+
+fn live(run: &FlowRun) -> bool {
+    matches!(run.state, RunState::Running | RunState::Blocked)
+}
+
+/// `args` with `{{task}}` and `{{steps.<id>.output}}` in its strings put in
+/// from `task` and `outputs` (by step id). Pure.
+pub(crate) fn fill_args(args: &Value, task: &str, outputs: &std::collections::HashMap<String, String>) -> Value {
+    match args {
+        Value::String(s) => {
+            let mut out = s.replace("{{task}}", task);
+            for (step, said) in outputs {
+                out = out.replace(&format!("{{{{steps.{step}.output}}}}"), said);
+            }
+            Value::String(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(|v| fill_args(v, task, outputs)).collect()),
+        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), fill_args(v, task, outputs))).collect()),
+        other => other.clone(),
+    }
 }
 
 /// A connection's key in a run's `returns`.
@@ -129,9 +213,17 @@ fn return_prompt(run: &FlowRun, from: &str, said: &str) -> String {
 }
 
 impl EngineRpc {
-    /// `startFlow`: run orchestrator `id`'s flow for `task` (see the module
-    /// doc). Replies `{run}`.
-    pub(crate) fn start_flow(&self, id: &str, task: &str) -> Result<Value, RpcError> {
+    /// `startFlow`: run bot `id`'s flow `flow_id` (absent: its only one)
+    /// for `task` (see the module doc). A flow runs once at a time. Replies
+    /// `{run}`.
+    pub(crate) fn start_flow(
+        &self,
+        id: &str,
+        flow_id: Option<&str>,
+        task: &str,
+        by: model::StartedBy,
+        taint: super::actions::Taint,
+    ) -> Result<Value, RpcError> {
         let orch = self.orchestration().clone();
         let _flow = orch.lock_flow();
         let task = task.trim();
@@ -139,30 +231,56 @@ impl EngineRpc {
             return Err(RpcError::BadParams("A flow runs for a task: say what it's for".into()));
         }
         let now = Utc::now();
-        // Validate eligibility, reject an already-active run, create the step
-        // cards, and claim `row.flow_run` inside ONE registry write so
-        // concurrent starts can never orphan duplicate cards or replace an
-        // active run.
+        // Validate eligibility, reject an already-active run of the flow,
+        // create the step cards, and claim the run inside ONE registry write
+        // so concurrent starts can never orphan duplicate cards or replace
+        // an active run.
         let (flow_name, run_id, first) = orch.workspace().write_orchestration(|doc| {
-            let mut row = doc.orchestrator(id).ok_or_else(|| failed(format!("No orchestrator {id}")))?;
+            let row = doc.orchestrator(id).ok_or_else(|| failed(format!("No orchestrator {id}")))?;
             if row.kind != OrchestratorKind::Standard || row.archived {
                 return Err(failed("Only a standard orchestrator runs a flow"));
             }
-            let flow = row.workflow.clone().ok_or_else(|| failed(format!("{} has no flow", row.name)))?;
+            read_legacy(doc, &row, now);
+            let flows: Vec<model::Flow> = doc.read_flows().into_iter().filter(|f| f.bot_id == id && !f.archived).collect();
+            let chosen = match flow_id {
+                Some(fid) => flows.into_iter().find(|f| f.id == fid).ok_or_else(|| failed(format!("{} has no flow {fid}", row.name)))?,
+                // (An older app means the bot's own flow when it has one.)
+                None => match flows.len() {
+                    0 => return Err(failed(format!("{} has no flow", row.name))),
+                    1 => flows.into_iter().next().unwrap(),
+                    _ => match flows.into_iter().find(|f| f.id == legacy_flow_id(id) && row.workflow.is_some()) {
+                        Some(legacy) => legacy,
+                        None => return Err(failed(format!("{} has several flows: say which", row.name))),
+                    },
+                },
+            };
+            if !chosen.enabled {
+                return Err(failed(format!("{} is off", chosen.workflow.name)));
+            }
+            let flow = chosen.workflow.clone();
             let issues = model::check(&flow);
             if let Some(first_issue) = issues.first() {
                 return Err(failed(format!("The flow can't run: {first_issue}")));
             }
+            if !row.has_crew()
+                && let Some(n) = flow.nodes.iter().find(|n| n.kind.is_role())
+            {
+                return Err(failed(format!("{}: a crew step, and {} has no crew", n.name, row.name)));
+            }
             let first = model::next(&flow, model::ENTRY, None)
                 .map(|e| e.to.clone())
                 .ok_or_else(|| failed("The entry leads nowhere"))?;
-            if let Some(existing) = &row.flow_run
-                && matches!(existing.state, RunState::Running | RunState::Blocked)
-            {
+            let running = |r: &FlowRun| r.flow_id == chosen.id && live(r);
+            let legacy_live = chosen.id == legacy_flow_id(id) && row.flow_run.as_ref().is_some_and(live);
+            if legacy_live || doc.read_current_flow_runs().iter().any(running) {
                 return Err(failed("Its flow is running already: stop it first"));
             }
             let mut run = FlowRun {
                 id: uuid::Uuid::new_v4().simple().to_string(),
+                flow_id: chosen.id.clone(),
+                bot_id: id.to_owned(),
+                started_by: by,
+                taint: Some(taint.word().to_owned()),
                 flow: flow.clone(),
                 task: task.to_owned(),
                 state: RunState::Running,
@@ -212,9 +330,7 @@ impl EngineRpc {
                 doc.upsert_work_item(&item);
             }
             let run_id = run.id.clone();
-            row.flow_run = Some(run);
-            row.updated_at = now;
-            doc.upsert_orchestrator(&row);
+            write_run(doc, &run, now);
             Ok::<_, RpcError>((flow.name, run_id, first))
         })?;
         orch.comms().say(CommKind::Spawn, YOU, id, &format!("{flow_name} started: {}", one_line(task, 80)));
@@ -222,26 +338,28 @@ impl EngineRpc {
         Ok(json!({ "run": run_id }))
     }
 
-    /// `stopFlow`: no step after the one under way.
-    pub(crate) fn stop_flow(&self, id: &str) -> Result<Value, RpcError> {
+    /// `stopFlow`: no step after the one under way, of run `run_id` (absent:
+    /// every live run of the bot's). Replies `{run}`, the first stopped.
+    pub(crate) fn stop_flow(&self, id: &str, run_id: Option<&str>) -> Result<Value, RpcError> {
         let _flow = self.orchestration().lock_flow();
         let now = Utc::now();
         let stopped = self.orchestration().workspace().write_orchestration(|doc| {
-            let mut row = doc.orchestrator(id).ok_or_else(|| failed(format!("No orchestrator {id}")))?;
-            let Some(run) = row
-                .flow_run
-                .as_mut()
-                .filter(|r| matches!(r.state, RunState::Running | RunState::Blocked))
-            else {
-                return Ok::<_, RpcError>(None);
-            };
-            run.state = RunState::Stopped;
-            run.reason = Some("Stopped by the person".into());
-            run.ended_at = Some(now);
-            let id = run.id.clone();
-            row.updated_at = now;
-            doc.upsert_orchestrator(&row);
-            Ok(Some(id))
+            let row = doc.orchestrator(id).ok_or_else(|| failed(format!("No orchestrator {id}")))?;
+            let mut runs: Vec<FlowRun> = doc.read_current_flow_runs().into_iter().filter(|r| r.bot_id == id).collect();
+            if let Some(legacy) = row.flow_run.as_ref().and_then(|r| read_run(doc, id, &r.id))
+                && !runs.iter().any(|r| r.id == legacy.id)
+            {
+                runs.push(legacy);
+            }
+            let mut stopped = None;
+            for mut run in runs.into_iter().filter(|r| live(r) && run_id.is_none_or(|w| w == r.id)) {
+                run.state = RunState::Stopped;
+                run.reason = Some("Stopped by the person".into());
+                run.ended_at = Some(now);
+                write_run(doc, &run, now);
+                stopped.get_or_insert(run.id);
+            }
+            Ok::<_, RpcError>(stopped)
         })?;
         Ok(json!({ "run": stopped }))
     }
@@ -257,17 +375,12 @@ impl EngineRpc {
         mutate: impl FnOnce(&mut FlowRun) -> R,
     ) -> Option<R> {
         self.orchestration().workspace().write_orchestration(|doc| {
-            let mut row = doc.orchestrator(orchestrator)?;
-            let run = row
-                .flow_run
-                .as_mut()
-                .filter(|r| r.id == run_id && matches!(r.state, RunState::Running | RunState::Blocked))?;
-            if !predicate(run) {
+            let mut run = read_run(doc, orchestrator, run_id).filter(live)?;
+            if !predicate(&run) {
                 return None;
             }
-            let out = mutate(run);
-            row.updated_at = Utc::now();
-            doc.upsert_orchestrator(&row);
+            let out = mutate(&mut run);
+            write_run(doc, &run, Utc::now());
             Some(out)
         })
     }
@@ -382,20 +495,13 @@ impl EngineRpc {
         now: DateTime<Utc>,
     ) -> Result<(), RpcError> {
         let claimed = self.orchestration().workspace().write_orchestration(|doc| {
-            let Some(mut row) = doc.orchestrator(orchestrator) else {
+            let Some(mut run) = read_run(doc, orchestrator, run_id).filter(|r| {
+                live(r) && r.at.as_deref() == expected_at && r.flow.nodes.iter().any(|n| n.id == node)
+            }) else {
                 return Ok::<_, RpcError>(None);
             };
-            let Some(run) = row.flow_run.as_mut().filter(|r| {
-                r.id == run_id
-                    && matches!(r.state, RunState::Running | RunState::Blocked)
-                    && r.at.as_deref() == expected_at
-                    && r.flow.nodes.iter().any(|n| n.id == node)
-            }) else {
-                return Ok(None);
-            };
-            let claimed = Self::claim_go(doc, orchestrator, run, node, counted, now)?;
-            row.updated_at = now;
-            doc.upsert_orchestrator(&row);
+            let claimed = Self::claim_go(doc, orchestrator, &mut run, node, counted, now)?;
+            write_run(doc, &run, now);
             Ok(Some(claimed))
         })?;
         let Some(claimed) = claimed else {
@@ -423,6 +529,12 @@ impl EngineRpc {
                 orch.comms().say(CommKind::Ask, orchestrator, YOU, &question);
                 self.derive_cards(std::slice::from_ref(&card_id), Mover::Engine, now);
                 Ok(())
+            }
+            ClaimedGo::Role(run, step, card_id) if step.kind == NodeKind::Bot => {
+                self.bot_step(orchestrator, run_id, &run, &step, &card_id, came_from, now)
+            }
+            ClaimedGo::Role(run, step, card_id) if step.kind == NodeKind::Action => {
+                self.action_step(orchestrator, run_id, &run, &step, &card_id, now)
             }
             ClaimedGo::Role(run, step, card_id) => {
                 let card = orch.item(&card_id).ok_or_else(|| failed("A step's card went missing"))?;
@@ -461,7 +573,7 @@ impl EngineRpc {
                         orch.patch_item(WorkItemPatch { id: Some(card_id.clone()), detail: Some(detail), ..Default::default() })
                             .map_err(RpcError::Failed)?;
                         let o = orch.orchestrator(orchestrator);
-                        let crew = o.as_ref().map(|o| o.crew.clone()).unwrap_or_default();
+                        let crew = o.as_ref().map(|o| o.crew_policy()).unwrap_or_default();
                         let harness = Some(step.harness.clone()).filter(|h| !h.is_empty()).or(crew.harness);
                         let model = Some(step.model.clone()).filter(|m| !m.is_empty()).or(if step.harness.is_empty() { crew.model } else { None });
                         let started = self.start_item_as(&card_id, true, Some((harness, model)))?;
@@ -486,6 +598,129 @@ impl EngineRpc {
         }
     }
 
+    /// A bot step: its prompt (or, coming back to it, why) sent to the
+    /// bot's own chat, its worker; the bot's `report` ends it.
+    #[allow(clippy::too_many_arguments)]
+    fn bot_step(
+        &self,
+        bot: &str,
+        run_id: &str,
+        run: &FlowRun,
+        step: &FlowNode,
+        card_id: &str,
+        came_from: Option<(&str, &str)>,
+        now: DateTime<Utc>,
+    ) -> Result<(), RpcError> {
+        let prompt = match came_from {
+            Some((from, said)) => return_prompt(run, from, said),
+            None => {
+                let detail = step_prompt(run, step, &self.earlier(run));
+                self.orchestration()
+                    .patch_item(WorkItemPatch { id: Some(card_id.to_owned()), detail: Some(detail.clone()), ..Default::default() })
+                    .map_err(RpcError::Failed)?;
+                detail
+            }
+        };
+        self.step_is_on(bot, run_id, &step.id, card_id, now);
+        // (Its `report` names the step's card: a bot has no crew row saying it.)
+        let prompt = format!("{prompt} Give `item` {card_id} with it.");
+        // (The run's taint rides its step: the bot's turn is judged by it.)
+        let said = zeron_doc::Injected { taint: run.taint.clone(), ..zeron_doc::Injected::on_card(card_id) };
+        deliver(self, bot, &prompt, None, When::Next, Some(said))?;
+        self.derive_cards(&[card_id.to_owned()], Mover::Engine, now);
+        Ok(())
+    }
+
+    /// The run's step `node` worked by its bot `bot` from now: its card
+    /// open again, work given it.
+    fn step_is_on(&self, bot: &str, run_id: &str, node: &str, card_id: &str, now: DateTime<Utc>) {
+        self.with_card(card_id, now, |row, _| {
+            row.closed = None;
+            row.word = None;
+            row.work_at = Some(now);
+        });
+        let (node, bot_id) = (node.to_owned(), bot.to_owned());
+        self.update_run_if(bot, run_id, |r| r.at.as_deref() == Some(node.as_str()), |r| {
+            r.threads.insert(node.clone(), bot_id);
+        });
+    }
+
+    /// An action step: its connector's tool called here, no model, with
+    /// the task and earlier steps' outcomes put in its arguments; it ends
+    /// as a step's report would (its result the outcome; a failure, a
+    /// fail, or a blocker when the step has no fail way on).
+    fn action_step(&self, bot: &str, run_id: &str, run: &FlowRun, step: &FlowNode, card_id: &str, now: DateTime<Utc>) -> Result<(), RpcError> {
+        let orch = self.orchestration();
+        let Some(call) = step.action.clone() else {
+            return Err(failed(format!("{}: no tool to call", step.name)));
+        };
+        self.step_is_on(bot, run_id, &step.id, card_id, now);
+        let outputs: std::collections::HashMap<String, String> = run
+            .cards
+            .iter()
+            .filter_map(|(node, card)| Some((node.clone(), orch.item(card)?.outcome?)))
+            .collect();
+        let args = fill_args(&call.args, &run.task, &outputs);
+        let elsewhere = step.device_id.as_deref().filter(|d| *d != orch.device_id()).map(str::to_owned);
+        let servers = self.mcp_servers().cloned();
+        let (Some(rpc), conditional) = (orch.rpc(), model::conditional(&run.flow, &step.id)) else {
+            return Err(failed("The engine is stopping"));
+        };
+        let (bot, card) = (bot.to_owned(), card_id.to_owned());
+        let taint = super::actions::Taint::of(run.taint.as_deref());
+        let summary_of = |text: &str| one_line(text, 140);
+        orch.spawn(async move {
+            let outcome = match (elsewhere, servers) {
+                (Some(device), _) => Err(format!("its connector is on {device}: a step on another machine isn't run from here yet")),
+                (None, None) => Err("this machine has no connectors".to_owned()),
+                (None, Some(servers)) => {
+                    // (What the bot may use decides: held, the step waits
+                    // for the person, whose answer ends it.)
+                    match super::actions::decide_on(&rpc, &bot, &call.server, &call.tool, &args, Some(&card), taint).await {
+                        zeron_mcp::Gate::Held(_) => return,
+                        zeron_mcp::Gate::Refuse(why) => Err(why),
+                        zeron_mcp::Gate::Go => {
+                            let scope = zeron_mcp::pool::SessionScope { chat_id: Some(bot.clone()), cwd: None, revocation: None };
+                            let pool = servers.pool();
+                            match zeron_mcp::ExternalMcpPool::call_tool(&*pool, &scope, call.server.clone(), call.tool.clone(), args).await {
+                                Ok(result) => {
+                                    let text = result
+                                        .content
+                                        .iter()
+                                        .filter_map(|c| c["text"].as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    if result.is_error { Err(text) } else { Ok(text) }
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                    }
+                }
+            };
+            let (state, result, said) = match outcome {
+                Ok(text) => (ReportState::Done, Some(FlowResult::Pass), if text.trim().is_empty() { "Done".to_owned() } else { text }),
+                Err(why) if conditional => (ReportState::Done, Some(FlowResult::Fail), why),
+                Err(why) => (ReportState::Failed, None, why),
+            };
+            let report = Report {
+                id: uuid::Uuid::new_v4().simple().to_string(),
+                orchestrator_id: bot.clone(),
+                from_chat: bot,
+                item_id: Some(card),
+                state,
+                summary: summary_of(&said),
+                detail: said,
+                links: Vec::new(),
+                progress: None,
+                at: Utc::now(),
+                result,
+            };
+            rpc.flow_on_report(&report);
+        });
+        Ok(())
+    }
+
     /// The outcomes of the run's steps done so far, in the run's order.
     fn earlier(&self, run: &FlowRun) -> Vec<(String, String)> {
         let orch = self.orchestration();
@@ -506,9 +741,9 @@ impl EngineRpc {
         let Some(card) = report.item_id.as_deref().and_then(|id| self.orchestration().item(id)) else { return };
         let Some(step) = card.flow.clone() else { return };
         // Only a role step's own thread (the one the engine started for it)
-        // ends it: not a gate (the person's), not another thread naming
-        // the card.
-        if !step.kind.is_role() {
+        // or a bot step's bot ends it: not a gate (the person's), not
+        // another thread naming the card.
+        if !step.kind.is_role() && !matches!(step.kind, NodeKind::Bot | NodeKind::Action) {
             return;
         }
         let now = report.at;
@@ -532,10 +767,8 @@ impl EngineRpc {
                 // blocker ask + `run.asks` link inside ONE registry write.
                 let question = format!("{} can't go on: {}. What now?", step.step, one_line(&report.summary, 160));
                 let raised_question = self.orchestration().workspace().write_orchestration(|doc| {
-                    let mut row = doc.orchestrator(&report.orchestrator_id)?;
-                    let run = row.flow_run.as_mut().filter(|r| {
-                        r.id == step.run
-                            && r.state == RunState::Running
+                    let mut run = read_run(doc, &report.orchestrator_id, &step.run).filter(|r| {
+                        r.state == RunState::Running
                             && r.at.as_deref() == Some(step.node.as_str())
                             && r.threads.get(&step.node).map(String::as_str) == Some(report.from_chat.as_str())
                     })?;
@@ -563,8 +796,7 @@ impl EngineRpc {
                     } else {
                         None
                     };
-                    row.updated_at = now;
-                    doc.upsert_orchestrator(&row);
+                    write_run(doc, &run, now);
                     Some(ask_question)
                 });
                 if let Some(Some(ask_question)) = raised_question {
@@ -599,12 +831,8 @@ impl EngineRpc {
         }
         let known = self.known_change_requests();
         let outcome = self.orchestration().workspace().write_orchestration(|doc| {
-            let Some(mut row) = doc.orchestrator(orchestrator) else {
-                return Ok::<_, RpcError>(None);
-            };
-            let Some(run) = row.flow_run.as_mut().filter(|r| {
-                r.id == run_id
-                    && matches!(r.state, RunState::Running | RunState::Blocked)
+            let Some(mut run) = read_run(doc, orchestrator, run_id).filter(|r| {
+                live(r)
                     && r.at.as_deref() == Some(node.as_str())
                     && from_chat.is_none_or(|chat| {
                         r.threads.get(&node).map(String::as_str) == Some(chat)
@@ -615,8 +843,9 @@ impl EngineRpc {
                                 || r.asks.get(&node).is_none_or(|id| doc.ask(id).is_none_or(|a| a.kind == AskKind::Blocker)))
                     })
             }) else {
-                return Ok(None);
+                return Ok::<_, RpcError>(None);
             };
+            let run = &mut run;
             // The thread got past what blocked it: its blocker is over, and
             // the run goes on from here.
             if from_chat.is_some() && run.state == RunState::Blocked {
@@ -720,8 +949,7 @@ impl EngineRpc {
                     StepOutcome::Go { to, counted, claimed }
                 }
             };
-            row.updated_at = now;
-            doc.upsert_orchestrator(&row);
+            write_run(doc, run, now);
             Ok(Some(out))
         })?;
         let Some(outcome) = outcome else {
@@ -823,12 +1051,19 @@ mod tests {
             instructions: if kind.is_role() { format!("Do the {name} part") } else { String::new() },
             harness: String::new(),
             model: String::new(),
+            uses: None,
+            action: None,
+            device_id: None,
         }
     }
 
     fn run_of(flow: Workflow) -> FlowRun {
         FlowRun {
             id: "r".into(),
+            flow_id: String::new(),
+            bot_id: String::new(),
+            started_by: Default::default(),
+            taint: None,
             flow,
             task: "Ship it".into(),
             state: RunState::Running,
@@ -927,11 +1162,11 @@ mod tests {
         let (rt1, rt2) = (rt.clone(), rt);
         let t1 = std::thread::spawn(move || {
             let _g = rt1.enter();
-            r1.start_flow(&id1, "Ship feature")
+            r1.start_flow(&id1, None, "Ship feature", Default::default(), super::super::actions::Taint::Person)
         });
         let t2 = std::thread::spawn(move || {
             let _g = rt2.enter();
-            r2.start_flow(&id2, "Ship feature")
+            r2.start_flow(&id2, None, "Ship feature", Default::default(), super::super::actions::Taint::Person)
         });
         let results = [t1.join().unwrap(), t2.join().unwrap()];
         let winners: Vec<String> = results
@@ -955,7 +1190,7 @@ mod tests {
 
         // Stop the flow, then feed stale Blocked and Done reports for run 1:
         // neither may override `RunState::Stopped`, raise asks, or advance steps.
-        rpc.stop_flow(&orch_id).unwrap();
+        rpc.stop_flow(&orch_id, None).unwrap();
         assert_eq!(
             core.orchestration.orchestrator(&orch_id).unwrap().flow_run.unwrap().state,
             RunState::Stopped
@@ -995,7 +1230,7 @@ mod tests {
         );
 
         // Start replacement run 2; a stale report from run 1 must not affect run 2.
-        let run2_id = rpc.start_flow(&orch_id, "Replacement task").unwrap()["run"]
+        let run2_id = rpc.start_flow(&orch_id, None, "Replacement task", Default::default(), super::super::actions::Taint::Person).unwrap()["run"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -1038,7 +1273,7 @@ mod tests {
 
         // Verify a Gate transition commits its Approval ask and `run.asks` link atomically
         // with Worker's outcome in the context, and stopping prevents any further launch.
-        rpc.stop_flow(&orch_id).unwrap();
+        rpc.stop_flow(&orch_id, None).unwrap();
         let gated_flow = Workflow {
             version: 2,
             name: "Gated".into(),
@@ -1061,7 +1296,7 @@ mod tests {
             row.workflow = Some(gated_flow);
             doc.upsert_orchestrator(&row);
         });
-        let run3_id = rpc.start_flow(&orch_id, "Gated task").unwrap()["run"]
+        let run3_id = rpc.start_flow(&orch_id, None, "Gated task", Default::default(), super::super::actions::Taint::Person).unwrap()["run"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -1136,7 +1371,7 @@ mod tests {
             row.workflow = Some(review());
             doc.upsert_orchestrator(&row);
         });
-        rpc.start_flow(&orch_id, "Ship feature").unwrap();
+        rpc.start_flow(&orch_id, None, "Ship feature", Default::default(), super::super::actions::Taint::Person).unwrap();
         let run = core.orchestration.orchestrator(&orch_id).unwrap().flow_run.unwrap();
         let (card, thread) = (run.cards["2"].clone(), run.threads["2"].clone());
         let report = |id: &str, state: ReportState, summary: &str| Report {

@@ -319,6 +319,24 @@ pub fn install(host: &ScriptHost) {
         }
     });
 
+    // A connector's tools, on this machine or `device`: `{ server, name,
+    // description, readOnly? }` each (`readOnly`: the tool's own hint).
+    host.async_action("mcp.tools", move |args| {
+        let id = args.field("id").map(text).unwrap_or_default();
+        let device = args.field("device").map(text).filter(|d| !d.is_empty());
+        async move {
+            if id.is_empty() {
+                return Err("a connector id".into());
+            }
+            let mut params = json!({ "id": id });
+            if let Some(device) = device {
+                params["targetDeviceId"] = json!(device);
+            }
+            let reply = engine::get().call("ListMcpServerTools", params).await?;
+            Ok(json_value(&reply))
+        }
+    });
+
     let m = mcp.clone();
     host.async_action("mcp.upsert", move |args| {
         let m = m.clone();
