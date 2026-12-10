@@ -6,6 +6,9 @@ use crate::commands::{SessionCommandEntry, SessionCommandStatus};
 use crate::constants::{SESSION_SCHEMA_VERSION, TAIL_MESSAGE_COUNT};
 use crate::parts::{MessagePart, MessageStatus, SubagentStatus};
 
+/// The most message ids a bot's chat keeps of what its triggers recorded.
+pub const TRIGGERED_KEPT: usize = 500;
+
 pub const SENT_BY_KEPT: usize = 200;
 
 #[derive(Debug, thiserror::Error)]
@@ -710,6 +713,30 @@ impl SessionDoc {
         self.doc
             .get_map("meta")
             .insert("sentBy", serde_json::to_string(&all)?.as_str())?;
+        self.commit();
+        Ok(())
+    }
+
+    /// The messages (by id) a trigger of this bot's chat was recorded for
+    /// (`triggered`, the latest [`TRIGGERED_KEPT`]): each is recorded once.
+    pub fn triggered(&self) -> std::collections::BTreeSet<String> {
+        match self.doc.get_map("meta").get("triggered") {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => {
+                serde_json::from_str::<Vec<String>>(&s).unwrap_or_default().into_iter().collect()
+            }
+            _ => Default::default(),
+        }
+    }
+
+    pub fn note_triggered(&self, ids: &[String]) -> Result<(), DocError> {
+        let mut kept: Vec<String> = match self.doc.get_map("meta").get("triggered") {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => serde_json::from_str(&s).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        kept.extend(ids.iter().cloned());
+        let drop = kept.len().saturating_sub(TRIGGERED_KEPT);
+        kept.drain(..drop);
+        self.doc.get_map("meta").insert("triggered", serde_json::to_string(&kept)?.as_str())?;
         self.commit();
         Ok(())
     }

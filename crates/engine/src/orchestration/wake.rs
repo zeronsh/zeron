@@ -288,11 +288,21 @@ pub(crate) fn claim_due(
             Due::Now => None,
             Due::Missed(at) => Some(at),
         };
+        roll(&mut state, now);
         state.last_fired_at = Some(missed.unwrap_or(now));
         state.updated_at = now;
         doc.upsert_trigger_state(&state);
         Some((Firing { trigger, bot }, missed))
     })
+}
+
+/// `state`'s count for the day started again when `now` is another day (the
+/// host's) than the one it was last written on: before anything writes it.
+fn roll(state: &mut TriggerState, now: DateTime<Utc>) {
+    let tz = zone("");
+    if state.updated_at.with_timezone(&tz).date_naive() != now.with_timezone(&tz).date_naive() {
+        state.fired_today = 0;
+    }
 }
 
 fn blank_state(trigger_id: &str, now: DateTime<Utc>) -> TriggerState {
@@ -306,18 +316,35 @@ fn blank_state(trigger_id: &str, now: DateTime<Utc>) -> TriggerState {
     }
 }
 
-/// Why `bot` can't be started now (on its host), or `None`.
-fn refusal(orchestration: &Orchestration, rpc: &crate::rpc::EngineRpc, bot: &Orchestrator, now: DateTime<Utc>) -> Option<String> {
+/// Why `bot` can't be started now by `source`, or `None`. Paused or
+/// archived, it isn't. Its fuses (the day's starts by events, the day's
+/// turns) stop what events start; a schedule's firings never trip them,
+/// being bounded by the schedule itself (288 a day at most).
+pub(crate) fn refusal(
+    orchestration: &Orchestration,
+    rpc: &crate::rpc::EngineRpc,
+    bot: &Orchestrator,
+    source: &TriggerSource,
+    now: DateTime<Utc>,
+) -> Option<String> {
     if bot.archived {
         return Some("archived".into());
     }
     if bot.paused {
         return Some("paused".into());
     }
+    if matches!(source, TriggerSource::Schedule { .. }) {
+        return None;
+    }
     let tz = zone("");
     let today = now.with_timezone(&tz).date_naive();
     let starts: u32 = orchestration.scan(|s| {
-        let mine: Vec<&str> = s.triggers.iter().filter(|t| t.bot_id == bot.id).map(|t| t.id.as_str()).collect();
+        let mine: Vec<&str> = s
+            .triggers
+            .iter()
+            .filter(|t| t.bot_id == bot.id && !matches!(t.source, TriggerSource::Schedule { .. }))
+            .map(|t| t.id.as_str())
+            .collect();
         s.trigger_states
             .iter()
             .filter(|st| mine.contains(&st.trigger_id.as_str()))
@@ -387,7 +414,7 @@ pub(crate) fn fire(
 ) -> TriggerResult {
     let Firing { trigger, bot } = firing;
     let skipped = |reason: String| TriggerResult::Skipped { reason };
-    let result = if let Some(why) = refusal(orchestration, rpc, bot, now) {
+    let result = if let Some(why) = refusal(orchestration, rpc, bot, &trigger.source, now) {
         skipped(why)
     } else if busy_skips && chat_status(rpc, &bot.id) != SessionStatus::Idle {
         skipped("it was working".into())
@@ -431,14 +458,11 @@ fn source_word(source: &TriggerSource) -> &'static str {
 
 /// `result` of `trigger` at `now` on its state and log (its host's write).
 pub(crate) fn record(orchestration: &Orchestration, trigger: &Trigger, result: &TriggerResult, summary: &str, now: DateTime<Utc>) {
-    let tz = zone("");
     let fired = *result == TriggerResult::Fired;
     let wake_id = wake_trigger_id(&trigger.bot_id);
     orchestration.workspace().write_orchestration(|doc| {
         let mut state = doc.trigger_state(&trigger.id).unwrap_or_else(|| blank_state(&trigger.id, now));
-        if state.updated_at.with_timezone(&tz).date_naive() != now.with_timezone(&tz).date_naive() {
-            state.fired_today = 0;
-        }
+        roll(&mut state, now);
         if fired {
             state.fired_today += 1;
             state.last_fired_at = Some(state.last_fired_at.map_or(now, |at| at.max(now)));
@@ -563,44 +587,43 @@ pub(crate) fn wake_due(orchestration: &Orchestration, rpc: &crate::rpc::EngineRp
 /// Record what reached the bots hosted here through their chat docs (a
 /// mention, a message from another bot, a trigger fired by hand on another
 /// device): each turn stamped with one of their triggers by another chat,
-/// newer than that trigger's state, once.
+/// once (by the message's id).
 pub(crate) fn reconcile(orchestration: &Orchestration, rpc: &crate::rpc::EngineRpc, now: DateTime<Utc>) {
-    /// A trigger, and when its state was last written.
-    type Seen = (Trigger, Option<DateTime<Utc>>);
-    let triggers: Vec<Seen> = orchestration.scan(|s| {
-        s.triggers
-            .iter()
-            .map(|t| (t.clone(), s.trigger_states.iter().find(|st| st.trigger_id == t.id).map(|st| st.updated_at)))
-            .collect()
-    });
-    let mut by_bot: HashMap<String, Vec<Seen>> = HashMap::new();
-    for (t, seen) in triggers {
-        by_bot.entry(t.bot_id.clone()).or_default().push((t, seen));
+    let triggers: Vec<Trigger> = orchestration.scan(|s| s.triggers.clone());
+    let mut by_bot: HashMap<String, Vec<Trigger>> = HashMap::new();
+    for t in triggers {
+        by_bot.entry(t.bot_id.clone()).or_default().push(t);
     }
     for (bot, triggers) in by_bot {
         if !hosted_here(orchestration, &bot) {
             continue;
         }
-        let entries = entries_of(rpc, &bot);
-        for (trigger, seen) in &triggers {
-            let mut arrived: Vec<(DateTime<Utc>, String)> = entries
-                .iter()
-                .rev()
-                .take(100)
-                .filter(|e| e.role == MessageRole::User)
-                .filter_map(|e| {
-                    let at = DateTime::from_timestamp_millis(e.created_at).filter(|at| seen.is_none_or(|s| *at > s))?;
-                    let (said, text) = stamped(&e.parts)?;
-                    // (A firing here is recorded as it's sent: only another
-                    // chat's are read back.)
-                    (said.trigger_id.as_deref() == Some(trigger.id.as_str()) && said.by.is_some()).then_some((at, text))
-                })
-                .collect();
-            arrived.sort_by_key(|(at, _)| *at);
-            for (_, text) in arrived {
-                let summary = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default().to_owned();
-                record(orchestration, trigger, &TriggerResult::Fired, &summary, now);
-            }
+        let Ok(handle) = rpc.doc_host_ref().open(&bot) else { continue };
+        let Ok(entries) = handle.doc().read_entries_shared() else { continue };
+        // (By the message's id, never by comparing clocks: a sender's clock
+        // ahead or behind the host's neither counts it twice nor drops it.)
+        let recorded = handle.doc().triggered();
+        let mut arrived: Vec<(&Trigger, String, String)> = Vec::new();
+        for e in entries.iter().rev().take(100).filter(|e| e.role == MessageRole::User && !recorded.contains(&e.id)) {
+            let Some((said, text)) = stamped(&e.parts) else { continue };
+            // (A firing here is recorded as it's sent: only another chat's
+            // are read back.)
+            let Some(trigger) = triggers.iter().find(|t| said.trigger_id.as_deref() == Some(t.id.as_str()) && said.by.is_some()) else {
+                continue;
+            };
+            arrived.push((trigger, e.id.clone(), text));
+        }
+        arrived.reverse();
+        if arrived.is_empty() {
+            continue;
+        }
+        let ids: Vec<String> = arrived.iter().map(|(_, id, _)| id.clone()).collect();
+        if handle.doc().note_triggered(&ids).is_err() {
+            continue;
+        }
+        for (trigger, _, text) in arrived {
+            let summary = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default().to_owned();
+            record(orchestration, trigger, &TriggerResult::Fired, &summary, now);
         }
     }
 }

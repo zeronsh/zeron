@@ -847,3 +847,80 @@ async fn the_person_can_read_a_cut_argument_whole_before_approving() {
     assert!(call(&core, agent(&bot), methods::ORCHESTRATE, read).await.is_err());
     core.sessions.shutdown().await;
 }
+
+/// What a trigger's log says, newest first.
+fn log_of(core: &crate::EngineCore, trigger: &str) -> Vec<zeron_proto::orchestration::TriggerLogEntry> {
+    core.workspace.read_orchestration_with(|doc| doc.trigger_log(trigger))
+}
+
+#[tokio::test]
+async fn a_bot_on_the_shortest_schedule_runs_all_day_every_day_with_the_default_fuses() {
+    use zeron_proto::orchestration::TriggerResult;
+    let (_temp, core) = core().await;
+    let bot = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Tick","goal":"g","deviceId":core.device_id,"crew":false}))
+        .await
+        .unwrap();
+    let trigger = op(&core, Caller::Local, json!({"op":"putTrigger","trigger":{"id":"","botId":bot,
+        "source":{"kind":"schedule","everyMinutes":5,"tz":"UTC"},"then":{"kind":"wake","prompt":"tick"},
+        "createdAt":"2026-12-10T00:00:00Z","updatedAt":"2026-12-10T00:00:00Z"}}))
+        .await
+        .unwrap();
+    let rpc = core.rpc_service();
+    let tz = super::wake::zone("");
+    let midnight = |days: i64| {
+        let day = (chrono::Utc::now() + chrono::Duration::days(days)).with_timezone(&tz).date_naive();
+        day.and_hms_opt(0, 0, 30).unwrap().and_local_timezone(tz).earliest().unwrap().with_timezone(&chrono::Utc)
+    };
+    let state = |core: &crate::EngineCore| core.orchestration.state().trigger_states.into_iter().find(|s| s.trigger_id == trigger).unwrap();
+    for day in 1..=3 {
+        let start = midnight(day);
+        for step in 0..288 {
+            super::wake::wake_due(&core.orchestration, &rpc, start + chrono::Duration::minutes(5 * step));
+        }
+        let s = state(&core);
+        assert_eq!(s.fired_today, 288, "day {day}: every five minutes, all day");
+        assert!(log_of(&core, &trigger).iter().all(|l| !matches!(&l.result, TriggerResult::Skipped { reason } if reason.contains("used up"))));
+    }
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_message_stamped_by_another_device_is_recorded_once_whatever_its_clock() {
+    let (_temp, core) = core().await;
+    let bot = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Inbox","goal":"g","deviceId":core.device_id,"crew":false}))
+        .await
+        .unwrap();
+    let trigger = op(&core, Caller::Local, json!({"op":"putTrigger","trigger":{"id":"","botId":bot,"source":{"kind":"mention"},
+        "then":{"kind":"wake","prompt":""},"createdAt":"2026-12-10T00:00:00Z","updatedAt":"2026-12-10T00:00:00Z"}}))
+        .await
+        .unwrap();
+    let handle = core.doc_host.open(&bot).unwrap();
+    for (id, skew) in [("ahead", 3600), ("behind", -3600)] {
+        handle
+            .doc()
+            .push_message(&zeron_doc::SessionMessageEntry {
+                id: id.into(),
+                role: zeron_doc::MessageRole::User,
+                parts: vec![
+                    zeron_doc::MessagePart::Text { id: "t0".into(), text: format!("mentioned, clock {id}") },
+                    zeron_doc::MessagePart::Injected {
+                        id: "injected".into(),
+                        injected: zeron_doc::Injected::trigger(&trigger, Some("elsewhere"), zeron_doc::injected::PERSON, 0),
+                    },
+                ],
+                created_at: (chrono::Utc::now() + chrono::Duration::seconds(skew)).timestamp_millis(),
+                device_id: "dev-other".into(),
+                status: None,
+                continuation_of: None,
+                duration_ms: None,
+            })
+            .unwrap();
+    }
+    let rpc = core.rpc_service();
+    for _ in 0..3 {
+        super::wake::reconcile(&core.orchestration, &rpc, chrono::Utc::now());
+    }
+    let state = core.orchestration.state().trigger_states.into_iter().find(|s| s.trigger_id == trigger).unwrap();
+    assert_eq!(state.fired_today, 2, "each once, neither dropped");
+    core.sessions.shutdown().await;
+}
