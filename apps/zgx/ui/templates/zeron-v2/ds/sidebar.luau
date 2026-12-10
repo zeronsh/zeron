@@ -600,7 +600,7 @@ return ui.component(function(props: Props): Node
 		is: (string) -> boolean,
 		any: () -> boolean,
 		clear: () -> (),
-		through: (string) -> (),
+		through: (string, boolean?) -> (),
 		toggle: (string) -> (),
 		pickable: { string },
 	}
@@ -621,10 +621,13 @@ return ui.component(function(props: Props): Node
 					marked:set({})
 				end
 			end,
-			through = function(id: string) end,
+			through = function(id: string, keep: boolean?) end,
 			toggle = function(id: string) end,
 		}
-		box.through = function(id: string)
+		-- ⇧-click marks the run from the anchor to `id` alone; with ⌘ (Ctrl
+		-- elsewhere) held too it adds the run to what's marked, the anchor
+		-- staying, as a file manager's.
+		box.through = function(id: string, keep: boolean?)
 			local pickable = box.pickable
 			local to = table.find(pickable, id)
 			if not marked or not to then
@@ -633,7 +636,7 @@ return ui.component(function(props: Props): Node
 			local from = if next(marked:peek()) ~= nil then anchor else selected:peek()
 			local at = (if from then table.find(pickable, from) else nil) or to
 			anchor = pickable[at]
-			local through: { [string]: boolean } = {}
+			local through: { [string]: boolean } = if keep then table.clone(marked:peek()) else {}
 			for i = math.min(at, to), math.max(at, to) do
 				through[pickable[i]] = true
 			end
@@ -1353,12 +1356,12 @@ return ui.component(function(props: Props): Node
 			end,
 			current = if mark.state and not in_flyout then is_open else nil,
 			on_click = function(e: ClickEvent)
-				if markable() and e.cmd then
-					mark.toggle(s.id)
+				if markable() and e.shift then
+					mark.through(s.id, e.cmd)
 					return
 				end
-				if markable() and e.shift then
-					mark.through(s.id)
+				if markable() and e.cmd then
+					mark.toggle(s.id)
 					return
 				end
 				mark.clear()
