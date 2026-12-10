@@ -1784,6 +1784,14 @@ M.Sidebar = ui.component(function(props: Props): Node
 			route.plugin_page(page.plugin, page.id)
 		end,
 		orchestration = orchestration_prop :: any,
+		capabilities = {
+			selected = function(): boolean
+				return route.current:get().name == "capabilities"
+			end,
+			on_click = function()
+				route.capabilities()
+			end,
+		},
 		view_more = if props.island then nil else view_more,
 		on_search = function()
 			view.palette:set(true)

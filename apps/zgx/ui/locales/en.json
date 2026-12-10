@@ -512,7 +512,8 @@
       "orchestrator_actions": "Orchestrator actions",
       "paused": "Paused",
       "crew_of": "Started by {name}",
-      "archived_orchestrator": "Archived"
+      "archived_orchestrator": "Archived",
+      "capabilities": "Capabilities"
     },
     "git": {
       "pull_request": "Pull request",
@@ -3129,7 +3130,8 @@
         "search": "Search",
         "new_project": "New project",
         "control": "The Control room",
-        "orchestrator": "The orchestrator's page"
+        "orchestrator": "The orchestrator's page",
+        "capabilities": "Capabilities"
       }
     },
     "title_bar": {
@@ -3221,7 +3223,8 @@
       "reload_interface": "Reload interface",
       "commands": "Commands",
       "run": "Run",
-      "default_interface": "Use Zeron v3"
+      "default_interface": "Use Zeron v3",
+      "capabilities": "Capabilities"
     },
     "add_project": {
       "something_went_wrong": "Something went wrong",
@@ -5124,5 +5127,167 @@
   "ds.orch.map.card.running": "{count} working",
   "ds.orch.map.card.seconds_ago": "{n}s ago",
   "ds.orch.map.card.ago": "{ago} ago",
-  "ds.orch.map.card.seconds": "{n}s"
+  "ds.orch.map.card.seconds": "{n}s",
+  "capabilities": {
+    "title": "Capabilities",
+    "tabs": {
+      "label": "What to show",
+      "connectors": "Connectors",
+      "skills": "Skills",
+      "plugins": "Plugins"
+    },
+    "where": {
+      "title": "Where",
+      "filter": "Machine",
+      "all_machines": "All machines",
+      "every": "All your devices",
+      "this_machine": "This machine",
+      "available": "Available on",
+      "kept": "Kept",
+      "only": "{machine} only",
+      "this_device": "{machine} (this device)",
+      "reaches": "Can use it",
+      "misses": "Can't use it"
+    },
+    "state": {
+      "connected": "Connected",
+      "signing_in": "Signing in…",
+      "needs_sign_in": "Needs sign-in",
+      "reconnect": "Reconnect needed",
+      "error": "Error",
+      "off": "Off"
+    },
+    "connectors": {
+      "yours": "Yours",
+      "add": "More to connect",
+      "none": "No connectors yet. Pick one below to connect it.",
+      "none_on": "None on {machine}. Connectors kept on other machines alone don't show here yet.",
+      "loading": "Your connectors haven't loaded",
+      "loading_body": "Zeron couldn't list them yet. Check that it's running, then try again.",
+      "try_again": "Try again",
+      "reconnect": "Reconnect",
+      "name_account": "Name account",
+      "use": "Use",
+      "on": "On in every chat",
+      "on_body": "Your agents can use it in every chat, with any provider.",
+      "off_body": "Off: no agent can use it until you turn it on.",
+      "connection": "Connection",
+      "signed_in_as": "Signed in as",
+      "no_account": "No sign-in",
+      "agents_see": "Agents see it as",
+      "transport_label": "Connects by",
+      "transport": {
+        "http": "A web address (HTTP)",
+        "sse": "A web address (server-sent events)",
+        "stdio": "A command on the machine"
+      },
+      "address": "Address",
+      "command": "Command",
+      "sign_in": "Sign-in",
+      "auth": {
+        "oauth": "Your account with the service",
+        "bearer": "An API key",
+        "headers": "Request headers",
+        "none": "None"
+      },
+      "scopes": "Access asked",
+      "scopes_default": "What the service asks by default",
+      "kept_vault": "In your account (Zeron Vault): every machine signed in to it reaches it",
+      "kept_local": "On {machine} only",
+      "kept_command": "On {machine} only: the command runs there",
+      "custom_body": "Add a server by its address, or a command it runs on this machine.",
+      "add_server": "Add server…",
+      "search": "Search connectors",
+      "turn_off": "Turn off",
+      "turn_on": "Turn on"
+    },
+    "plugins": {
+      "on_machine": "Plugins on {machine}",
+      "none": "No plugins installed.",
+      "loading": "Asking {machine} for its plugins…",
+      "away": "{machine} isn't reachable right now.",
+      "add": "Get more",
+      "install": "Install plugins",
+      "install_line": "From a link or a file, in Settings",
+      "install_body": "Install a plugin from a link or a file in Settings → Plugins. There's no plugin store yet.",
+      "open_settings": "Open Settings → Plugins",
+      "state": {
+        "on": "On",
+        "review": "Needs review"
+      },
+      "by_version": "{by} · {version}",
+      "settings": "Its settings",
+      "in_settings": "Show in Settings",
+      "on": "On",
+      "switch_account": "One switch for every machine.",
+      "switch_machine": "On {machine}. Each machine has its own switch.",
+      "gives_title": "What it adds",
+      "gives_nothing": "No pages, menus or tools of its own",
+      "gives": {
+        "pages": "{n, plural, one {A page} other {# pages}}",
+        "menus": "{n, plural, one {A menu item} other {# menu items}}",
+        "tools": "{n, plural, one {A tool for agents} other {# tools for agents}}",
+        "mcp": "An MCP server for agents",
+        "changes": "Changes parts of Zeron",
+        "replaces": "Replaces parts of Zeron",
+        "settings": "A settings page"
+      },
+      "may_title": "What it may do",
+      "may_nothing": "Nothing beyond its own window",
+      "switch": "Its switch",
+      "switch_account_short": "The account's: on or off on every machine",
+      "switch_machine_short": "Each machine's own",
+      "search": "Search plugins",
+      "turn_off": "Turn off",
+      "turn_on": "Turn on"
+    },
+    "skills": {
+      "project": "Project",
+      "look_again": "Look again",
+      "covers": "Skills in {project} on {machine}",
+      "looking": "Looking for skills…",
+      "failed": "Couldn't list the skills. Check the machine is online, then look again.",
+      "none": "No skills here.",
+      "scope": "What this project's agents can load on that machine. Skills that are turned off don't show.",
+      "scope_missed": "What this project's agents can load on that machine. {agents} couldn't be asked.",
+      "none_title": "No skills to show",
+      "none_body": "A skill is a folder with a SKILL.md, in the project's .agents/skills or .claude/skills, or in the same folders in your home folder.",
+      "no_projects": "No projects yet",
+      "no_projects_body": "Skills are found in a project's folder. Add a project to see its skills.",
+      "no_description": "No description",
+      "about": "Skill",
+      "in_chat": "In a chat",
+      "from": "From",
+      "loaded_by": "Loaded by",
+      "file": "File",
+      "for": "Reaches",
+      "for_project": "Chats in {project}",
+      "for_yours": "Every project on {machine}",
+      "for_plugin": "Projects where the plugin is installed",
+      "for_builtin": "Every chat with this agent",
+      "source": {
+        "project": "This project",
+        "yours": "Yours",
+        "plugin": "A plugin",
+        "plugin_named": "Plugin {plugin}",
+        "builtin": "Built into {agent}"
+      },
+      "search": "Search skills",
+      "files_line": "{sources} · {n, plural, one {# file} other {# files}}",
+      "file_line": "{source} · loaded by {agents}",
+      "files": "{n, plural, one {File} other {Files}}",
+      "others": "Also described as",
+      "others_body": "Files of this name that describe it differently."
+    },
+    "subtitle": "What your bots and chats can reach, and on which machines.",
+    "add": {
+      "connector": "Add connector",
+      "plugin": "Install…"
+    },
+    "no_match": "No match for “{query}”.",
+    "more_for": "More for {name}",
+    "back": "Back to {page}",
+    "gone": "Nothing here any more",
+    "gone_body": "It was removed, or it isn't on the machine listed."
+  }
 }

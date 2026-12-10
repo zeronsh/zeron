@@ -141,6 +141,9 @@ export type Props = {
 	-- Orchestration's place in it, under Search (and the pages): the
 	-- Control room and the Orchestrators section.
 	orchestration: Orchestration?,
+	-- Capabilities' row: under the Control room while that shows, else
+	-- under Search (and the pages). Not Orchestrators': it's everyone's.
+	capabilities: { selected: (() -> boolean)?, on_click: (() -> ())? }?,
 	-- The view menu's groups past Show (each a ds/menu Group), in order.
 	view_more: ((more: ViewMore) -> { Node })?,
 	on_archive: ((id: string) -> ())?,
@@ -1977,6 +1980,33 @@ return ui.component(function(props: Props): Node
 		}, tall
 	end
 
+	local function capabilities_row(): Node?
+		local c = props.capabilities
+		if not c then
+			return nil
+		end
+		return row {
+			name = function(): string
+				return locale.s("ds.sidebar.capabilities")
+			end,
+			class = "capabilities-row",
+			lead = Icon { name = "plug-circle", size = 16 },
+			words = line(label(function(): string
+				return locale.s("ds.sidebar.capabilities")
+			end)),
+			selected = c.selected,
+			on_click = function(_: ClickEvent)
+				if c.on_click then
+					c.on_click()
+				end
+			end,
+		}
+	end
+	local function orchestration_shown(): boolean
+		local o = props.orchestration
+		return o ~= nil and (o.on == nil or o.on())
+	end
+
 	local function orchestration_rows(o: Orchestration): Node
 		local Dot: (props: any) -> Node = o.Dot or function(_: any): Node
 			return ui.div {}
@@ -2290,6 +2320,7 @@ return ui.component(function(props: Props): Node
 			gap = "$zeron.list.gap",
 			shrink = 0,
 			control_row,
+			capabilities_row(),
 			ui.show(
 				function(): boolean
 					if o.shown and not o.shown() then
@@ -2388,6 +2419,14 @@ return ui.component(function(props: Props): Node
 				end)
 				else orchestration_rows(props.orchestration))
 			else nil,
+			-- (Without the Control room, Capabilities on its own.)
+			if props.capabilities
+				then ui.show(function(): boolean
+					return not orchestration_shown()
+				end, function(): Node
+					return capabilities_row() :: Node
+				end)
+				else nil,
 	}
 
 	local function sessions_of(ids: { string }): { Session }

@@ -6,7 +6,15 @@ local plugins = require("@account/plugins")
 
 local M = {}
 
-export type Current = { name: string, project: string?, session: string?, page: string?, plugin: string?, orchestrator: string? }
+export type Current = {
+	name: string,
+	project: string?,
+	session: string?,
+	page: string?,
+	plugin: string?,
+	orchestrator: string?,
+	item: string?,
+}
 export type Project = { id: string, device: string?, path: string?, name: string? }
 export type Session = { id: string, device: string?, cwd: string?, title: string?, project: string? }
 export type Choice = { value: string, label: string, hue: string?, src: string?, emoji: string?, project: string? }
@@ -17,11 +25,30 @@ local ROUTES = {
 	settings = "/settings/:page",
 	plugin = "/plugin/:plugin/:page",
 	control = "/control",
+	capabilities = "/capabilities",
+	capability = "/capabilities/:tab/:id",
 	orchestrator = "/orchestrator/:id",
 }
 type Route = { name: string, params: { [string]: string }, path: string }
 local router: any = nil
 local made = ui.state("shell_route_made", 0)
+
+-- An id in a path: what isn't a letter, a digit, - _ or . written as ~XX.
+function M.escape(id: string): string
+	return (
+		string.gsub(id, "[^%w%-_%.]", function(c: string): string
+			return string.format("~%02X", string.byte(c))
+		end)
+	)
+end
+
+function M.unescape(id: string): string
+	return (
+		string.gsub(id, "~(%x%x)", function(h: string): string
+			return string.char(tonumber(h, 16) :: number)
+		end)
+	)
+end
 
 local function parse(path: string): Route
 	local id = string.match(path, "^/session/([^/]+)$")
@@ -38,6 +65,13 @@ local function parse(path: string): Route
 	end
 	if path == "/control" then
 		return { name = "control", params = {}, path = path }
+	end
+	if path == "/capabilities" then
+		return { name = "capabilities", params = {}, path = path }
+	end
+	local tab, item = string.match(path, "^/capabilities/([^/]+)/([^/]+)$")
+	if tab then
+		return { name = "capability", params = { tab = tab, id = item :: string }, path = path }
 	end
 	local orchestrator = string.match(path, "^/orchestrator/([^/]+)$")
 	if orchestrator then
@@ -250,6 +284,10 @@ local where = steady(function(): Current
 		return { name = "plugin", plugin = r.params.plugin, page = r.params.page }
 	elseif r.name == "control" and plugins.on("orchestrators") then
 		return { name = "control" }
+	elseif r.name == "capabilities" then
+		return { name = "capabilities" }
+	elseif r.name == "capability" then
+		return { name = "capabilities", page = r.params.tab, item = M.unescape(r.params.id) }
 	elseif r.name == "orchestrator" and plugins.on("orchestrators") then
 		return { name = "orchestrator", orchestrator = r.params.id }
 	end
@@ -603,7 +641,8 @@ function M.plugin_page(plugin: string, page: string)
 	go("plugin", { plugin = plugin, page = page })
 end
 
-local OWN_PAGES: { [string]: boolean } = { plugin = true, control = true, orchestrator = true }
+local OWN_PAGES: { [string]: boolean } =
+	{ plugin = true, control = true, capabilities = true, capability = true, orchestrator = true }
 function M.own_page(name: string?): boolean
 	return name ~= nil and OWN_PAGES[name] == true
 end
@@ -615,6 +654,35 @@ function M.control()
 	if at().name ~= "control" then
 		go("control")
 	end
+end
+
+-- What chats and bots can reach (connectors, skills, plugins) and where:
+-- everyone's, not behind Orchestrators.
+function M.capabilities()
+	if at().name ~= "capabilities" then
+		go("capabilities")
+	end
+end
+
+-- An item's own page within Capabilities (`/capabilities/<tab>/<id>`), and
+-- the way back to the list: back through the history when the list is what's
+-- behind, else to it.
+function M.capability(tab: string, id: string)
+	local r = at()
+	local esc = M.escape(id)
+	if r.name == "capability" and r.params.tab == tab and r.params.id == esc then
+		return
+	end
+	go("capability", { tab = tab, id = esc })
+end
+
+function M.capabilities_back()
+	local h = history:peek()
+	if router and router.can_back:peek() and h.entries[h.at - 1] == ROUTES.capabilities then
+		router.back()
+		return
+	end
+	go("capabilities")
 end
 
 function M.orchestrator(id: string)

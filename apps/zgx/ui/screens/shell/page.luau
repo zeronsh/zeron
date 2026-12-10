@@ -522,6 +522,27 @@ return function(props: Props): Node
 		)
 	)
 
+	-- Capabilities' page: built while it shows, as the Control room's is.
+	table.insert(
+		pane,
+		ui.show(
+			function(): boolean
+				return route.current:get().name == "capabilities"
+			end,
+			ui.column {
+				id = "capabilities-page-area",
+				absolute = true,
+				left = 0,
+				right = 0,
+				top = 0,
+				bottom = 0,
+				boundary.screen(boundary.named("shell.boundary.screen.capabilities"), "@app/screens/capabilities", function(page): Node
+					return page.Page()
+				end),
+			}
+		)
+	)
+
 	local TREE = fit.TREE
 	local files_w = ui.persist("shell_files_width", FILES_W)
 	local chosen = ui.persist("shell_panel_width_chosen", false)

@@ -475,6 +475,17 @@ local function root(): { Item }
 			host.invoke("app.reload_interface")
 		end,
 	})
+	table.insert(out, {
+		id = "g-capabilities",
+		label = locale.s("shell.palette.capabilities"),
+		section = locale.s("shell.palette.go_to"),
+		icon = "plug-circle",
+		keywords = "connectors mcp servers skills plugins tools machines devices",
+		verb = locale.s("shell.palette.open"),
+		run = function()
+			route.capabilities()
+		end,
+	})
 	for _, id in settings.pages:get() do
 		local page = settings.page(id)
 		if page then

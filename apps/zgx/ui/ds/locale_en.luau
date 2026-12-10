@@ -396,6 +396,7 @@ return {
 	["ds.sidebar.paused"] = "Paused",
 	["ds.sidebar.crew_of"] = "Started by {name}",
 	["ds.sidebar.archived_orchestrator"] = "Archived",
+	["ds.sidebar.capabilities"] = "Capabilities",
 	["ds.git.pull_request"] = "Pull request",
 	["ds.git.file"] = "File",
 	["ds.git.comment_on_line"] = "Comment on line {n}",

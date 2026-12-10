@@ -2071,4 +2071,29 @@ function M.view(): Node
 	}
 end
 
+-- What Capabilities shares with this page: its logos, its words for a
+-- server's state, and its flows (connect, sign in, edit, rename, remove)
+-- with their dialogs, mounted there while it shows.
+M.logo = server_logo
+M.preset_logo = Logo
+M.state_of = state_of
+M.describe = describe
+M.friendly = friendly
+M.where_of = where_of
+M.full_name = full_name
+M.connect = connect
+M.open_add = open_add
+M.open_manage = open_manage
+M.rename = rename
+function M.sign_in(s: mcp.Server)
+	sign_in(s.id, nil, #accounts_of(s) > 1)
+end
+function M.remove(s: mcp.Server)
+	remove_target:set({ ids = { s.id }, name = full_name(s) })
+	remove_open:set(true)
+end
+function M.dialogs(): { Node }
+	return { connect_dialog(), form_dialog(), remove_dialog(), rename_dialog() }
+end
+
 return M

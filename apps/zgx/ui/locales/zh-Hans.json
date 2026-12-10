@@ -512,7 +512,8 @@
       "orchestrator_actions": "Orchestrator actions",
       "paused": "Paused",
       "crew_of": "Started by {name}",
-      "archived_orchestrator": "Archived"
+      "archived_orchestrator": "Archived",
+      "capabilities": "能力"
     },
     "git": {
       "pull_request": "拉取请求",
@@ -1050,14 +1051,14 @@
       "key_provider": "提供方",
       "key_body": "{agent} 会用这个密钥调用 {name} 的模型。",
       "key_field": "API 密钥",
+      "key_base_url": "Base URL（可选）",
       "key_kept": "保存在此电脑上 {agent} 的设置中。",
       "key_name_label": "名称",
       "key_name_placeholder": "工作、个人…",
       "rename": "重命名",
       "rename_title": "重命名 API 密钥",
       "rename_hint": "留空则使用默认名称。",
-      "key_name_optional": "名称（可选）",
-      "key_base_url": "Base URL（可选）"
+      "key_name_optional": "名称（可选）"
     },
     "command_palette": {
       "scope": {
@@ -3164,7 +3165,8 @@
         "search": "搜索",
         "new_project": "新建项目",
         "control": "The Control room",
-        "orchestrator": "The orchestrator's page"
+        "orchestrator": "The orchestrator's page",
+        "capabilities": "能力"
       }
     },
     "title_bar": {
@@ -3256,7 +3258,8 @@
       "reload_interface": "重新加载界面",
       "commands": "命令",
       "run": "运行",
-      "default_interface": "使用 Zeron v3"
+      "default_interface": "使用 Zeron v3",
+      "capabilities": "能力"
     },
     "add_project": {
       "something_went_wrong": "出错了",
@@ -5126,5 +5129,167 @@
       "body": "编排器是一个朝着目标规划工作、并带领一组线程完成它的智能体。给它起个名字并说明用途；需要决定时它会问你。",
       "create": "创建编排器"
     }
+  },
+  "capabilities": {
+    "title": "能力",
+    "tabs": {
+      "label": "显示内容",
+      "connectors": "连接器",
+      "skills": "技能",
+      "plugins": "插件"
+    },
+    "where": {
+      "title": "位置",
+      "filter": "设备",
+      "all_machines": "所有设备",
+      "every": "你的所有设备",
+      "this_machine": "这台设备",
+      "available": "可用于",
+      "kept": "保存在",
+      "only": "仅 {machine}",
+      "this_device": "{machine}（本设备）",
+      "reaches": "可以使用",
+      "misses": "无法使用"
+    },
+    "state": {
+      "connected": "已连接",
+      "signing_in": "正在登录…",
+      "needs_sign_in": "需要登录",
+      "reconnect": "需要重新连接",
+      "error": "出错",
+      "off": "已关闭"
+    },
+    "connectors": {
+      "yours": "你的",
+      "add": "更多可连接",
+      "none": "还没有连接器。从下方选择一个来连接。",
+      "none_on": "{machine} 上没有。仅保存在其他设备上的连接器暂不在此显示。",
+      "loading": "你的连接器尚未加载",
+      "loading_body": "Zeron 还无法列出它们。请确认它正在运行，然后重试。",
+      "try_again": "重试",
+      "reconnect": "重新连接",
+      "name_account": "命名账户",
+      "use": "使用",
+      "on": "在每个聊天中开启",
+      "on_body": "你的智能体可以在每个聊天中使用它，任何提供方均可。",
+      "off_body": "已关闭：开启之前，任何智能体都无法使用它。",
+      "connection": "连接",
+      "signed_in_as": "登录身份",
+      "no_account": "无需登录",
+      "agents_see": "智能体看到的名称",
+      "transport_label": "连接方式",
+      "transport": {
+        "http": "网址（HTTP）",
+        "sse": "网址（服务器推送事件）",
+        "stdio": "设备上的命令"
+      },
+      "address": "地址",
+      "command": "命令",
+      "sign_in": "登录方式",
+      "auth": {
+        "oauth": "你在该服务的账户",
+        "bearer": "API 密钥",
+        "headers": "请求头",
+        "none": "无"
+      },
+      "scopes": "请求的权限",
+      "scopes_default": "服务默认请求的权限",
+      "kept_vault": "保存在你的账户中（Zeron Vault）：登录该账户的每台设备都能使用",
+      "kept_local": "仅在 {machine} 上",
+      "kept_command": "仅在 {machine} 上：命令在那里运行",
+      "custom_body": "通过地址添加服务器，或添加一个在这台设备上运行的命令。",
+      "add_server": "添加服务器…",
+      "search": "搜索连接器",
+      "turn_off": "关闭",
+      "turn_on": "开启"
+    },
+    "plugins": {
+      "on_machine": "{machine} 上的插件",
+      "none": "未安装插件。",
+      "loading": "正在向 {machine} 获取插件…",
+      "away": "{machine} 目前无法连接。",
+      "add": "获取更多",
+      "install": "安装插件",
+      "install_line": "通过链接或文件，在设置中安装",
+      "install_body": "在“设置 → 插件”中通过链接或文件安装插件。目前还没有插件商店。",
+      "open_settings": "打开“设置 → 插件”",
+      "state": {
+        "on": "已开启",
+        "review": "需要审核"
+      },
+      "by_version": "{by} · {version}",
+      "settings": "插件设置",
+      "in_settings": "在设置中查看",
+      "on": "开启",
+      "switch_account": "所有设备共用一个开关。",
+      "switch_machine": "在 {machine} 上。每台设备有自己的开关。",
+      "gives_title": "它添加的内容",
+      "gives_nothing": "没有自己的页面、菜单或工具",
+      "gives": {
+        "pages": "{n, plural, other {# 个页面}}",
+        "menus": "{n, plural, other {# 个菜单项}}",
+        "tools": "{n, plural, other {# 个供智能体使用的工具}}",
+        "mcp": "一个供智能体使用的 MCP 服务器",
+        "changes": "更改 Zeron 的部分界面",
+        "replaces": "替换 Zeron 的部分界面",
+        "settings": "一个设置页面"
+      },
+      "may_title": "它可以做的事",
+      "may_nothing": "仅限它自己的窗口",
+      "switch": "开关",
+      "switch_account_short": "账户的开关：在所有设备上同时开启或关闭",
+      "switch_machine_short": "每台设备各自的开关",
+      "search": "搜索插件",
+      "turn_off": "关闭",
+      "turn_on": "开启"
+    },
+    "skills": {
+      "project": "项目",
+      "look_again": "重新查找",
+      "covers": "{machine} 上 {project} 中的技能",
+      "looking": "正在查找技能…",
+      "failed": "无法列出技能。请确认设备在线，然后重新查找。",
+      "none": "这里没有技能。",
+      "scope": "此项目的智能体在该设备上可以加载的技能。已关闭的技能不会显示。",
+      "scope_missed": "此项目的智能体在该设备上可以加载的技能。无法询问 {agents}。",
+      "none_title": "没有可显示的技能",
+      "none_body": "技能是一个包含 SKILL.md 的文件夹，位于项目的 .agents/skills 或 .claude/skills 中，或主文件夹中的同名文件夹里。",
+      "no_projects": "还没有项目",
+      "no_projects_body": "技能在项目文件夹中查找。添加一个项目即可查看它的技能。",
+      "no_description": "没有描述",
+      "about": "技能",
+      "in_chat": "在聊天中",
+      "from": "来源",
+      "loaded_by": "可加载的智能体",
+      "file": "文件",
+      "for": "适用于",
+      "for_project": "{project} 中的聊天",
+      "for_yours": "{machine} 上的每个项目",
+      "for_plugin": "安装了该插件的项目",
+      "for_builtin": "与此智能体的每个聊天",
+      "source": {
+        "project": "此项目",
+        "yours": "你的",
+        "plugin": "插件",
+        "plugin_named": "插件 {plugin}",
+        "builtin": "{agent} 内置"
+      },
+      "search": "搜索技能",
+      "files_line": "{sources} · {n} 个文件",
+      "file_line": "{source} · 由 {agents} 加载",
+      "files": "文件",
+      "others": "其他描述",
+      "others_body": "同名文件中不同的描述。"
+    },
+    "subtitle": "你的机器人和聊天能用到什么，以及在哪些机器上。",
+    "add": {
+      "connector": "添加连接器",
+      "plugin": "安装…"
+    },
+    "no_match": "没有与“{query}”匹配的结果。",
+    "more_for": "{name} 的更多操作",
+    "back": "返回{page}",
+    "gone": "这里已经没有内容",
+    "gone_body": "它已被移除，或不在所列的机器上。"
   }
 }
