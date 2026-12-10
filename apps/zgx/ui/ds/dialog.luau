@@ -355,6 +355,10 @@ export type SheetProps = {
 	side: ("end" | "bottom")?,
 	size: number?,
 	foot: Node?,
+	-- Under its title, over its body (a sheet in groups: its jump tabs).
+	head: Node?,
+	-- Its body's scroll, for a page that moves it (a jump to a group).
+	offset: State<number>?,
 	[number]: Child,
 }
 
@@ -401,10 +405,12 @@ local function sheet_panel(props: SheetProps, children: { any }, close: () -> ()
 					},
 				},
 		},
+		if props.head then ui.div { w_full = true, shrink = 0, px = "$space.5", props.head } else nil,
 		ui.scroll {
 			grow = 1,
 			min_h = 0,
 			w_full = true,
+			offset = props.offset,
 			fade = { control.SCROLL_FADE, control.SCROLL_FADE },
 			fade_overflow = true,
 			-- The inset on a column inside: a scroll clips inside its

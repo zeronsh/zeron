@@ -21,6 +21,11 @@ local data = require("@ds/orch_data")
 local FaceChoice = require("@ds/orch_face_choice")
 local orch_hue = require("@ds/orch_hue")
 local orch_face = require("@ds/orch_face")
+local CanUse = require("@app/screens/orchestrator/can_use")
+local words = require("@app/screens/orchestrator/bot_words")
+
+-- The settings sheet's groups, in order (Crew an orchestrator's alone).
+local GROUPS = { "identity", "brain", "knows", "does", "runs", "crew" }
 
 local M = {}
 
@@ -692,9 +697,13 @@ local function times(text: string): { string }?
 	return out
 end
 
--- Its settings: what it is for and its rules, its crew's rules, its notes
--- (its plan, which it keeps too), where and how its crew runs, and when it
--- wakes on its own. Saved together; only what changed is sent.
+-- Its settings, one sheet in groups, a jump tab each: Identity (its name,
+-- face and colour, what it's for), Brain (what it follows every turn),
+-- Knows (its memory), Does (what it can use, its workflows), Runs (what
+-- starts it, where it runs, its fuses, archive), and an orchestrator's
+-- Crew (its rules, where and how it runs), else a bot's way to one. A group
+-- leads to the home of what it describes (its page's panel tab) rather than
+-- copying it. Saved together; only what changed is sent.
 -- The device an orchestrator runs on (its chat's).
 local function own_device(id: string?): string?
 	if not id then
@@ -794,7 +803,8 @@ local function SettingsSheet(): Node
 		put("goal", trim(goal:peek()), o.goal)
 		put("rules", rules:peek(), o.rules)
 		put("crewRules", crew_rules:peek(), o.crew_rules)
-		put("notes", notes:peek(), o.notes)
+		-- (Its notes are its Memory's to change, not this sheet's: never sent
+		-- from here, so what it wrote meanwhile stays.)
 		-- Its face, once changed from the one it wears, and its hue.
 		local drawn = orch_face.face_for(orch_hue.seed_of(o.id or ""))
 		if face:peek() ~= (if o.face and o.face ~= "" then o.face else drawn) then
@@ -862,12 +872,247 @@ local function SettingsSheet(): Node
 	local function heading(key: string): Node
 		return ds.SectionTitle { ui.t(key) :: any }
 	end
+	-- Its groups, and the one jumped to; each group's place in the body.
+	local group = ui.state("orch_set_group", "identity")
+	local offset = ui.state("orch_set_offset", 0)
+	local places: { [string]: any } = {}
+	for _, g in GROUPS do
+		places[g] = ui.ref()
+	end
+	local function bot(): any
+		return of(actions.settings_of:get())
+	end
+	local function crewed(): boolean
+		return orchestration.has_crew(bot())
+	end
+	-- Group `g` to the body's top: its distance from the first one.
+	local function jump(g: any)
+		group:set(g)
+		local first, el = places.identity:get(), places[g]:get()
+		if first and el and type(first.y) == "number" and type(el.y) == "number" then
+			offset:set(math.max(0, el.y - first.y))
+		end
+	end
+	-- (Opened: at its top.)
+	ui.effect(function()
+		if actions.settings_open:get() then
+			ui.batch(function()
+				group:set("identity")
+				offset:set(0)
+			end)
+		end
+	end)
+	local function part(g: string, title: string, children: { Node }): Node
+		local col: { [any]: any } = {
+			id = `orch-settings-{g}`,
+			ref = places[g],
+			w_full = true,
+			gap = "$space.4",
+			pt = if g == "identity" then nil else "$space.4",
+			heading(title),
+		}
+		for _, c in children do
+			table.insert(col, c)
+		end
+		return ui.column(col)
+	end
+	-- A line that leads to where a thing lives (its page's panel tab).
+	local function home(id: string, label: string, line: () -> string, tab: string, action: string): Node
+		return ds.Settings.Row {
+			label = ui.t(label) :: any,
+			description = line,
+			truncate = true,
+			control = ds.Button {
+				ui.t(action) :: any,
+				id = id,
+				tone = "secondary",
+				size = "sm",
+				on_click = function()
+					local who = actions.settings_of:peek()
+					if who then
+						actions.open_tab(who, tab)
+					end
+				end,
+			},
+		}
+	end
+	local function memory_line(): string
+		local text = notes:get()
+		local first = string.match(text, "^%s*([^\n]+)")
+		return first or locale.s("bots.memory.empty_title")
+	end
+	local function can_use_line(): string
+		local names = CanUse.names(actions.settings_of:get())
+		return if #names == 0 then locale.s("bots.page.can_use_none") else table.concat(names, ", ")
+	end
+	local function flows_line(): string
+		local n = #flows.list(actions.settings_of:get())
+		return locale.s("bots.settings.flows_count", { n = n })
+	end
+	local function runs_line(): string
+		local id = actions.settings_of:get()
+		local n = #orchestration.triggers_of(id)
+		local next_start = words.next_start(id)
+		local count = locale.s("bots.settings.runs_count", { n = n })
+		return if next_start then `{count} · {locale.s("bots.runs.next", { when = next_start })}` else count
+	end
+	local function limit_line(key: string): () -> string
+		return function(): string
+			local o = bot()
+			local v = o and o.limits and o.limits[key]
+			return if type(v) == "number" then tostring(v) else locale.s("bots.settings.limit_default")
+		end
+	end
+	-- (The old wake, for an engine from before triggers: none in its state.)
+	local function legacy_wake(): boolean
+		return type((orchestration.now:get() or {}).triggers) ~= "table"
+	end
+	local wake = ui.column {
+		id = "orch-settings-wake",
+		w_full = true,
+		gap = "$space.3",
+		ds.Switch { value = wake_on, label = ui.t("orch.dialog.wake_on") },
+		ui.show(function(): boolean
+			return wake_on:get()
+		end, ui.column {
+			w_full = true,
+			gap = "$space.3",
+			ui.row {
+				w_full = true,
+				gap = "$space.3",
+				items = "start",
+				ui.column { grow = 1, min_w = 0, ds.TextField {
+					value = at,
+					label = ui.t("orch.dialog.wake_at"),
+					placeholder = function(): string
+						return "09:00, 14:00"
+					end,
+					error = function(): string?
+						return if at_error:get() then locale.s("orch.dialog.wake_at_error") else nil
+					end,
+					w_full = true,
+				} },
+				ds.NumberStepper { value = every, min = 0, max = 1440, step = 5, unit = ui.t("orch.dialog.minutes") :: any, label = ui.t("orch.dialog.wake_every") :: any },
+			},
+			ds.Checkbox { value = weekdays, label = ui.t("orch.dialog.weekdays") :: any },
+			ds.TextField { value = prompt, label = ui.t("orch.dialog.wake_prompt"), w_full = true },
+		}),
+	}
+	local crew_part = part("crew", "bots.settings.crew", {
+		ds.TextArea {
+			value = crew_rules,
+			label = ui.t("orch.dialog.crew_rules") :: any,
+			placeholder = ui.t("orch.dialog.crew_rules_placeholder"),
+			hint = ui.t("orch.dialog.crew_rules_hint") :: any,
+			rows = 3,
+			max_rows = 10,
+			w_full = true,
+		},
+		ui.column {
+			w_full = true,
+			gap = "$space.2",
+			ds.Text { ui.t("orch.dialog.devices") :: any, style = "caption", tone = "secondary" },
+			-- (None chosen is its own device, the engine's empty list: that
+			-- one shows ticked, never "runs nowhere".)
+			ui.each(ui.computed(function(): { any }
+				return device_options(false)
+			end), function(d: any): Node
+				local function shown(): { [string]: boolean }
+					local set = devices:get()
+					if next(set) ~= nil then
+						return set
+					end
+					local mine = own_device(actions.settings_of:get())
+					return if mine then { [mine] = true } else {}
+				end
+				return ds.Checkbox {
+					label = d.label,
+					value = function(): boolean
+						return shown()[d.value] == true
+					end,
+					on_change = function(on: boolean)
+						local now = table.clone(shown())
+						now[d.value] = if on then true else nil
+						devices:set(now)
+					end,
+				}
+			end, { key = function(d: any): string
+				return d.value
+			end }),
+		},
+		ui.row {
+			w_full = true,
+			gap = "$space.3",
+			items = "end",
+			ds.NumberStepper {
+				value = limit,
+				min = 0,
+				max = 32,
+				w = 132,
+				label = ui.t("orch.dialog.max_running") :: any,
+				-- (0 is none: the engine's no limit.)
+				zero_label = function(): string
+					return locale.s("orch.dialog.no_limit")
+				end,
+			},
+			ui.column { grow = 1, min_w = 0, ds.Select { value = model, label = ui.t("orch.dialog.crew_model") :: any, options = model_options, w_full = true } },
+		},
+		-- When limited: another account, and past that (only with it on)
+		-- another harness or model.
+		ui.column {
+			id = "orch-settings-on-limit",
+			w_full = true,
+			gap = "$space.2",
+			ds.Checkbox { value = on_account, label = ui.t("orch.dialog.on_limit_account") :: any },
+			ui.presence(function(): string
+				return if on_account:get() then "on" else "off"
+			end, function(k: string): Node
+				return ui.div {
+					id = "orch-settings-on-limit-harness",
+					pl = "$space.5",
+					ds.Checkbox {
+						value = function(): boolean
+							return k == "on" and on_harness:get()
+						end,
+						on_change = function(v: boolean)
+							on_harness:set(v)
+						end,
+						disabled = k ~= "on",
+						label = ui.t("orch.dialog.on_limit_harness") :: any,
+					},
+				}
+			end),
+		},
+	})
 	return ds.Sheet {
 		open = actions.settings_open,
 		title = function(): string
 			local o = of(actions.settings_of:get())
 			return if o then o.name else locale.s("orch.dialog.settings_title")
 		end,
+		offset = offset,
+		-- Its groups, a jump each.
+		head = ui.div {
+			id = "orch-settings-groups",
+			w_full = true,
+			pb = "$space.2",
+			ds.Tabs {
+				value = group,
+				look = "underline",
+				size = "sm",
+				label = ui.t("bots.settings.groups") :: any,
+				reselect = true,
+				on_choose = jump,
+				options = {
+					{ value = "identity", label = ui.t("bots.settings.identity") :: any },
+					{ value = "brain", label = ui.t("bots.settings.brain") :: any },
+					{ value = "knows", label = ui.t("bots.settings.knows") :: any },
+					{ value = "does", label = ui.t("bots.settings.does") :: any },
+					{ value = "runs", label = ui.t("bots.settings.runs") :: any },
+					{ value = "crew", label = ui.t("bots.settings.crew") :: any, when = crewed },
+				},
+			},
+		},
 		foot = ui.row {
 			w_full = true,
 			justify = "end",
@@ -881,143 +1126,113 @@ local function SettingsSheet(): Node
 			id = "orch-settings",
 			w_full = true,
 			gap = "$space.4",
-			ds.TextField { value = name, label = ui.t("orch.dialog.name"), w_full = true },
-			FaceSection("orch-settings-face", face, hue, function(): string?
-				return actions.settings_of:get()
-			end),
-			ds.TextArea { value = goal, label = ui.t("orch.dialog.what_for") :: any, rows = 2, max_rows = 4, w_full = true },
-			-- Who reads each, said under it: the rules only the orchestrator
-			-- (its instructions), the crew rules every crew thread (with the
-			-- first message, and again when they change), the notes its plan.
-			ds.TextArea {
-				value = rules,
-				label = ui.t("orch.dialog.rules") :: any,
-				placeholder = ui.t("orch.dialog.rules_placeholder"),
-				hint = ui.t("orch.dialog.rules_hint") :: any,
-				rows = 3,
-				max_rows = 10,
-				w_full = true,
-			},
-			ds.TextArea {
-				value = crew_rules,
-				label = ui.t("orch.dialog.crew_rules") :: any,
-				placeholder = ui.t("orch.dialog.crew_rules_placeholder"),
-				hint = ui.t("orch.dialog.crew_rules_hint") :: any,
-				rows = 3,
-				max_rows = 10,
-				w_full = true,
-			},
-			ds.TextArea {
-				value = notes,
-				label = ui.t("orch.dialog.notes") :: any,
-				placeholder = ui.t("orch.dialog.notes_placeholder"),
-				hint = ui.t("orch.dialog.notes_hint") :: any,
-				rows = 4,
-				max_rows = 14,
-				w_full = true,
-			},
-			heading("orch.dialog.crew"),
-			ui.column {
-				w_full = true,
-				gap = "$space.2",
-				ds.Text { ui.t("orch.dialog.devices") :: any, style = "caption", tone = "secondary" },
-				-- (None chosen is its own device, the engine's empty list: that
-				-- one shows ticked, never "runs nowhere".)
-				ui.each(ui.computed(function(): { any }
-					return device_options(false)
-				end), function(d: any): Node
-					local function shown(): { [string]: boolean }
-						local set = devices:get()
-						if next(set) ~= nil then
-							return set
-						end
-						local mine = own_device(actions.settings_of:get())
-						return if mine then { [mine] = true } else {}
-					end
-					return ds.Checkbox {
-						label = d.label,
-						value = function(): boolean
-							return shown()[d.value] == true
-						end,
-						on_change = function(on: boolean)
-							local now = table.clone(shown())
-							now[d.value] = if on then true else nil
-							devices:set(now)
-						end,
-					}
-				end, { key = function(d: any): string
-					return d.value
-				end }),
-			},
-			ui.row {
-				w_full = true,
-				gap = "$space.3",
-				items = "end",
-				ds.NumberStepper {
-					value = limit,
-					min = 0,
-					max = 32,
-					w = 132,
-					label = ui.t("orch.dialog.max_running") :: any,
-					-- (0 is none: the engine's no limit.)
-					zero_label = function(): string
-						return locale.s("orch.dialog.no_limit")
-					end,
-				},
-				ui.column { grow = 1, min_w = 0, ds.Select { value = model, label = ui.t("orch.dialog.crew_model") :: any, options = model_options, w_full = true } },
-			},
-			-- When limited: another account, and past that (only with it on)
-			-- another harness or model.
-			ui.column {
-				id = "orch-settings-on-limit",
-				w_full = true,
-				gap = "$space.2",
-				ds.Checkbox { value = on_account, label = ui.t("orch.dialog.on_limit_account") :: any },
-				ui.presence(function(): string
-					return if on_account:get() then "on" else "off"
-				end, function(k: string): Node
-					return ui.div {
-						id = "orch-settings-on-limit-harness",
-						pl = "$space.5",
-						ds.Checkbox {
-							value = function(): boolean
-								return k == "on" and on_harness:get()
-							end,
-							on_change = function(v: boolean)
-								on_harness:set(v)
-							end,
-							disabled = k ~= "on",
-							label = ui.t("orch.dialog.on_limit_harness") :: any,
-						},
-					}
+			-- Who it is.
+			part("identity", "bots.settings.identity", {
+				ds.TextField { value = name, label = ui.t("orch.dialog.name"), w_full = true },
+				FaceSection("orch-settings-face", face, hue, function(): string?
+					return actions.settings_of:get()
 				end),
-			},
-			heading("orch.dialog.wake"),
-			ds.Switch { value = wake_on, label = ui.t("orch.dialog.wake_on") },
-			ui.show(function(): boolean
-				return wake_on:get()
-			end, ui.column {
-				w_full = true,
-				gap = "$space.3",
-				ui.row {
+				ds.TextArea { value = goal, label = ui.t("orch.dialog.what_for") :: any, rows = 2, max_rows = 4, w_full = true },
+			}),
+			-- How it thinks: what it follows every turn.
+			part("brain", "bots.settings.brain", {
+				ds.TextArea {
+					value = rules,
+					label = function(): string
+						return locale.s(if crewed() then "orch.dialog.rules" else "bots.settings.instructions")
+					end,
+					placeholder = ui.t("orch.dialog.rules_placeholder"),
+					hint = function(): string
+						return locale.s(if crewed() then "orch.dialog.rules_hint" else "bots.settings.instructions_hint")
+					end,
+					rows = 3,
+					max_rows = 10,
 					w_full = true,
-					gap = "$space.3",
-					items = "start",
-					ui.column { grow = 1, min_w = 0, ds.TextField {
-						value = at,
-						label = ui.t("orch.dialog.wake_at"),
-						placeholder = function(): string
-							return "09:00, 14:00"
-						end,
-						error = function(): string?
-							return if at_error:get() then locale.s("orch.dialog.wake_at_error") else nil
-						end,
-						w_full = true,
-					} },
-					ds.NumberStepper { value = every, min = 0, max = 1440, step = 5, unit = ui.t("orch.dialog.minutes") :: any, label = ui.t("orch.dialog.wake_every") :: any },
 				},
-				ds.Checkbox { value = weekdays, label = ui.t("orch.dialog.weekdays") :: any },
-				ds.TextField { value = prompt, label = ui.t("orch.dialog.wake_prompt"), w_full = true },
+			}),
+			-- What it knows: its memory and its skills, where they live.
+			part("knows", "bots.settings.knows", {
+				ds.Settings.Group {
+					home("orch-settings-memory", "bots.panel.memory", memory_line, "memory", "bots.settings.open"),
+				},
+			}),
+			-- What it does: what it may use, its workflows.
+			part("does", "bots.settings.does", {
+				ds.Settings.Group {
+					home("orch-settings-can-use", "bots.panel.can_use", can_use_line, "can_use", "bots.settings.open"),
+					home("orch-settings-workflows", "bots.panel.workflows", flows_line, "workflows", "bots.settings.open"),
+				},
+			}),
+			-- When and where it runs, how much, paused, archived.
+			part("runs", "bots.settings.runs", {
+				ui.show(function(): boolean
+					return not legacy_wake()
+				end, ds.Settings.Group {
+					home("orch-settings-runs-when", "bots.panel.runs", runs_line, "runs", "bots.settings.open"),
+				}),
+				ui.show(legacy_wake, wake),
+				ds.Settings.Group {
+					ds.Settings.Row {
+						label = ui.t("bots.new.runs_on") :: any,
+						description = function(): string
+							return device_name(own_device(actions.settings_of:get()))
+						end,
+					},
+					ds.Settings.Row {
+						label = ui.t("bots.settings.starts_per_day") :: any,
+						description = ui.t("bots.settings.limits_hint") :: any,
+						control = ds.Text { limit_line("starts_per_day"), style = "body", tone = "secondary", tabular = true },
+					},
+					ds.Settings.Row {
+						label = ui.t("bots.settings.turns_per_day") :: any,
+						description = ui.t("bots.settings.limits_hint") :: any,
+						control = ds.Text { limit_line("turns_per_day"), style = "body", tone = "secondary", tabular = true },
+					},
+					ds.Settings.Row {
+						label = ui.t("bots.settings.archive") :: any,
+						description = ui.t("bots.settings.archive_hint") :: any,
+						control = ds.Button {
+							ui.t("orch.sidebar.archive") :: any,
+							id = "orch-settings-archive",
+							tone = "secondary",
+							size = "sm",
+							on_click = function()
+								local id = actions.settings_of:peek()
+								if id then
+									actions.settings_open:set(false)
+									actions.archive(id)
+								end
+							end,
+						},
+					},
+				},
+			}),
+			-- An orchestrator's crew; a bot's way to one.
+			ui.show(crewed, crew_part),
+			ui.show(function(): boolean
+				return not crewed()
+			end, ui.div {
+				id = "orch-settings-give-crew",
+				w_full = true,
+				pt = "$space.4",
+				ds.Settings.Group {
+					ds.Settings.Row {
+						label = ui.t("bots.crew.confirm") :: any,
+						description = ui.t("bots.new.crew_hint") :: any,
+						control = ds.Button {
+							ui.t("bots.sidebar.give_crew") :: any,
+							tone = "secondary",
+							size = "sm",
+							on_click = function()
+								local id = actions.settings_of:peek()
+								if id then
+									actions.settings_open:set(false)
+									actions.give_crew(id)
+								end
+							end,
+						},
+					},
+				},
 			}),
 		},
 	}

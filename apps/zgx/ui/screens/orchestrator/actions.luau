@@ -16,6 +16,7 @@
 --   actions.make_bot(chat_id)     the same proposal for a chat of yours:
 --                                 "Make it a bot…"
 --   actions.give_crew(id)         "Give it a crew": asked, then `giveCrew`
+--   actions.open_tab(id, tab)     its page, its panel open on that tab
 
 local orchestration = require("@account/orchestration")
 local sessions = require("@account/sessions")
@@ -82,6 +83,18 @@ function M.give_crew(id: string)
 		M.crew_of:set(id)
 		M.crew_open:set(true)
 	end)
+end
+
+-- Bot `id`'s page, its side panel open on `tab` ("runs", "can_use",
+-- "memory", "workflows"…): where a settings group's thing lives.
+function M.open_tab(id: string, tab: string)
+	local panel_state = require("@app/screens/orchestrator/panel_state")
+	ui.batch(function()
+		panel_state.set(id, "tab", tab)
+		panel_state.set(id, "mode", "split")
+		M.settings_open:set(false)
+	end)
+	route.orchestrator(id)
 end
 
 function M.settings(id: string)

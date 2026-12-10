@@ -5630,6 +5630,26 @@
       "started": "已启动",
       "started_by": "已启动：{what}",
       "from": "来自 {name}"
+    },
+    "settings": {
+      "groups": "设置分组",
+      "identity": "身份",
+      "brain": "思考",
+      "knows": "知识",
+      "does": "能做",
+      "runs": "运行",
+      "crew": "团队",
+      "instructions": "指令",
+      "instructions_hint": "除了用途之外，它每一轮都要遵循的内容。",
+      "open": "打开",
+      "flows_count": "{n} 个工作流",
+      "runs_count": "{n} 种启动方式",
+      "limit_default": "Zeron 默认",
+      "starts_per_day": "每天启动次数",
+      "turns_per_day": "每天轮数",
+      "limits_hint": "一道保险：超过后它会等到明天。暂时还不能更改。",
+      "archive": "归档",
+      "archive_hint": "从侧边栏移出，保留它的一切。"
     }
   }
 }

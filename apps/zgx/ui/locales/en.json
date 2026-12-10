@@ -5628,6 +5628,26 @@
       "started": "Started",
       "started_by": "Started: {what}",
       "from": "From {name}"
+    },
+    "settings": {
+      "groups": "Settings groups",
+      "identity": "Identity",
+      "brain": "Brain",
+      "knows": "Knows",
+      "does": "Does",
+      "runs": "Runs",
+      "crew": "Crew",
+      "instructions": "Instructions",
+      "instructions_hint": "What it follows every turn, on top of what it's for.",
+      "open": "Open",
+      "flows_count": "{n, plural, =0 {No workflows yet} one {# workflow} other {# workflows}}",
+      "runs_count": "{n, plural, =0 {Only when you write to it} one {# way to start} other {# ways to start}}",
+      "limit_default": "Zeron's default",
+      "starts_per_day": "Starts a day",
+      "turns_per_day": "Turns a day",
+      "limits_hint": "A fuse: past it, it waits for tomorrow. Changing it isn't available yet.",
+      "archive": "Archive",
+      "archive_hint": "Out of the sidebar, kept with everything it has."
     }
   }
 }
