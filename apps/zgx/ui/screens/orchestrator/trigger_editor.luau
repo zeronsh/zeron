@@ -579,6 +579,16 @@ function M.Dialog(): Node
 	}
 	-- A trigger it has: Run now, and Delete (asked once, in place).
 	local function actions_row(): Node
+		local delete_ref, cancel_ref = ui.ref(), ui.ref()
+		-- (The element behind a ref, focused once it's shown.)
+		local function focus_soon(ref: any)
+			ui.after(0, function()
+				local el = ref:peek()
+				if el then
+					el:focus()
+				end
+			end)
+		end
 		return ui.row {
 			id = "bot-trigger-actions",
 			w_full = true,
@@ -609,19 +619,29 @@ function M.Dialog(): Node
 			ui.show(function(): boolean
 				return not confirming:get()
 			end, ui.div { grow = 1 }),
-			-- (One Delete: asked, it stays where the keys are, now the one
-			-- that deletes, Cancel beside it.)
+			-- (One Delete: asked, it turns into the one that deletes, Cancel
+			-- beside it taking the keys, as a destructive confirm starts on
+			-- Cancel; Cancel gives them back to Delete.)
 			ui.show(function(): boolean
 				return confirming:get()
 			end, ds.Text { ui.t("bots.trigger.delete_ask") :: any, style = "caption", tone = "secondary", wrap = true, grow = 1, min_w = 0 }),
 			ui.show(function(): boolean
 				return confirming:get()
-			end, ds.Button { ui.t("common.cancel") :: any, tone = "ghost", size = "sm", on_click = function()
-				confirming:set(false)
-			end }),
+			end, ds.Button {
+				ui.t("common.cancel") :: any,
+				id = "bot-trigger-delete-cancel",
+				ref = cancel_ref,
+				tone = "ghost",
+				size = "sm",
+				on_click = function()
+					confirming:set(false)
+					focus_soon(delete_ref)
+				end,
+			}),
 			ds.Button {
 				ui.t("bots.trigger.delete") :: any,
 				id = "bot-trigger-delete",
+				ref = delete_ref,
 				tone = (function(): string
 					return if confirming:get() then "danger" else "ghost"
 				end) :: any,
@@ -629,6 +649,7 @@ function M.Dialog(): Node
 				on_click = function()
 					if not confirming:peek() then
 						confirming:set(true)
+						focus_soon(cancel_ref)
 						return
 					end
 					local id = M.trigger:peek()
