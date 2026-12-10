@@ -386,7 +386,7 @@ test("timeline: a lane opens its thread; an orchestrator's, its page", function(
 	expect(app:state("shell_route_path")).to_be("/session/th-reins-win")
 	app:click('#control-map >> .orch-tl-lane "Tally"')
 	app:frames(10)
-	expect(app:state("shell_route_path")).to_be("/orchestrator/orc-tally")
+	expect(app:state("shell_route_path")).to_be("/session/orc-tally")
 end)
 
 test("timeline: spans from what the host kept, ticks where things happened", function()
@@ -461,7 +461,7 @@ test("machines: a block a machine, in as many columns as fit", function()
 	into_view('#control-map >> .orch-node "Reins release"')
 	app:click('#control-map >> .orch-node "Reins release"')
 	app:frames(10)
-	expect(app:state("shell_route_path")).to_be("/orchestrator/orc-reins")
+	expect(app:state("shell_route_path")).to_be("/session/orc-reins")
 end)
 
 test("every view draws and follows a resize", function()

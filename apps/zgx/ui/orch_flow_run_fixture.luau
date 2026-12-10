@@ -3,20 +3,20 @@
 -- (its `workflow`) and running it (its `flow_run`), at QA; its board the
 -- run's four cards (Planner, Worker and Validator done, QA under way on a
 -- thread), each waiting on the one before, and one card of no flow. For
--- tests/orch_flow_board.test.luau and pictures of the board and the Flow
--- view. The ops it's asked are noted as the page fixture notes them, and
+-- tests/orch_flow_board.test.luau and pictures of its Tasks and its
+-- workflow's tab. The ops it's asked are noted as the page fixture notes them, and
 -- answered as the engine would: a workflow sent is the orchestrator's
 -- (and, in short, `orch_flow_sent`: its version, next id and blocks), a run stopped is stopped, one started
 -- runs from its first step. Commands:
 --   orch.dark / orch.light      the theme (the page fixture's)
---   view.work / view.flow       the page's Work or Flow
+--   view.work / view.flow       its Tasks tab, or its workflow's
 --   run.none                    no run (Run… offered)
 --   run.blocked                 the run waiting on the person, at QA
 
 local shell = require("./orchestrator_fixture")
 local flow = require("@ds/orch_flow")
 local orchestration = require("@account/orchestration")
-local page = require("@app/screens/orchestrator/page")
+local tabs = require("@app/screens/orchestrator/panel_tabs")
 
 local ID = "orc-orch"
 local RUN = "run-1"
@@ -153,14 +153,15 @@ local base_op = (orchestration :: any).op
 	return reply
 end
 
-page.view:set("work")
 require("@ds/orch_flow_editor").selected:set({})
 
-ui.command { id = "view.work", title = "Work", run = function()
-	page.view:set("work")
+ui.command { id = "view.work", title = "Tasks", run = function()
+	tabs.open(ID, "tasks")
 end }
-ui.command { id = "view.flow", title = "Flow", run = function()
-	page.view:set("flow")
+-- (Its one flow, as an engine from before rows has it: by the
+-- orchestrator's id.)
+ui.command { id = "view.flow", title = "Workflow", run = function()
+	tabs.open(ID, "flow", { flow = ID })
 end }
 ui.command { id = "run.none", title = "No run", run = function()
 	with_orch(function(o: any)

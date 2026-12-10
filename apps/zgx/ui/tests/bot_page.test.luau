@@ -1,12 +1,13 @@
--- A bot's page (screens/orchestrator/page) in the sample world with its bots
+-- A bot's page, its chat (screens/chat/session, its head
+-- screens/orchestrator/head), in the sample world with its bots
 -- (ui/bot_fixture.luau, whose ops answer at once): a bot without a crew
 -- opens on its conversation, its panel shut; its head says what it is, when
--- it next starts and what it can use, each chip opening its tab; the panel's
--- tabs are what the bot has (an orchestrator keeps its Tasks and Crew);
--- Runs when, Can use and Memory say their part and change it; the keys
--- reach the panel's switch and its tabs; narrow, the panel opens alone.
--- And the three doors: New bot from one sentence, Make it a bot… on a
--- chat, Give it a crew.
+-- it next starts and what it can use, each chip opening its tab of the
+-- chat's panel (screens/orchestrator/panel_tabs); the panel's home lists
+-- what the bot has (an orchestrator opens on its Tasks and Crew); Runs
+-- when, Can use and Memory say their part and change it; the keys reach a
+-- chip and the tab it opens. And the three doors: New bot from one
+-- sentence, Make it a bot… on a chat, Give it a crew.
 
 local function settle(app: any)
 	app:frames(30)
@@ -61,59 +62,98 @@ local function tab_to(app: any, sel: string, n: number?): boolean
 	return false
 end
 
+-- Tab until the keys are somewhere in `sel` (at most `n` presses).
+local function tab_into(app: any, sel: string, n: number?): boolean
+	for _ = 1, n or 40 do
+		app:key("Tab")
+		app:frames(2)
+		if app:has(sel) and string.find(app:tree(sel), "focused", 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+-- The chat's panel (screens/panel): its switch in the title bar, and
+-- whether it's open for chat `id`.
+local PANEL = '#titlebar >> role:button "Panel"'
+local function panel_open(app: any, id: string): boolean
+	return ((app:state("shell_panel_open") :: any) or {})[id] == true
+end
+
 test("bot page: a bot opens on its conversation, its head saying what it is", function()
 	local app = open()
 	expect(app:has('#orch-name >> "Vigie"')).to_be(true)
 	expect(app:has('#orch-goal >> "Watch support@ and draft the replies."')).to_be(true)
-	expect(shown(app, "#orch-conversation")).to_be(true)
-	-- Its panel shut until asked for; no crew's switches.
-	expect(shown(app, "#orch-side")).to_be(false)
-	expect(shown(app, "#orch-mode")).to_be(false)
-	expect(shown(app, "#bot-panel-toggle")).to_be(true)
-	-- When it next starts, what it can use, where it runs.
+	expect(shown(app, "#transcript")).to_be(true)
+	-- Its panel shut until asked for; no crew to count.
+	expect(panel_open(app, "bot-vigie")).to_be(false)
+	expect(shown(app, "#orch-crew-count")).to_be(false)
+	-- When it next starts, what it can use.
 	expect(shown(app, "#bot-chip-next")).to_be(true)
 	expect(app:has('#bot-chip-next >> ~"Next"')).to_be(true)
 	-- (Sentry, a local program whose calls can't be held, isn't given to it
 	-- while its writes are off.)
 	expect(app:has('#bot-chip-can-use >> "Gmail, GitHub +1"')).to_be(true)
-	expect(app:has('#bot-chip-host >> "desk"')).to_be(true)
 end)
 
 test("bot page: a head chip opens the panel on its tab", function()
 	local app = open()
 	app:click("#bot-chip-next")
 	settle(app)
-	expect(shown(app, "#orch-side")).to_be(true)
+	expect(panel_open(app, "bot-vigie")).to_be(true)
+	expect(app:has('#panel-strip >> role:tab "Runs when"')).to_be(true)
 	expect(shown(app, "#orch-panel-runs")).to_be(true)
 	expect(app:has('#orch-panel-runs >> "Weekdays at 09:00"')).to_be(true)
+	-- The panel's switch shuts it; another chip opens it on its tab, beside
+	-- the first.
+	app:click(PANEL)
+	settle(app)
+	expect(panel_open(app, "bot-vigie")).to_be(false)
 	app:click("#bot-chip-can-use")
 	settle(app)
+	expect(panel_open(app, "bot-vigie")).to_be(true)
 	expect(shown(app, "#orch-panel-can_use")).to_be(true)
 	expect(shown(app, "#orch-panel-runs")).to_be(false)
-	-- The panel's switch shuts it again.
-	app:click('#bot-panel-toggle >> role:checkbox')
-	settle(app)
-	expect(shown(app, "#orch-side")).to_be(false)
+	expect(app:has('#panel-strip >> role:tab "Runs when"')).to_be(true)
+	expect(app:has('#panel-strip >> role:tab "Can use"')).to_be(true)
 end)
 
-test("bot page: its panel's tabs are what it has; an orchestrator keeps Tasks and Crew", function()
+test("bot page: its panel's home lists what it has, each a tab; an orchestrator opens on Tasks and Crew", function()
 	local app = open()
-	app:click('#bot-panel-toggle >> role:checkbox')
+	app:click(PANEL)
 	settle(app)
-	expect(shown(app, "#orch-tab-runs")).to_be(true)
-	expect(shown(app, "#orch-tab-can_use")).to_be(true)
-	expect(shown(app, "#orch-tab-memory")).to_be(true)
-	expect(shown(app, "#orch-tab-tasks")).to_be(false)
-	expect(shown(app, "#orch-tab-crew")).to_be(false)
+	expect(shown(app, "#panel-home-bot")).to_be(true)
+	for _, kind in { "workflows", "runs", "can_use", "memory" } do
+		expect(shown(app, `#bot-open-{kind}`)).to_be(true)
+	end
+	expect(shown(app, "#bot-open-tasks")).to_be(false)
+	expect(shown(app, "#bot-open-crew")).to_be(false)
+	-- Beside each, what its head's chip says.
+	expect(app:has('#bot-open-runs >> ~"Next"')).to_be(true)
+	expect(app:has('#bot-open-can_use >> "Gmail, GitHub +1"')).to_be(true)
+	-- A row opens its tab; asked again, the same tab.
+	app:click("#bot-open-runs")
+	settle(app)
+	expect(shown(app, "#orch-panel-runs")).to_be(true)
+	app:click('#panel-strip >> role:button "New Tab"')
+	settle(app)
+	app:click("#bot-open-runs")
+	settle(app)
+	expect(app:count('#panel-strip >> role:tab "Runs when"')).to_be(1)
+	-- An orchestrator, shown for the first time: its panel open on its
+	-- Tasks, its Crew beside them; its home has both.
 	app:command("bot.orch")
 	settle(app)
-	-- (An orchestrator: the shipped page, split, Tasks first.)
-	expect(shown(app, "#orch-side")).to_be(true)
-	expect(shown(app, "#orch-mode")).to_be(true)
-	expect(shown(app, "#orch-tab-tasks")).to_be(true)
-	expect(shown(app, "#orch-tab-crew")).to_be(true)
-	expect(shown(app, "#orch-tab-runs")).to_be(true)
+	expect(panel_open(app, "orc-orch")).to_be(true)
+	expect(app:has('#panel-strip >> role:tab "Tasks"')).to_be(true)
+	expect(app:has('#panel-strip >> role:tab "Crew"')).to_be(true)
 	expect(shown(app, "#orch-panel-tasks")).to_be(true)
+	app:click('#panel-strip >> role:button "New Tab"')
+	settle(app)
+	expect(shown(app, "#bot-open-tasks")).to_be(true)
+	expect(shown(app, "#bot-open-crew")).to_be(true)
+	expect(shown(app, "#bot-open-runs")).to_be(true)
 end)
 
 test("bot page: Runs when says each trigger in plain words; a switch turns one off", function()
@@ -160,9 +200,9 @@ end)
 
 test("bot page: Memory shows what it keeps, and Save sends your edit", function()
 	local app = open()
-	app:click('#bot-panel-toggle >> role:checkbox')
+	app:click(PANEL)
 	settle(app)
-	app:click("#orch-tab-memory")
+	app:click("#bot-open-memory")
 	settle(app)
 	expect(app:has('#bot-memory >> ~"Lena (video export) prefers French"')).to_be(true)
 	app:click("#bot-memory-edit")
@@ -173,34 +213,15 @@ test("bot page: Memory shows what it keeps, and Save sends your edit", function(
 	expect(line_of(app, "updateOrchestrator")).to_contain("notes=")
 end)
 
-test("bot page: the keys reach the panel's switch and its tabs", function()
+test("bot page: the keys reach a head chip, and the tab it opens", function()
 	local app = open()
-	expect(tab_to(app, '#bot-panel-toggle >> role:checkbox')).to_be(true)
-	app:key("Space")
+	expect(tab_to(app, "#bot-chip-can-use")).to_be(true)
+	app:key("Enter")
 	settle(app)
-	expect(shown(app, "#orch-side")).to_be(true)
-	-- The tabs: one stop, the arrows moving between them.
-	expect(tab_to(app, "#orch-tab-runs")).to_be(true)
-	app:key("ArrowRight")
-	settle(app)
+	expect(panel_open(app, "bot-vigie")).to_be(true)
 	expect(shown(app, "#orch-panel-can_use")).to_be(true)
 	-- And on, into the tab's own controls.
-	app:key("Tab")
-	app:frames(2)
-	expect(app:tree("#orch-panel-can_use")).to_contain("focused")
-end)
-
-test("bot page: narrow, its panel opens alone and shuts back to the conversation", function()
-	local app = open(820, 700)
-	expect(shown(app, "#orch-conversation")).to_be(true)
-	app:click('#bot-panel-toggle >> role:checkbox')
-	settle(app)
-	expect(shown(app, "#orch-side")).to_be(true)
-	expect(shown(app, "#orch-conversation")).to_be(false)
-	app:click('#bot-panel-toggle >> role:checkbox')
-	settle(app)
-	expect(shown(app, "#orch-conversation")).to_be(true)
-	expect(shown(app, "#orch-side")).to_be(false)
+	expect(tab_into(app, "#orch-panel-can_use")).to_be(true)
 end)
 
 test("new bot: one sentence, then Zeron's proposal; Create makes a bot without a crew, and what starts it", function()

@@ -1,5 +1,6 @@
--- What starts a bot (screens/orchestrator/runs_when, trigger_editor) on
--- Vigie's page (ui/bot_fixture.luau, whose ops answer at once): Edit opens a
+-- What starts a bot (screens/orchestrator/runs_when, trigger_editor) in its
+-- Runs when tab, on Vigie's page (ui/bot_fixture.luau, whose ops answer at
+-- once): Edit opens a
 -- trigger's fields as it is and Save sends it whole; a new one is checked
 -- before it goes; its last starts show, repeats folded into one line, older
 -- ones on asking; Run now and Delete (asked once in place); a tripped fuse
@@ -9,15 +10,19 @@ local function settle(app: any)
 	app:frames(30)
 end
 
+-- Its Runs when tab, from its chat's panel's home.
+local function runs_tab(app: any)
+	app:click('#titlebar >> role:button "Panel"')
+	settle(app)
+	app:click("#bot-open-runs")
+	settle(app)
+end
+
 local function open(): any
 	local app = mount("bot_fixture.luau")
 	app:resize(1440, 900)
 	settle(app)
-	-- Its Runs when tab.
-	app:click('#bot-panel-toggle >> role:checkbox')
-	settle(app)
-	app:click("#orch-tab-runs")
-	settle(app)
+	runs_tab(app)
 	return app
 end
 
@@ -144,8 +149,8 @@ test("runs when: a tripped fuse says so first, with the way to change it", funct
 	expect(shown(app, "#bot-runs-fuse")).to_be(false)
 	app:command("bot.scout")
 	settle(app)
-	app:click('#bot-panel-toggle >> role:checkbox')
-	settle(app)
+	-- (Each bot's panel its own: Scout's shut.)
+	runs_tab(app)
 	expect(shown(app, "#bot-runs-fuse")).to_be(true)
 	expect(app:has('#bot-runs-fuse >> "Today\'s 20 starts are used up"')).to_be(true)
 	-- Its skipped start says why on its row.
@@ -158,6 +163,9 @@ end)
 test("runs when: the keys reach Edit, Enter opens it, Escape closes it", function()
 	local app = open()
 	local target = '#orch-panel-runs >> role:button "Edit: Weekdays at 09:00"'
+	-- (From its tab in the panel's strip, on into the tab.)
+	app:click('#panel-strip >> role:tab "Runs when"')
+	settle(app)
 	local reached = false
 	for _ = 1, 40 do
 		if string.find(string.match(app:tree(target), "[^\n]+") or "", "focused", 1, true) then

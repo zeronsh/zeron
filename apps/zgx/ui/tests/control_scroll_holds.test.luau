@@ -130,10 +130,10 @@ test("control scroll: scrolled back up, the top is kept", function()
 	expect(top(app)).to_be(start)
 end)
 
--- An orchestrator's page (screens/orchestrator/page, its side panel's
--- Tasks scroll): kept as the page is made again while the host's
--- orchestration is a moment unknown.
-test("orchestrator scroll: the live state keeps its place while orchestration is republished", function()
+-- An orchestrator's Tasks (screens/orchestrator/panel_tabs, a tab of its
+-- chat's panel): kept as the host's orchestration is a moment unknown, and
+-- as the tab is made again, its chat left and come back to.
+test("orchestrator scroll: its Tasks keep their place, orchestration republished or its chat left", function()
 	local app = mount("orchestrator_fixture.luau")
 	-- (Short: its Tasks list taller than the panel.)
 	app:resize(1440, 450)
@@ -150,9 +150,18 @@ test("orchestrator scroll: the live state keeps its place while orchestration is
 	expect(scrolled < start - 100).to_be(true)
 	app:command("orch.unknown")
 	app:frames(5)
-	expect(app:has("#orch-live")).to_be(false)
 	app:command("orch.known")
 	app:frames(30)
+	expect(at()).to_be(scrolled)
+	-- A crew thread's chat, its panel shut: the tab gone. Back, made
+	-- again where it was.
+	app:click('#shell-sidebar >> role:button "Orchestrator screen"')
+	app:frames(30)
+	expect(app:state("orch_route")).to_be("session:th-ui-orch")
+	expect(app:has("#orch-live")).to_be(false)
+	app:click('#sidebar-orchestration >> role:button "Orchestrators"')
+	app:frames(30)
+	expect(app:has("#orch-live")).to_be(true)
 	expect(at()).to_be(scrolled)
 end)
 

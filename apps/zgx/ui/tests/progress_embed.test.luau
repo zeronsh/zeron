@@ -1,5 +1,5 @@
 -- Progress where a thread is shown (screens/control/progress's strip): a
--- crew thread opened from an orchestrator's side panel, in its chat's head
+-- crew thread opened from an orchestrator's Crew tab, in its chat's head
 -- (ui/orchestrator_fixture.luau), pinned from its menu; never on a board card, which is its title and one
 -- quiet line (ds/orch_card; ui/control_page_fixture.luau); and a crew
 -- thread's line in its session's head (ui/control_fixture.luau, the window).
@@ -12,7 +12,7 @@ test("progress embed: crew rows and board cards on an orchestrator's page", func
 	expect(app:has(`#orch-page-board >> #progress-strip-th-engine-flow`)).to_be(false)
 	-- A crew thread opened from the panel: its chat, its clocks and menu in
 	-- its head.
-	app:click("#orch-panel-tabs >> role:tab [2]")
+	app:click('#panel-strip >> role:tab "Crew"')
 	app:frames(20)
 	app:click('#orch-crew-list >> role:button "Open Engine: orchestration state"')
 	app:frames(30)
@@ -42,7 +42,7 @@ test("progress embed: a crew row's line, pinned to Progress from its menu", func
 	local app = mount("orchestrator_fixture.luau")
 	app:resize(1440, 2400)
 	app:frames(40)
-	app:click("#orch-panel-tabs >> role:tab [2]")
+	app:click('#panel-strip >> role:tab "Crew"')
 	app:frames(20)
 	app:click('#orch-crew-list >> role:button "Open Engine: orchestration state"')
 	app:frames(30)

@@ -1,8 +1,10 @@
 -- The main window on an orchestrator's page, in orchestration's sample world
 -- (account/orchestration_sample): the shell (ui/shell_fixture.luau's, its
 -- host stubbed), its sessions and devices the sample's, the Orchestrators
--- orchestrator open, its conversation holding a Crew updates card. For
--- tests/orchestrator_page.test.luau and the audit's pictures.
+-- orchestrator open (its chat: the bot's head over its conversation, its
+-- things as tabs of the chat's panel), its conversation holding a Crew
+-- updates card. For tests/orchestrator_page.test.luau and the audit's
+-- pictures.
 --
 -- The `Orchestrate` ops asked are noted in `orch_calls` (one a line,
 -- `op:key=value,…`) and answered at once. Commands:
@@ -252,7 +254,7 @@ end
 local where = ui.state("orch_route", "")
 ui.effect(function()
 	local c = route.current:get()
-	where:set(`{c.name}:{c.orchestrator or c.session or ""}`)
+	where:set(`{c.name}:{c.session or ""}`)
 end)
 
 ui.command { id = "orch.dark", title = "Dark", run = function()
@@ -377,6 +379,12 @@ ui.command { id = "orch.fresh", title = "A new orchestrator", run = function()
 	})
 	now.orchestrators = list
 	orchestration.now:set(now)
+	-- (Its chat, as the host lists a new one's: its page is that chat's.)
+	local s = table.clone(sessions.now:peek())
+	local cs = table.clone(s.chats or {})
+	table.insert(cs, { id = "orc-fresh", title = "Release train", device = "dev-desk", updated = NOW, created = NOW, agent = "claude" })
+	s.chats = cs
+	sessions.now:set(s)
 	-- (Its conversation empty, as a new one's is.)
 	local c = table.clone(fixture_chats:peek())
 	c["orc-fresh"] = { messages = {}, session = { id = "orc-fresh", state = "ready", title = "Release train", device = "dev-desk", harness = "claude-code", model = "claude-code/opus-5.5" } }

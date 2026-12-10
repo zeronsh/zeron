@@ -78,7 +78,7 @@ test("sidebar orch: a row opens its page", function()
 	local app = open()
 	app:click(`{ROW} >> ~"3/4"`)
 	app:frames(10)
-	expect(app:state("orch_route")).to_be("orchestrator:orc-orch")
+	expect(app:state("orch_route")).to_be("session:orc-orch")
 end)
 
 test("sidebar orch: the section's + opens New bot", function()

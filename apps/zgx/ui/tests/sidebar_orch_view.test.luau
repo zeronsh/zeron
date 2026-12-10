@@ -158,7 +158,7 @@ end)
 
 test("sidebar orch view: Brain dump model… from another page opens it as Capture comes", function()
 	local app = open()
-	expect(app:state("orch_route")).to_be("orchestrator:orc-orch")
+	expect(app:state("orch_route")).to_be("session:orc-orch")
 	choose(app, "Brain dump model…")
 	settle(app)
 	settle(app)

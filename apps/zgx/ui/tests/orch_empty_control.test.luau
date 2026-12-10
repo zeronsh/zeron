@@ -47,7 +47,7 @@ test("empty orchestrator: on the Map, named, its card opening its page", functio
 	expect(app:has('.orch-force-card >> "Project Tokenheimer"')).to_be(true)
 	app:click("#orch-force-card-open-page")
 	app:frames(5)
-	expect(app:state("shell_route_path")).to_be("/orchestrator/orc-token")
+	expect(app:state("shell_route_path")).to_be("/session/orc-token")
 	expect(app:error()).to_be_nil()
 end)
 

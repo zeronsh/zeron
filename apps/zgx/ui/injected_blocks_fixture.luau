@@ -1,4 +1,4 @@
--- The orchestrator page (ui/orchestrator_fixture.luau's), its conversation
+-- An orchestrator's page (ui/orchestrator_fixture.luau's), its conversation
 -- holding one of each thing the engine says into one, as the chat bridge
 -- hands it over (src/chat.rs `message`: `role = "injected"`, the kind and
 -- ids in `injected`, the words the agent's, whole) and ds/orch_injected

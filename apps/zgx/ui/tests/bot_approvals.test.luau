@@ -231,6 +231,6 @@ end)
 
 test("transcript: a start says what started it; another bot's message says who sent it", function()
 	local app = open()
-	expect(app:has('#orch-conversation >> "Started: Weekdays at 09:00"')).to_be(true)
-	expect(app:has('#orch-conversation >> "From Scout"')).to_be(true)
+	expect(app:has('#transcript >> "Started: Weekdays at 09:00"')).to_be(true)
+	expect(app:has('#transcript >> "From Scout"')).to_be(true)
 end)

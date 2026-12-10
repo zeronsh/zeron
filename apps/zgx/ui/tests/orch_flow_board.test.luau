@@ -1,5 +1,5 @@
--- A flow's run on the orchestrator page (ui/orch_flow_run_fixture.luau):
--- the Flow view's Run… (a task asked, then `startFlow`), where the
+-- A flow's run in an orchestrator's workflow tab
+-- (ui/orch_flow_run_fixture.luau): its Run… (a task asked, then `startFlow`), where the
 -- run is and Stop (`stopFlow`); and a flow edited, sent to the engine
 -- (`updateOrchestrator` with its workflow) once the edits rest.
 

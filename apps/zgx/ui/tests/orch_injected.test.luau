@@ -1,10 +1,10 @@
--- What the engine says into a conversation (ds/orch_injected), in the
--- orchestrator page's (ui/injected_blocks_fixture.luau): each a quiet
+-- What the engine says into a conversation (ds/orch_injected), in an
+-- orchestrator's (ui/injected_blocks_fixture.luau): each a quiet
 -- block, never the person's bubble; what's only for the agent never shows;
 -- a crew ask says how its ask stands; a crew ask an older engine wrote
 -- (its text alone) reads the same.
 
-local CONV = "#orch-conversation"
+local CONV = "#transcript"
 
 local function mounted(): any
 	local app = mount("injected_blocks_fixture.luau")

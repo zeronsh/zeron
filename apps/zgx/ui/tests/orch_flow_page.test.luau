@@ -1,9 +1,9 @@
--- The orchestrator page's Flow view (ds/orch_flow_editor) in the sample
--- world (ui/orch_flow_fixture.luau): Work | Flow in its head; the flow's
--- blocks on the field and the one selected in the inspector; a block's
--- edits kept for the orchestrator; with no flow yet, its starters. And the
--- New orchestrator dialog's Start from: the flow chosen kept for the one
--- made.
+-- An orchestrator's workflow (ds/orch_flow_editor) in a tab of its chat's
+-- panel, in the sample world (ui/orch_flow_fixture.luau): the tab named for
+-- the flow, the panel expanded over the conversation; the flow's blocks on
+-- the field and the one selected in the inspector; a block's edits kept for
+-- the orchestrator; with no flow yet, its starters. And the New
+-- orchestrator dialog's Start from: the flow chosen kept for the one made.
 
 local function settle(app: any)
 	app:frames(30)
@@ -20,9 +20,12 @@ local function saved(app: any): any
 	return (app:state("orch_flows") :: any)["orc-orch"]
 end
 
-test("orch flow page: Flow shows the field and the selected block", function()
+test("orch flow page: its tab shows the field and the selected block", function()
 	local app = open()
-	expect(app:has("#orch-view")).to_be(true)
+	expect(app:has('#panel-strip >> role:tab "Plan, build, review"')).to_be(true)
+	expect(app:has("#orch-flow-view")).to_be(true)
+	-- (The canvas wants the room: the panel over the conversation.)
+	expect((app:state("shell_panel_expanded") :: any)["orc-orch"]).to_be(true)
 	expect(app:has("#orch-flow-field")).to_be(true)
 	expect(app:has("#orch-flow-toolbar")).to_be(true)
 	expect(app:has('#orch-flow-block >> "Worker"')).to_be(true)
@@ -115,7 +118,9 @@ end)
 
 test("orch flow page: narrow, what's selected opens in a sheet", function()
 	local app = mount("orch_flow_fixture.luau")
-	app:resize(900, 800)
+	-- (The editor under its 860: the expanded panel is the window's width,
+	-- the sidebar folded.)
+	app:resize(800, 800)
 	settle(app)
 	expect(app:has("#orch-flow-inspector")).to_be(false)
 	expect(app:has("#orch-flow-details")).to_be(true)

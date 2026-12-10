@@ -54,7 +54,7 @@ test("a station opens its orchestrator's page", function()
 	local app = open()
 	app:click('#control-map >> role:button "Exnomic VPN"')
 	app:frames(5)
-	expect(app:state("shell_route_path")).to_be("/orchestrator/orc-vpn")
+	expect(app:state("shell_route_path")).to_be("/session/orc-vpn")
 end)
 
 test("the layout puts every line's end at a row, every row inside the width", function()

@@ -1,7 +1,8 @@
 -- A bot's workflows (screens/orchestrator/workflows, steps, flows) on the
 -- sample's bots (ui/bot_fixture.luau, whose ops answer at once): the tab
 -- lists each one with what starts it and its last run; a row opens the
--- shipped editor on it, and Conversation goes back; a Bot step says the
+-- shipped editor on it in a tab of its own, the panel expanded over the
+-- conversation until asked back beside it; a Bot step says the
 -- connectors it may use, an Action its connector, tool, arguments and whether it waits for
 -- you; a step whose connector isn't on its machine is flagged, counted, and
 -- Run asks first; an edit is sent as the flow's own row; the entry says what
@@ -23,6 +24,14 @@ local function calls(app: any): string
 	return app:state("orch_calls") :: string
 end
 
+-- Its Workflows tab, from its chat's panel's home.
+local function workflows_tab(app: any)
+	app:click('#titlebar >> role:button "Panel"')
+	settle(app)
+	app:click("#bot-open-workflows")
+	settle(app)
+end
+
 -- A bot's page, its Workflows tab open.
 local function open(bot: string?): any
 	local app = mount("bot_fixture.luau")
@@ -32,10 +41,7 @@ local function open(bot: string?): any
 		app:command(bot)
 		settle(app)
 	end
-	app:click('#bot-panel-toggle >> role:checkbox')
-	settle(app)
-	app:click("#orch-tab-workflows")
-	settle(app)
+	workflows_tab(app)
 	return app
 end
 
@@ -56,24 +62,30 @@ test("workflows: the tab lists each one, what starts it and its last run", funct
 	app:command("bot.vigie")
 	settle(app)
 	-- (Each bot's panel its own: Vigie's shut.)
-	app:click('#bot-panel-toggle >> role:checkbox')
-	settle(app)
-	app:click("#orch-tab-workflows")
-	settle(app)
+	workflows_tab(app)
 	expect(app:has('#orch-panel-workflows >> ~"By hand"')).to_be(true)
 end)
 
-test("workflows: a row opens the shipped editor on it; Conversation goes back", function()
+test("workflows: a row opens the shipped editor on it in a tab, over the conversation until asked back", function()
 	local app = open()
 	app:click("#bot-flow-fl-vigie-digest")
 	settle(app)
+	expect(app:has('#panel-strip >> role:tab "Evening digest"')).to_be(true)
 	expect(shown(app, "#orch-flow-view")).to_be(true)
 	expect(app:has("#orch-flow-field")).to_be(true)
-	expect(shown(app, "#bot-flow-back")).to_be(true)
-	app:click("#bot-flow-back")
+	-- (The canvas wants the room: the panel over the conversation.)
+	expect(shown(app, "#transcript")).to_be(false)
+	-- Its control brings the conversation back beside it.
+	app:click("#panel-expand")
+	settle(app)
+	expect(shown(app, "#transcript")).to_be(true)
+	expect(shown(app, "#orch-flow-view")).to_be(true)
+	-- Its tab closed: the Workflows tab again.
+	app:click('#panel-strip >> role:tab "Evening digest"')
+	app:key("cmd+w")
 	settle(app)
 	expect(shown(app, "#orch-flow-view")).to_be(false)
-	expect(shown(app, "#orch-conversation")).to_be(true)
+	expect(shown(app, "#orch-panel-workflows")).to_be(true)
 end)
 
 test("workflows: an Action says its call and whether it waits; its machine's lack is flagged", function()

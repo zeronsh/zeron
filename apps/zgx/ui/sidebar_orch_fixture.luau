@@ -15,6 +15,9 @@ local sample = require("@account/orchestration_sample")
 local route = require("@app/screens/shell/route")
 route.launched:set(true)
 local Sidebar = require("@app/screens/shell/sidebar")
+-- (No host to open a chat in: a bot's row opens its chat, the route alone.)
+local store = require("@app/screens/chat/store") :: any
+store.open = function(_id: string?) end
 
 -- The chats as the host has them: crew threads under their orchestrator
 -- (`children`), the rest top-level.
