@@ -1,8 +1,8 @@
 -- A bot's workflows (screens/orchestrator/workflows, steps, flows) on the
 -- sample's bots (ui/bot_fixture.luau, whose ops answer at once): the tab
 -- lists each one with what starts it and its last run; a row opens the
--- shipped editor on it, and Conversation goes back; a Bot step says what it
--- may use, an Action its connector, tool, arguments and whether it waits for
+-- shipped editor on it, and Conversation goes back; a Bot step says the
+-- connectors it may use, an Action its connector, tool, arguments and whether it waits for
 -- you; a step whose connector isn't on its machine is flagged, counted, and
 -- Run asks first; an edit is sent as the flow's own row; the entry says what
 -- starts it; New workflow makes one and opens it.
@@ -114,7 +114,8 @@ test("workflows: a Bot step says what it may use; the entry what starts it", fun
 	local app = open("bot.scout")
 	step(app, "#bot-flow-fl-scout-triage", "2")
 	expect(app:has('#bot-step-uses >> role:checkbox "GitHub"')).to_be(true)
-	expect(app:tree('#bot-step-uses >> role:textbox "Skills"')).to_contain("triage")
+	-- (Skills aren't offered: the engine doesn't hold a step to them yet.)
+	expect(app:has('#bot-step-uses >> role:textbox "Skills"')).to_be(false)
 	app:set_state("orch_flow_selected", { node = "1" })
 	settle(app)
 	expect(app:has('#bot-step-starts >> "An issue opens on zeronsh/zeron"')).to_be(true)

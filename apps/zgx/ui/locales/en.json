@@ -5392,15 +5392,14 @@
       "not_on": "Not on {machine}",
       "changed": "Changed",
       "not_enforced": "Approval not enforced",
-      "skills_all": "Every skill on its machine",
       "message_all": "Every bot",
       "message_none": "No bot",
       "connectors": "Connectors",
       "none_title": "No connectors yet",
       "none_body": "Connect a service in Capabilities, then choose what this bot may do with it.",
       "open_capabilities": "Open Capabilities",
-      "skills": "Skills",
-      "message": "Can message"
+      "message": "Can message",
+      "withheld": "Not given to it: approval can't be enforced"
     },
     "panel": {
       "runs": "Runs when",
@@ -5583,8 +5582,6 @@
       "runs_on": "Runs on",
       "starts_when": "Starts when",
       "may_use": "May use for this step",
-      "skills": "Skills",
-      "skills_hint": "By name, separated by commas; empty: every skill it may use",
       "connector": "Connector",
       "connector_pick": "Choose a connector",
       "tools_loading": "Loading its tools",
@@ -5607,7 +5604,6 @@
       "reads_hint": "Tools that only read. They change nothing.",
       "writes": "Writes",
       "writes_hint": "Tools that send, change or delete. Asks you holds each call for your approval.",
-      "not_enforced_body": "This bot runs a shell with network access, so it could reach this service another way. Zeron can't hold those calls for you.",
       "level": "Level",
       "ceiling": "Your defaults allow at most {level}",
       "level_hint": {
@@ -5619,11 +5615,13 @@
       "reset": "Use your defaults",
       "failed": "Couldn't change what it may use",
       "message_these": "Only these bots",
-      "skills_some": "Only some skills",
       "in_capabilities": "Open in Capabilities",
       "defaults_title": "What bots may do",
       "defaults_body": "Every bot starts from this. A bot's own can only be stricter.",
-      "overrides": "Bots with their own"
+      "overrides": "Bots with their own",
+      "claims_read": "The connector says it only reads",
+      "local_body": "This connector is a program on its machine: a run with a shell can start it itself, so Zeron can't hold its calls for you.",
+      "withheld_body": "This connector is a program on its machine, so Zeron can't hold its calls. While any of its levels asks you or is off, it isn't given to this bot at all."
     },
     "injected": {
       "started": "Started",

@@ -5394,15 +5394,14 @@
       "not_on": "不在 {machine} 上",
       "changed": "已更改",
       "not_enforced": "无法强制审批",
-      "skills_all": "其所在机器上的所有技能",
       "message_all": "所有机器人",
       "message_none": "不允许",
       "connectors": "连接器",
       "none_title": "还没有连接器",
       "none_body": "在“能力”中连接一项服务，再选择这个机器人可以用它做什么。",
       "open_capabilities": "打开“能力”",
-      "skills": "技能",
-      "message": "可以发消息给"
+      "message": "可以发消息给",
+      "withheld": "未提供给它：无法强制审批"
     },
     "panel": {
       "runs": "运行时机",
@@ -5585,8 +5584,6 @@
       "runs_on": "运行于",
       "starts_when": "启动时机",
       "may_use": "此步骤可以使用",
-      "skills": "技能",
-      "skills_hint": "按名称，用逗号分隔；留空表示它可用的所有技能",
       "connector": "连接器",
       "connector_pick": "选择一个连接器",
       "tools_loading": "正在加载工具",
@@ -5609,7 +5606,6 @@
       "reads_hint": "只读取的工具，不会改变任何东西。",
       "writes": "写入",
       "writes_hint": "会发送、更改或删除的工具。“先问你”会把每次调用留给你审批。",
-      "not_enforced_body": "这个机器人运行着可联网的 shell，可能绕过连接器访问此服务。Zeron 无法替你拦下这些调用。",
       "level": "级别",
       "ceiling": "你的默认设置最多允许 {level}",
       "level_hint": {
@@ -5621,11 +5617,13 @@
       "reset": "使用你的默认设置",
       "failed": "无法更改它可以使用的内容",
       "message_these": "仅这些机器人",
-      "skills_some": "仅部分技能",
       "in_capabilities": "在“能力”中打开",
       "defaults_title": "机器人可以做什么",
       "defaults_body": "每个机器人都从这里开始。机器人自己的设置只能更严格。",
-      "overrides": "有自己设置的机器人"
+      "overrides": "有自己设置的机器人",
+      "claims_read": "连接器声称它只读取",
+      "local_body": "这个连接器是其所在机器上的程序：带 shell 的运行可以自己启动它，所以 Zeron 无法替你拦下它的调用。",
+      "withheld_body": "这个连接器是其所在机器上的程序，Zeron 无法拦下它的调用。只要它有任何级别为“先问你”或“关闭”，就完全不会交给这个机器人。"
     },
     "injected": {
       "started": "已启动",

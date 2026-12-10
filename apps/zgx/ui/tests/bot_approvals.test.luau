@@ -118,7 +118,7 @@ test("approval: Dismiss", function()
 	expect(resolved(app).verdict.kind).to_be("dismiss")
 end)
 
-test("approval: cut short, it says so and can't be approved or edited until it's all shown", function()
+test("approval: cut short, it says so; Show all reads it whole, then it can be approved", function()
 	local app = open()
 	app:command("bot.action_cut")
 	settle(app)
@@ -126,6 +126,16 @@ test("approval: cut short, it says so and can't be approved or edited until it's
 	expect(shown(app, "#orch-action-cut")).to_be(true)
 	expect(app:tree("#orch-action-approve")).to_contain("disabled")
 	expect(app:tree("#orch-action-edit")).to_contain("disabled")
+	app:click('#orch-action-cut >> role:button "Show all"')
+	settle(app)
+	expect(shown(app, "#orch-action-cut")).to_be(false)
+	expect(app:has('#orch-action >> ~"Aide › Journal"')).to_be(true)
+	app:click("#orch-action-approve")
+	settle(app)
+	local op = resolved(app)
+	expect(op.op).to_be("resolveAction")
+	expect(op.verdict.kind).to_be("approve")
+	expect(op.digest).to_be("9f2c41d07ab35e18")
 end)
 
 test("approval: past held, it says what came of it, and only Dismiss", function()
@@ -146,10 +156,18 @@ test("can use: a connector's level and its tools', never looser than your defaul
 	settle(app)
 	expect(shown(app, "#bot-can-use-detail")).to_be(true)
 	expect(app:tree('#bot-levels >> role:button "Level"')).to_contain("Asks you")
-	-- Its tools in two groups; delete_email its own Off.
+	-- Its tools in two groups; delete_email its own Off; a read by the
+	-- connector's own word says so.
 	expect(app:has('#bot-levels >> "search_email"')).to_be(true)
 	expect(app:has('#bot-levels >> "send_email"')).to_be(true)
+	expect(app:has('#bot-levels >> ~"The connector says it only reads"')).to_be(true)
 	expect(app:tree('#bot-levels >> role:button "Level for delete_email"')).to_contain("Off")
+	-- A tool's own level never looser than its class (writes ask you).
+	app:click('#bot-levels >> role:button "Level for send_email"')
+	settle(app)
+	expect(app:tree('role:menuitem "Allowed"')).to_contain("disabled")
+	app:key("Escape")
+	settle(app)
 	-- Reads only.
 	app:click('#bot-levels >> role:button "Level"')
 	settle(app)
@@ -166,6 +184,17 @@ test("can use: a connector's level and its tools', never looser than your defaul
 	app:click("#bot-can-use-back")
 	settle(app)
 	expect(shown(app, "#bot-can-use-list")).to_be(true)
+end)
+
+test("can use: a connector Zeron can't hold the calls of isn't given while it asks you or is off", function()
+	local app = open()
+	app:click("#bot-chip-can-use")
+	settle(app)
+	expect(app:has('#bot-can-use-list >> ~"Not given to it: approval can\'t be enforced"')).to_be(true)
+	app:click('#bot-can-use-list >> role:button "Sentry"')
+	settle(app)
+	expect(shown(app, "#bot-levels-not-enforced")).to_be(true)
+	expect(app:has('#bot-levels-not-enforced >> ~"it isn\'t given to this bot at all"')).to_be(true)
 end)
 
 test("can use: who it may message", function()

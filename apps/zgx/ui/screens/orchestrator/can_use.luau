@@ -3,12 +3,12 @@
 -- by its own (account/bots_grants). Each connector at its level (Off,
 -- Reads, Asks you, Allowed), "Changed" where the bot's own differs from the
 -- account's; one this bot's machine doesn't have greyed, saying where it is;
--- "Approval not enforced" where the engine says Asks you can't be held for
--- it. A row opens the connector's levels here (screens/orchestrator/
+-- one Zeron can't hold the calls of (a local program) "Approval not
+-- enforced", or, while any of its levels asks you or is off, not given to it. A row opens the connector's levels here (screens/orchestrator/
 -- grant_editor: its level, each tool's), with the way back; its page in
--- Capabilities is one link away. Then its skills (every one on its machine,
--- or only these) and which bots it may message (every one, only these,
--- none). Every change is the bot's own grants, whole (`setGrants`).
+-- Capabilities is one link away. Then which bots it may message (every one,
+-- only these, none). (Skills aren't offered: the engine doesn't hold a bot to
+-- them yet.) Every change is the bot's own grants, whole (`setGrants`).
 --
 --   CanUse { of = fn -> bot id }
 
@@ -75,18 +75,26 @@ function M.detail(id: string?, server: any): string
 	if o and grants.changed(orchestration.defaults(), o.grants, server.id) then
 		table.insert(parts, s("bots.can_use.changed"))
 	end
-	if grants.enforced(o, server.id) == false and grants.connector_level(M.effective(id), server.id) == "ask" then
+	if M.withheld(id, server) then
+		table.insert(parts, s("bots.can_use.withheld"))
+	elseif server.enforced == false then
 		table.insert(parts, s("bots.can_use.not_enforced"))
 	end
 	return table.concat(parts, " · ")
 end
 
--- The names of what it may use (not Off), for its page's head.
+-- Whether a connector isn't given to bot `id` at all: Zeron can't hold its
+-- calls (a local program) and one of its levels asks you or is off.
+function M.withheld(id: string?, server: any): boolean
+	return type(server) == "table" and server.enforced == false and grants.restricts(M.effective(id), server.id)
+end
+
+-- The names of what it may use (not Off, not withheld), for its page's head.
 function M.names(id: string?): { string }
 	local eff = M.effective(id)
 	local out: { string } = {}
 	for _, server in mcp.now:get().servers or {} do
-		if server.enabled ~= false and grants.connector_level(eff, server.id) ~= "off" then
+		if server.enabled ~= false and grants.connector_level(eff, server.id) ~= "off" and not M.withheld(id, server) then
 			table.insert(out, server.name)
 		end
 	end
@@ -178,67 +186,6 @@ local function Messages(props: { of: () -> string? }): Node
 			end, { key = function(o: any): string
 				return o.id
 			end }),
-		}),
-	}
-end
-
--- Its skills: every one on its machine, or only these (by name).
-local function Skills(props: { of: () -> string? }): Node
-	local some = ui.use_state(false)
-	local names = ui.use_state("")
-	ui.effect(function()
-		local list = own(props.of()).skills
-		local now = type(list) == "table"
-		if some:peek() ~= now then
-			some:set(now)
-		end
-		local text = if now then table.concat(list, ", ") else ""
-		if names:peek() ~= text then
-			names:set(text)
-		end
-	end)
-	local function write(on: boolean, text: string)
-		local g = table.clone(own(props.of()))
-		if on then
-			local list: { string } = {}
-			for n in string.gmatch(text, "[^,%s]+") do
-				table.insert(list, n)
-			end
-			g.skills = list
-		else
-			g.skills = nil
-		end
-		save(props.of(), g)
-	end
-	return ui.column {
-		id = "bot-can-skills",
-		w_full = true,
-		gap = "$space.3",
-		ds.Switch {
-			value = function(): boolean
-				return some:get()
-			end,
-			label = ui.t("bots.grants.skills_some") :: any,
-			on_change = function(on: boolean)
-				some:set(on)
-				write(on, names:peek())
-			end,
-		},
-		ui.show(function(): boolean
-			return not some:get()
-		end, ds.Text { ui.t("bots.can_use.skills_all") :: any, style = "caption", tone = "tertiary" }),
-		ui.show(function(): boolean
-			return some:get()
-		end, ds.TextField {
-			value = names,
-			label = ui.t("bots.step.skills"),
-			placeholder = function(): string
-				return "triage, release-notes"
-			end,
-			w_full = true,
-			on_commit = function(text: string)
-				write(true, text)
-			end,
 		}),
 	}
 end
@@ -374,10 +321,6 @@ function M.CanUse(props: { of: () -> string? }): Node
 					end,
 				},
 			}),
-		},
-		ds.Settings.Section {
-			title = ui.t("bots.can_use.skills") :: any,
-			Skills { of = props.of },
 		},
 		ds.Settings.Section {
 			title = ui.t("bots.can_use.message") :: any,

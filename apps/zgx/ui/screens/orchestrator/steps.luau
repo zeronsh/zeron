@@ -5,7 +5,8 @@
 --   the entry      Starts when: the triggers that start this flow (each in
 --                  plain words, opening its editor), and Add a time or event
 --   a Bot step     what it may use for this step: the connectors (never more
---                  than the bot may) and the skills, by name
+--                  than the bot may; skills not yet, the engine not holding
+--                  a step to them)
 --   an Action      the connector and its tool (the tool's list asked of the
 --                  engine where the step runs: loading, failed and not
 --                  available yet said as such), its arguments a line each
@@ -165,7 +166,7 @@ local function usable(bot: string?): { any }
 	local eff = CanUse.effective(bot)
 	local out: { any } = {}
 	for _, sv in mcp.now:get().servers or {} do
-		if sv.enabled ~= false and grants.connector_level(eff, sv.id) ~= "off" then
+		if sv.enabled ~= false and grants.connector_level(eff, sv.id) ~= "off" and not CanUse.withheld(bot, sv) then
 			table.insert(out, sv)
 		end
 	end
@@ -242,9 +243,8 @@ local function starts_when(bot: string?, flow_id: string?): Node
 	}
 end
 
--- A Bot step: the connectors it may use for this step, and its skills.
+-- A Bot step: the connectors it may use for this step.
 local function bot_uses(bot: string?, n: any, change: ((any) -> ()) -> ()): Node
-	local skills = ui.use_state(table.concat((n.uses and n.uses.skills) or {}, ", "))
 	local function chosen(): { [string]: boolean }
 		local out: { [string]: boolean } = {}
 		local list = n.uses and n.uses.connectors
@@ -268,12 +268,11 @@ local function bot_uses(bot: string?, n: any, change: ((any) -> ()) -> ()): Node
 			end
 		end
 		table.sort(cs)
-		local ss: { string } = {}
-		for name in string.gmatch(skills:peek(), "[^,%s]+") do
-			table.insert(ss, name)
-		end
 		change(function(x: any)
-			x.uses = { skills = ss, connectors = cs }
+			-- (Its skills kept as they are: the engine doesn't hold a step to
+			-- them yet, so they aren't offered here.)
+			local old = x.uses or {}
+			x.uses = { skills = old.skills or {}, connectors = cs }
 		end)
 	end
 	return ui.column {
@@ -299,18 +298,6 @@ local function bot_uses(bot: string?, n: any, change: ((any) -> ()) -> ()): Node
 		end, { key = function(sv: any): string
 			return sv.id
 		end }),
-		ds.TextField {
-			value = skills,
-			label = ui.t("bots.step.skills"),
-			placeholder = function(): string
-				return "triage, release-notes"
-			end,
-			hint = ui.t("bots.step.skills_hint") :: any,
-			w_full = true,
-			on_commit = function()
-				write()
-			end,
-		},
 	}
 end
 

@@ -177,8 +177,12 @@ function M.Decision(props: DecisionProps): Node
 		on_link = props.on_link,
 		-- A held action's answer (`resolveAction`, with the digest the
 		-- person was shown), and the names it shows.
-		on_action = function(ask: any, verdict: string, words: string?, args: any?): any
-			return orchestration.resolve_action(ask, verdict, words, args)
+		on_action = function(ask: any, verdict: string, words: string?, args: any?, digest: string?): any
+			return orchestration.resolve_action(ask, verdict, words, args, digest)
+		end,
+		-- (Cut short: read whole before it can be approved.)
+		on_full_args = function(ask: any): any
+			return orchestration.held_args(ask)
 		end,
 		connector_name = function(server: string): string?
 			for _, sv in mcp.now:get().servers or {} do

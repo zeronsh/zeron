@@ -30,7 +30,8 @@ function M.grants(g: any): { [string]: any }
 	local out: { [string]: any } = {}
 	local connectors: { [string]: any } = {}
 	for id, c in (if type(g) == "table" then g.connectors else nil) or {} do
-		local one: { [string]: any } = { reads = c.reads or "allowed", writes = c.writes or "allowed" }
+		-- (A class left out is its default: reads Allowed, writes Asks you.)
+		local one: { [string]: any } = { reads = c.reads, writes = c.writes }
 		one.tools = non_empty(c.tools)
 		connectors[id] = one
 	end
@@ -131,8 +132,9 @@ end
 
 -- The person's answer to a held action (its ask's `action`): "approve"
 -- (`args`: their edits, Edit's), "send_back" with `words`, or "dismiss".
--- Its digest is the one they were shown.
-function M.resolve(ask: any, verdict: string, words: string?, args: any?): { [string]: any }
+-- Its digest is the one they were shown (`digest`: the whole arguments',
+-- read with `heldArgs`, when they were shown those).
+function M.resolve(ask: any, verdict: string, words: string?, args: any?, digest: string?): { [string]: any }
 	local a = ask.action or {}
 	local v: { [string]: any } = if verdict == "send_back"
 		then { kind = "sendBack", words = words or "" }
@@ -142,7 +144,7 @@ function M.resolve(ask: any, verdict: string, words: string?, args: any?): { [st
 		op = "resolveAction",
 		askId = ask.id,
 		actionId = a.id,
-		digest = a.digest,
+		digest = digest or a.digest,
 		verdict = v,
 		args = if verdict == "approve" then args else nil,
 	}

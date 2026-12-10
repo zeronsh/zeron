@@ -89,7 +89,8 @@
 --   orchestration.put_flow(f) / delete_flow(id)
 --   orchestration.start_flow(bot, flow?, task) / stop_flow(bot, run?)
 --   orchestration.set_grants(bot?, grants)  nil: the account's defaults
---   orchestration.resolve_action(ask, verdict, words?, args?)
+--   orchestration.held_args(ask)      its held action's whole arguments
+--   orchestration.resolve_action(ask, verdict, words?, args?, digest?)
 --                                      the person's answer to a held action:
 --                                      "approve" (with `args` when edited),
 --                                      "send_back" (with `words`) or "dismiss"
@@ -803,8 +804,14 @@ end
 -- The person's answer to a held action (its ask's `action`): approve it
 -- (`args`: their edits), send it back with `words`, or dismiss it. Its
 -- digest is the one they were shown.
-function M.resolve_action(ask: any, verdict: string, words: string?, args: any?): any
-	return M.op(wire.resolve(ask, verdict, words, args))
+function M.resolve_action(ask: any, verdict: string, words: string?, args: any?, digest: string?): any
+	return M.op(wire.resolve(ask, verdict, words, args, digest))
+end
+
+-- A held action's whole arguments (its preview cut some): a promise of
+-- `{ args, digest }`. (person)
+function M.held_args(ask: any): any
+	return M.op({ op = "heldArgs", askId = ask.id, actionId = (ask.action or {}).id })
 end
 
 -- A hue for a colour picked for `id`: the colour's own angle, or the nearest

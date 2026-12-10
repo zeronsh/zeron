@@ -1,12 +1,14 @@
 --!strict
 -- What a bot (or every bot: the account's defaults) may do with one
 -- connector: its level (Off, Reads, Asks you, Allowed), then each of its
--- tools in two groups, Reads and Writes (by the tool's own read-only hint;
--- none is a write), each as its connector says or its own level. A bot's
--- are never looser than the account's: those choices are out of reach, and
--- why is said. A bot's own, changed from the account's, can be put back.
--- Where the engine says Asks you can't be held for this bot (a shell with
--- network), it says approval is not enforced.
+-- tools in two groups, Reads and Writes (by the tool's own read-only hint,
+-- the connector's claim and said so; none is a write), each as its class
+-- says or its own level, which only narrows its class. A bot's are never
+-- looser than the account's: those choices are out of reach, and why is
+-- said. A bot's own, changed from the account's, can be put back. A
+-- connector Zeron can't hold calls of (a local program: `enforced` false)
+-- says approval isn't enforced, and that while any level asks you or is
+-- off it isn't given to the bot at all.
 --
 -- The tools are asked of the engine where the bot runs (`mcp.tools`), with
 -- loading, failed (Retry) and not-available-yet said as such.
@@ -125,16 +127,29 @@ function M.Levels(props: Props): Node
 				choice:set(now)
 			end
 		end)
+		-- (Never looser than its class, nor, a bot's, than the account's.)
 		local function tool_ceiling(): number
+			local most = TOOL_RANK[grants.class_level(effective(), id(), t.readOnly == true)]
 			local b = base()
-			return if b ~= nil then TOOL_RANK[grants.tool_level(b, id(), t.name, t.readOnly)] else 2
+			if b ~= nil then
+				most = math.min(most, TOOL_RANK[grants.tool_level(b, id(), t.name, t.readOnly)])
+			end
+			return most
 		end
 		return ds.Settings.Row {
 			label = t.name,
 			description = function(): string
 				local shown = grants.tool_level(effective(), id(), t.name, t.readOnly)
-				local d = t.description or ""
-				return if d ~= "" then `{d} · {words.level(shown)}` else words.level(shown)
+				local parts: { string } = {}
+				if (t.description or "") ~= "" then
+					table.insert(parts, t.description)
+				end
+				-- (A read by the connector's own word: said as such.)
+				if t.readOnly == true and t.readOnlyFrom == "server" then
+					table.insert(parts, s("bots.grants.claims_read"))
+				end
+				table.insert(parts, words.level(shown))
+				return table.concat(parts, " · ")
 			end,
 			truncate = true,
 			control_width = "md",
@@ -153,7 +168,7 @@ function M.Levels(props: Props): Node
 					}
 				end,
 				on_change = function(v: any)
-					props.on_change(grants.with_tool(props.own(), id(), t.name, if v == INHERIT then nil else v))
+					props.on_change(grants.with_tool(props.own(), id(), t.name, if v == INHERIT then nil else v, base() ~= nil))
 				end,
 			},
 		}
@@ -178,9 +193,10 @@ function M.Levels(props: Props): Node
 		local b = base()
 		return b ~= nil and ((props.own() or {}).connectors or {})[id()] ~= nil
 	end
+	-- A connector Zeron can't hold the calls of (the engine's `enforced`).
 	local function not_enforced(): boolean
-		local bot = if props.bot then props.bot() else nil
-		return grants.enforced(bot, id()) == false and grants.connector_level(effective(), id()) == "ask"
+		local sv = props.server()
+		return type(sv) == "table" and sv.enforced == false
 	end
 	return ui.column {
 		id = "bot-levels",
@@ -192,7 +208,14 @@ function M.Levels(props: Props): Node
 			ds.Callout {
 				tone = "warning",
 				title = ui.t("bots.can_use.not_enforced") :: any,
-				body = ui.t("bots.grants.not_enforced_body") :: any,
+				body = function(): string
+					local b = base()
+					-- (A bot's, any level held or off: not given to it.)
+					if b ~= nil and grants.restricts(effective(), id()) then
+						return s("bots.grants.withheld_body")
+					end
+					return s("bots.grants.local_body")
+				end,
 			},
 		}),
 		ds.Settings.Group {

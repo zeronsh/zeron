@@ -73,7 +73,9 @@ test("bot page: a bot opens on its conversation, its head saying what it is", fu
 	-- When it next starts, what it can use, where it runs.
 	expect(shown(app, "#bot-chip-next")).to_be(true)
 	expect(app:has('#bot-chip-next >> ~"Next"')).to_be(true)
-	expect(app:has('#bot-chip-can-use >> "Gmail, GitHub +2"')).to_be(true)
+	-- (Sentry, a local program whose calls can't be held, isn't given to it
+	-- while its writes are off.)
+	expect(app:has('#bot-chip-can-use >> "Gmail, GitHub +1"')).to_be(true)
 	expect(app:has('#bot-chip-host >> "desk"')).to_be(true)
 end)
 

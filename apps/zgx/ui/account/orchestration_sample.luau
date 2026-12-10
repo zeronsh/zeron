@@ -492,16 +492,18 @@ local flow_runs = {
 local defaults = grants({ gmail = { reads = "allowed", writes = "ask", tools = {} } })
 
 -- The connectors they name, as Settings → MCP has them (Slack and Sentry
--- kept by this desk's engine alone, the rest in the vault), and each one's
+-- kept by this desk's engine alone, the rest in the vault; Sentry a local
+-- program, whose calls Zeron can't hold: `enforced` false), and each one's
 -- tools.
 local connectors = {
-	{ id = "gmail", name = "Gmail", transport = "http", url = "https://gmail.mcp.example.com", args = {}, envKeys = {}, authKind = "oauth", headerKeys = {}, enabled = true, storage = "vault", status = "connected", scopes = {}, updatedAt = ago(86400) },
-	{ id = "github", name = "GitHub", transport = "http", url = "https://api.githubcopilot.com/mcp/", args = {}, envKeys = {}, authKind = "oauth", headerKeys = {}, enabled = true, storage = "vault", status = "connected", scopes = {}, updatedAt = ago(86400) },
-	{ id = "slack", name = "Slack", transport = "http", url = "https://mcp.slack.com/mcp", args = {}, envKeys = {}, authKind = "oauth", headerKeys = {}, enabled = true, storage = "local", status = "connected", scopes = {}, updatedAt = ago(86400) },
-	{ id = "sentry", name = "Sentry", transport = "stdio", command = "npx", args = { "@sentry/mcp-server" }, envKeys = { "SENTRY_TOKEN" }, authKind = "none", headerKeys = {}, enabled = true, storage = "local", status = "connected", scopes = {}, updatedAt = ago(86400) },
+	{ id = "gmail", name = "Gmail", transport = "http", url = "https://gmail.mcp.example.com", args = {}, envKeys = {}, authKind = "oauth", headerKeys = {}, enabled = true, storage = "vault", status = "connected", scopes = {}, updatedAt = ago(86400), enforced = true },
+	{ id = "github", name = "GitHub", transport = "http", url = "https://api.githubcopilot.com/mcp/", args = {}, envKeys = {}, authKind = "oauth", headerKeys = {}, enabled = true, storage = "vault", status = "connected", scopes = {}, updatedAt = ago(86400), enforced = true },
+	{ id = "slack", name = "Slack", transport = "http", url = "https://mcp.slack.com/mcp", args = {}, envKeys = {}, authKind = "oauth", headerKeys = {}, enabled = true, storage = "local", status = "connected", scopes = {}, updatedAt = ago(86400), enforced = true },
+	{ id = "sentry", name = "Sentry", transport = "stdio", command = "npx", args = { "@sentry/mcp-server" }, envKeys = { "SENTRY_TOKEN" }, authKind = "none", headerKeys = {}, enabled = true, storage = "local", status = "connected", scopes = {}, updatedAt = ago(86400), enforced = false },
 }
+-- (A read-only hint is the connector's own claim: `readOnlyFrom`.)
 local function tool(server: string, name: string, description: string, read_only: boolean?): any
-	return { server = server, name = name, description = description, readOnly = read_only }
+	return { server = server, name = name, description = description, readOnly = read_only, readOnlyFrom = if read_only ~= nil then "server" else nil }
 end
 local tools = {
 	gmail = {

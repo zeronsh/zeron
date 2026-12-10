@@ -7,6 +7,10 @@
 -- tools = { [tool] = level } } }, skills?, plugins, message = { kind, bots? } }`,
 -- levels "off" | "ask" | "allowed". Pure.
 --
+-- A connector's two classes, reads and writes, each a level; one left out
+-- (nil) is the default: reads Allowed, writes Asks you. A tool's own level
+-- only ever narrows its class's.
+--
 -- A connector shows at one of four levels, its reads' and writes' pair:
 --   off      reads off, writes off
 --   reads    reads allowed, writes off
@@ -19,10 +23,15 @@
 --                                      allowed, writes ask you)
 --   grants.connector_level(g, server)  one of the four
 --   grants.tool_level(g, server, tool, read_only?)  "off" | "ask" | "allowed"
---   grants.with_level(g, server, level)   a copy of `g` (a bot's own) with
---                                      the connector at one of the four
---   grants.with_tool(g, server, tool, level?)  … with one tool's own level
---                                      (nil: its connector's again)
+--   grants.class_level(g, server, read)  its reads' or writes' level
+--   grants.restricts(g, server)        whether any of its levels is Asks you
+--                                      or Off (a call must be judged)
+--   grants.with_level(g, server, level)   a copy of `g` with the connector
+--                                      at one of the four
+--   grants.with_tool(g, server, tool, level?, bot?)  … with one tool's own
+--                                      level (nil: its class's again); a
+--                                      bot's own connector made for it
+--                                      narrows nothing else
 --   grants.changed(account, bot, server)  whether the bot's own differs
 --                                      from the account's default
 --   grants.enforced(o, server)         false when the engine says Asks you
@@ -44,7 +53,14 @@ local function stricter(a: string?, b: string?): string
 end
 
 M.ACCOUNT_DEFAULT = table.freeze({ reads = "allowed", writes = "ask", tools = table.freeze({}) })
-local OPEN = table.freeze({ reads = "allowed", writes = "allowed", tools = table.freeze({}) })
+
+-- Its reads' and writes' levels, the default for one left out.
+local function classes(c: any): (string, string)
+	if type(c) ~= "table" then
+		return "allowed", "ask"
+	end
+	return known(c.reads or "allowed"), known(c.writes or "ask")
+end
 
 local function connectors(g: any): { [string]: any }
 	return if type(g) == "table" and type(g.connectors) == "table" then g.connectors else {}
@@ -61,16 +77,19 @@ function M.effective(account: any, bot: any): any
 		servers[k] = true
 	end
 	for server in servers do
-		local a = a_c[server] or M.ACCOUNT_DEFAULT
-		local b = b_c[server] or OPEN
+		local ar, aw = classes(a_c[server])
+		-- (A connector the bot doesn't name: left as the account has it.)
+		local br, bw = "allowed", "allowed"
+		if b_c[server] then
+			br, bw = classes(b_c[server])
+		end
 		local tools: { [string]: string } = {}
-		for t, l in a.tools or {} do
-			tools[t] = stricter(l, (b.tools or {})[t] or "allowed")
+		for _, side in { a_c[server], b_c[server] } do
+			for t, l in (side and side.tools) or {} do
+				tools[t] = stricter(tools[t] or "allowed", l)
+			end
 		end
-		for t, l in b.tools or {} do
-			tools[t] = stricter((a.tools or {})[t] or "allowed", l)
-		end
-		out[server] = { reads = stricter(a.reads or "allowed", b.reads or "allowed"), writes = stricter(a.writes or "allowed", b.writes or "allowed"), tools = tools }
+		out[server] = { reads = stricter(ar, br), writes = stricter(aw, bw), tools = tools }
 	end
 	local a_m = if type(account) == "table" then account.message else nil
 	local b_m = if type(bot) == "table" then bot.message else nil
@@ -127,7 +146,7 @@ function M.connector(g: any, server: string): any
 end
 
 function M.level_of(c: any): string
-	local reads, writes = known(c.reads), known(c.writes)
+	local reads, writes = classes(c)
 	if writes == "off" then
 		return if reads == "off" then "off" else "reads"
 	end
@@ -149,13 +168,29 @@ function M.pair(level: string): (string, string)
 	return "allowed", "allowed"
 end
 
+function M.class_level(g: any, server: string, read: boolean): string
+	local reads, writes = classes(connectors(g)[server])
+	return if read then reads else writes
+end
+
 function M.tool_level(g: any, server: string, tool: string, read_only: boolean?): string
-	local c = M.connector(g, server)
-	local own = (c.tools or {})[tool]
-	if own then
-		return known(own)
+	local c = connectors(g)[server]
+	local class = M.class_level(g, server, read_only == true)
+	local own = c and c.tools and c.tools[tool]
+	return if own then stricter(own, class) else class
+end
+
+function M.restricts(g: any, server: string): boolean
+	local reads, writes = classes(connectors(g)[server])
+	if reads ~= "allowed" or writes ~= "allowed" then
+		return true
 	end
-	return known(if read_only == true then c.reads else c.writes)
+	for _, l in ((connectors(g)[server] or {}).tools or {}) :: { [string]: string } do
+		if known(l) ~= "allowed" then
+			return true
+		end
+	end
+	return false
 end
 
 local function copy(g: any): any
@@ -172,10 +207,19 @@ function M.with_level(g: any, server: string, level: string): any
 	return out
 end
 
-function M.with_tool(g: any, server: string, tool: string, level: string?): any
+function M.with_tool(g: any, server: string, tool: string, level: string?, bot: boolean?): any
 	local out = copy(g)
-	local was = out.connectors[server] or OPEN
-	local one = { reads = was.reads, writes = was.writes, tools = table.clone(was.tools or {}) }
+	local was = out.connectors[server]
+	local one: any
+	if was then
+		one = { reads = was.reads, writes = was.writes, tools = table.clone(was.tools or {}) }
+	elseif bot then
+		-- (A bot's own, new: its classes as open as the account lets them.)
+		one = { reads = "allowed", writes = "allowed", tools = {} }
+	else
+		-- (The account's, new: its classes left to their default.)
+		one = { tools = {} }
+	end
 	one.tools[tool] = level
 	out.connectors[server] = one
 	return out

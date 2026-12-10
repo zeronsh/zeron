@@ -97,6 +97,20 @@ do
 			last_resolve:set(op)
 		elseif op.op == "setGrants" then
 			last_grants:set(op)
+		elseif op.op == "heldArgs" then
+			-- (The whole of what Vigie would send, its digest the call's.)
+			return {
+				after = function(_self: any, done: (any) -> (), _failed: ((any) -> ())?)
+					done({
+						args = {
+							to = "lena.fischer@example.com",
+							subject = "Re: Video export stops at 92%",
+							body = "Bonjour Lena,\n\nMerci pour le rapport. La correction est dans la 0.42.3, sortie ce matin : mettez à jour et relancez l'export.\n\nSi l'export bloque encore, envoyez-nous le fichier du projet et le journal (Aide › Journal).\n\nL'équipe Zeron",
+						},
+						digest = "9f2c41d07ab35e18",
+					})
+				end,
+			}
 		elseif op.op == "triggerLog" then
 			local entries: { any } = {}
 			if op.before == nil then

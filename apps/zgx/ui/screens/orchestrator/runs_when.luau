@@ -56,13 +56,16 @@ local function set_enabled(t: any, on: boolean)
 	end)
 end
 
--- How many times bot `id` started today, and its fuse (nil: the engine's,
--- set high and not said).
+-- How many times bot `id` started today by what counts toward its fuse (a
+-- mention, a message, an event: never a schedule's own firings), and its
+-- fuse (nil: the engine's, set high and not said).
 function M.starts_today(id: string?): (number, number?)
 	local n = 0
 	for _, t in orchestration.triggers_of(id) do
-		local st = orchestration.trigger_state(t.id)
-		n += (st and st.fired_today) or 0
+		if (t.source or {}).kind ~= "schedule" then
+			local st = orchestration.trigger_state(t.id)
+			n += (st and st.fired_today) or 0
+		end
 	end
 	local o = rows.orchestrator(id)
 	local limit = o and o.limits and o.limits.starts_per_day

@@ -26,9 +26,11 @@
 --     on_defer = function(ask, until_ms) end,
 --     on_open = function(chat, message?) end,
 --     on_link = function(link) end,
---     on_action = function(ask, verdict, words?, args?) end,  -- a promise
+--     on_action = function(ask, verdict, words?, args?, digest?) end,
+--                                                -- a promise
 --     connector_name = function(server) end, device_name = function(id) end,
---     on_full_args = function(ask) end,          -- a promise of them whole
+--     on_full_args = function(ask) end,          -- a promise of `{ args,
+--                                                -- digest }`, them whole
 --   }
 --
 -- An Approval holding an action (`ask.action`, ds/orch_action) shows what
@@ -86,7 +88,7 @@ export type Props = {
 	on_defer: (ask: any, until_ms: number) -> (),
 	on_open: (chat: string, message: string?) -> (),
 	on_link: ((link: any) -> ())?,
-	on_action: ((ask: any, verdict: string, words: string?, args: any?) -> any)?,
+	on_action: ((ask: any, verdict: string, words: string?, args: any?, digest: string?) -> any)?,
 	connector_name: ((server: string) -> string?)?,
 	device_name: ((id: string) -> string?)?,
 	on_full_args: ((ask: any) -> any)?,
@@ -227,8 +229,12 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 		local x = action()
 		return x ~= nil and x.state == "held"
 	end
+	local function whole(): any
+		local f = full:get()
+		return if type(f) == "table" then f.args else nil
+	end
 	local function complete(): boolean
-		return Action.complete(action(), full:get())
+		return Action.complete(action(), whole())
 	end
 	local function said_back(): boolean
 		return string.match(reply:get(), "%S") ~= nil
@@ -239,7 +245,8 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 		if not editing:peek() then
 			return nil
 		end
-		local base = full:peek() or (action() or {}).args_preview
+		local f = full:peek()
+		local base = (if type(f) == "table" then f.args else nil) or (action() or {}).args_preview
 		local out: { [string]: any } = if type(base) == "table" then table.clone(base) else {}
 		for k, text in edits:peek() do
 			out[k] = Action.value_of(text, out[k])
@@ -254,8 +261,11 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 		end
 		local words = if verdict == "send_back" then (string.match(reply:peek(), "^%s*(.-)%s*$") or "") else nil
 		local args = if verdict == "approve" then edited() else nil
+		-- (Shown whole: the digest of what was shown.)
+		local f = full:peek()
+		local digest = if type(f) == "table" and type(f.digest) == "string" then f.digest else nil
 		acting:set(true)
-		local p: any = on(a, verdict, words, args)
+		local p: any = on(a, verdict, words, args, digest)
 		local function done()
 			acting:set(false)
 			decide.hide()
@@ -734,9 +744,7 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 					device_name = props.device_name,
 					editing = editing,
 					edits = edits,
-					full = function(): any
-						return full:get()
-					end,
+					full = whole,
 					on_full = if props.on_full_args then show_all else nil,
 				}),
 				ui.div {

@@ -23,6 +23,11 @@ test("bots contract: grants go as the wire has them, empty maps left out", funct
 	-- Every bot: the default, left out.
 	expect(wire.grants({ message = { kind = "all" } }).message).to_be(nil)
 	expect(wire.grants(nil).connectors).to_be(nil)
+	-- A class left out stays out: its default (writes Asks you), never filled.
+	local only_tools = wire.grants({ connectors = { gmail = { tools = { send_email = "off" } } } })
+	expect(only_tools.connectors.gmail.reads).to_be(nil)
+	expect(only_tools.connectors.gmail.writes).to_be(nil)
+	expect(only_tools.connectors.gmail.tools.send_email).to_be("off")
 end)
 
 test("bots contract: a trigger goes in camel case, its times as dates", function()
