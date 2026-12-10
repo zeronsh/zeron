@@ -1,10 +1,11 @@
 --!strict
 -- A card, whole: opened beside the board (ds/orch_board), or in an
--- orchestrator's side panel in place of its tabs. Its title and what it
--- last said; then what the person can do: its ask's own buttons while it
--- needs them (with Snooze), a way back for one put off, else its thread;
--- then its facts (how it stands, whose it is, its threads, what ends it,
--- its branch or pull request); then "What happened", the timeline the
+-- orchestrator's side panel in place of its tabs. Whose it is (its head),
+-- its title and what it last said (in a panel, whose bar names it and
+-- which is its owner's, what it said alone); then what the person can do:
+-- its ask's own buttons while it needs them (with Snooze), a way back for
+-- one put off, else its thread; then its facts (how it stands, its
+-- threads, what ends it, its branch or pull request); then "What happened", the timeline the
 -- engine writes from events (a thread started, each report, asks and
 -- answers, each move with why), the newest last.
 --
@@ -720,17 +721,6 @@ M.Detail = ui.component(function(props: Props): Node
 		min_w = 0,
 		gap = "$zeron.space.hair",
 		fact("orch.board.fact.status", nil, status_fact),
-		fact("bots.board.fact", function(): boolean
-			return not flat and owner:get() ~= nil
-		end, ui.row { min_h = 20, items = "center", min_w = 0, FadeText {
-			function(): string
-				local o = owner:get()
-				return if o then o.name or "" else ""
-			end,
-			min_w = 0,
-			style = "caption",
-			color = "$text.primary",
-		} }),
 		fact("orch.board.fact.threads", function(): boolean
 			return #threads:get() > 0
 		end, threads_fact),

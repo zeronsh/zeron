@@ -5620,8 +5620,7 @@
     "board": {
       "filter": "Bots",
       "all": "All bots",
-      "none": "No bot",
-      "fact": "Bot"
+      "none": "No bot"
     },
     "home": {
       "task": "Task",
