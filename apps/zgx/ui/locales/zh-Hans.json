@@ -1499,6 +1499,29 @@
         "waiting": "等你处理",
         "idle": "空闲",
         "idle_word": "空闲"
+      },
+      "action": {
+        "on": "在 {machine} 上",
+        "expires": "{t} 后过期",
+        "expired_short": "已过期",
+        "value": "值",
+        "cut": "部分内容被截断",
+        "cut_body": "批准或编辑前请查看全部内容。",
+        "cut_later": "批准前请查看全部内容。暂时还无法显示全部。",
+        "show_all": "显示全部",
+        "running": "正在发送。",
+        "done": "已发送。",
+        "failed": "无法发送。",
+        "expired": "已过期，未发送任何内容。",
+        "refused": "已拒绝，未发送任何内容。",
+        "dismiss": "忽略",
+        "edit": "编辑",
+        "undo_edits": "撤销编辑",
+        "send_back": "退回",
+        "approve": "批准",
+        "reply": "在这里写的话会连同它一起退回，而不是批准。",
+        "answer_failed": "无法答复这个审批",
+        "full_failed": "无法显示全部内容"
       }
     },
     "limit": {
@@ -5577,6 +5600,36 @@
       "args_hint": "每行一个，格式为 名称: 值。{example} 表示第 2 步的输出。",
       "args_placeholder": "channel: #support",
       "args_error": "每行请写成 名称: 值"
+    },
+    "grants": {
+      "tool_level": "{tool} 的级别",
+      "as_connector": "与连接器相同",
+      "reads": "读取",
+      "reads_hint": "只读取的工具，不会改变任何东西。",
+      "writes": "写入",
+      "writes_hint": "会发送、更改或删除的工具。“先问你”会把每次调用留给你审批。",
+      "not_enforced_body": "这个机器人运行着可联网的 shell，可能绕过连接器访问此服务。Zeron 无法替你拦下这些调用。",
+      "level": "级别",
+      "ceiling": "你的默认设置最多允许 {level}",
+      "level_hint": {
+        "off": "它不能使用这个连接器",
+        "reads": "它可以读取，但绝不发送或更改",
+        "ask": "它可以随意读取，发送或更改前会先问你",
+        "allowed": "它可以读取、发送和更改，无需询问"
+      },
+      "reset": "使用你的默认设置",
+      "failed": "无法更改它可以使用的内容",
+      "message_these": "仅这些机器人",
+      "skills_some": "仅部分技能",
+      "in_capabilities": "在“能力”中打开",
+      "defaults_title": "机器人可以做什么",
+      "defaults_body": "每个机器人都从这里开始。机器人自己的设置只能更严格。",
+      "overrides": "有自己设置的机器人"
+    },
+    "injected": {
+      "started": "已启动",
+      "started_by": "已启动：{what}",
+      "from": "来自 {name}"
     }
   }
 }

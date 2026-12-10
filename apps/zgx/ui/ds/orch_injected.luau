@@ -35,6 +35,11 @@
 --   board_check     cards = { { title, id, note } }
 --   resumed         card
 --   scheduled       prompt?                     (a scheduled wake)
+--   trigger         trigger_id, by?, taint, hops, prompt  (a bot started by
+--                   one of its triggers: what started it, in its words
+--                   through `M.trigger_of`, then the words it was given)
+--   bot_message     by, hops, body               (another bot's message: a
+--                   bubble, its sender over it through `M.name_of`)
 --   dump            dump, body                  (the person's words: a bubble)
 --   crew_rules      orchestrator, rules, body   (a bubble, the rules folded)
 --   quoted          from, chat, body            (a bubble)
@@ -60,6 +65,12 @@ export type Props = {
 	open_ask: ((id: string) -> ())?,
 	open_chat: ((chat: string, message: string?) -> ())?,
 }
+
+-- What a trigger is, in words, and its glyph (set by the bots' screens,
+-- screens/orchestrator/bot_words: nil where they aren't loaded), and a
+-- chat's name (another bot's).
+M.trigger_of = nil :: ((id: string) -> (string?, string?))?
+M.name_of = nil :: ((chat: string) -> string?)?
 
 local OPEN = "\u{27E6}crew-output\u{27E7}"
 local CLOSE = "\u{27E6}/crew-output\u{27E7}"
@@ -196,7 +207,10 @@ function M.read(text: string?, injected: Injected?): Injected?
 	-- whose text isn't what its kind says shows all of it, as words, so
 	-- what's hidden is only ever the engine's own.)
 	local agrees = said ~= nil and said.kind == injected.kind
-	if not agrees and injected.kind ~= "scheduled" then
+	-- (Its words are the block's own: a scheduled wake's, a trigger's, a
+	-- bot's message.)
+	local own = injected.kind == "scheduled" or injected.kind == "trigger" or injected.kind == "bot_message"
+	if not agrees and not own then
 		return nil
 	end
 	local out: Injected = {}
@@ -210,8 +224,15 @@ function M.read(text: string?, injected: Injected?): Injected?
 	end
 	out.legacy = nil
 	-- (A scheduled wake's own prompt: its words are the block's.)
-	if out.kind == "scheduled" and not (said and said.kind == "scheduled") then
+	if (out.kind == "scheduled" or out.kind == "trigger") and not (said and said.kind == out.kind) then
 		out.prompt = text
+	end
+	if out.kind == "bot_message" then
+		out.body = text
+		out.trigger_id = out.trigger_id or out.triggerId
+	end
+	if out.kind == "trigger" then
+		out.trigger_id = out.trigger_id or out.triggerId
 	end
 	return out
 end
@@ -221,6 +242,7 @@ end
 local KNOWN = {
 	crew_ask = true, answer = true, for_thread = true, on_card = true, changes = true, retraction = true,
 	board_check = true, resumed = true, scheduled = true, dump = true, crew_rules = true, quoted = true,
+	trigger = true, bot_message = true,
 }
 function M.known(i: Injected?): Injected?
 	return if i and KNOWN[i.kind] then i else nil
@@ -228,7 +250,7 @@ end
 
 -- The kinds that stay a bubble (their words are a person's or a sender's),
 -- with what shows over it.
-local BUBBLES = { dump = true, crew_rules = true, quoted = true }
+local BUBBLES = { dump = true, crew_rules = true, quoted = true, bot_message = true }
 function M.bubble(i: Injected?): Injected?
 	return if i and BUBBLES[i.kind] then i else nil
 end
@@ -785,6 +807,22 @@ M.Block = ui.component(function(props: Props): Node
 		return frame("resumed", "action-play", head("action-play", locale.t("orch.injected.resumed")), {
 			row_node({ key = "card", title = i.card, text = locale.s("orch.injected.resumed_text"), at = at }),
 		})
+	elseif i.kind == "trigger" then
+		-- Started by one of its triggers: what started it, then its words.
+		local how = M.trigger_of
+		local icon, words = nil, nil
+		if how and type(i.trigger_id) == "string" then
+			icon, words = how(i.trigger_id)
+		end
+		local glyph: any = icon or "clock-circle"
+		local prompt = i.prompt and trim(i.prompt) or ""
+		local started = if words then locale.t("bots.injected.started_by", { what = words }) else locale.t("bots.injected.started")
+		if prompt == "" then
+			return frame("trigger", glyph, head(glyph, started, nil, at), {})
+		end
+		return frame("trigger", glyph, head(glyph, started), {
+			row_node({ key = "prompt", text = one_line(prompt), at = at }),
+		})
 	elseif i.kind == "scheduled" then
 		local prompt = i.prompt and trim(i.prompt) or ""
 		if prompt == "" then
@@ -848,6 +886,25 @@ M.Over = ui.component(function(props: { injected: Injected }): Node
 				style = "caption",
 				color = "$text.secondary",
 			}),
+		}
+	elseif i.kind == "bot_message" then
+		-- (Another bot's words: who sent them, over the bubble.)
+		local name_of = M.name_of
+		local name = (if name_of and type(i.by) == "string" then name_of(i.by) else nil) or ""
+		return ui.row {
+			class = "orch-injected-bot-message",
+			w_full = true,
+			justify = "end",
+			gap = "$space.1",
+			items = "center",
+			color = "$text.tertiary",
+			selectable = false,
+			Icon { name = "bot", size = "sm" },
+			FadeText {
+				locale.t("bots.injected.from", { name = name }),
+				min_w = 0,
+				style = "label",
+			},
 		}
 	elseif i.kind == "quoted" then
 		-- (A header copied into another message: who it names, never as the

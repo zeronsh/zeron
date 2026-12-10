@@ -45,6 +45,7 @@ local FlowEditor = require("@ds/orch_flow_editor")
 local flows = require("@app/screens/orchestrator/flows")
 local store = require("@app/screens/chat/store")
 local toast = require("@ds/toast")
+local material = require("@ds/material")
 local words = require("@app/screens/orchestrator/bot_words")
 local Steps = require("@app/screens/orchestrator/steps")
 local CanUse = require("@app/screens/orchestrator/can_use")
@@ -211,8 +212,13 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 		end
 		return if bot then "chat" else "split"
 	end
+	-- (Its kept mode alone: a change to what else the panel keeps, its tab
+	-- set by a head chip just before its mode, isn't one to follow.)
+	local kept = ui.computed(function(): string
+		return kept_mode(panel_state.get(props.of()), is_bot())
+	end)
 	ui.effect(function()
-		local m = kept_mode(panel_state.get(props.of()), is_bot())
+		local m = kept:get()
 		if M.mode:peek() ~= m then
 			M.mode:set(m)
 		end
@@ -779,6 +785,39 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 				hidden = function(): boolean
 					return shows() == "live"
 				end,
+				-- A bot's (its panel shut by default): what it needs from you,
+				-- over its conversation, Needs you's own rows (an Approval opening
+				-- whole in the shipped overlay).
+				ui.column {
+					id = "bot-needs",
+					w_full = true,
+					shrink = 0,
+					px = "$space.5",
+					pt = "$space.2",
+					hidden = function(): boolean
+						return not is_bot() or needs:get() == 0
+					end,
+					ui.column {
+						w_full = true,
+						px = "$space.3",
+						rounded = "$radius.xl",
+						bg = material.card(),
+						border = control.HAIRLINE,
+						border_color = "$border.subtle",
+						NeedsYou.Asks {
+							now = function(): any
+								return orchestration.now:get()
+							end,
+							sessions = function(): any
+								return sessions.now:get()
+							end,
+							orchestrator = props.of,
+							name_of = name_of,
+							recent = false,
+							limit = 2,
+						},
+					},
+				},
 				conversation(),
 			},
 			seam_node(),

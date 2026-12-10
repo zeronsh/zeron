@@ -18,6 +18,8 @@ local Asks = require("@ds/orch_asks")
 local Decision = require("@ds/orch_decision")
 local decide = require("@ds/orch_decide")
 local orchestration = require("@account/orchestration")
+local mcp = require("@account/mcp")
+local sessions = require("@account/sessions")
 local route = require("@app/screens/shell/route")
 
 local M = {}
@@ -173,6 +175,27 @@ function M.Decision(props: DecisionProps): Node
 		end,
 		on_open = props.on_open or M.open_chat,
 		on_link = props.on_link,
+		-- A held action's answer (`resolveAction`, with the digest the
+		-- person was shown), and the names it shows.
+		on_action = function(ask: any, verdict: string, words: string?, args: any?): any
+			return orchestration.resolve_action(ask, verdict, words, args)
+		end,
+		connector_name = function(server: string): string?
+			for _, sv in mcp.now:get().servers or {} do
+				if sv.id == server then
+					return sv.name
+				end
+			end
+			return nil
+		end,
+		device_name = function(id: string): string?
+			for _, d in sessions.now:get().devices or {} do
+				if d.id == id then
+					return d.name
+				end
+			end
+			return nil
+		end,
 	}
 end
 

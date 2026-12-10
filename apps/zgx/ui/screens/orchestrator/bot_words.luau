@@ -23,6 +23,25 @@ local orchestration = require("@account/orchestration")
 
 local M = {}
 
+-- What a trigger is, for a transcript's line where a bot started
+-- (ds/orch_injected), and another bot's name.
+do
+	local Injected = require("@ds/orch_injected")
+	local rows = require("@account/rows")
+	Injected.trigger_of = function(id: string): (string?, string?)
+		for _, t in (orchestration.now:get() or {}).triggers or {} do
+			if t.id == id then
+				return M.icon(t), M.source(t)
+			end
+		end
+		return nil, nil
+	end
+	Injected.name_of = function(chat: string): string?
+		local o = rows.orchestrator(chat)
+		return if o then o.name else rows.title(chat)
+	end
+end
+
 local function s(key: string, args: { [string]: any }?): string
 	return locale.s(key, args)
 end

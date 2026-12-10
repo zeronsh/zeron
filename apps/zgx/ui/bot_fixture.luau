@@ -40,6 +40,14 @@ end
 
 -- The account's connectors, and each one's tools (no host here asks).
 mcp.now:set({ loaded = true, storage = "vault", vaultAvailable = true, presets = {}, servers = base.connectors } :: any)
+-- (Capabilities asks for a fresh read as it mounts: the same list again.)
+;(mcp :: any).refresh = function(): any
+	return {
+		after = function(_self: any, done: (any) -> (), _failed: ((any) -> ())?)
+			done(nil)
+		end,
+	}
+end
 ;(mcp :: any).reload_tools = function(id: string, device: string?)
 	mcp.tools:set_key({ mcp.tools_key(id, device) }, { state = "ready", tools = (base.tools :: any)[id] or {} })
 end
@@ -60,6 +68,8 @@ fixture_chats:set_key({ "bot-vigie" }, {
 	messages = {
 		{ id = "v-1", role = "user", text = "Watch support@ and draft the replies. Never send without asking me.", at = "Dec 6, 9:12 AM" },
 		{ id = "v-2", role = "assistant", text = "Understood. I'll read support@ every weekday at 09:00 and when you mention me, and draft each reply for you to approve.", at = "Dec 6, 9:12 AM" },
+		{ id = "v-2b", role = "user", text = "Read the new mail in support@ and draft the replies.", injected = { kind = "trigger", trigger_id = "tr-vigie-morning", taint = "person", hops = 0 }, at = "Dec 10, 9:00 AM" },
+		{ id = "v-2c", role = "user", text = "Two new issues mention export; worth a look for support.", injected = { kind = "bot_message", by = "bot-scout", hops = 1 }, at = "Dec 10, 9:01 AM" },
 		{ id = "v-3", role = "assistant", text = "Three new mails this morning. Two answered from the docs; Lena's needs a reply, drafted and waiting for your approval.", at = "Dec 10, 9:03 AM" },
 	},
 	session = session("bot-vigie", "Vigie"),
@@ -71,6 +81,9 @@ fixture_chats:set_key({ "bot-scout" }, { messages = {}, session = session("bot-s
 -- asked for older, the rest. And the last trigger put, whole
 -- (`bot_last_trigger`), for the tests to read its fields.
 local last_trigger = ui.state("bot_last_trigger", nil :: any)
+-- (And the last answer to a held action, and the last grants set, whole.)
+local last_resolve = ui.state("bot_last_resolve", nil :: any)
+local last_grants = ui.state("bot_last_grants", nil :: any)
 do
 	local inner = orchestration.op
 	local function iso(secs: number): string
@@ -80,6 +93,10 @@ do
 		local p = inner(op)
 		if op.op == "putTrigger" then
 			last_trigger:set(op.trigger)
+		elseif op.op == "resolveAction" then
+			last_resolve:set(op)
+		elseif op.op == "setGrants" then
+			last_grants:set(op)
 		elseif op.op == "triggerLog" then
 			local entries: { any } = {}
 			if op.before == nil then
@@ -130,6 +147,35 @@ ui.command { id = "bot.no_triggers", title = "Vigie, nothing to start it", run =
 	now.triggers = list
 	orchestration.now:set(now)
 end }
+-- Vigie's held action as the engine might say it: cut short, or past held.
+local function with_action(change: (a: any) -> ())
+	local now = table.clone(orchestration.now:peek())
+	local asks = {}
+	for _, a in now.asks or {} do
+		if a.id == "ak-vigie-1" then
+			a = table.clone(a)
+			a.action = table.clone(a.action)
+			change(a.action)
+		end
+		table.insert(asks, a)
+	end
+	now.asks = asks
+	orchestration.now:set(now)
+end
+ui.command { id = "bot.action_cut", title = "The held action cut short", run = function()
+	with_action(function(a: any)
+		a.truncated = true
+	end)
+end }
+ui.command { id = "bot.action_expired", title = "The held action expired", run = function()
+	with_action(function(a: any)
+		a.state = "expired"
+	end)
+end }
+ui.command { id = "bot.gmail", title = "Capabilities: Gmail", run = function()
+	route.capability("connectors", "gmail")
+end }
+
 ui.command { id = "bot.dark", title = "Dark", run = function()
 	ui.theme.follow_system(false)
 	ui.theme.current:set("zeron-dark")

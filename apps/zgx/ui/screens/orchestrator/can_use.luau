@@ -4,8 +4,11 @@
 -- Reads, Asks you, Allowed), "Changed" where the bot's own differs from the
 -- account's; one this bot's machine doesn't have greyed, saying where it is;
 -- "Approval not enforced" where the engine says Asks you can't be held for
--- it. Then its skills and which bots it may message, a line each. A row
--- opens the connector's page in Capabilities.
+-- it. A row opens the connector's levels here (screens/orchestrator/
+-- grant_editor: its level, each tool's), with the way back; its page in
+-- Capabilities is one link away. Then its skills (every one on its machine,
+-- or only these) and which bots it may message (every one, only these,
+-- none). Every change is the bot's own grants, whole (`setGrants`).
 --
 --   CanUse { of = fn -> bot id }
 
@@ -18,6 +21,8 @@ local orchestration = require("@account/orchestration")
 local grants = require("@account/bots_grants")
 local words = require("@app/screens/orchestrator/bot_words")
 local route = require("@app/screens/shell/route")
+local Levels = require("@app/screens/orchestrator/grant_editor")
+local toast = require("@ds/toast")
 
 local M = {}
 
@@ -88,32 +93,159 @@ function M.names(id: string?): { string }
 	return out
 end
 
-local function skills_line(id: string?): string
-	local list = M.effective(id).skills
-	if list == nil then
-		return s("bots.can_use.skills_all")
-	elseif #list == 0 then
-		return s("bots.can_use.skills_none")
+-- A bot's own grants, changed: sent whole.
+local function save(id: string?, g: any)
+	if not id then
+		return
 	end
-	return table.concat(list, ", ")
+	orchestration.set_grants(id, g):after(function() end, function()
+		toast.show { title = s("bots.grants.failed"), tone = "danger" }
+	end)
 end
 
-local function message_line(id: string?): string
-	local m = M.effective(id).message or {}
-	if m.kind == "none" then
-		return s("bots.can_use.message_none")
-	elseif m.kind == "bots" then
-		local names: { string } = {}
-		for _, b in m.bots or {} do
-			local o = rows.orchestrator(b)
-			table.insert(names, if o then o.name else b)
+local function own(id: string?): any
+	local o = rows.orchestrator(id)
+	return (o and o.grants) or {}
+end
+
+-- Which bots it may message: every one, only these, or none.
+local function Messages(props: { of: () -> string? }): Node
+	local kind = ui.use_state("all")
+	ui.effect(function()
+		local m = own(props.of()).message
+		local k = if type(m) == "table" then (m.kind or "all") else "all"
+		if kind:peek() ~= k then
+			kind:set(k)
 		end
-		return if #names == 0 then s("bots.can_use.message_none") else table.concat(names, ", ")
+	end)
+	local function chosen(): { string }
+		local m = own(props.of()).message
+		return if type(m) == "table" and m.kind == "bots" then (m.bots or {}) else {}
 	end
-	return s("bots.can_use.message_all")
+	local function write(k: string, list: { string })
+		local g = table.clone(own(props.of()))
+		g.message = if k == "bots" then { kind = "bots", bots = list } else { kind = k }
+		save(props.of(), g)
+	end
+	local others = ui.computed(function(): { any }
+		local out: { any } = {}
+		for _, o in (orchestration.now:get() or {}).orchestrators or {} do
+			if o.kind == "standard" and not o.archived and o.id ~= props.of() then
+				table.insert(out, o)
+			end
+		end
+		return out
+	end)
+	return ui.column {
+		id = "bot-can-message",
+		w_full = true,
+		gap = "$space.3",
+		ds.RadioGroup {
+			value = kind,
+			label = ui.t("bots.can_use.message") :: any,
+			options = {
+				{ value = "all", label = ui.t("bots.can_use.message_all") :: any },
+				{ value = "bots", label = ui.t("bots.grants.message_these") :: any },
+				{ value = "none", label = ui.t("bots.can_use.message_none") :: any },
+			},
+			on_change = function(v: any)
+				write(v, chosen())
+			end,
+		},
+		ui.show(function(): boolean
+			return kind:get() == "bots"
+		end, ui.column {
+			w_full = true,
+			gap = "$space.2",
+			pl = "$space.5",
+			ui.each(others, function(o: any): Node
+				return ds.Checkbox {
+					label = o.name,
+					value = function(): boolean
+						return table.find(chosen(), o.id) ~= nil
+					end,
+					on_change = function(on: boolean)
+						local list = table.clone(chosen())
+						local at = table.find(list, o.id)
+						if on and not at then
+							table.insert(list, o.id)
+						elseif not on and at then
+							table.remove(list, at)
+						end
+						write("bots", list)
+					end,
+				}
+			end, { key = function(o: any): string
+				return o.id
+			end }),
+		}),
+	}
+end
+
+-- Its skills: every one on its machine, or only these (by name).
+local function Skills(props: { of: () -> string? }): Node
+	local some = ui.use_state(false)
+	local names = ui.use_state("")
+	ui.effect(function()
+		local list = own(props.of()).skills
+		local now = type(list) == "table"
+		if some:peek() ~= now then
+			some:set(now)
+		end
+		local text = if now then table.concat(list, ", ") else ""
+		if names:peek() ~= text then
+			names:set(text)
+		end
+	end)
+	local function write(on: boolean, text: string)
+		local g = table.clone(own(props.of()))
+		if on then
+			local list: { string } = {}
+			for n in string.gmatch(text, "[^,%s]+") do
+				table.insert(list, n)
+			end
+			g.skills = list
+		else
+			g.skills = nil
+		end
+		save(props.of(), g)
+	end
+	return ui.column {
+		id = "bot-can-skills",
+		w_full = true,
+		gap = "$space.3",
+		ds.Switch {
+			value = function(): boolean
+				return some:get()
+			end,
+			label = ui.t("bots.grants.skills_some") :: any,
+			on_change = function(on: boolean)
+				some:set(on)
+				write(on, names:peek())
+			end,
+		},
+		ui.show(function(): boolean
+			return not some:get()
+		end, ds.Text { ui.t("bots.can_use.skills_all") :: any, style = "caption", tone = "tertiary" }),
+		ui.show(function(): boolean
+			return some:get()
+		end, ds.TextField {
+			value = names,
+			label = ui.t("bots.step.skills"),
+			placeholder = function(): string
+				return "triage, release-notes"
+			end,
+			w_full = true,
+			on_commit = function(text: string)
+				write(true, text)
+			end,
+		}),
+	}
 end
 
 function M.CanUse(props: { of: () -> string? }): Node
+	-- The connector open (its levels), else the list.
+	local open = ui.use_state(nil :: string?)
 	local servers = ui.computed(function(): { any }
 		local out: { any } = {}
 		for _, server in mcp.now:get().servers or {} do
@@ -140,12 +272,87 @@ function M.CanUse(props: { of: () -> string? }): Node
 				return not M.on_machine(cur(), M.host_of(props.of()))
 			end,
 			on_click = function()
-				route.capability("connectors", now:peek().id)
+				open:set(now:peek().id)
 			end,
 		}
 	end
-	return ui.column {
-		id = "bot-can-use",
+	local function server(): any
+		local want = open:get()
+		for _, sv in mcp.now:get().servers or {} do
+			if sv.id == want then
+				return sv
+			end
+		end
+		return nil
+	end
+	local detail = ui.column {
+		id = "bot-can-use-detail",
+		w_full = true,
+		gap = "$space.4",
+		ui.row {
+			w_full = true,
+			gap = "$space.2",
+			items = "center",
+			ds.Button {
+				ds.Icon { name = "alt-arrow-left", size = "sm" },
+				ui.t("bots.panel.can_use") :: any,
+				id = "bot-can-use-back",
+				tone = "ghost",
+				size = "xs",
+				on_click = function()
+					open:set(nil)
+				end,
+			},
+			ui.div { grow = 1 },
+			ds.Button {
+				ui.t("bots.grants.in_capabilities") :: any,
+				tone = "ghost",
+				size = "xs",
+				on_click = function()
+					local id = open:peek()
+					if id then
+						route.capability("connectors", id)
+					end
+				end,
+			},
+		},
+		ds.Text {
+			function(): string
+				local sv = server()
+				return if sv then sv.name else ""
+			end,
+			literal = true,
+			style = "heading",
+		},
+		ui.presence(function(): string
+			return open:get() or ""
+		end, function(id: string): Node
+			if id == "" then
+				return ui.div {}
+			end
+			return Levels.Levels {
+				server = server,
+				own = function(): any
+					return own(props.of())
+				end,
+				base = function(): any
+					return orchestration.defaults()
+				end,
+				bot = function(): any
+					return rows.orchestrator(props.of())
+				end,
+				device = function(): string?
+					local host = M.host_of(props.of())
+					return if host and host ~= sessions.now:get().here then host else nil
+				end,
+				on_change = function(g: any)
+					save(props.of(), g)
+				end,
+			}
+		end, { w_full = true }),
+	}
+	local list = ui.column {
+		id = "bot-can-use-list",
 		w_full = true,
 		gap = "$space.5",
 		ds.Settings.Section {
@@ -169,22 +376,23 @@ function M.CanUse(props: { of: () -> string? }): Node
 			}),
 		},
 		ds.Settings.Section {
-			title = ui.t("bots.can_use.more") :: any,
-			ds.Settings.Group {
-				ds.Settings.Row {
-					label = ui.t("bots.can_use.skills") :: any,
-					description = function(): string
-						return skills_line(props.of())
-					end,
-				},
-				ds.Settings.Row {
-					label = ui.t("bots.can_use.message") :: any,
-					description = function(): string
-						return message_line(props.of())
-					end,
-				},
-			},
+			title = ui.t("bots.can_use.skills") :: any,
+			Skills { of = props.of },
 		},
+		ds.Settings.Section {
+			title = ui.t("bots.can_use.message") :: any,
+			Messages { of = props.of },
+		},
+	}
+	return ui.column {
+		id = "bot-can-use",
+		w_full = true,
+		ui.show(function(): boolean
+			return open:get() == nil
+		end, list),
+		ui.show(function(): boolean
+			return open:get() ~= nil
+		end, detail),
 	}
 end
 

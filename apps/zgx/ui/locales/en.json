@@ -1464,6 +1464,29 @@
         "waiting": "Waiting on you",
         "idle": "Idle",
         "idle_word": "Idle"
+      },
+      "action": {
+        "on": "on {machine}",
+        "expires": "Expires in {t}",
+        "expired_short": "Expired",
+        "value": "Value",
+        "cut": "Part of this is cut short",
+        "cut_body": "See all of it before you approve or edit it.",
+        "cut_later": "See all of it before you approve. Showing all of it isn't available yet.",
+        "show_all": "Show all",
+        "running": "Sending.",
+        "done": "Sent.",
+        "failed": "Couldn't send it.",
+        "expired": "Expired. Nothing was sent.",
+        "refused": "Refused. Nothing was sent.",
+        "dismiss": "Dismiss",
+        "edit": "Edit",
+        "undo_edits": "Undo edits",
+        "send_back": "Send back",
+        "approve": "Approve",
+        "reply": "Words here send it back with them, instead of approving.",
+        "answer_failed": "Couldn't answer the approval",
+        "full_failed": "Couldn't show all of it"
       }
     },
     "limit": {
@@ -5575,6 +5598,36 @@
       "args_hint": "One a line, as name: value. {example} takes step 2's output.",
       "args_placeholder": "channel: #support",
       "args_error": "Write each line as name: value"
+    },
+    "grants": {
+      "tool_level": "Level for {tool}",
+      "as_connector": "As the connector",
+      "reads": "Reads",
+      "reads_hint": "Tools that only read. They change nothing.",
+      "writes": "Writes",
+      "writes_hint": "Tools that send, change or delete. Asks you holds each call for your approval.",
+      "not_enforced_body": "This bot runs a shell with network access, so it could reach this service another way. Zeron can't hold those calls for you.",
+      "level": "Level",
+      "ceiling": "Your defaults allow at most {level}",
+      "level_hint": {
+        "off": "It can't use this connector",
+        "reads": "It can read, never send or change",
+        "ask": "It reads freely and asks you before it sends or changes anything",
+        "allowed": "It reads, sends and changes without asking"
+      },
+      "reset": "Use your defaults",
+      "failed": "Couldn't change what it may use",
+      "message_these": "Only these bots",
+      "skills_some": "Only some skills",
+      "in_capabilities": "Open in Capabilities",
+      "defaults_title": "What bots may do",
+      "defaults_body": "Every bot starts from this. A bot's own can only be stricter.",
+      "overrides": "Bots with their own"
+    },
+    "injected": {
+      "started": "Started",
+      "started_by": "Started: {what}",
+      "from": "From {name}"
     }
   }
 }
