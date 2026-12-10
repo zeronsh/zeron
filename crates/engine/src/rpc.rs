@@ -934,6 +934,11 @@ impl EngineRpc {
         &self.resumes
     }
 
+    /// This engine's connectors, when it has them.
+    pub(crate) fn mcp_servers(&self) -> Option<&std::sync::Arc<crate::mcp_servers::McpServers>> {
+        self.mcp_servers.as_ref()
+    }
+
     pub(crate) fn active_orchestration(&self) -> Option<&crate::orchestration::Orchestration> {
         self.orchestration.is_on().then_some(&self.orchestration)
     }

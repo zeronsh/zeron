@@ -212,3 +212,133 @@ async fn a_trigger_fired_by_hand_elsewhere_reaches_its_bot_and_its_log_folds() {
     assert!(state.next_due_at.is_some());
     core.sessions.shutdown().await;
 }
+
+/// Entry → one step of `kind` → Finish.
+fn one_step(name: &str, kind: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut step = json!({"id":"2","kind":kind,"name":"Do it","instructions":"Sum up the day"});
+    if let (Some(step), Some(extra)) = (step.as_object_mut(), extra.as_object()) {
+        step.extend(extra.clone());
+    }
+    json!({"version":2,"name":name,"next_id":4,"nodes":[
+        {"id":"1","kind":"chief","name":"Starts when"}, step, {"id":"3","kind":"finish","name":"Finish"}],
+        "edges":[{"from":"1","to":"2"},{"from":"2","to":"3"}]})
+}
+
+async fn put_flow(core: &crate::EngineCore, bot: &str, id: &str, workflow: serde_json::Value) {
+    op(core, Caller::Local, json!({"op":"putFlow","flow":{"id":id,"botId":bot,"workflow":workflow,
+        "createdAt":"2026-12-10T08:00:00Z","updatedAt":"2026-12-10T08:00:00Z"}}))
+        .await
+        .unwrap();
+}
+
+fn run_of(core: &crate::EngineCore, id: &str) -> zeron_proto::orchestration::flow::FlowRun {
+    core.workspace.read_orchestration_with(|doc| doc.flow_run(id)).unwrap()
+}
+
+#[tokio::test]
+async fn a_bot_runs_several_flows_each_once_at_a_time_and_ends_a_bot_step_by_reporting() {
+    use zeron_proto::orchestration::flow::RunState;
+    let (_temp, core) = core().await;
+    let bot = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Digest","goal":"g","deviceId":REMOTE,"crew":false}))
+        .await
+        .unwrap();
+    put_flow(&core, &bot, "daily", one_step("Daily", "bot", json!({}))).await;
+    put_flow(&core, &bot, "weekly", one_step("Weekly", "bot", json!({}))).await;
+    let start = |flow: Option<&str>| {
+        let mut params = json!({"op":"startFlow","orchestratorId":bot,"task":"Today"});
+        if let Some(flow) = flow {
+            params["flowId"] = json!(flow);
+        }
+        params
+    };
+    assert!(op(&core, Caller::Local, start(None)).await.unwrap_err().contains("say which"));
+    let daily = call(&core, Caller::Local, methods::ORCHESTRATE, start(Some("daily"))).await.unwrap()["run"].as_str().unwrap().to_owned();
+    let weekly = call(&core, Caller::Local, methods::ORCHESTRATE, start(Some("weekly"))).await.unwrap()["run"].as_str().unwrap().to_owned();
+    assert!(op(&core, Caller::Local, start(Some("daily"))).await.unwrap_err().contains("running already"));
+    let run = run_of(&core, &daily);
+    assert_eq!((run.flow_id.as_str(), run.bot_id.as_str(), run.at.as_deref()), ("daily", bot.as_str(), Some("2")));
+    // Its step was sent to the bot's own chat, naming its card.
+    let card = run.cards["2"].clone();
+    assert!(sent(&core, &bot).iter().any(|p| p.contains("[Flow] Daily") && p.contains(&card)), "{:?}", sent(&core, &bot));
+    assert_eq!(run.threads["2"], bot);
+    // The bot reports the step done: the run finishes; the other runs on.
+    let report = json!({"op":"report","state":"done","summary":"Summed up","itemId":card});
+    op(&core, agent(&bot), report).await.unwrap();
+    assert_eq!(run_of(&core, &daily).state, RunState::Finished);
+    assert_eq!(run_of(&core, &weekly).state, RunState::Running);
+    assert_eq!(core.orchestration.item(&card).unwrap().outcome.as_deref(), Some("Summed up"));
+    // A report on a card that isn't a step of its own: refused.
+    let plain = op(&core, Caller::Local, json!({"op":"upsertItem","item":{"orchestratorId":bot,"title":"Loose","held":true}}))
+        .await
+        .unwrap();
+    assert!(op(&core, agent(&bot), json!({"op":"report","state":"done","summary":"x","itemId":plain})).await.is_err());
+    // Stopped by its id; then started again.
+    op(&core, Caller::Local, json!({"op":"stopFlow","orchestratorId":bot,"runId":weekly})).await.unwrap();
+    assert_eq!(run_of(&core, &weekly).state, RunState::Stopped);
+    op(&core, Caller::Local, start(Some("weekly"))).await.unwrap();
+    // A bot without a crew can't run crew steps.
+    put_flow(&core, &bot, "crewed", one_step("Crewed", "worker", json!({}))).await;
+    assert!(op(&core, Caller::Local, start(Some("crewed"))).await.unwrap_err().contains("no crew"));
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_action_step_with_no_connector_waits_on_the_person() {
+    use zeron_proto::orchestration::flow::RunState;
+    let (_temp, core) = core().await;
+    let bot = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Notify","goal":"g","deviceId":REMOTE,"crew":false}))
+        .await
+        .unwrap();
+    let action = json!({"action":{"server":"slack","tool":"post","args":{"text":"{{task}}"}}});
+    put_flow(&core, &bot, "notify", one_step("Notify", "action", action)).await;
+    let run = call(&core, Caller::Local, methods::ORCHESTRATE, json!({"op":"startFlow","orchestratorId":bot,"task":"Ship it"}))
+        .await
+        .unwrap()["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut blocked = None;
+    for _ in 0..100 {
+        let r = run_of(&core, &run);
+        if r.state == RunState::Blocked {
+            blocked = Some(r);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let blocked = blocked.expect("the action ended");
+    let ask = core.workspace.read_orchestration_with(|doc| doc.ask(&blocked.asks["2"])).unwrap();
+    assert!(ask.question.contains("can't go on"), "{}", ask.question);
+    core.sessions.shutdown().await;
+}
+
+#[test]
+fn an_actions_arguments_take_the_task_and_earlier_outcomes() {
+    let outputs = std::collections::HashMap::from([("2".to_owned(), "3 new issues".to_owned())]);
+    let args = json!({"text":"{{task}}: {{steps.2.output}}","n":3,"to":["{{task}}"]});
+    assert_eq!(
+        super::flow::fill_args(&args, "Triage", &outputs),
+        json!({"text":"Triage: 3 new issues","n":3,"to":["Triage"]})
+    );
+}
+
+#[tokio::test]
+async fn an_orchestrators_own_flow_is_its_first_flow_and_its_row_still_shows_its_run() {
+    let (_temp, core) = core().await;
+    let id = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Ops","goal":"g","deviceId":REMOTE})).await.unwrap();
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":id,"workflow":one_step("Review", "worker", json!({}))}))
+        .await
+        .unwrap();
+    let run = call(&core, Caller::Local, methods::ORCHESTRATE, json!({"op":"startFlow","orchestratorId":id,"task":"T"}))
+        .await
+        .unwrap()["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let legacy = super::flow::legacy_flow_id(&id);
+    let flow = core.workspace.read_orchestration_with(|doc| doc.flow(&legacy)).unwrap();
+    assert_eq!(flow.workflow.name, "Review");
+    assert_eq!(run_of(&core, &run).flow_id, legacy);
+    assert_eq!(core.orchestration.orchestrator(&id).unwrap().flow_run.unwrap().id, run, "older apps see it");
+    core.sessions.shutdown().await;
+}

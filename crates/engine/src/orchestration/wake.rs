@@ -401,12 +401,32 @@ pub(crate) fn fire(
                     Err(error) => skipped(format!("not sent: {error}")),
                 }
             }
-            TriggerThen::StartFlow { .. } => skipped("starting a flow: not yet in this build of Zeron".into()),
+            TriggerThen::StartFlow { flow_id } => {
+                let task = event.map_or_else(|| format!("Started by its trigger ({})", source_word(&trigger.source)), str::to_owned);
+                let by = zeron_proto::orchestration::flow::StartedBy::Trigger { id: trigger.id.clone() };
+                match rpc.start_flow(&bot.id, Some(flow_id), &task, by) {
+                    Ok(_) => TriggerResult::Fired,
+                    Err(error) => skipped(error.to_string()),
+                }
+            }
             TriggerThen::Other => skipped("an unknown action".into()),
         }
     };
     record(orchestration, trigger, &result, event.unwrap_or_default(), now);
     result
+}
+
+/// What starts `source`, in a word.
+fn source_word(source: &TriggerSource) -> &'static str {
+    match source {
+        TriggerSource::Schedule { .. } => "a schedule",
+        TriggerSource::Mention => "a mention",
+        TriggerSource::Message { .. } => "a message",
+        TriggerSource::Github { .. } => "GitHub",
+        TriggerSource::Plugin { .. } => "a plugin",
+        TriggerSource::Webhook { .. } => "a webhook",
+        TriggerSource::Other => "an event",
+    }
 }
 
 /// `result` of `trigger` at `now` on its state and log (its host's write).
@@ -615,8 +635,9 @@ pub(crate) fn hops_of(rpc: &crate::rpc::EngineRpc, chat: &str) -> u8 {
 
 /// An event for `trigger` from another chat (`by`): sent into its bot's
 /// chat doc, the bot's inbox, as a turn stamped with the trigger, for its
-/// host to run once and record. Not sent while the bot is paused or
-/// archived or the trigger off.
+/// host to run once and record; a trigger that starts a flow starts it now
+/// (as the person's start does, from any device) and records it. Not sent
+/// while the bot is paused or archived or the trigger off.
 pub(crate) fn send_event(
     rpc: &crate::rpc::EngineRpc,
     trigger: &Trigger,
@@ -627,6 +648,15 @@ pub(crate) fn send_event(
     hops: u8,
 ) -> Result<(), RpcError> {
     if bot.paused || bot.archived || !trigger.enabled {
+        return Ok(());
+    }
+    if let TriggerThen::StartFlow { flow_id } = &trigger.then {
+        let by = zeron_proto::orchestration::flow::StartedBy::Trigger { id: trigger.id.clone() };
+        let result = match rpc.start_flow(&bot.id, Some(flow_id), event, by) {
+            Ok(_) => TriggerResult::Fired,
+            Err(error) => TriggerResult::Skipped { reason: error.to_string() },
+        };
+        record(rpc.orchestration(), trigger, &result, event, Utc::now());
         return Ok(());
     }
     let text = wake_text(bot, trigger, Some(event));

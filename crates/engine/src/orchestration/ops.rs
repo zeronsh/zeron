@@ -573,11 +573,10 @@ impl EngineRpc {
                 self.derive_cards(std::slice::from_ref(&id), by, now);
                 started
             }
-            OrchestrateOp::StartFlow { orchestrator_id, flow_id: None, task } => self.start_flow(&orchestrator_id, &task),
-            OrchestrateOp::StopFlow { orchestrator_id, run_id: None } => self.stop_flow(&orchestrator_id),
-            OrchestrateOp::StartFlow { flow_id: Some(_), .. } | OrchestrateOp::StopFlow { run_id: Some(_), .. } => {
-                Err(not_yet("A flow by its id"))
+            OrchestrateOp::StartFlow { orchestrator_id, flow_id, task } => {
+                self.start_flow(&orchestrator_id, flow_id.as_deref(), &task, Default::default())
             }
+            OrchestrateOp::StopFlow { orchestrator_id, run_id } => self.stop_flow(&orchestrator_id, run_id.as_deref()),
             OrchestrateOp::PutTrigger { trigger } => self.put_trigger(trigger, now),
             OrchestrateOp::DeleteTrigger { id } => self.delete_trigger(&id, now),
             OrchestrateOp::FireTrigger { id } => self.fire_trigger(&id, now),
@@ -586,7 +585,48 @@ impl EngineRpc {
                 let entries: Vec<_> = entries.into_iter().filter(|e| before.is_none_or(|b| e.at < b)).collect();
                 Ok(json!({ "entries": entries }))
             }
-            OrchestrateOp::PutFlow { .. } | OrchestrateOp::DeleteFlow { .. } => Err(not_yet("Flows of their own")),
+            OrchestrateOp::PutFlow { mut flow } => {
+                if flow.id.trim().is_empty() {
+                    flow.id = uuid::Uuid::new_v4().simple().to_string();
+                }
+                orch.workspace().write_orchestration(|doc| -> Result<(), RpcError> {
+                    let mut bot = standard_bot(doc, &flow.bot_id)?;
+                    let existing = doc.flow(&flow.id);
+                    if existing.as_ref().is_some_and(|f| f.bot_id != flow.bot_id) {
+                        return Err(failed("That flow is another bot's"));
+                    }
+                    flow.created_at = existing.map_or(now, |f| f.created_at);
+                    flow.updated_at = now;
+                    flow.archived = false;
+                    doc.upsert_flow(&flow);
+                    // (Its first flow: its row shows it to older apps.)
+                    if flow.id == super::flow::legacy_flow_id(&bot.id) {
+                        bot.workflow = Some(flow.workflow.clone());
+                        bot.updated_at = now;
+                        doc.upsert_orchestrator(&bot);
+                    }
+                    Ok(())
+                })?;
+                Ok(json!({ "id": flow.id }))
+            }
+            OrchestrateOp::DeleteFlow { id } => {
+                orch.workspace().write_orchestration(|doc| -> Result<(), RpcError> {
+                    let mut flow = doc.flow(&id).ok_or_else(|| failed(format!("No flow {id}")))?;
+                    if doc.read_current_flow_runs().iter().any(|r| r.flow_id == id && matches!(r.state, RunState::Running | RunState::Blocked)) {
+                        return Err(failed("It is running: stop it first"));
+                    }
+                    flow.archived = true;
+                    flow.updated_at = now;
+                    doc.upsert_flow(&flow);
+                    if let Some(mut bot) = doc.orchestrator(&flow.bot_id).filter(|b| id == super::flow::legacy_flow_id(&b.id)) {
+                        bot.workflow = None;
+                        bot.updated_at = now;
+                        doc.upsert_orchestrator(&bot);
+                    }
+                    Ok(())
+                })?;
+                Ok(json!({ "id": id }))
+            }
             OrchestrateOp::SetGrants { .. } => Err(not_yet("Grants")),
             OrchestrateOp::ResolveAction { .. } => Err(not_yet("Held actions")),
             OrchestrateOp::Report {
@@ -598,6 +638,31 @@ impl EngineRpc {
                 progress,
                 result,
             } => {
+                // A bot ends its own flow's bot step with a report.
+                if let Who::Agent { chat, role: ChatRole::Orchestrator { id } } = who {
+                    let card = item_id.as_deref().and_then(|i| orch.item(i));
+                    if !card.as_ref().is_some_and(|c| {
+                        c.orchestrator_id.as_deref() == Some(id.as_str())
+                            && c.flow.as_ref().is_some_and(|f| f.kind == zeron_proto::orchestration::flow::NodeKind::Bot)
+                    }) {
+                        return Err(failed("A bot reports only on a step of its own flow"));
+                    }
+                    let report = zeron_proto::orchestration::Report {
+                        id: uuid::Uuid::new_v4().simple().to_string(),
+                        orchestrator_id: id.clone(),
+                        from_chat: chat.clone(),
+                        item_id,
+                        state,
+                        summary,
+                        detail,
+                        links,
+                        progress,
+                        at: now,
+                        result,
+                    };
+                    self.flow_on_report(&report);
+                    return Ok(json!({ "id": report.id }));
+                }
                 let Who::Agent {
                     chat,
                     role: ChatRole::Crew { orchestrator_id, .. },
@@ -1384,7 +1449,8 @@ pub(crate) fn permitted(who: &Who, op: &OrchestrateOp, rpc: &EngineRpc) -> Resul
             _ => refuse("An orchestrator starts only its own cards: the person starts the rest"),
         },
         OrchestrateOp::Report { .. } => match role {
-            ChatRole::Crew { .. } => Ok(()),
+            // (A bot: on a step of its own flow, checked as it files.)
+            ChatRole::Crew { .. } | ChatRole::Orchestrator { .. } => Ok(()),
             _ => refuse("Only a crew thread reports"),
         },
         OrchestrateOp::Ask { item_id, .. } => match (item_id.as_deref(), role.orchestrator_id()) {
