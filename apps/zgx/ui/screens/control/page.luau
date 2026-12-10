@@ -2329,11 +2329,15 @@ end
 local HISTORY_MAX_H = 520
 -- Its width: the old Capture's room, so a dump reads as it did there.
 local HISTORY_W = 820
-HistoryPanel = ui.component(function(props: { w: () -> number }): Node
+HistoryPanel = ui.component(function(props: { w: () -> number, max_h: () -> number }): Node
 	local content = ui.use_state(0)
 	return ui.column(glass.style({
 		id = "control-history",
 		w = props.w,
+		-- (No taller than the page has room for above it: its rows give way.)
+		max_h = function(): any
+			return ui.raw(props.max_h(), "the page's room above the history's foot")
+		end,
 		rounded = "$radius.xl",
 		p = "$space.3",
 		gap = "$space.2",
@@ -2358,6 +2362,8 @@ HistoryPanel = ui.component(function(props: { w: () -> number }): Node
 		ui.scroll {
 			id = "control-history-scroll",
 			w_full = true,
+			shrink = 1,
+			min_h = 0,
 			h = function(): any
 				return ui.raw(math.min(content:get(), HISTORY_MAX_H), "its rows' height, to its room")
 			end,
@@ -2418,6 +2424,8 @@ M.Page = ui.component(function(): Node
 	fresh()
 	valid_tab()
 	local width = ui.use_state(0)
+	-- (Its height: how tall Capture's history may stand.)
+	local height = ui.use_state(0)
 	-- The tab shown is built; the others once the page has settled.
 	M.built:set({ [M.tab:peek()] = true })
 	M.awake:set(M.tab:peek())
@@ -2515,6 +2523,21 @@ M.Page = ui.component(function(): Node
 		end
 		return math.min(HISTORY_W, room)
 	end
+	-- Capture's history panel's foot: over its pill and over the bar.
+	local function history_panel_bottom(): number
+		local over_pill = history_bottom() + HISTORY_PILL_H + 8
+		local over_bar = M.float_h:get() + FLOAT_FOOT + 8
+		return math.max(over_pill, over_bar)
+	end
+	-- Its most height: the page's above its foot, its sides' room off the
+	-- top (none known yet: its own cap alone).
+	local function history_max_h(): number
+		local h = height:get()
+		if h <= 0 then
+			return HISTORY_MAX_H * 2
+		end
+		return math.max(0, h - history_panel_bottom() - FLOAT_SIDE)
+	end
 	-- Capture's bar: on every tab, but over the invitation of an account
 	-- with no orchestrator yet.
 	local float_shown = ui.computed(function(): boolean
@@ -2526,6 +2549,11 @@ M.Page = ui.component(function(): Node
 		h_full = true,
 		min_h = 0,
 		relative = true,
+		on_resize = function(size: { w: number, h: number })
+			if math.abs(size.h - height:peek()) >= 1 then
+				height:set(size.h)
+			end
+		end,
 		-- Capture's history, opened from its pill: over the tabs, above the
 		-- pill and Capture's bar; the tabs never give it room. (First in the
 		-- tree and raised over what follows: laid after the tabs, the
@@ -2533,16 +2561,12 @@ M.Page = ui.component(function(): Node
 		ui.presence(function(): string?
 			return if M.history_panel:get() and float_shown:get() then "history" else nil
 		end, function(): Node
-			return HistoryPanel { w = history_w }
+			return HistoryPanel { w = history_w, max_h = history_max_h }
 		end, {
 			absolute = true,
 			z = 10,
 			left = FLOAT_SIDE,
-			bottom = function(): number
-				local over_pill = history_bottom() + HISTORY_PILL_H + 8
-				local over_bar = M.float_h:get() + FLOAT_FOOT + 8
-				return math.max(over_pill, over_bar)
-			end,
+			bottom = history_panel_bottom,
 			enter = motion.transition({ opacity = { 0, 1 }, duration = 160, ease = "out(3)" }),
 			exit = motion.transition({ opacity = { 1, 0 }, duration = 120 }),
 		}),
