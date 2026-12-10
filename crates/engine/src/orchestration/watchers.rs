@@ -60,6 +60,14 @@ pub(crate) fn start(orchestration: Orchestration) {
             incoming.is_on() && super::incoming::consume(&incoming, chat, prompt)
         }));
     }
+    // A bot's inbox, as its host drains it: what bots and triggers sent a
+    // bot that is paused or past its fuses waits (Orchestrators on or off).
+    if let Some(rpc) = orchestration.rpc() {
+        let inbox = orchestration.clone();
+        rpc.doc_host_ref().set_inbox_waits(std::sync::Arc::new(move |chat: &str, stamp: &zeron_doc::Injected| {
+            inbox.rpc().is_some_and(|rpc| super::wake::inbox_waits(&inbox, &rpc, chat, stamp, Utc::now()))
+        }));
+    }
     // Question routes nobody answered.
     let chase = orchestration.clone();
     orchestration.spawn(async move {

@@ -22,7 +22,7 @@ pub use board::{
 pub use grants::{
     ActionHead, ActionState, ActionVerdict, ConnectorGrant, Grants, HeldAction, Level, Limits, MessageGrant, Resolution,
 };
-pub use trigger::{FieldMatch, Rule, Trigger, TriggerLogEntry, TriggerResult, TriggerSource, TriggerState, TriggerThen};
+pub use trigger::{BotState, FieldMatch, Rule, Trigger, TriggerLogEntry, TriggerResult, TriggerSource, TriggerState, TriggerThen};
 
 /// `Option<Option<T>>` that keeps `null` apart from absent: absent = `None`
 /// (unchanged), `null` = `Some(None)` (cleared).
@@ -2296,6 +2296,9 @@ pub struct OrchestrationState {
     /// The account's default grants, every bot's starting point.
     #[serde(default, skip_serializing_if = "Grants::is_default")]
     pub defaults: Grants,
+    /// Whether each bot's approvals are enforced, as its host published it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_states: Vec<BotState>,
 }
 
 /// `Orchestrate` RPC params: one op. Ops marked (agent) are also allowed
@@ -2380,6 +2383,10 @@ pub enum OrchestrateOp {
         /// Its flow; `Some(None)` clears it.
         #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
         workflow: Option<Option<flow::Workflow>>,
+        /// A bot's fuses (the day's starts by events, the day's turns); a
+        /// fuse left out is the default. Replaces both. (person)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limits: Option<Limits>,
     },
     /// Run bot `orchestrator_id`'s flow `flow_id` (absent: its only one)
     /// for `task`: a card per step on its board, the first started. A flow
@@ -2425,14 +2432,34 @@ pub enum OrchestrateOp {
         orchestrator_id: Option<String>,
         grants: Grants,
     },
-    /// The person's answer to a held action: approve it (with `args`, when
-    /// they edited it), send it back with words, or dismiss it. Its chat's
-    /// host checks it again and runs it. `digest` is the one the person
-    /// was shown. Replies `{ id }`. (person, never a Cloud session)
-    /// A held action's whole arguments (its preview cuts long ones).
-    /// Replies `{ args, digest }`. (person)
+    /// A held action's whole arguments (its preview cuts long ones), with
+    /// its digest: the one its ask head shows, and the one `resolveAction`
+    /// carries. Replies `{ args, digest }`. (person)
     #[serde(rename_all = "camelCase")]
     HeldArgs { ask_id: String, action_id: String },
+    /// An expired held action held again, as it was: a fresh ask for the
+    /// same call. Made by its chat's host (another device passes it there).
+    /// Replies `{ id, askId }`. (person, never a Cloud machine)
+    #[serde(rename_all = "camelCase")]
+    AskAgain {
+        ask_id: String,
+        action_id: String,
+    },
+    /// From one sentence, a bot proposed: a name, what it's for, when it
+    /// runs (a trigger, when one fits) and the connectors it may use, by the
+    /// cheap one-shot model, or a plain proposal when no model answers.
+    /// Nothing is made. Replies `{ name, purpose, when, trigger?,
+    /// connectors, proposedBy: "model"|"plain" }`. (person)
+    ProposeBot {
+        text: String,
+    },
+    /// The person's answer to a held action: approve it (with `args`, when
+    /// they edited it), send it back with words, or dismiss it. `digest` is
+    /// the one the person was shown (its ask head's, `heldArgs`'). Made by
+    /// its chat's host, which checks it again and runs it; another device
+    /// passes it to the host over the engine's authenticated link, and
+    /// fails when the host can't be reached. Replies `{ id }`. (person,
+    /// never a Cloud machine)
     #[serde(rename_all = "camelCase")]
     ResolveAction {
         ask_id: String,

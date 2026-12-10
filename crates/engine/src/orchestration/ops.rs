@@ -231,6 +231,7 @@ impl EngineRpc {
                 paused,
                 archived,
                 workflow,
+                limits,
             } => {
                 orch.workspace().write_orchestration(|doc| {
                     if let Who::Agent { chat, .. } = who {
@@ -249,7 +250,8 @@ impl EngineRpc {
                             && wake.is_none()
                             && paused.is_none()
                             && archived.is_none()
-                            && workflow.is_none();
+                            && workflow.is_none()
+                            && limits.is_none();
                         if !(own && only_notes) {
                             return Err(failed(
                                 "An orchestrator changes only its own notes: the person sets the rest",
@@ -294,6 +296,15 @@ impl EngineRpc {
                     }
                     if let Some(archived) = archived {
                         row.archived = archived;
+                    }
+                    if let Some(limits) = limits {
+                        if row.kind != zeron_proto::orchestration::OrchestratorKind::Standard {
+                            return Err(failed("Only a bot has fuses"));
+                        }
+                        if limits.starts_per_day == Some(0) || limits.turns_per_day == Some(0) {
+                            return Err(RpcError::BadParams("A fuse is at least 1 a day: pause the bot to stop it".into()));
+                        }
+                        row.limits = limits;
                     }
                     let flow_changed = workflow.is_some();
                     if let Some(workflow) = workflow {
@@ -662,7 +673,13 @@ impl EngineRpc {
             OrchestrateOp::SetGrants { orchestrator_id, grants } => self.set_grants(orchestrator_id.as_deref(), grants, now),
             OrchestrateOp::HeldArgs { ask_id, action_id } => self.held_args(&ask_id, &action_id),
             OrchestrateOp::ResolveAction { ask_id, action_id, digest, verdict, args } => {
-                self.resolve_action(&ask_id, &action_id, &digest, verdict, args, now)
+                self.resolve_action(&ask_id, &action_id, &digest, verdict, args, now).await
+            }
+            OrchestrateOp::AskAgain { ask_id, action_id } => {
+                self.ask_action_again(&ask_id, &action_id, now).await
+            }
+            OrchestrateOp::ProposeBot { text } => {
+                Ok(super::propose::propose_bot(self, &text).await)
             }
             OrchestrateOp::Report {
                 state,
@@ -1411,9 +1428,10 @@ pub(crate) fn permitted(who: &Who, op: &OrchestrateOp, rpc: &EngineRpc) -> Resul
         | OrchestrateOp::TriggerLog { .. } => refuse("Only the person sets or fires a trigger"),
         OrchestrateOp::PutFlow { .. } | OrchestrateOp::DeleteFlow { .. } => refuse("Only the person writes a flow"),
         OrchestrateOp::SetGrants { .. } => refuse("Only the person sets what a bot may use"),
-        OrchestrateOp::ResolveAction { .. } | OrchestrateOp::HeldArgs { .. } => {
+        OrchestrateOp::ResolveAction { .. } | OrchestrateOp::HeldArgs { .. } | OrchestrateOp::AskAgain { .. } => {
             refuse("Only the person approves a held action")
         }
+        OrchestrateOp::ProposeBot { .. } => refuse("Only the person asks for a bot to be proposed"),
         OrchestrateOp::StartFlow { .. } | OrchestrateOp::StopFlow { .. } => refuse("Only the person runs or stops a flow"),
         OrchestrateOp::AddToBoard { .. } => refuse("Only the person puts a chat on the board"),
         OrchestrateOp::RemoveItem { .. } => refuse("Only the person takes a card off the board"),
@@ -1443,6 +1461,7 @@ pub(crate) fn permitted(who: &Who, op: &OrchestrateOp, rpc: &EngineRpc) -> Resul
             archived,
             notes: _,
             workflow,
+            limits,
         } => {
             let own = matches!(role, ChatRole::Orchestrator { id: mine } | ChatRole::BrainDump { id: mine } if mine == id);
             let only_notes = name.is_none()
@@ -1455,7 +1474,8 @@ pub(crate) fn permitted(who: &Who, op: &OrchestrateOp, rpc: &EngineRpc) -> Resul
                 && wake.is_none()
                 && paused.is_none()
                 && archived.is_none()
-                && workflow.is_none();
+                && workflow.is_none()
+                && limits.is_none();
             if own && only_notes {
                 Ok(())
             } else {

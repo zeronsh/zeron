@@ -179,6 +179,25 @@ pub struct TriggerState {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Whether a bot's "Asks you" is enforced on its machine, published by its
+/// host (registry kind `botStates`, keyed by bot id), read-only for
+/// everyone else. A bot with no row: its machine hasn't said (it may run a
+/// Zeron from before bots, which enforces nothing).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotState {
+    pub bot_id: String,
+    /// Every call its runs make to a connector passes the gate, and nothing
+    /// else lets them reach one.
+    pub enforced: bool,
+    /// Why not, in plain words, when it isn't.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+    /// The host that says so.
+    pub device_id: String,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// What came of an event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]

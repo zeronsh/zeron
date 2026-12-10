@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use super::flow::{Flow, FlowRun};
 use super::{
-    Ask, BoardCard, CrewMember, Dump, Grants, OrchestrationSettings, OrchestrationState, Orchestrator, Trigger,
-    TriggerState, WorkItem,
+    Ask, BoardCard, BotState, CrewMember, Dump, Grants, OrchestrationSettings, OrchestrationState, Orchestrator,
+    Trigger, TriggerState, WorkItem,
 };
 
 /// A row's key in its collection: its `id`, a crew row's `chatId`.
@@ -63,6 +63,12 @@ impl Keyed for Trigger {
         &self.id
     }
 }
+impl Keyed for BotState {
+    fn key(&self) -> &str {
+        &self.bot_id
+    }
+}
+
 impl Keyed for TriggerState {
     fn key(&self) -> &str {
         &self.trigger_id
@@ -213,6 +219,8 @@ pub struct OrchestrationDelta {
     pub flow_runs: Option<ListDelta<FlowRun>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defaults: Option<Grants>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_states: Option<ListDelta<BotState>>,
 }
 
 impl OrchestrationDelta {
@@ -231,6 +239,7 @@ impl OrchestrationDelta {
             flows: diff_list(&old.flows, &new.flows),
             flow_runs: diff_list(&old.flow_runs, &new.flow_runs),
             defaults: (old.defaults != new.defaults).then(|| new.defaults.clone()),
+            bot_states: diff_list(&old.bot_states, &new.bot_states),
         };
         (!delta.is_empty()).then_some(delta)
     }
@@ -276,6 +285,9 @@ impl OrchestrationDelta {
         }
         if let Some(g) = &self.defaults {
             state.defaults = g.clone();
+        }
+        if let Some(d) = &self.bot_states {
+            apply_list(&mut state.bot_states, d);
         }
     }
 }

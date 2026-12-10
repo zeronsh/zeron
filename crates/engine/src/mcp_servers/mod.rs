@@ -181,6 +181,17 @@ impl zeron_mcp::ActionGate for McpServers {
     fn off(&self, chat_id: &str, server_id: &str, tool: &str, read_only: Option<bool>) -> bool {
         self.action_gate.get().is_some_and(|g| g.off(chat_id, server_id, tool, read_only))
     }
+
+    fn tier(&self, chat_id: &str) -> u8 {
+        self.action_gate.get().map_or(0, |g| g.tier(chat_id))
+    }
+
+    fn offs(&self, chat_id: &str, tools: &[(String, String, Option<bool>)]) -> Vec<bool> {
+        match self.action_gate.get() {
+            Some(gate) => gate.offs(chat_id, tools),
+            None => vec![false; tools.len()],
+        }
+    }
 }
 
 impl zeron_mcp::ExternalMcpPool for GatedPool {
@@ -208,11 +219,22 @@ impl zeron_mcp::ExternalMcpPool for GatedPool {
             let Some(chat) = scope.chat_id.as_deref().filter(|c| !c.is_empty() && servers.governs(c)) else {
                 return Ok(tools);
             };
+            // (Its turn is judged once for them all.)
+            let ids: Vec<Option<String>> = tools
+                .iter()
+                .map(|t| pool.resolve_id(&t.server).ok())
+                .collect();
+            let asked: Vec<(String, String, Option<bool>)> = tools
+                .iter()
+                .zip(&ids)
+                .filter_map(|(t, id)| Some((id.clone()?, t.name.clone(), t.read_only)))
+                .collect();
+            let mut off = servers.offs(chat, &asked).into_iter();
             Ok(tools
                 .into_iter()
-                .filter(|t| {
-                    pool.resolve_id(&t.server).is_ok_and(|id| !servers.off(chat, &id, &t.name, t.read_only))
-                })
+                .zip(ids)
+                .filter(|(_, id)| id.is_some() && !off.next().unwrap_or(true))
+                .map(|(t, _)| t)
                 .collect())
         })
     }

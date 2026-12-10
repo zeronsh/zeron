@@ -41,6 +41,7 @@ pub(crate) mod ops;
 pub(crate) mod one_shots;
 pub(crate) mod queue;
 pub(crate) mod progress;
+pub(crate) mod propose;
 pub mod report;
 pub(crate) mod board;
 pub(crate) mod board_cards;
@@ -70,6 +71,8 @@ mod bots_tests;
 mod flow_tests;
 #[cfg(test)]
 mod switch_tests;
+#[cfg(test)]
+mod turns_tests;
 
 pub use comms::CommBus;
 pub use switch::OrchestrationSwitch;

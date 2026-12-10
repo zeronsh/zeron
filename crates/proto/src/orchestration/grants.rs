@@ -266,6 +266,10 @@ pub struct HeldAction {
     pub ask_id: String,
     /// The bot it is held for.
     pub bot_id: String,
+    /// The other bots whose grants judged the turn that made it: the
+    /// strictest of all of them is what it is judged by again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bots: Vec<String>,
     /// A flow's action step it is: the step's card, which its result ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_id: Option<String>,

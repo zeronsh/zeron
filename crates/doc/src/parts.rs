@@ -225,6 +225,10 @@ pub struct Injected {
     pub taint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hops: Option<u8>,
+    /// The bots whose grants judged the turn that sent it: they judge the
+    /// turn it starts too (the strictest of them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bots: Vec<String>,
 }
 
 pub mod injected {
@@ -241,6 +245,9 @@ pub mod injected {
     pub const LIMIT_RESET: &str = "limit_reset";
     pub const TRIGGER: &str = "trigger";
     pub const BOT_MESSAGE: &str = "bot_message";
+    /// What came of a held action the person answered (approved, sent
+    /// back, dismissed, expired).
+    pub const APPROVAL: &str = "approval";
     /// How far an event is trusted.
     pub const PERSON: &str = "person";
     pub const AGENT: &str = "agent";
@@ -323,6 +330,29 @@ impl Injected {
             hops: Some(hops),
             ..Self::of(injected::BOT_MESSAGE)
         }
+    }
+    /// What came of held action `action_id` (its ask `ask_id`) of `chat_id`.
+    pub fn approval(ask_id: &str, chat_id: &str, action_id: &str) -> Self {
+        Self {
+            ask_id: Some(ask_id.to_owned()),
+            chat_id: Some(chat_id.to_owned()),
+            item_id: Some(action_id.to_owned()),
+            by: Some("you".to_owned()),
+            ..Self::of(injected::APPROVAL)
+        }
+    }
+    /// Whether a turn this starts answers to a bot: it came from a bot or a
+    /// trigger, or past the person.
+    pub fn governs(&self) -> bool {
+        !self.bots.is_empty()
+            || matches!(
+                self.kind.as_str(),
+                injected::BOT_MESSAGE | injected::TRIGGER
+            )
+            || matches!(
+                self.taint.as_deref(),
+                Some(injected::AGENT | injected::EXTERNAL)
+            )
     }
     pub fn board_check<I: IntoIterator<Item = S>, S: Into<String>>(item_ids: I) -> Self {
         Self {

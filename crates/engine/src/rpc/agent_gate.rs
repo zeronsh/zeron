@@ -167,6 +167,19 @@ impl EngineRpc {
                                 "A delegated chat can't create chats of its own. Do the work in this chat, or ask the chat that started you.",
                             ));
                         }
+                        // A chat a bot's turn makes is always below the
+                        // chat that made it: its turns answer to that bot.
+                        if crate::orchestration::actions::governed(self.orchestration(), &calling.id) {
+                            match params["parentChatId"].as_str() {
+                                None => params["parentChatId"] = json!(calling.id),
+                                Some(parent) if parent == calling.id => {}
+                                Some(_) => {
+                                    return Err(refused(
+                                        "A bot's chat makes chats only below itself: leave out parentChatId, or name this chat",
+                                    ));
+                                }
+                            }
+                        }
                         let parent = params["parentChatId"].as_str().unwrap_or_default().to_owned();
                         if let Some(parent_chat) = chats.iter().find(|c| c.id == parent)
                             && can_not_delegate(parent_chat, orchestrating)

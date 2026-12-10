@@ -45,6 +45,8 @@ use super::ops::{When, chat_status, deliver};
 const TICK: Duration = Duration::from_secs(30);
 /// The shortest interval a schedule may have.
 pub const MIN_EVERY_MINUTES: u32 = 5;
+/// The most times of day a schedule lists (one every five minutes).
+pub const MAX_TIMES_A_DAY: usize = 288;
 /// A time of day missed by more than this (the device was off) is skipped.
 const LATE_BY_AT_MOST: chrono::Duration = chrono::Duration::minutes(30);
 /// What a schedule says when it has no prompt: an orchestrator's, a bot's.
@@ -142,6 +144,11 @@ pub(crate) fn due<Z: TimeZone>(plan: Plan, last: Option<DateTime<Utc>>, now: Dat
     if plan.weekdays_only && matches!(now.with_timezone(tz).weekday(), Weekday::Sat | Weekday::Sun) {
         return Due::No;
     }
+    // (Never twice within the shortest interval, however its times are
+    // written: 288 firings a day at most.)
+    if last.is_some_and(|last| now - last < chrono::Duration::minutes(i64::from(MIN_EVERY_MINUTES))) {
+        return Due::No;
+    }
     if let Some(every) = plan.every()
         && last.is_none_or(|last| now - last >= every)
     {
@@ -188,8 +195,15 @@ pub(crate) fn checked(mut trigger: Trigger) -> Result<Trigger, String> {
             if let Some(bad) = at.iter().find(|t| NaiveTime::parse_from_str(t, "%H:%M").is_err()) {
                 return Err(format!("{bad} isn't a time (HH:MM)"));
             }
+            // (One way to write each time, so "9:00" and "09:00" are one.)
+            for t in at.iter_mut() {
+                *t = NaiveTime::parse_from_str(t, "%H:%M").map_or_else(|_| t.clone(), |time| time.format("%H:%M").to_string());
+            }
             at.sort();
             at.dedup();
+            if at.len() > MAX_TIMES_A_DAY {
+                return Err(format!("A schedule runs at {MAX_TIMES_A_DAY} times a day at most"));
+            }
             if every_minutes.is_none() && at.is_empty() {
                 return Err("A schedule runs every so many minutes, or at times".into());
             }
@@ -351,10 +365,11 @@ fn blank_state(trigger_id: &str, now: DateTime<Utc>) -> TriggerState {
     }
 }
 
-/// Why `bot` can't be started now by `source`, or `None`. Paused or
-/// archived, it isn't. Its fuses (the day's starts by events, the day's
-/// turns) stop what events start; a schedule's firings never trip them,
-/// being bounded by the schedule itself (288 a day at most).
+/// Why `bot` can't be started now by `source`, or `None`. Archived, it
+/// isn't. Its fuses (the day's starts by events, the day's turns) are
+/// counted before whether it is paused, so a paused bot's fuses still
+/// refuse. A schedule's firings, bounded by the schedule itself (288 a day
+/// at most), trip only a day's turns the person set themselves.
 pub(crate) fn refusal(
     orchestration: &Orchestration,
     rpc: &crate::rpc::EngineRpc,
@@ -365,11 +380,23 @@ pub(crate) fn refusal(
     if bot.archived {
         return Some("archived".into());
     }
-    if bot.paused {
-        return Some("paused".into());
+    if let Some(why) = fuse(orchestration, rpc, bot, source, now) {
+        return Some(why);
     }
+    bot.paused.then(|| "paused".into())
+}
+
+/// Which of `bot`'s fuses `source` trips now, if one does.
+fn fuse(
+    orchestration: &Orchestration,
+    rpc: &crate::rpc::EngineRpc,
+    bot: &Orchestrator,
+    source: &TriggerSource,
+    now: DateTime<Utc>,
+) -> Option<String> {
     if matches!(source, TriggerSource::Schedule { .. }) {
-        return None;
+        let max_turns = bot.limits.turns_per_day?;
+        return (turns_today(rpc, &bot.id, now) >= max_turns).then(|| format!("the day's {max_turns} turns are used up"));
     }
     let tz = zone("");
     let today = now.with_timezone(&tz).date_naive();
@@ -530,8 +557,8 @@ pub(crate) fn start(orchestration: Orchestration) {
     run.spawn(async move {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut started = false;
         let mut pruned: Option<DateTime<Utc>> = None;
+        let mut paused: std::collections::HashSet<String> = Default::default();
         loop {
             tick.tick().await;
             let Some(rpc) = orchestration.rpc() else {
@@ -541,9 +568,6 @@ pub(crate) fn start(orchestration: Orchestration) {
                 }
                 continue;
             };
-            if !std::mem::replace(&mut started, true) {
-                super::actions::fail_interrupted(&orchestration, &rpc).await;
-            }
             let perf_t = std::time::Instant::now();
             let now = Utc::now();
             wake_due(&orchestration, &rpc, now);
@@ -551,7 +575,12 @@ pub(crate) fn start(orchestration: Orchestration) {
             tracing::debug!(target: "perf", what = "wake_tick", us = perf_t.elapsed().as_micros() as u64);
             super::actions::apply_resolutions(&orchestration, &rpc, now).await;
             // (What bots no longer need, let go of hourly.)
-            if pruned.is_none_or(|at| now - at >= chrono::Duration::hours(1)) {
+            let hourly = pruned.is_none_or(|at| now - at >= chrono::Duration::hours(1));
+            release_inboxes(&orchestration, &rpc, &mut paused, hourly).await;
+            if hourly || every_ten(now) {
+                super::actions::publish_enforcement(&rpc, now);
+            }
+            if hourly {
                 pruned = Some(now);
                 orchestration.workspace().write_orchestration(|doc| doc.prune_bots(now));
             }
@@ -706,20 +735,67 @@ fn stamped(parts: &[MessagePart]) -> Option<(&Injected, String)> {
     Some((said, text))
 }
 
-/// How many messages between bots led to `chat`'s current turn (stamped on
-/// its latest message from outside), 0 when none did.
+/// How many messages between bots led to `chat`'s current turn: the most
+/// stamped on any message its turn was given (one without a stamp, an
+/// answer or a card, doesn't start the count again), 0 when none did.
 pub(crate) fn hops_of(rpc: &crate::rpc::EngineRpc, chat: &str) -> u8 {
-    entries_of(rpc, chat)
-        .iter()
-        .rev()
-        .find(|e| e.role == MessageRole::User)
-        .and_then(|e| {
-            e.parts.iter().find_map(|p| match p {
-                MessagePart::Injected { injected, .. } => injected.hops,
-                _ => None,
-            })
-        })
-        .unwrap_or(0)
+    super::actions::stamps_of(rpc, chat).iter().filter_map(|s| s.hops).max().unwrap_or(0)
+}
+
+/// Whether `now` is in the first tick of a ten-minute slot (what bots'
+/// enforcement is published on, between the hourly looks).
+fn every_ten(now: DateTime<Utc>) -> bool {
+    now.timestamp() % 600 < TICK.as_secs() as i64
+}
+
+/// The queues of the bots hosted here that were resumed since the last look
+/// (`paused`: those seen paused), and once an hour all of them (a fuse that
+/// rolled over), drained again: what waited in them goes on.
+async fn release_inboxes(
+    orchestration: &Orchestration,
+    rpc: &crate::rpc::EngineRpc,
+    paused: &mut std::collections::HashSet<String>,
+    hourly: bool,
+) {
+    let bots: Vec<Orchestrator> =
+        orchestration.scan(|s| s.orchestrators.iter().filter(|o| o.kind == OrchestratorKind::Standard && !o.archived).cloned().collect());
+    for bot in bots {
+        if !super::actions::hosted_here(rpc, &bot.id) {
+            continue;
+        }
+        if bot.paused {
+            paused.insert(bot.id.clone());
+            continue;
+        }
+        if !paused.remove(&bot.id) && !hourly {
+            continue;
+        }
+        let waiting = rpc.doc_host_ref().open(&bot.id).ok().and_then(|h| h.doc().read_queue().ok()).is_some_and(|q| !q.is_empty());
+        if waiting && let Err(error) = rpc.doc_host_ref().unhold_queue_for_hold_gen(&bot.id, None, || true).await {
+            tracing::warn!(bot = %bot.id, %error, "a resumed bot's waiting messages weren't let go");
+        }
+    }
+}
+
+/// Whether a message stamped `stamp` waits in bot `chat`'s queue, judged by
+/// its host as it drains: the bot is paused, or the message's source is
+/// past its fuses.
+pub(crate) fn inbox_waits(
+    orchestration: &Orchestration,
+    rpc: &crate::rpc::EngineRpc,
+    chat: &str,
+    stamp: &zeron_doc::Injected,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(bot) = orchestration.orchestrator(chat).filter(|o| o.kind == OrchestratorKind::Standard) else {
+        return false;
+    };
+    let source = stamp
+        .trigger_id
+        .as_deref()
+        .and_then(|id| orchestration.scan(|s| s.triggers.iter().find(|t| t.id == id).map(|t| t.source.clone())))
+        .unwrap_or_else(|| TriggerSource::Message { from: stamp.bots.first().cloned() });
+    refusal(orchestration, rpc, &bot, &source, now).is_some_and(|why| why != "archived")
 }
 
 /// An event for `trigger` from another chat (`by`): sent into its bot's
@@ -861,13 +937,21 @@ async fn poll_github(orchestration: &Orchestration, rpc: &crate::rpc::EngineRpc,
         let found = github_events(repo, event).await;
         github_found(orchestration, rpc, &trigger, found, now);
     });
-    futures::future::join_all(polls).await;
+    // (A few `gh` at a time, however many triggers there are.)
+    use futures::StreamExt as _;
+    futures::stream::iter(polls).buffer_unordered(GH_AT_ONCE).collect::<Vec<()>>().await;
 }
+
+/// The most `gh` processes the polls run at once.
+const GH_AT_ONCE: usize = 4;
 
 /// What a poll of `trigger` found, worked through on its bot's host: each
 /// event it hasn't seen (by its own id, kept in the bot's chat doc), from
-/// after the trigger was last written, past its rule, fires; `gh` failing
-/// shows on the trigger as why it couldn't look.
+/// after the trigger was made, past its rule (whose dedupe keys are kept
+/// there too, across polls), fires, oldest first. While its bot is paused
+/// or past its fuses, what is left isn't marked seen: the next poll after
+/// finds it again. `gh` failing shows on the trigger as why it couldn't
+/// look.
 pub(crate) fn github_found(orchestration: &Orchestration, rpc: &crate::rpc::EngineRpc, trigger: &Trigger, found: Result<Vec<Found>, String>, now: DateTime<Utc>) {
     let skipped = |reason: String| TriggerResult::Skipped { reason };
     let found = match found {
@@ -878,23 +962,36 @@ pub(crate) fn github_found(orchestration: &Orchestration, rpc: &crate::rpc::Engi
     let Ok(handle) = rpc.doc_host_ref().open(&bot.id) else { return };
     let seen: std::collections::HashSet<String> = handle.doc().seen_events(&trigger.id).into_iter().collect();
     let gate = trigger.gate.clone().unwrap_or_default();
-    let mut fresh: Vec<Found> = found.into_iter().filter(|f| f.at > trigger.updated_at && !seen.contains(&f.key)).collect();
+    let mut fresh: Vec<Found> = found.into_iter().filter(|f| f.at > trigger.created_at && !seen.contains(&f.key)).collect();
     fresh.sort_by_key(|f| f.at);
-    if fresh.is_empty() {
-        return;
-    }
-    let ids: Vec<String> = fresh.iter().map(|f| f.key.clone()).collect();
-    if handle.doc().note_seen_events(&trigger.id, &ids).is_err() {
-        return;
-    }
-    let mut keys = std::collections::HashSet::new();
+    let mut keys: std::collections::HashSet<String> = handle.doc().seen_keys(&trigger.id).into_iter().collect();
     for f in fresh {
-        let key = gate.key(&f.payload).unwrap_or_else(|| f.key.clone());
-        if !keys.insert(key) {
+        // (Kept for later: said once on the trigger, not on every poll.)
+        if let Some(why) = refusal(orchestration, rpc, &bot, &trigger.source, now) {
+            let said = skipped(format!("waiting: {why}"));
+            let last = orchestration
+                .scan(|s| s.trigger_states.iter().find(|st| st.trigger_id == trigger.id).and_then(|st| st.last_result.clone()));
+            if last.as_ref() != Some(&said) {
+                record(orchestration, trigger, &said, &f.summary, now);
+            }
+            return;
+        }
+        // Seen before it fires: a restart in between never fires it twice.
+        if handle.doc().note_seen_events(&trigger.id, std::slice::from_ref(&f.key)).is_err() {
+            return;
+        }
+        let rule_key = gate.key(&f.payload);
+        if rule_key.as_ref().is_some_and(|k| keys.contains(k)) {
             record(orchestration, trigger, &skipped("a repeat".into()), &f.summary, now);
         } else if !gate.passes(&f.payload) {
             record(orchestration, trigger, &skipped("didn't match its rule".into()), &f.summary, now);
         } else {
+            if let Some(key) = rule_key {
+                if handle.doc().note_seen_keys(&trigger.id, std::slice::from_ref(&key)).is_err() {
+                    return;
+                }
+                keys.insert(key);
+            }
             let TriggerSource::Github { repo, event } = &trigger.source else { return };
             let firing = Firing { trigger: trigger.clone(), bot: bot.clone() };
             let event = format!("[GitHub {event} on {repo}] {}", f.summary);
@@ -946,9 +1043,14 @@ async fn github_events(repo: &str, event: &str) -> Result<Vec<Found>, String> {
             });
         }
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
-        let found = found_in(event, &json);
-        let full = found.len() >= 100;
-        out.extend(found);
+        // (A full page, counted before the issues' pull requests are left
+        // out: there may be more.)
+        let listed = match event {
+            "check.failed" => json["workflow_runs"].as_array(),
+            _ => json.as_array(),
+        };
+        let full = listed.is_some_and(|items| items.len() >= 100);
+        out.extend(found_in(event, &json));
         if !full {
             break;
         }
@@ -971,9 +1073,10 @@ pub(crate) fn found_in(event: &str, json: &serde_json::Value) -> Vec<Found> {
             let time = |k: &str| item[k].as_str().and_then(|s| s.parse::<DateTime<Utc>>().ok());
             let (at, key, summary) = match event {
                 // (A run fails when it ends, whenever it began.)
+                // (A re-run keeps its run's id: each attempt is its own.)
                 "check.failed" => (
                     time("updated_at").or_else(|| time("created_at"))?,
-                    format!("run-{}", item["id"]),
+                    format!("run-{}-{}", item["id"], item["run_attempt"].as_u64().unwrap_or(1)),
                     format!("{} failed on {}", item["name"].as_str().unwrap_or("A run"), item["head_branch"].as_str().unwrap_or("?")),
                 ),
                 _ => (

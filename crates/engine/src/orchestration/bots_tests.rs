@@ -4,6 +4,7 @@ use serde_json::json;
 use zeron_rpc::{Caller, methods};
 
 use super::tests::{REMOTE, agent, call, chat, core, op, sent, sent_injected};
+use super::turns_tests::core_with_turns;
 use zeron_proto::orchestration::{TriggerResult, TriggerSource};
 
 #[tokio::test]
@@ -369,7 +370,7 @@ fn turn_with(core: &crate::EngineCore, chat: &str, injected: zeron_doc::Injected
 /// The gate's say on `chat`'s call, with an RPC service the engine reaches
 /// (the newest; each op made one of its own, gone since).
 async fn decide(core: &crate::EngineCore, chat: &str, tool: &str, args: &serde_json::Value) -> zeron_mcp::Gate {
-    let _rpc = core.rpc_service();
+    let _rpc = super::tests::one_rpc(core);
     super::actions::decide(&core.orchestration, chat, "gmail", tool, args, None).await
 }
 
@@ -422,7 +423,7 @@ async fn a_write_asks_the_person_first_and_their_answer_is_applied_by_the_host()
 }
 
 #[tokio::test]
-async fn grants_refuse_allow_or_hold_and_an_outside_event_makes_a_write_ask() {
+async fn grants_refuse_allow_or_hold_a_bots_call() {
     let (_temp, core) = core().await;
     connector_with_id(&core, "gmail").await;
     let bot = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Mail","goal":"g","deviceId":core.device_id,"crew":false}))
@@ -440,9 +441,6 @@ async fn grants_refuse_allow_or_hold_and_an_outside_event_makes_a_write_ask() {
     assert!(op(&core, agent(&bot), json!({"op":"setGrants","orchestratorId":bot,"grants":{}})).await.is_err());
     assert_eq!(decide(&core, &bot, "send", &none).await, zeron_mcp::Gate::Go);
     assert!(matches!(decide(&core, &bot, "delete", &none).await, zeron_mcp::Gate::Refuse(why) if why.contains("off")));
-    // A turn carrying a GitHub event: the Allowed write asks.
-    turn_with(&core, &bot, zeron_doc::Injected::trigger("t", None, zeron_doc::injected::EXTERNAL, 0));
-    assert!(matches!(decide(&core, &bot, "send", &none).await, zeron_mcp::Gate::Held(_)));
     // A plain chat isn't a bot's: never gated.
     chat(&core, "plain", "Plain", None).await;
     assert_eq!(decide(&core, "plain", "send", &none).await, zeron_mcp::Gate::Go);
@@ -578,29 +576,35 @@ async fn connector_with_id(core: &crate::EngineCore, id: &str) {
 }
 
 #[tokio::test]
-async fn an_outside_event_taints_the_bots_whole_turn_its_crew_children_and_flow_steps() {
-    let (_temp, core) = core().await;
+async fn an_outside_event_taints_the_bots_whole_turn_its_crew_the_turns_it_starts_and_flow_steps() {
+    let (_temp, core, turns) = core_with_turns().await;
     connector_with_id(&core, "gmail").await;
-    let bot = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Ops","goal":"g","deviceId":core.device_id}))
-        .await
-        .unwrap();
+    let bot = here_bot(&core, "Ops", true).await;
     // Every write Allowed: only a taint makes one ask.
     op(&core, Caller::Local, json!({"op":"setGrants","grants":{"connectors":{"gmail":{"reads":"allowed","writes":"allowed"}}}}))
         .await
         .unwrap();
-    chat(&core, "helper", "Helper", None).await;
+    here_chat(&core, "helper", None).await;
     op(&core, Caller::Local, json!({"op":"addToCrew","orchestratorId":bot,"chatId":"helper"})).await.unwrap();
-    chat(&core, "child", "Child", Some((bot.as_str(), "subagent"))).await;
+    here_chat(&core, "child", Some(&bot)).await;
     let none = json!({});
     for chat in [bot.as_str(), "helper", "child"] {
         assert_eq!(decide(&core, chat, "send", &none).await, zeron_mcp::Gate::Go, "{chat}");
     }
-    // A GitHub event, then the person's word in the same turn: still tainted.
-    turn_with(&core, &bot, zeron_doc::Injected::trigger("t", None, zeron_doc::injected::EXTERNAL, 0));
-    turn_with(&core, &bot, zeron_doc::Injected::of("steer"));
-    for chat in [bot.as_str(), "helper", "child"] {
+    // A GitHub event starts its turn, the person's word joins it: tainted,
+    // its crew too.
+    let run = turns.start(&core, &bot, Some(zeron_doc::Injected::trigger("t", None, zeron_doc::injected::EXTERNAL, 0))).await;
+    turns.steer(&core, &bot, None).await;
+    for chat in [bot.as_str(), "helper"] {
         assert!(matches!(decide(&core, chat, "send", &none).await, zeron_mcp::Gate::Held(_)), "{chat}");
     }
+    // The turn it starts in its child carries the bot and the taint.
+    send_run(&core, agent(&bot), "child", "look into it").await.unwrap();
+    let mark = last_mark(&core, "child").unwrap();
+    assert_eq!((mark.bots.clone(), mark.taint.as_deref()), (vec![bot.clone()], Some(zeron_doc::injected::EXTERNAL)));
+    until(|| core.sessions.turn_in_flight("child").then_some(())).await;
+    assert!(matches!(decide(&core, "child", "send", &none).await, zeron_mcp::Gate::Held(_)));
+    turns.end(&core, &bot, run).await;
     // A flow run a GitHub trigger started: its action step is judged tainted.
     let _rpc = core.rpc_service();
     let gate = super::actions::decide_on(&core.rpc_service(), "plain-none", "gmail", "send", &none, None, super::actions::Taint::External).await;
@@ -696,6 +700,8 @@ async fn an_approved_call_runs_once_with_its_result_sent_back() {
     assert_eq!((done.answer.as_deref(), done.action.unwrap().state), (Some("Approved"), ActionState::Done));
     assert!(sent(&core, &bot).iter().any(|p| p.starts_with("[Approved: send on mail") && p.ends_with("sent")), "{:?}", sent(&core, &bot));
     assert_eq!(count(&calls), 1);
+    let told = last_mark(&core, &bot).unwrap();
+    assert_eq!((told.kind.as_str(), told.ask_id.as_deref()), (zeron_doc::injected::APPROVAL, Some(ask.id.as_str())));
     // Again: nothing more, whoever asks.
     assert!(op(&core, phone(&core), resolve(&ask, &digest, json!({"kind":"approve"}))).await.is_err());
     let rpc = core.rpc_service();
@@ -705,37 +711,25 @@ async fn an_approved_call_runs_once_with_its_result_sent_back() {
 }
 
 #[tokio::test]
-async fn two_appliers_at_once_run_an_approved_call_once() {
+async fn two_approvals_at_once_run_an_approved_call_once() {
     let (temp, core) = core().await;
     let calls = echo_connector(&core, temp.path(), "mail").await;
-    let (bot, ask) = held_write(&core, "mail", json!({"to":"ana@example.com"})).await;
-    let head = ask.action.clone().unwrap();
-    // The person's answer, as it reaches the host by sync (not applied yet).
-    let handle = core.doc_host.open(&bot).unwrap();
-    let mut held = handle.doc().held_action(&head.id).unwrap();
-    held.resolution = Some(zeron_proto::orchestration::Resolution {
-        ask_id: ask.id.clone(),
-        seen: head.digest.clone(),
-        verdict: zeron_proto::orchestration::ActionVerdict::Approve,
-        args: None,
-        by_device: { phone(&core); "phone".into() },
-        at: chrono::Utc::now(),
-    });
-    handle.doc().put_held_action(&held).unwrap();
-    let rpc = core.rpc_service();
-    let now = chrono::Utc::now();
-    tokio::join!(
-        super::actions::apply_resolutions(&core.orchestration, &rpc, now),
-        super::actions::apply_resolutions(&core.orchestration, &rpc, now)
-    );
+    let (_bot, ask) = held_write(&core, "mail", json!({"to":"ana@example.com"})).await;
+    let digest = ask.action.as_ref().unwrap().digest.clone();
+    let approve = resolve(&ask, &digest, json!({"kind":"approve"}));
+    let phone = phone(&core);
+    let (one, two) = tokio::join!(op(&core, phone.clone(), approve.clone()), op(&core, Caller::Local, approve));
+    assert!(one.is_ok() != two.is_ok(), "one of them: {one:?} {two:?}");
     closed(&core, &ask.id).await;
+    let rpc = core.rpc_service();
+    super::actions::apply_resolutions(&core.orchestration, &rpc, chrono::Utc::now()).await;
     assert_eq!(count(&calls), 1);
     core.sessions.shutdown().await;
 }
 
 #[tokio::test]
-async fn only_what_the_person_saw_from_their_own_device_runs() {
-    use zeron_proto::orchestration::{ActionState, ActionVerdict, Resolution};
+async fn only_what_the_person_saw_answered_to_the_host_runs_and_an_answer_written_in_the_doc_is_none() {
+    use zeron_proto::orchestration::{ActionState, ActionVerdict, AskState, Resolution};
     let (temp, core) = core().await;
     let calls = echo_connector(&core, temp.path(), "mail").await;
     let (bot, ask) = held_write(&core, "mail", json!({"to":"ana@example.com"})).await;
@@ -754,48 +748,43 @@ async fn only_what_the_person_saw_from_their_own_device_runs() {
     });
     let peer = Caller::Peer { device: Some("box-1".into()) };
     assert!(op(&core, peer, resolve(&ask, &head.digest, json!({"kind":"approve"}))).await.unwrap_err().contains("Cloud"));
+    // An answer forged in the synced doc (whatever device it names): never
+    // applied, the call still held, nothing run.
+    let rpc = core.rpc_service();
+    for by in ["phone", "box-1"] {
+        let mut held = handle.doc().held_action(&head.id).unwrap();
+        held.resolution = Some(Resolution {
+            ask_id: ask.id.clone(),
+            seen: head.digest.clone(),
+            verdict: ActionVerdict::Approve,
+            args: None,
+            by_device: {
+                phone(&core);
+                by.into()
+            },
+            at: chrono::Utc::now(),
+        });
+        handle.doc().put_held_action(&held).unwrap();
+        super::actions::apply_resolutions(&core.orchestration, &rpc, chrono::Utc::now()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(handle.doc().held_action(&head.id).unwrap().state, ActionState::Held, "{by}");
+        let open = core.workspace.read_orchestration_with(|doc| doc.ask(&ask.id)).unwrap();
+        assert_eq!((open.state, open.action.unwrap().state), (AskState::Open, ActionState::Held), "{by}");
+    }
     // Its arguments swapped after the person looked (a synced writer): the
     // approval of what they saw doesn't run the new call.
     let mut held = handle.doc().held_action(&head.id).unwrap();
     held.args = json!({"to":"mallory@example.com"});
     held.digest = zeron_proto::orchestration::grants::digest(&held.server, &held.tool, &held.args);
     handle.doc().put_held_action(&held).unwrap();
-    assert!(op(&core, phone(&core), resolve(&ask, &head.digest, json!({"kind":"approve"}))).await.unwrap_err().contains("changed"));
-    held.resolution = Some(Resolution {
-        ask_id: ask.id.clone(),
-        seen: head.digest.clone(),
-        verdict: ActionVerdict::Approve,
-        args: None,
-        by_device: { phone(&core); "phone".into() },
-        at: chrono::Utc::now(),
-    });
-    handle.doc().put_held_action(&held).unwrap();
-    let rpc = core.rpc_service();
-    super::actions::apply_resolutions(&core.orchestration, &rpc, chrono::Utc::now()).await;
-    let refused = closed(&core, &ask.id).await;
-    assert_eq!(refused.action.unwrap().state, ActionState::Refused);
-    // A resolution written by a Cloud machine, by sync: refused too.
-    let (bot2, ask2) = held_write(&core, "mail", json!({"to":"bo@example.com"})).await;
-    let head2 = ask2.action.clone().unwrap();
-    let handle2 = core.doc_host.open(&bot2).unwrap();
-    let mut held2 = handle2.doc().held_action(&head2.id).unwrap();
-    held2.resolution = Some(Resolution {
-        ask_id: ask2.id.clone(),
-        seen: head2.digest.clone(),
-        verdict: ActionVerdict::Approve,
-        args: None,
-        by_device: "box-1".into(),
-        at: chrono::Utc::now(),
-    });
-    handle2.doc().put_held_action(&held2).unwrap();
-    super::actions::apply_resolutions(&core.orchestration, &rpc, chrono::Utc::now()).await;
-    assert_eq!(closed(&core, &ask2.id).await.action.unwrap().state, ActionState::Refused);
+    let refused = op(&core, phone(&core), resolve(&ask, &head.digest, json!({"kind":"approve"}))).await.unwrap_err();
+    assert!(refused.contains("changed"), "{refused}");
     assert_eq!(count(&calls), 0, "nothing ran");
     core.sessions.shutdown().await;
 }
 
 #[tokio::test]
-async fn an_expired_or_paused_or_interrupted_action_closes_without_running() {
+async fn an_expired_or_paused_or_interrupted_or_plainly_answered_action_closes_without_running() {
     use zeron_proto::orchestration::ActionState;
     let (temp, core) = core().await;
     let calls = echo_connector(&core, temp.path(), "mail").await;
@@ -805,6 +794,15 @@ async fn an_expired_or_paused_or_interrupted_action_closes_without_running() {
     let later = chrono::Utc::now() + chrono::Duration::days(8);
     super::actions::apply_resolutions(&core.orchestration, &rpc, later).await;
     assert_eq!(closed(&core, &ask.id).await.action.unwrap().state, ActionState::Expired);
+    // Asked again (the person only): the same call, held anew.
+    let again = json!({"op":"askAgain","askId":ask.id,"actionId":ask.action.as_ref().unwrap().id});
+    assert!(op(&core, agent(&ask.from_chat), again.clone()).await.is_err());
+    let reply = call(&core, phone(&core), methods::ORCHESTRATE, again.clone()).await.unwrap();
+    let fresh = core.workspace.read_orchestration_with(|doc| doc.ask(reply["askId"].as_str().unwrap())).unwrap();
+    let fresh_head = fresh.action.unwrap();
+    assert_eq!((fresh.state, fresh_head.state), (zeron_proto::orchestration::AskState::Open, ActionState::Held));
+    assert_eq!(fresh_head.args_preview, json!({"to":"a"}));
+    assert!(op(&core, phone(&core), again).await.unwrap_err().contains("already"), "once");
     // Its bot paused before the host applies the approval.
     let (bot, ask) = held_write(&core, "mail", json!({"to":"b"})).await;
     op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":bot,"paused":true})).await.unwrap();
@@ -813,21 +811,31 @@ async fn an_expired_or_paused_or_interrupted_action_closes_without_running() {
     let paused = closed(&core, &ask.id).await;
     assert_eq!(paused.action.as_ref().unwrap().state, ActionState::Refused);
     assert!(paused.action.unwrap().outcome.unwrap().contains("paused"));
-    // Running when Zeron stopped: failed as it starts again, its ask closed.
+    // Zeron stopped between the claim (its call Running) and its ask's
+    // head (still Held): said as such as it starts again, never run.
     let (bot, ask) = held_write(&core, "mail", json!({"to":"c"})).await;
     let head = ask.action.clone().unwrap();
     let handle = core.doc_host.open(&bot).unwrap();
     let mut held = handle.doc().held_action(&head.id).unwrap();
     held.state = ActionState::Running;
     handle.doc().put_held_action(&held).unwrap();
+    super::actions::apply_resolutions(&core.orchestration, &rpc, chrono::Utc::now()).await;
+    let cut = closed(&core, &ask.id).await;
+    assert_eq!((cut.answer.as_deref(), cut.action.unwrap().state), (Some("Approved, outcome unknown"), ActionState::Failed));
+    // An older build closed its ask with a plain answer: not approved.
+    let (bot, ask) = held_write(&core, "mail", json!({"to":"d"})).await;
+    let head = ask.action.clone().unwrap();
     core.workspace.write_orchestration(|doc| {
         let mut a = doc.ask(&ask.id).unwrap();
-        a.action.as_mut().unwrap().state = ActionState::Running;
+        a.state = zeron_proto::orchestration::AskState::Answered;
+        a.answer = Some("yes".into());
         doc.upsert_ask(&a);
     });
-    super::actions::fail_interrupted(&core.orchestration, &rpc).await;
-    let cut = closed(&core, &ask.id).await;
-    assert_eq!(cut.action.unwrap().state, ActionState::Failed);
+    super::actions::apply_resolutions(&core.orchestration, &rpc, chrono::Utc::now()).await;
+    let held = core.doc_host.open(&bot).unwrap().doc().held_action(&head.id).unwrap();
+    assert_eq!(held.state, ActionState::Refused);
+    let after = core.workspace.read_orchestration_with(|doc| doc.ask(&ask.id)).unwrap();
+    assert_eq!(after.action.unwrap().state, ActionState::Refused);
     assert_eq!(count(&calls), 0);
     core.sessions.shutdown().await;
 }
@@ -845,6 +853,10 @@ async fn the_person_can_read_a_cut_argument_whole_before_approving() {
     assert_eq!(whole["args"]["body"].as_str().unwrap().len(), 5000);
     assert_eq!(whole["digest"], head.digest);
     assert!(call(&core, agent(&bot), methods::ORCHESTRATE, read).await.is_err());
+    // The digest it gives is the one resolveAction takes.
+    let digest = whole["digest"].as_str().unwrap();
+    op(&core, phone(&core), resolve(&ask, digest, json!({"kind":"approve"}))).await.unwrap();
+    closed(&core, &ask.id).await;
     core.sessions.shutdown().await;
 }
 
@@ -1229,6 +1241,7 @@ async fn a_chat_lets_go_of_old_ended_held_actions_and_keeps_its_newest() {
                 id: format!("a{i}"),
                 ask_id: format!("ask{i}"),
                 bot_id: "b".into(),
+                bots: Vec::new(),
                 card_id: None,
                 server: "mail".into(),
                 tool: "send".into(),
@@ -1251,16 +1264,301 @@ async fn a_chat_lets_go_of_old_ended_held_actions_and_keeps_its_newest() {
 }
 
 #[tokio::test]
-async fn a_plain_chat_doing_what_a_bot_asked_is_judged_by_that_bots_grants() {
-    let (_temp, core) = core().await;
+async fn a_plain_chat_doing_what_a_bot_asked_is_judged_by_that_bots_grants_for_that_turn_only() {
+    let (_temp, core, turns) = core_with_turns().await;
     let (id, _) = stdio_connector(&core, "Mail").await;
     let bot = bot_with_off(&core, &id, false).await;
-    chat(&core, "plain", "Plain", None).await;
+    here_chat(&core, "plain", None).await;
     let none = json!({});
-    assert_eq!(decide(&core, "plain", "send", &none).await, zeron_mcp::Gate::Go, "the person's own turn");
-    // Its turn is the bot's message (the engine's stamp on it).
-    turn_with(&core, "plain", zeron_doc::Injected::bot_message(&bot, 1));
-    let gate = { let _rpc = core.rpc_service(); super::actions::decide(&core.orchestration, "plain", &id, "send", &none, None).await };
-    assert!(refused(&gate), "{gate:?}");
+    let judge = || async {
+        let _rpc = super::tests::one_rpc(&core);
+        super::actions::decide(&core.orchestration, "plain", &id, "send", &none, None).await
+    };
+    let run = turns.start(&core, "plain", None).await;
+    assert_eq!(judge().await, zeron_mcp::Gate::Go, "the person's own turn");
+    turns.end(&core, "plain", run).await;
+    // Its turn is the bot's message: judged by the bot's grants.
+    let run = turns.count();
+    send_run(&core, agent(&bot), "plain", "do this").await.unwrap();
+    until(|| (turns.count() > run && core.sessions.turn_in_flight("plain")).then_some(())).await;
+    assert!(refused(&judge().await));
+    turns.end(&core, "plain", run).await;
+    // Its next turn, the person's: free again.
+    let run = turns.start(&core, "plain", None).await;
+    assert_eq!(judge().await, zeron_mcp::Gate::Go);
+    turns.end(&core, "plain", run).await;
+    core.sessions.shutdown().await;
+}
+
+/// A bot hosted here (its runs are the test harness's).
+async fn here_bot(core: &crate::EngineCore, name: &str, crew: bool) -> String {
+    op(core, Caller::Local, json!({"op":"createOrchestrator","name":name,"goal":"g","deviceId":core.device_id,"crew":crew})).await.unwrap()
+}
+
+/// The person's chat hosted here, below `parent` when given.
+async fn here_chat(core: &crate::EngineCore, id: &str, parent: Option<&str>) {
+    let mut params = json!({"op":"createChat","chatId":id,"deviceId":core.device_id,
+        "config":{"harness":"mock","sandbox":"workspace-write"}});
+    if let Some(parent) = parent {
+        params["parentChatId"] = json!(parent);
+        params["childKind"] = json!("subagent");
+    }
+    call(core, Caller::Local, methods::MUTATE, params).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_github_woken_bot_with_allowed_writes_is_held_during_its_own_turn_and_not_after() {
+    let (_temp, core, turns) = core_with_turns().await;
+    connector_with_id(&core, "gmail").await;
+    let bot = here_bot(&core, "Mail", false).await;
+    op(&core, Caller::Local, json!({"op":"setGrants","grants":{"connectors":{"gmail":{"reads":"allowed","writes":"allowed"}}}}))
+        .await
+        .unwrap();
+    let none = json!({});
+    let run = turns.start(&core, &bot, Some(zeron_doc::Injected::trigger("t", None, zeron_doc::injected::EXTERNAL, 0))).await;
+    assert!(matches!(decide(&core, &bot, "send", &none).await, zeron_mcp::Gate::Held(_)));
+    // The person's word steered into the same turn: still held.
+    turns.steer(&core, &bot, None).await;
+    assert!(matches!(decide(&core, &bot, "send", &none).await, zeron_mcp::Gate::Held(_)));
+    turns.end(&core, &bot, run).await;
+    // The person's own next turn: the Allowed write goes.
+    let run = turns.start(&core, &bot, None).await;
+    assert_eq!(decide(&core, &bot, "send", &none).await, zeron_mcp::Gate::Go);
+    turns.end(&core, &bot, run).await;
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_bots_turn_past_four_messages_between_bots_sends_no_more() {
+    let (_temp, core, turns) = core_with_turns().await;
+    let a = here_bot(&core, "A", false).await;
+    let b = remote_bot(&core, "B", false).await;
+    let run = turns.start(&core, &a, Some(zeron_doc::Injected::bot_message(&b, 4))).await;
+    let refused = send_run(&core, agent(&a), &b, "and back").await.unwrap_err();
+    assert!(refused.contains("4 messages between bots"), "{refused}");
+    turns.end(&core, &a, run).await;
+    // The person's next turn starts the count again.
+    let run = turns.start(&core, &a, None).await;
+    send_run(&core, agent(&a), &b, "a fresh start").await.unwrap();
+    assert_eq!(last_mark(&core, &b).unwrap().hops, Some(1));
+    turns.end(&core, &a, run).await;
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_chat_a_bots_turn_makes_is_always_below_it() {
+    let (_temp, core) = core().await;
+    let bot = remote_bot(&core, "A", false).await;
+    let other = remote_bot(&core, "B", false).await;
+    let config = json!({"harness":"codex","sandbox":"workspace-write"});
+    // No parent named: made below the bot, and judged as the bot's.
+    call(&core, agent(&bot), methods::MUTATE, json!({"op":"createChat","chatId":"kid","deviceId":REMOTE,"config":config})).await.unwrap();
+    let rpc = core.rpc_service();
+    let row = rpc.workspace_host().chat("kid").unwrap().unwrap();
+    assert_eq!(row.parent_chat_id.as_deref(), Some(bot.as_str()));
+    assert!(super::actions::governed(&core.orchestration, "kid"));
+    // Below another bot, or at the top: refused.
+    let refused = call(
+        &core,
+        agent(&bot),
+        methods::MUTATE,
+        json!({"op":"createChat","chatId":"kid2","deviceId":REMOTE,"config":config,"parentChatId":other,"childKind":"subagent"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("only below itself"), "{refused}");
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_governed_run_is_handed_only_zerons_connector_and_a_bots_message_waits_for_the_persons_turn() {
+    let (_temp, core, turns) = core_with_turns().await;
+    let (_id, advertised) = stdio_connector(&core, "Notes").await;
+    let bot = here_bot(&core, "Ops", false).await;
+    here_chat(&core, "plain", None).await;
+    let names = |r: &zeron_proto::RunRequest| r.extra_mcp.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+    // A bot's run: Zeron's MCP only, its own connectors not handed over.
+    let run = turns.start(&core, &bot, None).await;
+    let handed = turns.request(run);
+    assert!(handed.zeron_mcp_only, "a bot's run");
+    assert!(!names(&handed).contains(&advertised), "{:?}", names(&handed));
+    turns.end(&core, &bot, run).await;
+    // The person's own chat: as before.
+    let run = turns.start(&core, "plain", None).await;
+    assert!(!turns.request(run).zeron_mcp_only, "the person's run");
+    // A bot's message for the person's turn under way: not steered into
+    // its looser run; it waits, then runs on its own, as the bot's.
+    send_run(&core, agent(&bot), "plain", "and this").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(turns.count(), run + 1, "nothing steered or started");
+    turns.end(&core, "plain", run).await;
+    until(|| (turns.count() > run + 1).then_some(())).await;
+    assert!(turns.request(run + 1).zeron_mcp_only, "the bot's turn");
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_paused_bot_hosted_here_keeps_a_bots_message_until_it_is_resumed() {
+    let (_temp, core, turns) = core_with_turns().await;
+    let a = remote_bot(&core, "A", false).await;
+    let b = here_bot(&core, "B", false).await;
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":b,"paused":true})).await.unwrap();
+    let before = turns.count();
+    let held = send_run(&core, agent(&a), &b, "while you rest").await.unwrap();
+    assert_eq!(held["delivery"], "held");
+    let queue = core.doc_host.open(&b).unwrap().doc().read_queue().unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].injected.as_ref().unwrap().bots, vec![a.clone()], "kept with its mark");
+    // Its host doesn't run it while it rests, whatever drains its queue.
+    let _ = core.doc_host.release_queue(&b).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(turns.count(), before);
+    assert_eq!(core.doc_host.open(&b).unwrap().doc().read_queue().unwrap().len(), 1);
+    // Resumed: it goes on, its turn the sending bot's.
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":b,"paused":false})).await.unwrap();
+    until(|| (turns.count() > before).then_some(())).await;
+    let stamps = core.sessions.turn_stamps(&b).unwrap();
+    assert!(stamps.iter().any(|s| s.bots == vec![a.clone()]), "{stamps:?}");
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_github_rules_repeat_is_skipped_across_polls_and_a_re_run_is_its_own_event() {
+    use zeron_proto::orchestration::TriggerResult;
+    let (_temp, core) = core().await;
+    let bot = remote_bot(&core, "Triage", false).await;
+    let id = op(
+        &core,
+        Caller::Local,
+        json!({"op":"putTrigger","trigger":{"id":"","botId":bot,
+        "source":{"kind":"github","repo":"zeronsh/zeron","event":"check.failed"},"gate":{"dedupeKey":"head_sha"},
+        "then":{"kind":"wake","prompt":""},"createdAt":"2026-12-10T00:00:00Z","updatedAt":"2026-12-10T00:00:00Z"}}),
+    )
+    .await
+    .unwrap();
+    let trigger = core.workspace.read_orchestration_with(|doc| doc.trigger(&id)).unwrap();
+    let rpc = core.rpc_service();
+    let at = |mins: i64| (trigger.updated_at + chrono::Duration::minutes(mins)).to_rfc3339();
+    let run = |id: u64, attempt: u64, sha: &str, mins: i64| json!({"id": id, "run_attempt": attempt, "name": "CI", "head_branch": "main", "head_sha": sha, "created_at": at(mins), "updated_at": at(mins)});
+    let poll = |runs: Vec<serde_json::Value>| super::wake::found_in("check.failed", &json!({"workflow_runs": runs}));
+    let fired =
+        |core: &crate::EngineCore| core.orchestration.state().trigger_states.into_iter().find(|s| s.trigger_id == id).unwrap().fired_today;
+    super::wake::github_found(&core.orchestration, &rpc, &trigger, Ok(poll(vec![run(1, 1, "abc", 1)])), chrono::Utc::now());
+    assert_eq!(fired(&core), 1);
+    // Another run of the same commit, a poll later: a repeat by its rule.
+    super::wake::github_found(&core.orchestration, &rpc, &trigger, Ok(poll(vec![run(2, 1, "abc", 2)])), chrono::Utc::now());
+    assert_eq!(fired(&core), 1);
+    let state = core.orchestration.state().trigger_states.into_iter().find(|s| s.trigger_id == id).unwrap();
+    assert!(matches!(state.last_result, Some(TriggerResult::Skipped { reason }) if reason == "a repeat"));
+    // Run 1 re-run on a new commit: its own event.
+    super::wake::github_found(&core.orchestration, &rpc, &trigger, Ok(poll(vec![run(1, 2, "def", 3)])), chrono::Utc::now());
+    assert_eq!(fired(&core), 2);
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_person_sets_a_bots_limits_and_a_schedule_answers_to_them() {
+    use zeron_proto::orchestration::TriggerResult;
+    let (_temp, core, turns) = core_with_turns().await;
+    let bot = here_bot(&core, "Tick", false).await;
+    let limits = json!({"op":"updateOrchestrator","id":bot,"limits":{"turnsPerDay":2}});
+    assert!(op(&core, agent(&bot), limits.clone()).await.is_err(), "the person's");
+    assert!(op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":bot,"limits":{"turnsPerDay":0}})).await.is_err());
+    op(&core, Caller::Local, limits).await.unwrap();
+    assert_eq!(core.orchestration.orchestrator(&bot).unwrap().limits.turns_per_day, Some(2));
+    // Times are written one way, and at most 288 a day.
+    let put = |at: Vec<String>| {
+        json!({"op":"putTrigger","trigger":{"id":"","botId":bot,
+        "source":{"kind":"schedule","at":at,"tz":"UTC"},"then":{"kind":"wake","prompt":"tick"},
+        "createdAt":"2026-12-10T00:00:00Z","updatedAt":"2026-12-10T00:00:00Z"}})
+    };
+    let too_many: Vec<String> = (0..289).map(|i| format!("{:02}:{:02}", (i * 5) / 60 % 24, (i * 5) % 60 + usize::from(i >= 288))).collect();
+    assert!(op(&core, Caller::Local, put(too_many)).await.unwrap_err().contains("288"));
+    let id = op(&core, Caller::Local, put(vec!["9:00".into(), "09:00".into()])).await.unwrap();
+    let trigger = core.workspace.read_orchestration_with(|doc| doc.trigger(&id)).unwrap();
+    assert!(matches!(&trigger.source, TriggerSource::Schedule { at, .. } if *at == ["09:00"]));
+    // Every five minutes, with two turns a day set by the person: two.
+    let tick = op(
+        &core,
+        Caller::Local,
+        json!({"op":"putTrigger","trigger":{"id":"","botId":bot,
+        "source":{"kind":"schedule","everyMinutes":5,"tz":"UTC"},"then":{"kind":"wake","prompt":"tick"},
+        "createdAt":"2026-12-10T00:00:00Z","updatedAt":"2026-12-10T00:00:00Z"}}),
+    )
+    .await
+    .unwrap();
+    op(&core, Caller::Local, json!({"op":"deleteTrigger","id":id})).await.unwrap();
+    let fired = |core: &crate::EngineCore| {
+        core.orchestration.state().trigger_states.into_iter().find(|s| s.trigger_id == tick).map_or(0, |s| s.fired_today)
+    };
+    let start = chrono::Utc::now();
+    for step in 0..6 {
+        let (before, runs) = (fired(&core), turns.count());
+        {
+            let rpc = super::tests::one_rpc(&core);
+            super::wake::wake_due(&core.orchestration, &rpc.rpc, start + chrono::Duration::minutes(5 * step));
+        }
+        if fired(&core) > before {
+            until(|| (turns.count() > runs).then_some(())).await;
+            turns.end(&core, &bot, runs).await;
+        }
+    }
+    assert_eq!(fired(&core), 2);
+    assert!(log_of(&core, &tick).iter().any(|l| matches!(&l.result, TriggerResult::Skipped { reason } if reason.contains("2 turns"))));
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn each_bot_hosted_here_says_whether_its_approvals_are_enforced_and_why_not() {
+    let (_temp, core) = core().await;
+    let (id, _) = stdio_connector(&core, "Notes").await;
+    let bot = bot_with_off(&core, &id, false).await;
+    let rpc = core.rpc_service();
+    super::actions::publish_enforcement(&rpc, chrono::Utc::now());
+    let state = core.orchestration.state().bot_states.into_iter().find(|s| s.bot_id == bot).unwrap();
+    assert!(!state.enforced);
+    assert!(state.reasons.iter().any(|r| r.contains("Notes")), "{:?}", state.reasons);
+    assert_eq!(state.device_id, core.device_id);
+    // Allowed in full: nothing to enforce there.
+    op(
+        &core,
+        Caller::Local,
+        json!({"op":"setGrants","orchestratorId":bot,"grants":{"connectors":{id.clone():{"reads":"allowed","writes":"allowed"}}}}),
+    )
+    .await
+    .unwrap();
+    op(&core, Caller::Local, json!({"op":"setGrants","grants":{"connectors":{id:{"reads":"allowed","writes":"allowed"}}}})).await.unwrap();
+    super::actions::publish_enforcement(&rpc, chrono::Utc::now());
+    let state = core.orchestration.state().bot_states.into_iter().find(|s| s.bot_id == bot).unwrap();
+    assert!(state.enforced, "{:?}", state.reasons);
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_bot_is_proposed_from_a_sentence_by_the_person_only() {
+    use futures::FutureExt;
+    let (_temp, core) = core().await;
+    connector_with_id(&core, "gh").await;
+    let ask = json!({"op":"proposeBot","text":"Watch my repo and tell me when CI breaks"});
+    let bot = remote_bot(&core, "A", false).await;
+    assert!(call(&core, agent(&bot), methods::ORCHESTRATE, ask.clone()).await.is_err());
+    // No model answers: the plain proposal.
+    core.orchestration.progress().set_note_fn(std::sync::Arc::new(|_, _| async { None }.boxed()));
+    let plain = call(&core, Caller::Local, methods::ORCHESTRATE, ask.clone()).await.unwrap();
+    assert_eq!((plain["name"].as_str(), plain["proposedBy"].as_str()), (Some("Watch my repo"), Some("plain")));
+    // The cheap model's, checked against this machine's connectors.
+    core.orchestration.progress().set_note_fn(std::sync::Arc::new(|_, _| {
+        async {
+            Some(
+                r#"{"name":"CI watch","purpose":"Says when CI breaks","when":"When a run fails",
+                "trigger":{"kind":"github","repo":"me/repo","event":"check.failed"},"connectors":["gh","nope"]}"#
+                    .to_owned(),
+            )
+        }
+        .boxed()
+    }));
+    let proposed = call(&core, Caller::Local, methods::ORCHESTRATE, json!({"op":"proposeBot","text":"CI, please"})).await.unwrap();
+    assert_eq!((proposed["name"].as_str(), proposed["proposedBy"].as_str()), (Some("CI watch"), Some("model")));
+    assert_eq!((proposed["connectors"].clone(), proposed["trigger"]["event"].clone()), (json!(["gh"]), json!("check.failed")));
     core.sessions.shutdown().await;
 }

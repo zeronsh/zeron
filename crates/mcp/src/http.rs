@@ -110,6 +110,21 @@ pub trait ActionGate: Send + Sync {
     /// Whether `tool` of connector `server_id` is off for `chat_id`: not
     /// offered.
     fn off(&self, chat_id: &str, server_id: &str, tool: &str, read_only: Option<bool>) -> bool;
+
+    /// How strictly `chat_id`'s turn is judged now: 0 not at all, 1 by a
+    /// bot's grants, 2 by a bot's grants with an outside event in the turn.
+    fn tier(&self, chat_id: &str) -> u8 {
+        u8::from(self.governs(chat_id))
+    }
+
+    /// [`Self::off`] of each of `tools` (connector id, tool, read-only
+    /// hint), judging `chat_id`'s turn once.
+    fn offs(&self, chat_id: &str, tools: &[(String, String, Option<bool>)]) -> Vec<bool> {
+        tools
+            .iter()
+            .map(|(server, tool, read_only)| self.off(chat_id, server, tool, *read_only))
+            .collect()
+    }
 }
 
 struct InFlightCall {

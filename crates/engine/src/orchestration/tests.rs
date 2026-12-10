@@ -34,13 +34,35 @@ pub(super) fn agent(chat: &str) -> Caller {
     }
 }
 
+/// A new RPC service of `core`'s for one use; the long-lived one a test
+/// keeps (as the app keeps its own) is the engine's again after it.
+pub(super) struct OneRpc {
+    pub rpc: std::sync::Arc<crate::rpc::EngineRpc>,
+    kept: Option<std::sync::Arc<crate::rpc::EngineRpc>>,
+    orchestration: crate::orchestration::Orchestration,
+}
+
+impl Drop for OneRpc {
+    fn drop(&mut self) {
+        if let Some(kept) = &self.kept {
+            self.orchestration.attach_rpc(kept);
+        }
+    }
+}
+
+pub(super) fn one_rpc(core: &crate::EngineCore) -> OneRpc {
+    let kept = core.orchestration.rpc();
+    OneRpc { rpc: core.rpc_service(), kept, orchestration: core.orchestration.clone() }
+}
+
 pub(super) async fn call(
     core: &crate::EngineCore,
     caller: Caller,
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
-    let rpc = core.rpc_service();
+    let one = one_rpc(core);
+    let rpc = one.rpc.clone();
     match with_caller(caller, rpc.handle(method, params)).await {
         Ok(RpcReply::Value(value)) => Ok(value),
         Ok(RpcReply::Stream(mut stream)) => Ok(stream.next().await.unwrap_or(Value::Null)),

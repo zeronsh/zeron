@@ -764,6 +764,50 @@ impl SessionDoc {
         Ok(())
     }
 
+    /// The dedupe keys trigger `trigger`'s rule let through in this bot's
+    /// chat (`seenKeys`, the latest [`SEEN_EVENTS_KEPT`]): an event whose
+    /// key is among them doesn't fire it again, whichever poll sees it.
+    pub fn seen_keys(&self, trigger: &str) -> Vec<String> {
+        match self.doc.get_map("seenKeys").get(trigger) {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => {
+                serde_json::from_str(&s).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn note_seen_keys(&self, trigger: &str, keys: &[String]) -> Result<(), DocError> {
+        let mut kept = self.seen_keys(trigger);
+        kept.retain(|k| !keys.contains(k));
+        kept.extend(keys.iter().cloned());
+        let drop = kept.len().saturating_sub(SEEN_EVENTS_KEPT);
+        kept.drain(..drop);
+        self.doc
+            .get_map("seenKeys")
+            .insert(trigger, serde_json::to_string(&kept)?.as_str())?;
+        self.commit();
+        Ok(())
+    }
+
+    /// When this bot's chat last sent bot `to` a message (`pairSent`, ms):
+    /// the hour's count between the two, kept across restarts.
+    pub fn pair_sends(&self, to: &str) -> Vec<i64> {
+        match self.doc.get_map("pairSent").get(to) {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => {
+                serde_json::from_str(&s).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn set_pair_sends(&self, to: &str, at: &[i64]) -> Result<(), DocError> {
+        self.doc
+            .get_map("pairSent")
+            .insert(to, serde_json::to_string(at)?.as_str())?;
+        self.commit();
+        Ok(())
+    }
+
     /// The held actions of this chat's runs (`held`, by id): calls kept for
     /// the person's approval.
     pub fn held_actions(&self) -> Vec<zeron_proto::orchestration::HeldAction> {

@@ -244,6 +244,9 @@ struct RunHandle {
     delegation: zeron_mcp::Delegation,
     extra_mcp_key: [u8; 32],
     tools_mode: ZeronToolsMode,
+    /// How strictly a bot's grants judged the run as it started (0 none, 1 a
+    /// bot's, 2 a bot's with an outside event): what it was handed follows.
+    tier: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,6 +369,9 @@ struct Inner {
     revivals: Mutex<HashMap<String, Revival>>,
     revivals_starting: Mutex<std::collections::HashSet<String>>,
     cancelled_sends: Mutex<HashMap<String, std::collections::HashSet<String>>>,
+    /// The engine's stamps on the messages each chat's current turn was given
+    /// (its last turn's, between turns), by message id.
+    turn_stamps: Mutex<HashMap<String, Vec<(String, zeron_doc::Injected)>>>,
     user_stops: Mutex<HashMap<String, u64>>,
     ipc_port: std::sync::atomic::AtomicU16,
     ipc_ready: tokio::sync::Notify,
@@ -571,6 +577,7 @@ impl SessionsEngine {
                 revivals: Mutex::new(HashMap::new()),
                 revivals_starting: Mutex::new(std::collections::HashSet::new()),
                 cancelled_sends: Mutex::new(HashMap::new()),
+                turn_stamps: Mutex::new(HashMap::new()),
                 user_stops: Mutex::new(HashMap::new()),
                 ipc_port: std::sync::atomic::AtomicU16::new(0),
                 ipc_expected: std::sync::atomic::AtomicBool::new(
@@ -918,6 +925,38 @@ impl SessionsEngine {
             .map(|started| started.timestamp_millis())
     }
 
+    /// The engine's stamps on the messages `chat_id`'s current turn was
+    /// given (its last turn's, between turns). `None`: no turn of it started
+    /// since Zeron did.
+    pub(crate) fn turn_stamps(&self, chat_id: &str) -> Option<Vec<zeron_doc::Injected>> {
+        lock(&self.inner.turn_stamps)
+            .get(chat_id)
+            .map(|turn| turn.iter().map(|(_, stamp)| stamp.clone()).collect())
+    }
+
+    /// Message `message_id` given to `chat_id`'s run: its stamp joins the
+    /// turn in flight's, or starts the next turn's (a message with none, the
+    /// person's, starts a turn of no stamps).
+    pub(crate) fn note_turn_message(&self, chat_id: &str, message_id: Option<&str>) {
+        let stamp = message_id
+            .and_then(|id| Some((id.to_owned(), self.doc_handle(chat_id).ok()?.stamp_of(id)?)));
+        let in_flight = self.turn_in_flight(chat_id);
+        let mut all = lock(&self.inner.turn_stamps);
+        let turn = all.entry(chat_id.to_owned()).or_default();
+        if !in_flight
+            && !stamp
+                .as_ref()
+                .is_some_and(|(id, _)| turn.iter().any(|(i, _)| i == id))
+        {
+            turn.clear();
+        }
+        if let Some((id, stamp)) = stamp
+            && !turn.iter().any(|(i, _)| *i == id)
+        {
+            turn.push((id, stamp));
+        }
+    }
+
     pub fn turn_in_flight(&self, chat_id: &str) -> bool {
         lock(&self.inner.statuses)
             .get(chat_id)
@@ -1169,9 +1208,25 @@ impl SessionsEngine {
         &self,
         chat_id: &str,
         request: Option<(HarnessId, &RunRequest)>,
+        stamp: Option<&zeron_doc::Injected>,
     ) -> bool {
         if !self.turn_in_flight(chat_id) {
             return false;
+        }
+        // A bot's message to a turn started for less: it starts a turn of
+        // its own, set up for a bot's.
+        if let Some(stamp) = stamp.filter(|s| s.governs()) {
+            let wants = if stamp.taint.as_deref() == Some(zeron_doc::injected::EXTERNAL) {
+                2
+            } else {
+                1
+            };
+            if lock(&self.inner.runs)
+                .get(chat_id)
+                .is_some_and(|h| h.tier < wants)
+            {
+                return true;
+            }
         }
         let live = lock(&self.inner.runs).get(chat_id).map(|h| {
             (
@@ -1418,6 +1473,9 @@ impl SessionsEngine {
             tracing::info!(chat = %chat_id, "auto-resume skipped: the chat moved on");
             return Ok(Some(String::new()));
         }
+        if !idle {
+            self.note_turn_message(chat_id, message_id.as_deref());
+        }
         let mut already_admitted = false;
         request.mcp = None;
         request.extra_mcp.clear();
@@ -1445,6 +1503,7 @@ impl SessionsEngine {
                 h.delegation,
                 h.extra_mcp_key.clone(),
                 h.tools_mode,
+                h.tier,
             )
         });
         if let Some((
@@ -1466,6 +1525,7 @@ impl SessionsEngine {
             delegation,
             extra_mcp_key,
             tools_mode,
+            tier,
         )) = routed
         {
             if idle {
@@ -1487,6 +1547,7 @@ impl SessionsEngine {
                 || self.delegation_changed(chat_id, delegation)
                 || self.extra_mcp_changed(chat_id, harness_id, &request, &extra_mcp_key)
                 || self.tools_mode_changed(chat_id, harness_id, &request, tools_mode)
+                || self.inner.governance_tier(chat_id) > tier
             {
                 None
             } else {
@@ -1660,7 +1721,10 @@ impl SessionsEngine {
         };
         let side_chats_only = self.inner.side_chats_only(chat_id, harness_id);
         let code_mode = self.inner.registry.code_mode(harness_id);
-        let zeron_mcp_only = self.inner.zeron_mcp_only(harness_id);
+        // (A turn a bot's grants judge gets only Zeron's MCP, whatever the
+        // setting: the harness's own servers would skip the gate.)
+        let tier = self.inner.governance_tier(chat_id);
+        let zeron_mcp_only = self.inner.zeron_mcp_only(harness_id) || tier > 0;
         let delegation = self.inner.delegation(chat_id);
 
         let mut resume_injected = false;
@@ -1794,6 +1858,7 @@ impl SessionsEngine {
             zeron_mcp_only,
             delegation,
             extra_mcp_key: self.inner.expected_extra_mcp_key(harness_id, Some(&chat_id), &request),
+            tier,
             tools_mode: self.inner.zeron_tools_mode(harness_id, &request),
         });
         enum FreshBail {
@@ -2016,13 +2081,9 @@ impl SessionsEngine {
         true
     }
 
-    fn zeron_mcp_only_changed(
-        &self,
-        chat_id: &str,
-        harness_id: HarnessId,
-        started: bool,
-    ) -> bool {
-        if started == self.inner.zeron_mcp_only(harness_id)
+    fn zeron_mcp_only_changed(&self, chat_id: &str, harness_id: HarnessId, started: bool) -> bool {
+        if started
+            == (self.inner.zeron_mcp_only(harness_id) || self.inner.governance_tier(chat_id) > 0)
             || self.turn_in_flight(chat_id)
             || self.holds_background_work(chat_id)
         {
@@ -2165,13 +2226,29 @@ impl SessionsEngine {
                     h.routed_steers.clone(),
                     h.fork_history_sent.clone(),
                     h.retiring.clone(),
+                    h.tier,
                 )
             });
-        let Some((run_id, harness_id, steer_tx, turn, turn_state, ledger, history_sent, retiring)) =
-            target
+        let Some((
+            run_id,
+            harness_id,
+            steer_tx,
+            turn,
+            turn_state,
+            ledger,
+            history_sent,
+            retiring,
+            tier,
+        )) = target
         else {
             return Ok(SteerOutcome::NotSteerable);
         };
+        // A message a bot's grants judge more strictly than this run was
+        // started for: a run of its own, set up for it.
+        self.note_turn_message(chat_id, message_id.as_deref());
+        if self.inner.governance_tier(chat_id) > tier {
+            return Ok(SteerOutcome::NotSteerable);
+        }
         zeron_proto::invocation::validate_harness_invocations(prompt, harness_id)
             .map_err(EngineError::Other)?;
         let user_id = message_id.unwrap_or_else(new_id);
@@ -3731,6 +3808,15 @@ impl Inner {
         self.registry.zeron_mcp_only(harness_id)
     }
 
+    /// How strictly a bot's grants judge `chat_id`'s turn now (0 none, 1 a
+    /// bot's, 2 a bot's with an outside event).
+    pub(super) fn governance_tier(&self, chat_id: &str) -> u8 {
+        use zeron_mcp::ActionGate as _;
+        self.mcp_servers
+            .get()
+            .map_or(0, |servers| servers.tier(chat_id))
+    }
+
     fn side_chats_only(&self, chat_id: &str, harness_id: HarnessId) -> bool {
         // (A crew thread only while Orchestrators is on; off it's a plain child.)
         let crew_delegates = self.orchestration_on();
@@ -4192,12 +4278,18 @@ impl Inner {
 
     /// The plugins' own MCP servers for `chat`'s run. A plugin's server runs
     /// past every gate: a bot's run is handed one only when its grants allow
-    /// all of it.
+    /// it (judged as `plugin:<id>`, never mistaken for a connector).
     fn plugin_mcp_servers(&self, chat: Option<&str>) -> Vec<zeron_proto::McpServer> {
         let mut out = self.plugins.get().map(crate::plugins::Plugins::native_mcp_servers).unwrap_or_default();
         if let (Some(chat), Some(servers)) = (chat, self.mcp_servers.get()) {
             use zeron_mcp::ActionGate as _;
-            out.retain(|s| !servers.withholds(chat, &s.name));
+            out.retain(|s| {
+                let id = s.name.strip_prefix("plugin-").unwrap_or(&s.name);
+                !servers.withholds(
+                    chat,
+                    &format!("{}{id}", crate::orchestration::actions::PLUGIN_PREFIX),
+                )
+            });
         }
         out
     }
@@ -11153,6 +11245,7 @@ pub(crate) mod tests {
                 zeron_mcp_only: false,
                 delegation: zeron_mcp::Delegation::Off,
                 extra_mcp_key: [0u8; 32],
+                tier: 0,
                 tools_mode: ZeronToolsMode::None,
             },
         );

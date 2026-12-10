@@ -71,8 +71,8 @@ pub(super) struct Mention {
 pub(super) enum BotSend {
     /// Sent, with the engine's mark, its text as it now reads when changed.
     Send { mark: Option<zeron_doc::Injected>, text: Option<String> },
-    /// Kept in the paused receiver's queue.
-    Held,
+    /// Kept in the paused receiver's queue, with its mark.
+    Held { mark: Option<zeron_doc::Injected> },
     /// The receiver's flow started instead (`{ run }`).
     Flow(Box<Value>),
 }
@@ -82,22 +82,19 @@ pub(super) const PAIR_PER_HOUR: usize = 20;
 
 /// Count a message from bot `from` to bot `to` at `now`: false when the
 /// last hour's are at [`PAIR_PER_HOUR`] already (this one isn't counted).
-fn pair_sent(from: &str, to: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
-    /// When each pair's messages of the last hour were sent.
-    type Sent = std::collections::HashMap<(String, String), Vec<chrono::DateTime<chrono::Utc>>>;
-    static SENT: std::sync::OnceLock<std::sync::Mutex<Sent>> = std::sync::OnceLock::new();
-    let mut sent = SENT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    let hour_ago = now - chrono::Duration::hours(1);
-    sent.retain(|_, times| {
-        times.retain(|t| *t > hour_ago);
-        !times.is_empty()
-    });
-    let times = sent.entry((from.to_owned(), to.to_owned())).or_default();
+/// Kept in the sender bot's chat doc, so a restart doesn't reset it.
+fn pair_sent(rpc: &EngineRpc, from: &str, to: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(handle) = rpc.doc_host_ref().open(from) else { return false };
+    let hour_ago = (now - chrono::Duration::hours(1)).timestamp_millis();
+    let mut times = handle.doc().pair_sends(to);
+    times.retain(|t| *t > hour_ago);
     if times.len() >= PAIR_PER_HOUR {
         return false;
     }
-    times.push(now);
-    true
+    times.push(now.timestamp_millis());
+    handle.doc().set_pair_sends(to, &times).is_ok()
 }
 
 impl EngineRpc {
@@ -120,7 +117,16 @@ impl EngineRpc {
             Caller::Agent { chat: Some(chat) } => Some(chat),
             _ => None,
         };
-        let sender = caller.as_deref().and_then(|c| actions::governor(self, c));
+        let sender = match caller.as_deref().map(|c| actions::governor(self, c)) {
+            Some(Err(_)) => return Vec::new(),
+            Some(Ok(sender)) => sender,
+            None => None,
+        };
+        let mine = match caller.as_deref().map(|c| actions::owner(self, c)) {
+            Some(Err(_)) => return Vec::new(),
+            Some(Ok(mine)) => mine.map(|m| m.id),
+            None => None,
+        };
         let (taint, hops) = match (&caller, &sender) {
             (Some(chat), Some(s)) => (s.taint.max(actions::Taint::Agent), wake::hops_of(self, chat).saturating_add(1)),
             (Some(chat), None) => (actions::Taint::Agent, wake::hops_of(self, chat).saturating_add(1)),
@@ -141,11 +147,10 @@ impl EngineRpc {
             let Some(bot) = orchestration.orchestrator(&link.chat_id).filter(|o| o.kind == OrchestratorKind::Standard) else {
                 continue;
             };
-            if let Some(s) = sender.as_ref().filter(|s| s.bot.id != bot.id) {
-                let grants = zeron_proto::orchestration::Grants::effective(&defaults, &s.bot.grants);
-                if !grants.message.allows(&bot.id) || hops > wake::MAX_HOPS {
-                    continue;
-                }
+            if let Some(s) = sender.as_ref().filter(|_| mine.as_deref() != Some(bot.id.as_str()))
+                && (!s.grants(&defaults).message.allows(&bot.id) || hops > wake::MAX_HOPS)
+            {
+                continue;
             }
             if wake::refusal(orchestration, self, &bot, &TriggerSource::Mention, now).is_some() {
                 continue;
@@ -168,13 +173,16 @@ impl EngineRpc {
         }
     }
 
-    /// What an agent's send of `text` to `target` becomes when a bot
-    /// governs the sender (its own chat, its crew, a chat below it): marked
-    /// with who sent it, how far it is trusted and how many messages between
-    /// bots led to it. To another bot it must be allowed by the sender's
-    /// message grant, within [`MAX_HOPS`](crate::orchestration::wake::MAX_HOPS)
-    /// in a row and [`PAIR_PER_HOUR`] an hour between the two, and within
-    /// the receiver's fuses; a receiver that is paused keeps it until it is
+    /// What an agent's send of `text` to `target` becomes when bots govern
+    /// the sender's turn (its own chat, its crew, a chat below it, or a turn
+    /// a bot's message started): marked with who sent it, the bots that
+    /// govern it and how far it is trusted, whatever chat it goes to, the
+    /// sender's own included, so the turn it starts answers to them too; and
+    /// how many messages between bots led to it. To another bot it must be
+    /// allowed by the senders' message grant, within
+    /// [`MAX_HOPS`](crate::orchestration::wake::MAX_HOPS) in a row and
+    /// [`PAIR_PER_HOUR`] an hour between the two, and within the receiver's
+    /// fuses; a receiver that is paused keeps it, marked, until it is
     /// resumed; its message trigger (past its rule) starts its flow, or puts
     /// its prompt first. Every other send goes as it is.
     pub(super) fn bot_send(&self, target: &str, text: &str) -> Result<BotSend, RpcError> {
@@ -183,27 +191,38 @@ impl EngineRpc {
         let Caller::Agent { chat: Some(caller) } = zeron_rpc::caller() else {
             return Ok(BotSend::Send { mark: None, text: None });
         };
-        if caller == target {
-            return Ok(BotSend::Send { mark: None, text: None });
-        }
-        let Some(sender) = actions::governor(self, &caller) else {
-            return Ok(BotSend::Send { mark: None, text: None });
+        let refuse = |why: String| Err(RpcError::Failed(why));
+        let sender = match actions::governor(self, &caller) {
+            Ok(Some(sender)) => sender,
+            Ok(None) => return Ok(BotSend::Send { mark: None, text: None }),
+            Err(why) => return refuse(format!("Refused: {why}")),
         };
-        let hops = wake::hops_of(self, &caller).saturating_add(1);
         let taint = sender.taint.max(actions::Taint::Agent);
-        let plain = || {
+        let mark = |hops: u8| {
             let mut mark = zeron_doc::Injected::bot_message(&caller, hops);
             mark.taint = Some(taint.word().to_owned());
-            BotSend::Send { mark: Some(mark), text: None }
+            mark.bots = sender.ids();
+            mark
         };
-        let Some(to) = actions::owner(self, target).filter(|b| b.id != sender.bot.id) else {
-            return Ok(plain());
+        // (Its own chat: the next turn answers to the same bots; no hop.)
+        if caller == target {
+            return Ok(BotSend::Send { mark: Some(mark(wake::hops_of(self, &caller))), text: None });
+        }
+        let hops = wake::hops_of(self, &caller).saturating_add(1);
+        // (Another bot is any but the sender's own: one whose message
+        // started this turn too is still another, its cap and fuses hold.)
+        let (mine, to) = match (actions::owner(self, &caller), actions::owner(self, target)) {
+            (Ok(mine), Ok(to)) => (mine, to),
+            (Err(why), _) | (_, Err(why)) => return refuse(format!("Refused: {why}")),
         };
-        let refuse = |why: String| Err(RpcError::Failed(why));
+        let to = to.filter(|b| mine.as_ref().is_none_or(|m| m.id != b.id));
+        let Some(to) = to else {
+            return Ok(BotSend::Send { mark: Some(mark(hops)), text: None });
+        };
         let orchestration = self.orchestration();
         let defaults = orchestration.workspace().read_orchestration_with(|doc| doc.default_grants());
-        if !zeron_proto::orchestration::Grants::effective(&defaults, &sender.bot.grants).message.allows(&to.id) {
-            return refuse(format!("{} may not message {}: what it may use says so", sender.bot.name, to.name));
+        if !sender.grants(&defaults).message.allows(&to.id) {
+            return refuse(format!("{} may not message {}: what it may use says so", sender.bot().name, to.name));
         }
         if hops > wake::MAX_HOPS {
             return refuse(format!(
@@ -212,31 +231,32 @@ impl EngineRpc {
             ));
         }
         let now = chrono::Utc::now();
-        if !pair_sent(&sender.bot.id, &to.id, now) {
-            return refuse(format!("Refused: {} has sent {} {PAIR_PER_HOUR} messages this hour.", sender.bot.name, to.name));
-        }
-        let source = TriggerSource::Message { from: Some(sender.bot.id.clone()) };
+        let source = TriggerSource::Message { from: Some(sender.bot().id.clone()) };
         if let Some(why) = wake::refusal(orchestration, self, &to, &source, now).filter(|why| why != "paused") {
             return refuse(format!("{} isn't taking messages now: {why}", to.name));
         }
+        if !pair_sent(self, &sender.bot().id, &to.id, now) {
+            return refuse(format!("Refused: {} has sent {} {PAIR_PER_HOUR} messages this hour.", sender.bot().name, to.name));
+        }
         if to.paused && target == to.id {
-            return Ok(BotSend::Held);
+            return Ok(BotSend::Held { mark: Some(mark(hops)) });
         }
         // (The sender's own words, not the header the MCP writes on them.)
         let body = zeron_proto::agent_messages::agent_message_sender(text).map_or(text, |(_, body)| body);
-        let payload = serde_json::json!({ "from": sender.bot.id, "chat": caller, "text": body });
+        let from = sender.bot().id.clone();
+        let payload = serde_json::json!({ "from": from, "chat": caller, "text": body });
         let trigger = orchestration.scan(|s| {
             s.triggers
                 .iter()
                 .find(|t| {
                     t.bot_id == to.id
                         && t.enabled
-                        && matches!(&t.source, TriggerSource::Message { from } if from.as_deref().is_none_or(|f| f == sender.bot.id))
+                        && matches!(&t.source, TriggerSource::Message { from: f } if f.as_deref().is_none_or(|f| sender.has(f)))
                         && t.gate.as_ref().is_none_or(|g| g.passes(&payload))
                 })
                 .cloned()
         });
-        let Some(trigger) = trigger else { return Ok(plain()) };
+        let Some(trigger) = trigger else { return Ok(BotSend::Send { mark: Some(mark(hops)), text: None }) };
         Ok(match &trigger.then {
             TriggerThen::StartFlow { flow_id } => {
                 let by = zeron_proto::orchestration::flow::StartedBy::Trigger { id: trigger.id.clone() };
@@ -253,7 +273,9 @@ impl EngineRpc {
                     TriggerThen::Wake { prompt } if !prompt.trim().is_empty() => Some(format!("{}\n\n{text}", prompt.trim())),
                     _ => None,
                 };
-                BotSend::Send { mark: Some(zeron_doc::Injected::trigger(&trigger.id, Some(&caller), taint.word(), hops)), text: prompt }
+                let mut stamp = zeron_doc::Injected::trigger(&trigger.id, Some(&caller), taint.word(), hops);
+                stamp.bots = sender.ids();
+                BotSend::Send { mark: Some(stamp), text: prompt }
             }
         })
     }

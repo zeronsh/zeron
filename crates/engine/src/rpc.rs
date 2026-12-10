@@ -1856,7 +1856,7 @@ impl EngineRpc {
             .map_err(older_key_engine)
     }
 
-    async fn forward(
+    pub(crate) async fn forward(
         &self,
         target: &str,
         method: &str,
@@ -3594,6 +3594,18 @@ impl EngineRpc {
             return Box::pin(async move { plugins.dispatch(method, params).await }).await;
         }
         if crate::mcp_servers::handles(method) {
+            // Listing a connector's tools starts its program: never for a
+            // Cloud machine, nor a device that isn't the person's.
+            if method == methods::LIST_MCP_SERVER_TOOLS
+                && let zeron_rpc::Caller::Peer { device } = zeron_rpc::caller()
+                && !device
+                    .as_deref()
+                    .is_some_and(|d| crate::orchestration::actions::person_device(self, d))
+            {
+                return Err(RpcError::Failed(
+                    "Only the person's own devices list a connector's tools here".into(),
+                ));
+            }
             let Some(mcp_servers) = self.mcp_servers.clone() else {
                 return Err(RpcError::Failed("MCP servers aren't available here".into()));
             };
@@ -3840,10 +3852,22 @@ impl EngineRpc {
                             }
                             command = command.with_injected(mark);
                         }
-                        crew_messages::BotSend::Held => {
+                        crew_messages::BotSend::Held { mark } => {
+                            // (Kept with its stamp: it runs as the bot's
+                            // message once its bot is resumed.)
                             let text = text.clone();
                             self.doc_host.hold_queue(&p.chat_id);
-                            let id = self.doc_host.queue_message(&p.chat_id, &text, Vec::new()).map_err(|e| RpcError::Failed(e.to_string()))?;
+                            let id = self
+                                .doc_host
+                                .queue_injected(
+                                    &p.chat_id,
+                                    &text,
+                                    Vec::new(),
+                                    false,
+                                    Vec::new(),
+                                    mark,
+                                )
+                                .map_err(|e| RpcError::Failed(e.to_string()))?;
                             return RpcReply::value(&serde_json::json!({ "commandId": id, "delivery": "held" }));
                         }
                         crew_messages::BotSend::Flow(run) => {
@@ -4200,11 +4224,13 @@ impl EngineRpc {
                     }
                 }
                 // (A bot's send is marked by the engine: `bot_send`.)
+                let mut held = false;
                 let (injected, text) = match self.bot_send(&p.chat_id, &p.text)? {
                     crew_messages::BotSend::Send { mark, text } => (mark, text.unwrap_or(p.text)),
-                    crew_messages::BotSend::Held => {
+                    crew_messages::BotSend::Held { mark } => {
                         self.doc_host.hold_queue(&p.chat_id);
-                        (None, p.text)
+                        held = true;
+                        (mark, p.text)
                     }
                     crew_messages::BotSend::Flow(run) => {
                         return RpcReply::value(&serde_json::json!({ "id": "", "delivery": "flow", "run": run["run"] }));
@@ -4222,6 +4248,9 @@ impl EngineRpc {
                         injected,
                     )
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
+                if held {
+                    return RpcReply::value(&serde_json::json!({ "id": id, "delivery": "held" }));
+                }
                 RpcReply::value(&serde_json::json!({ "id": id }))
             }
             methods::UPDATE_QUEUED_MESSAGE => {

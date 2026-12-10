@@ -20,8 +20,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Map;
 use zeron_proto::orchestration::flow::{Flow, FlowRun, RunState};
 use zeron_proto::orchestration::{
-    ActionHead, Ask, AskState, BoardCard, CrewMember, Dump, Grants, Limits, OrchestrationSettings,
-    OrchestrationState, Orchestrator, Progress, Route, Trigger, TriggerLogEntry, TriggerState, WorkItem,
+    ActionHead, Ask, AskState, BoardCard, BotState, CrewMember, Dump, Grants, Limits, OrchestrationSettings, OrchestrationState,
+    Orchestrator, Progress, Route, Trigger, TriggerLogEntry, TriggerState, WorkItem,
 };
 
 use super::*;
@@ -69,11 +69,14 @@ pub const TRIGGER_LOG_MAX: usize = 50;
 pub const KIND_BOTS: &str = "bots";
 pub const KIND_GRANT_DEFAULTS: &str = "grantDefaults";
 pub const KIND_ASK_ACTIONS: &str = "askActions";
+/// Whether each bot's approvals are enforced (`BotState`, keyed by bot id),
+/// written by its host.
+pub const KIND_BOT_STATES: &str = "botStates";
 /// The default grants' row id.
 pub const DEFAULTS_ROW: &str = "defaults";
 
 /// Every orchestration kind (publishers watch their versions together).
-pub const ORCHESTRATION_KINDS: [&str; 14] = [
+pub const ORCHESTRATION_KINDS: [&str; 15] = [
     KIND_ORCHESTRATORS,
     KIND_CREW,
     KIND_WORK_ITEMS,
@@ -88,6 +91,7 @@ pub const ORCHESTRATION_KINDS: [&str; 14] = [
     KIND_BOTS,
     KIND_GRANT_DEFAULTS,
     KIND_ASK_ACTIONS,
+    KIND_BOT_STATES,
 ];
 
 /// The ended runs of each flow the state carries, newest first (every live
@@ -278,6 +282,14 @@ impl Entity for Trigger {
     const REQUIRED: &'static [&'static str] = &["id", "botId", "source", "then", "createdAt", "updatedAt"];
     fn row_id(&self) -> &str {
         &self.id
+    }
+}
+
+impl Entity for BotState {
+    const KIND: &'static str = KIND_BOT_STATES;
+    const REQUIRED: &'static [&'static str] = &["botId", "deviceId", "updatedAt"];
+    fn row_id(&self) -> &str {
+        &self.bot_id
     }
 }
 
@@ -883,6 +895,22 @@ impl RegistryDoc {
     }
 
     /// Writes the fields that changed (the bot's host's own row).
+    pub fn upsert_bot_state(&mut self, state: &BotState) {
+        self.write_entity(state);
+    }
+
+    pub fn bot_state(&self, bot_id: &str) -> Option<BotState> {
+        self.read_entity(bot_id)
+    }
+
+    /// By bot id.
+    pub fn read_bot_states(&self) -> Vec<BotState> {
+        let mut all: Vec<BotState> = self.read_entities();
+        all.sort_by(|a, b| a.bot_id.cmp(&b.bot_id));
+        all
+    }
+
+    /// Writes the fields that changed (the bot's host's own row).
     pub fn upsert_trigger_state(&mut self, state: &TriggerState) {
         self.write_entity(state);
     }
@@ -1076,6 +1104,7 @@ impl RegistryDoc {
             flows: self.read_flows(),
             flow_runs: self.read_current_flow_runs(),
             defaults: self.default_grants(),
+            bot_states: self.read_bot_states(),
         }
     }
 }
