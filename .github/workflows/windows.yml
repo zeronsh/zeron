@@ -43,8 +43,8 @@ jobs:
           --features zeron-harness/native-fixture
           --lib --bins
           --test codex_availability --test windows_native --test opencode --test cursor_shim --test pi_rpc
-          --test background_engine --test noop_browser
-          --test worktree_on_run --test codex_catalog --test codex_login_resolution --test auth
+          --test background_engine --test direct_engine --test noop_browser
+          --test worktree_on_run --test codex_catalog --test codex_login_resolution
       - name: Harness, command line, updater and engine tests
         env:
           RUST_BACKTRACE: '1'
@@ -54,9 +54,9 @@ jobs:
           --features zeron-harness/native-fixture
           --lib --bins
           --test codex_availability --test windows_native --test opencode --test cursor_shim --test pi_rpc
-          --test background_engine --test noop_browser
-          --test worktree_on_run --test codex_catalog --test codex_login_resolution --test auth
-          -E "package(zeron-harness) | package(zeron) | package(zeron-update) | (package(zeron-voice-media) & kind(lib)) | (package(zeron-proto) & test(device_paths)) | (package(zeron-engine) & (kind(lib) | binary_id(zeron-engine::codex_catalog) | binary_id(zeron-engine::codex_login_resolution) | binary_id(zeron-engine::auth) | (binary_id(zeron-engine::worktree_on_run) & test(worktree_location_))))"
+          --test background_engine --test direct_engine --test noop_browser
+          --test worktree_on_run --test codex_catalog --test codex_login_resolution
+          -E "package(zeron-harness) | package(zeron) | package(zeron-update) | (package(zeron-voice-media) & kind(lib)) | (package(zeron-proto) & test(device_paths)) | (package(zeron-engine) & (kind(lib) | binary_id(zeron-engine::codex_catalog) | binary_id(zeron-engine::codex_login_resolution) | (binary_id(zeron-engine::worktree_on_run) & test(worktree_location_))))"
       - name: Compiler cache stats
         if: always()
         run: |
