@@ -601,6 +601,7 @@ return ui.component(function(props: Props): Node
 		any: () -> boolean,
 		clear: () -> (),
 		through: (string) -> (),
+		toggle: (string) -> (),
 		pickable: { string },
 	}
 	do
@@ -621,6 +622,7 @@ return ui.component(function(props: Props): Node
 				end
 			end,
 			through = function(id: string) end,
+			toggle = function(id: string) end,
 		}
 		box.through = function(id: string)
 			local pickable = box.pickable
@@ -636,6 +638,24 @@ return ui.component(function(props: Props): Node
 				through[pickable[i]] = true
 			end
 			marked:set(through)
+		end
+		-- ⌘-click (Ctrl elsewhere) adds one session or takes it away, the
+		-- open one counted in when nothing is yet; a later ⇧-click runs from
+		-- it, as a file manager's.
+		box.toggle = function(id: string)
+			if not marked or not table.find(box.pickable, id) then
+				return
+			end
+			local now = table.clone(marked:peek())
+			if next(now) == nil then
+				local open = selected:peek()
+				if open and table.find(box.pickable, open) then
+					now[open] = true
+				end
+			end
+			now[id] = if now[id] then nil else true
+			anchor = id
+			marked:set(now)
 		end
 		mark = box
 	end
@@ -1262,7 +1282,7 @@ return ui.component(function(props: Props): Node
 				then nil
 				else function(e: PointerEvent)
 					card.hide(true)
-					if e.clicks == 2 and not e.shift and props.on_rename then
+					if e.clicks == 2 and not e.shift and not e.cmd and props.on_rename then
 						ui.after(0, function()
 							session_renaming:set(s.id)
 						end)
@@ -1333,6 +1353,10 @@ return ui.component(function(props: Props): Node
 			end,
 			current = if mark.state and not in_flyout then is_open else nil,
 			on_click = function(e: ClickEvent)
+				if markable() and e.cmd then
+					mark.toggle(s.id)
+					return
+				end
 				if markable() and e.shift then
 					mark.through(s.id)
 					return
