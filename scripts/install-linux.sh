@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-BASE="${ZERON_BASE_URL:-https://zeron.sh}"
+BASE="${ZERON_BASE_URL:?set ZERON_BASE_URL to the release server base URL}"
 
 os="$(uname -s)"
 arch="$(uname -m)"

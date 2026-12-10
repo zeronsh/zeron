@@ -87,13 +87,6 @@ jobs:
       rust-tests: false
       pass-key: ${{ fromJSON(needs.plan.outputs.keys).cursor || '' }}
 
-  edge:
-    needs: [plan, admit]
-    if: fromJSON(needs.plan.outputs.suites).edge
-    uses: ./.github/workflows/preview-tests.yml
-    with:
-      pass-key: ${{ fromJSON(needs.plan.outputs.keys).edge || '' }}
-
   installer:
     needs: [plan, admit]
     if: fromJSON(needs.plan.outputs.suites).installer
@@ -144,12 +137,6 @@ jobs:
     needs: [plan, admit]
     if: fromJSON(needs.plan.outputs.suites).android
     uses: ./.github/workflows/android.yml
-    secrets:
-      ANDROID_KEYSTORE_BASE64: ${{ github.event_name == 'push' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
-      ANDROID_KEYSTORE_PASSWORD: ${{ github.event_name == 'push' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
-      ANDROID_KEY_ALIAS: ${{ github.event_name == 'push' && secrets.ANDROID_KEY_ALIAS || '' }}
-      ANDROID_KEY_PASSWORD: ${{ github.event_name == 'push' && secrets.ANDROID_KEY_PASSWORD || '' }}
-      CLOUDFLARE_API_TOKEN: ${{ github.event_name == 'push' && secrets.CLOUDFLARE_API_TOKEN || '' }}
     with:
       pass-key: ${{ fromJSON(needs.plan.outputs.keys).android || '' }}
 
@@ -163,7 +150,7 @@ jobs:
 
   result:
     name: Full CI result
-    needs: [plan, admit, linux-core, cursor, edge, installer, voice, windows, macos, ios, android, zgx]
+    needs: [plan, admit, linux-core, cursor, installer, voice, windows, macos, ios, android, zgx]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

@@ -1,8 +1,6 @@
-name: Setup sccache on Cloudflare R2
+name: Setup sccache
 description: >-
-  Install pinned sccache v0.21.0 and configure it against https://ci-cache.zeron.sh/sccache
-  (backed by Cloudflare R2). Read-only without write-token (safe for PRs and forks);
-  read-write when write-token is supplied on main/release builds.
+  Install pinned sccache v0.21.0 with a local cache or a supplied WebDAV endpoint.
 
 inputs:
   write-token:
@@ -10,7 +8,7 @@ inputs:
     default: ''
   endpoint:
     description: WebDAV sccache endpoint URL.
-    default: https://ci-cache.zeron.sh/sccache
+    default: ''
   key-prefix:
     description: Prefix inside the R2 cache bucket.
     default: v1
@@ -74,15 +72,18 @@ runs:
 
         conf="$RUNNER_TEMP/sccache.toml"
         umask 077
-        {
-          echo "[cache.webdav]"
-          echo "endpoint = \"${SCCACHE_ENDPOINT_URL}\""
-          echo "key_prefix = \"${SCCACHE_KEY_PREFIX}\""
-          echo "disable_create_dir = true"
-          if [ -n "${SCCACHE_WRITE_TOKEN:-}" ]; then
-            printf 'token = "%s"\n' "$SCCACHE_WRITE_TOKEN"
-          fi
-        } > "$conf"
+        : > "$conf"
+        if [ -n "$SCCACHE_ENDPOINT_URL" ]; then
+          {
+            echo "[cache.webdav]"
+            echo "endpoint = \"${SCCACHE_ENDPOINT_URL}\""
+            echo "key_prefix = \"${SCCACHE_KEY_PREFIX}\""
+            echo "disable_create_dir = true"
+            if [ -n "${SCCACHE_WRITE_TOKEN:-}" ]; then
+              printf 'token = "%s"\n' "$SCCACHE_WRITE_TOKEN"
+            fi
+          } > "$conf"
+        fi
 
         if SCCACHE_CONF="$conf" SCCACHE_IDLE_TIMEOUT=0 "$bin_dir/sccache" --start-server; then
           {
@@ -141,14 +142,17 @@ runs:
         $binDir >> $env:GITHUB_PATH
 
         $conf = Join-Path $env:RUNNER_TEMP 'sccache.toml'
-        $lines = @(
-          '[cache.webdav]'
-          "endpoint = `"$($env:SCCACHE_ENDPOINT_URL)`""
-          "key_prefix = `"$($env:SCCACHE_KEY_PREFIX)`""
-          'disable_create_dir = true'
-        )
-        if ($env:SCCACHE_WRITE_TOKEN) {
-          $lines += "token = `"$($env:SCCACHE_WRITE_TOKEN)`""
+        $lines = @('')
+        if ($env:SCCACHE_ENDPOINT_URL) {
+          $lines = @(
+            '[cache.webdav]'
+            "endpoint = `"$($env:SCCACHE_ENDPOINT_URL)`""
+            "key_prefix = `"$($env:SCCACHE_KEY_PREFIX)`""
+            'disable_create_dir = true'
+          )
+          if ($env:SCCACHE_WRITE_TOKEN) {
+            $lines += "token = `"$($env:SCCACHE_WRITE_TOKEN)`""
+          }
         }
         Set-Content -Encoding utf8NoBOM -LiteralPath $conf -Value $lines
 

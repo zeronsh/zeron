@@ -7,8 +7,7 @@ merge queue commits. The `scope` job selects checks from the changed paths.
 
 - **Engine, CLI and services** runs the Linux core Rust test suite
   (`scripts/ci/test-core.sh`), checks the workspace, and exercises the CLI,
-  engine, sync and updater end-to-end tests. Changes to the edge services run
-  the full coordinator and credential vault unit and Workers runtime suites.
+  engine, sync, direct RPC and updater end-to-end tests.
   Changes to the installer run its Linux smoke test.
 - **Desktop app** builds ZGX on Linux and exercises its plugin unit tests,
   CLI and attachment integration tests, and pinned Luau UI flows.
@@ -54,7 +53,7 @@ nightly schedule, and by manual dispatch. It runs these jobs in order:
 3. **The suites** all start together. Each is a reusable workflow:
    `zgx-tests.yml` (macOS and Linux), `ui-tests.yml` (Linux core tests),
    `windows.yml`, `macos.yml` (macOS and iOS), `voice-tests.yml`,
-   `android.yml`, `preview-tests.yml`, `linux-installer.yml` and
+   `android.yml`, `linux-installer.yml` and
    `cursor-compatibility.yml`.
 4. **Full CI result** passes when no selected suite failed or was cancelled.
 
@@ -63,7 +62,7 @@ nightly schedule, and by manual dispatch. It runs these jobs in order:
 | Suite | Push to `main` |
 |---|---|
 | ZGX desktop app (`zgx-macos`, `zgx-linux`) | `apps/zgx` or crates it/plugin host builds changed |
-| Linux core, Cursor, edge, installer | when their files change |
+| Linux core, Cursor, installer | when their files change |
 | iOS core (Linux) | app or mobile core changed |
 | iOS simulator | with iOS core |
 | Windows tests, macOS | when their files change |

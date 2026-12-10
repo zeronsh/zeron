@@ -18,7 +18,7 @@ RESOURCES = ("total", "macos", "windows")
 ADMIT_PREFIX = "admit"
 UNRESERVED_JOBS = ("plan",)
 RESERVATION = re.compile(r"\b(linux|windows|macos)=(\d+)\b")
-MAX_RESERVATION = {"linux": 10, "windows": 3, "macos": 3}
+MAX_RESERVATION = {"linux": 9, "windows": 3, "macos": 3}
 CREATE_GRACE = 10 * 60
 UNSEEN_GRACE = 90 * 60
 LATE_JOBS = {"linux": 2, "windows": 0, "macos": 0}

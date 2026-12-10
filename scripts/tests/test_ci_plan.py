@@ -102,10 +102,9 @@ class PlanTests(unittest.TestCase):
         self.assertNotIn("zgx", selected(plan.plan(files("crates/mobile/src/lib.rs"), "fast", zgx=zgx)))
         self.assertIn("zgx", selected(plan.plan(files("crates/visual/src/lib.rs"), "fast")))
 
-    def test_edge_and_installer(self):
-        self.assertEqual(selected(plan.plan(files("edge/src/coordinator.ts"), "fast")), {"edge"})
-        self.assertEqual(selected(plan.plan(files("edge/src/install.sh"), "fast")), {"edge", "installer"})
-        self.assertFalse(plan.plan(files("edge/package-lock.json"), "full")["macos"])
+    def test_installer(self):
+        self.assertEqual(selected(plan.plan(files("scripts/install-linux.sh"), "fast")), {"installer"})
+        self.assertFalse(plan.plan(files("scripts/install-linux.sh"), "full")["macos"])
 
     def test_version_bumps_select_nothing(self):
         bump = [{"filename": "Cargo.toml", "patch": '@@ -37 +37 @@\n-version = "0.2.126"\n+version = "0.2.127"'},
@@ -165,7 +164,6 @@ class WorkflowConsistencyTests(unittest.TestCase):
     SUITES = {
         "core": ("ui-tests.yml", ["core-tests"]),
         "cursor": ("cursor-compatibility.yml", ["cursor-compatibility"]),
-        "edge": ("preview-tests.yml", ["edge"]),
         "installer": ("linux-installer.yml", ["desktop-entry"]),
         "voice": ("voice-tests.yml", ["offline-linux", "windows-runtime"]),
         "windows": ("windows.yml", ["tests", "app"]),

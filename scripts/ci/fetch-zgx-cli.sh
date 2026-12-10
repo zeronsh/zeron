@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Fetch prebuilt zgx CLI from https://ci-cache.zeron.sh/tools/, falling back to
-# building from the rev pinned in apps/zgx/Cargo.toml (and uploading to R2 when
-# CI_CACHE_WRITE_TOKEN is set on main).
+# Use a configured artifact cache or build the pinned zgx CLI from source.
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 rev="${1:-$(sed -n 's/^zgx = .*rev = "\([0-9a-f]*\)".*/\1/p' "$root/apps/zgx/Cargo.toml")}"
@@ -21,13 +19,13 @@ esac
 
 dest="${ZGX_CLI_ROOT:-$HOME/zgx-cli}"
 mkdir -p "$dest"
-cache_base="${CI_CACHE_URL:-https://ci-cache.zeron.sh}"
+cache_base="${CI_CACHE_URL:-}"
 artifact="zgx-cli-${os}-${arch}-${rev}.tar.gz"
 url="${cache_base}/tools/${artifact}"
 
 tmp="${RUNNER_TEMP:-/tmp}/${artifact}.download"
 rm -f "$tmp"
-if curl --proto '=https' --tlsv1.2 -fsSL --retry 2 --max-time 60 -o "$tmp" "$url" \
+if [ -n "$cache_base" ] && curl --proto '=https' --tlsv1.2 -fsSL --retry 2 --max-time 60 -o "$tmp" "$url" \
   && tar -xzf "$tmp" -C "$dest" \
   && [ -x "$dest/bin/zgx" ]; then
   rm -f "$tmp"
@@ -36,14 +34,14 @@ if curl --proto '=https' --tlsv1.2 -fsSL --retry 2 --max-time 60 -o "$tmp" "$url
 fi
 rm -f "$tmp"
 
-echo "No prebuilt zgx CLI at ${url}; building from git rev ${rev}..."
+echo "Building zgx CLI from git rev ${rev}..."
 rm -rf "$dest/bin"
 target_dir="${RUNNER_TEMP:-/tmp}/zgx-cli-target"
 CARGO_TARGET_DIR="$target_dir" cargo install --locked \
   --git https://github.com/zeronsh/zgx --rev "$rev" \
   zgx-script --bin zgx --features inspect --root "$dest"
 
-if [ -n "${CI_CACHE_WRITE_TOKEN:-}" ]; then
+if [ -n "$cache_base" ] && [ -n "${CI_CACHE_WRITE_TOKEN:-}" ]; then
   tarball="${RUNNER_TEMP:-/tmp}/${artifact}"
   tar -czf "$tarball" -C "$dest" bin/zgx
   if curl --proto '=https' --tlsv1.2 -fsS --connect-timeout 15 --max-time 120 -X PUT \

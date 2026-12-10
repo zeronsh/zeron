@@ -82,8 +82,8 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           cargo nextest run --config-file scripts/ci/nextest.toml --locked --no-fail-fast \
-            -p zeron-engine --lib --test plugin_services \
-            -E 'binary(plugin_services) | test(/plugins::/)'
+            -p zeron-engine --lib \
+            -E 'test(/plugins::/)'
       - name: Compiler cache stats
         if: always()
         run: sccache --show-stats || true

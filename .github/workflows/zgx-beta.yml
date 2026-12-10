@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   version:
-    if: github.repository == 'zeronsh/zeron' && vars.ZGX_BETA_ENABLED == 'true'
+    if: vars.ZGX_BETA_ENABLED == 'true'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -33,6 +33,7 @@ jobs:
       - name: version (beta-v<workspace version>-beta.<n>, newer than stable)
         id: version
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION_INPUT: ${{ inputs.version }}
         run: |
           workspace="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
@@ -49,7 +50,7 @@ jobs:
           case "$number" in
             ''|*[!0-9]*) echo "the beta number '$number' is not a number"; exit 1 ;;
           esac
-          stable="$(curl -fsS --retry 3 https://zeron.sh/releases/latest.txt)"
+          stable="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName | ltrimstr("v")')"
           if [ "$(printf '%s\n%s\n' "$stable" "$workspace" | sort -V | tail -1)" != "$workspace" ] || [ "$stable" = "$workspace" ]; then
             echo "the workspace's $workspace isn't newer than stable $stable: bump it first"; exit 1
           fi
@@ -65,7 +66,7 @@ jobs:
     with:
       version: ${{ needs.version.outputs.version }}
       platforms: ${{ github.event_name == 'push' && 'macos linux windows' || inputs.platforms }}
-      windows-feed: https://zeron.sh/releases
+      windows-feed: ${{ format('https://github.com/{0}/releases/latest/download', github.repository) }}
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/beta-v')
@@ -128,42 +129,3 @@ jobs:
           test "$(gh api "$endpoint" --jq '.draft')" = false
           test "$(gh api "$endpoint" --jq '.prerelease')" = true
           test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" != "$GITHUB_REF_NAME"
-
-  channel:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/beta-v')
-    needs: [version, build, release]
-    runs-on: ubuntu-latest
-    environment: cloudflare
-    env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: b57dde68ee5964dccc025437b5478a5b
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          path: dist
-          merge-multiple: true
-      - name: the manifest the release carries
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern beta-manifest.json --dir .
-      - name: upload to R2 (zeron.sh/releases/beta/*)
-        if: env.CLOUDFLARE_API_TOKEN != ''
-        run: |
-          put() {
-            case "$1" in
-              beta/?*) ;;
-              *) echo "refusing to write $1: only beta/* is this workflow's"; exit 1 ;;
-            esac
-            for attempt in 1 2 3 4 5; do
-              npx wrangler@4 r2 object put "comet-native-releases/$1" --file "$2" --remote && return 0
-              echo "upload of $1 failed (attempt $attempt), retrying" >&2
-              sleep $((attempt * 10))
-            done
-            return 1
-          }
-          for f in dist/*; do
-            put "beta/$(basename "$f")" "$f"
-          done
-          VERSION="${GITHUB_REF_NAME#beta-v}"
-          put "beta/manifest-$VERSION.json" beta-manifest.json
-          put beta/manifest.json beta-manifest.json

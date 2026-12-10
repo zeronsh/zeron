@@ -23,7 +23,6 @@ jobs:
       engine: ${{ steps.paths.outputs.engine }}
       desktop: ${{ steps.paths.outputs.desktop }}
       native: ${{ steps.paths.outputs.native }}
-      edge: ${{ steps.paths.outputs.edge }}
       installer: ${{ steps.paths.outputs.installer }}
       windows-package: ${{ steps.paths.outputs.windows-package }}
       ios: ${{ steps.paths.outputs.ios }}
@@ -61,8 +60,7 @@ jobs:
             apps/zgx/src apps/zgx/native apps/zgx/pixels apps/zgx/assets apps/zgx/.cargo \
             apps/zgx/build.rs apps/zgx/Cargo.toml apps/zgx/Cargo.lock \
             dist/macos scripts/package-zgx-macos.sh scripts/ci/ghostty-cache.sh .github/actions/setup-sccache "${windows_package_paths[@]}"
-          scope edge edge apps/card-web
-          scope installer edge/src/install.sh scripts/package-linux.sh scripts/test-linux-desktop-entry.sh dist/zeron.desktop dist/zeron.png scripts/ci/apt-install.sh
+          scope installer scripts/install-linux.sh scripts/package-linux.sh scripts/test-linux-desktop-entry.sh dist/zeron.desktop dist/zeron.png scripts/ci/apt-install.sh
           scope windows-package "${windows_package_paths[@]}"
           mobile_paths=("${toolchain_paths[@]}" crates/mobile crates/mobile-bindgen crates/client assets/fonts .github/actions/setup-sccache)
           scope ios "${mobile_paths[@]}" crates/text apps/ios scripts/ios .github/workflows/macos.yml
@@ -74,7 +72,7 @@ jobs:
   engine:
     name: Engine, CLI and services
     needs: scope
-    if: needs.scope.outputs.engine == 'true' || needs.scope.outputs.edge == 'true' || needs.scope.outputs.installer == 'true'
+    if: needs.scope.outputs.engine == 'true' || needs.scope.outputs.installer == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     env:
@@ -95,7 +93,7 @@ jobs:
         if: needs.scope.outputs.engine == 'true'
         run: |
           scripts/ci/test-core.sh -p zeron \
-            --test background_engine --test cli --test e2e \
+            --test background_engine --test cli --test direct_engine --test e2e \
             --test transport_reliability --test update_transaction
       - name: Check the full workspace
         if: needs.scope.outputs.engine == 'true'
@@ -103,29 +101,6 @@ jobs:
       - name: Compiler cache stats
         if: always() && needs.scope.outputs.engine == 'true'
         run: sccache --show-stats || true
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        if: needs.scope.outputs.edge == 'true'
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: |
-            edge/package-lock.json
-            edge/vault/package-lock.json
-      - name: Exercise the coordinator and card pages
-        if: needs.scope.outputs.edge == 'true'
-        working-directory: edge
-        run: |
-          npm ci
-          npm run typecheck
-          npm run build
-          npm test
-      - name: Exercise the credential vault
-        if: needs.scope.outputs.edge == 'true'
-        working-directory: edge/vault
-        run: |
-          npm ci
-          npm run typecheck
-          npm test
       - name: Exercise the Linux installers
         if: needs.scope.outputs.installer == 'true'
         run: |
@@ -294,7 +269,7 @@ jobs:
         env:
           SCOPE: ${{ needs.scope.result }}
           ENGINE: ${{ needs.engine.result }}
-          ENGINE_NEEDED: ${{ needs.scope.outputs.engine == 'true' || needs.scope.outputs.edge == 'true' || needs.scope.outputs.installer == 'true' }}
+          ENGINE_NEEDED: ${{ needs.scope.outputs.engine == 'true' || needs.scope.outputs.installer == 'true' }}
           DESKTOP: ${{ needs.desktop.result }}
           DESKTOP_NEEDED: ${{ needs.scope.outputs.desktop }}
           NATIVE: ${{ needs.native.result }}

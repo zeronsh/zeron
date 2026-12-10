@@ -1,10 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Restore or save ~/Library/Caches/zgx-ghostty in Cloudflare R2 (ci-cache.zeron.sh/blobs)
-# so this ~485 MB cache never counts against GitHub's 10 GB Actions cache limit.
+# Restore or save the Ghostty build cache using a configured artifact cache.
 
 mode="${1:-}"
+cache_base="${CI_CACHE_URL:-}"
+case "$mode" in
+  restore|save) ;;
+  *) echo "usage: $0 restore | save" >&2; exit 2 ;;
+esac
+if [ -z "$cache_base" ]; then
+  if [ "$mode" = restore ] && [ -n "${GITHUB_OUTPUT:-}" ]; then
+    echo "hit=false" >> "$GITHUB_OUTPUT"
+  fi
+  exit 0
+fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 lock="$root/apps/zgx/Cargo.lock"
 if command -v sha256sum >/dev/null 2>&1; then
@@ -14,7 +24,6 @@ else
 fi
 
 cache_dir="$HOME/Library/Caches/zgx-ghostty"
-cache_base="${CI_CACHE_URL:-https://ci-cache.zeron.sh}"
 artifact="zgx-ghostty-${hash}.tar.gz"
 url="${cache_base}/blobs/${artifact}"
 marker="${RUNNER_TEMP:-/tmp}/zgx-ghostty-r2-hit"
@@ -66,9 +75,5 @@ case "$mode" in
       echo "::notice::Skipped or failed upload of ${artifact} to ${url}"
     fi
     rm -f "$tarball"
-    ;;
-  *)
-    echo "usage: $0 restore | save" >&2
-    exit 2
     ;;
 esac
