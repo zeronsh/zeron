@@ -209,6 +209,25 @@ pub(crate) fn checked(mut trigger: Trigger) -> Result<Trigger, String> {
     }
 }
 
+/// The `wake` a schedule trigger is to an older app (`None`: it can't say
+/// it: another source or action, a rule, or off).
+fn wake_of(trigger: &Trigger, last_woke_at: Option<DateTime<Utc>>) -> Option<WakeSchedule> {
+    match (&trigger.source, &trigger.then) {
+        (TriggerSource::Schedule { every_minutes, at, weekdays_only, .. }, TriggerThen::Wake { prompt })
+            if trigger.enabled && trigger.gate.is_none() =>
+        {
+            Some(WakeSchedule {
+                every_minutes: *every_minutes,
+                at: at.clone(),
+                weekdays_only: *weekdays_only,
+                prompt: prompt.clone(),
+                last_woke_at,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// The schedule trigger a bot's `wake` reads as (`existing`: the one read
 /// before, its zone and creation kept).
 fn trigger_of_wake(bot: &Orchestrator, wake: &WakeSchedule, existing: Option<&Trigger>, now: DateTime<Utc>) -> Trigger {
@@ -232,20 +251,27 @@ fn trigger_of_wake(bot: &Orchestrator, wake: &WakeSchedule, existing: Option<&Tr
     }
 }
 
-/// Read once (and again when an older app changed it): the `wake` of each
-/// bot in `bots` into its schedule trigger.
+/// Read (and again when an older app changed it): the `wake` of each bot in
+/// `bots` into its schedule trigger, and its own flow into its first flow.
+/// Each copy is kept equal to the other both ways (`putTrigger` writes the
+/// wake back), so neither drifts or loops; one the person deleted stays
+/// deleted.
 fn read_wakes(orchestration: &Orchestration, bots: &[String], now: DateTime<Utc>) {
     orchestration.workspace().write_orchestration(|doc| {
         for id in bots {
             let Some(bot) = doc.orchestrator(id) else { continue };
+            super::flow::read_legacy(doc, &bot, now);
             let Some(wake) = bot.wake.as_ref() else { continue };
             let existing = doc.trigger(&wake_trigger_id(id));
-            let read = trigger_of_wake(&bot, wake, existing.as_ref(), now);
-            let same = existing.as_ref().is_some_and(|t| {
-                t.source == read.source && t.then == read.then && t.enabled && !t.archived && t.gate.is_none()
-            });
-            if same {
+            let mut read = trigger_of_wake(&bot, wake, existing.as_ref(), now);
+            // (The same already, or deleted by the person: never brought
+            // back; what only the trigger says, its switch and rule, kept.)
+            if existing.as_ref().is_some_and(|t| t.archived || (t.source == read.source && t.then == read.then)) {
                 continue;
+            }
+            if let Some(t) = &existing {
+                read.enabled = t.enabled;
+                read.gate = t.gate.clone();
             }
             doc.upsert_trigger(&read);
             if doc.trigger_state(&read.id).is_none()
@@ -542,7 +568,7 @@ pub(crate) fn wake_due(orchestration: &Orchestration, rpc: &crate::rpc::EngineRp
         let with_wake = s
             .orchestrators
             .iter()
-            .filter(|o| o.kind == OrchestratorKind::Standard && !o.archived && o.wake.is_some())
+            .filter(|o| o.kind == OrchestratorKind::Standard && !o.archived && (o.wake.is_some() || o.workflow.is_some()))
             .map(|o| o.id.clone())
             .collect();
         let last = |id: &str| s.trigger_states.iter().find(|st| st.trigger_id == id).and_then(|st| st.last_fired_at);
@@ -726,9 +752,14 @@ impl crate::rpc::EngineRpc {
             trigger.updated_at = now;
             trigger.archived = false;
             doc.upsert_trigger(&trigger);
-            if trigger.id == wake_trigger_id(&bot.id) && bot.wake.take().is_some() {
-                bot.updated_at = now;
-                doc.upsert_orchestrator(&bot);
+            // (Its bot's wake, for older apps, says the same.)
+            if trigger.id == wake_trigger_id(&bot.id) {
+                let wake = wake_of(&trigger, bot.wake.as_ref().and_then(|w| w.last_woke_at));
+                if wake != bot.wake {
+                    bot.wake = wake;
+                    bot.updated_at = now;
+                    doc.upsert_orchestrator(&bot);
+                }
             }
             Ok(())
         })?;

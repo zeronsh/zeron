@@ -181,20 +181,37 @@ impl EngineRpc {
             OrchestrateOp::RemoveCrew { orchestrator_id } => {
                 // Its threads released first (kept for history, top-level
                 // chats again), then the crew itself.
-                orch.workspace().write_orchestration(|doc| -> Result<(), RpcError> {
+                orch.workspace().write_orchestration(|doc| -> Result<Vec<String>, RpcError> {
                     let mut row = standard_bot(doc, &orchestrator_id)?;
-                    if row.flow_run.as_ref().is_some_and(|r| matches!(r.state, RunState::Running | RunState::Blocked)) {
-                        return Err(failed("Its flow is running: stop it first"));
+                    let live = |r: &zeron_proto::orchestration::flow::FlowRun| {
+                        matches!(r.state, RunState::Running | RunState::Blocked) && r.flow.nodes.iter().any(|n| n.kind.is_role())
+                    };
+                    let running = row.flow_run.as_ref().is_some_and(live)
+                        || doc.read_current_flow_runs().iter().any(|r| r.bot_id == orchestrator_id && live(r));
+                    if running {
+                        return Err(failed("A flow with crew steps is running: stop it first"));
                     }
+                    let mut released = Vec::new();
                     for mut member in doc.read_crew().into_iter().filter(|m| m.orchestrator_id == orchestrator_id && !m.released) {
                         member.released = true;
                         doc.upsert_crew_member(&member);
                         doc.set_chat_parent(&member.chat_id, None).map_err(|e| failed(e.to_string()))?;
+                        released.push(member.chat_id);
                     }
                     if row.crew.is_some() {
                         row.crew = None;
                         row.updated_at = now;
                         doc.upsert_orchestrator(&row);
+                    }
+                    Ok(released)
+                })
+                .and_then(|released| {
+                    // A thread at work stops: what it does now was the bot's
+                    // to judge, and it is the person's chat again.
+                    for chat in released.iter().filter(|c| chat_status(self, c) != SessionStatus::Idle) {
+                        self.doc_host_ref()
+                            .queue_command_with_transfers(chat, zeron_doc::SessionCommandPayload::Interrupt {}, Vec::new())
+                            .map_err(|e| failed(e.to_string()))?;
                     }
                     Ok(())
                 })?;
@@ -278,11 +295,16 @@ impl EngineRpc {
                     if let Some(archived) = archived {
                         row.archived = archived;
                     }
+                    let flow_changed = workflow.is_some();
                     if let Some(workflow) = workflow {
                         row.workflow = workflow;
                     }
                     row.updated_at = now;
                     doc.upsert_orchestrator(&row);
+                    // (Its flow shows as a flow row at once.)
+                    if flow_changed {
+                        super::flow::read_legacy(doc, &row, now);
+                    }
                     Ok::<_, RpcError>(())
                 })?;
                 // Resumed: the messages other bots sent it meanwhile go on.

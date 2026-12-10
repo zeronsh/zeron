@@ -100,8 +100,8 @@ impl Role {
     pub fn offers(&self, tool: &str) -> bool {
         match tool {
             ASK | PROGRESS => true,
-            // (A bot: a step of its own flow.)
-            REPORT => matches!(self, Role::Crew { .. } | Role::Bot { .. }),
+            // (A bot, an orchestrator: a bot step of its own flow.)
+            REPORT => matches!(self, Role::Crew { .. } | Role::Bot { .. } | Role::Orchestrator { .. }),
             BOARD | ITEM_UPSERT | ITEM_CLOSE => {
                 matches!(self, Role::Orchestrator { .. } | Role::Bot { .. } | Role::BrainDump { .. })
             }
@@ -1725,7 +1725,7 @@ mod tests {
         assert_eq!(offered(&Role::Crew { orchestrator_id: "o".into() }), vec![REPORT, ASK, PROGRESS, SCRATCHPAD_READ]);
         assert_eq!(
             offered(&Role::Orchestrator { id: "o".into() }),
-            vec![ASK, BOARD, ITEM_UPSERT, ITEM_CLOSE, CREW_ADD, CREW_RELEASE, NOTES_SET, PROGRESS, ANSWER_ASK, SCRATCHPAD_READ]
+            vec![REPORT, ASK, BOARD, ITEM_UPSERT, ITEM_CLOSE, CREW_ADD, CREW_RELEASE, NOTES_SET, PROGRESS, ANSWER_ASK, SCRATCHPAD_READ]
         );
         assert_eq!(
             offered(&Role::Bot { id: "o".into() }),

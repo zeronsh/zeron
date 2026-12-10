@@ -72,13 +72,16 @@ pub(crate) fn legacy_flow_id(bot: &str) -> String {
     format!("flow-{bot}")
 }
 
-/// Read once (and again when an older app changed it): `bot`'s own flow
-/// into its first flow row.
+/// Read (and again when an older app changed it): `bot`'s own flow into
+/// its first flow row, so it shows as a flow at once. The flow row and the
+/// bot's own are kept equal both ways (`putFlow` writes both), so neither
+/// can drift or loop; one the person deleted stays deleted.
 pub(crate) fn read_legacy(doc: &mut zeron_doc::RegistryDoc, bot: &zeron_proto::orchestration::Orchestrator, now: DateTime<Utc>) {
     let Some(workflow) = &bot.workflow else { return };
     let id = legacy_flow_id(&bot.id);
     let existing = doc.flow(&id);
-    if existing.as_ref().is_some_and(|f| f.workflow == *workflow && !f.archived) {
+    // (The same already, or deleted by the person: never brought back.)
+    if existing.as_ref().is_some_and(|f| f.workflow == *workflow || f.archived) {
         return;
     }
     doc.upsert_flow(&model::Flow {
@@ -241,10 +244,14 @@ impl EngineRpc {
             let flows: Vec<model::Flow> = doc.read_flows().into_iter().filter(|f| f.bot_id == id && !f.archived).collect();
             let chosen = match flow_id {
                 Some(fid) => flows.into_iter().find(|f| f.id == fid).ok_or_else(|| failed(format!("{} has no flow {fid}", row.name)))?,
+                // (An older app means the bot's own flow when it has one.)
                 None => match flows.len() {
                     0 => return Err(failed(format!("{} has no flow", row.name))),
                     1 => flows.into_iter().next().unwrap(),
-                    _ => return Err(failed(format!("{} has several flows: say which", row.name))),
+                    _ => match flows.into_iter().find(|f| f.id == legacy_flow_id(id) && row.workflow.is_some()) {
+                        Some(legacy) => legacy,
+                        None => return Err(failed(format!("{} has several flows: say which", row.name))),
+                    },
                 },
             };
             if !chosen.enabled {

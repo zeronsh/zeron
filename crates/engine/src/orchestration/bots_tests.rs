@@ -1061,3 +1061,69 @@ async fn a_mention_follows_the_senders_grant_the_rule_and_only_a_send_that_was_m
     assert_eq!(sent(&core, &m).len(), 1);
     core.sessions.shutdown().await;
 }
+
+#[tokio::test]
+async fn an_orchestrator_finishes_a_bot_step_and_keeps_its_crew_while_a_crew_flow_runs() {
+    use zeron_proto::orchestration::flow::RunState;
+    let (_temp, core) = core().await;
+    let o = remote_bot(&core, "Ops", true).await;
+    put_flow(&core, &o, "sum", one_step("Sum", "bot", json!({}))).await;
+    put_flow(&core, &o, "build", one_step("Build", "worker", json!({}))).await;
+    let start = |flow: &str| json!({"op":"startFlow","orchestratorId":o,"flowId":flow,"task":"Today"});
+    let run = call(&core, Caller::Local, methods::ORCHESTRATE, start("sum")).await.unwrap()["run"].as_str().unwrap().to_owned();
+    let card = run_of(&core, &run).cards["2"].clone();
+    op(&core, agent(&o), json!({"op":"report","state":"done","summary":"Summed","itemId":card})).await.unwrap();
+    assert_eq!(run_of(&core, &run).state, RunState::Finished);
+    // A flow with a crew step runs: its crew can't be taken away under it.
+    let build = call(&core, Caller::Local, methods::ORCHESTRATE, start("build")).await.unwrap()["run"].as_str().unwrap().to_owned();
+    let refused = op(&core, Caller::Local, json!({"op":"removeCrew","orchestratorId":o})).await.unwrap_err();
+    assert!(refused.contains("crew steps is running"), "{refused}");
+    op(&core, Caller::Local, json!({"op":"stopFlow","orchestratorId":o,"runId":build})).await.unwrap();
+    op(&core, Caller::Local, json!({"op":"removeCrew","orchestratorId":o})).await.unwrap();
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_orchestrators_own_flow_is_a_flow_at_once_and_its_copies_never_drift_or_come_back() {
+    let (_temp, core) = core().await;
+    let o = remote_bot(&core, "Ops", true).await;
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":o,"workflow":one_step("Review", "worker", json!({}))}))
+        .await
+        .unwrap();
+    let legacy = super::flow::legacy_flow_id(&o);
+    assert!(core.orchestration.state().flows.iter().any(|f| f.id == legacy), "shown before any run");
+    // A second flow: an older app's start without a flow id means its own.
+    put_flow(&core, &o, "other", one_step("Other", "worker", json!({}))).await;
+    let run = call(&core, Caller::Local, methods::ORCHESTRATE, json!({"op":"startFlow","orchestratorId":o,"task":"T"})).await.unwrap();
+    assert_eq!(run_of(&core, run["run"].as_str().unwrap()).flow_id, legacy);
+    op(&core, Caller::Local, json!({"op":"stopFlow","orchestratorId":o})).await.unwrap();
+    // Deleted: an older app writing the flow back doesn't bring it back.
+    op(&core, Caller::Local, json!({"op":"deleteFlow","id":legacy})).await.unwrap();
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":o,"workflow":one_step("Review", "worker", json!({}))}))
+        .await
+        .unwrap();
+    assert!(core.workspace.read_orchestration_with(|doc| doc.flow(&legacy)).unwrap().archived);
+    // Its wake: the trigger edited, the wake says the same; read again,
+    // nothing changes; switched off, the wake goes, and isn't brought back.
+    let rpc = core.rpc_service();
+    let here = op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"Here","goal":"g","deviceId":core.device_id})).await.unwrap();
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":here,"wake":{"everyMinutes":30,"prompt":"check"}})).await.unwrap();
+    super::wake::wake_due(&core.orchestration, &rpc, chrono::Utc::now());
+    let id = super::wake::wake_trigger_id(&here);
+    let mut trigger = core.workspace.read_orchestration_with(|doc| doc.trigger(&id)).unwrap();
+    trigger.then = zeron_proto::orchestration::TriggerThen::Wake { prompt: "look again".into() };
+    op(&core, Caller::Local, json!({"op":"putTrigger","trigger":trigger})).await.unwrap();
+    assert_eq!(core.orchestration.orchestrator(&here).unwrap().wake.unwrap().prompt, "look again");
+    let before = core.workspace.read_orchestration_with(|doc| doc.trigger(&id)).unwrap();
+    super::wake::wake_due(&core.orchestration, &rpc, chrono::Utc::now() + chrono::Duration::minutes(1));
+    assert_eq!(core.workspace.read_orchestration_with(|doc| doc.trigger(&id)).unwrap().updated_at, before.updated_at);
+    let mut off = before.clone();
+    off.enabled = false;
+    op(&core, Caller::Local, json!({"op":"putTrigger","trigger":off})).await.unwrap();
+    assert!(core.orchestration.orchestrator(&here).unwrap().wake.is_none());
+    op(&core, Caller::Local, json!({"op":"deleteTrigger","id":id})).await.unwrap();
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":here,"wake":{"everyMinutes":30,"prompt":"old"}})).await.unwrap();
+    super::wake::wake_due(&core.orchestration, &rpc, chrono::Utc::now() + chrono::Duration::hours(1));
+    assert!(core.workspace.read_orchestration_with(|doc| doc.trigger(&id)).unwrap().archived);
+    core.sessions.shutdown().await;
+}
