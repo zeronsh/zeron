@@ -521,7 +521,6 @@ pub(crate) fn start(orchestration: Orchestration) {
     run.spawn(async move {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut github = GithubPolls::default();
         let mut started = false;
         loop {
             tick.tick().await;
@@ -540,8 +539,24 @@ pub(crate) fn start(orchestration: Orchestration) {
             wake_due(&orchestration, &rpc, now);
             reconcile(&orchestration, &rpc, now);
             tracing::debug!(target: "perf", what = "wake_tick", us = perf_t.elapsed().as_micros() as u64);
-            github.poll(&orchestration, &rpc, now).await;
             super::actions::apply_resolutions(&orchestration, &rpc, now).await;
+        }
+    });
+    // GitHub's polls, on a loop of their own.
+    let polls = run.clone();
+    run.spawn(async move {
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last = HashMap::new();
+        loop {
+            tick.tick().await;
+            let Some(rpc) = polls.rpc() else {
+                if std::sync::Arc::strong_count(&polls.inner) <= 1 {
+                    break;
+                }
+                continue;
+            };
+            poll_github(&polls, &rpc, &mut last, Utc::now()).await;
         }
     });
 }
@@ -811,81 +826,70 @@ fn failed(message: impl Into<String>) -> RpcError {
 
 // ── GitHub ──────────────────────────────────────────────────────────────────
 
-/// What the host keeps of each GitHub trigger between polls: when it last
-/// looked, the newest time it saw, and the events it let through.
-#[derive(Default)]
-struct GithubPolls {
-    by_trigger: HashMap<String, GithubPoll>,
+/// Poll every GitHub trigger of the bots hosted here, each at most every
+/// [`GITHUB_EVERY`], all at once: on a loop of their own, so a slow `gh`
+/// never holds up schedules or approvals.
+async fn poll_github(orchestration: &Orchestration, rpc: &crate::rpc::EngineRpc, last: &mut HashMap<String, DateTime<Utc>>, now: DateTime<Utc>) {
+    let triggers: Vec<Trigger> = orchestration.scan(|s| {
+        s.triggers.iter().filter(|t| t.enabled && matches!(t.source, TriggerSource::Github { .. })).cloned().collect()
+    });
+    last.retain(|id, _| triggers.iter().any(|t| t.id == *id));
+    let due: Vec<Trigger> = triggers
+        .into_iter()
+        .filter(|t| hosted_here(orchestration, &t.bot_id) && last.get(&t.id).is_none_or(|at| now - *at >= GITHUB_EVERY))
+        .collect();
+    for t in &due {
+        last.insert(t.id.clone(), now);
+    }
+    let polls = due.into_iter().map(|trigger| async move {
+        let TriggerSource::Github { repo, event } = &trigger.source else { return };
+        let found = github_events(repo, event).await;
+        github_found(orchestration, rpc, &trigger, found, now);
+    });
+    futures::future::join_all(polls).await;
 }
 
-struct GithubPoll {
-    at: DateTime<Utc>,
-    since: DateTime<Utc>,
-    seen: std::collections::HashSet<String>,
-}
-
-impl GithubPolls {
-    async fn poll(&mut self, orchestration: &Orchestration, rpc: &crate::rpc::EngineRpc, now: DateTime<Utc>) {
-        let triggers: Vec<(Trigger, Option<DateTime<Utc>>)> = orchestration.scan(|s| {
-            s.triggers
-                .iter()
-                .filter(|t| t.enabled && matches!(t.source, TriggerSource::Github { .. }))
-                .map(|t| (t.clone(), s.trigger_states.iter().find(|st| st.trigger_id == t.id).map(|st| st.updated_at)))
-                .collect()
-        });
-        self.by_trigger.retain(|id, _| triggers.iter().any(|(t, _)| t.id == *id));
-        for (trigger, recorded) in triggers {
-            if !hosted_here(orchestration, &trigger.bot_id) {
-                continue;
-            }
-            let Some(bot) = orchestration.orchestrator(&trigger.bot_id) else { continue };
-            // (From its last edit or record on: nothing older fires.)
-            let start = recorded.map_or(trigger.updated_at, |r| r.max(trigger.updated_at));
-            let poll = self.by_trigger.entry(trigger.id.clone()).or_insert_with(|| GithubPoll {
-                at: now - GITHUB_EVERY,
-                since: start,
-                seen: Default::default(),
-            });
-            poll.since = poll.since.max(trigger.updated_at);
-            if now - poll.at < GITHUB_EVERY {
-                continue;
-            }
-            poll.at = now;
-            let TriggerSource::Github { repo, event } = &trigger.source else { continue };
-            let found = match github_events(repo, event).await {
-                Ok(found) => found,
-                Err(error) => {
-                    tracing::debug!(trigger = %trigger.id, %error, "github trigger: poll failed");
-                    continue;
-                }
-            };
-            let gate = trigger.gate.clone().unwrap_or_default();
-            let mut found: Vec<Found> = found.into_iter().filter(|f| f.at > poll.since).collect();
-            found.sort_by_key(|f| f.at);
-            for f in found {
-                poll.since = poll.since.max(f.at);
-                let key = gate.key(&f.payload).unwrap_or_else(|| f.key.clone());
-                let result = if !poll.seen.insert(key) {
-                    Some("a repeat")
-                } else if !gate.passes(&f.payload) {
-                    Some("didn't match its rule")
-                } else {
-                    None
-                };
-                match result {
-                    Some(reason) => record(orchestration, &trigger, &TriggerResult::Skipped { reason: reason.into() }, &f.summary, now),
-                    None => {
-                        let firing = Firing { trigger: trigger.clone(), bot: bot.clone() };
-                        let event = format!("[GitHub {event} on {repo}] {}", f.summary);
-                        fire(orchestration, rpc, &firing, Some(&event), injected::EXTERNAL, false, now);
-                    }
-                }
-            }
+/// What a poll of `trigger` found, worked through on its bot's host: each
+/// event it hasn't seen (by its own id, kept in the bot's chat doc), from
+/// after the trigger was last written, past its rule, fires; `gh` failing
+/// shows on the trigger as why it couldn't look.
+pub(crate) fn github_found(orchestration: &Orchestration, rpc: &crate::rpc::EngineRpc, trigger: &Trigger, found: Result<Vec<Found>, String>, now: DateTime<Utc>) {
+    let skipped = |reason: String| TriggerResult::Skipped { reason };
+    let found = match found {
+        Ok(found) => found,
+        Err(why) => return record(orchestration, trigger, &skipped(why), "", now),
+    };
+    let Some(bot) = orchestration.orchestrator(&trigger.bot_id) else { return };
+    let Ok(handle) = rpc.doc_host_ref().open(&bot.id) else { return };
+    let seen: std::collections::HashSet<String> = handle.doc().seen_events(&trigger.id).into_iter().collect();
+    let gate = trigger.gate.clone().unwrap_or_default();
+    let mut fresh: Vec<Found> = found.into_iter().filter(|f| f.at > trigger.updated_at && !seen.contains(&f.key)).collect();
+    fresh.sort_by_key(|f| f.at);
+    if fresh.is_empty() {
+        return;
+    }
+    let ids: Vec<String> = fresh.iter().map(|f| f.key.clone()).collect();
+    if handle.doc().note_seen_events(&trigger.id, &ids).is_err() {
+        return;
+    }
+    let mut keys = std::collections::HashSet::new();
+    for f in fresh {
+        let key = gate.key(&f.payload).unwrap_or_else(|| f.key.clone());
+        if !keys.insert(key) {
+            record(orchestration, trigger, &skipped("a repeat".into()), &f.summary, now);
+        } else if !gate.passes(&f.payload) {
+            record(orchestration, trigger, &skipped("didn't match its rule".into()), &f.summary, now);
+        } else {
+            let TriggerSource::Github { repo, event } = &trigger.source else { return };
+            let firing = Firing { trigger: trigger.clone(), bot: bot.clone() };
+            let event = format!("[GitHub {event} on {repo}] {}", f.summary);
+            fire(orchestration, rpc, &firing, Some(&event), injected::EXTERNAL, false, now);
         }
     }
 }
 
-/// One thing a GitHub source found.
+/// One thing a GitHub source found: when (a run's last change, else its
+/// creation), its own id, a line on it, and the whole of it for the rule.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Found {
     pub at: DateTime<Utc>,
@@ -894,26 +898,47 @@ pub(crate) struct Found {
     pub payload: serde_json::Value,
 }
 
-/// The newest of `event` on `repo`, as `gh` lists them.
+/// The most pages of a hundred a poll reads.
+const GITHUB_PAGES: usize = 3;
+
+/// The newest of `event` on `repo`, as `gh` lists them (up to
+/// [`GITHUB_PAGES`] pages of a hundred). `Err`: why `gh` couldn't, in
+/// plain words.
 async fn github_events(repo: &str, event: &str) -> Result<Vec<Found>, String> {
-    let path = match event {
-        "pull_request.opened" => format!("repos/{repo}/pulls?state=all&sort=created&direction=desc&per_page=20"),
-        "issue.opened" => format!("repos/{repo}/issues?state=all&sort=created&direction=desc&per_page=20"),
-        "check.failed" => format!("repos/{repo}/actions/runs?status=failure&per_page=20"),
-        other => return Err(format!("unknown GitHub event {other}")),
-    };
-    let out = tokio::time::timeout(
-        Duration::from_secs(30),
-        tokio::process::Command::new("gh").args(["api", &path]).kill_on_drop(true).output(),
-    )
-    .await
-    .map_err(|_| "gh timed out".to_owned())?
-    .map_err(|e| format!("gh: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    let mut out = Vec::new();
+    for page in 1..=GITHUB_PAGES {
+        let path = match event {
+            "pull_request.opened" => format!("repos/{repo}/pulls?state=all&sort=created&direction=desc&per_page=100&page={page}"),
+            "issue.opened" => format!("repos/{repo}/issues?state=all&sort=created&direction=desc&per_page=100&page={page}"),
+            "check.failed" => format!("repos/{repo}/actions/runs?status=failure&per_page=100&page={page}"),
+            other => return Err(format!("unknown GitHub event {other}")),
+        };
+        let run = tokio::process::Command::new("gh").args(["api", &path]).kill_on_drop(true).output();
+        let output = match tokio::time::timeout(Duration::from_secs(30), run).await {
+            Err(_) => return Err("gh didn't answer within 30 s".into()),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err("gh isn't installed on this machine: install GitHub's CLI".into());
+            }
+            Ok(Err(e)) => return Err(format!("gh couldn't run: {e}")),
+            Ok(Ok(output)) => output,
+        };
+        if !output.status.success() {
+            let said = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            return Err(if said.contains("gh auth login") || said.contains("not logged") {
+                "gh isn't signed in on this machine: run gh auth login".into()
+            } else {
+                format!("gh: {}", zeron_proto::orchestration::prompt_text::one_line(&said, 200))
+            });
+        }
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+        let found = found_in(event, &json);
+        let full = found.len() >= 100;
+        out.extend(found);
+        if !full {
+            break;
+        }
     }
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-    Ok(found_in(event, &json))
+    Ok(out)
 }
 
 /// What a `gh api` reply for `event` lists.
@@ -928,13 +953,19 @@ pub(crate) fn found_in(event: &str, json: &serde_json::Value) -> Vec<Found> {
         // (The issues list has pull requests in it too.)
         .filter(|item| event != "issue.opened" || item.get("pull_request").is_none())
         .filter_map(|item| {
-            let at = item["created_at"].as_str()?.parse::<DateTime<Utc>>().ok()?;
-            let (key, summary) = match event {
+            let time = |k: &str| item[k].as_str().and_then(|s| s.parse::<DateTime<Utc>>().ok());
+            let (at, key, summary) = match event {
+                // (A run fails when it ends, whenever it began.)
                 "check.failed" => (
-                    item["id"].to_string(),
+                    time("updated_at").or_else(|| time("created_at"))?,
+                    format!("run-{}", item["id"]),
                     format!("{} failed on {}", item["name"].as_str().unwrap_or("A run"), item["head_branch"].as_str().unwrap_or("?")),
                 ),
-                _ => (item["number"].to_string(), format!("#{} {}", item["number"], item["title"].as_str().unwrap_or_default())),
+                _ => (
+                    time("created_at")?,
+                    format!("#{}", item["number"]),
+                    format!("#{} {}", item["number"], item["title"].as_str().unwrap_or_default()),
+                ),
             };
             Some(Found { at, key, summary, payload: item.clone() })
         })
@@ -1048,7 +1079,7 @@ mod tests {
         ]);
         let found = found_in("pull_request.opened", &prs);
         assert_eq!(found.len(), 2);
-        assert_eq!((found[0].key.as_str(), found[0].summary.as_str()), ("7", "#7 Fix login"));
+        assert_eq!((found[0].key.as_str(), found[0].summary.as_str()), ("#7", "#7 Fix login"));
         let issues = serde_json::json!([
             { "number": 9, "title": "Crash", "created_at": "2026-12-10T08:00:00Z" },
             { "number": 7, "title": "Fix login", "created_at": "2026-12-10T08:00:00Z", "pull_request": {} },

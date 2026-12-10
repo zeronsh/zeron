@@ -20,7 +20,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Map;
 use zeron_proto::orchestration::flow::{Flow, FlowRun, RunState};
 use zeron_proto::orchestration::{
-    ActionHead, Ask, AskState, BoardCard, CrewMember, CrewPolicy, Dump, Grants, Limits, OrchestrationSettings,
+    ActionHead, Ask, AskState, BoardCard, CrewMember, Dump, Grants, Limits, OrchestrationSettings,
     OrchestrationState, Orchestrator, Progress, Route, Trigger, TriggerLogEntry, TriggerState, WorkItem,
 };
 
@@ -588,7 +588,7 @@ impl RegistryDoc {
             orchestrator.limits = bot.limits;
         } else {
             // (A row from before bots: an orchestrator with its crew.)
-            orchestrator.crew = Some(orchestrator.crew.unwrap_or_else(CrewPolicy::default));
+            orchestrator.crew = Some(orchestrator.crew.unwrap_or_default());
         }
         orchestrator
     }

@@ -1127,3 +1127,39 @@ async fn an_orchestrators_own_flow_is_a_flow_at_once_and_its_copies_never_drift_
     assert!(core.workspace.read_orchestration_with(|doc| doc.trigger(&id)).unwrap().archived);
     core.sessions.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_github_trigger_misses_nothing_fires_each_event_once_and_says_why_it_couldnt_look() {
+    use zeron_proto::orchestration::TriggerResult;
+    let (_temp, core) = core().await;
+    let bot = remote_bot(&core, "Triage", false).await;
+    let id = op(&core, Caller::Local, json!({"op":"putTrigger","trigger":{"id":"","botId":bot,
+        "source":{"kind":"github","repo":"zeronsh/zeron","event":"check.failed"},"then":{"kind":"wake","prompt":""},
+        "createdAt":"2026-12-10T00:00:00Z","updatedAt":"2026-12-10T00:00:00Z"}}))
+        .await
+        .unwrap();
+    let trigger = core.workspace.read_orchestration_with(|doc| doc.trigger(&id)).unwrap();
+    let rpc = core.rpc_service();
+    let at = |mins: i64| (trigger.updated_at + chrono::Duration::minutes(mins)).to_rfc3339();
+    // Thirty failed runs in one poll, more than a page of twenty.
+    let runs: Vec<serde_json::Value> = (0..30)
+        .map(|i| json!({"id": 1000 + i, "name": "CI", "head_branch": "main", "created_at": at(i), "updated_at": at(i + 1)}))
+        .collect();
+    let found = super::wake::found_in("check.failed", &json!({"workflow_runs": runs}));
+    super::wake::github_found(&core.orchestration, &rpc, &trigger, Ok(found.clone()), chrono::Utc::now());
+    let fired = |core: &crate::EngineCore| core.orchestration.state().trigger_states.into_iter().find(|s| s.trigger_id == id).unwrap().fired_today;
+    assert_eq!(fired(&core), 30);
+    // The same again: nothing more. A slow run that began before them and
+    // failed after: not dropped.
+    super::wake::github_found(&core.orchestration, &rpc, &trigger, Ok(found), chrono::Utc::now());
+    assert_eq!(fired(&core), 30);
+    let slow = super::wake::found_in("check.failed", &json!({"workflow_runs": [
+        {"id": 999, "name": "Slow", "head_branch": "main", "created_at": at(0), "updated_at": at(90)}]}));
+    super::wake::github_found(&core.orchestration, &rpc, &trigger, Ok(slow), chrono::Utc::now());
+    assert_eq!(fired(&core), 31);
+    // gh not signed in: the trigger says so.
+    super::wake::github_found(&core.orchestration, &rpc, &trigger, Err("gh isn't signed in on this machine: run gh auth login".into()), chrono::Utc::now());
+    let state = core.orchestration.state().trigger_states.into_iter().find(|s| s.trigger_id == id).unwrap();
+    assert!(matches!(state.last_result, Some(TriggerResult::Skipped { reason }) if reason.contains("gh auth login")));
+    core.sessions.shutdown().await;
+}

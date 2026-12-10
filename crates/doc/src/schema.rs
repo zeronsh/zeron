@@ -6,6 +6,8 @@ use crate::commands::{SessionCommandEntry, SessionCommandStatus};
 use crate::constants::{SESSION_SCHEMA_VERSION, TAIL_MESSAGE_COUNT};
 use crate::parts::{MessagePart, MessageStatus, SubagentStatus};
 
+/// The most outside event ids a bot's chat keeps per trigger.
+pub const SEEN_EVENTS_KEPT: usize = 1000;
 /// The most message ids a bot's chat keeps of what its triggers recorded.
 pub const TRIGGERED_KEPT: usize = 500;
 
@@ -737,6 +739,25 @@ impl SessionDoc {
         let drop = kept.len().saturating_sub(TRIGGERED_KEPT);
         kept.drain(..drop);
         self.doc.get_map("meta").insert("triggered", serde_json::to_string(&kept)?.as_str())?;
+        self.commit();
+        Ok(())
+    }
+
+    /// The outside events (by their own ids) trigger `trigger` of this bot's
+    /// chat has seen (`seenEvents`, the latest [`SEEN_EVENTS_KEPT`]).
+    pub fn seen_events(&self, trigger: &str) -> Vec<String> {
+        match self.doc.get_map("seenEvents").get(trigger) {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => serde_json::from_str(&s).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn note_seen_events(&self, trigger: &str, ids: &[String]) -> Result<(), DocError> {
+        let mut kept = self.seen_events(trigger);
+        kept.extend(ids.iter().cloned());
+        let drop = kept.len().saturating_sub(SEEN_EVENTS_KEPT);
+        kept.drain(..drop);
+        self.doc.get_map("seenEvents").insert(trigger, serde_json::to_string(&kept)?.as_str())?;
         self.commit();
         Ok(())
     }

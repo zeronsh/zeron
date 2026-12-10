@@ -74,7 +74,7 @@ pub(super) enum BotSend {
     /// Kept in the paused receiver's queue.
     Held,
     /// The receiver's flow started instead (`{ run }`).
-    Flow(Value),
+    Flow(Box<Value>),
 }
 
 /// The most messages one bot sends another in an hour.
@@ -83,8 +83,9 @@ pub(super) const PAIR_PER_HOUR: usize = 20;
 /// Count a message from bot `from` to bot `to` at `now`: false when the
 /// last hour's are at [`PAIR_PER_HOUR`] already (this one isn't counted).
 fn pair_sent(from: &str, to: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
-    static SENT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(String, String), Vec<chrono::DateTime<chrono::Utc>>>>> =
-        std::sync::OnceLock::new();
+    /// When each pair's messages of the last hour were sent.
+    type Sent = std::collections::HashMap<(String, String), Vec<chrono::DateTime<chrono::Utc>>>;
+    static SENT: std::sync::OnceLock<std::sync::Mutex<Sent>> = std::sync::OnceLock::new();
     let mut sent = SENT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     let hour_ago = now - chrono::Duration::hours(1);
     sent.retain(|_, times| {
@@ -245,7 +246,7 @@ impl EngineRpc {
                     Err(e) => zeron_proto::orchestration::TriggerResult::Skipped { reason: e.to_string() },
                 };
                 wake::record(orchestration, &trigger, &recorded, body, now);
-                BotSend::Flow(result?)
+                BotSend::Flow(Box::new(result?))
             }
             then => {
                 let prompt = match then {
