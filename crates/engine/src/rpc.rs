@@ -3456,6 +3456,7 @@ impl RpcService for EngineRpc {
         }
         if orchestrating {
             self.note_agent_message(method, &params);
+            self.notice_mentions(method, &params);
             if let Some(reply) = self.held_for_paused_card(method, &params)? {
                 return Ok(reply);
             }
@@ -3806,10 +3807,12 @@ impl RpcService for EngineRpc {
                     return Err(RpcError::BadParams("Only Zeron files crew reports, card pauses and progress checks".into()));
                 }
                 // What the engine's own deliveries say they are (`injected`)
-                // is never a caller's to claim, the local UI's included.
+                // is never a caller's to claim, the local UI's included; a
+                // bot's message to another bot is marked by the engine.
+                let command = p.command.with_injected(self.bot_message_mark(&p.chat_id)?);
                 let command_id = self
                     .doc_host
-                    .queue_command_with_transfers(&p.chat_id, p.command.without_injected(), p.transfers)
+                    .queue_command_with_transfers(&p.chat_id, command, p.transfers)
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&serde_json::json!({ "commandId": command_id }))
             }
@@ -4155,6 +4158,8 @@ impl RpcService for EngineRpc {
                         ));
                     }
                 }
+                // (A bot's message to another bot carries how many led to it.)
+                let injected = self.bot_message_mark(&p.chat_id)?;
                 let id = self
                     .doc_host
                     .queue_message_with_config(
@@ -4164,6 +4169,7 @@ impl RpcService for EngineRpc {
                         p.hold_for_turn_end,
                         p.transfers,
                         p.config,
+                        injected,
                     )
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&serde_json::json!({ "id": id }))

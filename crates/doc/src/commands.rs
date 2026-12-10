@@ -78,9 +78,14 @@ pub enum SessionCommandPayload {
 impl SessionCommandPayload {
     /// The payload without what only the engine's own deliveries may say
     /// ([`crate::Injected`]): what a caller sends never claims it.
-    pub fn without_injected(mut self) -> Self {
+    pub fn without_injected(self) -> Self {
+        self.with_injected(None)
+    }
+
+    /// A run or steer marked as the engine's `injected` (the rest as they are).
+    pub fn with_injected(mut self, mark: Option<crate::Injected>) -> Self {
         if let SessionCommandPayload::Run { injected, .. } | SessionCommandPayload::Steer { injected, .. } = &mut self {
-            *injected = None;
+            *injected = mark;
         }
         self
     }

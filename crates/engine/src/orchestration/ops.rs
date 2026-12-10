@@ -578,10 +578,14 @@ impl EngineRpc {
             OrchestrateOp::StartFlow { flow_id: Some(_), .. } | OrchestrateOp::StopFlow { run_id: Some(_), .. } => {
                 Err(not_yet("A flow by its id"))
             }
-            OrchestrateOp::PutTrigger { .. }
-            | OrchestrateOp::DeleteTrigger { .. }
-            | OrchestrateOp::FireTrigger { .. }
-            | OrchestrateOp::TriggerLog { .. } => Err(not_yet("Triggers")),
+            OrchestrateOp::PutTrigger { trigger } => self.put_trigger(trigger, now),
+            OrchestrateOp::DeleteTrigger { id } => self.delete_trigger(&id, now),
+            OrchestrateOp::FireTrigger { id } => self.fire_trigger(&id, now),
+            OrchestrateOp::TriggerLog { trigger_id, before } => {
+                let entries = orch.workspace().read_orchestration_with(|doc| doc.trigger_log(&trigger_id));
+                let entries: Vec<_> = entries.into_iter().filter(|e| before.is_none_or(|b| e.at < b)).collect();
+                Ok(json!({ "entries": entries }))
+            }
             OrchestrateOp::PutFlow { .. } | OrchestrateOp::DeleteFlow { .. } => Err(not_yet("Flows of their own")),
             OrchestrateOp::SetGrants { .. } => Err(not_yet("Grants")),
             OrchestrateOp::ResolveAction { .. } => Err(not_yet("Held actions")),

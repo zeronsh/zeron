@@ -3,7 +3,8 @@
 use serde_json::json;
 use zeron_rpc::{Caller, methods};
 
-use super::tests::{REMOTE, agent, call, chat, core, op, sent};
+use super::tests::{REMOTE, agent, call, chat, core, op, sent, sent_injected};
+use zeron_proto::orchestration::{TriggerResult, TriggerSource};
 
 #[tokio::test]
 async fn a_chat_made_a_bot_has_no_crew_until_it_is_given_one() {
@@ -79,5 +80,135 @@ async fn a_card_of_a_bot_without_a_crew_starts_in_its_own_chat() {
     assert_eq!(core.workspace.read_chats().unwrap().len(), chats_before, "no crew thread made");
     let item = core.orchestration.item(&card).unwrap();
     assert!(item.threads.is_empty());
+    core.sessions.shutdown().await;
+}
+
+/// A bot the person made, hosted on [`REMOTE`], and a trigger of it.
+async fn bot_with(core: &crate::EngineCore, name: &str, source: serde_json::Value) -> (String, String) {
+    let bot = op(core, Caller::Local, json!({"op":"createOrchestrator","name":name,"goal":"g","deviceId":REMOTE,"crew":false}))
+        .await
+        .unwrap();
+    let trigger = op(core, Caller::Local, json!({"op":"putTrigger","trigger":{"id":"","botId":bot,"source":source,
+        "then":{"kind":"wake","prompt":""},"createdAt":"2026-12-10T08:00:00Z","updatedAt":"2026-12-10T08:00:00Z"}}))
+        .await
+        .unwrap();
+    (bot, trigger)
+}
+
+#[tokio::test]
+async fn the_person_writes_triggers_checked_and_an_agent_cannot() {
+    let (_temp, core) = core().await;
+    let (bot, id) = bot_with(&core, "Mornings", json!({"kind":"schedule","at":["09:00"],"tz":"Europe/Paris","everyMinutes":1})).await;
+    let row = core.workspace.read_orchestration_with(|doc| doc.trigger(&id)).unwrap();
+    assert!(matches!(row.source, TriggerSource::Schedule { every_minutes: Some(5), ref tz, .. } if tz == "Europe/Paris"));
+    let put = |source: serde_json::Value, then: serde_json::Value| {
+        json!({"op":"putTrigger","trigger":{"id":"x","botId":bot,"source":source,"then":then,
+            "createdAt":"2026-12-10T08:00:00Z","updatedAt":"2026-12-10T08:00:00Z"}})
+    };
+    let wake = json!({"kind":"wake","prompt":"hi"});
+    assert!(op(&core, Caller::Local, put(json!({"kind":"schedule","at":["9am"]}), wake.clone())).await.unwrap_err().contains("9am"));
+    assert!(op(&core, Caller::Local, put(json!({"kind":"schedule","everyMinutes":5,"tz":"Nowhere/City"}), wake.clone())).await.is_err());
+    assert!(op(&core, Caller::Local, put(json!({"kind":"mention"}), json!({"kind":"startFlow","flowId":"none"}))).await.is_err());
+    assert!(op(&core, agent(&bot), put(json!({"kind":"mention"}), wake.clone())).await.is_err(), "the person's only");
+    // Deleted: kept, out of the state.
+    op(&core, Caller::Local, json!({"op":"deleteTrigger","id":id})).await.unwrap();
+    assert!(core.orchestration.state().triggers.iter().all(|t| t.id != id));
+    assert!(core.workspace.read_orchestration_with(|doc| doc.trigger(&id)).unwrap().archived);
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_mention_of_a_bot_reaches_it_stamped_with_its_trigger() {
+    let (_temp, core) = core().await;
+    let (bot, trigger) = bot_with(&core, "Release notes", json!({"kind":"mention"})).await;
+    chat(&core, "plain", "Planning", None).await;
+    let link = zeron_proto::chat_mentions::chat_mention_link(&bot, "Release notes").unwrap();
+    let run = json!({"kind":"run","messageId":"m1","request":{"prompt":format!("{link} draft the notes"),"cwd":"~","sandbox":"workspace-write"}});
+    call(&core, Caller::Local, methods::QUEUE_COMMAND, json!({"chatId":"plain","command":run})).await.unwrap();
+    assert!(sent(&core, &bot).iter().any(|p| p.contains("[Mentioned in Planning]") && p.contains("draft the notes")), "{:?}", sent(&core, &bot));
+    let said = sent_injected(&core, &bot).into_iter().flatten().find(|i| i.kind == zeron_doc::injected::TRIGGER).unwrap();
+    assert_eq!(said.trigger_id.as_deref(), Some(trigger.as_str()));
+    assert_eq!((said.by.as_deref(), said.taint.as_deref(), said.hops), (Some("plain"), Some("person"), Some(0)));
+    // Paused: nothing sent.
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":bot,"paused":true})).await.unwrap();
+    let before = sent(&core, &bot).len();
+    let run = json!({"kind":"run","messageId":"m2","request":{"prompt":format!("{link} again"),"cwd":"~","sandbox":"workspace-write"}});
+    call(&core, Caller::Local, methods::QUEUE_COMMAND, json!({"chatId":"plain","command":run})).await.unwrap();
+    assert_eq!(sent(&core, &bot).len(), before);
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn messages_between_bots_stop_after_four_and_follow_their_grants() {
+    let (_temp, core) = core().await;
+    let (a, _) = bot_with(&core, "A", json!({"kind":"mention"})).await;
+    let (b, from_a) = bot_with(&core, "B", json!({"kind":"message","from":a})).await;
+    let send = |text: &str| {
+        let run = json!({"kind":"run","messageId":uuid::Uuid::new_v4().to_string(),
+            "request":{"prompt":text,"cwd":"~","sandbox":"workspace-write"}});
+        json!({"chatId":b,"command":run})
+    };
+    call(&core, agent(&a), methods::QUEUE_COMMAND, send("first")).await.unwrap();
+    let said = sent_injected(&core, &b).into_iter().flatten().last().unwrap();
+    assert_eq!((said.kind.as_str(), said.trigger_id.as_deref(), said.hops), ("trigger", Some(from_a.as_str()), Some(1)));
+    // A's turn was the fourth message between bots in a row: refused.
+    let handle = core.doc_host.open(&a).unwrap();
+    let mut fourth = zeron_doc::Injected::bot_message(&b, 4);
+    fourth.kind = zeron_doc::injected::BOT_MESSAGE.into();
+    handle
+        .doc()
+        .push_message(&zeron_doc::SessionMessageEntry {
+            id: "u4".into(),
+            role: zeron_doc::MessageRole::User,
+            parts: vec![
+                zeron_doc::MessagePart::Text { id: "t0".into(), text: "from B".into() },
+                zeron_doc::MessagePart::Injected { id: "injected".into(), injected: fourth },
+            ],
+            created_at: chrono::Utc::now().timestamp_millis(),
+            device_id: REMOTE.into(),
+            status: None,
+            continuation_of: None,
+            duration_ms: None,
+        })
+        .unwrap();
+    let refused = call(&core, agent(&a), methods::QUEUE_COMMAND, send("fifth")).await.unwrap_err();
+    assert!(refused.contains("4 messages between bots"), "{refused}");
+    // The person isn't a bot: never counted.
+    call(&core, Caller::Local, methods::QUEUE_COMMAND, send("from you")).await.unwrap();
+    // A may message nobody: refused whatever the count.
+    core.workspace.write_orchestration(|doc| {
+        let mut row = doc.orchestrator(&a).unwrap();
+        row.grants.message = zeron_proto::orchestration::MessageGrant::None;
+        doc.upsert_orchestrator(&row);
+    });
+    let refused = call(&core, agent(&a), methods::QUEUE_MESSAGE, json!({"chatId":b,"text":"queued"})).await.unwrap_err();
+    assert!(refused.contains("may not message"), "{refused}");
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_trigger_fired_by_hand_elsewhere_reaches_its_bot_and_its_log_folds() {
+    let (_temp, core) = core().await;
+    let (bot, id) = bot_with(&core, "Digest", json!({"kind":"schedule","everyMinutes":60})).await;
+    op(&core, Caller::Local, json!({"op":"fireTrigger","id":id})).await.unwrap();
+    let said = sent_injected(&core, &bot).into_iter().flatten().last().unwrap();
+    assert_eq!((said.trigger_id.as_deref(), said.by.as_deref()), (Some(id.as_str()), Some("you")));
+    assert!(sent(&core, &bot).last().unwrap().ends_with("Fired by hand"));
+    // Its host's log: the same result again folds into one line.
+    let trigger = core.workspace.read_orchestration_with(|doc| doc.trigger(&id)).unwrap();
+    let skipped = TriggerResult::Skipped { reason: "paused".into() };
+    let now = chrono::Utc::now();
+    for _ in 0..3 {
+        super::wake::record(&core.orchestration, &trigger, &skipped, "", now);
+    }
+    super::wake::record(&core.orchestration, &trigger, &TriggerResult::Fired, "", now);
+    let log = call(&core, Caller::Local, methods::ORCHESTRATE, json!({"op":"triggerLog","triggerId":id})).await.unwrap();
+    let entries = log["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{log}");
+    assert_eq!(entries[0]["result"]["kind"], "fired");
+    assert_eq!(entries[1]["count"], 3);
+    let state = core.orchestration.state().trigger_states.into_iter().find(|s| s.trigger_id == id).unwrap();
+    assert_eq!((state.fired_today, state.last_result), (1, Some(TriggerResult::Fired)));
+    assert!(state.next_due_at.is_some());
     core.sessions.shutdown().await;
 }

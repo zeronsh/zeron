@@ -2197,6 +2197,7 @@ async fn queued_provider_switch_drains_onto_new_provider_with_switch_seam() {
             true,
             Vec::new(),
             Some(antigravity_config()),
+            None,
         )
         .expect("queue switched message");
     assert_eq!(queue_texts(&core), vec!["try neon next"]);
@@ -2258,6 +2259,7 @@ async fn send_queued_now_with_provider_switch_interrupts_and_switches() {
             true,
             Vec::new(),
             Some(antigravity_config()),
+            None,
         )
         .expect("queue switched message");
 
@@ -2341,6 +2343,7 @@ async fn steer_queued_now_with_provider_switch_never_steers_into_old_provider() 
             true,
             Vec::new(),
             Some(antigravity_config()),
+            None,
         )
         .expect("queue switched message");
 

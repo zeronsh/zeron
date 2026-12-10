@@ -21,7 +21,7 @@ use serde_json::Map;
 use zeron_proto::orchestration::flow::{Flow, FlowRun, RunState};
 use zeron_proto::orchestration::{
     Ask, AskState, BoardCard, CrewMember, Dump, Grants, OrchestrationSettings, OrchestrationState, Orchestrator, Progress,
-    Route, Trigger, TriggerState, WorkItem,
+    Route, Trigger, TriggerLogEntry, TriggerState, WorkItem,
 };
 
 use super::*;
@@ -54,6 +54,12 @@ pub const KIND_TRIGGER_STATES: &str = "triggerStates";
 /// (`FlowRun`), written by the bot's host.
 pub const KIND_FLOWS: &str = "flows";
 pub const KIND_FLOW_RUNS: &str = "flowRuns";
+/// Each trigger's log (`TriggerLogEntry`s, newest first, at most
+/// [`TRIGGER_LOG_MAX`]), keyed by trigger id, written by its bot's host.
+/// Not one of [`ORCHESTRATION_KINDS`]: read by the `triggerLog` op only.
+pub const KIND_TRIGGER_LOGS: &str = "triggerLogs";
+/// The most lines a trigger's log keeps.
+pub const TRIGGER_LOG_MAX: usize = 50;
 
 /// Every orchestration kind (publishers watch their versions together).
 pub const ORCHESTRATION_KINDS: [&str; 11] = [
@@ -189,6 +195,23 @@ impl Entity for Trigger {
 impl Entity for TriggerState {
     const KIND: &'static str = KIND_TRIGGER_STATES;
     const REQUIRED: &'static [&'static str] = &["triggerId", "updatedAt"];
+    fn row_id(&self) -> &str {
+        &self.trigger_id
+    }
+}
+
+/// A trigger's log as its row holds it.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TriggerLogRow {
+    trigger_id: String,
+    #[serde(default)]
+    entries: Vec<TriggerLogEntry>,
+}
+
+impl Entity for TriggerLogRow {
+    const KIND: &'static str = KIND_TRIGGER_LOGS;
+    const REQUIRED: &'static [&'static str] = &["triggerId"];
     fn row_id(&self) -> &str {
         &self.trigger_id
     }
@@ -730,6 +753,29 @@ impl RegistryDoc {
         let mut all: Vec<TriggerState> = self.read_entities();
         all.sort_by(|a, b| a.trigger_id.cmp(&b.trigger_id));
         all
+    }
+
+    /// A line on a trigger's log: folded into the newest when it says the
+    /// same (its count up, its time the latest); the oldest dropped past
+    /// [`TRIGGER_LOG_MAX`].
+    pub fn log_trigger(&mut self, entry: TriggerLogEntry) {
+        let mut row = self
+            .read_entity::<TriggerLogRow>(&entry.trigger_id)
+            .unwrap_or_else(|| TriggerLogRow { trigger_id: entry.trigger_id.clone(), entries: Vec::new() });
+        match row.entries.first_mut() {
+            Some(newest) if newest.result == entry.result && newest.summary == entry.summary => {
+                newest.count = newest.count.saturating_add(entry.count.max(1));
+                newest.at = newest.at.max(entry.at);
+            }
+            _ => row.entries.insert(0, entry),
+        }
+        row.entries.truncate(TRIGGER_LOG_MAX);
+        self.write_entity(&row);
+    }
+
+    /// A trigger's log, newest first.
+    pub fn trigger_log(&self, trigger_id: &str) -> Vec<TriggerLogEntry> {
+        self.read_entity::<TriggerLogRow>(trigger_id).map(|row| row.entries).unwrap_or_default()
     }
 
     // ── flows ───────────────────────────────────────────────────────────────

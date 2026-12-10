@@ -88,7 +88,7 @@ async fn orchestrator(core: &crate::EngineCore, name: &str) -> String {
 
 /// What was sent to a chat as runs or steers, oldest first.
 /// What the engine said each of `chat`'s sends is (`Injected`), in order.
-fn sent_injected(core: &crate::EngineCore, chat: &str) -> Vec<Option<zeron_doc::Injected>> {
+pub(super) fn sent_injected(core: &crate::EngineCore, chat: &str) -> Vec<Option<zeron_doc::Injected>> {
     let handle = core.doc_host.open(chat).unwrap();
     let commands = handle.doc().read_commands().unwrap().into_iter().filter_map(|c| match c.payload {
         SessionCommandPayload::Run { injected, .. } | SessionCommandPayload::Steer { injected, .. } => Some(injected),

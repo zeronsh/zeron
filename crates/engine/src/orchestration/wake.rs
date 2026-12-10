@@ -1,14 +1,42 @@
-//! Scheduled wakes: an orchestrator hosted on this device with a
-//! [`WakeSchedule`] is sent its wake prompt as a run at the scheduled times
-//! (every N minutes, or at local "HH:MM" times, weekdays only if asked).
-//! Skipped while it's paused, archived or already working; `lastWokeAt`
-//! records each due time either way, so one is never sent twice.
+//! What starts a bot by itself: its triggers ([`Trigger`] rows the person
+//! writes), worked by the bot's host, the device its chat lives on, which
+//! alone writes how each stands ([`TriggerState`]) and its log.
+//!
+//! - A schedule (every N minutes, at "HH:MM" times in its IANA zone,
+//!   weekdays only if asked) is looked at every [`TICK`]. A time missed by
+//!   more than [`LATE_BY_AT_MOST`] (the device was off) is skipped, and the
+//!   skip logged.
+//! - A GitHub source is polled through `gh` every [`GITHUB_EVERY`]; what it
+//!   finds passes the trigger's rule gate first.
+//! - A mention, or a message from another bot, is noticed where it is sent:
+//!   the event goes into the bot's chat doc as an engine-stamped turn (the
+//!   doc's queue is its inbox: durable, run once by the host), and the host
+//!   records it when it reads that turn back ([`reconcile`]).
+//!
+//! Whatever starts it, a bot that is paused or archived, or whose fuses
+//! for the day tripped ([`DEFAULT_STARTS_PER_DAY`], [`DEFAULT_TURNS_PER_DAY`]
+//! unless its limits say otherwise), is skipped, and the skip logged.
+//!
+//! A bot's `wake` (its one schedule, before triggers) is read into its
+//! schedule trigger [`wake_trigger_id`] by its host, again whenever an older
+//! app changes it; firing that trigger stamps `wake.lastWokeAt` for those
+//! apps. The Orchestrators switch stops all of it (the loops run only while
+//! it's on).
 
+use std::collections::HashMap;
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike, Local, NaiveTime, TimeZone, Utc, Weekday};
+use chrono::{DateTime, Datelike, NaiveTime, TimeZone, Utc, Weekday};
+use chrono_tz::Tz;
+use zeron_doc::{Injected, MessagePart, MessageRole, injected};
 use zeron_proto::SessionStatus;
-use zeron_proto::orchestration::{OrchestratorKind, WakeSchedule};
+use zeron_proto::orchestration::{
+    Orchestrator, OrchestratorKind, Trigger, TriggerLogEntry, TriggerResult, TriggerSource, TriggerState, TriggerThen,
+    WakeSchedule,
+};
+
+use serde_json::json;
+use zeron_rpc::RpcError;
 
 use super::Orchestration;
 use super::ops::{When, chat_status, deliver};
@@ -19,49 +47,403 @@ const TICK: Duration = Duration::from_secs(30);
 pub const MIN_EVERY_MINUTES: u32 = 5;
 /// A time of day missed by more than this (the device was off) is skipped.
 const LATE_BY_AT_MOST: chrono::Duration = chrono::Duration::minutes(30);
-/// What a wake says when its schedule has no prompt.
-const DEFAULT_PROMPT: &str =
-    "Scheduled check-in: look over your board and crew, and move what's stuck.";
+/// What a schedule says when it has no prompt: an orchestrator's, a bot's.
+const DEFAULT_PROMPT: &str = "Scheduled check-in: look over your board and crew, and move what's stuck.";
+const BOT_PROMPT: &str = "Scheduled check-in: look over your board and notes, and do what's due.";
+/// The most messages between bots in a row: the one past it is refused.
+pub const MAX_HOPS: u8 = 4;
+/// The fuses' defaults: starts by a trigger, and turns, a bot has in a day.
+pub const DEFAULT_STARTS_PER_DAY: u32 = 200;
+pub const DEFAULT_TURNS_PER_DAY: u32 = 500;
+/// How often a GitHub source is polled.
+const GITHUB_EVERY: chrono::Duration = chrono::Duration::minutes(5);
+/// The GitHub events a trigger may wait for.
+pub const GITHUB_EVENTS: [&str; 3] = ["pull_request.opened", "issue.opened", "check.failed"];
 
 /// `wake` as stored: an interval no shorter than [`MIN_EVERY_MINUTES`], only
 /// well-formed times.
 pub(crate) fn normalized(mut wake: WakeSchedule) -> WakeSchedule {
     wake.every_minutes = wake.every_minutes.map(|m| m.max(MIN_EVERY_MINUTES));
-    wake.at
-        .retain(|t| NaiveTime::parse_from_str(t, "%H:%M").is_ok());
+    wake.at.retain(|t| NaiveTime::parse_from_str(t, "%H:%M").is_ok());
     wake.at.sort();
     wake.at.dedup();
     wake
 }
 
-/// Whether `wake` is due at `now` (local time zone `tz`).
-pub(crate) fn due<Tz: TimeZone>(wake: &WakeSchedule, now: DateTime<Utc>, tz: &Tz) -> bool {
-    let local = now.with_timezone(tz);
-    if wake.weekdays_only && matches!(local.weekday(), Weekday::Sat | Weekday::Sun) {
-        return false;
-    }
-    let last = wake.last_woke_at;
-    if let Some(every) = wake.every_minutes.map(|m| m.max(MIN_EVERY_MINUTES)) {
-        let every = chrono::Duration::minutes(i64::from(every));
-        if last.is_none_or(|last| now - last >= every) {
-            return true;
+/// The id of the schedule trigger a bot's `wake` is read into.
+pub(crate) fn wake_trigger_id(bot: &str) -> String {
+    format!("wake-{bot}")
+}
+
+/// The zone a schedule's times are in: its own, else ("" or one this build
+/// doesn't know) the host's.
+pub(crate) fn zone(tz: &str) -> Tz {
+    tz.parse().unwrap_or_else(|_| {
+        iana_time_zone::get_timezone().ok().and_then(|name| name.parse().ok()).unwrap_or(Tz::UTC)
+    })
+}
+
+/// A schedule's times.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Plan<'a> {
+    pub every_minutes: Option<u32>,
+    pub at: &'a [String],
+    pub weekdays_only: bool,
+}
+
+impl<'a> Plan<'a> {
+    fn of(source: &'a TriggerSource) -> Option<(Self, Tz)> {
+        match source {
+            TriggerSource::Schedule { every_minutes, at, weekdays_only, tz } => {
+                Some((Plan { every_minutes: *every_minutes, at, weekdays_only: *weekdays_only }, zone(tz)))
+            }
+            _ => None,
         }
     }
-    wake.at.iter().any(|at| {
-        let Ok(time) = NaiveTime::parse_from_str(at, "%H:%M") else {
-            return false;
+
+    fn every(&self) -> Option<chrono::Duration> {
+        self.every_minutes.map(|m| chrono::Duration::minutes(i64::from(m.max(MIN_EVERY_MINUTES))))
+    }
+
+    /// The times of `now`'s day (in `tz`), in order.
+    fn today<Z: TimeZone>(&self, now: DateTime<Utc>, tz: &Z) -> Vec<DateTime<Utc>> {
+        let day = now.with_timezone(tz).date_naive();
+        let mut times: Vec<DateTime<Utc>> = self
+            .at
+            .iter()
+            .filter_map(|at| NaiveTime::parse_from_str(at, "%H:%M").ok())
+            .filter_map(|t| day.and_time(t).and_local_timezone(tz.clone()).earliest())
+            .map(|t| t.with_timezone(&Utc))
+            .collect();
+        times.sort();
+        times
+    }
+}
+
+/// Whether a schedule is due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Due {
+    No,
+    Now,
+    /// A time of today it slept through by more than [`LATE_BY_AT_MOST`].
+    Missed(DateTime<Utc>),
+}
+
+/// Whether `plan` (in `tz`), last fired at `last`, is due at `now`.
+pub(crate) fn due<Z: TimeZone>(plan: Plan, last: Option<DateTime<Utc>>, now: DateTime<Utc>, tz: &Z) -> Due {
+    if plan.weekdays_only && matches!(now.with_timezone(tz).weekday(), Weekday::Sat | Weekday::Sun) {
+        return Due::No;
+    }
+    if let Some(every) = plan.every()
+        && last.is_none_or(|last| now - last >= every)
+    {
+        return Due::Now;
+    }
+    let mut missed = None;
+    for time in plan.today(now, tz) {
+        if time > now || last.is_some_and(|last| last >= time) {
+            continue;
+        }
+        if now - time <= LATE_BY_AT_MOST {
+            return Due::Now;
+        }
+        missed = Some(time);
+    }
+    missed.map_or(Due::No, Due::Missed)
+}
+
+/// When `plan` is next due after a firing at `last` (now at the soonest).
+pub(crate) fn next_due<Z: TimeZone>(plan: Plan, last: Option<DateTime<Utc>>, now: DateTime<Utc>, tz: &Z) -> Option<DateTime<Utc>> {
+    let mut next = plan.every().map(|every| last.map_or(now, |l| (l + every).max(now)));
+    for days in 0..8 {
+        let day = now + chrono::Duration::days(days);
+        if plan.weekdays_only && matches!(day.with_timezone(tz).weekday(), Weekday::Sat | Weekday::Sun) {
+            continue;
+        }
+        if let Some(time) = plan.today(day, tz).into_iter().find(|t| *t > now && last.is_none_or(|l| l < *t)) {
+            next = Some(next.map_or(time, |n| n.min(time)));
+            break;
+        }
+    }
+    next
+}
+
+/// `trigger` as it may be stored, or what's wrong with it.
+pub(crate) fn checked(mut trigger: Trigger) -> Result<Trigger, String> {
+    if trigger.bot_id.trim().is_empty() {
+        return Err("A trigger names its bot".into());
+    }
+    match &mut trigger.source {
+        TriggerSource::Schedule { every_minutes, at, tz, .. } => {
+            *every_minutes = every_minutes.map(|m| m.max(MIN_EVERY_MINUTES));
+            if let Some(bad) = at.iter().find(|t| NaiveTime::parse_from_str(t, "%H:%M").is_err()) {
+                return Err(format!("{bad} isn't a time (HH:MM)"));
+            }
+            at.sort();
+            at.dedup();
+            if every_minutes.is_none() && at.is_empty() {
+                return Err("A schedule runs every so many minutes, or at times".into());
+            }
+            if !tz.is_empty() && tz.parse::<Tz>().is_err() {
+                return Err(format!("{tz} isn't a time zone"));
+            }
+        }
+        TriggerSource::Mention | TriggerSource::Message { .. } => {}
+        TriggerSource::Github { repo, event } => {
+            let parts: Vec<&str> = repo.split('/').collect();
+            if parts.len() != 2 || parts.iter().any(|p| p.trim().is_empty()) {
+                return Err("A GitHub repository is owner/name".into());
+            }
+            if !GITHUB_EVENTS.contains(&event.as_str()) {
+                return Err(format!("A GitHub trigger waits for one of {}", GITHUB_EVENTS.join(", ")));
+            }
+        }
+        TriggerSource::Plugin { .. } | TriggerSource::Webhook { .. } => {
+            return Err("Plugin and webhook triggers: not yet in this build of Zeron".into());
+        }
+        TriggerSource::Other => return Err("An unknown kind of trigger".into()),
+    }
+    match &trigger.then {
+        TriggerThen::Wake { .. } | TriggerThen::StartFlow { .. } => Ok(trigger),
+        TriggerThen::Other => Err("A trigger wakes its bot or starts one of its flows".into()),
+    }
+}
+
+/// The schedule trigger a bot's `wake` reads as (`existing`: the one read
+/// before, its zone and creation kept).
+fn trigger_of_wake(bot: &Orchestrator, wake: &WakeSchedule, existing: Option<&Trigger>, now: DateTime<Utc>) -> Trigger {
+    let wake = normalized(wake.clone());
+    let tz = existing
+        .and_then(|t| match &t.source {
+            TriggerSource::Schedule { tz, .. } => Some(tz.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| iana_time_zone::get_timezone().unwrap_or_default());
+    Trigger {
+        id: wake_trigger_id(&bot.id),
+        bot_id: bot.id.clone(),
+        enabled: true,
+        source: TriggerSource::Schedule { every_minutes: wake.every_minutes, at: wake.at, weekdays_only: wake.weekdays_only, tz },
+        gate: None,
+        then: TriggerThen::Wake { prompt: wake.prompt },
+        archived: false,
+        created_at: existing.map_or(now, |t| t.created_at),
+        updated_at: now,
+    }
+}
+
+/// Read once (and again when an older app changed it): the `wake` of each
+/// bot in `bots` into its schedule trigger.
+fn read_wakes(orchestration: &Orchestration, bots: &[String], now: DateTime<Utc>) {
+    orchestration.workspace().write_orchestration(|doc| {
+        for id in bots {
+            let Some(bot) = doc.orchestrator(id) else { continue };
+            let Some(wake) = bot.wake.as_ref() else { continue };
+            let existing = doc.trigger(&wake_trigger_id(id));
+            let read = trigger_of_wake(&bot, wake, existing.as_ref(), now);
+            let same = existing.as_ref().is_some_and(|t| {
+                t.source == read.source && t.then == read.then && t.enabled && !t.archived && t.gate.is_none()
+            });
+            if same {
+                continue;
+            }
+            doc.upsert_trigger(&read);
+            if doc.trigger_state(&read.id).is_none()
+                && let Some(last) = wake.last_woke_at
+            {
+                doc.upsert_trigger_state(&TriggerState {
+                    last_fired_at: Some(last),
+                    last_result: Some(TriggerResult::Fired),
+                    ..blank_state(&read.id, now)
+                });
+            }
+        }
+    });
+}
+
+/// What one firing is of: the trigger and its bot, as read when it fired.
+pub(crate) struct Firing {
+    pub trigger: Trigger,
+    pub bot: Orchestrator,
+}
+
+/// Claim `trigger_id`'s due schedule on `device` under the registry lock:
+/// read again (still on, its bot still here), still due, and its due time
+/// stamped as used before anything is sent, so it is never sent twice.
+/// With the time it was due at when that was a while ago (missed).
+pub(crate) fn claim_due(
+    orchestration: &Orchestration,
+    trigger_id: &str,
+    device: &str,
+    now: DateTime<Utc>,
+) -> Option<(Firing, Option<DateTime<Utc>>)> {
+    orchestration.workspace().write_orchestration(|doc| {
+        let trigger = doc.trigger(trigger_id).filter(|t| t.enabled && !t.archived)?;
+        let bot = doc.orchestrator(&trigger.bot_id).filter(|b| b.kind == OrchestratorKind::Standard && !b.archived)?;
+        doc.chat(&bot.id).ok().flatten().filter(|c| c.device_id == device && !c.archived)?;
+        let (plan, tz) = Plan::of(&trigger.source)?;
+        let mut state = doc.trigger_state(trigger_id).unwrap_or_else(|| blank_state(trigger_id, now));
+        let missed = match due(plan, state.last_fired_at, now, &tz) {
+            Due::No => return None,
+            Due::Now => None,
+            Due::Missed(at) => Some(at),
         };
-        let Some(today) = local
-            .date_naive()
-            .and_time(time)
-            .and_local_timezone(tz.clone())
-            .earliest()
-        else {
-            return false;
-        };
-        let today = today.with_timezone(&Utc);
-        today <= now && now - today <= LATE_BY_AT_MOST && last.is_none_or(|last| last < today)
+        state.last_fired_at = Some(missed.unwrap_or(now));
+        state.updated_at = now;
+        doc.upsert_trigger_state(&state);
+        Some((Firing { trigger, bot }, missed))
     })
+}
+
+fn blank_state(trigger_id: &str, now: DateTime<Utc>) -> TriggerState {
+    TriggerState {
+        trigger_id: trigger_id.to_owned(),
+        last_fired_at: None,
+        next_due_at: None,
+        last_result: None,
+        fired_today: 0,
+        updated_at: now,
+    }
+}
+
+/// Why `bot` can't be started now (on its host), or `None`.
+fn refusal(orchestration: &Orchestration, rpc: &crate::rpc::EngineRpc, bot: &Orchestrator, now: DateTime<Utc>) -> Option<String> {
+    if bot.archived {
+        return Some("archived".into());
+    }
+    if bot.paused {
+        return Some("paused".into());
+    }
+    let tz = zone("");
+    let today = now.with_timezone(&tz).date_naive();
+    let starts: u32 = orchestration.scan(|s| {
+        let mine: Vec<&str> = s.triggers.iter().filter(|t| t.bot_id == bot.id).map(|t| t.id.as_str()).collect();
+        s.trigger_states
+            .iter()
+            .filter(|st| mine.contains(&st.trigger_id.as_str()))
+            .filter(|st| st.updated_at.with_timezone(&tz).date_naive() == today)
+            .map(|st| st.fired_today)
+            .sum()
+    });
+    let max_starts = bot.limits.starts_per_day.unwrap_or(DEFAULT_STARTS_PER_DAY);
+    if starts >= max_starts {
+        return Some(format!("the day's {max_starts} starts are used up"));
+    }
+    let max_turns = bot.limits.turns_per_day.unwrap_or(DEFAULT_TURNS_PER_DAY);
+    if turns_today(rpc, &bot.id, now) >= max_turns {
+        return Some(format!("the day's {max_turns} turns are used up"));
+    }
+    None
+}
+
+/// `chat`'s messages, as its doc here holds them.
+fn entries_of(rpc: &crate::rpc::EngineRpc, chat: &str) -> Vec<std::sync::Arc<zeron_doc::SessionMessageEntry>> {
+    rpc.doc_host_ref()
+        .open(chat)
+        .ok()
+        .and_then(|handle| handle.doc().read_entries_shared().ok())
+        .unwrap_or_default()
+}
+
+/// The turns `chat` had today (the host's day): its messages from the
+/// person or the engine.
+fn turns_today(rpc: &crate::rpc::EngineRpc, chat: &str, now: DateTime<Utc>) -> u32 {
+    let tz = zone("");
+    let today = now.with_timezone(&tz).date_naive();
+    entries_of(rpc, chat)
+        .iter()
+        .rev()
+        .take_while(|e| DateTime::from_timestamp_millis(e.created_at).is_some_and(|at| at.with_timezone(&tz).date_naive() == today))
+        .filter(|e| e.role == MessageRole::User)
+        .count() as u32
+}
+
+/// What starts `bot` for `trigger`: its prompt (or the default), with what
+/// the event was.
+fn wake_text(bot: &Orchestrator, trigger: &Trigger, event: Option<&str>) -> String {
+    let prompt = match &trigger.then {
+        TriggerThen::Wake { prompt } if !prompt.trim().is_empty() => prompt.trim().to_owned(),
+        _ if bot.has_crew() => DEFAULT_PROMPT.to_owned(),
+        _ => BOT_PROMPT.to_owned(),
+    };
+    match event {
+        Some(event) => format!("{prompt}\n\n{event}"),
+        None => prompt,
+    }
+}
+
+/// Fire `firing` on its bot's host: started (a turn in its chat), or skipped
+/// and why; recorded either way. `event`: what happened, for the bot and
+/// the log; `busy_skips`: a working bot is skipped (a schedule) rather than
+/// sent it after its turn. The result.
+pub(crate) fn fire(
+    orchestration: &Orchestration,
+    rpc: &crate::rpc::EngineRpc,
+    firing: &Firing,
+    event: Option<&str>,
+    taint: &str,
+    busy_skips: bool,
+    now: DateTime<Utc>,
+) -> TriggerResult {
+    let Firing { trigger, bot } = firing;
+    let skipped = |reason: String| TriggerResult::Skipped { reason };
+    let result = if let Some(why) = refusal(orchestration, rpc, bot, now) {
+        skipped(why)
+    } else if busy_skips && chat_status(rpc, &bot.id) != SessionStatus::Idle {
+        skipped("it was working".into())
+    } else {
+        match &trigger.then {
+            TriggerThen::Wake { .. } => {
+                let text = wake_text(bot, trigger, event);
+                let said = Injected::trigger(&trigger.id, None, taint, 0);
+                match deliver(rpc, &bot.id, &text, None, When::Next, Some(said)) {
+                    Ok(_) => TriggerResult::Fired,
+                    Err(error) => skipped(format!("not sent: {error}")),
+                }
+            }
+            TriggerThen::StartFlow { .. } => skipped("starting a flow: not yet in this build of Zeron".into()),
+            TriggerThen::Other => skipped("an unknown action".into()),
+        }
+    };
+    record(orchestration, trigger, &result, event.unwrap_or_default(), now);
+    result
+}
+
+/// `result` of `trigger` at `now` on its state and log (its host's write).
+pub(crate) fn record(orchestration: &Orchestration, trigger: &Trigger, result: &TriggerResult, summary: &str, now: DateTime<Utc>) {
+    let tz = zone("");
+    let fired = *result == TriggerResult::Fired;
+    let wake_id = wake_trigger_id(&trigger.bot_id);
+    orchestration.workspace().write_orchestration(|doc| {
+        let mut state = doc.trigger_state(&trigger.id).unwrap_or_else(|| blank_state(&trigger.id, now));
+        if state.updated_at.with_timezone(&tz).date_naive() != now.with_timezone(&tz).date_naive() {
+            state.fired_today = 0;
+        }
+        if fired {
+            state.fired_today += 1;
+            state.last_fired_at = Some(state.last_fired_at.map_or(now, |at| at.max(now)));
+        }
+        state.last_result = Some(result.clone());
+        state.next_due_at = Plan::of(&trigger.source).and_then(|(plan, tz)| next_due(plan, state.last_fired_at, now, &tz));
+        state.updated_at = now;
+        doc.upsert_trigger_state(&state);
+        doc.log_trigger(TriggerLogEntry {
+            trigger_id: trigger.id.clone(),
+            at: now,
+            result: result.clone(),
+            summary: zeron_proto::orchestration::prompt_text::one_line(summary, 140),
+            count: 1,
+        });
+        // (For an app from before triggers: its bot's wake shows it.)
+        if fired
+            && trigger.id == wake_id
+            && let Some(mut bot) = doc.orchestrator(&trigger.bot_id)
+            && let Some(wake) = bot.wake.as_mut()
+        {
+            wake.last_woke_at = Some(now);
+            doc.upsert_orchestrator(&bot);
+        }
+    });
 }
 
 pub(crate) fn start(orchestration: Orchestration) {
@@ -69,6 +451,7 @@ pub(crate) fn start(orchestration: Orchestration) {
     run.spawn(async move {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut github = GithubPolls::default();
         loop {
             tick.tick().await;
             let Some(rpc) = orchestration.rpc() else {
@@ -79,153 +462,509 @@ pub(crate) fn start(orchestration: Orchestration) {
                 continue;
             };
             let perf_t = std::time::Instant::now();
-            wake_due(&orchestration, &rpc, Utc::now());
+            let now = Utc::now();
+            wake_due(&orchestration, &rpc, now);
+            reconcile(&orchestration, &rpc, now);
             tracing::debug!(target: "perf", what = "wake_tick", us = perf_t.elapsed().as_micros() as u64);
+            github.poll(&orchestration, &rpc, now).await;
         }
     });
 }
 
-/// Atomically claim a due scheduled wake for `id` on `device` under the
-/// registry write lock, rechecking `paused`, `archived`, `kind`, host device,
-/// and schedule freshness, and returning the claimed row's prompt.
-pub(crate) fn claim_due_wake(
-    orchestration: &Orchestration,
-    id: &str,
-    device: &str,
-    now: DateTime<Utc>,
-) -> Option<String> {
-    orchestration.workspace().write_orchestration(|doc| {
-        let mut row = doc.orchestrator(id)?;
-        if row.paused || row.archived || row.kind != OrchestratorKind::Standard {
-            return None;
-        }
-        if !doc
-            .chat(id)
-            .ok()
-            .flatten()
-            .is_some_and(|c| c.device_id == device && !c.archived)
-        {
-            return None;
-        }
-        let wake = row.wake.as_mut()?;
-        if !due(wake, now, &Local) {
-            return None;
-        }
-        let prompt = wake.prompt.clone();
-        wake.last_woke_at = Some(now);
-        doc.upsert_orchestrator(&row);
-        Some(prompt)
-    })
+/// Whether bot `id`'s chat is hosted on this device (and not archived).
+fn hosted_here(orchestration: &Orchestration, id: &str) -> bool {
+    let device = orchestration.device_id();
+    orchestration
+        .workspace()
+        .chat(id)
+        .ok()
+        .flatten()
+        .is_some_and(|c| c.device_id == device && !c.archived)
 }
 
-/// Send every due wake on this device. The orchestrators woken.
-pub(crate) fn wake_due(
-    orchestration: &Orchestration,
-    rpc: &crate::rpc::EngineRpc,
-    now: DateTime<Utc>,
-) -> Vec<String> {
+/// Fire every due schedule of the bots hosted here (their `wake`s read into
+/// triggers first). The bots started.
+pub(crate) fn wake_due(orchestration: &Orchestration, rpc: &crate::rpc::EngineRpc, now: DateTime<Utc>) -> Vec<String> {
     let device = orchestration.device_id().to_owned();
-    // The ones due, from the rows without the registry lock; each one's chat
-    // row is looked up alone (not every chat), and the row + wake are read and
-    // re-checked under the lock before it's claimed.
-    let due_now: Vec<String> = orchestration.scan(|s| {
-        s.orchestrators
+    // The candidates, from the rows without the registry lock; each one's
+    // chat row is looked up alone, and each trigger read and re-checked
+    // under the lock before it's claimed.
+    let (with_wake, mut schedules): (Vec<String>, Vec<(String, String)>) = orchestration.scan(|s| {
+        let with_wake = s
+            .orchestrators
             .iter()
-            .filter(|o| !o.paused && !o.archived && o.kind == OrchestratorKind::Standard)
-            .filter(|o| o.wake.as_ref().is_some_and(|wake| due(wake, now, &Local)))
+            .filter(|o| o.kind == OrchestratorKind::Standard && !o.archived && o.wake.is_some())
             .map(|o| o.id.clone())
-            .collect()
+            .collect();
+        let last = |id: &str| s.trigger_states.iter().find(|st| st.trigger_id == id).and_then(|st| st.last_fired_at);
+        let schedules = s
+            .triggers
+            .iter()
+            .filter(|t| t.enabled)
+            .filter(|t| Plan::of(&t.source).is_some_and(|(plan, tz)| due(plan, last(&t.id), now, &tz) != Due::No))
+            .map(|t| (t.id.clone(), t.bot_id.clone()))
+            .collect();
+        (with_wake, schedules)
     });
+    let with_wake: Vec<String> = with_wake.into_iter().filter(|id| hosted_here(orchestration, id)).collect();
+    if !with_wake.is_empty() {
+        read_wakes(orchestration, &with_wake, now);
+        // (A wake read just now may be due at once.)
+        for bot in &with_wake {
+            let id = wake_trigger_id(bot);
+            if !schedules.iter().any(|(t, _)| *t == id) {
+                schedules.push((id, bot.clone()));
+            }
+        }
+    }
     let mut woken = Vec::new();
-    for id in due_now {
-        let here = orchestration
-            .workspace()
-            .chat(&id)
-            .ok()
-            .flatten()
-            .is_some_and(|c| c.device_id == device && !c.archived);
-        if !here {
+    for (trigger_id, bot) in schedules {
+        if !hosted_here(orchestration, &bot) {
             continue;
         }
-        let Some(claimed_prompt) = claim_due_wake(orchestration, &id, &device, now) else {
-            continue;
-        };
-        if chat_status(rpc, &id) != SessionStatus::Idle {
+        let Some((firing, missed)) = claim_due(orchestration, &trigger_id, &device, now) else { continue };
+        if missed.is_some() {
+            let result = TriggerResult::Skipped { reason: "missed by over 30 minutes (the device was off)".into() };
+            record(orchestration, &firing.trigger, &result, "", now);
             continue;
         }
-        let prompt = if claimed_prompt.trim().is_empty() {
-            DEFAULT_PROMPT
-        } else {
-            claimed_prompt.as_str()
-        };
-        match deliver(rpc, &id, prompt, None, When::Next, Some(zeron_doc::Injected::scheduled())) {
-            Ok(_) => woken.push(id),
-            Err(error) => tracing::warn!(orchestrator = %id, %error, "scheduled wake not sent"),
+        if fire(orchestration, rpc, &firing, None, injected::PERSON, true, now) == TriggerResult::Fired {
+            woken.push(firing.bot.id.clone());
         }
     }
     woken
+}
+
+/// Record what reached the bots hosted here through their chat docs (a
+/// mention, a message from another bot, a trigger fired by hand on another
+/// device): each turn stamped with one of their triggers by another chat,
+/// newer than that trigger's state, once.
+pub(crate) fn reconcile(orchestration: &Orchestration, rpc: &crate::rpc::EngineRpc, now: DateTime<Utc>) {
+    /// A trigger, and when its state was last written.
+    type Seen = (Trigger, Option<DateTime<Utc>>);
+    let triggers: Vec<Seen> = orchestration.scan(|s| {
+        s.triggers
+            .iter()
+            .map(|t| (t.clone(), s.trigger_states.iter().find(|st| st.trigger_id == t.id).map(|st| st.updated_at)))
+            .collect()
+    });
+    let mut by_bot: HashMap<String, Vec<Seen>> = HashMap::new();
+    for (t, seen) in triggers {
+        by_bot.entry(t.bot_id.clone()).or_default().push((t, seen));
+    }
+    for (bot, triggers) in by_bot {
+        if !hosted_here(orchestration, &bot) {
+            continue;
+        }
+        let entries = entries_of(rpc, &bot);
+        for (trigger, seen) in &triggers {
+            let mut arrived: Vec<(DateTime<Utc>, String)> = entries
+                .iter()
+                .rev()
+                .take(100)
+                .filter(|e| e.role == MessageRole::User)
+                .filter_map(|e| {
+                    let at = DateTime::from_timestamp_millis(e.created_at).filter(|at| seen.is_none_or(|s| *at > s))?;
+                    let (said, text) = stamped(&e.parts)?;
+                    // (A firing here is recorded as it's sent: only another
+                    // chat's are read back.)
+                    (said.trigger_id.as_deref() == Some(trigger.id.as_str()) && said.by.is_some()).then_some((at, text))
+                })
+                .collect();
+            arrived.sort_by_key(|(at, _)| *at);
+            for (_, text) in arrived {
+                let summary = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default().to_owned();
+                record(orchestration, trigger, &TriggerResult::Fired, &summary, now);
+            }
+        }
+    }
+}
+
+/// A message's engine stamp for a trigger, and its text.
+fn stamped(parts: &[MessagePart]) -> Option<(&Injected, String)> {
+    let said = parts.iter().find_map(|p| match p {
+        MessagePart::Injected { injected, .. } if injected.kind == injected::TRIGGER => Some(injected),
+        _ => None,
+    })?;
+    let text = parts
+        .iter()
+        .filter_map(|p| match p {
+            MessagePart::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((said, text))
+}
+
+/// How many messages between bots led to `chat`'s current turn (stamped on
+/// its latest message from outside), 0 when none did.
+pub(crate) fn hops_of(rpc: &crate::rpc::EngineRpc, chat: &str) -> u8 {
+    entries_of(rpc, chat)
+        .iter()
+        .rev()
+        .find(|e| e.role == MessageRole::User)
+        .and_then(|e| {
+            e.parts.iter().find_map(|p| match p {
+                MessagePart::Injected { injected, .. } => injected.hops,
+                _ => None,
+            })
+        })
+        .unwrap_or(0)
+}
+
+/// An event for `trigger` from another chat (`by`): sent into its bot's
+/// chat doc, the bot's inbox, as a turn stamped with the trigger, for its
+/// host to run once and record. Not sent while the bot is paused or
+/// archived or the trigger off.
+pub(crate) fn send_event(
+    rpc: &crate::rpc::EngineRpc,
+    trigger: &Trigger,
+    bot: &Orchestrator,
+    by: &str,
+    event: &str,
+    taint: &str,
+    hops: u8,
+) -> Result<(), RpcError> {
+    if bot.paused || bot.archived || !trigger.enabled {
+        return Ok(());
+    }
+    let text = wake_text(bot, trigger, Some(event));
+    let said = Injected::trigger(&trigger.id, Some(by), taint, hops);
+    deliver(rpc, &bot.id, &text, None, When::Next, Some(said)).map(|_| ())
+}
+
+// ── The person's ops ────────────────────────────────────────────────────────
+
+impl crate::rpc::EngineRpc {
+    /// `putTrigger`: `trigger` checked and kept (made when it has no id).
+    /// Writing a bot's `wake` trigger lets go of its `wake`: the person edits
+    /// the trigger from then on.
+    pub(crate) fn put_trigger(&self, trigger: Trigger, now: DateTime<Utc>) -> Result<serde_json::Value, RpcError> {
+        let mut trigger = checked(trigger).map_err(RpcError::BadParams)?;
+        if trigger.id.trim().is_empty() {
+            trigger.id = uuid::Uuid::new_v4().simple().to_string();
+        }
+        self.orchestration().workspace().write_orchestration(|doc| -> Result<(), RpcError> {
+            let mut bot = doc
+                .orchestrator(&trigger.bot_id)
+                .filter(|b| b.kind == OrchestratorKind::Standard)
+                .ok_or_else(|| failed(format!("No bot {}", trigger.bot_id)))?;
+            let existing = doc.trigger(&trigger.id);
+            if existing.as_ref().is_some_and(|t| t.bot_id != trigger.bot_id) {
+                return Err(failed("That trigger is another bot's"));
+            }
+            if let TriggerThen::StartFlow { flow_id } = &trigger.then
+                && !doc.flow(flow_id).is_some_and(|f| f.bot_id == bot.id && !f.archived)
+            {
+                return Err(failed(format!("{} has no flow {flow_id}", bot.name)));
+            }
+            trigger.created_at = existing.map_or(now, |t| t.created_at);
+            trigger.updated_at = now;
+            trigger.archived = false;
+            doc.upsert_trigger(&trigger);
+            if trigger.id == wake_trigger_id(&bot.id) && bot.wake.take().is_some() {
+                bot.updated_at = now;
+                doc.upsert_orchestrator(&bot);
+            }
+            Ok(())
+        })?;
+        Ok(json!({ "id": trigger.id }))
+    }
+
+    /// `deleteTrigger`: kept, archived (a bot's `wake` with it).
+    pub(crate) fn delete_trigger(&self, id: &str, now: DateTime<Utc>) -> Result<serde_json::Value, RpcError> {
+        self.orchestration().workspace().write_orchestration(|doc| -> Result<(), RpcError> {
+            let mut trigger = doc.trigger(id).ok_or_else(|| failed(format!("No trigger {id}")))?;
+            trigger.archived = true;
+            trigger.updated_at = now;
+            doc.upsert_trigger(&trigger);
+            if let Some(mut bot) = doc.orchestrator(&trigger.bot_id).filter(|b| id == wake_trigger_id(&b.id))
+                && bot.wake.take().is_some()
+            {
+                bot.updated_at = now;
+                doc.upsert_orchestrator(&bot);
+            }
+            Ok(())
+        })?;
+        Ok(json!({ "id": id }))
+    }
+
+    /// `fireTrigger`: the trigger fired now, as its source would. On its
+    /// bot's host it fires here (`result` says how it went); from another
+    /// device it is sent into the bot's chat doc for the host to run.
+    pub(crate) fn fire_trigger(&self, id: &str, now: DateTime<Utc>) -> Result<serde_json::Value, RpcError> {
+        let orchestration = self.orchestration();
+        let (trigger, bot) = orchestration.workspace().read_orchestration_with(|doc| {
+            let trigger = doc.trigger(id).filter(|t| !t.archived)?;
+            let bot = doc.orchestrator(&trigger.bot_id)?;
+            Some((trigger, bot))
+        })
+        .ok_or_else(|| failed(format!("No trigger {id}")))?;
+        const BY_HAND: &str = "Fired by hand";
+        if hosted_here(orchestration, &bot.id) {
+            let result = fire(orchestration, self, &Firing { trigger, bot }, Some(BY_HAND), injected::PERSON, false, now);
+            return Ok(json!({ "id": id, "result": result }));
+        }
+        send_event(self, &trigger, &bot, super::comms::YOU, BY_HAND, injected::PERSON, 0)?;
+        Ok(json!({ "id": id }))
+    }
+}
+
+fn failed(message: impl Into<String>) -> RpcError {
+    RpcError::Failed(message.into())
+}
+
+// ── GitHub ──────────────────────────────────────────────────────────────────
+
+/// What the host keeps of each GitHub trigger between polls: when it last
+/// looked, the newest time it saw, and the events it let through.
+#[derive(Default)]
+struct GithubPolls {
+    by_trigger: HashMap<String, GithubPoll>,
+}
+
+struct GithubPoll {
+    at: DateTime<Utc>,
+    since: DateTime<Utc>,
+    seen: std::collections::HashSet<String>,
+}
+
+impl GithubPolls {
+    async fn poll(&mut self, orchestration: &Orchestration, rpc: &crate::rpc::EngineRpc, now: DateTime<Utc>) {
+        let triggers: Vec<(Trigger, Option<DateTime<Utc>>)> = orchestration.scan(|s| {
+            s.triggers
+                .iter()
+                .filter(|t| t.enabled && matches!(t.source, TriggerSource::Github { .. }))
+                .map(|t| (t.clone(), s.trigger_states.iter().find(|st| st.trigger_id == t.id).map(|st| st.updated_at)))
+                .collect()
+        });
+        self.by_trigger.retain(|id, _| triggers.iter().any(|(t, _)| t.id == *id));
+        for (trigger, recorded) in triggers {
+            if !hosted_here(orchestration, &trigger.bot_id) {
+                continue;
+            }
+            let Some(bot) = orchestration.orchestrator(&trigger.bot_id) else { continue };
+            // (From its last edit or record on: nothing older fires.)
+            let start = recorded.map_or(trigger.updated_at, |r| r.max(trigger.updated_at));
+            let poll = self.by_trigger.entry(trigger.id.clone()).or_insert_with(|| GithubPoll {
+                at: now - GITHUB_EVERY,
+                since: start,
+                seen: Default::default(),
+            });
+            poll.since = poll.since.max(trigger.updated_at);
+            if now - poll.at < GITHUB_EVERY {
+                continue;
+            }
+            poll.at = now;
+            let TriggerSource::Github { repo, event } = &trigger.source else { continue };
+            let found = match github_events(repo, event).await {
+                Ok(found) => found,
+                Err(error) => {
+                    tracing::debug!(trigger = %trigger.id, %error, "github trigger: poll failed");
+                    continue;
+                }
+            };
+            let gate = trigger.gate.clone().unwrap_or_default();
+            let mut found: Vec<Found> = found.into_iter().filter(|f| f.at > poll.since).collect();
+            found.sort_by_key(|f| f.at);
+            for f in found {
+                poll.since = poll.since.max(f.at);
+                let key = gate.key(&f.payload).unwrap_or_else(|| f.key.clone());
+                let result = if !poll.seen.insert(key) {
+                    Some("a repeat")
+                } else if !gate.passes(&f.payload) {
+                    Some("didn't match its rule")
+                } else {
+                    None
+                };
+                match result {
+                    Some(reason) => record(orchestration, &trigger, &TriggerResult::Skipped { reason: reason.into() }, &f.summary, now),
+                    None => {
+                        let firing = Firing { trigger: trigger.clone(), bot: bot.clone() };
+                        let event = format!("[GitHub {event} on {repo}] {}", f.summary);
+                        fire(orchestration, rpc, &firing, Some(&event), injected::EXTERNAL, false, now);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One thing a GitHub source found.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Found {
+    pub at: DateTime<Utc>,
+    pub key: String,
+    pub summary: String,
+    pub payload: serde_json::Value,
+}
+
+/// The newest of `event` on `repo`, as `gh` lists them.
+async fn github_events(repo: &str, event: &str) -> Result<Vec<Found>, String> {
+    let path = match event {
+        "pull_request.opened" => format!("repos/{repo}/pulls?state=all&sort=created&direction=desc&per_page=20"),
+        "issue.opened" => format!("repos/{repo}/issues?state=all&sort=created&direction=desc&per_page=20"),
+        "check.failed" => format!("repos/{repo}/actions/runs?status=failure&per_page=20"),
+        other => return Err(format!("unknown GitHub event {other}")),
+    };
+    let out = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::process::Command::new("gh").args(["api", &path]).kill_on_drop(true).output(),
+    )
+    .await
+    .map_err(|_| "gh timed out".to_owned())?
+    .map_err(|e| format!("gh: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    Ok(found_in(event, &json))
+}
+
+/// What a `gh api` reply for `event` lists.
+pub(crate) fn found_in(event: &str, json: &serde_json::Value) -> Vec<Found> {
+    let items = match event {
+        "check.failed" => json["workflow_runs"].as_array(),
+        _ => json.as_array(),
+    };
+    items
+        .into_iter()
+        .flatten()
+        // (The issues list has pull requests in it too.)
+        .filter(|item| event != "issue.opened" || item.get("pull_request").is_none())
+        .filter_map(|item| {
+            let at = item["created_at"].as_str()?.parse::<DateTime<Utc>>().ok()?;
+            let (key, summary) = match event {
+                "check.failed" => (
+                    item["id"].to_string(),
+                    format!("{} failed on {}", item["name"].as_str().unwrap_or("A run"), item["head_branch"].as_str().unwrap_or("?")),
+                ),
+                _ => (item["number"].to_string(), format!("#{} {}", item["number"], item["title"].as_str().unwrap_or_default())),
+            };
+            Some(Found { at, key, summary, payload: item.clone() })
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::FixedOffset;
+    use zeron_proto::orchestration::{FieldMatch, Rule};
 
     fn at(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
     }
 
+    fn plan(every: Option<u32>, times: &[String], weekdays_only: bool) -> Plan<'_> {
+        Plan { every_minutes: every, at: times, weekdays_only }
+    }
+
     fn schedule() -> WakeSchedule {
-        WakeSchedule {
-            every_minutes: None,
-            at: vec![],
-            weekdays_only: false,
-            prompt: String::new(),
-            last_woke_at: None,
-        }
+        WakeSchedule { every_minutes: None, at: vec![], weekdays_only: false, prompt: String::new(), last_woke_at: None }
     }
 
     #[test]
     fn every_n_minutes_counts_from_the_last_wake_and_never_below_five() {
         let utc = FixedOffset::east_opt(0).unwrap();
-        let mut wake = schedule();
-        wake.every_minutes = Some(1);
+        let p = plan(Some(1), &[], false);
         let now = at("2026-11-11T10:00:00Z");
-        assert!(due(&wake, now, &utc), "never woke");
-        wake.last_woke_at = Some(at("2026-11-11T09:57:00Z"));
-        assert!(!due(&wake, now, &utc), "1 min reads as 5");
-        wake.last_woke_at = Some(at("2026-11-11T09:55:00Z"));
-        assert!(due(&wake, now, &utc));
-        assert_eq!(normalized(wake).every_minutes, Some(5));
+        assert_eq!(due(p, None, now, &utc), Due::Now, "never woke");
+        assert_eq!(due(p, Some(at("2026-11-11T09:57:00Z")), now, &utc), Due::No, "1 min reads as 5");
+        assert_eq!(due(p, Some(at("2026-11-11T09:55:00Z")), now, &utc), Due::Now);
+        assert_eq!(normalized(WakeSchedule { every_minutes: Some(1), ..schedule() }).every_minutes, Some(5));
     }
 
     #[test]
     fn a_time_of_day_wakes_once_in_local_time_and_not_hours_late() {
         let tz = FixedOffset::east_opt(2 * 3600).unwrap();
-        let mut wake = schedule();
-        wake.at = vec!["09:00".into(), "bad".into()];
+        let times = vec!["09:00".to_owned(), "bad".to_owned()];
+        let p = plan(None, &times, false);
         // 09:05 local = 07:05 UTC.
-        assert!(due(&wake, at("2026-11-11T07:05:00Z"), &tz));
-        assert!(!due(&wake, at("2026-11-11T06:55:00Z"), &tz), "not yet");
-        wake.last_woke_at = Some(at("2026-11-11T07:05:00Z"));
-        assert!(!due(&wake, at("2026-11-11T07:10:00Z"), &tz), "once");
-        wake.last_woke_at = None;
-        assert!(
-            !due(&wake, at("2026-11-11T11:00:00Z"), &tz),
-            "missed by hours"
-        );
-        assert_eq!(normalized(wake).at, vec!["09:00"]);
+        assert_eq!(due(p, None, at("2026-11-11T07:05:00Z"), &tz), Due::Now);
+        assert_eq!(due(p, None, at("2026-11-11T06:55:00Z"), &tz), Due::No, "not yet");
+        assert_eq!(due(p, Some(at("2026-11-11T07:05:00Z")), at("2026-11-11T07:10:00Z"), &tz), Due::No, "once");
+        assert_eq!(due(p, None, at("2026-11-11T11:00:00Z"), &tz), Due::Missed(at("2026-11-11T07:00:00Z")), "missed by hours");
+        assert_eq!(normalized(WakeSchedule { at: times, ..schedule() }).at, vec!["09:00"]);
     }
 
     #[test]
     fn weekdays_only_skips_the_weekend() {
         let utc = FixedOffset::east_opt(0).unwrap();
-        let mut wake = schedule();
-        wake.every_minutes = Some(30);
-        wake.weekdays_only = true;
+        let p = plan(Some(30), &[], true);
         // 2026-11-14 is a Saturday.
-        assert!(!due(&wake, at("2026-11-14T10:00:00Z"), &utc));
-        assert!(due(&wake, at("2026-11-13T10:00:00Z"), &utc));
+        assert_eq!(due(p, None, at("2026-11-14T10:00:00Z"), &utc), Due::No);
+        assert_eq!(due(p, None, at("2026-11-13T10:00:00Z"), &utc), Due::Now);
+    }
+
+    #[test]
+    fn a_schedule_keeps_its_own_zone_and_says_when_it_is_next() {
+        let paris = zone("Europe/Paris");
+        let times = vec!["09:00".to_owned()];
+        let p = plan(None, &times, true);
+        // 09:00 in Paris (winter) is 08:00 UTC, whatever the host's zone.
+        assert_eq!(due(p, None, at("2026-12-10T08:01:00Z"), &paris), Due::Now);
+        assert_eq!(due(p, None, at("2026-12-10T09:01:00Z"), &zone("UTC")), Due::Now);
+        // Fired Thursday: next is Friday 09:00, then Monday past the weekend.
+        let thu = at("2026-12-10T08:01:00Z");
+        assert_eq!(next_due(p, Some(thu), thu, &paris), Some(at("2026-12-11T08:00:00Z")));
+        let fri = at("2026-12-11T08:01:00Z");
+        assert_eq!(next_due(p, Some(fri), fri, &paris), Some(at("2026-12-14T08:00:00Z")));
+        let every = plan(Some(60), &[], false);
+        assert_eq!(next_due(every, Some(thu), thu, &paris), Some(thu + chrono::Duration::hours(1)));
+    }
+
+    #[test]
+    fn a_trigger_is_checked_before_it_is_kept() {
+        let t = |source: TriggerSource| Trigger {
+            id: "t".into(),
+            bot_id: "b".into(),
+            enabled: true,
+            source,
+            gate: None,
+            then: TriggerThen::Wake { prompt: String::new() },
+            archived: false,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let schedule = |every: Option<u32>, at: &[&str], tz: &str| TriggerSource::Schedule {
+            every_minutes: every,
+            at: at.iter().map(|s| (*s).to_owned()).collect(),
+            weekdays_only: false,
+            tz: tz.into(),
+        };
+        let ok = checked(t(schedule(Some(1), &["09:00", "08:00", "09:00"], "Europe/Paris"))).unwrap();
+        assert_eq!(ok.source, schedule(Some(5), &["08:00", "09:00"], "Europe/Paris"));
+        assert!(checked(t(schedule(None, &[], ""))).is_err());
+        assert!(checked(t(schedule(None, &["9am"], ""))).unwrap_err().contains("9am"));
+        assert!(checked(t(schedule(Some(5), &[], "Mars/Olympus"))).is_err());
+        assert!(checked(t(TriggerSource::Github { repo: "zeronsh/zeron".into(), event: "issue.opened".into() })).is_ok());
+        assert!(checked(t(TriggerSource::Github { repo: "zeron".into(), event: "issue.opened".into() })).is_err());
+        assert!(checked(t(TriggerSource::Github { repo: "a/b".into(), event: "push".into() })).is_err());
+        assert!(checked(t(TriggerSource::Webhook { hook_id: "h".into() })).unwrap_err().contains("not yet"));
+        assert!(checked(t(TriggerSource::Mention)).is_ok());
+    }
+
+    #[test]
+    fn github_replies_read_as_events_for_the_gate() {
+        let prs = serde_json::json!([
+            { "number": 7, "title": "Fix login", "created_at": "2026-12-10T08:00:00Z", "user": { "login": "ana" } },
+            { "number": 6, "title": "Docs", "created_at": "2026-12-09T08:00:00Z", "user": { "login": "bob" } },
+        ]);
+        let found = found_in("pull_request.opened", &prs);
+        assert_eq!(found.len(), 2);
+        assert_eq!((found[0].key.as_str(), found[0].summary.as_str()), ("7", "#7 Fix login"));
+        let issues = serde_json::json!([
+            { "number": 9, "title": "Crash", "created_at": "2026-12-10T08:00:00Z" },
+            { "number": 7, "title": "Fix login", "created_at": "2026-12-10T08:00:00Z", "pull_request": {} },
+        ]);
+        assert_eq!(found_in("issue.opened", &issues).len(), 1, "pull requests aren't issues");
+        let runs = serde_json::json!({ "workflow_runs": [
+            { "id": 55, "name": "CI", "head_branch": "main", "created_at": "2026-12-10T08:00:00Z" } ] });
+        assert_eq!(found_in("check.failed", &runs)[0].summary, "CI failed on main");
+        let rule = Rule { dedupe_key: None, matches: vec![FieldMatch { field: "user.login".into(), value: "ana".into() }] };
+        assert!(rule.passes(&found[0].payload) && !rule.passes(&found[1].payload));
     }
 
     #[tokio::test]
@@ -242,12 +981,8 @@ mod tests {
 
         let now = Utc::now();
         let id = "orch-wake-claim";
-        core.workspace
-            .create_chat(id, None, Some(&core.device_id), None, None)
-            .unwrap();
-        let mut wake = schedule();
-        wake.every_minutes = Some(30);
-        wake.prompt = "old prompt".into();
+        core.workspace.create_chat(id, None, Some(&core.device_id), None, None).unwrap();
+        let wake = WakeSchedule { every_minutes: Some(30), prompt: "old prompt".into(), ..schedule() };
         let mut row = zeron_proto::orchestration::Orchestrator {
             id: id.into(),
             kind: OrchestratorKind::Standard,
@@ -270,37 +1005,36 @@ mod tests {
             flow_run: None,
         };
         core.workspace.write_orchestration(|doc| doc.upsert_orchestrator(&row));
+        let rpc = core.rpc_service();
+        let trigger = wake_trigger_id(id);
+        let result = |core: &crate::EngineCore| {
+            core.workspace.read_orchestration_with(|doc| doc.trigger_state(&trigger)).and_then(|s| s.last_result)
+        };
 
-        // Paused orchestrator must NOT be claimed or marked woken.
-        assert_eq!(claim_due_wake(&core.orchestration, id, &core.device_id, now), None);
-        assert_eq!(
-            core.orchestration.orchestrator(id).unwrap().wake.unwrap().last_woke_at,
-            None
-        );
+        // Paused: its wake read into a trigger, skipped, never marked woken.
+        assert!(wake_due(&core.orchestration, &rpc, now).is_empty());
+        assert_eq!(result(&core), Some(TriggerResult::Skipped { reason: "paused".into() }));
+        assert_eq!(core.orchestration.orchestrator(id).unwrap().wake.unwrap().last_woke_at, None);
 
-        // Archived orchestrator must NOT be claimed or marked woken.
+        // Archived: nothing claimed.
         row.paused = false;
         row.archived = true;
         core.workspace.write_orchestration(|doc| doc.upsert_orchestrator(&row));
-        assert_eq!(claim_due_wake(&core.orchestration, id, &core.device_id, now), None);
-        assert_eq!(
-            core.orchestration.orchestrator(id).unwrap().wake.unwrap().last_woke_at,
-            None
-        );
+        let later = now + chrono::Duration::minutes(31);
+        assert!(wake_due(&core.orchestration, &rpc, later).is_empty());
 
-        // Unarchived + unpaused with updated prompt returns the CURRENT prompt and marks woken once.
+        // Unarchived + unpaused with an updated prompt: the CURRENT prompt,
+        // marked woken once.
         row.archived = false;
         row.wake.as_mut().unwrap().prompt = "fresh updated prompt".into();
         core.workspace.write_orchestration(|doc| doc.upsert_orchestrator(&row));
-        assert_eq!(
-            claim_due_wake(&core.orchestration, id, &core.device_id, now).as_deref(),
-            Some("fresh updated prompt")
-        );
-        assert_eq!(
-            core.orchestration.orchestrator(id).unwrap().wake.unwrap().last_woke_at,
-            Some(now)
-        );
-        assert_eq!(claim_due_wake(&core.orchestration, id, &core.device_id, now), None);
+        assert_eq!(wake_due(&core.orchestration, &rpc, later), vec![id.to_owned()]);
+        let t = core.workspace.read_orchestration_with(|doc| doc.trigger(&trigger)).unwrap();
+        assert_eq!(t.then, TriggerThen::Wake { prompt: "fresh updated prompt".into() });
+        assert_eq!(core.orchestration.orchestrator(id).unwrap().wake.unwrap().last_woke_at, Some(later));
+        assert!(claim_due(&core.orchestration, &trigger, &core.device_id, later).is_none(), "once");
+        let log = core.workspace.read_orchestration_with(|doc| doc.trigger_log(&trigger));
+        assert_eq!(log[0].result, TriggerResult::Fired);
 
         core.shutdown().await;
     }

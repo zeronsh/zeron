@@ -58,6 +58,96 @@ fn text_slot<'a>(method: &str, params: &'a mut Value) -> Option<&'a mut Value> {
 }
 
 impl EngineRpc {
+    /// A send that mentions bots (`[title](zeron-chat:id)`): each one's
+    /// mention triggers sent the event, stamped with who it came from.
+    pub(super) fn notice_mentions(&self, method: &str, params: &Value) {
+        let (Some(target), Some(text)) = (params["chatId"].as_str(), sent_text(method, params)) else {
+            return;
+        };
+        let mentions = zeron_proto::chat_mentions::chat_mention_links(&text);
+        if mentions.is_empty() {
+            return;
+        }
+        let caller = match zeron_rpc::caller() {
+            Caller::Agent { chat: Some(chat) } => Some(chat),
+            _ => None,
+        };
+        let (taint, hops) = match &caller {
+            Some(chat) => (zeron_doc::injected::AGENT, crate::orchestration::wake::hops_of(self, chat).saturating_add(1)),
+            None => (zeron_doc::injected::PERSON, 0),
+        };
+        if hops > crate::orchestration::wake::MAX_HOPS {
+            return;
+        }
+        let place = self.workspace_host().chat(target).ok().flatten().and_then(|c| c.title).unwrap_or_else(|| target.to_owned());
+        let event = format!("[Mentioned in {place}] {}", zeron_proto::orchestration::prompt_text::one_line(&text, 400));
+        let state = self.orchestration().scan(|s| (s.orchestrators.clone(), s.triggers.clone()));
+        for link in mentions {
+            if link.chat_id == target || caller.as_deref() == Some(link.chat_id.as_str()) {
+                continue;
+            }
+            let Some(bot) = state.0.iter().find(|o| {
+                o.id == link.chat_id && o.kind == zeron_proto::orchestration::OrchestratorKind::Standard
+            }) else {
+                continue;
+            };
+            let mentioned = state.1.iter().filter(|t| {
+                t.bot_id == bot.id && matches!(t.source, zeron_proto::orchestration::TriggerSource::Mention)
+            });
+            for trigger in mentioned {
+                if let Err(error) = crate::orchestration::wake::send_event(self, trigger, bot, target, &event, taint, hops) {
+                    tracing::warn!(trigger = %trigger.id, %error, "mention not sent to its bot");
+                }
+            }
+        }
+    }
+
+    /// The engine's mark on a bot's message to another bot: how many
+    /// messages between bots led to it, and the receiver's message trigger
+    /// it fires. Refused past [`MAX_HOPS`](crate::orchestration::wake::MAX_HOPS)
+    /// in a row, or when the sender's grants don't let it message that bot.
+    /// `None` for every other send.
+    pub(super) fn bot_message_mark(&self, target: &str) -> Result<Option<zeron_doc::Injected>, RpcError> {
+        use zeron_proto::orchestration::{OrchestratorKind, TriggerSource};
+        let Caller::Agent { chat: Some(caller) } = zeron_rpc::caller() else {
+            return Ok(None);
+        };
+        let Some(orchestration) = self.active_orchestration() else {
+            return Ok(None);
+        };
+        if caller == target {
+            return Ok(None);
+        }
+        let bot = |id: &str| orchestration.orchestrator(id).filter(|o| o.kind == OrchestratorKind::Standard);
+        let Some(from) = bot(&caller) else { return Ok(None) };
+        let Some(to) = bot(target) else { return Ok(None) };
+        let defaults = orchestration.workspace().read_orchestration_with(|doc| doc.default_grants());
+        if !from.grants.message.min(&defaults.message).allows(&to.id) {
+            return Err(RpcError::Failed(format!("{} may not message {}: what it may use says so", from.name, to.name)));
+        }
+        let hops = crate::orchestration::wake::hops_of(self, &caller).saturating_add(1);
+        if hops > crate::orchestration::wake::MAX_HOPS {
+            return Err(RpcError::Failed(format!(
+                "Refused: {} messages between bots in a row already. Finish your turn, or ask the person.",
+                crate::orchestration::wake::MAX_HOPS
+            )));
+        }
+        let trigger = orchestration.scan(|s| {
+            s.triggers
+                .iter()
+                .find(|t| {
+                    t.bot_id == to.id
+                        && t.enabled
+                        && matches!(&t.source, TriggerSource::Message { from } if from.as_deref().is_none_or(|f| f == caller))
+                })
+                .cloned()
+        });
+        Ok(Some(match trigger {
+            Some(t) => zeron_doc::Injected::trigger(&t.id, Some(&caller), zeron_doc::injected::AGENT, hops),
+            None => zeron_doc::Injected::bot_message(&caller, hops),
+        }))
+    }
+
     /// An agent's message to another chat, for the comms feed.
     pub(super) fn note_agent_message(&self, method: &str, params: &Value) {
         let Caller::Agent { chat: Some(caller) } = zeron_rpc::caller() else {

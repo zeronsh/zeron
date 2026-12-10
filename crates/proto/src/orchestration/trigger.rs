@@ -94,6 +94,56 @@ pub struct FieldMatch {
     pub value: String,
 }
 
+impl Rule {
+    /// Whether `event` passes every match.
+    pub fn passes(&self, event: &serde_json::Value) -> bool {
+        self.matches.iter().all(|m| field(event, &m.field).is_some_and(|v| value_matches(v, &m.value)))
+    }
+
+    /// The event's dedupe key, when the rule has one and the event that field.
+    pub fn key(&self, event: &serde_json::Value) -> Option<String> {
+        let v = field(event, self.dedupe_key.as_deref()?)?;
+        Some(match v {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+    }
+}
+
+/// `event`'s field at a dotted path.
+fn field<'a>(event: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    path.split('.').filter(|p| !p.is_empty()).try_fold(event, |v, key| match v {
+        serde_json::Value::Array(items) => key.parse::<usize>().ok().and_then(|i| items.get(i)),
+        _ => v.get(key),
+    })
+}
+
+fn value_matches(v: &serde_json::Value, want: &str) -> bool {
+    match v {
+        serde_json::Value::Array(items) => items.iter().any(|i| value_matches(i, want)),
+        serde_json::Value::Object(o) => o.get("name").or_else(|| o.get("login")).is_some_and(|n| value_matches(n, want)),
+        serde_json::Value::String(s) => glob(&s.to_lowercase(), &want.to_lowercase()),
+        serde_json::Value::Null => want.is_empty(),
+        other => glob(&other.to_string(), &want.to_lowercase()),
+    }
+}
+
+/// `text` against `pattern`, `*` matching any run of characters.
+fn glob(text: &str, pattern: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = text.strip_prefix(first) else { return false };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else { return rest.is_empty() };
+    for part in middle {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
 /// What a trigger does when it fires.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -205,6 +255,23 @@ mod tests {
         }
         let then: TriggerThen = serde_json::from_value(json!({ "kind": "startFlow", "flowId": "fl-1" })).unwrap();
         assert_eq!(then, TriggerThen::StartFlow { flow_id: "fl-1".into() });
+    }
+
+    #[test]
+    fn a_rule_gates_on_fields_and_names_the_repeat() {
+        let pr = json!({ "number": 42, "title": "Fix login", "draft": false,
+            "user": { "login": "Ana" }, "labels": [{ "name": "bug" }, { "name": "ui" }], "base": { "ref": "main" } });
+        let rule = |matches: &[(&str, &str)]| Rule {
+            dedupe_key: Some("number".into()),
+            matches: matches.iter().map(|(f, v)| FieldMatch { field: (*f).into(), value: (*v).into() }).collect(),
+        };
+        assert!(rule(&[]).passes(&pr));
+        assert!(rule(&[("user.login", "ana"), ("labels", "BUG"), ("base.ref", "ma*")]).passes(&pr));
+        assert!(rule(&[("title", "*login")]).passes(&pr) && rule(&[("draft", "false")]).passes(&pr));
+        assert!(!rule(&[("labels", "docs")]).passes(&pr));
+        assert!(!rule(&[("user.login", "bob")]).passes(&pr) && !rule(&[("missing", "x")]).passes(&pr));
+        assert_eq!(rule(&[]).key(&pr).as_deref(), Some("42"));
+        assert_eq!(Rule::default().key(&pr), None);
     }
 
     #[test]

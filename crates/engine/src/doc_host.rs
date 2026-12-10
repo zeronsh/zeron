@@ -5243,8 +5243,9 @@ impl DocHost {
         hold_for_turn_end: bool,
         transfers: Vec<crate::uploads::AttachmentTransfer>,
         config: Option<zeron_proto::ChatConfig>,
+        injected: Option<zeron_doc::Injected>,
     ) -> Result<String, EngineError> {
-        self.queue_message_with(chat_id, text, attachments, hold_for_turn_end, transfers, None, config)
+        self.queue_message_with(chat_id, text, attachments, hold_for_turn_end, transfers, injected, config)
     }
 
     /// The row both of those queue: the engine's `injected` mark and the
