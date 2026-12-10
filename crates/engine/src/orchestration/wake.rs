@@ -472,6 +472,7 @@ pub(crate) fn start(orchestration: Orchestration) {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut github = GithubPolls::default();
+        let mut started = false;
         loop {
             tick.tick().await;
             let Some(rpc) = orchestration.rpc() else {
@@ -481,6 +482,9 @@ pub(crate) fn start(orchestration: Orchestration) {
                 }
                 continue;
             };
+            if !std::mem::replace(&mut started, true) {
+                super::actions::fail_interrupted(&orchestration, &rpc).await;
+            }
             let perf_t = std::time::Instant::now();
             let now = Utc::now();
             wake_due(&orchestration, &rpc, now);

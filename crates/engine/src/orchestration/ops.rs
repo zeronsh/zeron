@@ -632,6 +632,7 @@ impl EngineRpc {
                 Ok(json!({ "id": id }))
             }
             OrchestrateOp::SetGrants { orchestrator_id, grants } => self.set_grants(orchestrator_id.as_deref(), grants, now),
+            OrchestrateOp::HeldArgs { ask_id, action_id } => self.held_args(&ask_id, &action_id),
             OrchestrateOp::ResolveAction { ask_id, action_id, digest, verdict, args } => {
                 self.resolve_action(&ask_id, &action_id, &digest, verdict, args, now)
             }
@@ -1382,7 +1383,9 @@ pub(crate) fn permitted(who: &Who, op: &OrchestrateOp, rpc: &EngineRpc) -> Resul
         | OrchestrateOp::TriggerLog { .. } => refuse("Only the person sets or fires a trigger"),
         OrchestrateOp::PutFlow { .. } | OrchestrateOp::DeleteFlow { .. } => refuse("Only the person writes a flow"),
         OrchestrateOp::SetGrants { .. } => refuse("Only the person sets what a bot may use"),
-        OrchestrateOp::ResolveAction { .. } => refuse("Only the person approves a held action"),
+        OrchestrateOp::ResolveAction { .. } | OrchestrateOp::HeldArgs { .. } => {
+            refuse("Only the person approves a held action")
+        }
         OrchestrateOp::StartFlow { .. } | OrchestrateOp::StopFlow { .. } => refuse("Only the person runs or stops a flow"),
         OrchestrateOp::AddToBoard { .. } => refuse("Only the person puts a chat on the board"),
         OrchestrateOp::RemoveItem { .. } => refuse("Only the person takes a card off the board"),

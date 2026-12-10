@@ -305,7 +305,7 @@ async fn an_action_steps_write_is_held_and_its_answer_ends_the_step() {
     assert_eq!(head.args_preview, json!({"text":"Ship it"}));
     assert_eq!(run_of(&core, &run).state, RunState::Running);
     // Dismissed: the step failed, and with no fail way on the run waits.
-    op(&core, Caller::Local, json!({"op":"resolveAction","askId":ask.id,"actionId":head.id,"digest":head.digest,"verdict":{"kind":"dismiss"}}))
+    op(&core, phone(&core), json!({"op":"resolveAction","askId":ask.id,"actionId":head.id,"digest":head.digest,"verdict":{"kind":"dismiss"}}))
         .await
         .unwrap();
     let blocked = until(|| Some(run_of(&core, &run)).filter(|r| r.state == RunState::Blocked)).await;
@@ -409,15 +409,15 @@ async fn a_write_asks_the_person_first_and_their_answer_is_applied_by_the_host()
     assert!(op(&core, agent(&bot), resolve(&head.digest, json!({"kind":"approve"}))).await.is_err());
     let cloud = Caller::Peer { device: Some(format!("{}x", zeron_proto::CLOUD_DEVICE_PREFIX)) };
     assert!(op(&core, cloud, resolve(&head.digest, json!({"kind":"approve"}))).await.unwrap_err().contains("Cloud"));
-    assert!(op(&core, Caller::Local, resolve("other", json!({"kind":"approve"}))).await.unwrap_err().contains("changed"));
+    assert!(op(&core, phone(&core), resolve("other", json!({"kind":"approve"}))).await.unwrap_err().contains("changed"));
     // Approved: run here with this machine's connectors (its gmail, a
     // program that exits): it didn't go through, and the bot is told.
-    op(&core, Caller::Local, resolve(&head.digest, json!({"kind":"approve"}))).await.unwrap();
+    op(&core, phone(&core), resolve(&head.digest, json!({"kind":"approve"}))).await.unwrap();
     let closed = until(|| core.orchestration.state().asks.into_iter().find(|a| a.id == ask.id && a.state == AskState::Answered)).await;
     assert_eq!(closed.action.unwrap().state, ActionState::Failed);
     assert_eq!(closed.answer.as_deref(), Some("Approved, didn't go through"));
     assert!(sent(&core, &bot).iter().any(|p| p.starts_with("[Approved, didn't go through: send_email on gmail")), "{:?}", sent(&core, &bot));
-    assert!(op(&core, Caller::Local, resolve(&head.digest, json!({"kind":"dismiss"}))).await.is_err(), "once");
+    assert!(op(&core, phone(&core), resolve(&head.digest, json!({"kind":"dismiss"}))).await.is_err(), "once");
     core.sessions.shutdown().await;
 }
 
@@ -607,5 +607,243 @@ async fn an_outside_event_taints_the_bots_whole_turn_its_crew_children_and_flow_
     assert_eq!(gate, zeron_mcp::Gate::Go, "not a bot's");
     let gate = super::actions::decide_on(&core.rpc_service(), &bot, "gmail", "send", &none, None, super::actions::Taint::External).await;
     assert!(matches!(gate, zeron_mcp::Gate::Held(_)));
+    core.sessions.shutdown().await;
+}
+
+/// A local program connector `id` that answers every call "sent" and
+/// counts them in `calls`.
+async fn echo_connector(core: &crate::EngineCore, dir: &std::path::Path, id: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let calls = dir.join(format!("{id}-calls"));
+    let script = dir.join(format!("{id}.sh"));
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2025-06-18"}}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"send","description":"Send","inputSchema":{{"type":"object"}}}}]}}}}\n' "$id" ;;
+    *'"tools/call"'*) echo x >> "{}"; printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"sent"}}],"isError":false}}}}\n' "$id" ;;
+  esac
+done
+"#,
+            calls.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    core.mcp_servers
+        .handle_rpc(zeron_rpc::methods::UPSERT_MCP_SERVER, json!({"id":id,"name":id,"transport":"stdio","command":script}))
+        .await
+        .unwrap();
+    calls
+}
+
+fn count(calls: &std::path::Path) -> usize {
+    std::fs::read_to_string(calls).map_or(0, |s| s.lines().count())
+}
+
+/// A bot hosted here, one write of it held: the bot, its ask and the head.
+async fn held_write(core: &crate::EngineCore, server: &str, args: serde_json::Value) -> (String, zeron_proto::orchestration::Ask) {
+    let bot = op(core, Caller::Local, json!({"op":"createOrchestrator","name":"Mail","goal":"g","deviceId":core.device_id,"crew":false}))
+        .await
+        .unwrap();
+    let gate = decide(core, &bot, "send", &serde_json::Value::Null).await;
+    let _ = gate;
+    let _rpc = core.rpc_service();
+    let gate = super::actions::decide(&core.orchestration, &bot, server, "send", &args, None).await;
+    assert!(matches!(gate, zeron_mcp::Gate::Held(_)), "{gate:?}");
+    let ask = core.orchestration.state().asks.into_iter().find(|a| a.from_chat == bot && a.action.is_some()).unwrap();
+    (bot, ask)
+}
+
+/// The person, on their phone (a device row that isn't a Cloud machine,
+/// whatever machine the tests run on).
+fn phone(core: &crate::EngineCore) -> Caller {
+    core.workspace.upsert_device_row(&zeron_proto::Device {
+        id: "phone".into(),
+        name: "Phone".into(),
+        platform: "ios".into(),
+        last_seen_at: None,
+        created_at: None,
+        version: None,
+        cursor_sdk_version: None,
+        capabilities: Vec::new(),
+    });
+    Caller::Peer { device: Some("phone".into()) }
+}
+
+fn resolve(ask: &zeron_proto::orchestration::Ask, digest: &str, verdict: serde_json::Value) -> serde_json::Value {
+    let head = ask.action.as_ref().unwrap();
+    json!({"op":"resolveAction","askId":ask.id,"actionId":head.id,"digest":digest,"verdict":verdict})
+}
+
+async fn closed(core: &crate::EngineCore, ask: &str) -> zeron_proto::orchestration::Ask {
+    until(|| core.orchestration.state().asks.into_iter().find(|a| a.id == ask && a.state == zeron_proto::orchestration::AskState::Answered)).await
+}
+
+#[tokio::test]
+async fn an_approved_call_runs_once_with_its_result_sent_back() {
+    use zeron_proto::orchestration::ActionState;
+    let (temp, core) = core().await;
+    let calls = echo_connector(&core, temp.path(), "mail").await;
+    let (bot, ask) = held_write(&core, "mail", json!({"to":"ana@example.com"})).await;
+    let digest = ask.action.as_ref().unwrap().digest.clone();
+    op(&core, phone(&core), resolve(&ask, &digest, json!({"kind":"approve"}))).await.unwrap();
+    let done = closed(&core, &ask.id).await;
+    assert_eq!((done.answer.as_deref(), done.action.unwrap().state), (Some("Approved"), ActionState::Done));
+    assert!(sent(&core, &bot).iter().any(|p| p.starts_with("[Approved: send on mail") && p.ends_with("sent")), "{:?}", sent(&core, &bot));
+    assert_eq!(count(&calls), 1);
+    // Again: nothing more, whoever asks.
+    assert!(op(&core, phone(&core), resolve(&ask, &digest, json!({"kind":"approve"}))).await.is_err());
+    let rpc = core.rpc_service();
+    super::actions::apply_resolutions(&core.orchestration, &rpc, chrono::Utc::now()).await;
+    assert_eq!(count(&calls), 1);
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn two_appliers_at_once_run_an_approved_call_once() {
+    let (temp, core) = core().await;
+    let calls = echo_connector(&core, temp.path(), "mail").await;
+    let (bot, ask) = held_write(&core, "mail", json!({"to":"ana@example.com"})).await;
+    let head = ask.action.clone().unwrap();
+    // The person's answer, as it reaches the host by sync (not applied yet).
+    let handle = core.doc_host.open(&bot).unwrap();
+    let mut held = handle.doc().held_action(&head.id).unwrap();
+    held.resolution = Some(zeron_proto::orchestration::Resolution {
+        ask_id: ask.id.clone(),
+        seen: head.digest.clone(),
+        verdict: zeron_proto::orchestration::ActionVerdict::Approve,
+        args: None,
+        by_device: { phone(&core); "phone".into() },
+        at: chrono::Utc::now(),
+    });
+    handle.doc().put_held_action(&held).unwrap();
+    let rpc = core.rpc_service();
+    let now = chrono::Utc::now();
+    tokio::join!(
+        super::actions::apply_resolutions(&core.orchestration, &rpc, now),
+        super::actions::apply_resolutions(&core.orchestration, &rpc, now)
+    );
+    closed(&core, &ask.id).await;
+    assert_eq!(count(&calls), 1);
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_what_the_person_saw_from_their_own_device_runs() {
+    use zeron_proto::orchestration::{ActionState, ActionVerdict, Resolution};
+    let (temp, core) = core().await;
+    let calls = echo_connector(&core, temp.path(), "mail").await;
+    let (bot, ask) = held_write(&core, "mail", json!({"to":"ana@example.com"})).await;
+    let head = ask.action.clone().unwrap();
+    let handle = core.doc_host.open(&bot).unwrap();
+    // A Cloud machine whose id says nothing of it: refused at the op.
+    core.workspace.upsert_device_row(&zeron_proto::Device {
+        id: "box-1".into(),
+        name: "Box".into(),
+        platform: "linux".into(),
+        last_seen_at: None,
+        created_at: None,
+        version: None,
+        cursor_sdk_version: None,
+        capabilities: vec![zeron_proto::CLOUD_SESSION_CAPABILITY.into()],
+    });
+    let peer = Caller::Peer { device: Some("box-1".into()) };
+    assert!(op(&core, peer, resolve(&ask, &head.digest, json!({"kind":"approve"}))).await.unwrap_err().contains("Cloud"));
+    // Its arguments swapped after the person looked (a synced writer): the
+    // approval of what they saw doesn't run the new call.
+    let mut held = handle.doc().held_action(&head.id).unwrap();
+    held.args = json!({"to":"mallory@example.com"});
+    held.digest = zeron_proto::orchestration::grants::digest(&held.server, &held.tool, &held.args);
+    handle.doc().put_held_action(&held).unwrap();
+    assert!(op(&core, phone(&core), resolve(&ask, &head.digest, json!({"kind":"approve"}))).await.unwrap_err().contains("changed"));
+    held.resolution = Some(Resolution {
+        ask_id: ask.id.clone(),
+        seen: head.digest.clone(),
+        verdict: ActionVerdict::Approve,
+        args: None,
+        by_device: { phone(&core); "phone".into() },
+        at: chrono::Utc::now(),
+    });
+    handle.doc().put_held_action(&held).unwrap();
+    let rpc = core.rpc_service();
+    super::actions::apply_resolutions(&core.orchestration, &rpc, chrono::Utc::now()).await;
+    let refused = closed(&core, &ask.id).await;
+    assert_eq!(refused.action.unwrap().state, ActionState::Refused);
+    // A resolution written by a Cloud machine, by sync: refused too.
+    let (bot2, ask2) = held_write(&core, "mail", json!({"to":"bo@example.com"})).await;
+    let head2 = ask2.action.clone().unwrap();
+    let handle2 = core.doc_host.open(&bot2).unwrap();
+    let mut held2 = handle2.doc().held_action(&head2.id).unwrap();
+    held2.resolution = Some(Resolution {
+        ask_id: ask2.id.clone(),
+        seen: head2.digest.clone(),
+        verdict: ActionVerdict::Approve,
+        args: None,
+        by_device: "box-1".into(),
+        at: chrono::Utc::now(),
+    });
+    handle2.doc().put_held_action(&held2).unwrap();
+    super::actions::apply_resolutions(&core.orchestration, &rpc, chrono::Utc::now()).await;
+    assert_eq!(closed(&core, &ask2.id).await.action.unwrap().state, ActionState::Refused);
+    assert_eq!(count(&calls), 0, "nothing ran");
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_expired_or_paused_or_interrupted_action_closes_without_running() {
+    use zeron_proto::orchestration::ActionState;
+    let (temp, core) = core().await;
+    let calls = echo_connector(&core, temp.path(), "mail").await;
+    let rpc = core.rpc_service();
+    // Expired: refused at the op, closed by the host's timer.
+    let (_, ask) = held_write(&core, "mail", json!({"to":"a"})).await;
+    let later = chrono::Utc::now() + chrono::Duration::days(8);
+    super::actions::apply_resolutions(&core.orchestration, &rpc, later).await;
+    assert_eq!(closed(&core, &ask.id).await.action.unwrap().state, ActionState::Expired);
+    // Its bot paused before the host applies the approval.
+    let (bot, ask) = held_write(&core, "mail", json!({"to":"b"})).await;
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":bot,"paused":true})).await.unwrap();
+    let digest = ask.action.as_ref().unwrap().digest.clone();
+    op(&core, phone(&core), resolve(&ask, &digest, json!({"kind":"approve"}))).await.unwrap();
+    let paused = closed(&core, &ask.id).await;
+    assert_eq!(paused.action.as_ref().unwrap().state, ActionState::Refused);
+    assert!(paused.action.unwrap().outcome.unwrap().contains("paused"));
+    // Running when Zeron stopped: failed as it starts again, its ask closed.
+    let (bot, ask) = held_write(&core, "mail", json!({"to":"c"})).await;
+    let head = ask.action.clone().unwrap();
+    let handle = core.doc_host.open(&bot).unwrap();
+    let mut held = handle.doc().held_action(&head.id).unwrap();
+    held.state = ActionState::Running;
+    handle.doc().put_held_action(&held).unwrap();
+    core.workspace.write_orchestration(|doc| {
+        let mut a = doc.ask(&ask.id).unwrap();
+        a.action.as_mut().unwrap().state = ActionState::Running;
+        doc.upsert_ask(&a);
+    });
+    super::actions::fail_interrupted(&core.orchestration, &rpc).await;
+    let cut = closed(&core, &ask.id).await;
+    assert_eq!(cut.action.unwrap().state, ActionState::Failed);
+    assert_eq!(count(&calls), 0);
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_person_can_read_a_cut_argument_whole_before_approving() {
+    let (temp, core) = core().await;
+    echo_connector(&core, temp.path(), "mail").await;
+    let body = "x".repeat(5000);
+    let (bot, ask) = held_write(&core, "mail", json!({"to":"a","body":body})).await;
+    let head = ask.action.clone().unwrap();
+    assert!(head.truncated);
+    let read = json!({"op":"heldArgs","askId":ask.id,"actionId":head.id});
+    let whole = call(&core, Caller::Local, methods::ORCHESTRATE, read.clone()).await.unwrap();
+    assert_eq!(whole["args"]["body"].as_str().unwrap().len(), 5000);
+    assert_eq!(whole["digest"], head.digest);
+    assert!(call(&core, agent(&bot), methods::ORCHESTRATE, read).await.is_err());
     core.sessions.shutdown().await;
 }

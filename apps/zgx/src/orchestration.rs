@@ -560,7 +560,9 @@ const PERSON_OPS: &[&str] = &[
     "deleteFlow",
     // (What a bot may use, or the account's defaults.)
     "setGrants",
-    // (A held action approved, sent back or dismissed.)
+    // (A held action's whole arguments; the action approved, sent back or
+    // dismissed.)
+    "heldArgs",
     "resolveAction",
     "addToCrew",
     "releaseFromCrew",

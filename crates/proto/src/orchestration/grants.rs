@@ -291,6 +291,10 @@ pub struct HeldAction {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Resolution {
+    /// The ask the person answered, and the digest of the call they were
+    /// shown: its host runs it only if both are still this call's.
+    pub ask_id: String,
+    pub seen: String,
     pub verdict: ActionVerdict,
     /// Their edited arguments, when they edited.
     #[serde(default, skip_serializing_if = "Option::is_none")]

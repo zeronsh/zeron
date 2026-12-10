@@ -403,9 +403,12 @@ impl EngineRpc {
     ) -> Result<Value, RpcError> {
         let device = match zeron_rpc::caller() {
             Caller::Local => self.orchestration().device_id().to_owned(),
-            Caller::Peer { device: Some(device) } if !zeron_proto::is_cloud_device(&device, "") => device,
-            _ => return Err(failed("Only the person approves a held action, and never from a Cloud session")),
+            Caller::Peer { device: Some(device) } => device,
+            _ => return Err(failed("Only the person approves a held action")),
         };
+        if !person_device(self, &device) {
+            return Err(failed("Only the person approves a held action, and never from a Cloud machine"));
+        }
         let orchestration = self.orchestration();
         let ask = orchestration
             .workspace()
@@ -431,15 +434,36 @@ impl EngineRpc {
         if held.state != ActionState::Held || held.resolution.is_some() {
             return Err(failed("It was answered already"));
         }
-        held.resolution = Some(Resolution { verdict, args, by_device: device, at: now });
+        if held.ask_id != ask_id || digest(&held.server, &held.tool, &held.args) != seen {
+            return Err(failed("It changed since you saw it: look again"));
+        }
+        held.resolution = Some(Resolution { ask_id: ask_id.to_owned(), seen: seen.to_owned(), verdict, args, by_device: device, at: now });
         handle.doc().put_held_action(&held).map_err(|e| failed(e.to_string()))?;
         if self.doc_host_ref().is_host(&ask.from_chat)
             && let Some(rpc) = orchestration.rpc()
         {
-            let chat = ask.from_chat.clone();
-            orchestration.spawn(async move { apply(&rpc, &chat, held).await });
+            let (chat, id) = (ask.from_chat.clone(), held.id.clone());
+            orchestration.spawn(async move { apply(&rpc, &chat, &id, Utc::now()).await });
         }
         Ok(json!({ "id": action_id }))
+    }
+
+    /// `heldArgs`: a held action's whole arguments, for the person to read
+    /// before approving what its preview cut.
+    pub(crate) fn held_args(&self, ask_id: &str, action_id: &str) -> Result<Value, RpcError> {
+        let ask = self
+            .orchestration()
+            .workspace()
+            .read_orchestration_with(|doc| doc.ask(ask_id))
+            .filter(|a| a.action.as_ref().is_some_and(|h| h.id == action_id))
+            .ok_or_else(|| failed("No such held action"))?;
+        let handle = self.doc_host_ref().open(&ask.from_chat).map_err(|e| failed(e.to_string()))?;
+        let held = handle
+            .doc()
+            .held_action(action_id)
+            .filter(|h| h.ask_id == ask_id)
+            .ok_or_else(|| failed("Its call hasn't reached this device yet: try again in a moment"))?;
+        Ok(json!({ "args": held.args, "digest": held.digest }))
     }
 
     /// `setGrants`: a bot's grants, or the account's defaults.
@@ -463,104 +487,156 @@ impl EngineRpc {
     }
 }
 
+/// Whether `device` is one of the person's own: this one, or a device row
+/// that isn't a Cloud machine (by its id, platform or capabilities, as the
+/// engine tells Cloud devices everywhere). An unknown device isn't.
+pub(crate) fn person_device(rpc: &EngineRpc, device: &str) -> bool {
+    let here = rpc.orchestration().device_id();
+    let rows = rpc.workspace_host().read_devices().unwrap_or_default();
+    let row = rows.iter().find(|d| d.id == device);
+    let cloud = |d: &zeron_proto::Device| {
+        zeron_proto::is_cloud_device(&d.id, &d.platform)
+            || d.capabilities.iter().any(|c| c == zeron_proto::CLOUD_SESSION_CAPABILITY || c == zeron_proto::CLOUD_ACCOUNT_CAPABILITY)
+    };
+    if zeron_proto::is_cloud_device(device, "") || row.is_some_and(cloud) {
+        return false;
+    }
+    // (This machine: the person's, unless it is a Cloud machine itself.)
+    if device == here {
+        return !zeron_proto::is_cloud_device(here, "") && !rows.iter().any(|d| d.id == here && cloud(d));
+    }
+    row.is_some()
+}
+
+/// Held actions are claimed one at a time: a claim reads and writes the
+/// held call with nothing awaited between.
+static CLAIMS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What a claim found to do.
+enum Claimed {
+    /// Run it: claimed Running, its resolution with it.
+    Run(HeldAction, Resolution),
+    /// Close it as it is (expired, refused, sent back, dismissed).
+    Close(HeldAction, ActionState, String, Option<Resolution>),
+}
+
+/// Claim held action `id` of `chat` (its host's): every check that needs
+/// nothing awaited, and Held → Running for an approval, in one step, so it
+/// is applied once whoever gets here first. `None`: nothing to do (yet).
+fn claim(rpc: &EngineRpc, chat: &str, id: &str, now: DateTime<Utc>) -> Option<Claimed> {
+    let _one = CLAIMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let handle = rpc.doc_host_ref().open(chat).ok()?;
+    let mut action = handle.doc().held_action(id).filter(|a| a.state == ActionState::Held)?;
+    let close = |action: HeldAction, state, why: &str, r: Option<Resolution>| Some(Claimed::Close(action, state, why.to_owned(), r));
+    let Some(resolution) = action.resolution.clone() else {
+        return (action.expires_at <= now).then(|| close(action, ActionState::Expired, "It expired before it was approved", None)).flatten();
+    };
+    let bot = rpc.orchestration().orchestrator(&action.bot_id);
+    let why = if action.expires_at <= now {
+        Some((ActionState::Expired, "It expired before it was approved"))
+    } else if resolution.ask_id != action.ask_id || resolution.seen != digest(&action.server, &action.tool, &action.args) {
+        Some((ActionState::Refused, "What was approved isn't this call"))
+    } else if !person_device(rpc, &resolution.by_device) {
+        Some((ActionState::Refused, "It wasn't approved from one of the person's own devices"))
+    } else if !bot.as_ref().is_some_and(|b| !b.paused && !b.archived) {
+        Some((ActionState::Refused, "Its bot is paused"))
+    } else if connector_mark(rpc, &action.server) != action.connector {
+        Some((ActionState::Refused, "Its connector changed since it was held"))
+    } else {
+        None
+    };
+    if let Some((state, why)) = why {
+        return close(action, state, why, Some(resolution));
+    }
+    match &resolution.verdict {
+        ActionVerdict::Approve => {
+            action.state = ActionState::Running;
+            handle.doc().put_held_action(&action).ok()?;
+            Some(Claimed::Run(action, resolution))
+        }
+        ActionVerdict::SendBack { words } => close(action, ActionState::Refused, &format!("Sent back: {}", words.trim()), Some(resolution)),
+        ActionVerdict::Dismiss => close(action, ActionState::Refused, "Dismissed: don't send it", Some(resolution)),
+    }
+}
+
 /// Apply the person's answers to the held actions of chats hosted here, and
 /// expire those left too long. Run by the host's timer.
 pub(crate) async fn apply_resolutions(orchestration: &Orchestration, rpc: &EngineRpc, now: DateTime<Utc>) {
-    let held: Vec<(String, String, bool)> = orchestration.scan(|s| {
+    let held: Vec<(String, String)> = orchestration.scan(|s| {
         s.asks
             .iter()
             .filter(|a| a.state == AskState::Open)
-            .filter_map(|a| a.action.as_ref().filter(|h| h.state == ActionState::Held).map(|h| (a.from_chat.clone(), h.id.clone(), h.expires_at <= now)))
+            .filter_map(|a| a.action.as_ref().filter(|h| h.state == ActionState::Held).map(|h| (a.from_chat.clone(), h.id.clone())))
             .collect()
     });
-    for (chat, id, expired) in held {
-        if !rpc.doc_host_ref().is_host(&chat) {
-            continue;
-        }
-        let Some(action) = rpc.doc_host_ref().open(&chat).ok().and_then(|h| h.doc().held_action(&id)) else { continue };
-        if action.state != ActionState::Held {
-            continue;
-        }
-        if action.resolution.is_some() || expired {
-            apply(rpc, &chat, action).await;
+    for (chat, id) in held {
+        if rpc.doc_host_ref().is_host(&chat) {
+            apply(rpc, &chat, &id, now).await;
         }
     }
 }
 
-/// Apply `action`'s resolution on its chat's host: checked again, then run,
-/// sent back or dismissed (or expired); the ask closed, the run's chat told.
-async fn apply(rpc: &EngineRpc, chat: &str, mut action: HeldAction) {
-    let orchestration = rpc.orchestration();
-    let Ok(handle) = rpc.doc_host_ref().open(chat) else { return };
-    // (Read again: applied once, whoever got here first.)
-    match handle.doc().held_action(&action.id) {
-        Some(now_held) if now_held.state == ActionState::Held => action = now_held,
-        _ => return,
-    }
-    let now = Utc::now();
-    let bot = orchestration.orchestrator(&action.bot_id);
-    let refused = if action.expires_at <= now {
-        Some((ActionState::Expired, "It expired before it was approved".to_owned()))
-    } else if action.digest != digest(&action.server, &action.tool, &action.args) {
-        Some((ActionState::Refused, "The call changed after it was held".to_owned()))
-    } else if !bot.as_ref().is_some_and(|b| !b.paused && !b.archived) {
-        Some((ActionState::Refused, "Its bot is paused".to_owned()))
-    } else if connector_mark(rpc, &action.server) != action.connector {
-        Some((ActionState::Refused, "Its connector changed since it was held".to_owned()))
-    } else {
-        None
-    };
-    let Some(resolution) = action.resolution.clone() else {
-        if let Some((state, why)) = refused.filter(|(s, _)| *s == ActionState::Expired) {
-            finish(rpc, chat, &mut action, state, &why, None).await;
+/// A held action left Running by a restart (its call cut off): failed, its
+/// ask closed. Run once as the host starts.
+pub(crate) async fn fail_interrupted(orchestration: &Orchestration, rpc: &EngineRpc) {
+    let running: Vec<(String, String)> = orchestration.scan(|s| {
+        s.asks
+            .iter()
+            .filter_map(|a| a.action.as_ref().filter(|h| h.state == ActionState::Running).map(|h| (a.from_chat.clone(), h.id.clone())))
+            .collect()
+    });
+    for (chat, id) in running {
+        if !rpc.doc_host_ref().is_host(&chat) {
+            continue;
         }
+        let found = rpc.doc_host_ref().open(&chat).ok().and_then(|h| h.doc().held_action(&id));
+        if let Some(mut action) = found.filter(|a| a.state == ActionState::Running) {
+            let resolution = action.resolution.clone();
+            let why = "Zeron stopped while it ran: it may or may not have gone through";
+            finish(rpc, &chat, &mut action, ActionState::Failed, why, resolution.as_ref()).await;
+        }
+    }
+}
+
+/// Apply held action `id` of `chat` on its host: claimed (checked, once),
+/// then its grant checked again and run, or closed as the claim found.
+async fn apply(rpc: &EngineRpc, chat: &str, id: &str, now: DateTime<Utc>) {
+    let (mut action, resolution) = match claim(rpc, chat, id, now) {
+        None => return,
+        Some(Claimed::Close(mut action, state, why, resolution)) => {
+            finish(rpc, chat, &mut action, state, &why, resolution.as_ref()).await;
+            return;
+        }
+        Some(Claimed::Run(action, resolution)) => (action, resolution),
+    };
+    set_head(rpc.orchestration(), &action, None, now);
+    let level = match governor(rpc, chat) {
+        Some(g) => match connector(rpc, chat, &format!("id:{}", action.server), &action.tool).await {
+            Ok((id, read_only)) => level_of(rpc, &g, &id, &action.tool, read_only, Taint::Person),
+            Err(_) => Level::Off,
+        },
+        None => Level::Off,
+    };
+    if !matches!(level, Level::Ask | Level::Allowed) {
+        finish(rpc, chat, &mut action, ActionState::Refused, "It isn't allowed any more", Some(&resolution)).await;
+        return;
+    }
+    let Some(servers) = rpc.mcp_servers() else {
+        finish(rpc, chat, &mut action, ActionState::Failed, "This machine has no connectors", Some(&resolution)).await;
         return;
     };
-    if let Some((state, why)) = refused {
-        finish(rpc, chat, &mut action, state, &why, Some(&resolution)).await;
-        return;
-    }
-    match &resolution.verdict {
-        ActionVerdict::Approve => {
-            let level = match governor(rpc, chat) {
-                Some(g) => match connector(rpc, chat, &format!("id:{}", action.server), &action.tool).await {
-                    Ok((id, read_only)) => level_of(rpc, &g, &id, &action.tool, read_only, Taint::Person),
-                    Err(_) => Level::Off,
-                },
-                None => Level::Off,
-            };
-            if !matches!(level, Level::Ask | Level::Allowed) {
-                finish(rpc, chat, &mut action, ActionState::Refused, "It isn't allowed any more", Some(&resolution)).await;
-                return;
-            }
-            let args = resolution.args.clone().unwrap_or_else(|| action.args.clone());
-            action.state = ActionState::Running;
-            let _ = handle.doc().put_held_action(&action);
-            set_head(orchestration, &action, None, now);
-            let Some(servers) = rpc.mcp_servers() else {
-                finish(rpc, chat, &mut action, ActionState::Failed, "This machine has no connectors", Some(&resolution)).await;
-                return;
-            };
-            let scope = zeron_mcp::pool::SessionScope { chat_id: Some(chat.to_owned()), cwd: None, revocation: None };
-            let called = zeron_mcp::ExternalMcpPool::call_tool(&*servers.pool(), &scope, action.server.clone(), action.tool.clone(), args).await;
-            let (state, said) = match called {
-                Ok(result) => {
-                    let text: Vec<&str> = result.content.iter().filter_map(|c| c["text"].as_str()).collect();
-                    let text = if text.is_empty() { "Done".to_owned() } else { text.join("\n") };
-                    if result.is_error { (ActionState::Failed, text) } else { (ActionState::Done, text) }
-                }
-                Err(error) => (ActionState::Failed, error),
-            };
-            finish(rpc, chat, &mut action, state, &said, Some(&resolution)).await;
+    let args = resolution.args.clone().unwrap_or_else(|| action.args.clone());
+    let scope = zeron_mcp::pool::SessionScope { chat_id: Some(chat.to_owned()), cwd: None, revocation: None };
+    let called = zeron_mcp::ExternalMcpPool::call_tool(&*servers.pool(), &scope, format!("id:{}", action.server), action.tool.clone(), args).await;
+    let (state, said) = match called {
+        Ok(result) => {
+            let text: Vec<&str> = result.content.iter().filter_map(|c| c["text"].as_str()).collect();
+            let text = if text.is_empty() { "Done".to_owned() } else { text.join("\n") };
+            if result.is_error { (ActionState::Failed, text) } else { (ActionState::Done, text) }
         }
-        ActionVerdict::SendBack { words } => {
-            let said = format!("Sent back: {}", words.trim());
-            finish(rpc, chat, &mut action, ActionState::Refused, &said, Some(&resolution)).await;
-        }
-        ActionVerdict::Dismiss => {
-            finish(rpc, chat, &mut action, ActionState::Refused, "Dismissed: don't send it", Some(&resolution)).await;
-        }
-    }
+        Err(error) => (ActionState::Failed, error),
+    };
+    finish(rpc, chat, &mut action, state, &said, Some(&resolution)).await;
 }
 
 /// `action`'s ask head as it now stands.

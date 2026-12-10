@@ -2428,6 +2428,10 @@ pub enum OrchestrateOp {
     /// they edited it), send it back with words, or dismiss it. Its chat's
     /// host checks it again and runs it. `digest` is the one the person
     /// was shown. Replies `{ id }`. (person, never a Cloud session)
+    /// A held action's whole arguments (its preview cuts long ones).
+    /// Replies `{ args, digest }`. (person)
+    #[serde(rename_all = "camelCase")]
+    HeldArgs { ask_id: String, action_id: String },
     #[serde(rename_all = "camelCase")]
     ResolveAction {
         ask_id: String,
