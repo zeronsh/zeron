@@ -479,17 +479,17 @@ local function history_row(_d: any, _i: number, row: State<any>): Node
 	-- (The same table while its hues are: a push that changes no target of
 	-- this row's wakes none of its dots.)
 	local last_hues: any = nil
-	local hues = ui.computed(function(): { { key: string, hue: number? } }
+	local hues = ui.computed(function(): { { key: string, hue: number?, label: string } }
 		local out = {}
 		local seen: { [string]: boolean } = {}
 		for _, r in row:get().routes or {} do
 			local t = data.target(CP.now(), CP.chats(), r.target, function(k: string): string
-				return k
+				return locale.s(`ds.orch.target.{k}`)
 			end)
 			local key = `{t.kind}:{t.id or ""}`
 			if not seen[key] then
 				seen[key] = true
-				table.insert(out, { key = key, hue = t.hue })
+				table.insert(out, { key = key, hue = t.hue, label = t.label or "" })
 			end
 		end
 		if last_hues and same(out, last_hues) then
@@ -498,6 +498,15 @@ local function history_row(_d: any, _i: number, row: State<any>): Node
 		last_hues = out
 		return out
 	end)
+	-- Where its parts went, by name: the dots' words, for the row's name
+	-- and its tooltip (a dot's hue alone says nothing).
+	local function names(): string
+		local out = {}
+		for _, h in hues:get() do
+			table.insert(out, h.label)
+		end
+		return table.concat(out, ", ")
+	end
 	return ui.column {
 		class = "control-history-item",
 		w_full = true,
@@ -516,12 +525,14 @@ local function history_row(_d: any, _i: number, row: State<any>): Node
 				return r
 			end)(),
 			label = function(): string
-				return row:get().text or ""
+				local text, n = row:get().text or "", names()
+				return if n ~= "" then locale.s("control.capture.row_label", { text = text, names = n }) else text
 			end,
 			expanded = open,
 			tooltip = HoverCard.Tip {
 				max_w = 360,
 				p = "$space.2",
+				gap = "$space.1",
 				ds.Text {
 					function(): string
 						return row:get().text or ""
@@ -530,6 +541,18 @@ local function history_row(_d: any, _i: number, row: State<any>): Node
 					literal = true,
 					wrap = true,
 				},
+				ui.show(function(): boolean
+					return names() ~= ""
+				end, function(): Node
+					return ds.Text {
+						function(): string
+							return locale.s("control.capture.sent_to", { names = names() })
+						end,
+						style = "caption",
+						tone = "tertiary",
+						wrap = true,
+					}
+				end),
 			},
 			tooltip_delay = 500,
 			w_full = true,

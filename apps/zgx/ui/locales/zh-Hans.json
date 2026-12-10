@@ -5059,7 +5059,9 @@
       "expand": "展开",
       "collapse": "收起",
       "history_title": "历史",
-      "history_close": "关闭历史"
+      "history_close": "关闭历史",
+      "sent_to": "已发往 {names}",
+      "row_label": "{text}，已发往 {names}"
     },
     "needs": {
       "failed": "Couldn't send that",

@@ -5024,7 +5024,9 @@
       "expand": "Expand",
       "collapse": "Collapse",
       "history_title": "History",
-      "history_close": "Close history"
+      "history_close": "Close history",
+      "sent_to": "Sent to {names}",
+      "row_label": "{text}, sent to {names}"
     },
     "needs": {
       "failed": "Couldn't send that",
