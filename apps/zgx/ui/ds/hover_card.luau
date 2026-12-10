@@ -4,9 +4,18 @@ local M = {}
 
 export type Kind = "card" | "tip"
 
-function M.frame(props: { [any]: any }, _kind: Kind?): { [any]: any }
+function M.frame(props: { [any]: any }, kind: Kind?): { [any]: any }
 	props.class = if props.class then `{props.class} hover-card-frame` else "hover-card-frame"
-	return glass.style(props, "menu")
+	glass.style(props, "menu")
+	-- A tip paints no shadow of its own: on macOS its popup's window takes
+	-- in a painted shadow's reach, and the menus' (20 down, 56 soft) would
+	-- reach back over what it's about, take the pointer off it and close
+	-- the tip, again and again as the pointer moves. The window server
+	-- shadows it instead, as zgx's text tips.
+	if kind == "tip" then
+		props.shadow = false
+	end
+	return props
 end
 
 export type Props = Merge<ContainerProps, { [number]: Child }>
