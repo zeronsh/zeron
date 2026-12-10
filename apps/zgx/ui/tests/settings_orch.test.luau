@@ -8,7 +8,7 @@
 local PAGE = "#settings-page"
 local SWITCH = `{PAGE} >> role:switch "Auto-archive orchestrator chats"`
 local SIDE = "#shell-sidebar"
-local QUICK = 'role:checkbox "Auto-archive idle chats"'
+local QUICK = 'role:menuitemcheckbox "Auto-archive idle chats"'
 
 local function open(): any
 	local app = mount("settings_orch_fixture.luau")

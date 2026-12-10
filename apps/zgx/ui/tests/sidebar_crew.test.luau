@@ -142,7 +142,7 @@ end)
 -- project and device groups (Orchestrators as it was); kept for the next
 -- launch; its row says which.
 local SHOW_CREW = "screens/shell/sidebar.luau::shell_sidebar_show_orchestrator_chats"
-local CREW_ROW = 'role:checkbox "Orchestrator chats"'
+local CREW_ROW = 'role:menuitemcheckbox "Orchestrator chats"'
 
 local function menu(app: any)
 	app:click(`{SIDE} >> role:button "Sidebar view options"`)
