@@ -1547,18 +1547,13 @@ local function kept<T>(key: string): { get: (string) -> T?, set: (string, T) -> 
 		if now[k] == nil then
 			if count >= KEPT_MOST then
 				now, older, count = {}, now, 0
+				carried:set({})
 			end
 			count += 1
 		end
 		now[k] = value
+		carried:set_key(k, value)
 	end
-	ui.on_cleanup(function()
-		local all = table.clone(older)
-		for k, value in now do
-			all[k] = value
-		end
-		carried:set(all)
-	end)
 	return {
 		get = function(k: string): T?
 			local value = now[k]
@@ -1576,8 +1571,8 @@ end
 local HEIGHTS = kept("markdown_window_heights") :: { get: (string) -> number?, set: (string, number) -> () }
 local NEAR = kept("markdown_window_near") :: { get: (string) -> boolean?, set: (string, boolean) -> () }
 local EMPTY_BLOCKS: { MarkdownBlock } = {}
-local OVERSCAN = 600
-local CHUNK = 16
+local OVERSCAN = 800
+local CHUNK = 4
 
 local function estimate(b: any): number
 	local function chars(runs: any): number

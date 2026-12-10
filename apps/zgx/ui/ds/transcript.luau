@@ -589,10 +589,10 @@ local function thought_of(m: Message, now: () -> Message, draft: State<Draft>?):
 	}
 end
 
-local RUN = 32
-local RUN_MOST = 64
-local RUN_OVERSCAN = 600
-local LONG_REPLY = 48
+local RUN = 8
+local RUN_MOST = 8
+local RUN_OVERSCAN = 800
+local LONG_REPLY = 12
 local OPENING_VIEW = 1000
 local KEPT_RUNS = 8192
 local function kept_runs<T>(): { get: (string) -> T?, set: (string, T) -> () }
@@ -675,7 +675,7 @@ local function aside_blocks(id: string): { Block }
 	return if ok and type(list) == "table" then list else {}
 end
 
-local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, draft: State<Draft>?, view: View?, aside: boolean?): Node
+local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, draft: State<Draft>?, view: View?, aside: boolean?, sub_key: string?): Node
 	local function block(b: Block, brow: State<Block>): Node
 		if b.kind == "tools" or b.kind == "work" then
 			return Activity {
@@ -793,7 +793,7 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 			return aside_blocks(m.id)
 		end
 	end
-	if not view or (not aside and #(m.blocks or {}) <= LONG_REPLY and not m.streaming) then
+	if not view or (not aside and not sub_key and #(m.blocks or {}) <= LONG_REPLY and not m.streaming) then
 		return ui.each(ui.computed(list), function(b: Block, _i: number, brow: State<Block>): Node
 			return block(b, brow)
 		end, { key = key, w_full = true, gap = "$space.3" })
@@ -872,15 +872,19 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 		end
 		made = now_made
 		reach = {}
-		local list_el = w.view:peek()
-		local opening = (if list_el and list_el.height and list_el.height > 0 then list_el.height else OPENING_VIEW) + RUN_OVERSCAN
-		local h = 0
-		for i = #out, 1, -1 do
-			if h > opening then
-				break
+		local fill_end = not sub_key or (w.at_end ~= nil and w.at_end:peek() == true)
+		if fill_end then
+			local list_el = w.view:peek()
+			local opening = (if list_el and list_el.height and list_el.height > 0 then list_el.height else OPENING_VIEW) + RUN_OVERSCAN
+			local h = 0
+			for i = #out, 1, -1 do
+				if h > opening then
+					break
+				end
+				reach[out[i].key] = true
+				local rk = if sub_key then `{m.id}:sub:{out[i].key}` else `{m.id}:{out[i].key}`
+				h += RUN_HEIGHTS.get(rk) or guess_of(out[i])
 			end
-			reach[out[i].key] = true
-			h += RUN_HEIGHTS.get(`{m.id}:{out[i].key}`) or guess_of(out[i])
 		end
 		return out
 	end)
@@ -898,7 +902,7 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 		end
 	end)
 	return ui.each(runs, function(run: Run, _i: number, row: State<any>): Node
-		local k = `{m.id}:{run.key}`
+		local k = if sub_key then `{m.id}:sub:{run.key}` else `{m.id}:{run.key}`
 		local was_near = RUN_NEAR.get(k)
 		local near = ui.use_state(was_near == true or reach[run.key] == true)
 		local held = ui.use_state(RUN_HEIGHTS.get(k) or guess_of(run))
@@ -997,9 +1001,13 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 			end
 		end)
 		local Blocks = ui.component(function(_: {}): Node
+			if aside then
+				return blocks_of(function(): { Block }
+					return blocks_in(row:get())
+				end, m, now, draft, view, false, run.key)
+			end
 			return ui.each(ui.computed(function(): { Block }
-				local r = row:get()
-				return if aside then blocks_in(r) else r.blocks
+				return row:get().blocks
 			end), function(b: Block, _j: number, brow: State<Block>): Node
 				return block(b, brow)
 			end, { key = key, w_full = true, gap = "$space.3" })
@@ -1035,7 +1043,7 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 					return
 				end
 				held:set(size.h)
-				if not back or (w.at_end and w.at_end:peek()) then
+				if aside or not back or (w.at_end and w.at_end:peek()) then
 					return
 				end
 				local el, list_el = r:peek(), w.view:peek()
