@@ -5297,5 +5297,155 @@
     "back": "返回{page}",
     "gone": "这里已经没有内容",
     "gone_body": "它已被移除，或不在所列的机器上。"
+  },
+  "bots": {
+    "when": {
+      "zone": "{city}时间",
+      "and": "{first}和{last}"
+    },
+    "source": {
+      "schedule": {
+        "every_and_at_weekdays": "工作日每 {n} 分钟，以及 {times}",
+        "every_and_at_every_day": "每 {n} 分钟，以及 {times}",
+        "every_weekdays": "工作日每 {n} 分钟",
+        "every_every_day": "每 {n} 分钟",
+        "at_weekdays": "工作日 {times}",
+        "at_every_day": "每天 {times}",
+        "unset": "尚未设定时间的日程"
+      },
+      "mention": "在聊天中提到它时",
+      "message": "其他机器人给它发消息时",
+      "message_from": "{bot} 给它发消息时",
+      "github": {
+        "pr_opened": "{repo} 上有新的拉取请求",
+        "issue_opened": "{repo} 上有新的议题",
+        "check_failed": "{repo} 上有检查失败",
+        "comment": "有人在 {repo} 上评论",
+        "release": "{repo} 发布了新版本",
+        "other": "{repo} 上的 {event}"
+      },
+      "plugin": "{plugin}：{event}",
+      "webhook": "调用它的 Webhook",
+      "other": "此版本无法识别的来源"
+    },
+    "then": {
+      "flow": "启动 {name}",
+      "flow_gone": "启动一个已不存在的工作流",
+      "wake": "开始一轮"
+    },
+    "level": {
+      "off": "关闭",
+      "reads": "只读",
+      "ask": "先问你",
+      "allowed": "允许"
+    },
+    "memory": {
+      "empty_title": "还没有记住任何内容",
+      "empty_body": "它会在工作时记下学到的东西。你也可以补充。",
+      "write": "写点什么",
+      "edit": "编辑",
+      "label": "记忆",
+      "hint": "每轮开始前它都会读这里，并随时更新。",
+      "save": "保存"
+    },
+    "runs": {
+      "off": "已关闭",
+      "not_yet": "暂不可用",
+      "next": "下次 {when}",
+      "last": "上次 {ago}",
+      "skipped": "已跳过：{reason}",
+      "change_failed": "无法更改它的启动方式",
+      "not_yet_badge": "暂未支持",
+      "empty_title": "你给它写信时它才运行",
+      "empty_body": "添加日程、提及或事件，让它自行启动。"
+    },
+    "can_use": {
+      "not_on": "不在 {machine} 上",
+      "changed": "已更改",
+      "not_enforced": "无法强制审批",
+      "skills_all": "其所在机器上的所有技能",
+      "skills_none": "无",
+      "message_all": "所有机器人",
+      "message_none": "不允许",
+      "connectors": "连接器",
+      "none_title": "还没有连接器",
+      "none_body": "在“能力”中连接一项服务，再选择这个机器人可以用它做什么。",
+      "open_capabilities": "打开“能力”",
+      "more": "技能与消息",
+      "skills": "技能",
+      "message": "可以发消息给"
+    },
+    "panel": {
+      "runs": "运行时机",
+      "can_use": "可以使用",
+      "memory": "记忆",
+      "label": "侧边面板"
+    },
+    "page": {
+      "panel": "侧边面板",
+      "can_use_none": "没有连接器",
+      "can_use_more": "{names} +{n}",
+      "can_use_label": "可以使用：{what}",
+      "next": "下次 {when}",
+      "next_label": "运行时机：下次 {when}",
+      "runs_on": "运行于 {machine}",
+      "first_hint": "告诉它要做什么。它也能自行启动：打开“运行时机”选择方式。"
+    },
+    "new": {
+      "fallback_name": "新机器人",
+      "start": {
+        "mention": "提到它时",
+        "weekday_morning": "工作日 09:00",
+        "every_morning": "每天 09:00",
+        "hourly": "每小时",
+        "none": "仅在你给它写信时"
+      },
+      "trigger_failed": "机器人已创建，但无法保存它的启动方式",
+      "make_failed": "无法把它变成机器人",
+      "sentence": "它应该做什么？",
+      "sentence_placeholder": "盯着 support@ 并起草回复",
+      "sentence_hint": "一句话就够了。之后都可以改。",
+      "change_look": "更改",
+      "name": "名称",
+      "what_for": "它的用途",
+      "what_for_placeholder": "保持发布说明是最新的",
+      "runs_when": "运行时机",
+      "runs_when_hint": "更多启动方式在“运行时机”标签页",
+      "can_use": "可以使用",
+      "can_use_defaults": "你的默认设置",
+      "can_use_hint": "读取你允许的内容；对外发送前先问你",
+      "runs_on": "运行于",
+      "runs_on_hint": "只要这台机器开着，它就会运行",
+      "crew": "团队",
+      "crew_hint": "用于更大的工作：任务看板，以及由它运行的线程",
+      "make_title": "变成机器人",
+      "make_body": "它保留这个聊天及其记录，并能自行启动。",
+      "title": "新建机器人",
+      "body": "说说它应该做什么，其余由 Zeron 提议。",
+      "proposal_title": "你的新机器人",
+      "proposal_body": "随意修改，然后创建。",
+      "next": "下一步",
+      "make": "变成机器人",
+      "create": "创建机器人"
+    },
+    "crew": {
+      "title": "给 {name} 配一个团队？",
+      "body": "之后它可以把工作交给团队线程、维护任务看板，并运行包含团队步骤的工作流。它现有的一切都会保留。",
+      "confirm": "配一个团队",
+      "failed": "无法给它配团队"
+    },
+    "sidebar": {
+      "new_bot": "新建机器人…",
+      "give_crew": "配一个团队…",
+      "make_bot": "变成机器人…"
+    },
+    "palette": {
+      "new_bot": "新建机器人"
+    },
+    "invite": {
+      "title": "从一个机器人开始",
+      "body": "机器人替你守着一份工作：它会按日程、提及或事件自行启动，只使用你允许的东西，对外发送任何内容前都会先问你。",
+      "create": "新建机器人"
+    }
   }
 }

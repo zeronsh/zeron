@@ -251,10 +251,10 @@ local function chat_entries(id: string, orch: any?): { any }
 		})
 	else
 		table.insert(out, {
-			label = locale.s("orch.sidebar.make_orchestrator"),
-			icon = "users-group-rounded",
+			label = locale.s("bots.sidebar.make_bot"),
+			icon = "bot",
 			on_select = function()
-				orch_actions.promote(id)
+				orch_actions.make_bot(id)
 			end,
 		})
 	end
@@ -322,14 +322,14 @@ local function lead(id: string, orch: any?): { any }
 end
 
 -- The shared menu, the Map's way: its lead first; a crew thread released
--- rather than made an orchestrator; an orchestrator's own last items.
+-- rather than made a bot; a bot's own last items.
 local function shared(id: string, orch: any?): { any }?
 	local base = ChatMenu.entries(id, { delete = false })
 	if not base then
 		return nil
 	end
 	local crew = data.crew_by_chat(orchestration.now:peek())[id] ~= nil
-	local make = locale.s("orch.sidebar.make_orchestrator")
+	local make = locale.s("bots.sidebar.make_bot")
 	local archive = locale.s("common.archive")
 	local out = lead(id, orch)
 	for _, e in base do

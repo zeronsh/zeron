@@ -702,7 +702,7 @@ test("a secondary click on a thread, an orchestrator or a machine opens its menu
 			expect(app:has(`"{item}"`)).to_be(true)
 		end
 		expect(app:has('"Delete"')).to_be(false)
-		expect(app:has('"Make orchestrator"')).to_be(false)
+		expect(app:has('"Make it a bot…"')).to_be(false)
 	end
 end)
 

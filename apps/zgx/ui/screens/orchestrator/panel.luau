@@ -1,16 +1,22 @@
--- An orchestrator's side panel, beside its conversation: two tabs, Tasks
--- (screens/orchestrator/tasks) and Crew (ds/orch_crew_list), each with its
--- count; a card opened shows its detail here in their place
--- (screens/orchestrator/detail), with a way back; a thread opened (a Crew
--- row, a card's Open thread or thread row) opens its chat. Which tab shows
--- and which sections are folded are kept for each orchestrator
--- (screens/orchestrator/panel_state).
+-- A bot's side panel, beside its conversation: a tab for each thing it has.
+-- Tasks (screens/orchestrator/tasks) and Crew (ds/orch_crew_list), each
+-- with its count, for an orchestrator (Tasks too for a bot with any); then,
+-- for every bot, Runs when (screens/orchestrator/runs_when), Can use
+-- (screens/orchestrator/can_use) and Memory (screens/orchestrator/memory).
+-- Too narrow for every tab's words, the tabs not chosen show their glyph
+-- alone (their name in their tooltip). A card opened shows its detail here
+-- in their place (screens/orchestrator/detail), with a way back; a thread
+-- opened (a Crew row, a card's Open thread or thread row) opens its chat.
+-- Which tab shows and which sections are folded are kept for each bot
+-- (screens/orchestrator/panel_state); a head chip opens it on its own tab
+-- (`state.set(id, "tab", …)`).
 --
 --   Panel { of = fn -> id, crew = fn -> members, working = fn -> number,
 --     needs = fn -> number, name_of = fn, device_name = fn, open_link = fn,
 --     place = State<number> }   -- where the Tasks tab is scrolled
 
 local ds = require("@ds")
+local locale = require("@ds/locale")
 local KeptScroll = require("@ds/kept_scroll")
 local CrewList = require("@ds/orch_crew_list")
 local orchestration = require("@account/orchestration")
@@ -18,10 +24,46 @@ local NeedsYou = require("@app/screens/control/needs")
 local Tasks = require("@app/screens/orchestrator/tasks")
 local Detail = require("@app/screens/orchestrator/detail")
 local state = require("@app/screens/orchestrator/panel_state")
+local RunsWhen = require("@app/screens/orchestrator/runs_when")
+local CanUse = require("@app/screens/orchestrator/can_use")
+local Memory = require("@app/screens/orchestrator/memory")
+local rows = require("@account/rows")
 
 local M = {}
 
-M.TABS = { "tasks", "crew" }
+M.TABS = { "tasks", "crew", "runs", "can_use", "memory" }
+
+-- The room each tab takes with its words: past what the panel has, the tabs
+-- not chosen show their glyph alone.
+local TAB_ROOM = 96
+
+-- Whether bot `id` has a crew, and whether it has tasks (tracked).
+local function crewed(id: string): boolean
+	return orchestration.has_crew(rows.orchestrator(id))
+end
+local function has_tasks(id: string): boolean
+	return crewed(id) or Tasks.count(orchestration.now:get(), id) > 0
+end
+
+-- The tabs bot `id` shows now, in order.
+function M.tabs_of(id: string): { string }
+	local out: { string } = {}
+	if has_tasks(id) then
+		table.insert(out, "tasks")
+	end
+	if crewed(id) then
+		table.insert(out, "crew")
+	end
+	table.insert(out, "runs")
+	table.insert(out, "can_use")
+	table.insert(out, "memory")
+	return out
+end
+
+-- The tab it opens on: an orchestrator its Tasks, a bot what starts it.
+function M.first_tab(id: string): string
+	return if crewed(id) then "tasks" else "runs"
+end
 
 export type Props = {
 	of: () -> string?,
@@ -37,10 +79,28 @@ export type Props = {
 local Body = ui.component(function(p: { props: Props, orch: string }): Node
 	local props, id = p.props, p.orch
 	-- (Its own, by name: never another orchestrator's.)
-	local tab = ui.state(`orch_panel_tab:{id}`, state.peek(id).tab or "tasks")
+	local tab = ui.state(`orch_panel_tab:{id}`, state.peek(id).tab or M.first_tab(id))
 	ui.effect(function()
 		state.set(id, "tab", tab:get())
 	end)
+	-- (Set from elsewhere: a head chip opening it on its tab.)
+	ui.effect(function()
+		local kept = state.get(id).tab
+		if kept and kept ~= tab:peek() then
+			tab:set(kept)
+		end
+	end)
+	-- A tab it no longer has (its crew taken away): its first.
+	local function shown_tab(): string
+		local t = tab:get()
+		local all = M.tabs_of(id)
+		return if table.find(all, t) then t else all[1]
+	end
+	local tabs_w = ui.use_state(0)
+	local function roomy(): boolean
+		local w = tabs_w:get()
+		return w <= 0 or w >= TAB_ROOM * #M.tabs_of(id)
+	end
 	local fold = {
 		open = function(key: string, default: boolean): boolean
 			return not state.folded(id, key, not default)
@@ -92,6 +152,21 @@ local Body = ui.component(function(p: { props: Props, orch: string }): Node
 			},
 		}
 	end
+	local function option(value: string, label: string, icon: string, count: (() -> number)?, when: (() -> boolean)?): any
+		return {
+			value = value,
+			label = ui.t(label) :: any,
+			icon = icon :: any,
+			count = count,
+			when = when,
+			id = `orch-tab-{value}`,
+			-- (Its words while there's room, or it's the one chosen.)
+			label_when = function(): boolean
+				return roomy() or shown_tab() == value
+			end,
+			tooltip = locale.s(label),
+		}
+	end
 	local tabs = ui.row {
 		id = "orch-panel-tabs",
 		w_full = true,
@@ -100,28 +175,33 @@ local Body = ui.component(function(p: { props: Props, orch: string }): Node
 		pt = "$space.3",
 		pb = "$space.2",
 		items = "center",
+		on_resize = function(size: any)
+			if math.abs(size.w - tabs_w:peek()) >= 1 then
+				tabs_w:set(size.w)
+			end
+		end,
 		ds.Tabs {
 			value = tab,
+			chosen = function(v: any): boolean
+				return v == shown_tab()
+			end,
 			look = "pill",
 			size = "sm",
-			label = ui.t("orch.panel.label") :: any,
+			label = ui.t("bots.panel.label") :: any,
 			options = {
-				{
-					value = "tasks",
-					label = ui.t("orch.panel.tasks") :: any,
-					icon = "checklist",
-					count = function(): number
-						return Tasks.count(orchestration.now:get(), id)
-					end,
-				},
-				{
-					value = "crew",
-					label = ui.t("orch.panel.crew") :: any,
-					icon = "users-group-rounded",
-					count = function(): number
-						return #props.crew()
-					end,
-				},
+				option("tasks", "orch.panel.tasks", "checklist", function(): number
+					return Tasks.count(orchestration.now:get(), id)
+				end, function(): boolean
+					return has_tasks(id)
+				end),
+				option("crew", "orch.panel.crew", "users-group-rounded", function(): number
+					return #props.crew()
+				end, function(): boolean
+					return crewed(id)
+				end),
+				option("runs", "bots.panel.runs", "clock-circle"),
+				option("can_use", "bots.panel.can_use", "plug-circle"),
+				option("memory", "bots.panel.memory", "lightbulb-minimalistic"),
 			},
 		},
 	}
@@ -135,6 +215,32 @@ local Body = ui.component(function(p: { props: Props, orch: string }): Node
 		on_open_thread = open_thread,
 	}
 	local tasks = scroller("orch-live", Tasks.Tasks(tasks_props), true)
+	-- One of every bot's tabs: its content, scrolled.
+	local function bot_tab(value: string, content: Node): Node
+		return ui.column {
+			id = `orch-panel-{value}`,
+			w_full = true,
+			grow = 1,
+			min_h = 0,
+			hidden = function(): boolean
+				return shown_tab() ~= value
+			end,
+			ui.scroll {
+				w_full = true,
+				grow = 1,
+				min_h = 0,
+				fade = { 12, 12 },
+				fade_overflow = true,
+				ui.column {
+					w_full = true,
+					px = "$space.3",
+					pt = "$space.1",
+					pb = "$space.6",
+					content,
+				},
+			},
+		}
+	end
 	local crew = scroller("orch-crew-scroll", CrewList.CrewList {
 		members = props.crew,
 		-- The colour its crew's faces wear.
@@ -181,7 +287,7 @@ local Body = ui.component(function(p: { props: Props, orch: string }): Node
 				grow = 1,
 				min_h = 0,
 				hidden = function(): boolean
-					return tab:get() ~= "tasks"
+					return shown_tab() ~= "tasks"
 				end,
 				tasks,
 			},
@@ -192,10 +298,13 @@ local Body = ui.component(function(p: { props: Props, orch: string }): Node
 				min_h = 0,
 				on_resize = measure(crew_view),
 				hidden = function(): boolean
-					return tab:get() ~= "crew"
+					return shown_tab() ~= "crew"
 				end,
 				crew,
 			},
+			bot_tab("runs", RunsWhen.RunsWhen { of = props.of }),
+			bot_tab("can_use", CanUse.CanUse { of = props.of }),
+			bot_tab("memory", Memory.Memory { of = props.of }),
 		},
 		ui.show(function(): boolean
 			return state.detail:get() ~= nil

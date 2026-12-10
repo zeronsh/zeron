@@ -1,0 +1,109 @@
+-- The main window on a bot's page, in orchestration's sample world with its
+-- bots (account/orchestration_sample's `with_bots`): the orchestrator
+-- fixture's window and stubs (ui/orchestrator_fixture.luau: its ops noted in
+-- `orch_calls`, one a line, and answered at once), Vigie's page open, its
+-- conversation a few turns long; the account's connectors (Gmail, GitHub,
+-- Slack, Sentry) and their tools as `mcp.tools` would give them. For
+-- tests/bot_page.test.luau and the audit's pictures. Commands:
+--   bot.vigie / bot.scout / bot.orch   a page: Vigie's, Scout's, an
+--                                      orchestrator's (Orchestrators)
+--   bot.new                            New bot, at its sentence
+--   bot.make                           Make it a bot… for "Relay reconnect flake"
+--   bot.crew                           Give it a crew, asked for Vigie
+--   bot.no_triggers                    Vigie with nothing to start it
+--   bot.tools_failed                   Gmail's tools as a failed lookup
+--   bot.dark / bot.light               the theme
+
+local shell = require("./orchestrator_fixture")
+local orchestration = require("@account/orchestration")
+local sessions = require("@account/sessions")
+local mcp = require("@account/mcp")
+local route = require("@app/screens/shell/route")
+local actions = require("@app/screens/orchestrator/actions")
+local base = require("@account/orchestration_sample")
+
+-- (As the orchestrator fixture's: the sample as of now.)
+local world = base.with_bots(base.at(os.time()))
+local NOW = world.NOW
+
+-- Its orchestration: the fixture's, with the bots.
+orchestration.now:set(world.now)
+do
+	local s = table.clone(sessions.now:peek()) :: any
+	local chats = table.clone(s.chats or {})
+	for _, c in world.bots.chats do
+		table.insert(chats, table.clone(c))
+	end
+	s.chats = chats
+	sessions.now:set(s)
+end
+
+-- The account's connectors, and each one's tools (no host here asks).
+mcp.now:set({ loaded = true, storage = "vault", vaultAvailable = true, presets = {}, servers = base.connectors } :: any)
+;(mcp :: any).reload_tools = function(id: string, device: string?)
+	mcp.tools:set_key({ mcp.tools_key(id, device) }, { state = "ready", tools = (base.tools :: any)[id] or {} })
+end
+ui.command { id = "bot.tools_failed", title = "Gmail's tools failed", run = function()
+	local m: any = mcp
+	m.reload_tools = function(id: string, device: string?)
+		mcp.tools:set_key({ mcp.tools_key(id, device) }, { state = "failed", tools = {}, error = "The engine didn't answer" })
+	end
+	mcp.tools:set({})
+end }
+
+-- Vigie's conversation: a start by its schedule, its reply.
+local fixture_chats = ui.shared("fixture.chats", {} :: { [string]: any })
+local function session(id: string, title: string): any
+	return { id = id, state = "ready", title = title, device = "dev-desk", harness = "claude-code", model = "claude-code/sonnet-5.5" }
+end
+fixture_chats:set_key({ "bot-vigie" }, {
+	messages = {
+		{ id = "v-1", role = "user", text = "Watch support@ and draft the replies. Never send without asking me.", at = "Dec 6, 9:12 AM" },
+		{ id = "v-2", role = "assistant", text = "Understood. I'll read support@ every weekday at 09:00 and when you mention me, and draft each reply for you to approve.", at = "Dec 6, 9:12 AM" },
+		{ id = "v-3", role = "assistant", text = "Three new mails this morning. Two answered from the docs; Lena's needs a reply, drafted and waiting for your approval.", at = "Dec 10, 9:03 AM" },
+	},
+	session = session("bot-vigie", "Vigie"),
+})
+fixture_chats:set_key({ "bot-scout" }, { messages = {}, session = session("bot-scout", "Scout") })
+
+ui.command { id = "bot.vigie", title = "Vigie", run = function()
+	route.orchestrator("bot-vigie")
+end }
+ui.command { id = "bot.scout", title = "Scout", run = function()
+	route.orchestrator("bot-scout")
+end }
+ui.command { id = "bot.orch", title = "Orchestrators", run = function()
+	route.orchestrator("orc-orch")
+end }
+ui.command { id = "bot.new", title = "New bot", run = function()
+	actions.new_bot()
+end }
+ui.command { id = "bot.make", title = "Make it a bot", run = function()
+	actions.make_bot("own-relay")
+end }
+ui.command { id = "bot.crew", title = "Give Vigie a crew", run = function()
+	actions.give_crew("bot-vigie")
+end }
+ui.command { id = "bot.no_triggers", title = "Vigie, nothing to start it", run = function()
+	local now = table.clone(orchestration.now:peek())
+	local list = {}
+	for _, t in now.triggers or {} do
+		if t.bot_id ~= "bot-vigie" then
+			table.insert(list, t)
+		end
+	end
+	now.triggers = list
+	orchestration.now:set(now)
+end }
+ui.command { id = "bot.dark", title = "Dark", run = function()
+	ui.theme.follow_system(false)
+	ui.theme.current:set("zeron-dark")
+end }
+ui.command { id = "bot.light", title = "Light", run = function()
+	ui.theme.follow_system(false)
+	ui.theme.current:set("zeron-light")
+end }
+
+local _ = NOW
+route.orchestrator("bot-vigie")
+return shell

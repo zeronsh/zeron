@@ -1474,8 +1474,8 @@ M.needs_you = ui.computed(function(): number
 	return #mod.data.waiting_for_you(mod.orchestration.now:get(), sessions.now:get(), nil, mod.decide.counted).needs
 end)
 
--- An orchestrator's row menu: open it, pause or resume it, its settings,
--- archive it.
+-- A bot's row menu: open it, pause or resume it, its settings, give it a
+-- crew (a bot without one), archive it.
 local function orchestrator_menu(id: string): { any }?
 	local mod = orch()
 	if not mod then
@@ -1486,7 +1486,7 @@ local function orchestrator_menu(id: string): { any }?
 	if not o then
 		return nil
 	end
-	return {
+	local entries: { any } = {
 		{
 			label = locale.s("orch.sidebar.open"),
 			icon = "arrow-up-right",
@@ -1508,6 +1508,16 @@ local function orchestrator_menu(id: string): { any }?
 				orch_actions.settings(id)
 			end,
 		},
+		-- (A bot without a crew: the one door to an orchestrator.)
+		if not mod.orchestration.has_crew(o)
+			then {
+				label = locale.s("bots.sidebar.give_crew"),
+				icon = "users-group-rounded",
+				on_select = function()
+					orch_actions.give_crew(id)
+				end,
+			}
+			else false,
 		{ separator = true },
 		if o.archived
 			then {
@@ -1525,6 +1535,14 @@ local function orchestrator_menu(id: string): { any }?
 				end,
 			},
 	}
+	-- (What a bot hasn't left out.)
+	local out: { any } = {}
+	for _, e in entries do
+		if e then
+			table.insert(out, e)
+		end
+	end
+	return out
 end
 
 -- The view menu's groups past Show: Orchestrators (a new one, the section
@@ -1567,6 +1585,14 @@ local function view_more(more: any): { Node }
 			heading = locale.s("orch.sidebar.view.bots"),
 			Menu.Row {
 				icon = "plus",
+				label = locale.s("bots.sidebar.new_bot"),
+				on_click = function()
+					more.close()
+					orch_actions.new_bot()
+				end,
+			},
+			Menu.Row {
+				icon = "users-group-rounded",
 				label = locale.s("orch.sidebar.view.new"),
 				on_click = function()
 					more.close()
@@ -1719,7 +1745,7 @@ local orchestration_prop = {
 	on_new = function()
 		local mod = orch()
 		if mod then
-			mod.actions.new()
+			mod.actions.new_bot()
 		end
 	end,
 	menu = orchestrator_menu,

@@ -10,7 +10,12 @@
 --   actions.archive(id)           archived: out of the sidebar, kept
 --   actions.promote(chat_id)      a chat made an orchestrator, then opened
 --   actions.create(fields)        `createOrchestrator`, then opened: a promise
---                                 of its id
+--                                 of its id (`crew = false`: a bot without one)
+--   actions.new_bot(seed?)        New bot: one sentence, then Zeron's proposal
+--                                 (screens/orchestrator/new_bot)
+--   actions.make_bot(chat_id)     the same proposal for a chat of yours:
+--                                 "Make it a bot…"
+--   actions.give_crew(id)         "Give it a crew": asked, then `giveCrew`
 
 local orchestration = require("@account/orchestration")
 local sessions = require("@account/sessions")
@@ -24,6 +29,13 @@ local M = {}
 -- Which dialog is open, for screens/orchestrator/dialogs (kept across a
 -- reload: a dialog open then is there again).
 M.new_open = ui.state("orch_new_open", false)
+-- New bot, and the chat it's made from ("Make it a bot…"), if any.
+M.bot_open = ui.state("bot_new_open", false)
+M.bot_from = ui.state("bot_new_from", nil :: string?)
+M.bot_seed = ui.state("bot_new_seed", nil :: { project: string?, device: string? }?)
+-- Give it a crew: the bot asked about.
+M.crew_open = ui.state("bot_crew_open", false)
+M.crew_of = ui.state("bot_crew_of", nil :: string?)
 M.settings_open = ui.state("orch_settings_open", false)
 M.settings_of = ui.state("orch_settings_of", nil :: string?)
 -- The New dialog's project and device to start on (a project's own "+").
@@ -46,6 +58,29 @@ function M.new(seed: { project: string?, device: string? }?)
 	ui.batch(function()
 		M.new_seed:set(seed)
 		M.new_open:set(true)
+	end)
+end
+
+function M.new_bot(seed: { project: string?, device: string? }?)
+	ui.batch(function()
+		M.bot_from:set(nil)
+		M.bot_seed:set(seed)
+		M.bot_open:set(true)
+	end)
+end
+
+function M.make_bot(chat_id: string)
+	ui.batch(function()
+		M.bot_from:set(chat_id)
+		M.bot_seed:set(nil)
+		M.bot_open:set(true)
+	end)
+end
+
+function M.give_crew(id: string)
+	ui.batch(function()
+		M.crew_of:set(id)
+		M.crew_open:set(true)
 	end)
 end
 
@@ -113,7 +148,8 @@ export type Fields = {
 	-- Its rules (what it is told) and its crew's (what every crew thread is).
 	rules: string?,
 	crew_rules: string?,
-	crew: Crew?,
+	-- (`false`: a bot without a crew.)
+	crew: (Crew | boolean)?,
 	-- The opening's request id: the same one twice makes one orchestrator.
 	request_id: string?,
 }
@@ -132,7 +168,9 @@ function M.create(f: Fields): any
 		op.crewRules = f.crew_rules
 	end
 	local c = f.crew
-	if c then
+	if c == false then
+		op.crew = false
+	elseif type(c) == "table" then
 		op.crew = {
 			devices = if c.devices and #c.devices > 0 then c.devices else nil,
 			maxRunning = c.max_running,

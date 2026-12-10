@@ -2265,7 +2265,7 @@ function M.inviting(): boolean
 	return true
 end
 
--- The invitation: what an orchestrator is, and Create.
+-- The invitation: what a bot is, and New bot.
 Invitation = function(): Node
 	return ui.column {
 		id = "control-invite",
@@ -2282,9 +2282,9 @@ Invitation = function(): Node
 			items = "center",
 			gap = "$space.3",
 			ui.div { color = "$text.tertiary", pb = "$space.1", Icon { name = "bot", size = 32 } },
-			ds.Text { locale.t("control.invite.title"), style = "heading" },
+			ds.Text { locale.t("bots.invite.title"), style = "heading" },
 			ds.Text {
-				locale.t("control.invite.body"),
+				locale.t("bots.invite.body"),
 				style = "body",
 				tone = "secondary",
 				class = "control-invite-body",
@@ -2294,11 +2294,11 @@ Invitation = function(): Node
 			},
 			ui.div { h = "$space.2" },
 			ds.Button {
-				locale.t("control.invite.create") :: any,
+				locale.t("bots.invite.create") :: any,
 				id = "control-invite-create",
 				tone = "primary",
 				on_click = function()
-					require("@app/screens/orchestrator/actions").new()
+					require("@app/screens/orchestrator/actions").new_bot()
 				end,
 			},
 		},

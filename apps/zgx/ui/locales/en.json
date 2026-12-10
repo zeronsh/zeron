@@ -5295,5 +5295,155 @@
     "back": "Back to {page}",
     "gone": "Nothing here any more",
     "gone_body": "It was removed, or it isn't on the machine listed."
+  },
+  "bots": {
+    "when": {
+      "zone": "{city} time",
+      "and": "{first} and {last}"
+    },
+    "source": {
+      "schedule": {
+        "every_and_at_weekdays": "Weekdays, every {n} min and at {times}",
+        "every_and_at_every_day": "Every {n} min and at {times}",
+        "every_weekdays": "Weekdays, every {n, plural, one {minute} other {# minutes}}",
+        "every_every_day": "Every {n, plural, one {minute} other {# minutes}}",
+        "at_weekdays": "Weekdays at {times}",
+        "at_every_day": "Every day at {times}",
+        "unset": "A schedule with no time yet"
+      },
+      "mention": "When you mention it in a chat",
+      "message": "When another bot messages it",
+      "message_from": "When {bot} messages it",
+      "github": {
+        "pr_opened": "A pull request opens on {repo}",
+        "issue_opened": "An issue opens on {repo}",
+        "check_failed": "A check fails on {repo}",
+        "comment": "Someone comments on {repo}",
+        "release": "A release is published on {repo}",
+        "other": "{event} on {repo}"
+      },
+      "plugin": "{plugin}: {event}",
+      "webhook": "A call to its webhook",
+      "other": "A source this version doesn't know"
+    },
+    "then": {
+      "flow": "Starts {name}",
+      "flow_gone": "Starts a workflow that's gone",
+      "wake": "Starts a turn"
+    },
+    "level": {
+      "off": "Off",
+      "reads": "Reads",
+      "ask": "Asks you",
+      "allowed": "Allowed"
+    },
+    "memory": {
+      "empty_title": "Nothing remembered yet",
+      "empty_body": "It writes down what it learns as it works. You can add to it too.",
+      "write": "Write something",
+      "edit": "Edit",
+      "label": "Memory",
+      "hint": "It reads this before each turn and keeps it up to date.",
+      "save": "Save"
+    },
+    "runs": {
+      "off": "Off",
+      "not_yet": "Not available yet",
+      "next": "Next {when}",
+      "last": "Last {ago}",
+      "skipped": "Skipped: {reason}",
+      "change_failed": "Couldn't change what starts it",
+      "not_yet_badge": "Not yet",
+      "empty_title": "It runs when you write to it",
+      "empty_body": "Add a schedule, a mention or an event so it starts by itself."
+    },
+    "can_use": {
+      "not_on": "Not on {machine}",
+      "changed": "Changed",
+      "not_enforced": "Approval not enforced",
+      "skills_all": "Every skill on its machine",
+      "skills_none": "None",
+      "message_all": "Every bot",
+      "message_none": "No bot",
+      "connectors": "Connectors",
+      "none_title": "No connectors yet",
+      "none_body": "Connect a service in Capabilities, then choose what this bot may do with it.",
+      "open_capabilities": "Open Capabilities",
+      "more": "Skills and messages",
+      "skills": "Skills",
+      "message": "Can message"
+    },
+    "panel": {
+      "runs": "Runs when",
+      "can_use": "Can use",
+      "memory": "Memory",
+      "label": "Side panel"
+    },
+    "page": {
+      "panel": "Side panel",
+      "can_use_none": "No connectors",
+      "can_use_more": "{names} +{n}",
+      "can_use_label": "Can use: {what}",
+      "next": "Next {when}",
+      "next_label": "Runs when: next {when}",
+      "runs_on": "Runs on {machine}",
+      "first_hint": "Tell it what to do. It can also start by itself: open Runs when to choose how."
+    },
+    "new": {
+      "fallback_name": "New bot",
+      "start": {
+        "mention": "When you mention it",
+        "weekday_morning": "Weekdays at 09:00",
+        "every_morning": "Every day at 09:00",
+        "hourly": "Every hour",
+        "none": "Only when you write to it"
+      },
+      "trigger_failed": "The bot is made, but what starts it couldn't be saved",
+      "make_failed": "Couldn't make it a bot",
+      "sentence": "What should it do?",
+      "sentence_placeholder": "Watch support@ and draft the replies",
+      "sentence_hint": "One sentence is enough. You can change everything after.",
+      "change_look": "Change",
+      "name": "Name",
+      "what_for": "What it's for",
+      "what_for_placeholder": "Keep the release notes up to date",
+      "runs_when": "Runs when",
+      "runs_when_hint": "More ways to start it in its Runs when tab",
+      "can_use": "Can use",
+      "can_use_defaults": "Your defaults",
+      "can_use_hint": "Reads what you allow; asks you before it sends anything out",
+      "runs_on": "Runs on",
+      "runs_on_hint": "It runs while this machine is on",
+      "crew": "Crew",
+      "crew_hint": "For bigger work: a board of tasks, and threads it runs",
+      "make_title": "Make it a bot",
+      "make_body": "It keeps this chat and its history, and starts by itself.",
+      "title": "New bot",
+      "body": "Say what it should do. Zeron proposes the rest.",
+      "proposal_title": "Your new bot",
+      "proposal_body": "Change anything you like, then create it.",
+      "next": "Next",
+      "make": "Make it a bot",
+      "create": "Create bot"
+    },
+    "crew": {
+      "title": "Give {name} a crew?",
+      "body": "It can then hand work to crew threads, keep a board of tasks and run workflows with crew steps. It keeps everything it has.",
+      "confirm": "Give it a crew",
+      "failed": "Couldn't give it a crew"
+    },
+    "sidebar": {
+      "new_bot": "New bot…",
+      "give_crew": "Give it a crew…",
+      "make_bot": "Make it a bot…"
+    },
+    "palette": {
+      "new_bot": "New bot"
+    },
+    "invite": {
+      "title": "Start with a bot",
+      "body": "A bot keeps a job for you: it starts by itself on a schedule, a mention or an event, uses what you allow, and asks before it sends anything out.",
+      "create": "New bot"
+    }
   }
 }

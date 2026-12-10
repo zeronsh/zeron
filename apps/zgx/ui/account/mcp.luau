@@ -163,9 +163,10 @@ export type Tools = { state: string, tools: { ToolInfo }, error: string? }
 M.tools = ui.state("mcp_tools", {} :: { [string]: Tools })
 local LOADING: Tools = table.freeze({ state = "loading", tools = table.freeze({}) :: any }) :: any
 
-local function tools_key(id: string, device: string?): string
+function M.tools_key(id: string, device: string?): string
 	return `{id}@{device or ""}`
 end
+local tools_key = M.tools_key
 
 function M.tools_of(id: string, device: string?): Tools
 	return M.tools:get()[tools_key(id, device)] or LOADING

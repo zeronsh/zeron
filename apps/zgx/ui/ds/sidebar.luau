@@ -2366,7 +2366,7 @@ return ui.component(function(props: Props): Node
 					tone = "inherit",
 					grow = 1,
 				},
-				if o.on_new then ui.div { class = "orchestrators-new", corner("ds.sidebar.new_orchestrator", "plus", o.on_new) } else nil,
+				if o.on_new then ui.div { class = "orchestrators-new", corner("ds.sidebar.new_bot", "plus", o.on_new) } else nil,
 			}
 		local first = if railed() or not o.on_new
 			then nil
@@ -2376,12 +2376,12 @@ return ui.component(function(props: Props): Node
 				end,
 				row {
 					name = function(): string
-						return locale.s("ds.sidebar.new_orchestrator")
+						return locale.s("ds.sidebar.new_bot")
 					end,
 					class = "orchestrators-first",
 					lead = ui.div { color = "$text.tertiary", Icon { name = "plus", size = "md" } },
 					words = line(label(function(): string
-						return locale.s("ds.sidebar.new_orchestrator")
+						return locale.s("ds.sidebar.new_bot")
 					end, function(): boolean
 						return false
 					end, nil, nil, "$text.tertiary")),

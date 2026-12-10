@@ -547,6 +547,17 @@ local function root(): { Item }
 			end
 		end
 		table.insert(out, at, {
+			id = "a-new-bot",
+			label = locale.s("bots.palette.new_bot"),
+			section = locale.s("shell.palette.actions"),
+			icon = "bot",
+			keywords = "bot assistant agent schedule automate",
+			run = function()
+				orch_actions.new_bot()
+			end,
+		})
+		at += 1
+		table.insert(out, at, {
 			id = "a-new-orchestrator",
 			label = locale.s("orch.palette.new_orchestrator"),
 			section = locale.s("shell.palette.actions"),
