@@ -23,6 +23,7 @@ local orchestration = require("@account/orchestration")
 local sessions = require("@account/sessions")
 local rows = require("@account/rows")
 local store = require("@app/screens/chat/store")
+local shared = require("@app/screens/chat/shared")
 local actions = require("@app/screens/orchestrator/actions")
 local NeedsYou = require("@app/screens/control/needs")
 local tabs = require("@app/screens/orchestrator/panel_tabs")
@@ -104,10 +105,12 @@ local Band = ui.component(function(props: { bot: string }): Node
 			end)
 		end
 	end)
-	-- (Just made here: screens/orchestrator/actions.)
+	-- Just made here (screens/orchestrator/actions): its composer takes the
+	-- keys once the dialog has gone.
 	ui.effect(function()
 		if actions.just_made:get() == id then
 			ui.after(260, function()
+				shared.focus:add(1)
 				actions.just_made:set(nil)
 			end)
 		end
