@@ -10,7 +10,6 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
-import kotlinx.coroutines.CompletableDeferred
 import sh.zeron.android.design.Appearance
 import sh.zeron.android.design.ThemeMode
 import kotlinx.coroutines.MainScope
@@ -27,8 +26,6 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import uniffi.zeron_core.AuthCallback
-import uniffi.zeron_core.AuthOrg
 import uniffi.zeron_core.ChatConfig
 import uniffi.zeron_core.ClientEvent
 import uniffi.zeron_core.ClientListener
@@ -48,12 +45,8 @@ import uniffi.zeron_core.StreamSpeed
 import uniffi.zeron_core.TranscriptScale
 import uniffi.zeron_core.WorkspaceSnapshot
 import uniffi.zeron_core.WorktreeSpec
-import uniffi.zeron_core.authExchangeCode
-import uniffi.zeron_core.authListOrgs
-import uniffi.zeron_core.authProductionEdgeUrl
-import uniffi.zeron_core.authRefresh
-import uniffi.zeron_core.parseAuthCallback
-import uniffi.zeron_core.workosAuthorizeUrl
+import uniffi.zeron_core.DirectConnection
+import uniffi.zeron_core.verifyDirectConnection
 import java.io.File
 import java.util.UUID
 
@@ -68,7 +61,6 @@ data class LaunchOptions(
     val route: String? = null,
     val companion: String? = null,
     val terminalDemo: Boolean = false,
-    val cloud: Boolean = false,
     val wallpaper: String? = null,
     val wallpaperEffect: String? = null,
     val voicePreview: Boolean = false,
@@ -103,7 +95,6 @@ class AppModel(private val app: Application) {
     private val _sessionEvents = MutableSharedFlow<String>(extraBufferCapacity = 256)
     val sessionEvents: SharedFlow<String> = _sessionEvents
 
-    val orgChoice = MutableStateFlow<Pair<List<AuthOrg>, CompletableDeferred<AuthOrg?>>?>(null)
     val signInError = MutableStateFlow<String?>(null)
 
     val toasts = MutableSharedFlow<Toast>(extraBufferCapacity = 8)
@@ -165,7 +156,6 @@ class AppModel(private val app: Application) {
                     .putString("draft.harness", value.harness)
                     .putString("draft.model", value.model)
                     .putString("draft.effort", value.effort)
-                    .putBoolean("draft.cloud", value.cloud)
                     .apply()
             }
         }
@@ -176,7 +166,6 @@ class AppModel(private val app: Application) {
         harness = settings.getString("draft.harness", null) ?: "claude-code",
         model = settings.getString("draft.model", null),
         effort = settings.getString("draft.effort", null),
-        cloud = settings.getBoolean("draft.cloud", false),
     )
 
     var launch = LaunchOptions()
@@ -184,9 +173,6 @@ class AppModel(private val app: Application) {
 
     val isDemo: Boolean get() = _client.value?.isDemo() == true
     private var refreshScheduled = false
-    private var authState: String?
-        get() = settings.getString("authState", null)
-        set(value) = settings.edit().putString("authState", value).apply()
 
     private val listener = object : ClientListener {
         override fun onEvent(event: ClientEvent) {
@@ -197,7 +183,7 @@ class AppModel(private val app: Application) {
     fun boot(options: LaunchOptions) {
         launch = options
         if (_client.value != null) return
-        if (options.signedOut) credentials.clear()
+        if (options.signedOut) credentials.clearDirectHost()
         if (options.demo) lastDraft = NewSessionDraft()
         watchNetwork()
         options.wallpaper?.let { path ->
@@ -209,11 +195,12 @@ class AppModel(private val app: Application) {
         if (options.remoteVoice) voice.forced = true
         if (options.voicePreview && voice.preview() && options.voiceStage) voice.requestStage()
         if (options.voiceSelfTest) voice.selfTest()
-        val stored = credentials.stored()
+        val stored = credentials.directHost()
         when {
-            options.dev != null -> start(Credentials.Dev(options.dev.first, options.dev.second))
             options.demo || options.route != null && stored == null -> start(Credentials.Demo(demoOptions()))
-            stored != null -> start(stored)
+            stored != null -> runCatching { startDirect(stored) }.onFailure {
+                signInError.value = it.message ?: "Couldn't open the saved host"
+            }
         }
         scope.launch {
             while (true) {
@@ -234,27 +221,42 @@ class AppModel(private val app: Application) {
         longReply = launch.longReply,
     )
 
-    private val coreDir get() = File(app.filesDir, "core")
 
-    private fun claimCoreDir(credentials: Credentials) {
-        val owner = when (credentials) {
-            is Credentials.WorkOs -> "${credentials.userId}/${credentials.orgId}"
-            is Credentials.Dev -> "${credentials.userId}/${credentials.orgId}"
-            is Credentials.Demo -> return
+    private fun startDirect(connection: DirectConnection) {
+        val config = CoreConfig(
+            edgeUrl = "",
+            dataDir = File(app.filesDir, "direct").path,
+            deviceId = deviceId,
+            deviceName = deviceName(),
+            platform = "android",
+            appVersion = app.packageManager.getPackageInfo(app.packageName, 0).versionName ?: "0",
+            relayLayer = false,
+        )
+        val connected = CoreClient.direct(config, connection, listener)
+        _client.value?.shutdown()
+        _client.value = connected
+        connected.setNetworkOnline(networkPath.online)
+        refreshWorkspace()
+    }
+
+    suspend fun connect(connection: DirectConnection) {
+        signInError.value = null
+        try {
+            verifyDirectConnection(connection)
+            credentials.storeDirectHost(connection)
+            startDirect(connection)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            signInError.value = error.message ?: "Couldn't connect to the host"
         }
-        val marker = File(coreDir, ".owner")
-        if (runCatching { marker.readText() }.getOrNull() != owner) coreDir.deleteRecursively()
-        coreDir.mkdirs()
-        marker.writeText(owner)
     }
 
     private fun start(credentials: Credentials): Boolean {
-        val demo = credentials is Credentials.Demo
-        val dir = if (demo) File(app.filesDir, "demo") else coreDir
-        if (!demo) claimCoreDir(credentials)
+        val dir = File(app.filesDir, "demo")
         dir.mkdirs()
         val config = CoreConfig(
-            edgeUrl = edgeUrl,
+            edgeUrl = "",
             dataDir = dir.path,
             deviceId = deviceId,
             deviceName = deviceName(),
@@ -264,13 +266,10 @@ class AppModel(private val app: Application) {
         )
         return try {
             val client = CoreClient(config, credentials, listener)
-            if (credentials is Credentials.WorkOs) this.credentials.store(credentials)
             _client.value = client
             client.setNetworkOnline(networkPath.online)
             refreshWorkspace()
             client.preloadSessions()
-            cloud.refresh()
-            backfillProfile()
             true
         } catch (e: Exception) {
             Log.e("Zeron", "core start failed", e)
@@ -282,7 +281,6 @@ class AppModel(private val app: Application) {
         start(Credentials.Demo(demoOptions()))
     }
 
-    val edgeUrl: String get() = launch.edge ?: authProductionEdgeUrl()
 
     private val deviceId: String
         get() {
@@ -296,79 +294,20 @@ class AppModel(private val app: Application) {
     private fun deviceName(): String =
         Settings.Global.getString(app.contentResolver, Settings.Global.DEVICE_NAME) ?: Build.MODEL
 
-    fun beginSignIn(): String {
-        val state = UUID.randomUUID().toString()
-        authState = state
-        return workosAuthorizeUrl(state)
-    }
+    fun signOut() = signOutLocally()
 
-    fun handleCallback(url: String) {
-        when (val cb = parseAuthCallback(url)) {
-            is AuthCallback.Code -> {
-                if (authState == null || cb.state != authState) {
-                    signInError.value = "Sign-in was interrupted. Try again."
-                    return
-                }
-                authState = null
-                scope.launch { signIn(cb.code) }
-            }
-            is AuthCallback.Error -> signInError.value = cb.description ?: cb.error
-            null -> Unit
-        }
-    }
-
-    private suspend fun signIn(code: String) {
-        try {
-            val exchange = authExchangeCode(edgeUrl, code)
-            val orgs = authListOrgs(edgeUrl, exchange.tokens.accessToken)
-            if (orgs.isEmpty()) {
-                signInError.value = "This account isn't in an organization yet."
-                return
-            }
-            val org = if (orgs.size == 1) orgs[0] else {
-                val choice = CompletableDeferred<AuthOrg?>()
-                orgChoice.value = orgs to choice
-                choice.await().also { orgChoice.value = null } ?: return
-            }
-            val tokens = authRefresh(edgeUrl, exchange.tokens.refreshToken, org.organizationId)
-            val user = exchange.user
-            val name = listOfNotNull(user.firstName, user.lastName).map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" ")
-            credentials.profile = CredentialStore.Profile(name.ifEmpty { null }, user.email, org.name)
-            if (!start(Credentials.WorkOs(user.id, org.organizationId, tokens))) {
-                signInError.value = "Couldn't open your workspace. Try signing in again."
-            }
-        } catch (e: Exception) {
-            signInError.value = e.message ?: "Sign-in failed"
-        }
-    }
-
-    private fun backfillProfile() {
-        val stored = credentials.stored() as? Credentials.WorkOs ?: return
-        if (credentials.profile.orgName != null) return
-        scope.launch {
-            val orgs = runCatching { authListOrgs(edgeUrl, stored.tokens.accessToken) }.getOrNull() ?: return@launch
-            val org = orgs.firstOrNull { it.organizationId == stored.orgId } ?: return@launch
-            credentials.profile = credentials.profile.copy(orgName = org.name)
-            refreshWorkspace()
-        }
-    }
-
-    fun signOut() = signOutLocally(forget = true)
-
-    private fun signOutLocally(forget: Boolean) {
+    private fun signOutLocally() {
         voice.stop()
         val wasDemo = isDemo
         endDeliveryHold()
         lastDeliveryActivity = 0L
         terminals.signOut()
-        cloud.reset()
         _client.value?.shutdown()
         _client.value = null
         _workspace.value = null
         _connectivity.value = null
         if (!wasDemo) {
-            credentials.clear()
-            if (forget) coreDir.deleteRecursively()
+            credentials.clearDirectHost()
         }
         lastDraft = NewSessionDraft()
         newSessionText = ""
@@ -378,14 +317,12 @@ class AppModel(private val app: Application) {
     val accountName: String
         get() = when {
             isDemo -> "Demo"
-            _client.value == null -> "Signed out"
-            else -> credentials.profile.let { it.name ?: it.email ?: "Signed in" }
+            _client.value == null -> "Disconnected"
+            else -> "Direct connection"
         }
 
     val accountDetail: String
-        get() = if (isDemo) "Offline demo workspace" else credentials.profile.let { p ->
-            listOfNotNull(if (p.name != null) p.email else null, p.orgName).joinToString(" · ").ifEmpty { "Zeron account" }
-        }
+        get() = if (isDemo) "Offline demo workspace" else credentials.directHost()?.endpoint ?: "Zeron host"
 
     private fun handle(event: ClientEvent) {
         when (event) {
@@ -393,8 +330,6 @@ class AppModel(private val app: Application) {
             is ClientEvent.SessionChanged -> _sessionEvents.tryEmit(event.chatId)
             is ClientEvent.ComposerChanged -> _sessionEvents.tryEmit(event.chatId)
             is ClientEvent.ConnectivityChanged -> _connectivity.value = event.connectivity
-            is ClientEvent.AuthRefreshed -> credentials.updateTokens(event.tokens)
-            is ClientEvent.AuthExpired -> signOutLocally(forget = false)
         }
     }
 
@@ -539,11 +474,7 @@ class AppModel(private val app: Application) {
     fun deviceName(deviceId: String): String =
         _workspace.value?.devices?.firstOrNull { it.id == deviceId }?.name ?: "its computer"
 
-    val cloud = CloudStore(scope, { _client.value }, { refreshWorkspace() })
-
     val browser = BrowserReturns()
-
-    val cloudOffered: Boolean get() = if (isDemo) launch.cloud else cloud.available
 
     val terminals = TerminalStore(app) { _client.value }
 
@@ -620,21 +551,6 @@ class AppModel(private val app: Application) {
         drafts.save(chatId, if (draft.isEmpty()) text else draft + "\n" + text)
     }
 
-    private var unsentCloudChat: Pair<String, String>? = null
-
-    suspend fun createCloudSession(draft: NewSessionDraft, text: String, attachments: List<uniffi.zeron_core.OutgoingAttachment>): String {
-        val client = _client.value ?: throw uniffi.zeron_core.CoreException.Closed()
-        val spaceId = draft.projectId ?: throw uniffi.zeron_core.CoreException.InvalidArgument("Choose a project")
-        val config = ChatConfig(draft.harness, draft.model, draft.effort, emptyMap(), SandboxLevel.WORKSPACE_WRITE)
-        val key = "$spaceId|${draft.branch.orEmpty()}|${draft.harness}|${draft.model.orEmpty()}"
-        val chatId = unsentCloudChat?.takeIf { it.first == key && client.sessionRow(it.second) != null }?.second
-            ?: client.createCloudSession(spaceId, config, draft.branch, null).also { unsentCloudChat = key to it }
-        client.openSession(chatId).send(SendRequest(text, attachments, null, BusyPolicy.QUEUE))
-        unsentCloudChat = null
-        noteDeliveryActivity()
-        refreshWorkspace()
-        return chatId
-    }
 
     fun createSession(draft: NewSessionDraft, text: String, attachments: List<uniffi.zeron_core.OutgoingAttachment> = emptyList()): String? {
         val client = _client.value ?: return null
@@ -692,5 +608,4 @@ data class NewSessionDraft(
     val effort: String? = null,
     val branch: String? = null,
     val worktree: Boolean = false,
-    val cloud: Boolean = false,
 )

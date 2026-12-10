@@ -24,11 +24,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         app.onSignedIn = { [weak self] in
             self?.showRoot(animated: true)
             self?.shellShown()
-            self?.showOnboardingIfNeeded(animated: false)
         }
         app.onSignOut = { [weak self] in
             guard let self else { return }
-            push.signingOut(client: self.app.client)
             self.app.signOutLocally()
             self.showRoot(animated: true)
         }
@@ -60,7 +58,6 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             }
         }
         #endif
-        showOnboardingIfNeeded()
         #if DEBUG
         TerminalProbe.runIfAsked(app: app, router: window.rootViewController as? AppRouter)
         #endif
@@ -72,32 +69,14 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
                 if route == "more" { router.showSettings() }
                 if route == "search" { router.showSearch() }
                 #if DEBUG
-                if route.hasPrefix("cloud") || route.hasPrefix("providers") || route.hasPrefix("accounts") || route == "billing" || route == "welcome" { self.openCloudRoute(route) }
+                if route.hasPrefix("providers") || route.hasPrefix("accounts") || route == "welcome" { self.openDebugRoute(route) }
                 #endif
             }
         }
     }
 
-    @MainActor private func showOnboardingIfNeeded(animated: Bool = true) {
-        let args = ProcessInfo.processInfo.arguments
-        let forced = args.firstIndex(of: "-onboarding")
-        guard app.isSignedIn, forced != nil || OnboardingViewController.shouldShow(for: app) else { return }
-        var step = OnboardingViewController.Step.github
-        if let i = forced, i + 1 < args.count {
-            step = OnboardingViewController.Step(name: args[i + 1]) ?? .github
-        }
-        let onboarding = OnboardingViewController(app: app, step: step)
-        onboarding.onFinish = { [weak self] startSession in
-            guard startSession, let router = self?.window?.rootViewController as? AppRouter else { return }
-            router.presentNewSession(prompt: nil)
-        }
-        DispatchQueue.main.async { [weak self] in
-            self?.window?.rootViewController?.present(onboarding, animated: animated && !args.contains("-onboarding"))
-        }
-    }
-
     #if DEBUG
-    @MainActor private func openCloudRoute(_ route: String) {
+    @MainActor private func openDebugRoute(_ route: String) {
         guard let root = window?.rootViewController else { return }
         let parts = route.split(separator: ":").map(String.init)
         if parts.first == "providers" {
@@ -116,32 +95,11 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             welcome.modalPresentationStyle = .fullScreen
             return root.present(welcome, animated: false)
         }
-        if parts.first == "billing" {
-            return root.present(UINavigationController(rootViewController: BillingViewController(app: app)), animated: false)
-        }
-        let settings = CloudSettingsViewController(app: app)
-        let nav = UINavigationController(rootViewController: settings)
-        switch parts.dropFirst().first {
-        case "billing": nav.pushViewController(BillingViewController(app: app), animated: false)
-        case "agent":
-            if let h = parts.dropFirst(2).first, let agent = CloudStore.agents.first(where: { $0.harness == h }) {
-                nav.pushViewController(AgentAccountsViewController(app: app, target: .cloud(agent)), animated: false)
-            }
-        case "repos":
-            root.present(UINavigationController(rootViewController: CloudRepoPickerViewController(app: app)), animated: false)
-            return
-        case "github":
-            root.present(GitHubConnectViewController.sheet(app: app), animated: false)
-            return
-        default: break
-        }
-        root.present(nav, animated: false)
     }
     #endif
 
     private func shellShown() {
         guard app.isSignedIn else { return }
-        if !app.isDemo { PushNotifications.shared.signedIn() }
         PushNotifications.shared.shellReady()
     }
 

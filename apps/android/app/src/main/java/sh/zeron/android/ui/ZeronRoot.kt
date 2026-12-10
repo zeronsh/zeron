@@ -97,17 +97,12 @@ object Routes {
     const val VOICE = "voice"
     const val VOICE_SETTINGS = "voice-settings"
     const val PROVIDERS = "providers?target={target}"
-    const val CLOUD = "cloud"
-    const val BILLING = "billing"
-    const val CLOUD_REPOS = "cloud-repos"
     const val ACCOUNTS = "accounts/{target}?signin={signin}"
-    const val WELCOME = "welcome?step={step}"
     const val TERMINAL = "terminal/{chat}?id={id}"
     const val SUBAGENT = "subagent/{parent}/{doc}?title={title}&running={running}"
     fun chat(id: String) = "chat/$id"
     fun providers(target: String?) = "providers" + (target?.let { "?target=${Uri.encode(it)}" } ?: "")
     fun accounts(target: String, signIn: Boolean) = "accounts/${Uri.encode(target)}?signin=$signIn"
-    fun welcome(step: String?) = "welcome" + (step?.let { "?step=${Uri.encode(it)}" } ?: "")
     fun terminal(chat: String, id: String?) = "terminal/${Uri.encode(chat)}" + (id?.let { "?id=${Uri.encode(it)}" } ?: "")
     fun subagent(parent: String, doc: String, title: String, running: Boolean) =
         "subagent/${Uri.encode(parent)}/${Uri.encode(doc)}?title=${Uri.encode(title)}&running=$running"
@@ -146,23 +141,14 @@ private fun MainNav(model: AppModel) {
             "settings", "more" -> if (wide) shell.settings = Routes.SETTINGS else nav.navigate(Routes.SETTINGS)
             "archived" -> nav.navigate(Routes.ARCHIVED)
             "chat" -> open(route.removePrefix("chat:"))
-            "welcome" -> nav.navigate(Routes.welcome(parts.getOrNull(1)))
-            "cloud", "billing", "providers", "accounts" -> {
+            "providers", "accounts" -> {
                 val target = when {
-                    parts[0] == "cloud" && parts.getOrNull(1) == "billing" -> Routes.BILLING
-                    parts[0] == "cloud" && parts.getOrNull(1) == "repos" -> Routes.CLOUD_REPOS
-                    parts[0] == "cloud" -> Routes.CLOUD
-                    parts[0] == "billing" -> Routes.BILLING
                     parts[0] == "providers" -> Routes.providers(parts.getOrNull(1))
                     else -> Routes.accounts(route.removePrefix("accounts:"), signIn = false)
                 }
                 if (wide) shell.settings = target else nav.navigate(target)
             }
         }
-    }
-    val client by model.client.collectAsState()
-    LaunchedEffect(client) {
-        if (client != null && model.launch.route == null && shouldShowOnboarding(context, model)) nav.navigate(Routes.welcome(null))
     }
     LaunchedEffect(Unit) {
         model.voice.stageRequests.collect {
@@ -190,7 +176,6 @@ private fun MainNav(model: AppModel) {
             openCompanion = companionPending?.takeIf { id == launchChat }?.also { companionPending = null },
             sendOnOpen = sendPending?.takeIf { id == launchChat }?.also { sendPending = null },
             onOpenAccounts = { target, signIn -> nav.navigate(Routes.accounts(target.encode(), signIn)) },
-            onOpenBilling = { if (wide) shell.settings = Routes.BILLING else nav.navigate(Routes.BILLING) },
             onShowCompanions = if (beside) ({ section -> shell.toggleCompanions(id, section) }) else null,
         )
     }
@@ -257,7 +242,6 @@ private fun MainNav(model: AppModel) {
                             model,
                             onClose = null,
                             onCreated = { id -> shell.select(id) },
-                            onOpenBilling = { shell.settings = Routes.BILLING },
                             focusOnAppear = shell.draftToken > 0,
                         )
                     },
@@ -325,7 +309,6 @@ private fun MainNav(model: AppModel) {
                     nav.popBackStack()
                     open(id)
                 },
-                onOpenBilling = { nav.navigate(Routes.BILLING) },
             )
         }
         composable(Routes.SEARCH) {
@@ -333,14 +316,6 @@ private fun MainNav(model: AppModel) {
                 if (wide) nav.popBackStack()
                 open(id)
             })
-        }
-        composable(Routes.WELCOME, arguments = listOf(navArgument("step") { type = NavType.StringType; nullable = true })) { entry ->
-            OnboardingScreen(model, entry.arguments?.getString("step")) { startSession ->
-                nav.popBackStack()
-                if (startSession) {
-                    if (wide) shell.newSession() else nav.navigate(Routes.NEW)
-                }
-            }
         }
     }
     shell.settings?.let { start ->
@@ -373,8 +348,6 @@ private fun androidx.navigation.NavGraphBuilder.settingsGraph(
                 onOpenVoiceSettings = { nav.navigate(Routes.VOICE_SETTINGS) },
                 onBack = ::back,
                 onOpenProviders = { nav.navigate(Routes.providers(null)) },
-                onOpenCloud = { nav.navigate(Routes.CLOUD) },
-                onOpenBilling = { nav.navigate(Routes.BILLING) },
             )
         }
     }
@@ -390,23 +363,7 @@ private fun androidx.navigation.NavGraphBuilder.settingsGraph(
             entry.arguments?.getString("target"),
             onBack = ::back,
             onOpenAccounts = { target -> nav.navigate(Routes.accounts(target.encode(), signIn = false)) },
-            onOpenCloud = { nav.navigate(Routes.CLOUD) },
         )
-    }
-    composable(Routes.CLOUD) {
-        CloudSettingsScreen(
-            model,
-            onBack = ::back,
-            onOpenBilling = { nav.navigate(Routes.BILLING) },
-            onOpenAccounts = { target -> nav.navigate(Routes.accounts(target.encode(), signIn = false)) },
-            onOpenRepoPicker = { nav.navigate(Routes.CLOUD_REPOS) },
-        )
-    }
-    composable(Routes.BILLING) {
-        BillingScreen(model, onBack = ::back)
-    }
-    composable(Routes.CLOUD_REPOS) {
-        CloudRepoPickerScreen(model, onBack = ::back, onCreated = { back() })
     }
     composable(
         Routes.ACCOUNTS,
@@ -453,7 +410,6 @@ private fun androidx.compose.foundation.layout.BoxScope.Toasts(model: AppModel, 
         Routes.HOME -> 96.dp
         Routes.CHAT, Routes.NEW -> 96.dp
         Routes.TERMINAL, Routes.SUBAGENT -> 72.dp
-        Routes.WELCOME -> 120.dp
         else -> 16.dp
     }
     SnackbarHost(host, Modifier.align(Alignment.BottomCenter).imePadding().navigationBarsPadding().padding(bottom = inset))

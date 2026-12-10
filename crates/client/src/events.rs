@@ -5,7 +5,6 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::AuthTokens;
 use crate::connectivity::Connectivity;
 use crate::lock;
 
@@ -17,8 +16,6 @@ pub enum ClientEvent {
     SessionChanged { chat_id: String, revision: u64 },
     ComposerChanged { chat_id: String, revision: u64 },
     ConnectivityChanged(Connectivity),
-    AuthRefreshed(AuthTokens),
-    AuthExpired { reason: String },
 }
 
 pub trait ClientListener: Send + Sync + 'static {

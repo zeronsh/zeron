@@ -1,114 +1,92 @@
 package sh.zeron.android.ui
 
-import android.net.Uri
-import androidx.browser.customtabs.CustomTabsIntent
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.layout.size
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.colorResource
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import sh.zeron.android.R
+import kotlinx.coroutines.launch
 import sh.zeron.android.core.AppModel
+import uniffi.zeron_core.DirectConnection
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun SignInScreen(model: AppModel) {
-    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val error by model.signInError.collectAsState()
-    val orgs by model.orgChoice.collectAsState()
+    var endpoint by remember { mutableStateOf("") }
+    var token by remember { mutableStateOf("") }
+    var certificate by remember { mutableStateOf("") }
+    var fingerprint by remember { mutableStateOf("") }
+    var customCertificate by remember { mutableStateOf(false) }
+    var connecting by remember { mutableStateOf(false) }
     Column(
-        Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 28.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+        Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState())
+            .padding(horizontal = 28.dp, vertical = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Image(
-            painterResource(R.drawable.ic_launcher_foreground),
-            null,
-            Modifier.size(148.dp)
-                .clip(MaterialShapes.Cookie12Sided.toShape())
-                .background(colorResource(R.color.icon_background)),
+        Text("Connect to Zeron", style = MaterialTheme.typography.headlineLarge)
+        OutlinedTextField(
+            endpoint, { endpoint = it }, Modifier.fillMaxWidth(),
+            label = { Text("Host address") }, placeholder = { Text("wss://host:27655") },
+            singleLine = true, enabled = !connecting,
         )
-        Spacer(Modifier.height(32.dp))
-        Text("Zeron", style = MaterialTheme.typography.displayMedium)
-        Spacer(Modifier.height(10.dp))
-        Text(
-            "Follow and steer your coding agents from anywhere.",
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
+        OutlinedTextField(
+            token, { token = it }, Modifier.fillMaxWidth(),
+            label = { Text("Access token") }, visualTransformation = PasswordVisualTransformation(),
+            singleLine = true, enabled = !connecting,
         )
-        Spacer(Modifier.height(48.dp))
+        TextButton(onClick = { customCertificate = !customCertificate }, enabled = !connecting) {
+            Text(if (customCertificate) "Use public certificate authorities" else "Use a private certificate")
+        }
+        if (customCertificate) {
+            OutlinedTextField(
+                certificate, { certificate = it }, Modifier.fillMaxWidth(),
+                label = { Text("TLS certificate (PEM)") }, minLines = 3, maxLines = 6, enabled = !connecting,
+            )
+            OutlinedTextField(
+                fingerprint, { fingerprint = it }, Modifier.fillMaxWidth(),
+                label = { Text("Confirmed SHA-256 fingerprint") }, singleLine = true, enabled = !connecting,
+            )
+        }
         Button(
+            enabled = !connecting && endpoint.isNotBlank() && token.isNotBlank()
+                && (!customCertificate || (certificate.isNotBlank() && fingerprint.isNotBlank())),
             onClick = {
-                val url = model.beginSignIn()
-                CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(context, Uri.parse(url))
-            },
-            modifier = Modifier.fillMaxWidth().heightIn(min = ButtonDefaults.MediumContainerHeight),
-            shapes = ButtonDefaults.shapes(),
-            contentPadding = ButtonDefaults.contentPaddingFor(ButtonDefaults.MediumContainerHeight),
-        ) {
-            Text("Sign in", style = ButtonDefaults.textStyleFor(ButtonDefaults.MediumContainerHeight))
-        }
-        Spacer(Modifier.height(12.dp))
-        OutlinedButton(
-            onClick = { model.startDemo() },
-            modifier = Modifier.fillMaxWidth().heightIn(min = ButtonDefaults.MediumContainerHeight),
-            shapes = ButtonDefaults.shapes(),
-        ) {
-            Text("Explore the demo", style = ButtonDefaults.textStyleFor(ButtonDefaults.MediumContainerHeight))
-        }
-        error?.let {
-            Spacer(Modifier.height(20.dp))
-            Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
-        }
-    }
-    orgs?.let { (list, choice) ->
-        AlertDialog(
-            onDismissRequest = { choice.complete(null) },
-            title = { Text("Choose an organization") },
-            text = {
-                Column {
-                    for (org in list) {
-                        ListItem(
-                            headlineContent = { Text(org.name) },
-                            trailingContent = {
-                                TextButton(onClick = { choice.complete(org) }) { Text("Open") }
-                            },
-                        )
+                connecting = true
+                scope.launch {
+                    try {
+                        model.connect(DirectConnection(
+                            endpoint.trim(), token.trim(), certificate.trim().takeIf { customCertificate },
+                            fingerprint.trim().takeIf { customCertificate },
+                        ))
+                    } finally {
+                        connecting = false
                     }
                 }
             },
-            confirmButton = {},
-            dismissButton = { TextButton(onClick = { choice.complete(null) }) { Text("Cancel") } },
-        )
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(if (connecting) "Connecting…" else "Connect")
+        }
+        TextButton(onClick = model::startDemo, enabled = !connecting) { Text("Explore the demo") }
+        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     }
 }

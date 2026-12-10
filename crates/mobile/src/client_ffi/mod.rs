@@ -1,4 +1,3 @@
-mod cloud;
 pub(crate) mod companions;
 mod providers;
 pub use providers::UsageWindowInfo;
@@ -11,7 +10,6 @@ use std::sync::Arc;
 
 use zeron_client as zc;
 
-pub use cloud::*;
 pub use session::*;
 pub use types::*;
 
@@ -21,6 +19,25 @@ pub trait ClientListener: Send + Sync {
 }
 
 struct ListenerBridge(Arc<dyn ClientListener>);
+
+#[derive(uniffi::Record)]
+pub struct DirectConnection {
+    pub endpoint: String,
+    pub token: String,
+    pub certificate: Option<String>,
+    pub fingerprint: Option<String>,
+}
+
+impl DirectConnection {
+    fn host(self) -> Result<zc::DirectHost, zc::ClientError> {
+        zc::DirectHost::new(self.endpoint, self.token, self.certificate, self.fingerprint)
+    }
+}
+
+#[uniffi::export]
+pub async fn verify_direct_connection(connection: DirectConnection) -> CoreResult<()> {
+    on_runtime(async move { connection.host()?.verify().await }).await
+}
 
 impl zc::ClientListener for ListenerBridge {
     fn on_event(&self, event: zc::ClientEvent) {
@@ -60,6 +77,20 @@ impl CoreClient {
 #[uniffi::export]
 impl CoreClient {
     #[uniffi::constructor]
+    pub fn direct(
+        config: CoreConfig,
+        connection: DirectConnection,
+        listener: Arc<dyn ClientListener>,
+    ) -> CoreResult<Arc<Self>> {
+        let client = zc::Client::new(
+            config.into(),
+            zc::Credentials::Direct(connection.host()?),
+            Arc::new(ListenerBridge(listener)),
+        )?;
+        Ok(Arc::new(Self { client }))
+    }
+
+    #[uniffi::constructor]
     pub fn new(
         config: CoreConfig,
         credentials: Credentials,
@@ -91,10 +122,6 @@ impl CoreClient {
 
     pub fn shutdown(&self) {
         self.client.shutdown();
-    }
-
-    pub fn update_tokens(&self, tokens: AuthTokens) {
-        self.client.update_tokens(tokens.into());
     }
 
     pub fn workspace_revision(&self) -> u64 {
@@ -343,16 +370,6 @@ impl CoreClient {
             .collect()
     }
 
-    pub async fn cloud_models(&self, harness: String) -> Vec<ModelInfo> {
-        let client = self.client.clone();
-        let fallback = harness.clone();
-        on_runtime(async move { Ok(client.cloud_models(&harness).await) })
-            .await
-            .unwrap_or_else(|_| zc::catalog::fallback_models(&fallback))
-            .into_iter()
-            .map(Into::into)
-            .collect()
-    }
 
     pub async fn register_push_target(
         &self,
@@ -494,62 +511,6 @@ impl CoreClient {
     pub fn on_background_idle(&self) {
         self.client.on_background_idle();
     }
-}
-
-#[uniffi::export]
-pub fn auth_production_edge_url() -> String {
-    zc::auth::PRODUCTION_EDGE_URL.to_owned()
-}
-
-#[uniffi::export]
-pub fn auth_callback_scheme() -> String {
-    zc::auth::CALLBACK_SCHEME.to_owned()
-}
-
-#[uniffi::export]
-pub fn workos_authorize_url(state: String) -> String {
-    zc::auth::workos_authorize_url(&state)
-}
-
-#[uniffi::export]
-pub fn parse_auth_callback(url: String) -> Option<AuthCallback> {
-    zc::auth::parse_auth_callback(&url).map(Into::into)
-}
-
-#[uniffi::export]
-pub async fn auth_exchange_code(edge_url: String, code: String) -> CoreResult<AuthExchange> {
-    let exchange = zc::auth::exchange_code(&edge_url, &code).await?;
-    Ok(AuthExchange {
-        user: exchange.user.into(),
-        tokens: exchange.tokens.into(),
-    })
-}
-
-#[uniffi::export]
-pub async fn auth_list_orgs(edge_url: String, access_token: String) -> CoreResult<Vec<AuthOrg>> {
-    Ok(zc::auth::list_orgs(&edge_url, &access_token)
-        .await?
-        .into_iter()
-        .map(Into::into)
-        .collect())
-}
-
-#[uniffi::export]
-pub async fn auth_refresh(
-    edge_url: String,
-    refresh_token: String,
-    organization_id: Option<String>,
-) -> CoreResult<AuthTokens> {
-    Ok(
-        zc::auth::refresh(&edge_url, &refresh_token, organization_id.as_deref())
-            .await?
-            .into(),
-    )
-}
-
-#[uniffi::export]
-pub fn jwt_expiry(jwt: String) -> Option<i64> {
-    zc::auth::jwt_expiry(&jwt)
 }
 
 #[uniffi::export]

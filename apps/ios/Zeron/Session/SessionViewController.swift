@@ -16,7 +16,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
     private var menuItem: UIBarButtonItem!
     private var companionTokens: [AnyObject] = []
     var isCompanion = false
-    private let creditsNotice = CloudCreditsNotice()
     private let bottom = UIStackView()
     private var bottomRest: NSLayoutConstraint?
     private let jump = Glass.circleButton(symbol: "arrow.down", size: 40, pointSize: 15)
@@ -123,10 +122,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
                 return .replaced
             }
             let queued = self.shown.running && mode == .queue
-            if self.cloudOutOfCredits {
-                self.creditsNotice.nudge()
-                return .kept
-            }
             guard self.source.send(text: text, images: images, mode: mode) else { return .kept }
             DispatchQueue.main.async { self.composer.resignFirstResponder() }
             if queued { self.list.expectQueuedTurn() } else { self.list.beginOwnTurn() }
@@ -152,10 +147,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
                 self.source.retryDelivery()
             }
         }
-        cloudToken = app.cloud.observe { [weak self] in
-            guard let self, self.isCloud else { return }
-            self.render(animated: true)
-        }
 
         bottom.axis = .vertical
         bottom.spacing = 8
@@ -166,12 +157,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         pillRow.axis = .horizontal
         pillRow.spacing = 6
         pillRow.alignment = .center
-        creditsNotice.onAddCredits = { [weak self] in
-            guard let self else { return }
-            CloudRoutes.openBilling(app: self.app, from: self)
-        }
-        creditsNotice.isHidden = true
-        for v in [creditsNotice, pillRow, queue, questions, composer] { bottom.addArrangedSubview(v) }
+        for v in [pillRow, queue, questions, composer] { bottom.addArrangedSubview(v) }
         questions.isHidden = true
         queue.isHidden = true
         questions.setGlassVisible(false, animated: false)
@@ -689,24 +675,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         }
     }
 
-    private var cloudToken: AnyObject?
 
-    private var isCloud: Bool { app.row(chatId)?.isCloud == true }
-
-    private var cloudOutOfCredits: Bool { isCloud && app.cloud.outOfCredits }
-
-    private func cloudBanner(_ banner: SessionChrome.Banner) -> SessionChrome.Banner {
-        guard case .notDelivered = banner, isCloud else { return banner }
-        let cloud = app.cloud
-        cloud.refreshSessions()
-        if cloud.outOfCredits {
-            return .none
-        }
-        if let error = cloud.sessionError(chat: chatId, device: app.row(chatId)?.deviceId) {
-            return .failed("Cloud machine: \(error) · Tap to retry")
-        }
-        return banner
-    }
 
     private func render(animated: Bool) {
         let c = source.chrome
@@ -725,7 +694,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         composer.chipMenus = Dictionary(uniqueKeysWithValues: c.chips.map { chip in
             (chip.id, { [weak self] in self?.source.chipMenu(chip.id) })
         })
-        let banner: SessionChrome.Banner = editingQueueId != nil ? .editing : cloudBanner(c.banner)
+        let banner: SessionChrome.Banner = editingQueueId != nil ? .editing : c.banner
         let changes = {
             let asking = c.questions != nil
             self.questions.isHidden = !asking
@@ -736,7 +705,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             self.pill.isHidden = banner == .none
             self.pill.superview?.isHidden = banner == .none && self.strip.state.isEmpty
             self.pill.banner = banner
-            self.creditsNotice.isHidden = !self.cloudOutOfCredits
             self.bottom.layoutIfNeeded()
             self.view.layoutIfNeeded()
         }
@@ -861,9 +829,7 @@ extension UIViewController {
         guard let app else { return }
         let row = app.row(id)
         let title = row.map { $0.hasTitle ? $0.title : "New session" } ?? "This session"
-        let message = row?.isCloud == true
-            ? "\u{201C}\(title)\u{201D} and its Cloud machine will be permanently deleted, with anything not pushed from it. This can\u{2019}t be undone."
-            : "\u{201C}\(title)\u{201D} will be permanently deleted. This can\u{2019}t be undone."
+        let message = "\u{201C}\(title)\u{201D} will be permanently deleted. This can\u{2019}t be undone."
         let alert = UIAlertController(title: "Delete session?", message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         alert.addAction(UIAlertAction(title: "Delete", style: .destructive) { _ in
@@ -896,66 +862,6 @@ extension UIViewController {
     }
 }
 
-final class CloudCreditsNotice: UIView {
-    var onAddCredits: (() -> Void)?
-    private let glass = Glass.surface()
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        glass.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(glass)
-        let icon = UIImageView(image: CloudUI.symbol("exclamationmark.triangle.fill", 13, weight: .semibold))
-        icon.tintColor = Palette.danger
-        icon.contentMode = .center
-        let label = UILabel()
-        label.text = "Out of Cloud credits"
-        label.font = Fonts.ui(.sansMedium, 14)
-        label.textColor = Palette.text
-        label.setContentHuggingPriority(UILayoutPriority(1), for: .horizontal)
-        var c = UIButton.Configuration.filled()
-        c.title = "Add credits"
-        c.baseBackgroundColor = Palette.text
-        c.baseForegroundColor = Palette.background
-        c.cornerStyle = .capsule
-        c.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)
-        c.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { a in
-            var a = a
-            a.font = Fonts.ui(.sansSemibold, 13)
-            return a
-        }
-        let button = UIButton(configuration: c, primaryAction: UIAction { [weak self] _ in self?.onAddCredits?() })
-        button.setContentHuggingPriority(.required, for: .horizontal)
-        button.setContentCompressionResistancePriority(.required, for: .horizontal)
-        button.accessibilityIdentifier = "add-credits"
-        let row = UIStackView(arrangedSubviews: [icon, label, button])
-        row.alignment = .center
-        row.spacing = 8
-        row.translatesAutoresizingMaskIntoConstraints = false
-        glass.contentView.addSubview(row)
-        NSLayoutConstraint.activate([
-            glass.topAnchor.constraint(equalTo: topAnchor),
-            glass.bottomAnchor.constraint(equalTo: bottomAnchor),
-            glass.leadingAnchor.constraint(equalTo: leadingAnchor),
-            glass.trailingAnchor.constraint(equalTo: trailingAnchor),
-            row.topAnchor.constraint(equalTo: glass.contentView.topAnchor, constant: 6),
-            row.bottomAnchor.constraint(equalTo: glass.contentView.bottomAnchor, constant: -6),
-            row.leadingAnchor.constraint(equalTo: glass.contentView.leadingAnchor, constant: 14),
-            row.trailingAnchor.constraint(equalTo: glass.contentView.trailingAnchor, constant: -6),
-        ])
-        accessibilityIdentifier = "cloud-credits-notice"
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    func nudge() {
-        UINotificationFeedbackGenerator().notificationOccurred(.warning)
-        guard !UIAccessibility.isReduceMotionEnabled else { return }
-        let shake = CAKeyframeAnimation(keyPath: "transform.translation.x")
-        shake.values = [0, -8, 8, -5, 5, -2, 0]
-        shake.duration = 0.4
-        layer.add(shake, forKey: "nudge")
-    }
-}
 
 final class StatusPill: UIControl {
     var onTap: (() -> Void)?

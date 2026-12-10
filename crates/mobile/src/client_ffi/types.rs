@@ -76,30 +76,6 @@ impl From<CoreConfig> for zc::ClientConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct AuthTokens {
-    pub access_token: String,
-    pub refresh_token: String,
-}
-
-impl From<zc::AuthTokens> for AuthTokens {
-    fn from(t: zc::AuthTokens) -> Self {
-        Self {
-            access_token: t.access_token,
-            refresh_token: t.refresh_token,
-        }
-    }
-}
-
-impl From<AuthTokens> for zc::AuthTokens {
-    fn from(t: AuthTokens) -> Self {
-        Self {
-            access_token: t.access_token,
-            refresh_token: t.refresh_token,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DemoFixture {
     Standard,
@@ -156,94 +132,13 @@ impl From<DemoOptions> for zc::DemoOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum Credentials {
-    WorkOs {
-        user_id: String,
-        org_id: String,
-        tokens: AuthTokens,
-    },
-    Dev { user_id: String, org_id: String },
     Demo { options: DemoOptions },
 }
 
 impl From<Credentials> for zc::Credentials {
-    fn from(c: Credentials) -> Self {
-        match c {
-            Credentials::WorkOs {
-                user_id,
-                org_id,
-                tokens,
-            } => zc::Credentials::WorkOs {
-                user_id,
-                org_id,
-                tokens: tokens.into(),
-            },
-            Credentials::Dev { user_id, org_id } => zc::Credentials::Dev { user_id, org_id },
+    fn from(value: Credentials) -> Self {
+        match value {
             Credentials::Demo { options } => zc::Credentials::Demo(options.into()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct AuthUser {
-    pub id: String,
-    pub email: Option<String>,
-    pub first_name: Option<String>,
-    pub last_name: Option<String>,
-}
-
-impl From<zc::auth::AuthUser> for AuthUser {
-    fn from(u: zc::auth::AuthUser) -> Self {
-        Self {
-            id: u.id,
-            email: u.email,
-            first_name: u.first_name,
-            last_name: u.last_name,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct AuthOrg {
-    pub id: String,
-    pub organization_id: String,
-    pub name: String,
-}
-
-impl From<zc::auth::AuthOrg> for AuthOrg {
-    fn from(o: zc::auth::AuthOrg) -> Self {
-        Self {
-            id: o.id,
-            organization_id: o.organization_id,
-            name: o.name,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct AuthExchange {
-    pub user: AuthUser,
-    pub tokens: AuthTokens,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
-pub enum AuthCallback {
-    Code {
-        code: String,
-        state: Option<String>,
-    },
-    Error {
-        error: String,
-        description: Option<String>,
-    },
-}
-
-impl From<zc::auth::AuthCallback> for AuthCallback {
-    fn from(c: zc::auth::AuthCallback) -> Self {
-        match c {
-            zc::auth::AuthCallback::Code { code, state } => AuthCallback::Code { code, state },
-            zc::auth::AuthCallback::Error { error, description } => {
-                AuthCallback::Error { error, description }
-            }
         }
     }
 }
@@ -296,12 +191,6 @@ pub enum ClientEvent {
     ConnectivityChanged {
         connectivity: Connectivity,
     },
-    AuthRefreshed {
-        tokens: AuthTokens,
-    },
-    AuthExpired {
-        reason: String,
-    },
 }
 
 impl From<zc::ClientEvent> for ClientEvent {
@@ -319,10 +208,6 @@ impl From<zc::ClientEvent> for ClientEvent {
             zc::ClientEvent::ConnectivityChanged(c) => ClientEvent::ConnectivityChanged {
                 connectivity: c.into(),
             },
-            zc::ClientEvent::AuthRefreshed(tokens) => ClientEvent::AuthRefreshed {
-                tokens: tokens.into(),
-            },
-            zc::ClientEvent::AuthExpired { reason } => ClientEvent::AuthExpired { reason },
         }
     }
 }

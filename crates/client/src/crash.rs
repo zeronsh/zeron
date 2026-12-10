@@ -3,7 +3,7 @@ use std::{
     cell::Cell,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{Value as Json, json};
@@ -11,9 +11,6 @@ use serde_json::{Value as Json, json};
 const MAX_MESSAGE_BYTES: usize = 4 * 1024;
 const MAX_STACK_BYTES: usize = 32 * 1024;
 const MAX_SPOOL_FILES: usize = 32;
-const MAX_SPOOL_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const MAX_BATCH: usize = 10;
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(6);
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static SPOOL_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -83,27 +80,7 @@ pub(crate) fn install_panic_hook(data_dir: &Path, device_id: &str) {
     }));
 }
 
-pub(crate) fn maybe_spawn_startup_upload(
-    data_dir: PathBuf,
-    edge_base: String,
-    bearer: Option<String>,
-) {
-    if !reporting_enabled_for(&data_dir) {
-        return;
-    }
-    let crash_dir = data_dir.join("crash-reports");
-    if !has_spooled_json(&crash_dir) {
-        return;
-    }
-    crate::runtime::shared().spawn(async move {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        if !reporting_enabled_for(&data_dir) {
-            return;
-        }
-        drain_spool_async(&data_dir, &crash_dir, &edge_base, bearer.as_deref()).await;
-    });
-}
-
+#[cfg(test)]
 fn has_spooled_json(crash_dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(crash_dir) else {
         return false;
@@ -111,106 +88,6 @@ fn has_spooled_json(crash_dir: &Path) -> bool {
     entries
         .flatten()
         .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
-}
-
-async fn drain_spool_async(
-    data_dir: &Path,
-    crash_dir: &Path,
-    edge_base: &str,
-    bearer: Option<&str>,
-) {
-    let Ok(entries) = std::fs::read_dir(crash_dir) else {
-        return;
-    };
-    let now = SystemTime::now();
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-        .collect();
-    if files.is_empty() {
-        return;
-    }
-    files.sort();
-    if files.len() > MAX_SPOOL_FILES {
-        let excess = files.len() - MAX_SPOOL_FILES;
-        for old in files.drain(..excess) {
-            let _ = std::fs::remove_file(old);
-        }
-    }
-
-    let mut fresh = Vec::new();
-    for path in files {
-        let expired = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-            .is_some_and(|age| age > MAX_SPOOL_AGE);
-        if expired {
-            let _ = std::fs::remove_file(&path);
-        } else {
-            fresh.push(path);
-        }
-    }
-    if fresh.is_empty() {
-        return;
-    }
-
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(UPLOAD_TIMEOUT)
-        .pool_max_idle_per_host(0)
-        .build()
-    else {
-        return;
-    };
-    let url = format!("{}/telemetry/errors", edge_base.trim_end_matches('/'));
-
-    for chunk in fresh.chunks(MAX_BATCH) {
-        if !reporting_enabled_for(data_dir) {
-            break;
-        }
-        let mut events = Vec::with_capacity(chunk.len());
-        let mut valid_paths = Vec::with_capacity(chunk.len());
-        for path in chunk {
-            let Ok(bytes) = std::fs::read(path) else {
-                continue;
-            };
-            match serde_json::from_slice::<Json>(&bytes) {
-                Ok(ev) => {
-                    events.push(ev);
-                    valid_paths.push(path.clone());
-                }
-                Err(_) => {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-        }
-        if events.is_empty() {
-            continue;
-        }
-        let payload = if events.len() == 1 {
-            events[0].clone()
-        } else {
-            json!({ "events": events })
-        };
-        let mut req = client.post(&url).json(&payload);
-        if let Some(token) = bearer {
-            req = req.bearer_auth(token);
-        }
-        match req.send().await {
-            Ok(resp) => {
-                let code = resp.status().as_u16();
-                if (200..300).contains(&code) || ((400..500).contains(&code) && code != 429) {
-                    for path in valid_paths {
-                        let _ = std::fs::remove_file(path);
-                    }
-                } else {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
 }
 
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {

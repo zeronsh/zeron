@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
 use zeron_proto::{
     AgentAccount, AgentAccountsSnapshot, AgentAuthKind, AgentLoginMode, AgentLoginPoll,
     AgentLoginStart, AgentLoginStatus, HarnessId,
@@ -26,14 +27,14 @@ impl Client {
         provider: Option<&str>,
         done_url: &str,
     ) -> Result<AgentLoginStart> {
-        let Backend::Live(live) = self.inner.backend() else {
+        if self.inner.is_demo() {
             return Err(ClientError::Unsupported(
                 "Signing a computer's agent in needs that computer.".into(),
             ));
-        };
-        let reply = live
-            .relay
-            .call(
+        }
+        let reply = self
+            .inner
+            .host_rpc(
                 device_id,
                 zeron_rpc::methods::START_AGENT_LOGIN,
                 serde_json::json!({
@@ -63,12 +64,12 @@ impl Client {
         login_id: &str,
         done_url: &str,
     ) -> Result<AgentLoginPoll> {
-        let Backend::Live(live) = self.inner.backend() else {
+        if self.inner.is_demo() {
             return Err(ClientError::Unsupported("No computer in the demo.".into()));
-        };
-        let reply = live
-            .relay
-            .call(
+        }
+        let reply = self
+            .inner
+            .host_rpc(
                 device_id,
                 zeron_rpc::methods::POLL_AGENT_LOGIN,
                 serde_json::json!({ "loginId": login_id }),
@@ -109,22 +110,20 @@ impl Client {
 
     pub fn device_login_cancel(&self, device_id: &str, login_id: &str) {
         stop_relay(login_id);
-        if !matches!(self.inner.backend(), Backend::Live(_)) {
+        if self.inner.is_demo() {
             return;
         }
         let client = self.clone();
         let (device_id, login_id) = (device_id.to_owned(), login_id.to_owned());
         crate::runtime::shared().spawn(async move {
-            if let Backend::Live(live) = client.inner.backend() {
-                let _ = live
-                    .relay
-                    .call(
-                        &device_id,
-                        zeron_rpc::methods::CANCEL_AGENT_LOGIN,
-                        serde_json::json!({ "loginId": login_id }),
-                    )
-                    .await;
-            }
+            let _ = client
+                .inner
+                .host_rpc(
+                    &device_id,
+                    zeron_rpc::methods::CANCEL_AGENT_LOGIN,
+                    serde_json::json!({ "loginId": login_id }),
+                )
+                .await;
         });
     }
 
@@ -135,7 +134,7 @@ impl Client {
         port: u16,
         done_url: &str,
     ) -> Result<()> {
-        if !matches!(self.inner.backend(), Backend::Live(_)) {
+        if self.inner.is_demo() {
             return Ok(());
         }
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
@@ -158,25 +157,18 @@ impl Client {
                     let Ok((mut socket, _)) = listener.accept().await else {
                         continue;
                     };
-                    let Some(path) = crate::provider_login::read_request_target(&mut socket).await
-                    else {
+                    let Some(path) = read_request_target(&mut socket).await else {
                         continue;
                     };
                     if path.starts_with("/favicon") {
                         let _ = socket
-                            .write_all(
-                                crate::provider_login::http_response("404 Not Found", &[], "")
-                                    .as_bytes(),
-                            )
+                            .write_all(http_response("404 Not Found", &[], "").as_bytes())
                             .await;
                         continue;
                     }
-                    let Backend::Live(live) = client.inner.backend() else {
-                        return;
-                    };
-                    let relayed = live
-                        .relay
-                        .call(
+                    let relayed = client
+                        .inner
+                        .host_rpc(
                             &device_id,
                             zeron_rpc::methods::RELAY_AGENT_LOGIN_CALLBACK,
                             serde_json::json!({
@@ -193,19 +185,15 @@ impl Client {
                     if (200..400).contains(&status) {
                         let _ = socket
                             .write_all(
-                                crate::provider_login::http_response(
-                                    "302 Found",
-                                    &[("Location", &done_url)],
-                                    "",
-                                )
-                                .as_bytes(),
+                                http_response("302 Found", &[("Location", &done_url)], "")
+                                    .as_bytes(),
                             )
                             .await;
                         return;
                     }
                     let _ = socket
                         .write_all(
-                            crate::provider_login::http_response(
+                            http_response(
                                 "502 Bad Gateway",
                                 &[("Content-Type", "text/plain; charset=utf-8")],
                                 "The computer didn't accept the sign-in. Go back to Zeron and try again.",
@@ -234,10 +222,10 @@ impl Client {
                 lock(&DEMO_DISABLED).insert(harness.to_owned(), !enabled);
                 demo.list_harnesses(device_id).await
             }
-            Backend::Live(live) => {
-                let reply = live
-                    .relay
-                    .call(
+            Backend::Direct(_) => {
+                let reply = self
+                    .inner
+                    .host_rpc(
                         device_id,
                         zeron_rpc::methods::SET_HARNESS_ENABLED,
                         serde_json::json!({ "harness": harness, "enabled": enabled }),
@@ -305,8 +293,8 @@ impl Client {
     ) -> Result<AgentAccountsSnapshot> {
         match self.inner.backend() {
             Backend::Demo(_) => Ok(demo_accounts()),
-            Backend::Live(live) => {
-                let reply = live.relay.call(device_id, method, params).await?;
+            Backend::Direct(_) => {
+                let reply = self.inner.host_rpc(device_id, method, params).await?;
                 serde_json::from_value(reply).map_err(|e| ClientError::HostError(e.to_string()))
             }
         }
@@ -317,6 +305,30 @@ fn stop_relay(login_id: &str) {
     if let Some(task) = lock(&RELAYS).remove(login_id) {
         task.abort();
     }
+}
+
+async fn read_request_target(socket: &mut TcpStream) -> Option<String> {
+    let mut buf = vec![0u8; 8192];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(5), socket.read(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    let request = std::str::from_utf8(&buf[..n]).ok()?;
+    let first_line = request.lines().next()?;
+    let mut parts = first_line.split_whitespace();
+    let _method = parts.next()?;
+    let target = parts.next()?;
+    Some(target.to_owned())
+}
+
+fn http_response(status: &str, headers: &[(&str, &str)], body: &str) -> String {
+    let mut out = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n", body.len());
+    for (k, v) in headers {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    out.push_str(body);
+    out
 }
 
 static DEMO_DISABLED: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);

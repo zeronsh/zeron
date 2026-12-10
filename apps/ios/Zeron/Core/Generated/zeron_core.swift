@@ -1026,8 +1026,6 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     
     func closeSession(chatId: String) 
     
-    func cloudModels(harness: String) async  -> [ModelInfo]
-    
     func connectivity()  -> Connectivity
     
     func createProject(deviceId: String, path: String, gitDetected: Bool) async throws  -> String
@@ -1136,8 +1134,6 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     
     func unregisterPushTarget() async throws 
     
-    func updateTokens(tokens: AuthTokens) 
-    
     func uploadAttachment(deviceId: String, name: String, data: Data, progress: UploadProgress?) async throws  -> String
     
     func userId()  -> String
@@ -1147,50 +1143,6 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func workspace()  -> WorkspaceSnapshot
     
     func workspaceRevision()  -> UInt64
-    
-    func billingCheckout(kind: String, plan: String?, packs: UInt32?) async throws  -> String
-    
-    func billingPortal() async throws  -> String
-    
-    func billingStatus() async throws  -> BillingInfo
-    
-    func cloudEnable() async throws  -> CloudInfo
-    
-    func cloudSessionAction(chatId: String, wake: Bool) async throws  -> CloudSessionInfo
-    
-    func cloudSessions() async throws  -> [CloudSessionInfo]
-    
-    func cloudStatus() async throws  -> CloudInfo
-    
-    func createCloudProject(repo: String) async throws  -> String
-    
-    func createCloudSession(spaceId: String, config: ChatConfig?, branch: String?, title: String?) async throws  -> String
-    
-    func githubBranches(repo: String) async throws  -> [String]
-    
-    func githubConnectPoll(flowId: String) async throws  -> GithubConnectInfo
-    
-    func githubConnectStart() async throws  -> GithubDeviceFlowInfo
-    
-    func githubRepos(query: String?) async throws  -> [GithubRepoInfo]
-    
-    func providerLoginCancel(loginId: String) 
-    
-    func providerLoginFinish(loginId: String) async throws 
-    
-    func providerLoginStart(provider: String, doneUrl: String) async throws  -> ProviderLoginInfo
-    
-    func vaultAccounts(provider: String) async throws  -> [CloudAccountInfo]
-    
-    func vaultActivate(provider: String, slot: String) async throws  -> [CloudAccountInfo]
-    
-    func vaultForget(provider: String, slot: String) async throws  -> [CloudAccountInfo]
-    
-    func vaultPutApiKey(provider: String, key: String) async throws 
-    
-    func vaultStatus() async throws  -> VaultInfo
-    
-    func vaultUsage(provider: String, slot: String) async throws  -> CloudUsageInfo
     
     func createSideChat(parentId: String) throws  -> String
     
@@ -1281,6 +1233,17 @@ public convenience init(config: CoreConfig, credentials: Credentials, listener: 
     }
 
     
+public static func direct(config: CoreConfig, connection: DirectConnection, listener: ClientListener)throws  -> CoreClient  {
+    return try  FfiConverterTypeCoreClient_lift(try rustCallWithError(FfiConverterTypeCoreError_lift) {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_constructor_coreclient_direct(
+        FfiConverterTypeCoreConfig_lower(config),
+        FfiConverterTypeDirectConnection_lower(connection),
+        FfiConverterTypeClientListener_lower(listener),uniffiCallStatus
+    )
+})
+}
+    
 
     
 open func archiveSession(chatId: String)throws   {try rustCallWithError(FfiConverterTypeCoreError_lift) {
@@ -1328,23 +1291,6 @@ open func closeSession(chatId: String)  {try! rustCall() {
         FfiConverterString.lower(chatId),uniffiCallStatus
     )
 }
-}
-    
-open func cloudModels(harness: String)async  -> [ModelInfo]  {
-    return
-        try!  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_cloud_models(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(harness)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeModelInfo.lift,
-            errorHandler: nil
-            
-        )
 }
     
 open func connectivity() -> Connectivity  {
@@ -1942,15 +1888,6 @@ open func unregisterPushTarget()async throws   {
         )
 }
     
-open func updateTokens(tokens: AuthTokens)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_zeron_mobile_fn_method_coreclient_update_tokens(
-            self.uniffiCloneHandle(),
-        FfiConverterTypeAuthTokens_lower(tokens),uniffiCallStatus
-    )
-}
-}
-    
 open func uploadAttachment(deviceId: String, name: String, data: Data, progress: UploadProgress?)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
@@ -2001,351 +1938,6 @@ open func workspaceRevision() -> UInt64  {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
-}
-    
-open func billingCheckout(kind: String, plan: String?, packs: UInt32?)async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_billing_checkout(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(kind),FfiConverterOptionString.lower(plan),FfiConverterOptionUInt32.lower(packs)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func billingPortal()async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_billing_portal(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func billingStatus()async throws  -> BillingInfo  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_billing_status(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeBillingInfo_lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func cloudEnable()async throws  -> CloudInfo  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_cloud_enable(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeCloudInfo_lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func cloudSessionAction(chatId: String, wake: Bool)async throws  -> CloudSessionInfo  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_cloud_session_action(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(chatId),FfiConverterBool.lower(wake)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeCloudSessionInfo_lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func cloudSessions()async throws  -> [CloudSessionInfo]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_cloud_sessions(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeCloudSessionInfo.lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func cloudStatus()async throws  -> CloudInfo  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_cloud_status(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeCloudInfo_lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func createCloudProject(repo: String)async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_create_cloud_project(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(repo)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func createCloudSession(spaceId: String, config: ChatConfig?, branch: String?, title: String?)async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_create_cloud_session(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(spaceId),FfiConverterOptionTypeChatConfig.lower(config),FfiConverterOptionString.lower(branch),FfiConverterOptionString.lower(title)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func githubBranches(repo: String)async throws  -> [String]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_github_branches(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(repo)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceString.lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func githubConnectPoll(flowId: String)async throws  -> GithubConnectInfo  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_github_connect_poll(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(flowId)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeGithubConnectInfo_lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func githubConnectStart()async throws  -> GithubDeviceFlowInfo  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_github_connect_start(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeGithubDeviceFlowInfo_lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func githubRepos(query: String?)async throws  -> [GithubRepoInfo]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_github_repos(
-                        self.uniffiCloneHandle(),FfiConverterOptionString.lower(query)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeGithubRepoInfo.lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func providerLoginCancel(loginId: String)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_zeron_mobile_fn_method_coreclient_provider_login_cancel(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(loginId),uniffiCallStatus
-    )
-}
-}
-    
-open func providerLoginFinish(loginId: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_provider_login_finish(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(loginId)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_void,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_void,
-            freeFunc: ffi_zeron_mobile_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func providerLoginStart(provider: String, doneUrl: String)async throws  -> ProviderLoginInfo  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_provider_login_start(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(provider),FfiConverterString.lower(doneUrl)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeProviderLoginInfo_lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func vaultAccounts(provider: String)async throws  -> [CloudAccountInfo]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_vault_accounts(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(provider)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeCloudAccountInfo.lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func vaultActivate(provider: String, slot: String)async throws  -> [CloudAccountInfo]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_vault_activate(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(provider),FfiConverterString.lower(slot)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeCloudAccountInfo.lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func vaultForget(provider: String, slot: String)async throws  -> [CloudAccountInfo]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_vault_forget(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(provider),FfiConverterString.lower(slot)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeCloudAccountInfo.lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func vaultPutApiKey(provider: String, key: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_vault_put_api_key(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(provider),FfiConverterString.lower(key)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_void,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_void,
-            freeFunc: ffi_zeron_mobile_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func vaultStatus()async throws  -> VaultInfo  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_vault_status(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeVaultInfo_lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-    
-open func vaultUsage(provider: String, slot: String)async throws  -> CloudUsageInfo  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_method_coreclient_vault_usage(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(provider),FfiConverterString.lower(slot)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeCloudUsageInfo_lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
 }
     
 open func createSideChat(parentId: String)throws  -> String  {
@@ -6158,398 +5750,6 @@ public func FfiConverterTypeAppshotLabel_lower(_ value: AppshotLabel) -> RustBuf
 }
 
 
-public struct AuthExchange: Equatable, Hashable {
-    public var user: AuthUser
-    public var tokens: AuthTokens
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(user: AuthUser, tokens: AuthTokens) {
-        self.user = user
-        self.tokens = tokens
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension AuthExchange: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeAuthExchange: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AuthExchange {
-        return
-            try AuthExchange(
-                user: FfiConverterTypeAuthUser.read(from: &buf), 
-                tokens: FfiConverterTypeAuthTokens.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: AuthExchange, into buf: inout [UInt8]) {
-        FfiConverterTypeAuthUser.write(value.user, into: &buf)
-        FfiConverterTypeAuthTokens.write(value.tokens, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeAuthExchange_lift(_ buf: RustBuffer) throws -> AuthExchange {
-    return try FfiConverterTypeAuthExchange.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeAuthExchange_lower(_ value: AuthExchange) -> RustBuffer {
-    return FfiConverterTypeAuthExchange.lower(value)
-}
-
-
-public struct AuthOrg: Equatable, Hashable {
-    public var id: String
-    public var organizationId: String
-    public var name: String
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(id: String, organizationId: String, name: String) {
-        self.id = id
-        self.organizationId = organizationId
-        self.name = name
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension AuthOrg: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeAuthOrg: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AuthOrg {
-        return
-            try AuthOrg(
-                id: FfiConverterString.read(from: &buf), 
-                organizationId: FfiConverterString.read(from: &buf), 
-                name: FfiConverterString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: AuthOrg, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.id, into: &buf)
-        FfiConverterString.write(value.organizationId, into: &buf)
-        FfiConverterString.write(value.name, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeAuthOrg_lift(_ buf: RustBuffer) throws -> AuthOrg {
-    return try FfiConverterTypeAuthOrg.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeAuthOrg_lower(_ value: AuthOrg) -> RustBuffer {
-    return FfiConverterTypeAuthOrg.lower(value)
-}
-
-
-public struct AuthTokens: Equatable, Hashable {
-    public var accessToken: String
-    public var refreshToken: String
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(accessToken: String, refreshToken: String) {
-        self.accessToken = accessToken
-        self.refreshToken = refreshToken
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension AuthTokens: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeAuthTokens: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AuthTokens {
-        return
-            try AuthTokens(
-                accessToken: FfiConverterString.read(from: &buf), 
-                refreshToken: FfiConverterString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: AuthTokens, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.accessToken, into: &buf)
-        FfiConverterString.write(value.refreshToken, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeAuthTokens_lift(_ buf: RustBuffer) throws -> AuthTokens {
-    return try FfiConverterTypeAuthTokens.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeAuthTokens_lower(_ value: AuthTokens) -> RustBuffer {
-    return FfiConverterTypeAuthTokens.lower(value)
-}
-
-
-public struct AuthUser: Equatable, Hashable {
-    public var id: String
-    public var email: String?
-    public var firstName: String?
-    public var lastName: String?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(id: String, email: String?, firstName: String?, lastName: String?) {
-        self.id = id
-        self.email = email
-        self.firstName = firstName
-        self.lastName = lastName
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension AuthUser: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeAuthUser: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AuthUser {
-        return
-            try AuthUser(
-                id: FfiConverterString.read(from: &buf), 
-                email: FfiConverterOptionString.read(from: &buf), 
-                firstName: FfiConverterOptionString.read(from: &buf), 
-                lastName: FfiConverterOptionString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: AuthUser, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.id, into: &buf)
-        FfiConverterOptionString.write(value.email, into: &buf)
-        FfiConverterOptionString.write(value.firstName, into: &buf)
-        FfiConverterOptionString.write(value.lastName, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeAuthUser_lift(_ buf: RustBuffer) throws -> AuthUser {
-    return try FfiConverterTypeAuthUser.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeAuthUser_lower(_ value: AuthUser) -> RustBuffer {
-    return FfiConverterTypeAuthUser.lower(value)
-}
-
-
-public struct BillingInfo: Equatable, Hashable {
-    public var available: Bool
-    public var plan: BillingPlanInfo?
-    public var planStatus: String?
-    public var periodEndMs: Int64?
-    public var cancelAtPeriodEnd: Bool
-    public var creditsTotal: Double
-    public var creditsMonthly: Double
-    public var creditsMonthlyTotal: Double
-    public var creditsMonthlyEndsMs: Int64?
-    public var creditsExtra: Double
-    public var plans: [BillingPlanInfo]
-    public var packPriceCents: UInt32
-    public var packCredits: Double
-    public var hasCustomer: Bool
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(available: Bool, plan: BillingPlanInfo?, planStatus: String?, periodEndMs: Int64?, cancelAtPeriodEnd: Bool, creditsTotal: Double, creditsMonthly: Double, creditsMonthlyTotal: Double, creditsMonthlyEndsMs: Int64?, creditsExtra: Double, plans: [BillingPlanInfo], packPriceCents: UInt32, packCredits: Double, hasCustomer: Bool) {
-        self.available = available
-        self.plan = plan
-        self.planStatus = planStatus
-        self.periodEndMs = periodEndMs
-        self.cancelAtPeriodEnd = cancelAtPeriodEnd
-        self.creditsTotal = creditsTotal
-        self.creditsMonthly = creditsMonthly
-        self.creditsMonthlyTotal = creditsMonthlyTotal
-        self.creditsMonthlyEndsMs = creditsMonthlyEndsMs
-        self.creditsExtra = creditsExtra
-        self.plans = plans
-        self.packPriceCents = packPriceCents
-        self.packCredits = packCredits
-        self.hasCustomer = hasCustomer
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension BillingInfo: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeBillingInfo: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> BillingInfo {
-        return
-            try BillingInfo(
-                available: FfiConverterBool.read(from: &buf), 
-                plan: FfiConverterOptionTypeBillingPlanInfo.read(from: &buf), 
-                planStatus: FfiConverterOptionString.read(from: &buf), 
-                periodEndMs: FfiConverterOptionInt64.read(from: &buf), 
-                cancelAtPeriodEnd: FfiConverterBool.read(from: &buf), 
-                creditsTotal: FfiConverterDouble.read(from: &buf), 
-                creditsMonthly: FfiConverterDouble.read(from: &buf), 
-                creditsMonthlyTotal: FfiConverterDouble.read(from: &buf), 
-                creditsMonthlyEndsMs: FfiConverterOptionInt64.read(from: &buf), 
-                creditsExtra: FfiConverterDouble.read(from: &buf), 
-                plans: FfiConverterSequenceTypeBillingPlanInfo.read(from: &buf), 
-                packPriceCents: FfiConverterUInt32.read(from: &buf), 
-                packCredits: FfiConverterDouble.read(from: &buf), 
-                hasCustomer: FfiConverterBool.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: BillingInfo, into buf: inout [UInt8]) {
-        FfiConverterBool.write(value.available, into: &buf)
-        FfiConverterOptionTypeBillingPlanInfo.write(value.plan, into: &buf)
-        FfiConverterOptionString.write(value.planStatus, into: &buf)
-        FfiConverterOptionInt64.write(value.periodEndMs, into: &buf)
-        FfiConverterBool.write(value.cancelAtPeriodEnd, into: &buf)
-        FfiConverterDouble.write(value.creditsTotal, into: &buf)
-        FfiConverterDouble.write(value.creditsMonthly, into: &buf)
-        FfiConverterDouble.write(value.creditsMonthlyTotal, into: &buf)
-        FfiConverterOptionInt64.write(value.creditsMonthlyEndsMs, into: &buf)
-        FfiConverterDouble.write(value.creditsExtra, into: &buf)
-        FfiConverterSequenceTypeBillingPlanInfo.write(value.plans, into: &buf)
-        FfiConverterUInt32.write(value.packPriceCents, into: &buf)
-        FfiConverterDouble.write(value.packCredits, into: &buf)
-        FfiConverterBool.write(value.hasCustomer, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeBillingInfo_lift(_ buf: RustBuffer) throws -> BillingInfo {
-    return try FfiConverterTypeBillingInfo.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeBillingInfo_lower(_ value: BillingInfo) -> RustBuffer {
-    return FfiConverterTypeBillingInfo.lower(value)
-}
-
-
-public struct BillingPlanInfo: Equatable, Hashable {
-    public var id: String
-    public var name: String
-    public var priceCents: UInt32
-    public var monthlyCredits: Double
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(id: String, name: String, priceCents: UInt32, monthlyCredits: Double) {
-        self.id = id
-        self.name = name
-        self.priceCents = priceCents
-        self.monthlyCredits = monthlyCredits
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension BillingPlanInfo: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeBillingPlanInfo: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> BillingPlanInfo {
-        return
-            try BillingPlanInfo(
-                id: FfiConverterString.read(from: &buf), 
-                name: FfiConverterString.read(from: &buf), 
-                priceCents: FfiConverterUInt32.read(from: &buf), 
-                monthlyCredits: FfiConverterDouble.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: BillingPlanInfo, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.id, into: &buf)
-        FfiConverterString.write(value.name, into: &buf)
-        FfiConverterUInt32.write(value.priceCents, into: &buf)
-        FfiConverterDouble.write(value.monthlyCredits, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeBillingPlanInfo_lift(_ buf: RustBuffer) throws -> BillingPlanInfo {
-    return try FfiConverterTypeBillingPlanInfo.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeBillingPlanInfo_lower(_ value: BillingPlanInfo) -> RustBuffer {
-    return FfiConverterTypeBillingPlanInfo.lower(value)
-}
-
-
 public struct BoxPrim: Equatable, Hashable {
     public var x: Float
     public var y: Float
@@ -6819,278 +6019,6 @@ public func FfiConverterTypeChatConfig_lift(_ buf: RustBuffer) throws -> ChatCon
 #endif
 public func FfiConverterTypeChatConfig_lower(_ value: ChatConfig) -> RustBuffer {
     return FfiConverterTypeChatConfig.lower(value)
-}
-
-
-public struct CloudAccountInfo: Equatable, Hashable {
-    public var slot: String
-    public var active: Bool
-    public var kind: String
-    public var email: String?
-    public var displayName: String?
-    public var organization: String?
-    public var plan: String?
-    public var needsReconnect: Bool
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(slot: String, active: Bool, kind: String, email: String?, displayName: String?, organization: String?, plan: String?, needsReconnect: Bool) {
-        self.slot = slot
-        self.active = active
-        self.kind = kind
-        self.email = email
-        self.displayName = displayName
-        self.organization = organization
-        self.plan = plan
-        self.needsReconnect = needsReconnect
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension CloudAccountInfo: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeCloudAccountInfo: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CloudAccountInfo {
-        return
-            try CloudAccountInfo(
-                slot: FfiConverterString.read(from: &buf), 
-                active: FfiConverterBool.read(from: &buf), 
-                kind: FfiConverterString.read(from: &buf), 
-                email: FfiConverterOptionString.read(from: &buf), 
-                displayName: FfiConverterOptionString.read(from: &buf), 
-                organization: FfiConverterOptionString.read(from: &buf), 
-                plan: FfiConverterOptionString.read(from: &buf), 
-                needsReconnect: FfiConverterBool.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: CloudAccountInfo, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.slot, into: &buf)
-        FfiConverterBool.write(value.active, into: &buf)
-        FfiConverterString.write(value.kind, into: &buf)
-        FfiConverterOptionString.write(value.email, into: &buf)
-        FfiConverterOptionString.write(value.displayName, into: &buf)
-        FfiConverterOptionString.write(value.organization, into: &buf)
-        FfiConverterOptionString.write(value.plan, into: &buf)
-        FfiConverterBool.write(value.needsReconnect, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeCloudAccountInfo_lift(_ buf: RustBuffer) throws -> CloudAccountInfo {
-    return try FfiConverterTypeCloudAccountInfo.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeCloudAccountInfo_lower(_ value: CloudAccountInfo) -> RustBuffer {
-    return FfiConverterTypeCloudAccountInfo.lower(value)
-}
-
-
-public struct CloudInfo: Equatable, Hashable {
-    public var available: Bool
-    public var state: String
-    public var deviceId: String?
-    public var credits: Double?
-    public var awakeSessions: UInt32
-    public var maxAwakeSessions: UInt32
-    public var error: String?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(available: Bool, state: String, deviceId: String?, credits: Double?, awakeSessions: UInt32, maxAwakeSessions: UInt32, error: String?) {
-        self.available = available
-        self.state = state
-        self.deviceId = deviceId
-        self.credits = credits
-        self.awakeSessions = awakeSessions
-        self.maxAwakeSessions = maxAwakeSessions
-        self.error = error
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension CloudInfo: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeCloudInfo: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CloudInfo {
-        return
-            try CloudInfo(
-                available: FfiConverterBool.read(from: &buf), 
-                state: FfiConverterString.read(from: &buf), 
-                deviceId: FfiConverterOptionString.read(from: &buf), 
-                credits: FfiConverterOptionDouble.read(from: &buf), 
-                awakeSessions: FfiConverterUInt32.read(from: &buf), 
-                maxAwakeSessions: FfiConverterUInt32.read(from: &buf), 
-                error: FfiConverterOptionString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: CloudInfo, into buf: inout [UInt8]) {
-        FfiConverterBool.write(value.available, into: &buf)
-        FfiConverterString.write(value.state, into: &buf)
-        FfiConverterOptionString.write(value.deviceId, into: &buf)
-        FfiConverterOptionDouble.write(value.credits, into: &buf)
-        FfiConverterUInt32.write(value.awakeSessions, into: &buf)
-        FfiConverterUInt32.write(value.maxAwakeSessions, into: &buf)
-        FfiConverterOptionString.write(value.error, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeCloudInfo_lift(_ buf: RustBuffer) throws -> CloudInfo {
-    return try FfiConverterTypeCloudInfo.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeCloudInfo_lower(_ value: CloudInfo) -> RustBuffer {
-    return FfiConverterTypeCloudInfo.lower(value)
-}
-
-
-public struct CloudSessionInfo: Equatable, Hashable {
-    public var chatId: String
-    public var deviceId: String
-    public var state: String
-    public var repo: String?
-    public var error: String?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(chatId: String, deviceId: String, state: String, repo: String?, error: String?) {
-        self.chatId = chatId
-        self.deviceId = deviceId
-        self.state = state
-        self.repo = repo
-        self.error = error
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension CloudSessionInfo: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeCloudSessionInfo: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CloudSessionInfo {
-        return
-            try CloudSessionInfo(
-                chatId: FfiConverterString.read(from: &buf), 
-                deviceId: FfiConverterString.read(from: &buf), 
-                state: FfiConverterString.read(from: &buf), 
-                repo: FfiConverterOptionString.read(from: &buf), 
-                error: FfiConverterOptionString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: CloudSessionInfo, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.chatId, into: &buf)
-        FfiConverterString.write(value.deviceId, into: &buf)
-        FfiConverterString.write(value.state, into: &buf)
-        FfiConverterOptionString.write(value.repo, into: &buf)
-        FfiConverterOptionString.write(value.error, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeCloudSessionInfo_lift(_ buf: RustBuffer) throws -> CloudSessionInfo {
-    return try FfiConverterTypeCloudSessionInfo.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeCloudSessionInfo_lower(_ value: CloudSessionInfo) -> RustBuffer {
-    return FfiConverterTypeCloudSessionInfo.lower(value)
-}
-
-
-public struct CloudUsageInfo: Equatable, Hashable {
-    public var windows: [UsageWindowInfo]
-    public var plan: String?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(windows: [UsageWindowInfo], plan: String?) {
-        self.windows = windows
-        self.plan = plan
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension CloudUsageInfo: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeCloudUsageInfo: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CloudUsageInfo {
-        return
-            try CloudUsageInfo(
-                windows: FfiConverterSequenceTypeUsageWindowInfo.read(from: &buf), 
-                plan: FfiConverterOptionString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: CloudUsageInfo, into buf: inout [UInt8]) {
-        FfiConverterSequenceTypeUsageWindowInfo.write(value.windows, into: &buf)
-        FfiConverterOptionString.write(value.plan, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeCloudUsageInfo_lift(_ buf: RustBuffer) throws -> CloudUsageInfo {
-    return try FfiConverterTypeCloudUsageInfo.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeCloudUsageInfo_lower(_ value: CloudUsageInfo) -> RustBuffer {
-    return FfiConverterTypeCloudUsageInfo.lower(value)
 }
 
 
@@ -7814,6 +6742,68 @@ public func FfiConverterTypeDeviceView_lower(_ value: DeviceView) -> RustBuffer 
 }
 
 
+public struct DirectConnection: Equatable, Hashable {
+    public var endpoint: String
+    public var token: String
+    public var certificate: String?
+    public var fingerprint: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(endpoint: String, token: String, certificate: String?, fingerprint: String?) {
+        self.endpoint = endpoint
+        self.token = token
+        self.certificate = certificate
+        self.fingerprint = fingerprint
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension DirectConnection: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDirectConnection: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DirectConnection {
+        return
+            try DirectConnection(
+                endpoint: FfiConverterString.read(from: &buf), 
+                token: FfiConverterString.read(from: &buf), 
+                certificate: FfiConverterOptionString.read(from: &buf), 
+                fingerprint: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DirectConnection, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.endpoint, into: &buf)
+        FfiConverterString.write(value.token, into: &buf)
+        FfiConverterOptionString.write(value.certificate, into: &buf)
+        FfiConverterOptionString.write(value.fingerprint, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDirectConnection_lift(_ buf: RustBuffer) throws -> DirectConnection {
+    return try FfiConverterTypeDirectConnection.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDirectConnection_lower(_ value: DirectConnection) -> RustBuffer {
+    return FfiConverterTypeDirectConnection.lower(value)
+}
+
+
 public struct FaceData: Equatable, Hashable {
     public var role: FaceRole
     public var bytes: Data
@@ -8221,196 +7211,6 @@ public func FfiConverterTypeFrontPage_lift(_ buf: RustBuffer) throws -> FrontPag
 #endif
 public func FfiConverterTypeFrontPage_lower(_ value: FrontPage) -> RustBuffer {
     return FfiConverterTypeFrontPage.lower(value)
-}
-
-
-public struct GithubConnectInfo: Equatable, Hashable {
-    public var state: String
-    public var account: String?
-    public var error: String?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(state: String, account: String?, error: String?) {
-        self.state = state
-        self.account = account
-        self.error = error
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension GithubConnectInfo: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeGithubConnectInfo: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> GithubConnectInfo {
-        return
-            try GithubConnectInfo(
-                state: FfiConverterString.read(from: &buf), 
-                account: FfiConverterOptionString.read(from: &buf), 
-                error: FfiConverterOptionString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: GithubConnectInfo, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.state, into: &buf)
-        FfiConverterOptionString.write(value.account, into: &buf)
-        FfiConverterOptionString.write(value.error, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeGithubConnectInfo_lift(_ buf: RustBuffer) throws -> GithubConnectInfo {
-    return try FfiConverterTypeGithubConnectInfo.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeGithubConnectInfo_lower(_ value: GithubConnectInfo) -> RustBuffer {
-    return FfiConverterTypeGithubConnectInfo.lower(value)
-}
-
-
-public struct GithubDeviceFlowInfo: Equatable, Hashable {
-    public var flowId: String
-    public var userCode: String
-    public var verificationUri: String
-    public var intervalSecs: UInt64
-    public var expiresAtMs: Int64
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(flowId: String, userCode: String, verificationUri: String, intervalSecs: UInt64, expiresAtMs: Int64) {
-        self.flowId = flowId
-        self.userCode = userCode
-        self.verificationUri = verificationUri
-        self.intervalSecs = intervalSecs
-        self.expiresAtMs = expiresAtMs
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension GithubDeviceFlowInfo: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeGithubDeviceFlowInfo: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> GithubDeviceFlowInfo {
-        return
-            try GithubDeviceFlowInfo(
-                flowId: FfiConverterString.read(from: &buf), 
-                userCode: FfiConverterString.read(from: &buf), 
-                verificationUri: FfiConverterString.read(from: &buf), 
-                intervalSecs: FfiConverterUInt64.read(from: &buf), 
-                expiresAtMs: FfiConverterInt64.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: GithubDeviceFlowInfo, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.flowId, into: &buf)
-        FfiConverterString.write(value.userCode, into: &buf)
-        FfiConverterString.write(value.verificationUri, into: &buf)
-        FfiConverterUInt64.write(value.intervalSecs, into: &buf)
-        FfiConverterInt64.write(value.expiresAtMs, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeGithubDeviceFlowInfo_lift(_ buf: RustBuffer) throws -> GithubDeviceFlowInfo {
-    return try FfiConverterTypeGithubDeviceFlowInfo.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeGithubDeviceFlowInfo_lower(_ value: GithubDeviceFlowInfo) -> RustBuffer {
-    return FfiConverterTypeGithubDeviceFlowInfo.lower(value)
-}
-
-
-public struct GithubRepoInfo: Equatable, Hashable {
-    public var fullName: String
-    public var defaultBranch: String
-    public var `private`: Bool
-    public var description: String?
-    public var pushedAtMs: Int64
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(fullName: String, defaultBranch: String, `private`: Bool, description: String?, pushedAtMs: Int64) {
-        self.fullName = fullName
-        self.defaultBranch = defaultBranch
-        self.`private` = `private`
-        self.description = description
-        self.pushedAtMs = pushedAtMs
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension GithubRepoInfo: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeGithubRepoInfo: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> GithubRepoInfo {
-        return
-            try GithubRepoInfo(
-                fullName: FfiConverterString.read(from: &buf), 
-                defaultBranch: FfiConverterString.read(from: &buf), 
-                private: FfiConverterBool.read(from: &buf), 
-                description: FfiConverterOptionString.read(from: &buf), 
-                pushedAtMs: FfiConverterInt64.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: GithubRepoInfo, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.fullName, into: &buf)
-        FfiConverterString.write(value.defaultBranch, into: &buf)
-        FfiConverterBool.write(value.`private`, into: &buf)
-        FfiConverterOptionString.write(value.description, into: &buf)
-        FfiConverterInt64.write(value.pushedAtMs, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeGithubRepoInfo_lift(_ buf: RustBuffer) throws -> GithubRepoInfo {
-    return try FfiConverterTypeGithubRepoInfo.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeGithubRepoInfo_lower(_ value: GithubRepoInfo) -> RustBuffer {
-    return FfiConverterTypeGithubRepoInfo.lower(value)
 }
 
 
@@ -9697,60 +8497,6 @@ public func FfiConverterTypeProjectView_lift(_ buf: RustBuffer) throws -> Projec
 #endif
 public func FfiConverterTypeProjectView_lower(_ value: ProjectView) -> RustBuffer {
     return FfiConverterTypeProjectView.lower(value)
-}
-
-
-public struct ProviderLoginInfo: Equatable, Hashable {
-    public var loginId: String
-    public var url: String
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(loginId: String, url: String) {
-        self.loginId = loginId
-        self.url = url
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension ProviderLoginInfo: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeProviderLoginInfo: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ProviderLoginInfo {
-        return
-            try ProviderLoginInfo(
-                loginId: FfiConverterString.read(from: &buf), 
-                url: FfiConverterString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: ProviderLoginInfo, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.loginId, into: &buf)
-        FfiConverterString.write(value.url, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeProviderLoginInfo_lift(_ buf: RustBuffer) throws -> ProviderLoginInfo {
-    return try FfiConverterTypeProviderLoginInfo.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeProviderLoginInfo_lower(_ value: ProviderLoginInfo) -> RustBuffer {
-    return FfiConverterTypeProviderLoginInfo.lower(value)
 }
 
 
@@ -11958,130 +10704,6 @@ public func FfiConverterTypeUserInputQuestion_lower(_ value: UserInputQuestion) 
 }
 
 
-public struct VaultConnectionInfo: Equatable, Hashable {
-    public var provider: String
-    public var account: String?
-    public var needsReconnect: Bool
-    public var accounts: UInt32
-    public var hasActive: Bool
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(provider: String, account: String?, needsReconnect: Bool, accounts: UInt32, hasActive: Bool) {
-        self.provider = provider
-        self.account = account
-        self.needsReconnect = needsReconnect
-        self.accounts = accounts
-        self.hasActive = hasActive
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension VaultConnectionInfo: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeVaultConnectionInfo: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> VaultConnectionInfo {
-        return
-            try VaultConnectionInfo(
-                provider: FfiConverterString.read(from: &buf), 
-                account: FfiConverterOptionString.read(from: &buf), 
-                needsReconnect: FfiConverterBool.read(from: &buf), 
-                accounts: FfiConverterUInt32.read(from: &buf), 
-                hasActive: FfiConverterBool.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: VaultConnectionInfo, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.provider, into: &buf)
-        FfiConverterOptionString.write(value.account, into: &buf)
-        FfiConverterBool.write(value.needsReconnect, into: &buf)
-        FfiConverterUInt32.write(value.accounts, into: &buf)
-        FfiConverterBool.write(value.hasActive, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeVaultConnectionInfo_lift(_ buf: RustBuffer) throws -> VaultConnectionInfo {
-    return try FfiConverterTypeVaultConnectionInfo.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeVaultConnectionInfo_lower(_ value: VaultConnectionInfo) -> RustBuffer {
-    return FfiConverterTypeVaultConnectionInfo.lower(value)
-}
-
-
-public struct VaultInfo: Equatable, Hashable {
-    public var available: Bool
-    public var connections: [VaultConnectionInfo]
-    public var githubInstallUrl: String?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(available: Bool, connections: [VaultConnectionInfo], githubInstallUrl: String?) {
-        self.available = available
-        self.connections = connections
-        self.githubInstallUrl = githubInstallUrl
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension VaultInfo: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeVaultInfo: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> VaultInfo {
-        return
-            try VaultInfo(
-                available: FfiConverterBool.read(from: &buf), 
-                connections: FfiConverterSequenceTypeVaultConnectionInfo.read(from: &buf), 
-                githubInstallUrl: FfiConverterOptionString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: VaultInfo, into buf: inout [UInt8]) {
-        FfiConverterBool.write(value.available, into: &buf)
-        FfiConverterSequenceTypeVaultConnectionInfo.write(value.connections, into: &buf)
-        FfiConverterOptionString.write(value.githubInstallUrl, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeVaultInfo_lift(_ buf: RustBuffer) throws -> VaultInfo {
-    return try FfiConverterTypeVaultInfo.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeVaultInfo_lower(_ value: VaultInfo) -> RustBuffer {
-    return FfiConverterTypeVaultInfo.lower(value)
-}
-
-
 public struct VisualControl: Equatable, Hashable {
     public var id: UInt64
     public var kind: ControlKind
@@ -12815,80 +11437,6 @@ public func FfiConverterTypeWorktreeSpec_lower(_ value: WorktreeSpec) -> RustBuf
 
 
 
-public enum AuthCallback: Equatable, Hashable {
-    
-    case code(code: String, state: String?
-    )
-    case error(error: String, description: String?
-    )
-
-
-
-
-
-}
-
-#if compiler(>=6)
-extension AuthCallback: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeAuthCallback: FfiConverterRustBuffer {
-    typealias SwiftType = AuthCallback
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AuthCallback {
-        let variant: Int32 = try readInt(&buf)
-        switch variant {
-        
-        case 1: return .code(code: try FfiConverterString.read(from: &buf), state: try FfiConverterOptionString.read(from: &buf)
-        )
-        
-        case 2: return .error(error: try FfiConverterString.read(from: &buf), description: try FfiConverterOptionString.read(from: &buf)
-        )
-        
-        default: throw UniffiInternalError.unexpectedEnumCase
-        }
-    }
-
-    public static func write(_ value: AuthCallback, into buf: inout [UInt8]) {
-        switch value {
-        
-        
-        case let .code(code,state):
-            writeInt(&buf, Int32(1))
-            FfiConverterString.write(code, into: &buf)
-            FfiConverterOptionString.write(state, into: &buf)
-            
-        
-        case let .error(error,description):
-            writeInt(&buf, Int32(2))
-            FfiConverterString.write(error, into: &buf)
-            FfiConverterOptionString.write(description, into: &buf)
-            
-        }
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeAuthCallback_lift(_ buf: RustBuffer) throws -> AuthCallback {
-    return try FfiConverterTypeAuthCallback.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeAuthCallback_lower(_ value: AuthCallback) -> RustBuffer {
-    return FfiConverterTypeAuthCallback.lower(value)
-}
-
-
-
-
 public enum BoxStyle: Equatable, Hashable {
     
     case fill
@@ -13125,10 +11673,6 @@ public enum ClientEvent: Equatable, Hashable {
     )
     case connectivityChanged(connectivity: Connectivity
     )
-    case authRefreshed(tokens: AuthTokens
-    )
-    case authExpired(reason: String
-    )
 
 
 
@@ -13162,12 +11706,6 @@ public struct FfiConverterTypeClientEvent: FfiConverterRustBuffer {
         case 4: return .connectivityChanged(connectivity: try FfiConverterTypeConnectivity.read(from: &buf)
         )
         
-        case 5: return .authRefreshed(tokens: try FfiConverterTypeAuthTokens.read(from: &buf)
-        )
-        
-        case 6: return .authExpired(reason: try FfiConverterString.read(from: &buf)
-        )
-        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -13196,16 +11734,6 @@ public struct FfiConverterTypeClientEvent: FfiConverterRustBuffer {
         case let .connectivityChanged(connectivity):
             writeInt(&buf, Int32(4))
             FfiConverterTypeConnectivity.write(connectivity, into: &buf)
-            
-        
-        case let .authRefreshed(tokens):
-            writeInt(&buf, Int32(5))
-            FfiConverterTypeAuthTokens.write(tokens, into: &buf)
-            
-        
-        case let .authExpired(reason):
-            writeInt(&buf, Int32(6))
-            FfiConverterString.write(reason, into: &buf)
             
         }
     }
@@ -13986,10 +12514,6 @@ public func FfiConverterTypeCoreError_lower(_ value: CoreError) -> RustBuffer {
 
 public enum Credentials: Equatable, Hashable {
     
-    case workOs(userId: String, orgId: String, tokens: AuthTokens
-    )
-    case dev(userId: String, orgId: String
-    )
     case demo(options: DemoOptions
     )
 
@@ -14013,13 +12537,7 @@ public struct FfiConverterTypeCredentials: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
-        case 1: return .workOs(userId: try FfiConverterString.read(from: &buf), orgId: try FfiConverterString.read(from: &buf), tokens: try FfiConverterTypeAuthTokens.read(from: &buf)
-        )
-        
-        case 2: return .dev(userId: try FfiConverterString.read(from: &buf), orgId: try FfiConverterString.read(from: &buf)
-        )
-        
-        case 3: return .demo(options: try FfiConverterTypeDemoOptions.read(from: &buf)
+        case 1: return .demo(options: try FfiConverterTypeDemoOptions.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -14030,21 +12548,8 @@ public struct FfiConverterTypeCredentials: FfiConverterRustBuffer {
         switch value {
         
         
-        case let .workOs(userId,orgId,tokens):
-            writeInt(&buf, Int32(1))
-            FfiConverterString.write(userId, into: &buf)
-            FfiConverterString.write(orgId, into: &buf)
-            FfiConverterTypeAuthTokens.write(tokens, into: &buf)
-            
-        
-        case let .dev(userId,orgId):
-            writeInt(&buf, Int32(2))
-            FfiConverterString.write(userId, into: &buf)
-            FfiConverterString.write(orgId, into: &buf)
-            
-        
         case let .demo(options):
-            writeInt(&buf, Int32(3))
+            writeInt(&buf, Int32(1))
             FfiConverterTypeDemoOptions.write(options, into: &buf)
             
         }
@@ -17590,30 +16095,6 @@ fileprivate struct FfiConverterOptionTypeAppshotLabel: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionTypeBillingPlanInfo: FfiConverterRustBuffer {
-    typealias SwiftType = BillingPlanInfo?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeBillingPlanInfo.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeBillingPlanInfo.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterOptionTypeChatConfig: FfiConverterRustBuffer {
     typealias SwiftType = ChatConfig?
 
@@ -17974,30 +16455,6 @@ fileprivate struct FfiConverterOptionTypeWorktreeSpec: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionTypeAuthCallback: FfiConverterRustBuffer {
-    typealias SwiftType = AuthCallback?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeAuthCallback.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeAuthCallback.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterOptionTypeQueueGate: FfiConverterRustBuffer {
     typealias SwiftType = QueueGate?
 
@@ -18193,56 +16650,6 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeAuthOrg: FfiConverterRustBuffer {
-    typealias SwiftType = [AuthOrg]
-
-    public static func write(_ value: [AuthOrg], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeAuthOrg.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [AuthOrg] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [AuthOrg]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeAuthOrg.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterSequenceTypeBillingPlanInfo: FfiConverterRustBuffer {
-    typealias SwiftType = [BillingPlanInfo]
-
-    public static func write(_ value: [BillingPlanInfo], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeBillingPlanInfo.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [BillingPlanInfo] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [BillingPlanInfo]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeBillingPlanInfo.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterSequenceTypeBoxPrim: FfiConverterRustBuffer {
     typealias SwiftType = [BoxPrim]
 
@@ -18285,56 +16692,6 @@ fileprivate struct FfiConverterSequenceTypeCaptionSpan: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeCaptionSpan.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterSequenceTypeCloudAccountInfo: FfiConverterRustBuffer {
-    typealias SwiftType = [CloudAccountInfo]
-
-    public static func write(_ value: [CloudAccountInfo], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeCloudAccountInfo.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CloudAccountInfo] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [CloudAccountInfo]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeCloudAccountInfo.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterSequenceTypeCloudSessionInfo: FfiConverterRustBuffer {
-    typealias SwiftType = [CloudSessionInfo]
-
-    public static func write(_ value: [CloudSessionInfo], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeCloudSessionInfo.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CloudSessionInfo] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [CloudSessionInfo]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeCloudSessionInfo.read(from: &buf))
         }
         return seq
     }
@@ -18510,31 +16867,6 @@ fileprivate struct FfiConverterSequenceTypeFolderEntry: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFolderEntry.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterSequenceTypeGithubRepoInfo: FfiConverterRustBuffer {
-    typealias SwiftType = [GithubRepoInfo]
-
-    public static func write(_ value: [GithubRepoInfo], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeGithubRepoInfo.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [GithubRepoInfo] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [GithubRepoInfo]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeGithubRepoInfo.read(from: &buf))
         }
         return seq
     }
@@ -19193,31 +17525,6 @@ fileprivate struct FfiConverterSequenceTypeUserInputQuestion: FfiConverterRustBu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeVaultConnectionInfo: FfiConverterRustBuffer {
-    typealias SwiftType = [VaultConnectionInfo]
-
-    public static func write(_ value: [VaultConnectionInfo], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeVaultConnectionInfo.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [VaultConnectionInfo] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [VaultConnectionInfo]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeVaultConnectionInfo.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterSequenceTypeVisualControl: FfiConverterRustBuffer {
     typealias SwiftType = [VisualControl]
 
@@ -19420,62 +17727,6 @@ public func coreVersion() -> String  {
     )
 })
 }
-public func authCallbackScheme() -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_zeron_mobile_fn_func_auth_callback_scheme(uniffiCallStatus
-    )
-})
-}
-public func authExchangeCode(edgeUrl: String, code: String)async throws  -> AuthExchange  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_func_auth_exchange_code(FfiConverterString.lower(edgeUrl),FfiConverterString.lower(code)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeAuthExchange_lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-public func authListOrgs(edgeUrl: String, accessToken: String)async throws  -> [AuthOrg]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_func_auth_list_orgs(FfiConverterString.lower(edgeUrl),FfiConverterString.lower(accessToken)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeAuthOrg.lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
-public func authProductionEdgeUrl() -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_zeron_mobile_fn_func_auth_production_edge_url(uniffiCallStatus
-    )
-})
-}
-public func authRefresh(edgeUrl: String, refreshToken: String, organizationId: String?)async throws  -> AuthTokens  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_zeron_mobile_fn_func_auth_refresh(FfiConverterString.lower(edgeUrl),FfiConverterString.lower(refreshToken),FfiConverterOptionString.lower(organizationId)
-                )
-            },
-            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeAuthTokens_lift,
-            errorHandler: FfiConverterTypeCoreError_lift
-        )
-}
 public func fallbackHarnesses() -> [HarnessInfo]  {
     return try!  FfiConverterSequenceTypeHarnessInfo.lift(try! rustCall() {
         uniffiCallStatus in
@@ -19499,14 +17750,6 @@ public func harnessLabel(harness: String) -> String  {
     )
 })
 }
-public func jwtExpiry(jwt: String) -> Int64?  {
-    return try!  FfiConverterOptionInt64.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_zeron_mobile_fn_func_jwt_expiry(
-        FfiConverterString.lower(jwt),uniffiCallStatus
-    )
-})
-}
 public func maxAttachmentBytes() -> UInt64  {
     return try!  FfiConverterUInt64.lift(try! rustCall() {
         uniffiCallStatus in
@@ -19520,14 +17763,6 @@ public func modelLabel(harness: String, model: String) -> String  {
     uniffi_zeron_mobile_fn_func_model_label(
         FfiConverterString.lower(harness),
         FfiConverterString.lower(model),uniffiCallStatus
-    )
-})
-}
-public func parseAuthCallback(url: String) -> AuthCallback?  {
-    return try!  FfiConverterOptionTypeAuthCallback.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_zeron_mobile_fn_func_parse_auth_callback(
-        FfiConverterString.lower(url),uniffiCallStatus
     )
 })
 }
@@ -19571,13 +17806,19 @@ public func relativeTimeLabel(atMs: Int64, nowMs: Int64) -> String  {
     )
 })
 }
-public func workosAuthorizeUrl(state: String) -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_zeron_mobile_fn_func_workos_authorize_url(
-        FfiConverterString.lower(state),uniffiCallStatus
-    )
-})
+public func verifyDirectConnection(connection: DirectConnection)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_func_verify_direct_connection(FfiConverterTypeDirectConnection_lower(connection)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_void,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_void,
+            freeFunc: ffi_zeron_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
 }
 public func agentLoginRules(harness: String) -> AgentLoginRules  {
     return try!  FfiConverterTypeAgentLoginRules_lift(try! rustCall() {
@@ -19683,21 +17924,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_func_core_version() != 3829) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_auth_callback_scheme() != 22715) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_func_auth_exchange_code() != 33936) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_func_auth_list_orgs() != 49579) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_func_auth_production_edge_url() != 39974) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_func_auth_refresh() != 22671) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_zeron_mobile_checksum_func_fallback_harnesses() != 5404) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -19707,16 +17933,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_func_harness_label() != 26297) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_jwt_expiry() != 47325) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_zeron_mobile_checksum_func_max_attachment_bytes() != 22420) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_func_model_label() != 26905) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_func_parse_auth_callback() != 21432) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_func_parse_user_message() != 11906) {
@@ -19734,7 +17954,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_func_relative_time_label() != 16847) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_workos_authorize_url() != 62433) {
+    if (uniffi_zeron_mobile_checksum_func_verify_direct_connection() != 53269) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_func_agent_login_rules() != 61529) {
@@ -19783,9 +18003,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_close_session() != 9575) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_cloud_models() != 19049) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_connectivity() != 51284) {
@@ -19950,9 +18167,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_unregister_push_target() != 23920) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_update_tokens() != 3161) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_zeron_mobile_checksum_method_coreclient_upload_attachment() != 24136) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -19966,72 +18180,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_workspace_revision() != 56357) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_billing_checkout() != 50228) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_billing_portal() != 39313) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_billing_status() != 46884) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_cloud_enable() != 43237) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_cloud_session_action() != 23921) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_cloud_sessions() != 26705) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_cloud_status() != 31325) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_create_cloud_project() != 10315) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_create_cloud_session() != 19231) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_github_branches() != 21291) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_github_connect_poll() != 35425) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_github_connect_start() != 57895) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_github_repos() != 56655) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_provider_login_cancel() != 46441) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_provider_login_finish() != 118) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_provider_login_start() != 37936) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_vault_accounts() != 19405) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_vault_activate() != 9280) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_vault_forget() != 1028) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_vault_put_api_key() != 26229) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_vault_status() != 51383) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_vault_usage() != 12632) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_create_side_chat() != 51685) {
@@ -20362,6 +18510,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_constructor_captionfader_new() != 15591) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_constructor_coreclient_direct() != 43119) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_constructor_coreclient_new() != 42322) {

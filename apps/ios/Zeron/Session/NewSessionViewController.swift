@@ -8,7 +8,6 @@ struct NewSessionDraft: Equatable, Codable {
     var harness = "claude-code"
     var model: String?
     var effort: String?
-    var cloud: Bool?
 }
 
 struct ProjectOption: Equatable {
@@ -22,8 +21,6 @@ struct ProjectOption: Equatable {
     let groupKey: String
     let groupName: String
     let colorIndex: Int
-    var isCloud = false
-    var githubRepo: String?
 }
 
 struct HostOption: Equatable {
@@ -73,9 +70,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
     }
 
     private var created = false
-    fileprivate var cloudStarting = false
-    fileprivate func markCreated() { created = true }
-    fileprivate var onCreatedHandler: (String, DraftHandoff?) -> Void { onCreated }
 
     private func rememberDraft() {
         guard !created else { return }
@@ -169,53 +163,21 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         if draft.projectId == nil, draft.hostId == nil {
             draft.hostId = app.hostOptions.first(where: \.online)?.id ?? app.hostOptions.first?.id
         }
-        #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("-cloud-draft"),
-           let p = app.projectOptions.first(where: { $0.isCloud || $0.githubRepo != nil }) {
-            draft.projectId = p.id
-            draft.hostId = nil
-            draft.cloud = true
-        }
-        #endif
-        cloudToken = app.cloud.observe { [weak self] in self?.loadModels() }
-        if app.cloud.info == nil { app.cloud.refresh() }
         loadModels()
-    }
-
-    private var cloudToken: AnyObject?
-
-    private var runsOnCloud: Bool {
-        guard let p = project else { return false }
-        return p.isCloud || (draft.cloud == true && app.cloud.reaches(p.githubRepo))
-    }
-
-    private var cloudOffered: Bool {
-        guard let p = project, app.cloud.available else { return false }
-        return p.isCloud || app.cloud.reaches(p.githubRepo)
     }
 
     private static var modelCache: [String: [ModelChoice]] = [:]
     private var modelsDevice: String?
 
     private func loadModels() {
-        let device = runsOnCloud ? Self.cloudModelsKey : deviceId
+        let device = deviceId
         guard device != modelsDevice else { return refreshChips() }
         modelsDevice = device
-        let cloud = device == Self.cloudModelsKey
-        if cloud {
-            models = Self.modelCache[device] ?? Self.catalogModels().filter { AppModel.cloudHarnesses.contains($0.harness) }
-            if !models.contains(where: { $0.harness == draft.harness }), let first = models.first {
-                draft.harness = first.harness
-                draft.model = nil
-                draft.effort = nil
-            }
-        } else {
-            models = Self.modelCache[device] ?? Self.catalogModels()
-        }
+        models = Self.modelCache[device] ?? Self.catalogModels()
         refreshChips()
         Task { [weak self] in
             guard let self else { return }
-            let fresh = cloud ? await self.app.cloudModels() : await self.app.models(for: device)
+            let fresh = await self.app.models(for: device)
             guard !fresh.isEmpty else { return }
             Self.modelCache[device] = fresh
             guard self.modelsDevice == device else { return }
@@ -223,8 +185,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
             self.refreshChips()
         }
     }
-
-    private static let cloudModelsKey = "\u{0}cloud"
 
     private static func catalogModels() -> [ModelChoice] {
         fallbackHarnesses().filter(\.offered).flatMap { h in
@@ -279,11 +239,7 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
 
     private func refreshChips() {
         var chips: [ComposerChip] = []
-        if let p = project, runsOnCloud {
-            chips.append(ComposerChip(id: "project", title: p.groupName, symbol: nil, icon: ProjectTile.image(name: p.groupName, colorIndex: p.colorIndex)))
-            chips.append(ComposerChip(id: "host", title: "Cloud", symbol: "cloud"))
-            chips.append(ComposerChip(id: "branch", title: draft.branch.map { "From \($0)" } ?? "Default branch", symbol: nil, icon: BranchIcon.sized()))
-        } else if let p = project {
+        if let p = project {
             chips.append(ComposerChip(id: "project", title: p.groupName, symbol: nil, icon: ProjectTile.image(name: p.groupName, colorIndex: p.colorIndex)))
             chips.append(ComposerChip(id: "host", title: p.deviceName, symbol: "desktopcomputer"))
             if p.git {
@@ -336,18 +292,7 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
                 self.draft.hostId = self.draft.hostId ?? self.app.hostOptions.first(where: \.online)?.id ?? self.app.hostOptions.first?.id
                 self.loadModels()
             },
-            UIAction(title: "New Cloud Project…", image: UIImage(systemName: "cloud"), attributes: app.cloud.available ? [] : .hidden) { [weak self] _ in
-                guard let self else { return }
-                let vc = CloudRepoPickerViewController(app: self.app)
-                vc.onCreated = { [weak self] id in
-                    self?.draft.projectId = id
-                    self?.draft.hostId = nil
-                    self?.draft.branch = nil
-                    self?.draft.cloud = true
-                    self?.loadModels()
-                }
-                self.present(UINavigationController(rootViewController: vc), animated: true)
-            },
+
             UIAction(title: "New Project…", image: UIImage(systemName: "folder.badge.plus")) { [weak self] _ in
                 guard let self else { return }
                 let vc = NewProjectViewController(app: self.app)
@@ -372,36 +317,20 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
     }
 
     private func pickCheckout(_ p: ProjectOption) {
-        if p.id != draft.projectId || draft.cloud == true { draft.branch = nil }
+        if p.id != draft.projectId { draft.branch = nil }
         draft.projectId = p.id
         draft.hostId = nil
-        draft.cloud = p.isCloud ? true : nil
-        loadModels()
-    }
-
-    private func pickCloud() {
-        draft.cloud = true
-        draft.branch = nil
-        draft.worktree = false
         loadModels()
     }
 
     private func hostMenu() -> UIMenu {
-        let checkouts = self.checkouts.filter { !$0.isCloud }
+        let checkouts = self.checkouts
         if !checkouts.isEmpty || project != nil {
-            var items: [UIMenuElement] = checkouts.map { p in
+            let items: [UIMenuElement] = checkouts.map { p in
                 let shared = checkouts.filter { $0.device == p.device }.count > 1
-                return UIAction(title: p.deviceName, subtitle: shared ? p.path : (p.online ? "Online" : "Offline"), image: UIImage(systemName: "desktopcomputer"), state: p.id == draft.projectId && !runsOnCloud ? .on : .off) { [weak self] _ in
+                return UIAction(title: p.deviceName, subtitle: shared ? p.path : (p.online ? "Online" : "Offline"), image: UIImage(systemName: "desktopcomputer"), state: p.id == draft.projectId ? .on : .off) { [weak self] _ in
                     self?.pickCheckout(p)
                 }
-            }
-            if cloudOffered {
-                let credits = app.cloud.credits.map { "\(CloudUI.credits($0)) credits left" } ?? "Its own machine"
-                items.append(UIMenu(options: .displayInline, children: [
-                    UIAction(title: "Cloud", subtitle: credits, image: UIImage(systemName: "cloud"), state: runsOnCloud ? .on : .off) { [weak self] _ in
-                        self?.pickCloud()
-                    },
-                ]))
             }
             return UIMenu(title: "Run on", children: items)
         }
@@ -414,23 +343,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
     }
 
     private func branchMenu() -> UIMenu {
-        if runsOnCloud, let repo = project?.githubRepo {
-            return UIMenu(title: "Start from", children: [UIDeferredMenuElement { [weak self] done in
-                guard let self else { return done([]) }
-                Task { @MainActor in
-                    let branches = await self.app.cloudBranches(repo: repo)
-                    done([UIAction(title: "Default branch", state: self.draft.branch == nil ? .on : .off) { [weak self] _ in
-                        self?.draft.branch = nil
-                        self?.refreshChips()
-                    }] + branches.map { b in
-                        UIAction(title: b, state: b == self.draft.branch ? .on : .off) { [weak self] _ in
-                            self?.draft.branch = b
-                            self?.refreshChips()
-                        }
-                    })
-                }
-            }])
-        }
         return UIMenu(title: "Checkout", children: [
             UIAction(title: "New worktree", state: draft.worktree ? .on : .off) { [weak self] _ in
                 self?.draft.worktree.toggle()
@@ -460,7 +372,7 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
             let rows = choices.map { ModelPickerRow(id: $0.id, label: $0.label, detail: $0.detail) }
             return ModelPickerTab(harness: h, label: first.harnessLabel) { rows }
         }
-        let host = runsOnCloud ? (name: "Cloud", symbol: "cloud") : (name: app.deviceName(deviceId), symbol: "desktopcomputer")
+        let host = (name: app.deviceName(deviceId), symbol: "desktopcomputer")
         return ModelPickerViewController.sheet(tabs: tabs, harness: draft.harness, model: draft.model, host: host) { [weak self] harness, model in
             guard let self else { return }
             if harness != self.draft.harness { self.draft.effort = nil }
@@ -488,10 +400,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
 
     private func create(text: String, images: [StagedImage]) -> Bool {
         app.lastDraft = draft
-        if runsOnCloud {
-            createOnCloud(text: text, images: images)
-            return false
-        }
         guard let chatId = app.createSession(draft: draft, text: text, images: images) else {
             let alert = UIAlertController(title: "Couldn't start the session", message: "Choose a project or a host that can run it.", preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "OK", style: .default))
@@ -507,76 +415,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
     }
 }
 
-extension NewSessionViewController {
-    fileprivate func createOnCloud(text: String, images: [StagedImage]) {
-        guard !cloudStarting else { return }
-        if app.cloud.outOfCredits {
-            return CloudRoutes.showOutOfCredits(app: app, from: self, above: composer)
-        }
-        cloudStarting = true
-        composer.isUserInteractionEnabled = false
-        let hud = CloudStartingHUD()
-        hud.show(over: composer)
-        Task { @MainActor in
-            defer {
-                self.cloudStarting = false
-                self.composer.isUserInteractionEnabled = true
-                hud.removeFromSuperview()
-            }
-            do {
-                let chatId = try await self.app.createCloudSession(draft: self.draft, text: text, images: images)
-                self.markCreated()
-                PushNotifications.shared.askAfterFirstSession()
-                self.app.newSessionText = ""
-                self.app.newSessionImages = []
-                let handoff = DraftHandoff.capture(from: self, composer: self.composer, text: text)
-                self.composer.text = ""
-                self.composer.images = []
-                self.onCreatedHandler(chatId, handoff)
-            } catch where CloudRoutes.isOutOfCredits(error) {
-                CloudRoutes.showOutOfCredits(app: self.app, from: self, above: self.composer)
-            } catch {
-                let alert = UIAlertController(title: "Couldn't start on Cloud", message: CloudStore.message(error), preferredStyle: .alert)
-                alert.addAction(UIAlertAction(title: "OK", style: .default))
-                self.present(alert, animated: true)
-            }
-        }
-    }
-}
-
-final class CloudStartingHUD: UIView {
-    func show(over anchor: UIView) {
-        guard let host = anchor.superview else { return }
-        let glass = Glass.surface()
-        let spinner = UIActivityIndicatorView(style: .medium)
-        spinner.startAnimating()
-        let label = UILabel()
-        label.text = "Starting on Cloud…"
-        label.font = Fonts.ui(.sansMedium, 14)
-        label.textColor = Palette.text
-        let row = UIStackView(arrangedSubviews: [spinner, label])
-        row.spacing = 8
-        row.alignment = .center
-        row.translatesAutoresizingMaskIntoConstraints = false
-        glass.contentView.addSubview(row)
-        glass.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(glass)
-        translatesAutoresizingMaskIntoConstraints = false
-        host.addSubview(self)
-        NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: glass.contentView.topAnchor, constant: 10),
-            row.bottomAnchor.constraint(equalTo: glass.contentView.bottomAnchor, constant: -10),
-            row.leadingAnchor.constraint(equalTo: glass.contentView.leadingAnchor, constant: 16),
-            row.trailingAnchor.constraint(equalTo: glass.contentView.trailingAnchor, constant: -16),
-            glass.topAnchor.constraint(equalTo: topAnchor),
-            glass.bottomAnchor.constraint(equalTo: bottomAnchor),
-            glass.leadingAnchor.constraint(equalTo: leadingAnchor),
-            glass.trailingAnchor.constraint(equalTo: trailingAnchor),
-            centerXAnchor.constraint(equalTo: anchor.centerXAnchor),
-            bottomAnchor.constraint(equalTo: anchor.topAnchor, constant: -10),
-        ])
-    }
-}
 
 enum HarnessNames {
     static func label(_ id: String) -> String { harnessLabel(harness: id) }

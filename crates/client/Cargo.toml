@@ -24,15 +24,11 @@ chrono.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-reqwest.workspace = true
-sha2.workspace = true
 base64 = "0.22"
 async-trait.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 zeron-visual.workspace = true
-zeron-sync = { workspace = true, features = ["mock-server"] }
-tokio-tungstenite.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

@@ -131,8 +131,8 @@ const CODEX_ULTRA: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"]
 const CODEX_MAX: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const CODEX_XHIGH: &[&str] = &["low", "medium", "high", "xhigh"];
 
-pub fn harnesses_without_asking(device_id: &str) -> Option<Vec<HarnessInfo>> {
-    zeron_proto::is_cloud_device(device_id, "").then(fallback_harnesses)
+pub fn harnesses_without_asking(_device_id: &str) -> Option<Vec<HarnessInfo>> {
+    None
 }
 
 pub fn fallback_harnesses() -> Vec<HarnessInfo> {
@@ -631,12 +631,6 @@ impl DiskCatalog {
 #[cfg(test)]
 mod tests {
 
-    #[test]
-    fn a_cloud_device_s_agents_are_known_without_asking_it() {
-        let ids = |d: &str| super::harnesses_without_asking(d).map(|l| l.into_iter().map(|h| h.id).collect::<Vec<_>>());
-        assert_eq!(ids("cloud-s-chat-1"), Some(vec!["claude-code".to_string(), "codex".to_string()]));
-        assert_eq!(ids("mac-123"), None);
-    }
 
     use super::*;
 

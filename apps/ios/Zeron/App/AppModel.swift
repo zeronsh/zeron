@@ -69,7 +69,6 @@ final class AppModel {
 
     @MainActor lazy var voice = RemoteVoiceController(app: self)
     @MainActor lazy var terminals = TerminalStore(app: self)
-    @MainActor lazy var cloud = CloudStore(app: self)
     private(set) var client: CoreClient?
     private(set) var frontPage = FrontPage()
     private(set) var archived: [SessionRowVM] = []
@@ -143,11 +142,7 @@ final class AppModel {
         let args = ProcessInfo.processInfo.arguments
         #if DEBUG
         if args.contains("-signedout") {
-            Credentials.clearStored()
-        }
-        if let i = args.firstIndex(of: "-dev"), i + 2 < args.count {
-            start(.dev(userId: args[i + 1], orgId: args[i + 2]))
-            return
+            DirectConnection.clearStored()
         }
         #endif
         if args.contains("-demo") {
@@ -159,10 +154,10 @@ final class AppModel {
             }
             if i != nil { UserDefaults.standard.removeObject(forKey: "collapsedSections") }
         }
-        if args.contains("-demo") || args.contains("-route") && Credentials.stored() == nil {
+        if args.contains("-demo") || args.contains("-route") && DirectConnection.stored() == nil {
             start(.demo(options: Self.demoOptions()))
-        } else if let stored = Credentials.stored() {
-            start(stored)
+        } else if let stored = DirectConnection.stored() {
+            try? startDirect(stored)
         }
     }
 
@@ -181,31 +176,39 @@ final class AppModel {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("core", isDirectory: true)
     }
 
-    private static func claimCoreDir(for credentials: Credentials) {
-        let owner: String
-        switch credentials {
-        case let .workOs(userId, orgId, _), let .dev(userId, orgId): owner = "\(userId)/\(orgId)"
-        case .demo: return
-        }
-        let marker = coreDir.appendingPathComponent(".owner")
-        if (try? String(contentsOf: marker, encoding: .utf8)) != owner {
-            try? FileManager.default.removeItem(at: coreDir)
-        }
-        try? FileManager.default.createDirectory(at: coreDir, withIntermediateDirectories: true)
-        try? owner.write(to: marker, atomically: true, encoding: .utf8)
+    private func startDirect(_ connection: DirectConnection) throws {
+        let config = CoreConfig(
+            edgeUrl: "",
+            dataDir: Self.coreDir.deletingLastPathComponent().appendingPathComponent("direct").path,
+            deviceId: Self.deviceId,
+            deviceName: UIDevice.current.name,
+            platform: "ios",
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0",
+            relayLayer: false
+        )
+        let connected = try CoreClient.direct(config: config, connection: connection, listener: bridge)
+        client?.shutdown()
+        client = connected
+        refreshWorkspace()
+    }
+
+    @MainActor func connect(_ connection: DirectConnection) async throws {
+        try await verifyDirectConnection(connection: connection)
+        try startDirect(connection)
+        connection.store()
+        onSignedIn?()
     }
 
     @discardableResult
     private func start(_ credentials: Credentials) -> Bool {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let dir = credentials.isDemo ? support.appendingPathComponent("demo", isDirectory: true) : Self.coreDir
-        if !credentials.isDemo { Self.claimCoreDir(for: credentials) }
-        if credentials.isDemo, ProcessInfo.processInfo.arguments.contains("-fresh-demo") {
+        let dir = support.appendingPathComponent("demo", isDirectory: true)
+        if ProcessInfo.processInfo.arguments.contains("-fresh-demo") {
             try? FileManager.default.removeItem(at: dir)
         }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let config = CoreConfig(
-            edgeUrl: Self.edgeURL,
+            edgeUrl: "",
             dataDir: dir.path,
             deviceId: Self.deviceId,
             deviceName: UIDevice.current.name,
@@ -215,10 +218,8 @@ final class AppModel {
         )
         do {
             client = try CoreClient(config: config, credentials: credentials, listener: bridge)
-            if case .workOs = credentials { Credentials.store(credentials) }
             refreshWorkspace()
             client?.preloadSessions()
-            backfillProfile()
             clock?.invalidate()
             clock = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.refreshWorkspace() }
             return true
@@ -236,13 +237,6 @@ final class AppModel {
         return true
     }
 
-    static var edgeURL: String {
-        #if DEBUG
-        if let edge = Endpoints.debugOverride("-edge", key: "debugEdgeURL") { return edge }
-        #endif
-        return Endpoints.edgeURL.absoluteString
-    }
-
     static var deviceId: String {
         if let id = UserDefaults.standard.string(forKey: "deviceId") { return id }
         let id = "ios-" + UUID().uuidString.lowercased().prefix(8)
@@ -250,28 +244,10 @@ final class AppModel {
         return id
     }
 
-    func signIn(code: String, chooseOrg: @escaping ([AuthOrg]) async -> AuthOrg?) async throws {
-        let edge = Self.edgeURL
-        let exchange = try await authExchangeCode(edgeUrl: edge, code: code)
-        let orgs = try await authListOrgs(edgeUrl: edge, accessToken: exchange.tokens.accessToken)
-        guard !orgs.isEmpty else { throw CoreError.Auth(message: "This account isn't in an organization yet.") }
-        guard let org = orgs.count == 1 ? orgs[0] : await chooseOrg(orgs) else { return }
-        let tokens = try await authRefresh(edgeUrl: edge, refreshToken: exchange.tokens.refreshToken, organizationId: org.organizationId)
-        let user = exchange.user
-        let name = [user.firstName, user.lastName].compactMap { $0?.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " ")
-        AccountProfile(name: name.nonEmpty, email: user.email, orgName: org.name).save()
-        let started = await MainActor.run { start(.workOs(userId: exchange.user.id, orgId: org.organizationId, tokens: tokens)) }
-        guard started else { throw CoreError.Auth(message: "Couldn't open your workspace. Try signing in again.") }
-        await MainActor.run { onSignedIn?() }
-    }
-
     @MainActor func signOut() {
         voice.stop()
-        forgetOnSignOut = true
         onSignOut?()
     }
-
-    private var forgetOnSignOut = false
 
     @MainActor func signOutLocally() {
         voice.stop()
@@ -280,12 +256,8 @@ final class AppModel {
         lastDeliveryActivity = .distantPast
         client?.shutdown()
         client = nil
-        Credentials.clearStored()
-        AccountProfile.clear()
+        DirectConnection.clearStored()
         clock?.invalidate()
-        if forgetOnSignOut { try? FileManager.default.removeItem(at: Self.coreDir) }
-        cloud.reset()
-        forgetOnSignOut = false
         frontPage = FrontPage()
         archived = []
         rows = [:]
@@ -390,10 +362,6 @@ final class AppModel {
         case let .connectivityChanged(c):
             connectivity = c
             observers.values.forEach { $0() }
-        case let .authRefreshed(tokens):
-            Credentials.updateTokens(tokens)
-        case .authExpired:
-            onSignOut?()
         }
     }
 
@@ -702,33 +670,16 @@ final class AppModel {
 
     var accountName: String {
         if isDemo { return "Demo" }
-        guard client != nil else { return "Signed out" }
-        let p = AccountProfile.load()
-        return p.name ?? p.email ?? "Signed in"
+        return client == nil ? "Disconnected" : "Direct connection"
     }
 
     var accountDetail: String {
         if isDemo { return "Offline demo workspace" }
-        let p = AccountProfile.load()
-        return [p.name != nil ? p.email : nil, p.orgName].compactMap { $0 }.joined(separator: " · ").nonEmpty ?? "Zeron account"
-    }
-
-    private func backfillProfile() {
-        guard case let .workOs(_, orgId, tokens)? = Credentials.stored(), AccountProfile.load().orgName == nil else { return }
-        let edge = Self.edgeURL
-        Task { @MainActor [weak self] in
-            guard let orgs = try? await authListOrgs(edgeUrl: edge, accessToken: tokens.accessToken),
-                  let org = orgs.first(where: { $0.organizationId == orgId })
-            else { return }
-            var p = AccountProfile.load()
-            p.orgName = org.name
-            p.save()
-            self?.observers.values.forEach { $0() }
-        }
+        return DirectConnection.stored()?.endpoint ?? "Zeron host"
     }
 
     @MainActor var projectOptions: [ProjectOption] {
-        rawProjects.filter { !$0.isCloud || isDemo || cloud.available }.map { ProjectOption(id: $0.id, name: $0.name, path: $0.path, device: $0.deviceId, deviceName: $0.deviceName ?? deviceName($0.deviceId), online: $0.deviceOnline, git: $0.gitDetected, groupKey: $0.groupKey, groupName: $0.groupName, colorIndex: Int($0.colorIndex), isCloud: $0.isCloud, githubRepo: $0.githubRepo) }
+        rawProjects.filter { !$0.isCloud }.map { ProjectOption(id: $0.id, name: $0.name, path: $0.path, device: $0.deviceId, deviceName: $0.deviceName ?? deviceName($0.deviceId), online: $0.deviceOnline, git: $0.gitDetected, groupKey: $0.groupKey, groupName: $0.groupName, colorIndex: Int($0.colorIndex)) }
     }
 
     var hostOptions: [HostOption] {
@@ -750,28 +701,6 @@ final class AppModel {
         return out
     }
 
-    private var unsentCloudChat: (key: String, chatId: String)?
-
-    static let cloudHarnesses = [
-        "claude-code", "codex", "cursor", "devin", "grok", "hermes", "fx", "pi", "opencode", "antigravity", "muse",
-    ]
-
-    func cloudModels() async -> [ModelChoice] {
-        guard let client else { return [] }
-        let lists = await withTaskGroup(of: (Int, [ModelChoice]).self) { group in
-            for (i, h) in Self.cloudHarnesses.enumerated() {
-                group.addTask {
-                    let label = HarnessNames.label(h)
-                    let models = await client.cloudModels(harness: h).map { ModelChoice(harness: h, harnessLabel: label, id: $0.id, label: $0.label, efforts: $0.reasoningLevels, detail: $0.description) }
-                    return (i, models)
-                }
-            }
-            var byIndex: [Int: [ModelChoice]] = [:]
-            for await (i, models) in group { byIndex[i] = models }
-            return byIndex
-        }
-        return Self.cloudHarnesses.indices.flatMap { lists[$0] ?? [] }
-    }
 
     func listFolders(deviceId: String, path: String?) async -> FolderListing? {
         try? await client?.listFolders(deviceId: deviceId, path: path)
@@ -801,29 +730,6 @@ final class AppModel {
         return refs.sorted { $0.current && !$1.current }.map(\.name)
     }
 
-    @MainActor
-    func createCloudSession(draft: NewSessionDraft, text: String, images: [StagedImage]) async throws -> String {
-        guard let client, let spaceId = draft.projectId else { throw CoreError.Closed }
-        let config = ChatConfig(harness: draft.harness, model: draft.model, reasoning: draft.effort, modelOptions: [:], sandbox: .workspaceWrite)
-        let chatId: String
-        let key = "\(spaceId)|\(draft.branch ?? "")|\(draft.harness)|\(draft.model ?? "")"
-        if let unsent = unsentCloudChat, unsent.key == key, client.sessionRow(chatId: unsent.chatId) != nil {
-            chatId = unsent.chatId
-        } else {
-            chatId = try await client.createCloudSession(spaceId: spaceId, config: config, branch: draft.branch, title: nil)
-            unsentCloudChat = (key, chatId)
-        }
-        let handle = try client.openSession(chatId: chatId)
-        _ = try handle.send(request: SendRequest(text: text, attachments: images.map(\.outgoing), worktree: nil, busy: .queue))
-        unsentCloudChat = nil
-        noteDeliveryActivity()
-        refreshWorkspace()
-        return chatId
-    }
-
-    func cloudBranches(repo: String) async -> [String] {
-        (try? await client?.githubBranches(repo: repo)) ?? []
-    }
 
     static func worktreeSpec(draft: NewSessionDraft, project: ProjectView?) -> WorktreeSpec? {
         guard draft.worktree, let project, project.gitDetected else { return nil }
@@ -870,49 +776,24 @@ private final class ListenerBridge: ClientListener, @unchecked Sendable {
     }
 }
 
-extension Credentials {
-    var isDemo: Bool {
-        if case .demo = self { return true }
-        return false
-    }
-
+extension DirectConnection {
     private static let service = "sh.zeron.ios"
-    private static let account = "credentials"
+    private static let account = "direct-host"
 
-    static func stored() -> Credentials? {
+    static func stored() -> DirectConnection? {
         guard let data = Keychain.load(service: service, account: account),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String]
-        else { return nil }
-        switch dict["kind"] {
-        case "workos":
-            guard let u = dict["userId"], let o = dict["orgId"], let a = dict["access"], let r = dict["refresh"] else { return nil }
-            return .workOs(userId: u, orgId: o, tokens: AuthTokens(accessToken: a, refreshToken: r))
-        case "dev":
-            guard let u = dict["userId"], let o = dict["orgId"] else { return nil }
-            return .dev(userId: u, orgId: o)
-        default:
-            return nil
-        }
+              let values = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+              let endpoint = values["endpoint"], let token = values["token"] else { return nil }
+        return DirectConnection(endpoint: endpoint, token: token, certificate: values["certificate"], fingerprint: values["fingerprint"])
     }
 
-    static func store(_ c: Credentials) {
-        var dict: [String: String] = [:]
-        switch c {
-        case let .workOs(userId, orgId, tokens):
-            dict = ["kind": "workos", "userId": userId, "orgId": orgId, "access": tokens.accessToken, "refresh": tokens.refreshToken]
-        case let .dev(userId, orgId):
-            dict = ["kind": "dev", "userId": userId, "orgId": orgId]
-        case .demo:
-            return
+    func store() {
+        var values = ["endpoint": endpoint, "token": token]
+        values["certificate"] = certificate
+        values["fingerprint"] = fingerprint
+        if let data = try? JSONSerialization.data(withJSONObject: values) {
+            Keychain.save(data, service: Self.service, account: Self.account)
         }
-        if let data = try? JSONSerialization.data(withJSONObject: dict) {
-            Keychain.save(data, service: service, account: account)
-        }
-    }
-
-    static func updateTokens(_ tokens: AuthTokens) {
-        guard case let .workOs(userId, orgId, _) = stored() else { return }
-        store(.workOs(userId: userId, orgId: orgId, tokens: tokens))
     }
 
     static func clearStored() {
@@ -952,27 +833,6 @@ enum Keychain {
             kSecAttrAccount as String: account,
         ]
         SecItemDelete(q as CFDictionary)
-    }
-}
-
-struct AccountProfile: Codable {
-    var name: String?
-    var email: String?
-    var orgName: String?
-
-    private static let service = "sh.zeron.ios"
-    private static let account = "profile"
-
-    static func load() -> AccountProfile {
-        Keychain.load(service: service, account: account).flatMap { try? JSONDecoder().decode(AccountProfile.self, from: $0) } ?? AccountProfile()
-    }
-
-    func save() {
-        if let data = try? JSONEncoder().encode(self) { Keychain.save(data, service: Self.service, account: Self.account) }
-    }
-
-    static func clear() {
-        Keychain.delete(service: service, account: account)
     }
 }
 

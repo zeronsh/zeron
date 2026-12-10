@@ -5,18 +5,14 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<String, Row>!
     private var appToken: AnyObject?
-    private var cloudToken: AnyObject?
 
     private var target: String
     private var harnesses: [String: [HarnessInfo]] = [:]
     private var accounts: [String: [DeviceAccountInfo]] = [:]
     private var failed: [String: String] = [:]
     private var toggling: Set<String> = []
-    private let signIn = ProviderSignIn()
-    private var signingIn: String?
     var onSummary: ((_ place: String, _ cloud: Bool, _ names: [String]?) -> Void)?
 
-    static let cloud = "cloud"
     private static let lastTargetKey = "providersDevice"
 
     struct Row: Hashable {
@@ -39,30 +35,23 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
         let computers = app.hostOptions
         let remembered = UserDefaults.standard.string(forKey: Self.lastTargetKey)
         self.target = target
-            ?? remembered.flatMap { r in r == Self.cloud || computers.contains { $0.id == r } ? r : nil }
+            ?? remembered.flatMap { r in computers.contains { $0.id == r } ? r : nil }
             ?? computers.first(where: \.online)?.id
             ?? computers.first?.id
-            ?? Self.cloud
+            ?? ""
         super.init(nibName: nil, bundle: nil)
         title = "Providers"
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    @MainActor private var cloud: CloudStore { app.cloud }
-
-    @MainActor private var cloudOffered: Bool {
-        app.isDemo ? ProcessInfo.processInfo.arguments.contains("-cloud") : cloud.available
-    }
-
-    private var onCloud: Bool { target == Self.cloud }
-
     private var targetName: String {
-        onCloud ? "Cloud" : app.hostOptions.first { $0.id == target }?.name ?? app.deviceName(target)
+        if target.isEmpty { return "No computer" }
+        return app.hostOptions.first { $0.id == target }?.name ?? app.deviceName(target)
     }
 
     private var targetOnline: Bool {
-        onCloud || app.hostOptions.first { $0.id == target }?.online == true
+        !target.isEmpty && app.hostOptions.first { $0.id == target }?.online == true
     }
 
     override func viewDidLoad() {
@@ -115,13 +104,6 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
                 name.font = Fonts.ui(.sansMedium, 15)
                 name.textColor = Palette.secondary
                 accessories.insert(.customView(configuration: .init(customView: name, placement: .trailing(displayed: .always), reservedLayoutWidth: .actual)), at: 0)
-            } else if row.signIn, !row.busy {
-                let button = CloudRow.rowButton("Sign in") { [weak self] in
-                    guard let harness = row.harness, let agent = CloudStore.agents.first(where: { $0.harness == harness }) else { return }
-                    self?.startSignIn(agent)
-                }
-                button.accessibilityIdentifier = "providers-sign-in-\(row.harness ?? "")"
-                accessories.append(.customView(configuration: .init(customView: button, placement: .trailing())))
             } else if row.busy {
                 let spinner = UIActivityIndicatorView(style: .medium)
                 spinner.startAnimating()
@@ -164,19 +146,18 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
                 : cv.dequeueConfiguredReusableSupplementary(using: footer, for: path)
         }
         appToken = app.observe { [weak self] in self?.reload() }
-        cloudToken = cloud.observe { [weak self] in self?.reload() }
         reload()
         load()
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        if dataSource != nil, !onCloud { loadAccounts() }
+        if dataSource != nil, !target.isEmpty { loadAccounts() }
     }
 
     private var footerText: String {
-        if onCloud {
-            return "Cloud agents use the account marked in use. Signing in here stores the login in Cloud, not on this phone."
+        if target.isEmpty {
+            return "Connect to a Zeron host to run agents and manage their accounts here."
         }
         if !targetOnline {
             return "\(targetName) is offline — showing what it last reported."
@@ -185,13 +166,11 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
     }
 
     private func load() {
-        if onCloud {
-            if cloud.info == nil { cloud.refresh() }
-            cloud.refreshAccounts()
+        let device = target
+        guard !device.isEmpty else {
             collectionView.refreshControl?.endRefreshing()
             return
         }
-        let device = target
         Task { @MainActor in
             guard let client = self.app.client else { return }
             let list = await client.listHarnesses(deviceId: device)
@@ -204,32 +183,26 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
 
     private func loadAccounts() {
         let device = target
+        guard !device.isEmpty else { return }
         Task { @MainActor in
             guard let client = self.app.client, self.targetOnline else { return }
             do {
                 self.accounts[device] = try await client.deviceAgentAccounts(deviceId: device)
                 self.failed[device] = nil
             } catch {
-                self.failed[device] = CloudStore.message(error)
+                self.failed[device] = CloudUI.errorMessage(error)
             }
             self.reload()
         }
     }
 
     private func deviceMenu() -> UIMenu {
-        var actions: [UIMenuElement] = app.hostOptions.map { host in
+        let actions: [UIMenuElement] = app.hostOptions.map { host in
             let action = UIAction(title: host.name, subtitle: host.online ? nil : "Offline", image: UIImage(systemName: "laptopcomputer")) { [weak self] _ in
                 self?.select(host.id)
             }
             action.state = host.id == target ? .on : .off
             return action
-        }
-        if cloudOffered {
-            let cloud = UIAction(title: "Cloud", image: UIImage(systemName: "cloud")) { [weak self] _ in
-                self?.select(Self.cloud)
-            }
-            cloud.state = onCloud ? .on : .off
-            actions.append(cloud)
         }
         return UIMenu(title: "Devices", children: actions)
     }
@@ -244,49 +217,26 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
 
     private func reload() {
         guard dataSource != nil else { return }
-        if onCloud, !app.isDemo, cloud.info != nil, !cloud.available, let computer = app.hostOptions.first {
+        if target.isEmpty, let computer = app.hostOptions.first {
             target = computer.id
             load()
         }
         var s = NSDiffableDataSourceSnapshot<String, Row>()
         s.appendSections(["device"])
-        s.appendItems([Row(id: "device", title: "Device", subtitle: nil, symbol: onCloud ? "cloud" : "laptopcomputer", value: target)])
+        s.appendItems([Row(id: "device", title: "Device", subtitle: nil, symbol: "laptopcomputer", value: target)])
         s.appendSections(["Agents"])
-        s.appendItems(onCloud ? cloudRows() : computerRows())
+        s.appendItems(computerRows())
         dataSource.apply(s, animatingDifferences: false)
-        if onCloud, !cloudOffered {
-            onSummary?("a computer", false, [])
-            return
-        }
-        let names: [String]? = onCloud
-            ? CloudStore.agents.map(\.name)
+        let names: [String]? = target.isEmpty
+            ? []
             : harnesses[target].map { $0.filter(\.installed).map(\.label) }
-        onSummary?(targetName, onCloud, names)
-    }
-
-    private func cloudRows() -> [Row] {
-        if !cloudOffered, !app.isDemo {
-            if cloud.info == nil {
-                return [Row(id: "loading", title: "Loading…", symbol: "ellipsis")]
-            }
-            return [Row(id: "no-computers", title: "No computers yet", subtitle: "Install Zeron on a computer to run agents and manage their accounts here.", symbol: "desktopcomputer")]
-        }
-        return CloudStore.agents.map { agent in
-            let count = (cloud.accounts[agent.login] ?? []).count + (cloud.accounts[agent.key] ?? []).count
-            let busy = signingIn == agent.login
-            return Row(
-                id: "cloud:\(agent.harness)",
-                title: agent.name,
-                subtitle: busy ? "Finishing sign-in…" : Self.summary(active: cloud.activeAccount(agent).map { [$0.email ?? (($0.kind == "key") ? agent.keyName : nil), $0.plan].compactMap { $0 }.joined(separator: " · ") }, count: count),
-                harness: agent.harness,
-                disclosure: true,
-                busy: busy,
-                signIn: count == 0
-            )
-        }
+        onSummary?(targetName, false, names)
     }
 
     private func computerRows() -> [Row] {
+        if target.isEmpty {
+            return [Row(id: "no-computers", title: "No computers yet", subtitle: "Connect to a Zeron host to run agents and manage their accounts here.", symbol: "desktopcomputer")]
+        }
         guard let list = harnesses[target] else {
             return [Row(id: "loading", title: "Loading…", symbol: "ellipsis")]
         }
@@ -346,30 +296,10 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
                 self.harnesses[device] = try await client.setHarnessEnabled(deviceId: device, harness: harness, enabled: on)
                 UISelectionFeedbackGenerator().selectionChanged()
             } catch {
-                let a = UIAlertController(title: on ? "Couldn't turn it on" : "Couldn't turn it off", message: CloudStore.message(error), preferredStyle: .alert)
+                let a = UIAlertController(title: on ? "Couldn't turn it on" : "Couldn't turn it off", message: CloudUI.errorMessage(error), preferredStyle: .alert)
                 a.addAction(UIAlertAction(title: "OK", style: .default))
                 self.present(a, animated: true)
             }
-        }
-    }
-
-    private func startSignIn(_ agent: CloudStore.Agent) {
-        guard let client = app.client, signingIn == nil else { return }
-        signingIn = agent.login
-        reload()
-        Task { @MainActor in
-            do {
-                try await self.signIn.run(agent, client: client, from: self.view)
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
-            } catch is CancellationError {
-            } catch {
-                let a = UIAlertController(title: "Couldn't sign in", message: CloudStore.message(error), preferredStyle: .alert)
-                a.addAction(UIAlertAction(title: "OK", style: .default))
-                self.present(a, animated: true)
-            }
-            self.signingIn = nil
-            self.cloud.refreshAccounts()
-            self.reload()
         }
     }
 
@@ -386,22 +316,17 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
     func collectionView(_ cv: UICollectionView, didSelectItemAt path: IndexPath) {
         cv.deselectItem(at: path, animated: true)
         guard let row = dataSource.itemIdentifier(for: path), row.disclosure, let harness = row.harness else { return }
-        if onCloud {
-            guard let agent = CloudStore.agents.first(where: { $0.harness == harness }) else { return }
-            show(AgentAccountsViewController(app: app, target: .cloud(agent)))
-        } else {
-            let device = target
-            let vc = AgentAccountsViewController(
-                app: app,
-                target: .device(id: device, name: targetName, harness: harness, label: row.title),
-                accounts: accounts[device]
-            )
-            vc.onChange = { [weak self] list in
-                guard let self else { return }
-                self.accounts[device] = list
-                self.reload()
-            }
-            show(vc)
+        let device = target
+        let vc = AgentAccountsViewController(
+            app: app,
+            target: .device(id: device, name: targetName, harness: harness, label: row.title),
+            accounts: accounts[device]
+        )
+        vc.onChange = { [weak self] list in
+            guard let self else { return }
+            self.accounts[device] = list
+            self.reload()
         }
+        show(vc)
     }
 }

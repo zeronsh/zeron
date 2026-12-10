@@ -46,26 +46,35 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import sh.zeron.android.core.CloudStore
 import sh.zeron.android.design.HarnessMark
 import sh.zeron.android.design.ZIcon
 import sh.zeron.android.design.ZIcons
+import uniffi.zeron_core.CoreException
 import uniffi.zeron_core.UsageWindowInfo
 import kotlin.math.roundToInt
+
+fun coreErrorMessage(e: Throwable): String = when (e) {
+    is CoreException.NotFound -> e.message ?: "Not found."
+    is CoreException.InvalidArgument -> e.message ?: "Invalid argument."
+    is CoreException.HostUnavailable -> e.message ?: "Host unavailable."
+    is CoreException.Unsupported -> e.message ?: "Unsupported."
+    is CoreException.HostException -> e.message ?: "Host error."
+    is CoreException.Network -> e.message ?: "Network error."
+    is CoreException.Auth -> e.message ?: "Authentication error."
+    is CoreException.Storage -> e.message ?: "Storage error."
+    is CoreException.NotImplemented -> e.message ?: "Not implemented."
+    is CoreException.Internal -> e.message ?: "Internal error."
+    is CoreException.Closed -> "Session closed."
+    else -> e.message ?: "Something went wrong."
+}
 
 sealed interface AccountsTarget {
     val harness: String
     val label: String
 
-    data class Cloud(val agent: CloudStore.Agent) : AccountsTarget {
-        override val harness get() = agent.harness
-        override val label get() = agent.name
-    }
-
     data class Device(val deviceId: String, val name: String, override val harness: String, override val label: String) : AccountsTarget
 
     fun encode(): String = when (this) {
-        is Cloud -> "cloud:${agent.harness}"
         is Device -> "device:$deviceId:$harness"
     }
 
@@ -73,7 +82,6 @@ sealed interface AccountsTarget {
         fun decode(value: String, deviceName: (String) -> String): AccountsTarget? {
             val parts = value.split(':')
             return when (parts.firstOrNull()) {
-                "cloud" -> CloudStore.agents.firstOrNull { it.harness == parts.getOrNull(1) }?.let(::Cloud)
                 "device" -> {
                     val id = parts.getOrNull(1) ?: return null
                     val harness = parts.getOrNull(2) ?: return null
@@ -260,27 +268,6 @@ fun resetLabel(ms: Long, now: Long = System.currentTimeMillis()): String {
     return java.text.SimpleDateFormat(pattern, java.util.Locale.getDefault()).format(java.util.Date(ms))
 }
 
-@Composable
-fun ProblemCard(problem: CloudStore.Problem, onBilling: () -> Unit, modifier: Modifier = Modifier) {
-    Surface(
-        shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.errorContainer,
-        contentColor = MaterialTheme.colorScheme.onErrorContainer,
-        modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-    ) {
-        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            ZIcon(ZIcons.Warning, null, Modifier.size(24.dp))
-            Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f)) {
-                Text(problem.title, style = MaterialTheme.typography.titleMedium)
-                Text(problem.detail, style = MaterialTheme.typography.bodyMedium)
-            }
-            if (problem.billing) {
-                TextButton(onClick = onBilling) { Text("Add credits", color = MaterialTheme.colorScheme.onErrorContainer) }
-            }
-        }
-    }
-}
 
 @Composable
 fun PageIntro(title: String, body: String, modifier: Modifier = Modifier, centered: Boolean = false) {

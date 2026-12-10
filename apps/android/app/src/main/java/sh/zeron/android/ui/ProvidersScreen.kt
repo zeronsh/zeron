@@ -36,44 +36,36 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import sh.zeron.android.core.AppModel
-import sh.zeron.android.core.CloudStore
-import sh.zeron.android.core.signInToCloud
 import sh.zeron.android.design.ZIcons
 import uniffi.zeron_core.DeviceAccountInfo
 import uniffi.zeron_core.HarnessInfo
 import uniffi.zeron_core.agentLoginRules
 import kotlin.coroutines.cancellation.CancellationException
 
-private const val CLOUD = "cloud"
-
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun ProvidersScreen(model: AppModel, target: String?, onBack: () -> Unit, onOpenAccounts: (AccountsTarget) -> Unit, onOpenCloud: () -> Unit) {
+fun ProvidersScreen(model: AppModel, target: String?, onBack: () -> Unit, onOpenAccounts: (AccountsTarget) -> Unit) {
     val context = LocalContext.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     val workspace by model.workspace.collectAsState()
     val client by model.client.collectAsState()
-    val cloud = model.cloud
     val prefs = remember { context.getSharedPreferences("settings", 0) }
     val computers = workspace?.devices.orEmpty().filter { it.isExecutionHost }
-    val cloudOffered = model.cloudOffered
 
     var selected by remember {
-        val remembered = prefs.getString("providersDevice", null)?.takeIf { r -> r == CLOUD || computers.any { it.id == r } }
-        mutableStateOf(target ?: remembered ?: computers.firstOrNull { it.online }?.id ?: computers.firstOrNull()?.id ?: CLOUD)
+        val remembered = prefs.getString("providersDevice", null)?.takeIf { r -> computers.any { it.id == r } }
+        mutableStateOf(target ?: remembered ?: computers.firstOrNull { it.online }?.id ?: computers.firstOrNull()?.id ?: "")
     }
-    if (selected == CLOUD && !model.isDemo && cloud.info != null && !cloud.available && computers.isNotEmpty()) selected = computers.first().id
-    val onCloud = selected == CLOUD
+    if (selected.isEmpty() && computers.isNotEmpty()) selected = computers.first().id
     val device = computers.firstOrNull { it.id == selected }
-    val name = if (onCloud) "Cloud" else device?.name ?: model.deviceName(selected)
-    val online = onCloud || device?.online == true
+    val name = if (selected.isEmpty()) "No computer" else device?.name ?: model.deviceName(selected)
+    val online = selected.isNotEmpty() && device?.online == true
 
     val harnesses = remember { mutableStateMapOf<String, List<HarnessInfo>>() }
     val accounts = remember { mutableStateMapOf<String, List<DeviceAccountInfo>>() }
     val failed = remember { mutableStateMapOf<String, String>() }
     val toggling = remember { mutableStateMapOf<String, Boolean>() }
-    var signingIn by remember { mutableStateOf<String?>(null) }
     var refreshing by remember { mutableStateOf(false) }
     var toggleError by remember { mutableStateOf<Pair<String, String>?>(null) }
 
@@ -86,16 +78,12 @@ fun ProvidersScreen(model: AppModel, target: String?, onBack: () -> Unit, onOpen
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            failed[id] = CloudStore.message(e)
+            failed[id] = coreErrorMessage(e)
         }
     }
 
     suspend fun load(id: String) {
-        if (id == CLOUD) {
-            if (cloud.info == null) cloud.refresh()
-            cloud.refreshAccounts()
-            return
-        }
+        if (id.isEmpty()) return
         val c = client ?: return
         runCatching { c.listHarnesses(id) }.onSuccess { harnesses[id] = it }
         loadAccounts(id)
@@ -121,26 +109,9 @@ fun ProvidersScreen(model: AppModel, target: String?, onBack: () -> Unit, onOpen
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                toggleError = (if (on) "Couldn't turn it on" else "Couldn't turn it off") to CloudStore.message(e)
+                toggleError = (if (on) "Couldn't turn it on" else "Couldn't turn it off") to coreErrorMessage(e)
             } finally {
                 toggling.remove(h.id)
-            }
-        }
-    }
-
-    fun startSignIn(agent: CloudStore.Agent) {
-        if (signingIn != null) return
-        signingIn = agent.login
-        scope.launch {
-            try {
-                model.signInToCloud(context, agent)
-                view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-            } catch (e: CancellationException) {
-            } catch (e: Exception) {
-                model.toast(CloudStore.message(e))
-            } finally {
-                signingIn = null
-                cloud.refreshAccounts()
             }
         }
     }
@@ -165,17 +136,16 @@ fun ProvidersScreen(model: AppModel, target: String?, onBack: () -> Unit, onOpen
                     for (c in computers) {
                         Pill(c.name + if (c.online) "" else " · offline", c.id == selected, onClick = { select(c.id) }, icon = sh.zeron.android.voice.platformIcon(c))
                     }
-                    if (cloudOffered) Pill("Cloud", onCloud, onClick = { select(CLOUD) }, icon = ZIcons.Cloud)
                 }
             }
             val footer = when {
-                onCloud -> "Cloud agents use the account marked in use. Signing in here stores the login in Cloud, not on this phone."
+                selected.isEmpty() -> "Connect to a Zeron host to run agents and manage their accounts here."
                 !online -> "$name is offline — showing what it last reported."
                 else -> "Agents run with the logins on $name. Switch accounts here; to add one, sign in from Zeron on that computer."
             }
             cloudSection("Agents", footer = footer, key = "agents-$selected") {
-                if (onCloud) {
-                    CloudAgentRows(model, cloudOffered, signingIn, onSignIn = ::startSignIn, onOpen = { onOpenAccounts(AccountsTarget.Cloud(it)) }, onOpenCloud = onOpenCloud)
+                if (selected.isEmpty()) {
+                    CloudRow(0, 1, "No computers yet", "Connect to a Zeron host to run agents and manage their accounts here.", leading = { IconTile(ZIcons.Monitor) })
                 } else {
                     val list = harnesses[selected]
                     if (list == null) {
@@ -227,45 +197,6 @@ fun ProvidersScreen(model: AppModel, target: String?, onBack: () -> Unit, onOpen
             title = { Text(title) },
             text = { Text(message) },
             confirmButton = { TextButton(onClick = { toggleError = null }) { Text("OK") } },
-        )
-    }
-}
-
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
-@Composable
-private fun CloudAgentRows(
-    model: AppModel,
-    offered: Boolean,
-    signingIn: String?,
-    onSignIn: (CloudStore.Agent) -> Unit,
-    onOpen: (CloudStore.Agent) -> Unit,
-    onOpenCloud: () -> Unit,
-) {
-    val cloud = model.cloud
-    if (!offered && !model.isDemo) {
-        if (cloud.info == null) {
-            CloudRow(0, 1, "Loading…", leading = { LoadingIndicator(Modifier.size(32.dp)) })
-        } else {
-            CloudRow(0, 1, "No computers yet", "Install Zeron on a computer to run agents and manage their accounts here.", leading = { IconTile(ZIcons.Monitor) })
-        }
-        return
-    }
-    CloudStore.agents.forEachIndexed { i, agent ->
-        val count = cloud.accounts[agent.login].orEmpty().size + cloud.accounts[agent.key].orEmpty().size
-        val busy = signingIn == agent.login
-        val active = cloud.activeAccount(agent)?.let { a ->
-            listOfNotNull(a.email ?: if (a.kind == "key") agent.keyName else null, a.plan).joinToString(" · ").ifEmpty { null }
-        }
-        CloudRow(
-            i, CloudStore.agents.size, agent.name,
-            if (busy) "Finishing sign-in…" else accountSummary(active, count),
-            leading = { AgentTile(agent.harness) },
-            trailing = when {
-                busy -> ({ LoadingIndicator(Modifier.size(32.dp)) })
-                count == 0 -> ({ FilledTonalButton(onClick = { onSignIn(agent) }) { Text("Sign in") } })
-                else -> null
-            },
-            onClick = { onOpen(agent) },
         )
     }
 }

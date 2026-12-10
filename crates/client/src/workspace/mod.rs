@@ -54,6 +54,12 @@ impl WorkspaceStore {
         f(&mut lock(&self.doc))
     }
 
+    pub(crate) fn replace_registry(&self, registry: RegistryDoc) {
+        let mut doc = lock(&self.doc);
+        *doc = registry;
+        *lock(&self.cache) = None;
+    }
+
     pub(crate) fn state(&self) -> (Arc<WorkspaceState>, Option<SidebarPreferences>) {
         let doc = lock(&self.doc);
         let generation = doc.generation();

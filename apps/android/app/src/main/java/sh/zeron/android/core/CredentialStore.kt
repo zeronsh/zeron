@@ -10,8 +10,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import org.json.JSONObject
-import uniffi.zeron_core.AuthTokens
-import uniffi.zeron_core.Credentials
+import uniffi.zeron_core.DirectConnection
 
 class CredentialStore(context: Context) {
     private val prefs = context.getSharedPreferences("credentials", Context.MODE_PRIVATE)
@@ -42,56 +41,25 @@ class CredentialStore(context: Context) {
         String(cipher.doFinal(bytes, 12, bytes.size - 12))
     }.getOrNull()
 
-    private fun storedJson(): String? {
-        prefs.getString("sealed", null)?.let { return open(it) }
-        val legacy = prefs.getString("credentials", null) ?: return null
-        prefs.edit().putString("sealed", seal(legacy)).remove("credentials").apply()
-        return legacy
+    fun directHost(): DirectConnection? = runCatching {
+        val data = prefs.getString("direct-host", null)?.let(::open) ?: return null
+        val json = JSONObject(data)
+        DirectConnection(
+            json.getString("endpoint"), json.getString("token"),
+            json.optString("certificate").takeIf(String::isNotEmpty),
+            json.optString("fingerprint").takeIf(String::isNotEmpty),
+        )
+    }.getOrNull()
+
+    fun storeDirectHost(connection: DirectConnection) {
+        val json = JSONObject().put("endpoint", connection.endpoint).put("token", connection.token)
+            .put("certificate", connection.certificate).put("fingerprint", connection.fingerprint)
+        prefs.edit().putString("direct-host", seal(json.toString())).apply()
     }
 
-    fun stored(): Credentials? {
-        val json = storedJson()?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return null
-        return when (json.optString("kind")) {
-            "workos" -> Credentials.WorkOs(
-                json.getString("userId"),
-                json.getString("orgId"),
-                AuthTokens(json.getString("access"), json.getString("refresh")),
-            )
-            "dev" -> Credentials.Dev(json.getString("userId"), json.getString("orgId"))
-            else -> null
-        }
+    fun clearDirectHost() {
+        prefs.edit().remove("direct-host").apply()
     }
-
-    fun store(credentials: Credentials) {
-        val json = when (credentials) {
-            is Credentials.WorkOs -> JSONObject()
-                .put("kind", "workos")
-                .put("userId", credentials.userId)
-                .put("orgId", credentials.orgId)
-                .put("access", credentials.tokens.accessToken)
-                .put("refresh", credentials.tokens.refreshToken)
-            is Credentials.Dev -> JSONObject().put("kind", "dev").put("userId", credentials.userId).put("orgId", credentials.orgId)
-            is Credentials.Demo -> return
-        }
-        prefs.edit().putString("sealed", seal(json.toString())).remove("credentials").apply()
-    }
-
-    fun updateTokens(tokens: AuthTokens) {
-        val current = stored() as? Credentials.WorkOs ?: return
-        store(Credentials.WorkOs(current.userId, current.orgId, tokens))
-    }
-
-    fun clear() {
-        prefs.edit().clear().apply()
-    }
-
-    data class Profile(val name: String? = null, val email: String? = null, val orgName: String? = null)
-
-    var profile: Profile
-        get() = Profile(prefs.getString("name", null), prefs.getString("email", null), prefs.getString("orgName", null))
-        set(value) {
-            prefs.edit().putString("name", value.name).putString("email", value.email).putString("orgName", value.orgName).apply()
-        }
 
     private companion object {
         const val KEY_ALIAS = "zeron-credentials"

@@ -9,9 +9,10 @@ use zeron_proto::TerminalEvent;
 use zeron_rpc::{RpcError, methods};
 use zeron_term_link::remote::{Direct, Relay, TerminalPath, Write};
 
+use base64::Engine as _;
+
 use crate::client::{Client, ClientInner};
 use crate::error::{ClientError, Result};
-use crate::live::b64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalInfo {
@@ -83,11 +84,7 @@ impl Relay for ClientRelay {
 
 fn paths(inner: &Arc<ClientInner>) -> (Arc<dyn Relay>, Option<Arc<dyn Direct>>) {
     let relay: Arc<dyn Relay> = Arc::new(ClientRelay(Arc::downgrade(inner)));
-    let direct = inner
-        .live()
-        .and_then(|live| live.direct())
-        .map(|peers| Arc::new(peers.clone()) as Arc<dyn Direct>);
-    (relay, direct)
+    (relay, None)
 }
 
 pub struct TerminalLink {
@@ -191,9 +188,6 @@ impl Drop for TerminalLink {
 impl Client {
     pub async fn open_terminal(&self, chat_id: &str, cols: u16, rows: u16) -> Result<TerminalInfo> {
         let device_id = self.chat_host(chat_id)?;
-        if let Some(direct) = self.inner.live().and_then(|live| live.direct()) {
-            direct.warm(&device_id);
-        }
         let reply = self
             .inner
             .host_rpc(
@@ -221,9 +215,6 @@ impl Client {
     ) -> TerminalLink {
         let stream = CancellationToken::new();
         let (relay, direct) = paths(&self.inner);
-        if let Some(direct) = self.inner.live().and_then(|live| live.direct()) {
-            direct.warm(&info.device_id);
-        }
         crate::runtime::shared().spawn(follow(
             Arc::downgrade(&self.inner),
             relay.clone(),
@@ -302,7 +293,9 @@ async fn follow(
                                         continue;
                                     }
                                     last_seq = seq;
-                                    if let Some(bytes) = b64::decode(&data) {
+                                    if let Ok(bytes) =
+                                        base64::engine::general_purpose::STANDARD.decode(&data)
+                                    {
                                         sink.update(TerminalUpdate::Output(bytes));
                                     }
                                 }

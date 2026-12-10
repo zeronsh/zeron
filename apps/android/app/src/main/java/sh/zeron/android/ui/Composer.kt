@@ -445,26 +445,21 @@ private fun SessionModelPicker(client: CoreClient, c: ComposerState, row: Sessio
     val sendPending = c.sendState == uniffi.zeron_core.SendState.SENDING || c.sendState == uniffi.zeron_core.SendState.QUEUED
     val hostSwitches = c.host.capabilities.providerSwitch
     val canSwitch = hostSwitches && !c.live.turnRunning && !sendPending
-    val cloud = row?.isCloud == true
     var hostHarnesses by remember { mutableStateOf<List<uniffi.zeron_core.HarnessInfo>>(emptyList()) }
-    LaunchedEffect(c.host.deviceId, canSwitch, cloud) {
-        if (canSwitch && !cloud && hostHarnesses.isEmpty()) hostHarnesses = runCatching { client.listHarnesses(c.host.deviceId) }.getOrNull().orEmpty()
+    LaunchedEffect(c.host.deviceId, canSwitch) {
+        if (canSwitch && hostHarnesses.isEmpty()) hostHarnesses = runCatching { client.listHarnesses(c.host.deviceId) }.getOrNull().orEmpty()
     }
     val fallback = remember(harness) { fallbackModels(harness).firstOrNull() }
     val currentModel = row?.model ?: fallback?.id
     if (open) {
         suspend fun rowsFor(h: String): List<ModelPickerRow> {
             val listed = within(5_000) {
-                if (cloud) runCatching { client.cloudModels(h) }.getOrNull() else runCatching { client.listModels(c.host.deviceId, h) }.getOrNull()
+                runCatching { client.listModels(c.host.deviceId, h) }.getOrNull()
             }
             return (listed?.takeIf { it.isNotEmpty() } ?: fallbackModels(h)).map { ModelPickerRow(it.id, it.label, it.description) }
         }
         val label = row?.harnessLabel ?: uniffi.zeron_core.agentLoginRules(harness).name.ifEmpty { harness }
-        val others = if (!canSwitch) emptyList() else if (cloud) {
-            sh.zeron.android.core.CloudStore.agents.map { it.harness to it.name }
-        } else {
-            hostHarnesses.filter { it.offered }.map { it.id to it.label }
-        }
+        val others = if (!canSwitch) emptyList() else hostHarnesses.filter { it.offered }.map { it.id to it.label }
         val tabs = listOf(ModelPickerTab(harness, label) { rowsFor(harness) }) +
             others.filter { it.first != harness }.map { (h, l) -> ModelPickerTab(h, l, "Your next message continues this chat with $l.") { rowsFor(h) } }
         val note = when {
@@ -477,8 +472,8 @@ private fun SessionModelPicker(client: CoreClient, c: ComposerState, row: Sessio
             tabs,
             harness,
             currentModel,
-            host = if (cloud) "Cloud" else c.host.name ?: "This computer",
-            hostIcon = if (cloud) ZIcons.Cloud else ZIcons.Laptop,
+            host = c.host.name ?: "This computer",
+            hostIcon = ZIcons.Laptop,
             note = note,
             onPick = { picked, model ->
                 if (picked == harness || canSwitch) {

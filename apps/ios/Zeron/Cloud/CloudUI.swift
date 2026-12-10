@@ -114,6 +114,20 @@ enum CloudUI {
         cents % 100 == 0 ? "$\(cents / 100)" : String(format: "$%.2f", Double(cents) / 100)
     }
 
+    static func errorMessage(_ error: Error) -> String {
+        if let err = error as? CoreError {
+            switch err {
+            case let .NotFound(m), let .InvalidArgument(m), let .HostUnavailable(m),
+                 let .Unsupported(m), let .HostError(m), let .Network(m),
+                 let .Auth(m), let .Storage(m), let .NotImplemented(m), let .Internal(m):
+                return m
+            case .Closed:
+                return "Session closed."
+            }
+        }
+        return error.localizedDescription
+    }
+
     static func shortDate(_ ms: Int64) -> String {
         let f = DateFormatter()
         f.setLocalizedDateFormatFromTemplate("MMM d")

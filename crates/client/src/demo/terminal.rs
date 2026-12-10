@@ -5,8 +5,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use base64::Engine as _;
+
 use crate::error::{ClientError, Result};
-use crate::live::b64;
 use crate::lock;
 
 const PROMPT_DIR: &str = "\x1b[1;38;5;141m~/zeron\x1b[0m";
@@ -43,8 +44,11 @@ impl Shell {
             return;
         }
         self.seq += 1;
-        let event =
-            json!({ "type": "data", "seq": self.seq, "data": b64::encode(text.as_bytes()) });
+        let event = json!({
+            "type": "data",
+            "seq": self.seq,
+            "data": base64::engine::general_purpose::STANDARD.encode(text.as_bytes()),
+        });
         self.emit(event);
     }
 
@@ -327,7 +331,9 @@ mod tests {
         let mut out = String::new();
         while let Ok(event) = rx.try_recv() {
             if let Some(data) = event["data"].as_str() {
-                out.push_str(&String::from_utf8_lossy(&b64::decode(data).unwrap()));
+                out.push_str(&String::from_utf8_lossy(
+                    &base64::engine::general_purpose::STANDARD.decode(data).unwrap(),
+                ));
             }
         }
         out

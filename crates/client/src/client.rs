@@ -9,16 +9,14 @@ use zeron_doc::RegistryDoc;
 use zeron_proto::{Chat, ChatConfig, SidebarPinChange, SidebarSectionChange};
 
 use crate::attachments::{self, AttachmentCache};
-use crate::auth::TokenProvider;
 use crate::catalog::{self, HarnessInfo, ModelInfo};
-use crate::config::{AuthTokens, ClientConfig, Credentials};
+use crate::config::{ClientConfig, Credentials};
 use crate::connectivity::{
     Connectivity, ConnectivityState, ConnectivityTracker, RawConnectivity, SendState,
 };
 use crate::demo::DemoHost;
 use crate::error::{ClientError, Result};
 use crate::events::{ClientEvent, ClientListener, EventPump};
-use crate::live::LiveBackend;
 use crate::rpc::{FolderListing, ProgressFn, QUEUED_ATTACHMENTS_MIN, RepoRef, capability};
 use crate::session::{HostCapabilities, OutgoingAttachment, RoomState, SessionCore, SessionHandle};
 use crate::workspace::{SearchHit, WorkspaceSnapshot, WorkspaceStore};
@@ -27,7 +25,6 @@ use crate::{lock, now_ms, read, write};
 const ATTACHMENT_CACHE_BYTES: usize = 48 * 1024 * 1024;
 const TICK: Duration = Duration::from_secs(1);
 pub const WARM_SESSION_CAP: usize = 6;
-const SUSPENSION_CUTS_SOCKETS: std::time::Duration = std::time::Duration::from_secs(8);
 pub const PRELOAD_CAP: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +44,7 @@ pub struct NewSession {
 
 pub(crate) enum Backend {
     Demo(Arc<DemoHost>),
-    Live(Box<LiveBackend>),
+    Direct(crate::direct::DirectBackend),
 }
 
 pub(crate) struct ClientInner {
@@ -55,7 +52,6 @@ pub(crate) struct ClientInner {
     pub(crate) credentials: Credentials,
     pub(crate) events: Arc<EventPump>,
     pub(crate) workspace: WorkspaceStore,
-    pub(crate) tokens: TokenProvider,
     pub(crate) attachment_cache: AttachmentCache,
     backend: OnceLock<Backend>,
     sessions: Mutex<HashMap<String, Arc<SessionCore>>>,
@@ -63,16 +59,11 @@ pub(crate) struct ClientInner {
     connectivity_tracker: Mutex<ConnectivityTracker>,
     connectivity: RwLock<Connectivity>,
     path_online: AtomicBool,
-    path_report: tokio::sync::watch::Sender<Option<bool>>,
-    started_at: tokio::time::Instant,
     foreground: AtomicBool,
     synced: AtomicBool,
     pub(crate) harness_catalogs: Mutex<HashMap<String, Vec<HarnessInfo>>>,
-    pub(crate) cloud_repos: Mutex<HashMap<String, crate::cloud::CloudRepoRef>>,
-    pub(crate) cloud_stages: Mutex<crate::cloud_stage::CloudStages>,
     pub(crate) remote_terminals: zeron_term_link::remote::RemoteTerminals,
     pub(crate) terminals_wake: Arc<tokio::sync::Notify>,
-    backgrounded_at: Mutex<Option<std::time::Instant>>,
 }
 
 impl Drop for ClientInner {
@@ -89,7 +80,7 @@ impl ClientInner {
     pub(crate) fn demo(&self) -> Option<&Arc<DemoHost>> {
         match self.backend() {
             Backend::Demo(demo) => Some(demo),
-            Backend::Live(_) => None,
+            Backend::Direct(_) => None,
         }
     }
 
@@ -97,11 +88,33 @@ impl ClientInner {
         self.demo().is_some()
     }
 
-    pub(crate) fn live(&self) -> Option<&LiveBackend> {
+    pub(crate) fn direct(&self) -> Option<&crate::direct::DirectBackend> {
         match self.backend.get()? {
-            Backend::Live(live) => Some(live),
-            Backend::Demo(_) => None,
+            Backend::Direct(backend) => Some(backend),
+            _ => None,
         }
+    }
+
+    pub(crate) fn direct_ready(self: &Arc<Self>) {
+        self.synced.store(true, Ordering::Release);
+        self.recompute_connectivity();
+        self.recompute_workspace();
+    }
+
+    pub(crate) fn direct_call(
+        self: &Arc<Self>,
+        device_id: &str,
+        method: &'static str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let inner = self.clone();
+        let device = device_id.to_owned();
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        crate::runtime::shared().spawn(async move {
+            let result = inner.host_rpc(&device, method, params).await;
+            let _ = send.send(result);
+        });
+        recv.recv().map_err(|_| ClientError::Closed)?
     }
 
     pub(crate) fn session_core(&self, chat_id: &str) -> Option<Arc<SessionCore>> {
@@ -139,112 +152,7 @@ impl ClientInner {
     }
 
     pub(crate) fn after_registry_write(self: &Arc<Self>) {
-        if let Backend::Live(live) = self.backend() {
-            live.registry_written();
-        }
         self.recompute_workspace();
-    }
-
-    pub(crate) fn registry_changed(self: &Arc<Self>) {
-        let Some(live) = self.live() else { return };
-        let posture = live.registry_posture();
-        if posture.synced {
-            self.synced.store(true, Ordering::Release);
-            match self
-                .workspace
-                .mutate(|doc| doc.reconcile_sidebar_pins(true))
-            {
-                Ok(true) => live.registry_written(),
-                Ok(false) => {}
-                Err(err) => tracing::warn!(error = %err, "sidebar pin reconcile failed"),
-            }
-        }
-        live.mark_registry_dirty();
-        if let Some(presence) = live.presence() {
-            self.adopt_presence(live, presence);
-        }
-        self.recompute_connectivity();
-        self.recompute_workspace();
-        self.reconcile_change_request_watches();
-        for core in self.cores() {
-            core.ensure_room(self);
-            core.refresh_relay(self);
-        }
-    }
-
-    pub(crate) fn path_gate(&self) -> crate::live::path_gate::PathGate {
-        crate::live::path_gate::PathGate::new(self.path_report.subscribe(), self.started_at)
-    }
-
-    pub(crate) fn presence_fresh(&self, device: &str) -> bool {
-        self.workspace
-            .presence()
-            .get(device)
-            .is_some_and(|at| now_ms() - at < crate::connectivity::PRESENCE_FRESH_MS)
-    }
-
-    pub(crate) fn presence_changed(self: &Arc<Self>) {
-        let Some(live) = self.live() else { return };
-        if let Some(presence) = live.presence() {
-            self.adopt_presence(live, presence);
-        }
-        self.recompute_workspace();
-    }
-
-    fn adopt_presence(&self, live: &LiveBackend, presence: HashMap<String, i64>) {
-        let back = newly_fresh(&self.workspace.presence(), &presence, now_ms());
-        self.workspace.replace_presence(presence);
-        for device in &back {
-            live.relay.peer_alive(device);
-        }
-    }
-
-    pub(crate) fn connectivity_changed(self: &Arc<Self>) {
-        self.recompute_connectivity();
-    }
-
-    pub(crate) fn reconcile_change_request_watches(self: &Arc<Self>) {
-        let Some(live) = self.live() else { return };
-        if !self.foreground.load(Ordering::Acquire) {
-            live.relay.stop_watches();
-            return;
-        }
-        let (state, _) = self.workspace.state();
-        let targets = state
-            .chats
-            .iter()
-            .filter(|c| !c.archived && c.parent_chat_id.is_none())
-            .filter_map(|c| {
-                let source = c.source_context.as_ref()?;
-                let branch = source.branch.trim();
-                (!branch.is_empty() && !source.repo_root.is_empty()).then(|| {
-                    crate::live::relay::WatchKey {
-                        device_id: c.device_id.clone(),
-                        cwd: source.repo_root.clone(),
-                        branch: branch.to_owned(),
-                    }
-                })
-            })
-            .collect();
-        live.relay.reconcile_watches(self, targets);
-    }
-
-    pub(crate) fn nudge_host(self: &Arc<Self>, chat_id: &str) {
-        let Some(live) = self.live() else { return };
-        if let Err(err) = live
-            .store
-            .schedule_sync_job(chat_id, crate::live::delivery::JOB)
-        {
-            tracing::warn!(chat = %chat_id, error = %err, "host wake persistence failed");
-        }
-        live.delivery_wake.notify_one();
-    }
-
-    pub(crate) fn resume_delivery(self: &Arc<Self>, chat_id: &str) -> Result<SessionHandle> {
-        Client {
-            inner: self.clone(),
-        }
-        .open_session(chat_id)
     }
 
     pub(crate) fn registry_write<R>(
@@ -261,31 +169,12 @@ impl ClientInner {
     }
 
     pub(crate) fn recompute_connectivity(self: &Arc<Self>) {
-        let raw = match self.live() {
-            None => RawConnectivity {
-                path_offline: !self.network_online(),
-                registry_connected: true,
-                registry_retry_at_ms: None,
-                last_failure: None,
-                chat_rooms: Vec::new(),
-            },
-            Some(live) => {
-                let posture = live.registry_posture();
-                RawConnectivity {
-                    path_offline: !self.network_online(),
-                    registry_connected: posture.connected,
-                    registry_retry_at_ms: posture.retry_at_ms,
-                    last_failure: posture.last_failure,
-                    chat_rooms: self
-                        .cores()
-                        .iter()
-                        .filter_map(|core| {
-                            let room = core.room()?;
-                            Some((core.chat_id.clone(), room.connected(), room.retry_at_ms()))
-                        })
-                        .collect(),
-                }
-            }
+        let raw = RawConnectivity {
+            path_offline: !self.network_online(),
+            registry_connected: self.direct().is_none_or(|backend| backend.connected()),
+            registry_retry_at_ms: None,
+            last_failure: self.direct().and_then(|backend| backend.failure()),
+            chat_rooms: Vec::new(),
         };
         let next = lock(&self.connectivity_tracker).compute(&raw, now_ms());
         let changed = {
@@ -337,17 +226,10 @@ impl ClientInner {
     pub(crate) fn room_state(&self, chat_id: &str) -> RoomState {
         let connectivity = self.connectivity();
         let degraded = connectivity.degraded_chats.iter().any(|c| c == chat_id);
-        match self.session_core(chat_id).and_then(|core| core.room()) {
-            Some(room) => RoomState {
-                connected: room.connected(),
-                retry_at_ms: room.retry_at_ms().or(connectivity.retry_at_ms),
-                degraded,
-            },
-            None => RoomState {
-                connected: connectivity.state != ConnectivityState::Offline,
-                retry_at_ms: connectivity.retry_at_ms,
-                degraded,
-            },
+        RoomState {
+            connected: connectivity.state != ConnectivityState::Offline,
+            retry_at_ms: connectivity.retry_at_ms,
+            degraded,
         }
     }
 
@@ -386,10 +268,9 @@ impl ClientInner {
 
     pub(crate) fn stage_attachments(
         &self,
-        chat_id: &str,
+        _chat_id: &str,
         device_id: &str,
         attachments: &[OutgoingAttachment],
-        via_store: bool,
     ) -> Result<Vec<String>> {
         if let Some(too_big) = attachments
             .iter()
@@ -406,20 +287,6 @@ impl ClientInner {
                 let upload_id = crate::new_id();
                 let name = attachments::upload_file_name(&attachment.name);
                 let reference = attachments::pending_ref(&upload_id, &name);
-                if let Some(live) = self.live() {
-                    let meta = crate::live::escort::StashMeta {
-                        upload_id: upload_id.clone(),
-                        chat_id: chat_id.to_owned(),
-                        host_device_id: device_id.to_owned(),
-                        name: name.clone(),
-                        created_at_ms: now_ms(),
-                        message_id: None,
-                        via_store,
-                    };
-                    live.escorts
-                        .stash(&meta, &attachment.data)
-                        .map_err(|e| ClientError::Storage(e.to_string()))?;
-                }
                 self.attachment_cache
                     .put(device_id, &reference, Arc::new(attachment.data.clone()));
                 Ok(reference)
@@ -427,15 +294,10 @@ impl ClientInner {
             .collect()
     }
 
-    pub(crate) fn after_command(self: &Arc<Self>, core: &Arc<SessionCore>, has_attachments: bool) {
+    pub(crate) fn after_command(self: &Arc<Self>, core: &Arc<SessionCore>, _has_attachments: bool) {
         match self.backend() {
             Backend::Demo(demo) => demo.on_command(&core.chat_id),
-            Backend::Live(live) => {
-                if has_attachments {
-                    live.escorts.respawn_chat(self, &core.chat_id);
-                }
-                live.delivery_wake.notify_one();
-            }
+            Backend::Direct(_) => {}
         }
     }
 
@@ -447,7 +309,7 @@ impl ClientInner {
     ) -> Result<serde_json::Value> {
         match self.backend() {
             Backend::Demo(demo) => demo.host_rpc(device_id, method, params).await,
-            Backend::Live(live) => live.relay.call(device_id, method, params).await,
+            Backend::Direct(backend) => backend.call(device_id, method, params).await,
         }
     }
 
@@ -459,20 +321,10 @@ impl ClientInner {
     ) -> Result<crate::host_stream::HostStream> {
         match self.backend() {
             Backend::Demo(demo) => demo.host_subscribe(device_id, method, params).await,
-            Backend::Live(live) => live
-                .relay
+            Backend::Direct(backend) => backend
                 .subscribe(device_id, method, params)
                 .await
                 .map(crate::host_stream::HostStream::Live),
-        }
-    }
-
-    pub(crate) fn kick_room(&self, chat_id: &str) {
-        if let Some(room) = self.session_core(chat_id).and_then(|c| c.room()) {
-            room.redial();
-        }
-        if let Some(live) = self.live() {
-            live.kick();
         }
     }
 
@@ -497,141 +349,14 @@ impl ClientInner {
     }
 
     fn tick(self: &Arc<Self>) {
-        if let Some(live) = self.live() {
-            if let Some(presence) = live.presence() {
-                self.adopt_presence(live, presence);
-            }
-            let peers_known = self
-                .workspace
-                .snapshot()
-                .devices
-                .iter()
-                .any(|d| d.is_execution_host);
-            live.check_registry_liveness(peers_known);
-        }
         self.recompute_connectivity();
         self.recompute_workspace();
         for core in self.cores() {
             if core.has_pending_sends() {
                 core.refresh();
             }
-            core.refresh_relay(self);
             if core.view_attached() {
                 core.recompute_composer(self);
-            }
-        }
-        self.follow_cloud_stages();
-    }
-
-    pub(crate) fn cloud_machine_updating(&self, device_id: &str) -> bool {
-        lock(&self.cloud_stages).updating(device_id)
-    }
-
-    pub(crate) fn cloud_machine_slow(&self, device_id: &str) -> bool {
-        lock(&self.cloud_stages).slow(device_id)
-    }
-
-    pub(crate) fn cloud_store_restored(&self, device_id: &str, now: i64) -> Option<i64> {
-        lock(&self.cloud_stages).restored(device_id, now)
-    }
-
-    fn restored_dismissed_path(&self) -> std::path::PathBuf {
-        self.config.data_dir.join("cloud-restored-dismissed.json")
-    }
-
-    fn load_restored_dismissed(&self) {
-        let Ok(bytes) = std::fs::read(self.restored_dismissed_path()) else {
-            return;
-        };
-        if let Ok(dismissed) = serde_json::from_slice(&bytes) {
-            lock(&self.cloud_stages).load_dismissed(dismissed);
-        }
-    }
-
-    pub(crate) fn dismiss_cloud_store_restored(&self, device_id: &str) {
-        let Some(kept) = lock(&self.cloud_stages).dismiss_restored(device_id) else {
-            return;
-        };
-        if let Ok(json) = serde_json::to_vec(&kept)
-            && let Err(error) = std::fs::write(self.restored_dismissed_path(), json)
-        {
-            tracing::debug!(%error, "dismissed restore note not kept");
-        }
-        let workspace = self.workspace.snapshot();
-        for core in self.cores() {
-            if workspace
-                .session(&core.chat_id)
-                .is_some_and(|row| row.device_id == device_id)
-            {
-                core.schedule_refresh();
-            }
-        }
-    }
-
-    pub(crate) fn glance_cloud_sessions(self: &Arc<Self>) {
-        if self.live().is_none() || !lock(&self.cloud_stages).wants_glance(crate::now_ms()) {
-            return;
-        }
-        let client = Client {
-            inner: self.clone(),
-        };
-        crate::runtime::shared().spawn(async move {
-            let read = client.cloud_sessions().await;
-            lock(&client.inner.cloud_stages).read_done(None);
-            if let Err(err) = read {
-                tracing::debug!(error = %err, "Cloud session list not read");
-            }
-        });
-    }
-
-    fn follow_cloud_stages(self: &Arc<Self>) {
-        if self.live().is_none() {
-            return;
-        }
-        let workspace = self.workspace.snapshot();
-        let waits: Vec<crate::cloud_stage::MachineWait> = self
-            .cores()
-            .iter()
-            .filter_map(|core| {
-                let sent_at_ms = core.oldest_pending_send_ms()?;
-                let row = workspace.session(&core.chat_id)?;
-                zeron_proto::is_cloud_device(&row.device_id, "").then(|| {
-                    crate::cloud_stage::MachineWait {
-                        chat_id: core.chat_id.clone(),
-                        device_id: row.device_id.clone(),
-                        sent_at_ms,
-                        booting: !workspace.device(&row.device_id).is_some_and(|d| d.online),
-                    }
-                })
-            })
-            .collect();
-        drop(workspace);
-        if !lock(&self.cloud_stages).wants_read(&waits, crate::now_ms()) {
-            return;
-        }
-        let client = Client {
-            inner: self.clone(),
-        };
-        crate::runtime::shared().spawn(async move {
-            let read = client.cloud_sessions().await;
-            lock(&client.inner.cloud_stages).read_done(None);
-            if let Err(err) = read {
-                tracing::debug!(error = %err, "Cloud session list not read");
-            }
-        });
-    }
-
-    pub(crate) fn note_cloud_sessions(&self, sessions: &zeron_proto::CloudSessions) {
-        if !lock(&self.cloud_stages).record(Some(sessions)) {
-            return;
-        }
-        let workspace = self.workspace.snapshot();
-        for core in self.cores() {
-            let on_cloud = workspace
-                .session(&core.chat_id)
-                .is_some_and(|row| zeron_proto::is_cloud_device(&row.device_id, ""));
-            if on_cloud {
-                core.schedule_refresh();
             }
         }
     }
@@ -654,12 +379,11 @@ impl std::fmt::Debug for Client {
 impl Client {
     pub async fn voice_transport(
         &self,
-        device_id: &str,
+        _device_id: &str,
     ) -> Result<Arc<zeron_voice_session::RpcTransport>> {
-        let live = self.inner.live().ok_or_else(|| {
-            ClientError::Unsupported("remote voice requires a connected account".into())
-        })?;
-        live.relay.voice_transport(device_id).await
+        Err(ClientError::Unsupported(
+            "remote voice is unavailable over direct RPC".into(),
+        ))
     }
     pub fn voice_cancellation(&self) -> CancellationToken {
         self.inner.cancel.child_token()
@@ -674,19 +398,11 @@ impl Client {
             return Err(ClientError::InvalidArgument("device_id is required".into()));
         }
         let events = EventPump::new(listener);
-        let tokens = TokenProvider::new(&credentials, config.edge_base(), events.clone());
-        let (registry, store) = if credentials.is_demo() {
-            let mut registry = RegistryDoc::new(config.device_id.clone());
-            registry.set_local_only(true);
-            (registry, None)
-        } else {
-            let (store, registry) = LiveBackend::open(&config.data_dir, &config.device_id)?;
-            (registry, Some(store))
-        };
+        let mut registry = RegistryDoc::new(config.device_id.clone());
+        registry.set_local_only(true);
         let inner = Arc::new(ClientInner {
             workspace: WorkspaceStore::new(registry),
             events: events.clone(),
-            tokens,
             attachment_cache: AttachmentCache::new(ATTACHMENT_CACHE_BYTES),
             backend: OnceLock::new(),
             sessions: Mutex::new(HashMap::new()),
@@ -701,16 +417,11 @@ impl Client {
                 ..Default::default()
             }),
             path_online: AtomicBool::new(true),
-            path_report: tokio::sync::watch::Sender::new(None),
-            started_at: tokio::time::Instant::now(),
             foreground: AtomicBool::new(true),
             synced: AtomicBool::new(false),
             harness_catalogs: Mutex::new(HashMap::new()),
-            cloud_repos: Mutex::new(HashMap::new()),
-            cloud_stages: Mutex::new(Default::default()),
             remote_terminals: Default::default(),
             terminals_wake: Arc::new(tokio::sync::Notify::new()),
-            backgrounded_at: Mutex::new(None),
             credentials: credentials.clone(),
             config,
         });
@@ -721,37 +432,21 @@ impl Client {
                 inner.synced.store(true, Ordering::Release);
                 Backend::Demo(demo)
             }
-            _ => Backend::Live(Box::new({
+            Credentials::Direct(_) => {
                 crate::crash::install_panic_hook(&inner.config.data_dir, &inner.config.device_id);
-                let initial_bearer = match &credentials {
-                    Credentials::WorkOs { tokens, .. } => Some(tokens.access_token.clone()),
-                    Credentials::Dev { user_id, org_id } => Some(if org_id.is_empty() {
-                        user_id.clone()
-                    } else {
-                        format!("{user_id}@{org_id}")
-                    }),
-                    Credentials::Demo(_) => None,
-                };
-                crate::crash::maybe_spawn_startup_upload(
-                    inner.config.data_dir.clone(),
-                    inner.config.edge_base().to_owned(),
-                    initial_bearer,
-                );
                 catalog::DiskCatalog::new(&inner.config.data_dir).warm_labels();
-                inner.load_restored_dismissed();
-                LiveBackend::new(
-                    &inner,
-                    store.ok_or_else(|| ClientError::Internal("docs store missing".into()))?,
-                )
-            })),
+                Backend::Direct(Default::default())
+            }
         };
         let _ = inner.backend.set(backend);
         events.start(inner.cancel.clone());
         inner.recompute_workspace();
         match inner.backend() {
             Backend::Demo(demo) => demo.start(&inner, inner.cancel.clone()),
-            Backend::Live(live) => {
-                live.start(&inner);
+            Backend::Direct(_) => {
+                if let Credentials::Direct(host) = credentials {
+                    crate::direct::DirectBackend::start(&inner, host);
+                }
                 inner.recompute_connectivity();
             }
         }
@@ -802,18 +497,11 @@ impl Client {
     pub fn shutdown(&self) {
         match self.inner.backend() {
             Backend::Demo(demo) => demo.stop(),
-            Backend::Live(live) => {
-                live.flush_registry(&self.inner);
-                live.stop();
-            }
+            Backend::Direct(_) => {}
         }
         self.inner.cancel.cancel();
         lock(&self.inner.sessions).clear();
         self.inner.attachment_cache.clear();
-    }
-
-    pub fn update_tokens(&self, tokens: AuthTokens) {
-        self.inner.tokens.update_tokens(tokens);
     }
 
     pub fn workspace(&self) -> Arc<WorkspaceSnapshot> {
@@ -896,7 +584,22 @@ impl Client {
             sleep: None,
         };
         let id = chat.id.clone();
-        self.inner.registry_write(|doc| doc.upsert_chat(&chat))?;
+        if self.inner.direct().is_some() {
+            self.inner.direct_call(
+                &chat.device_id,
+                zeron_rpc::methods::MUTATE,
+                serde_json::json!({
+                    "op": "createChat", "chatId": id, "deviceId": chat.device_id,
+                    "spaceId": chat.space_id, "config": chat.config, "cwd": chat.cwd,
+                    "branch": chat.branch,
+                }),
+            )?;
+        }
+        self.inner.registry_write(|doc| if doc.read_chats()?.iter().any(|current| current.id == id) {
+            Ok(())
+        } else {
+            doc.upsert_chat(&chat)
+        })?;
         Ok(id)
     }
 
@@ -1032,50 +735,13 @@ impl Client {
     }
 
     pub fn delete_session(&self, chat_id: &str) -> Result<()> {
-        let on_cloud = self
-            .inner
-            .workspace
-            .chat(chat_id)
-            .is_some_and(|chat| zeron_proto::is_cloud_device(&chat.device_id, ""));
-        let children: Vec<String> = if on_cloud {
-            let (state, _) = self.inner.workspace.state();
-            state
-                .chats
-                .iter()
-                .filter(|chat| {
-                    chat.parent_chat_id.as_deref() == Some(chat_id)
-                        && zeron_proto::is_cloud_device(&chat.device_id, "")
-                })
-                .map(|chat| chat.id.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
         self.chat_write(chat_id, |doc| doc.delete_chat(chat_id))?;
-        for child in &children {
-            if let Err(err) = self.chat_write(child, |doc| doc.delete_chat(child)) {
-                tracing::warn!(chat = %child, error = %err, "deleting a Cloud chat's child failed");
-            }
-            self.forget_local_session(child);
-        }
-        if on_cloud {
-            self.delete_cloud_machines(std::iter::once(chat_id.to_owned()).chain(children).collect());
-        }
         self.forget_local_session(chat_id);
         Ok(())
     }
 
     fn forget_local_session(&self, chat_id: &str) {
-        let core = lock(&self.inner.sessions).remove(chat_id);
-        if let Some(core) = &core {
-            core.close_room();
-        }
-        drop(core);
-        if let Some(live) = self.inner.live()
-            && let Err(err) = live.store.delete_snapshot(chat_id)
-        {
-            tracing::debug!(error = %err, "local chat snapshot delete failed");
-        }
+        lock(&self.inner.sessions).remove(chat_id);
     }
 
     pub async fn switch_session_ref(&self, chat_id: &str, reference: RepoRef) -> Result<()> {
@@ -1239,10 +905,10 @@ impl Client {
             created_at: Utc::now(),
         };
         let id = space.id.clone();
-        if let Some(live) = self.inner.live() {
-            let asked = live
-                .relay
-                .call(
+        if self.inner.direct().is_some() {
+            let asked = self
+                .inner
+                .host_rpc(
                     device_id,
                     zeron_rpc::methods::MUTATE,
                     serde_json::json!({
@@ -1294,20 +960,7 @@ impl Client {
     }
 
     pub fn delete_project(&self, space_id: &str) -> Result<()> {
-        let mut cloud_chats = Vec::new();
-        let deleted = self.inner.registry_write(|doc| {
-            cloud_chats = doc
-                .read_chats()?
-                .into_iter()
-                .filter(|chat| {
-                    chat.space_id.as_deref() == Some(space_id)
-                        && zeron_proto::is_cloud_device(&chat.device_id, "")
-                })
-                .map(|chat| chat.id)
-                .collect();
-            doc.delete_space(space_id)
-        })?;
-        self.delete_cloud_machines(cloud_chats);
+        let deleted = self.inner.registry_write(|doc| doc.delete_space(space_id))?;
         let mut sessions = lock(&self.inner.sessions);
         for chat_id in deleted.chat_ids {
             sessions.remove(&chat_id);
@@ -1322,17 +975,11 @@ impl Client {
         if self.inner.workspace.chat(chat_id).is_none() {
             return Err(ClientError::NotFound(chat_id.to_owned()));
         }
-        let mut journaled = 0;
-        let (doc, cursor, hydrated) = match self.inner.backend() {
-            Backend::Demo(demo) => (demo.session_doc(chat_id)?, 0, true),
-            Backend::Live(live) => {
-                let local = crate::live::room::load_local(&live.store, chat_id);
-                journaled = local.journaled;
-                (local.doc, local.cursor, local.had_content)
-            }
+        let (doc, hydrated) = match self.inner.backend() {
+            Backend::Demo(demo) => (demo.session_doc(chat_id)?, true),
+            Backend::Direct(_) => (zeron_doc::SessionDoc::from_doc(loro::LoroDoc::new()), false),
         };
-        let core = SessionCore::new(chat_id, &self.inner, doc, cursor);
-        core.set_journaled(journaled);
+        let core = SessionCore::new(chat_id, &self.inner, doc);
         let core = {
             let mut sessions = lock(&self.inner.sessions);
             sessions
@@ -1343,28 +990,11 @@ impl Client {
         if hydrated {
             core.set_hydrated();
         }
-        core.ensure_room(&self.inner);
+        if self.inner.direct().is_some() {
+            core.follow_direct();
+        }
         core.touch();
         core.refresh();
-        let on_cloud = self
-            .inner
-            .workspace
-            .snapshot()
-            .session(chat_id)
-            .is_some_and(|row| zeron_proto::is_cloud_device(&row.device_id, ""));
-        if on_cloud {
-            self.inner.glance_cloud_sessions();
-        }
-        if let Some(live) = self.inner.live()
-            && core.send_state().is_some()
-            && live
-                .store
-                .sync_job_version(chat_id, crate::live::delivery::JOB)
-                .ok()
-                == Some(None)
-        {
-            self.inner.nudge_host(chat_id);
-        }
         if let Some(demo) = self.inner.demo() {
             demo.session_opened(&core);
         }
@@ -1393,11 +1023,11 @@ impl Client {
             Backend::Demo(demo) => {
                 crate::providers::with_demo_toggles(true, demo.list_harnesses(device_id).await)
             }
-            Backend::Live(live) => {
+            Backend::Direct(_) => {
                 let cache = catalog::DiskCatalog::new(&self.inner.config.data_dir);
-                let reply = live
-                    .relay
-                    .call(
+                let reply = self
+                    .inner
+                    .host_rpc(
                         device_id,
                         zeron_rpc::methods::LIST_HARNESSES,
                         serde_json::json!({}),
@@ -1434,14 +1064,11 @@ impl Client {
     pub async fn list_models(&self, device_id: &str, harness: &str) -> Vec<ModelInfo> {
         match self.inner.backend() {
             Backend::Demo(demo) => demo.list_models(harness).await,
-            Backend::Live(_) if zeron_proto::is_cloud_device(device_id, "") => {
-                self.cloud_models(harness).await
-            }
-            Backend::Live(live) => {
+            Backend::Direct(_) => {
                 let cache = catalog::DiskCatalog::new(&self.inner.config.data_dir);
-                let reply = live
-                    .relay
-                    .call(
+                let reply = self
+                    .inner
+                    .host_rpc(
                         device_id,
                         zeron_rpc::methods::LIST_MODELS,
                         serde_json::json!({ "harness": harness }),
@@ -1472,72 +1099,24 @@ impl Client {
 
     pub async fn register_push_target(
         &self,
-        token: &str,
-        environment: &str,
-        prefs: PushPrefs,
+        _token: &str,
+        _environment: &str,
+        _prefs: PushPrefs,
     ) -> Result<()> {
-        let Some(live) = self.inner.live() else {
-            return Ok(());
-        };
-        let url = crate::live::urls::registry_push_target(
-            &live.edge,
-            self.inner.credentials.org_id(),
-            &self.inner.config.device_id,
-        );
-        let token_value = self.inner.tokens.bearer().await?;
-        let body = serde_json::json!({
-            "token": token,
-            "environment": environment,
-            "prefs": { "done": prefs.done, "input": prefs.input, "failed": prefs.failed },
-        });
-        let response = crate::auth::http()
-            .post(url)
-            .bearer_auth(token_value)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ClientError::Network(e.to_string()))?;
-        if !response.status().is_success() {
-            return Err(ClientError::HostError(format!(
-                "push registration http {}",
-                response.status()
-            )));
-        }
         Ok(())
     }
 
     pub async fn unregister_push_target(&self) -> Result<()> {
-        let Some(live) = self.inner.live() else {
-            return Ok(());
-        };
-        let url = crate::live::urls::registry_push_target(
-            &live.edge,
-            self.inner.credentials.org_id(),
-            &self.inner.config.device_id,
-        );
-        let token_value = self.inner.tokens.bearer().await?;
-        let response = crate::auth::http()
-            .delete(url)
-            .bearer_auth(token_value)
-            .send()
-            .await
-            .map_err(|e| ClientError::Network(e.to_string()))?;
-        if !response.status().is_success() {
-            return Err(ClientError::HostError(format!(
-                "push removal http {}",
-                response.status()
-            )));
-        }
         Ok(())
     }
 
     pub async fn list_refs(&self, device_id: &str, repo_path: &str) -> Result<Vec<RepoRef>> {
         match self.inner.backend() {
             Backend::Demo(demo) => demo.list_refs(repo_path).await,
-            Backend::Live(live) => {
-                let value = live
-                    .relay
-                    .call(
+            Backend::Direct(_) => {
+                let value = self
+                    .inner
+                    .host_rpc(
                         device_id,
                         zeron_rpc::methods::LIST_REFS,
                         serde_json::json!({ "repoPath": repo_path }),
@@ -1579,10 +1158,10 @@ impl Client {
                     })
                     .collect())
             }
-            Backend::Live(live) => {
-                let value = live
-                    .relay
-                    .call(
+            Backend::Direct(_) => {
+                let value = self
+                    .inner
+                    .host_rpc(
                         device_id,
                         zeron_rpc::methods::SEARCH_FILES,
                         serde_json::json!({ "query": query, "chatId": chat_id, "spaceId": space_id }),
@@ -1600,14 +1179,14 @@ impl Client {
     ) -> Result<FolderListing> {
         match self.inner.backend() {
             Backend::Demo(demo) => demo.list_folders(device_id, path).await,
-            Backend::Live(live) => {
+            Backend::Direct(_) => {
                 let params = match path.filter(|p| !p.is_empty()) {
                     Some(path) => serde_json::json!({ "path": path }),
                     None => serde_json::json!({}),
                 };
-                let value = live
-                    .relay
-                    .call(device_id, zeron_rpc::methods::LIST_FOLDERS, params)
+                let value = self
+                    .inner
+                    .host_rpc(device_id, zeron_rpc::methods::LIST_FOLDERS, params)
                     .await?;
                 serde_json::from_value(value).map_err(|e| ClientError::HostError(e.to_string()))
             }
@@ -1617,9 +1196,9 @@ impl Client {
     pub async fn switch_ref(&self, device_id: &str, repo_path: &str, ref_name: &str) -> Result<()> {
         match self.inner.backend() {
             Backend::Demo(demo) => demo.switch_ref(repo_path, ref_name).await,
-            Backend::Live(live) => live
-                .relay
-                .call(
+            Backend::Direct(_) => self
+                .inner
+                .host_rpc(
                     device_id,
                     zeron_rpc::methods::SWITCH_REF,
                     serde_json::json!({ "repoPath": repo_path, "refName": ref_name }),
@@ -1638,14 +1217,14 @@ impl Client {
     ) -> Result<String> {
         match self.inner.backend() {
             Backend::Demo(demo) => demo.create_worktree(repo_path, branch).await,
-            Backend::Live(live) => {
+            Backend::Direct(_) => {
                 let mut params = serde_json::json!({ "repoPath": repo_path, "branch": branch });
                 if !space_id.is_empty() {
                     params["spaceId"] = serde_json::Value::String(space_id.to_owned());
                 }
-                let value = live
-                    .relay
-                    .call(device_id, zeron_rpc::methods::CREATE_WORKTREE, params)
+                let value = self
+                    .inner
+                    .host_rpc(device_id, zeron_rpc::methods::CREATE_WORKTREE, params)
                     .await?;
                 value
                     .get("path")
@@ -1673,18 +1252,9 @@ impl Client {
                 demo.upload(&self.inner, device_id, name, data, progress)
                     .await
             }
-            Backend::Live(live) => {
-                let upload_id = crate::new_id();
-                let file_name = attachments::upload_file_name(name);
-                let path = live
-                    .relay
-                    .upload(device_id, &upload_id, &file_name, &data, progress)
-                    .await?;
-                self.inner
-                    .attachment_cache
-                    .put(device_id, &path, Arc::new(data));
-                Ok(path)
-            }
+            Backend::Direct(_) => Err(ClientError::Unsupported(
+                "This operation is unavailable over direct RPC".into(),
+            )),
         }
     }
 
@@ -1694,7 +1264,11 @@ impl Client {
         }
         let bytes = match self.inner.backend() {
             Backend::Demo(demo) => demo.read_attachment(path)?,
-            Backend::Live(live) => Arc::new(live.relay.read_attachment(device_id, path).await?),
+            Backend::Direct(_) => {
+                return Err(ClientError::Unsupported(
+                    "This operation is unavailable over direct RPC".into(),
+                ));
+            }
         };
         self.inner
             .attachment_cache
@@ -1704,20 +1278,11 @@ impl Client {
 
     pub fn set_network_online(&self, online: bool) {
         let was = self.inner.path_online.swap(online, Ordering::AcqRel);
-        self.inner.path_report.send_if_modified(|path| {
-            let changed = *path != Some(online);
-            *path = Some(online);
-            changed
-        });
         if !self.inner.is_demo() {
             zeron_sync::wake::set_path_online(online);
         }
         if was != online {
             self.inner.recompute_connectivity();
-            if online && let Some(live) = self.inner.live() {
-                live.kick();
-                self.kick_rooms();
-            }
             if online {
                 self.network_path_changed();
             }
@@ -1725,71 +1290,22 @@ impl Client {
     }
 
     pub fn network_path_changed(&self) {
-        if let Some(live) = self.inner.live() {
-            if let Some(direct) = live.direct() {
-                direct.network_changed();
-            }
-            live.kick();
-            self.kick_rooms();
-        }
         self.inner.terminals_wake.notify_waiters();
     }
 
-    pub fn warm_direct(&self, chat_id: &str) {
-        if let (Some(direct), Ok(device)) = (
-            self.inner.live().and_then(|live| live.direct()),
-            self.chat_host(chat_id),
-        ) {
-            direct.warm(&device);
-        }
-    }
+    pub fn warm_direct(&self, _chat_id: &str) {}
 
     pub fn on_foreground(&self) {
         self.inner.foreground.store(true, Ordering::Release);
         if !self.inner.is_demo() {
             zeron_sync::wake::set_resting(false);
         }
-        if let Some(direct) = self.inner.live().and_then(|live| live.direct()) {
-            direct.rest(false);
-        }
-        let away = lock(&self.inner.backgrounded_at)
-            .take()
-            .map(|at| at.elapsed())
-            .unwrap_or_default();
-        if let Some(direct) = self.inner.live().and_then(|live| live.direct()) {
-            direct.foreground(away);
-        }
         self.inner.terminals_wake.notify_waiters();
-        if let Some(live) = self.inner.live() {
-            live.kick();
-            live.probe_health();
-            self.kick_rooms();
-            if away >= SUSPENSION_CUTS_SOCKETS {
-                for core in self.inner.cores() {
-                    if core.view_attached()
-                        && let Some(room) = core.room()
-                    {
-                        room.redial();
-                    }
-                }
-            }
-            live.relay.clear_unsupported();
-            self.inner.reconcile_change_request_watches();
-        }
         self.inner.tick();
     }
 
     pub fn on_background(&self) {
         self.inner.foreground.store(false, Ordering::Release);
-        *lock(&self.inner.backgrounded_at) = Some(std::time::Instant::now());
-        if let Some(live) = self.inner.live() {
-            live.relay.stop_watches();
-            live.flush_registry(&self.inner);
-            for core in self.inner.cores() {
-                core.flush();
-                core.refresh_relay(&self.inner);
-            }
-        }
     }
 
     pub fn on_background_idle(&self) {
@@ -1797,20 +1313,6 @@ impl Client {
             return;
         }
         zeron_sync::wake::set_resting(true);
-        if let Some(live) = self.inner.live() {
-            live.relay.release();
-            if let Some(direct) = live.direct() {
-                direct.rest(true);
-            }
-        }
-    }
-
-    fn kick_rooms(&self) {
-        for core in self.inner.cores() {
-            if let Some(room) = core.room() {
-                room.kick();
-            }
-        }
     }
 
     pub fn preload_sessions(&self) {
@@ -1849,34 +1351,9 @@ pub struct PushPrefs {
     pub failed: bool,
 }
 
-fn newly_fresh(before: &HashMap<String, i64>, after: &HashMap<String, i64>, now: i64) -> Vec<String> {
-    let fresh = |at: i64| now - at < crate::connectivity::PRESENCE_FRESH_MS;
-    after
-        .iter()
-        .filter(|(device, at)| fresh(**at) && !before.get(*device).is_some_and(|b| fresh(*b)))
-        .map(|(device, _)| device.clone())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_device_counts_as_back_only_when_it_turns_fresh() {
-        let fresh = crate::connectivity::PRESENCE_FRESH_MS;
-        let now = 10 * fresh;
-        let before = HashMap::from([("stale".to_string(), now - 2 * fresh), ("up".to_string(), now - 1)]);
-        let after = HashMap::from([
-            ("stale".to_string(), now),
-            ("up".to_string(), now),
-            ("new".to_string(), now),
-            ("old".to_string(), now - 2 * fresh),
-        ]);
-        let mut back = newly_fresh(&before, &after, now);
-        back.sort();
-        assert_eq!(back, vec!["new".to_string(), "stale".to_string()]);
-    }
 
     #[test]
     fn demo_replica_is_local_only_and_never_queues() {

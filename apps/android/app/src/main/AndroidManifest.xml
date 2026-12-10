@@ -37,8 +37,7 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="zeron" android:host="callback" />
-                <data android:host="voice" />
+                <data android:scheme="zeron" android:host="voice" />
                 <data android:host="signed-in" />
                 <data android:host="cloud" />
             </intent-filter>

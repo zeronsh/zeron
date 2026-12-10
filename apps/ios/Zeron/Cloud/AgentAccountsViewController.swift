@@ -3,7 +3,6 @@ import UIKit
 
 final class AgentAccountsViewController: UITableViewController {
     enum Target {
-        case cloud(CloudStore.Agent)
         case device(id: String, name: String, harness: String, label: String)
     }
 
@@ -16,7 +15,6 @@ final class AgentAccountsViewController: UITableViewController {
         let active: Bool
         let switchable: Bool
         let isKey: Bool
-        let cloudProvider: String?
     }
 
     private enum Item {
@@ -33,9 +31,7 @@ final class AgentAccountsViewController: UITableViewController {
     private var loadError: String?
     private var busy: String?
     private var signIn: SignInState?
-    private let cloudSignIn = ProviderSignIn()
     private let deviceSignIn = DeviceSignIn()
-    private var token: AnyObject?
     var onChange: (([DeviceAccountInfo]) -> Void)?
 
     private struct SignInState {
@@ -50,33 +46,32 @@ final class AgentAccountsViewController: UITableViewController {
         self.target = target
         self.signInOnAppear = signIn
         switch target {
-        case let .cloud(agent):
-            rules = agentLoginRules(harness: agent.harness)
         case let .device(_, _, harness, _):
             rules = agentLoginRules(harness: harness)
         }
         deviceAccounts = accounts
         super.init(style: .insetGrouped)
         switch target {
-        case let .cloud(agent): title = agent.name
         case let .device(_, _, _, label): title = rules.name.isEmpty ? label : rules.name
         }
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    @MainActor private var cloud: CloudStore { app.cloud }
+    private var deviceId: String {
+        switch target {
+        case let .device(id, _, _, _): id
+        }
+    }
 
     private var harness: String {
         switch target {
-        case let .cloud(agent): agent.harness
         case let .device(_, _, harness, _): harness
         }
     }
 
     private var deviceName: String {
         switch target {
-        case .cloud: "Cloud"
         case let .device(_, name, _, _): name
         }
     }
@@ -96,9 +91,6 @@ final class AgentAccountsViewController: UITableViewController {
         refreshControl = UIRefreshControl(frame: .zero, primaryAction: UIAction { [weak self] _ in
             self?.load()
         })
-        if case .cloud = target {
-            token = cloud.observe { [weak self] in self?.tableView.reloadData() }
-        }
         load()
     }
 
@@ -111,22 +103,17 @@ final class AgentAccountsViewController: UITableViewController {
     }
 
     private func load() {
-        switch target {
-        case .cloud:
-            cloud.refreshAccounts()
-            refreshControl?.endRefreshing()
-        case let .device(id, _, _, _):
-            Task { @MainActor in
-                defer { self.refreshControl?.endRefreshing() }
-                guard let client = self.app.client else { return }
-                do {
-                    self.apply(try await client.deviceAgentAccounts(deviceId: id))
-                    self.loadError = nil
-                } catch {
-                    self.loadError = CloudStore.message(error)
-                }
-                self.tableView.reloadData()
+        let id = deviceId
+        Task { @MainActor in
+            defer { self.refreshControl?.endRefreshing() }
+            guard let client = self.app.client else { return }
+            do {
+                self.apply(try await client.deviceAgentAccounts(deviceId: id))
+                self.loadError = nil
+            } catch {
+                self.loadError = CloudUI.errorMessage(error)
             }
+            self.tableView.reloadData()
         }
     }
 
@@ -136,29 +123,11 @@ final class AgentAccountsViewController: UITableViewController {
     }
 
     private var accounts: [Account] {
-        switch target {
-        case let .cloud(agent):
-            let logins = (cloud.accounts[agent.login] ?? []).map { a in
-                let key = "\(agent.login):\(a.slot)"
-                let usage = cloud.usage[key]
-                return Account(id: key, title: a.email ?? a.displayName ?? "\(agent.name) account",
-                               detail: [usage?.plan ?? a.plan, a.organization].compactMap { $0 }.joined(separator: " · ").nonEmpty,
-                               usage: usage?.windows ?? [],
-                               usageNote: a.needsReconnect ? "Sign in again" : usage?.windows.isEmpty == false ? nil : cloud.usageErrors[key],
-                               active: a.active, switchable: true, isKey: false, cloudProvider: agent.login)
-            }
-            let keys = (cloud.accounts[agent.key] ?? []).map { a in
-                Account(id: "\(agent.key):\(a.slot)", title: agent.keyName, detail: nil, usage: [], usageNote: nil,
-                        active: a.active, switchable: true, isKey: true, cloudProvider: agent.key)
-            }
-            return logins + keys
-        case .device:
-            return (deviceAccounts ?? []).filter { $0.harness == harness }.map { a in
-                Account(id: a.id, title: a.email ?? a.displayName ?? (a.apiKey ? "API key" : "Account"),
-                        detail: [a.planLabel, a.organization, a.provider.flatMap(optionLabel)].compactMap { $0 }.joined(separator: " · ").nonEmpty,
-                        usage: rules.reportsUsage ? a.usage : [], usageNote: a.usageError,
-                        active: a.active, switchable: a.switchable && rules.switches, isKey: a.apiKey, cloudProvider: nil)
-            }
+        (deviceAccounts ?? []).filter { $0.harness == harness }.map { a in
+            Account(id: a.id, title: a.email ?? a.displayName ?? (a.apiKey ? "API key" : "Account"),
+                    detail: [a.planLabel, a.organization, a.provider.flatMap(optionLabel)].compactMap { $0 }.joined(separator: " · ").nonEmpty,
+                    usage: rules.reportsUsage ? a.usage : [], usageNote: a.usageError,
+                    active: a.active, switchable: a.switchable && rules.switches, isKey: a.apiKey)
         }
     }
 
@@ -180,15 +149,12 @@ final class AgentAccountsViewController: UITableViewController {
                 AddRow(id: "add:\(option.provider ?? "")", title: empty ? option.firstTitle : option.moreTitle, option: option)
             }
         }
-        if case let .cloud(agent) = target {
-            rows.append(AddRow(id: "add-key", title: "Add \(agent.keyName)", option: nil))
-        }
         return rows
     }
 
     private var items: [Item] {
         var items: [Item] = []
-        if case .device = target, deviceAccounts == nil {
+        if deviceAccounts == nil {
             items.append(.placeholder(loadError == nil ? "Loading accounts…" : "Couldn't load accounts", loadError))
         } else if let loadError, accounts.isEmpty {
             items.append(.placeholder("Couldn't load accounts", loadError))
@@ -217,12 +183,7 @@ final class AgentAccountsViewController: UITableViewController {
     override func tableView(_ tableView: UITableView, viewForFooterInSection section: Int) -> UIView? {
         let footer = UITableViewHeaderFooterView()
         var c = UIListContentConfiguration.groupedFooter()
-        let where_: String = switch target {
-        case .cloud:
-            "Cloud sessions use the account in use. Sign-ins and keys are kept in Cloud, never on this phone."
-        case let .device(_, name, _, _):
-            "Account changes affect new sessions on \(name). Signing in runs on \(name); you finish in the browser here."
-        }
+        let where_ = "Account changes affect new sessions on \(deviceName). Signing in runs on \(deviceName); you finish in the browser here."
         c.text = [rules.note, where_].compactMap { $0 }.joined(separator: "\n\n")
         footer.contentConfiguration = c
         return footer
@@ -302,16 +263,14 @@ final class AgentAccountsViewController: UITableViewController {
             return
         }
         guard case let .add(row) = items[indexPath.row], signIn == nil, busy == nil else { return }
-        if row.id == "add-key" {
-            askForKey()
-        } else if let option = row.option {
+        if let option = row.option {
             startSignIn(option)
         }
     }
 
     override func tableView(_ tableView: UITableView, shouldHighlightRowAt indexPath: IndexPath) -> Bool {
         if case .add = items[indexPath.row] { return signIn == nil && busy == nil }
-        if case .waiting = items[indexPath.row], case .device = target { return true }
+        if case .waiting = items[indexPath.row] { return true }
         return false
     }
 
@@ -347,34 +306,20 @@ final class AgentAccountsViewController: UITableViewController {
 
     private func activate(_ account: Account) {
         guard !account.active, account.switchable, busy == nil else { return }
+        let id = deviceId
+        let harness = self.harness
         run(account.id) { [self] client in
-            switch target {
-            case .cloud:
-                guard let provider = account.cloudProvider, let info = cloudAccount(account) else { return }
-                try await cloud.activate(info, provider: provider)
-            case let .device(id, _, harness, _):
-                apply(try await client.deviceActivateAccount(deviceId: id, harness: harness, accountId: account.id))
-            }
+            apply(try await client.deviceActivateAccount(deviceId: id, harness: harness, accountId: account.id))
         }
     }
 
     private func remove(_ account: Account) {
         guard busy == nil else { return }
+        let id = deviceId
+        let harness = self.harness
         run(account.id) { [self] client in
-            switch target {
-            case .cloud:
-                guard let provider = account.cloudProvider, let info = cloudAccount(account) else { return }
-                try await cloud.remove(info, provider: provider)
-            case let .device(id, _, harness, _):
-                apply(try await client.deviceForgetAccount(deviceId: id, harness: harness, accountId: account.id))
-            }
+            apply(try await client.deviceForgetAccount(deviceId: id, harness: harness, accountId: account.id))
         }
-    }
-
-    private func cloudAccount(_ account: Account) -> CloudAccountInfo? {
-        guard let provider = account.cloudProvider else { return nil }
-        let slot = String(account.id.dropFirst(provider.count + 1))
-        return cloud.accounts[provider]?.first { $0.slot == slot }
     }
 
     private func run(_ key: String, _ work: @escaping (CoreClient) async throws -> Void) {
@@ -386,7 +331,7 @@ final class AgentAccountsViewController: UITableViewController {
                 try await work(client)
                 UISelectionFeedbackGenerator().selectionChanged()
             } catch {
-                self.alert("Couldn't update the account", CloudStore.message(error))
+                self.alert("Couldn't update the account", CloudUI.errorMessage(error))
             }
             self.busy = nil
             self.tableView.reloadData()
@@ -395,48 +340,27 @@ final class AgentAccountsViewController: UITableViewController {
 
     private func startSignIn(_ option: LoginOptionInfo) {
         guard let client = app.client else { return }
+        let id = deviceId
+        let harness = self.harness
         signIn = SignInState(option: option.provider ?? "")
         tableView.reloadData()
         Task { @MainActor in
             do {
-                switch target {
-                case let .cloud(agent):
-                    try await self.cloudSignIn.run(agent, client: client, from: self.view)
-                    self.cloud.refreshAccounts()
-                case let .device(id, _, harness, _):
-                    let list = try await self.deviceSignIn.run(
-                        client: client, device: id, harness: harness, provider: option.provider, host: self
-                    ) { [weak self] message in
-                        self?.signIn?.message = message
-                        self?.tableView.reloadData()
-                    }
-                    if let list { self.apply(list) } else { self.load() }
+                let list = try await self.deviceSignIn.run(
+                    client: client, device: id, harness: harness, provider: option.provider, host: self
+                ) { [weak self] message in
+                    self?.signIn?.message = message
+                    self?.tableView.reloadData()
                 }
+                if let list { self.apply(list) } else { self.load() }
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
             } catch is CancellationError {
             } catch {
-                self.alert("Couldn't sign in", CloudStore.message(error))
+                self.alert("Couldn't sign in", CloudUI.errorMessage(error))
             }
             self.signIn = nil
             self.tableView.reloadData()
         }
-    }
-
-    private func askForKey() {
-        guard case let .cloud(agent) = target else { return }
-        let alert = UIAlertController(title: agent.keyName, message: "Cloud sessions use this key instead of a subscription sign-in.", preferredStyle: .alert)
-        alert.addTextField { field in
-            field.placeholder = agent.key == "anthropic-key" ? "sk-ant-…" : "sk-…"
-            field.isSecureTextEntry = true
-            field.autocorrectionType = .no
-            field.autocapitalizationType = .none
-        }
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        alert.addAction(UIAlertAction(title: "Save Key", style: .default) { [weak self, weak alert] _ in
-            guard let self, let key = alert?.textFields?.first?.text, !key.isEmpty else { return }
-            self.run("api-key") { _ in try await self.cloud.saveKey(key, for: agent) }
-        })
-        present(alert, animated: true)
     }
 
     private func alert(_ title: String, _ message: String) {
@@ -462,8 +386,7 @@ final class DeviceSignIn: NSObject, ASWebAuthenticationPresentationContextProvid
     ) async throws -> [DeviceAccountInfo]? {
         self.host = host
         cancelled = false
-        cancelled = false
-        let done = ProviderSignIn.doneURL
+        let done = "zeron://provider-auth/done"
         let start = try await client.deviceLoginStart(deviceId: device, harness: harness, provider: provider, doneUrl: done)
         if start.pasteCode {
             open(start.url)

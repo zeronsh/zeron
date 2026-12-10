@@ -60,8 +60,6 @@ fun SettingsScreen(
     onOpenVoiceSettings: () -> Unit = {},
     onBack: (() -> Unit)? = null,
     onOpenProviders: () -> Unit = {},
-    onOpenCloud: () -> Unit = {},
-    onOpenBilling: () -> Unit = {},
 ) {
     val appearance by model.appearance.collectAsState()
     val groupByProject by model.groupByProject.collectAsState()
@@ -106,18 +104,8 @@ fun SettingsScreen(
         }
         section("Agents")
         item {
-            val cloud = model.cloud
-            LaunchedEffect(Unit) { cloud.refresh() }
-            val offered = model.cloudOffered
-            val count = if (offered) 3 else 1
             Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
-                CloudRow(0, count, "Providers", "Agents and their accounts on each device", leading = { IconTile(ZIcons.Bot) }, onClick = onOpenProviders)
-                if (offered) {
-                    CloudRow(1, count, "Cloud", cloud.problem?.title ?: cloud.githubAccount?.let { "GitHub @$it" } ?: "Connect GitHub", leading = { IconTile(ZIcons.Cloud) }, onClick = onOpenCloud)
-                    val credits = cloud.credits?.let { "${sh.zeron.android.core.CloudStore.credits(it)} credits" }
-                    val plan = cloud.billing?.plan?.let { "${it.name} plan" }
-                    CloudRow(2, count, "Billing", listOfNotNull(plan, credits).joinToString(" · ").ifEmpty { "Plans and credits" }, leading = { IconTile(ZIcons.Wallet) }, onClick = onOpenBilling)
-                }
+                CloudRow(0, 1, "Providers", "Agents and their accounts on each device", leading = { IconTile(ZIcons.Bot) }, onClick = onOpenProviders)
             }
         }
         section("Appearance")

@@ -23,27 +23,11 @@ impl ClientConfig {
             relay_layer: false,
         }
     }
-
-    pub(crate) fn edge_base(&self) -> &str {
-        self.edge_url.trim_end_matches('/')
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AuthTokens {
-    pub access_token: String,
-    pub refresh_token: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Credentials {
-    WorkOs {
-        user_id: String,
-        org_id: String,
-        tokens: AuthTokens,
-    },
-    Dev { user_id: String, org_id: String },
+    Direct(crate::DirectHost),
     Demo(DemoOptions),
 }
 
@@ -54,14 +38,14 @@ impl Credentials {
 
     pub fn org_id(&self) -> &str {
         match self {
-            Credentials::WorkOs { org_id, .. } | Credentials::Dev { org_id, .. } => org_id,
+            Credentials::Direct(_) => "local",
             Credentials::Demo(_) => "demo",
         }
     }
 
     pub fn user_id(&self) -> &str {
         match self {
-            Credentials::WorkOs { user_id, .. } | Credentials::Dev { user_id, .. } => user_id,
+            Credentials::Direct(_) => "local",
             Credentials::Demo(_) => "demo",
         }
     }
