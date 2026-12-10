@@ -1100,8 +1100,8 @@ function M.Settings(props: { bot: string, close: () -> () }): Node
 							control = ds.Text { limit_line("starts_per_day"), style = "body", tone = "secondary", tabular = true },
 						},
 						ds.Settings.Row {
+							-- (A fuse as the one above is: said once.)
 							label = ui.t("bots.settings.turns_per_day") :: any,
-							description = ui.t("bots.settings.limits_hint") :: any,
 							control = ds.Text { limit_line("turns_per_day"), style = "body", tone = "secondary", tabular = true },
 						},
 						ds.Settings.Row {
@@ -1130,7 +1130,7 @@ function M.Settings(props: { bot: string, close: () -> () }): Node
 					pt = "$space.4",
 					ds.Settings.Group {
 						ds.Settings.Row {
-							label = ui.t("bots.crew.confirm") :: any,
+							label = ui.t("bots.new.crew") :: any,
 							description = ui.t("bots.new.crew_hint") :: any,
 							control = ds.Button {
 								ui.t("bots.sidebar.give_crew") :: any,
