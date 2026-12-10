@@ -376,6 +376,20 @@ fn arg_from_title(title: &str) -> Option<String> {
     }
 }
 
+pub(super) fn antigravity_spawn(raw: &serde_json::Map<String, Value>) -> ToolCall {
+    let role = raw.get("Role").and_then(Value::as_str).unwrap_or("").trim();
+    let mut input = raw.clone();
+    for (native, key) in [("Model", "model"), ("TypeName", "subagent_type"), ("Prompt", "prompt")] {
+        if let Some(value) = raw.get(native) {
+            input.insert(key.into(), value.clone());
+        }
+    }
+    ToolCall::Unknown {
+        name: if role.is_empty() { "Agent".into() } else { format!("Agent: {role}") },
+        input: Some(Value::Object(input)),
+    }
+}
+
 pub(super) fn typed_call(update: &Value) -> ToolCall {
     typed_call_with_kind(update, None)
 }
@@ -672,7 +686,7 @@ pub(crate) fn map_update_with_kinds(
     }
 }
 
-fn resolved_result(update: &Value, id: String) -> Option<AgentEvent> {
+pub(super) fn resolved_result(update: &Value, id: String) -> Option<AgentEvent> {
     let status = update.get("status").and_then(Value::as_str)?;
     let is_error = match status {
         "completed" => false,
