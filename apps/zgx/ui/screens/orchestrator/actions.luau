@@ -168,8 +168,14 @@ export type Fields = {
 	request_id: string?,
 }
 
+-- The access a new chat takes (the composer's remembered choice), in the
+-- engine's words: a new bot starts with the same, never with more.
+local ACCESS = { supervised = "supervised", edits = "auto-accept-edits", auto = "auto", full = "full-access" }
+local chat_access = ui.state("chat_access", "full" :: string?)
+
 function M.create(f: Fields): any
 	local op: { [string]: any } = { op = "createOrchestrator", name = f.name, goal = f.goal or "" }
+	op.access = ACCESS[chat_access:peek() or "full"]
 	op.spaceId = f.project
 	op.deviceId = f.device
 	op.harness = f.harness
