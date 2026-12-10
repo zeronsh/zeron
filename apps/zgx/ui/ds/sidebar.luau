@@ -2063,7 +2063,7 @@ return ui.component(function(props: Props): Node
 				return locale.s("ds.sidebar.capabilities")
 			end,
 			class = "capabilities-row",
-			lead = Icon { name = "plug-circle", size = 16 },
+			lead = Icon { name = "plug-circle", size = "md" },
 			words = line(label(function(): string
 				return locale.s("ds.sidebar.capabilities")
 			end)),
@@ -2109,12 +2109,12 @@ return ui.component(function(props: Props): Node
 			local lead: Node = if railed()
 				then ui.div {
 					relative = true,
-					Icon { name = "monitor", size = 16 },
+					Icon { name = "monitor", size = "md" },
 					ui.show(function(): boolean
 						return cn() > 0
-					end, ui.div { absolute = true, right = -3, top = -3, badge.Dot { tone = "accent", size = 7 } }),
+					end, ui.div { absolute = true, right = control.DOT_OUTSET, top = control.DOT_OUTSET, badge.Dot { tone = "accent", size = 7 } }),
 				}
-				else Icon { name = "monitor", size = 16 }
+				else Icon { name = "monitor", size = "md" }
 			control_row = row {
 				name = function(): string
 					return locale.s("ds.sidebar.control_room")
@@ -2192,7 +2192,7 @@ return ui.component(function(props: Props): Node
 						color = "$text.tertiary",
 						label = locale.t("ds.sidebar.archived_orchestrator"),
 						role = "img",
-						Icon { name = "archive-minimalistic", size = 12 },
+						Icon { name = "archive-minimalistic", size = "xs" },
 					}),
 					ui.show(function(): boolean
 						return not quiet() and counts() ~= ""
@@ -2270,10 +2270,11 @@ return ui.component(function(props: Props): Node
 				justify = "center",
 				rounded = "$radius.lg",
 				bg = function(): string
-					return if selected() then "$zeron.menu.selected" else "#00000000"
+					return if selected() then "$zeron.menu.selected" else "transparent"
 				end,
-				hover = { bg = "$hover" },
+				hover = control.wash(),
 				active = { bg = "$pressed" },
+				focus = control.ring_inset,
 				cursor = "pointer",
 				on_click = function()
 					if o.on_open then
@@ -2359,11 +2360,11 @@ return ui.component(function(props: Props): Node
 				on_click = function()
 					orch_open:set(not orch_open:peek())
 				end,
-				ui.text {
+				Text {
 					locale.t("ds.sidebar.orchestrators"),
+					style = "label",
+					tone = "inherit",
 					grow = 1,
-					text_size = "$font.size.xs",
-					weight = "$font.weight.medium",
 				},
 				if o.on_new then ui.div { class = "orchestrators-new", corner("ds.sidebar.new_orchestrator", "plus", o.on_new) } else nil,
 			}
@@ -2378,7 +2379,7 @@ return ui.component(function(props: Props): Node
 						return locale.s("ds.sidebar.new_orchestrator")
 					end,
 					class = "orchestrators-first",
-					lead = ui.div { color = "$text.tertiary", Icon { name = "plus", size = 16 } },
+					lead = ui.div { color = "$text.tertiary", Icon { name = "plus", size = "md" } },
 					words = line(label(function(): string
 						return locale.s("ds.sidebar.new_orchestrator")
 					end, function(): boolean

@@ -1107,15 +1107,15 @@ local QuoteCopy = ui.component(function(props: { text: string }): Node
 		selectable = false,
 		self = "start",
 		shrink = 0,
-		h = 24,
+		h = control.SCALE.xs,
 		px = "$space.2",
 		gap = "$space.1",
 		items = "center",
 		rounded = "$radius.md",
-		bg = "#00000000",
+		bg = "transparent",
 		color = "$text.tertiary",
 		text_size = "$font.size.xs",
-		hover = { bg = "$hover", color = "$text.primary" },
+		hover = control.wash("$text.primary"),
 		active = { bg = "$pressed" },
 		focus = control.ring,
 		on_click = function()
@@ -1132,7 +1132,7 @@ local QuoteCopy = ui.component(function(props: { text: string }): Node
 			name = function()
 				return if copied:get() then "check" else "copy"
 			end,
-			size = 12,
+			size = "xs",
 		},
 		ui.text(function()
 			return if copied:get() then locale.s("ds.markdown.copied") else locale.s("common.copy")

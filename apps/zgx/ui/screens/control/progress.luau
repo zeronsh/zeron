@@ -23,6 +23,7 @@ local FoldScroll = require("@ds/fold_scroll")
 -- How tall its list stands once "n more" opened it, before it scrolls.
 local OPEN_MAX_H = 800
 local ds = require("@ds")
+local control = require("@ds/control")
 local Unit = require("@ds/orch_progress")
 local Block = require("@ds/orch_block")
 local data = require("@ds/orch_data")
@@ -569,11 +570,11 @@ function M.Widget(live: (() -> boolean)?): Node
 		gap = "$space.3",
 		ui.show(function(): boolean
 			return #listed() == 0
-		end, ui.text {
+		end, ds.Text {
 			locale.t("control.progress.empty"),
+			style = "caption",
+			tone = "tertiary",
 			class = "control-progress-empty",
-			text_size = "$font.size.sm",
-			color = "$text.tertiary",
 		}),
 		-- (Opened past the first few: about ten rows tall, then it scrolls.)
 		FoldScroll {
@@ -602,7 +603,7 @@ function M.Widget(live: (() -> boolean)?): Node
 				ui.show(function(): boolean
 					local top = shown:get()[1]
 					return top ~= nil and top.id ~= e.id
-				end, ui.div { w_full = true, h = 1, bg = "$border.subtle" }),
+				end, ui.div { w_full = true, h = control.HAIRLINE, bg = "$border.subtle" }),
 				unit(e.id, "full", nil, live),
 			}
 		end, {

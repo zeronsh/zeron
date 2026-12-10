@@ -324,7 +324,7 @@ function M.List(): Node
 					on_open = function()
 						Mcp.open_add()
 					end,
-					lead = ds.ProviderCard.disc(ds.Icon { name = "plus", size = 16 }),
+					lead = ds.ProviderCard.disc(ds.Icon { name = "plus", size = "md" }),
 					name = function(): string
 						return t("settings.mcp.add.custom")
 					end,

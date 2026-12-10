@@ -13,6 +13,7 @@
 --   Page { id = function() return orchestrator_id end }
 
 local ds = require("@ds")
+local control = require("@ds/control")
 local locale = require("@ds/locale")
 local hue = require("@ds/orch_hue")
 local data = require("@ds/orch_data")
@@ -269,9 +270,8 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 							return if o then o.name else ""
 						end,
 						id = "orch-name",
-						text_size = "$font.size.lg",
-						weight = "$font.weight.semibold",
-						color = "$text.primary",
+						style = "heading",
+						tone = "primary",
 						shrink = 1,
 					},
 					ui.show(paused, ui.div { id = "orch-paused", shrink = 0, ds.Badge { ui.t("orch.page.paused") :: any, size = "sm", icon = "action-pause", tone = "warning" } }),
@@ -282,8 +282,8 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 						return if o then o.goal or "" else ""
 					end,
 					id = "orch-goal",
-					text_size = "$font.size.sm",
-					color = "$text.secondary",
+					style = "caption",
+					tone = "secondary",
 					w_full = true,
 				},
 			},
@@ -296,13 +296,13 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 				hidden = function(): boolean
 					return #crew:get() == 0
 				end,
-				ds.Icon { name = "users-group-rounded", size = 14, color = "$text.tertiary" },
-				ui.text {
+				ds.Icon { name = "users-group-rounded", size = "sm", color = "$text.tertiary" },
+				ds.Text {
 					function(): string
 						return locale.s("orch.page.working_of", { working = working:get(), total = #crew:get() })
 					end,
-					text_size = "$font.size.sm",
-					color = "$text.secondary",
+					style = "caption",
+					tone = "secondary",
 					tabular = true,
 				},
 			},
@@ -322,13 +322,13 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 				end, function(agent: string): Node
 					return if agent ~= "" then ds.Mark { name = agent, size = 14, bare = true } else ui.div {}
 				end),
-				ui.text {
+				ds.Text {
 					function(): string
 						local c = own_chat()
 						return model_name(c and c.model) or ""
 					end,
-					text_size = "$font.size.sm",
-					color = "$text.secondary",
+					style = "caption",
+					tone = "secondary",
 				},
 			},
 			-- Its work or its flow.
@@ -373,7 +373,7 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 				end
 				if kind == "paused" then
 					return ds.Button {
-						ds.Icon { name = "action-play", size = 14 },
+						ds.Icon { name = "action-play", size = "sm" },
 						ui.t("orch.page.resume") :: any,
 						id = "orch-pause",
 						tone = "secondary",
@@ -453,10 +453,10 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 					justify = "center",
 					pointer_events = "none",
 					px = "$space.6",
-					ui.text {
+					ds.Text {
 						locale.t("orch.page.first_hint"),
-						text_size = "$font.size.md",
-						color = "$text.tertiary",
+						style = "body",
+						tone = "tertiary",
 						wrap = true,
 						align = "center",
 					},
@@ -487,7 +487,7 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 	local function seam_node(): Node
 		return ui.div {
 			id = "orch-seam",
-			w = 1,
+			w = control.HAIRLINE,
 			h_full = true,
 			shrink = 0,
 			bg = "$border",
@@ -729,7 +729,7 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 				w_full = true,
 				h_full = true,
 				head(),
-				ui.div { w_full = true, h = 1, shrink = 0, bg = "$border", hidden = function(): boolean
+				ui.div { w_full = true, h = control.HAIRLINE, shrink = 0, bg = "$border", hidden = function(): boolean
 					return M.view:get() ~= "flow"
 				end },
 				ui.column {

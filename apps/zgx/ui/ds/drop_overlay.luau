@@ -29,7 +29,7 @@ return function(props: Props): Node
 				pointer_events = "none",
 				rounded = "$radius.xl",
 				bg = "$zeron.drop.ref.wash",
-				border = 2,
+				border = require("@self/control").RING,
 				border_color = "$zeron.drop.ref.edge",
 				ui.row {
 					id = if props.id then `{props.id}-label` else nil,
@@ -37,10 +37,9 @@ return function(props: Props): Node
 					px = "$space.3",
 					py = "$space.1",
 					bg = "$accent",
-					ui.text {
+					Text {
 						props.label or locale.t("ds.drop_overlay.drop"),
-						text_size = "$font.size.md",
-						weight = "$font.weight.medium",
+						style = "body_strong",
 						color = "$accent.text",
 					},
 				},

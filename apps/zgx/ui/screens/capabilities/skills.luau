@@ -335,7 +335,7 @@ local function Mark(size: number): Node
 		bg = "$zeron.secondary.bg",
 		color = "$text.secondary",
 		aria_hidden = true,
-		ds.Icon { name = "magic-stick", size = 16 },
+		ds.Icon { name = "magic-stick", size = "md" },
 	}
 end
 
@@ -374,14 +374,13 @@ local function SkillRow(now: State<Skill>): Node
 			local p = project()
 			return if p then machines.name(p.device) else ""
 		end,
-		state = ui.text {
+		state = ds.Text {
 			function(): string
 				return loaded_by(now:get())
 			end,
+			style = "caption",
+			tone = "secondary",
 			class = "skill-harnesses",
-			text_size = "$font.size.sm",
-			line_height = "$font.line.sm",
-			color = "$text.secondary",
 		},
 	}
 end
@@ -515,14 +514,13 @@ local function FileRow(now: State<File>): Node
 			wrap = true,
 			selectable = true,
 		},
-		ui.text {
+		ds.Text {
 			function(): string
 				local f = now:get()
 				return t("capabilities.skills.file_line", { source = source_words(f), agents = names_of(f.harnesses) })
 			end,
-			text_size = "$font.size.sm",
-			line_height = "$font.line.sm",
-			color = "$text.secondary",
+			style = "caption",
+			tone = "secondary",
 			wrap = true,
 		},
 	}
@@ -600,11 +598,9 @@ local function SkillDetail(props: { key: string }): Node
 					w_full = true,
 					px = "$space.4",
 					py = "$space.3",
-					ui.text {
+					ds.Text {
 						now,
-						text_size = "$font.size.md",
-						line_height = "$font.line.md",
-						color = "$text.primary",
+						style = "body",
 						wrap = true,
 						selectable = true,
 					},

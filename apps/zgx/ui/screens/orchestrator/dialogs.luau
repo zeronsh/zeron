@@ -7,6 +7,7 @@
 --   Dialogs()    both, placed once
 
 local ds = require("@ds")
+local control = require("@ds/control")
 local locale = require("@ds/locale")
 local orchestration = require("@account/orchestration")
 local sessions = require("@account/sessions")
@@ -634,14 +635,15 @@ local function NewDialog(): Node
 						end,
 						label = ui.t("orch.dialog.more") :: any,
 						w_full = true,
-						h = 28,
+						h = control.SCALE.sm,
 						gap = "$space.2",
 						items = "center",
 						rounded = "$radius.md",
-						bg = "#00000000",
+						bg = "transparent",
 						cursor = "pointer",
 						color = "$text.secondary",
-						hover = { color = "$text.primary" },
+						hover = control.INK_UP,
+						focus = control.ring_inset,
 						on_click = function()
 							more:set(not more:peek())
 						end,
@@ -649,10 +651,10 @@ local function NewDialog(): Node
 							name = function(): any
 								return if more:get() then "alt-arrow-down" else "alt-arrow-right"
 							end,
-							size = 14,
+							size = "sm",
 						},
-						ui.text { ui.t("orch.dialog.more") :: any, grow = 1, text_size = "$font.size.md" },
-						ui.text { ui.t("orch.dialog.optional") :: any, text_size = "$font.size.sm", color = "$text.tertiary" },
+						ds.Text { ui.t("orch.dialog.more") :: any, style = "body", tone = "inherit", grow = 1 },
+						ds.Text { ui.t("orch.dialog.optional") :: any, style = "caption", tone = "tertiary" },
 					},
 					ui.show(function(): boolean
 						return more:get()

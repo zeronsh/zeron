@@ -55,6 +55,7 @@ local function kind_name(kind: string): string
 end
 local hue = require("@self/orch_hue")
 local Icon = require("@self/icon")
+local control = require("@self/control")
 local IconButton = require("@self/icon_button").IconButton
 local Button = require("@self/button")
 local Text = require("@self/text")
@@ -721,7 +722,7 @@ M.Editor = ui.component(function(props: Props): Node
 			ui.row {
 				gap = "$space.2",
 				items = "center",
-				Icon { name = (flow.KINDS[n.kind] and flow.KINDS[n.kind].icon or "widget") :: any, size = 16, color = "$text.secondary" },
+				Icon { name = (flow.KINDS[n.kind] and flow.KINDS[n.kind].icon or "widget") :: any, size = "md", color = "$text.secondary" },
 				Text { kind_name(n.kind), style = "label", tone = "secondary" },
 			},
 		}
@@ -768,7 +769,7 @@ M.Editor = ui.component(function(props: Props): Node
 				gap = "$space.2",
 				items = "center",
 				Text { a and a.name or e.from, style = "heading", wrap = true },
-				ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "arrow-right", size = 16 } },
+				ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "arrow-right", size = "md" } },
 				Text { b and b.name or e.to, style = "heading", wrap = true },
 			},
 			Select {
@@ -862,7 +863,7 @@ M.Editor = ui.component(function(props: Props): Node
 					return ui.row {
 						gap = "$space.2",
 						items = "center",
-						Icon { name = "check-circle", size = 14, color = "$zeron.status.done" },
+						Icon { name = "check-circle", size = "sm", color = "$zeron.status.done" },
 						Text { locale.s("orch.flow.ready"), style = "caption", tone = "secondary" },
 					}
 				end
@@ -1282,7 +1283,7 @@ M.Editor = ui.component(function(props: Props): Node
 					grow = 1,
 					min_h = 0,
 					field_box(),
-					ui.div { w = 1, h_full = true, shrink = 0, bg = "$border", hidden = narrow },
+					ui.div { w = control.HAIRLINE, h_full = true, shrink = 0, bg = "$border", hidden = narrow },
 					ui.show(function(): boolean
 						return not narrow()
 					end, inspector()),

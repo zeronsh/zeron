@@ -25,6 +25,7 @@
 local ds = require("@ds")
 local stage = require("@ds/stage")
 local Icon = require("@ds/icon")
+local control = require("@ds/control")
 local IconButton = require("@ds/icon_button").IconButton
 local ContextMenu = require("@ds/context_menu")
 local locale = require("@ds/locale")
@@ -521,27 +522,27 @@ local function history_row(_d: any, _i: number, row: State<any>): Node
 			tooltip = HoverCard.Tip {
 				max_w = 360,
 				p = "$space.2",
-				ui.text {
+				ds.Text {
 					function(): string
 						return row:get().text or ""
 					end,
+					style = "caption",
 					literal = true,
 					wrap = true,
-					text_size = "$font.size.sm",
-					color = "$text.primary",
 				},
 			},
 			tooltip_delay = 500,
 			w_full = true,
-			h = 32,
+			h = control.SCALE.md,
 			px = "$space.2",
 			gap = "$space.2",
 			items = "center",
 			rounded = "$radius.md",
 			bg = function(): string
-				return if open() then "$hover" else "#00000000"
+				return if open() then "$hover" else "transparent"
 			end,
-			hover = { bg = "$hover" },
+			hover = control.wash(),
+			focus = control.ring_inset,
 			on_click = function()
 				history_opened:set_key({ id() }, if open() then nil else true)
 			end,
@@ -551,17 +552,16 @@ local function history_row(_d: any, _i: number, row: State<any>): Node
 				end,
 				size = 14,
 			},
-			ui.text {
+			ds.FadeText {
 				function(): string
 					local t = string.gsub(row:get().text or "", "%s+", " ")
 					return t
 				end,
+				style = "caption",
+				tone = "primary",
 				literal = true,
 				grow = 1,
 				min_w = 0,
-				truncate = true,
-				text_size = "$font.size.sm",
-				color = "$text.primary",
 			},
 			-- Where its parts went.
 			ui.each(ui.computed(function(): { any }
@@ -579,26 +579,26 @@ local function history_row(_d: any, _i: number, row: State<any>): Node
 			end, { key = function(h: any): string
 				return h.key
 			end, direction = "row", gap = "$zeron.space.hair", items = "center", shrink = 0 }),
-			ui.text {
+			ds.Text {
 				function(): string
 					local n = #hues:get()
 					return if n > 5 then `+{n - 5}` else ""
 				end,
+				style = "footnote",
+				tone = "tertiary",
 				shrink = 0,
 				tabular = true,
-				text_size = "$font.size.xs",
-				color = "$text.tertiary",
 			},
-			ui.text {
+			ds.Text {
 				function(): string
 					return status.ago(status.since(row:get().created or 0))
 				end,
+				style = "footnote",
+				tone = "tertiary",
 				w = ui.raw(28, "a short time's room, so the rows' ends line up"),
 				shrink = 0,
 				tabular = true,
 				align = "end",
-				text_size = "$font.size.xs",
-				color = "$text.tertiary",
 			},
 		},
 		ui.show(open, ui.column {
@@ -684,14 +684,14 @@ local function capture(): Node
 				ref = newest_ref,
 				w_full = true,
 				gap = "$space.3",
-				ui.text {
+				ds.Text {
 					function(): string
 						local d = newest:get()
 						return if d then status.ago(status.since(d.created or 0)) else ""
 					end,
+					style = "footnote",
+					tone = "tertiary",
 					tabular = true,
-					text_size = "$font.size.xs",
-					color = "$text.tertiary",
 				},
 				receipt(function(): any
 					return newest:get()
@@ -713,14 +713,15 @@ local function capture(): Node
 					expanded = function(): boolean
 						return history_open:get()
 					end,
-					h = 28,
+					h = control.SCALE.sm,
 					px = "$space.2",
-					mx = ui.raw(-8, "its words over the rows' words, its wash out past them"),
+					mx = control.PULL.wash_past_text,
 					gap = "$space.2",
 					items = "center",
 					rounded = "$radius.md",
-					bg = "#00000000",
-					hover = { bg = "$hover" },
+					bg = "transparent",
+					hover = control.wash(),
+					focus = control.ring_inset,
 					self = "start",
 					on_click = function()
 						history_open:set(not history_open:peek())
@@ -731,17 +732,17 @@ local function capture(): Node
 							name = function(): any
 								return if history_open:get() then "alt-arrow-down" else "alt-arrow-right"
 							end,
-							size = 12,
+							size = "xs",
 						},
 					},
-					ui.text { locale.t("control.capture.history"), text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.secondary" },
-					ui.text {
+					ds.Text { locale.t("control.capture.history"), style = "caption_strong", tone = "secondary" },
+					ds.Text {
 						function(): string
 							return tostring(older_n:get())
 						end,
+						style = "footnote",
+						tone = "tertiary",
 						tabular = true,
-						text_size = "$font.size.xs",
-						color = "$text.tertiary",
 						y = Block.baseline("$font.size.sm", "$font.size.xs"),
 					},
 				},
@@ -749,7 +750,7 @@ local function capture(): Node
 					return history_open:get()
 				end, ui.column {
 					w_full = true,
-					mx = ui.raw(-8, "the rows' wash out past the block's words, their words in line"),
+					mx = control.PULL.wash_past_text,
 					ui.each(older, history_row, { key = function(d: any): string
 						return d.id
 					end, w_full = true, gap = "$zeron.space.hair" }),
@@ -761,22 +762,23 @@ local function capture(): Node
 						label = function(): string
 							return locale.s("ds.orch.more", { n = older_n:get() - history_shown:get() })
 						end,
-						h = 28,
+						h = control.SCALE.sm,
 						px = "$space.2",
 						items = "center",
 						rounded = "$radius.md",
-						bg = "#00000000",
-						hover = { bg = "$hover" },
+						bg = "transparent",
+						hover = control.wash(),
+						focus = control.ring_inset,
 						self = "start",
 						on_click = function()
 							history_shown:set(history_shown:peek() + M.HISTORY_STEP)
 						end,
-						ui.text {
+						ds.Text {
 							function(): string
 								return locale.s("ds.orch.more", { n = older_n:get() - history_shown:get() })
 							end,
-							text_size = "$font.size.sm",
-							color = "$text.secondary",
+							style = "caption",
+							tone = "secondary",
 						},
 					}),
 				}),
@@ -1346,16 +1348,15 @@ local function figures_of(id: string, live: () -> boolean): Node?
 			-- (New answers in the unread dot's ink.)
 			ui.show(function(): boolean
 				return counts().unread > 0
-			end, ui.text {
+			end, ds.Text {
 				function(): string
 					return locale.s("control.figures.new", { n = counts().unread })
 				end,
+				style = "label",
+				tone = "accent",
 				class = "control-qa-new",
 				tabular = true,
 				shrink = 0,
-				text_size = "$font.size.xs",
-				weight = "$font.weight.medium",
-				color = "$accent",
 			}),
 			figure_if(function(): string
 				local n = counts().waiting
@@ -1453,30 +1454,30 @@ local function head(): Node
 			min_w = 0,
 			-- (On the title's baseline.)
 			y = Block.baseline("$font.size.lg", "$font.size.sm"),
-			ui.text {
+			ds.Text {
 				function(): string
 					return locale.s("control.head.orchestrators", { n = tally.orchestrators() })
 				end,
+				style = "caption",
+				tone = "tertiary",
 				tabular = true,
-				text_size = "$font.size.sm",
-				color = "$text.tertiary",
 			},
-			ui.text {
+			ds.Text {
 				function(): string
 					return locale.s("control.head.working", { n = tally.working() })
 				end,
+				style = "caption",
 				tabular = true,
-				text_size = "$font.size.sm",
 				color = function(): string
 					return if tally.working() > 0 then "$text.secondary" else "$text.tertiary"
 				end,
 			},
-			ui.text {
+			ds.Text {
 				function(): string
 					return locale.s("control.head.needs", { n = tally.needs() })
 				end,
+				style = "caption",
 				tabular = true,
-				text_size = "$font.size.sm",
 				color = function(): string
 					return if tally.needs() > 0 then "$zeron.status.input" else "$text.tertiary"
 				end,
@@ -2080,6 +2081,7 @@ local HistoryFloat = ui.component(function(): Node
 		items = "center",
 		rounded = "$radius.full",
 		pointer_events = "auto",
+		focus = control.ring,
 		focus_on_press = false,
 		on_click = function()
 			M.history_panel:set(not M.history_panel:peek())
@@ -2088,14 +2090,9 @@ local HistoryFloat = ui.component(function(): Node
 			color = function(): string
 				return if M.history_panel:get() then "$text.primary" else "$text.secondary"
 			end,
-			Icon { name = "clock-circle", size = 14 },
+			Icon { name = "clock-circle", size = "sm" },
 		},
-		ui.text {
-			locale.t("control.capture.history_title"),
-			text_size = "$font.size.sm",
-			weight = "$font.weight.medium",
-			color = "$text.primary",
-		},
+		ds.Text { locale.t("control.capture.history_title"), style = "caption_strong" },
 	}, "menu") :: any)
 end)
 
@@ -2162,7 +2159,7 @@ local NeedsFloat = ui.component(function(props: { bottom: () -> number }): Node
 			w_full = true,
 			gap = "$space.2",
 			items = "center",
-			ui.text { locale.t("control.widget.needs"), text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.primary" },
+			ds.Text { locale.t("control.widget.needs"), style = "caption_strong" },
 			Counter { value = function(): number
 				return tally.needs(false)
 			end, text_size = "$font.size.xs", color = "$text.secondary" },
@@ -2218,18 +2215,17 @@ local NeedsFloat = ui.component(function(props: { bottom: () -> number }): Node
 			items = "center",
 			rounded = "$radius.full",
 			pointer_events = "auto",
+			focus = control.ring,
 			on_click = function()
 				M.needs_min:set(false)
 			end,
 			status.StatusIcon { kind = "input", size = 14 },
-			ui.text {
+			ds.Text {
 				function(): string
 					return locale.s("control.head.needs", { n = tally.needs(false) })
 				end,
+				style = "caption_strong",
 				tabular = true,
-				text_size = "$font.size.sm",
-				weight = "$font.weight.medium",
-				color = "$text.primary",
 			},
 		}, "menu") :: any)
 	end
@@ -2287,15 +2283,14 @@ Invitation = function(): Node
 			gap = "$space.3",
 			ui.div { color = "$text.tertiary", pb = "$space.1", Icon { name = "bot", size = 32 } },
 			ds.Text { locale.t("control.invite.title"), style = "heading" },
-			ui.text {
+			ds.Text {
 				locale.t("control.invite.body"),
+				style = "body",
+				tone = "secondary",
 				class = "control-invite-body",
 				w_full = true,
 				wrap = true,
 				align = "center",
-				text_size = "$font.size.md",
-				line_height = "$font.line.md",
-				color = "$text.secondary",
 			},
 			ui.div { h = "$space.2" },
 			ds.Button {
@@ -2329,8 +2324,8 @@ HistoryPanel = ui.component(function(props: { w: () -> number }): Node
 			w_full = true,
 			gap = "$space.2",
 			items = "center",
-			ui.div { color = "$text.tertiary", Icon { name = "clock-circle", size = 14 } },
-			ui.text { locale.t("control.capture.history_title"), text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.primary" },
+			ui.div { color = "$text.tertiary", Icon { name = "clock-circle", size = "sm" } },
+			ds.Text { locale.t("control.capture.history_title"), style = "caption_strong" },
 			ui.div { grow = 1 },
 			IconButton {
 				id = "control-history-close",
