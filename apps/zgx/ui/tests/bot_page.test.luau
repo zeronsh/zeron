@@ -4,7 +4,7 @@
 -- opens on its conversation, its panel shut; its head says what it is, when
 -- it next starts and what it can use, each chip opening its tab of the
 -- chat's panel (screens/orchestrator/panel_tabs); the panel's home lists
--- what the bot has (an orchestrator opens on its Tasks and Crew); Runs
+-- what the bot has (an orchestrator's, its Tasks and Crew too); Runs
 -- when, Can use and Memory say their part and change it; the keys reach a
 -- chip and the tab it opens. And the three doors: New bot from one
 -- sentence, Make it a bot… on a chat, Give it a crew.
@@ -119,7 +119,7 @@ test("bot page: a head chip opens the panel on its tab", function()
 	expect(app:has('#panel-strip >> role:tab "Can use"')).to_be(true)
 end)
 
-test("bot page: its panel's home lists what it has, each a tab; an orchestrator opens on Tasks and Crew", function()
+test("bot page: its panel's home lists what it has, each a tab; an orchestrator's has its Tasks and Crew", function()
 	local app = open()
 	app:click(PANEL)
 	settle(app)
@@ -141,15 +141,12 @@ test("bot page: its panel's home lists what it has, each a tab; an orchestrator 
 	app:click("#bot-open-runs")
 	settle(app)
 	expect(app:count('#panel-strip >> role:tab "Runs when"')).to_be(1)
-	-- An orchestrator, shown for the first time: its panel open on its
-	-- Tasks, its Crew beside them; its home has both.
+	-- An orchestrator opens on its conversation, as any chat does; its
+	-- panel's home has its Tasks and Crew.
 	app:command("bot.orch")
 	settle(app)
-	expect(panel_open(app, "orc-orch")).to_be(true)
-	expect(app:has('#panel-strip >> role:tab "Tasks"')).to_be(true)
-	expect(app:has('#panel-strip >> role:tab "Crew"')).to_be(true)
-	expect(shown(app, "#orch-panel-tasks")).to_be(true)
-	app:click('#panel-strip >> role:button "New Tab"')
+	expect(panel_open(app, "orc-orch")).to_be(false)
+	app:click(PANEL)
 	settle(app)
 	expect(shown(app, "#bot-open-tasks")).to_be(true)
 	expect(shown(app, "#bot-open-crew")).to_be(true)

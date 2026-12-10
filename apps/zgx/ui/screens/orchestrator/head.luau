@@ -97,14 +97,6 @@ local Band = ui.component(function(props: { bot: string }): Node
 	end
 	local width = ui.use_state(1200)
 
-	-- An orchestrator's first showing: its panel open on its Tasks.
-	ui.effect(function()
-		if bot() then
-			ui.after(0, function()
-				tabs.seed(id)
-			end)
-		end
-	end)
 	-- Just made here (screens/orchestrator/actions): its composer takes the
 	-- keys once the dialog has gone.
 	ui.effect(function()

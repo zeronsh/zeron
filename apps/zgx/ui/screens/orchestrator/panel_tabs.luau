@@ -16,8 +16,6 @@
 --                                  for a tab of plugin "orchestrators")
 --   tabs.Home { session }          the panel home's rows for a bot's chat
 --   tabs.is_bot(chat)              whether a chat is a bot's own (tracked)
---   tabs.seed(bot)                 an orchestrator's first showing here: its
---                                  panel open on its Tasks
 
 local ds = require("@ds")
 local locale = require("@ds/locale")
@@ -142,23 +140,6 @@ function M.open(bot: string?, kind: string, extra: { [string]: any }?)
 			v.toggle_expanded()
 		end
 	end
-end
-
--- An orchestrator shown here for the first time: its panel open on its
--- Tasks, its Crew beside them (a bot's stays shut until asked for). Once:
--- closed after, it stays closed.
-local seeded = ui.state("orch_panel_seeded", {} :: { [string]: boolean })
-function M.seed(bot: string)
-	if seeded:peek()[bot] or not crewed(bot) then
-		return
-	end
-	seeded:set_key(bot, true)
-	local state = require("@app/screens/panel/state")
-	if panel() == nil or #state.of(`chat:{bot}`).tabs > 0 then
-		return
-	end
-	M.open(bot, "crew")
-	M.open(bot, "tasks")
 end
 
 -- A bot's tab's content, scrolled.
