@@ -303,6 +303,7 @@ impl EngineRpc {
             harness,
             model,
             owner.as_ref().map(|o| (o.id.as_str(), ChildKind::Crew)),
+            None,
         )?;
         // Bound to its card, or not made at all: a start refused at the
         // last moment (the card handed on meanwhile) takes its thread back.

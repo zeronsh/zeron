@@ -125,6 +125,17 @@ pub trait ActionGate: Send + Sync {
             .map(|(server, tool, read_only)| self.off(chat_id, server, tool, *read_only))
             .collect()
     }
+
+    /// The most a run of `chat_id`'s turn may do (sandbox, access): the
+    /// strictest of the bots that judge it, and of `also` (the bots a
+    /// message about to join it was sent for). `None`: no bot's.
+    fn ceiling(
+        &self,
+        _chat_id: &str,
+        _also: &[String],
+    ) -> Option<(zeron_proto::SandboxLevel, zeron_proto::AccessMode)> {
+        None
+    }
 }
 
 struct InFlightCall {

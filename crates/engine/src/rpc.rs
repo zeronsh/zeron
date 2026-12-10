@@ -3854,9 +3854,9 @@ impl EngineRpc {
                         }
                         crew_messages::BotSend::Held { mark } => {
                             // (Kept with its stamp: it runs as the bot's
-                            // message once its bot is resumed.)
+                            // message once its bot is resumed. The queue
+                            // isn't held: what is queued behind it goes on.)
                             let text = text.clone();
-                            self.doc_host.hold_queue(&p.chat_id);
                             let id = self
                                 .doc_host
                                 .queue_injected(
@@ -4228,7 +4228,6 @@ impl EngineRpc {
                 let (injected, text) = match self.bot_send(&p.chat_id, &p.text)? {
                     crew_messages::BotSend::Send { mark, text } => (mark, text.unwrap_or(p.text)),
                     crew_messages::BotSend::Held { mark } => {
-                        self.doc_host.hold_queue(&p.chat_id);
                         held = true;
                         (mark, p.text)
                     }

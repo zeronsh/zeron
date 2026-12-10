@@ -182,6 +182,16 @@ impl Turns {
         panic!("never: the turn ended");
     }
 
+    /// End run `run` only: the turn queued behind it starts. Its index.
+    pub(super) async fn next(&self, run: usize) -> usize {
+        let after = self.count();
+        if let Some(feed) = self.runs.lock().unwrap()[run].1.take() {
+            let _ = feed.send(AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: None });
+        }
+        until(|| self.count() > after, "the next turn started").await;
+        after
+    }
+
     /// What run `run` was handed, as the harness received it.
     pub(super) fn request(&self, run: usize) -> RunRequest {
         self.runs.lock().unwrap()[run].0.clone()

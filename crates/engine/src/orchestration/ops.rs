@@ -15,7 +15,7 @@ use zeron_proto::orchestration::{
     Orchestrator, OrchestratorKind, WorkItemPatch, WorkState, seed_hue,
 };
 use zeron_proto::orchestration::flow::RunState;
-use zeron_proto::{ChatConfig, ChildKind, SandboxLevel, SessionStatus, agent_messages};
+use zeron_proto::{AccessMode, ChatConfig, ChildKind, SandboxLevel, SessionStatus, agent_messages};
 use zeron_rpc::{Caller, RpcError};
 
 use super::comms::YOU;
@@ -103,6 +103,15 @@ impl EngineRpc {
         let op: OrchestrateOp = serde_json::from_value(params)
             .map_err(|e| RpcError::BadParams(format!("Orchestrate: {e}")))?;
         let who = self.current_who()?;
+        // (Another device is the person only when it is one of theirs: a
+        // Cloud machine, or one this device doesn't know, isn't.)
+        if let Caller::Peer { device } = zeron_rpc::caller()
+            && !device.is_some_and(|d| crate::orchestration::actions::person_device(self, &d))
+        {
+            return Err(failed(
+                "Only the person's own devices change bots and orchestration, never a Cloud machine",
+            ));
+        }
         permitted(&who, &op, self)?;
         self.run_op(&who, op).await
     }
@@ -120,6 +129,7 @@ impl EngineRpc {
                 device_id,
                 harness,
                 model,
+                access,
                 crew,
                 prompt,
                 request_id,
@@ -142,6 +152,7 @@ impl EngineRpc {
                     device_id,
                     harness,
                     model,
+                    access: access.unwrap_or(AccessMode::Supervised),
                     // (Absent: a crew, as every caller from before bots means.)
                     crew: match crew {
                         Some(CrewChoice::On(false)) => None,
@@ -1299,6 +1310,7 @@ impl EngineRpc {
             new.harness,
             new.model,
             None,
+            Some(new.access),
         )?;
         self.workspace_host()
             .rename_chat(&id, &name)
@@ -1332,9 +1344,10 @@ impl EngineRpc {
     }
 
     /// A chat created through `createChat` (the agent gate caps an agent's),
-    /// in `space_id`, else on `device_id`, else here. A crew thread runs
-    /// with no more than its orchestrator's sandbox and access, whoever
-    /// starts it.
+    /// in `space_id`, else on `device_id`, else here, in `access` (`None`:
+    /// Full access). A crew thread runs with no more than its
+    /// orchestrator's sandbox and access, whoever starts it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_chat_for(
         &self,
         chat_id: &str,
@@ -1343,13 +1356,14 @@ impl EngineRpc {
         harness: Option<String>,
         model: Option<String>,
         parent: Option<(&str, ChildKind)>,
+        access: Option<AccessMode>,
     ) -> Result<(), RpcError> {
         let harness = match harness.as_deref().filter(|h| !h.trim().is_empty()) {
             Some(slug) => zeron_proto::HarnessId::from_slug(slug)
                 .ok_or_else(|| RpcError::BadParams(format!("Unknown harness {slug}")))?,
             None => self.doc_host_ref().default_harness(),
         };
-        let (mut sandbox, mut access) = (SandboxLevel::WorkspaceWrite, Default::default());
+        let (mut sandbox, mut access) = (SandboxLevel::WorkspaceWrite, access.unwrap_or_default());
         if let Some((orchestrator, ChildKind::Crew)) = parent
             && let Ok(Some(row)) = self.workspace_host().chat(orchestrator)
             && let Some(ceiling) = row.config
@@ -1402,6 +1416,8 @@ pub(crate) struct NewOrchestrator {
     pub device_id: Option<String>,
     pub harness: Option<String>,
     pub model: Option<String>,
+    /// Its chat's access mode.
+    pub access: AccessMode,
     /// `None`: a bot without a crew.
     pub crew: Option<CrewPolicy>,
 }

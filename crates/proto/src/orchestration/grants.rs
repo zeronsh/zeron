@@ -270,6 +270,12 @@ pub struct HeldAction {
     /// strictest of all of them is what it is judged by again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bots: Vec<String>,
+    /// That turn's taint (`"external"`: an outside event started it) and
+    /// hops: what the turn its answer starts carries on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hops: Option<u8>,
     /// A flow's action step it is: the step's card, which its result ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_id: Option<String>,
@@ -310,14 +316,11 @@ pub struct Resolution {
 
 /// The digest of a call as the person is shown it: what Approve checks.
 pub fn digest(server: &str, tool: &str, args: &Value) -> String {
-    // (FNV-1a over the call's canonical JSON: a check that it is the same
-    // call, not a secret.)
+    // (SHA-256 over the call's JSON, in hex: two calls that differ don't
+    // share one, however they were made to.)
+    use sha2::Digest as _;
     let text = serde_json::json!({ "server": server, "tool": tool, "args": args }).to_string();
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in text.bytes() {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{h:016x}")
+    format!("{:x}", sha2::Sha256::digest(text.as_bytes()))
 }
 
 /// The person's answer to a held action.
@@ -394,6 +397,7 @@ mod tests {
         let d = digest("gmail", "send", &serde_json::json!({ "to": "a" }));
         assert_eq!(d, digest("gmail", "send", &serde_json::json!({ "to": "a" })));
         assert_ne!(d, digest("gmail", "send", &serde_json::json!({ "to": "b" })));
+        assert_eq!(d.len(), 64);
     }
 
     #[test]

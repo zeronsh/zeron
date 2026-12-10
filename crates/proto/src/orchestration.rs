@@ -2325,6 +2325,10 @@ pub enum OrchestrateOp {
         harness: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// Its chat's access mode (the account's default, as the app holds
+        /// it). Absent: Supervised, every command asked first.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access: Option<crate::AccessMode>,
         /// `false`: a bot without a crew. `true`, or a crew policy: an
         /// orchestrator with one. Absent: an orchestrator with a crew, as
         /// every caller from before bots means.
