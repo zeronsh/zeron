@@ -1323,8 +1323,10 @@
           "n_failed": "{n} failed",
           "n_now": "{n} now",
           "n_review": "{n} in review",
-          "n_blocked": "{n} blocked"
-        }
+          "n_blocked": "{n} blocked",
+          "next_start": "Next start {when}"
+        },
+        "pivot_bots": "Bot hubs"
       },
       "machines": {
         "running": "{n} running",
@@ -5648,6 +5650,12 @@
       "limits_hint": "A fuse: past it, it waits for tomorrow. Changing it isn't available yet.",
       "archive": "Archive",
       "archive_hint": "Out of the sidebar, kept with everything it has."
+    },
+    "board": {
+      "filter": "Bots",
+      "all": "All bots",
+      "none": "No bot",
+      "fact": "Bot"
     }
   }
 }

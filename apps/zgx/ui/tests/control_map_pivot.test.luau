@@ -60,7 +60,7 @@ for _, size in SIZES do
 		app:click(`{PIVOT} >> role:radio "Machine hubs"`)
 		app:frames(20)
 		expect(app:state("control_map_force_pivot")).to_be("machine")
-		app:click(`{PIVOT} >> role:radio "Orchestrator hubs"`)
+		app:click(`{PIVOT} >> role:radio "Bot hubs"`)
 		app:frames(20)
 		expect(app:state("control_map_force_pivot")).to_be("orchestrator")
 		expect(was ~= nil).to_be(true)

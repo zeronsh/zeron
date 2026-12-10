@@ -137,7 +137,7 @@ test("orch board: the filter's menu names every orchestrator; one chosen, its ca
 	local app = board()
 	app:click("#orch-board-filter")
 	app:frames(10)
-	expect(app:has('role:menuitemcheckbox "All orchestrators"')).to_be(true)
+	expect(app:has('role:menuitemcheckbox "All bots"')).to_be(true)
 	for _, name in { "Zeron fixes", "Exnomic VPN", "CI speed" } do
 		expect(app:has(`role:menuitemcheckbox "{name}"`)).to_be(true)
 	end
@@ -155,11 +155,11 @@ test("orch board: the filter's menu names every orchestrator; one chosen, its ca
 	-- All of them again.
 	app:click("#orch-board-filter")
 	app:frames(10)
-	app:click('role:menuitemcheckbox "All orchestrators"')
+	app:click('role:menuitemcheckbox "All bots"')
 	app:frames(20)
 	expect(app:state("filter")).to_be_nil()
 	expect(tab_count(app, "All tasks")).to_be("11")
-	expect(app:has('#orch-board-filter >> "Orchestrators"')).to_be(true)
+	expect(app:has('#orch-board-filter >> "Bots"')).to_be(true)
 	expect(app:error()).to_be_nil()
 end)
 

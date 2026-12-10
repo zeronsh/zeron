@@ -158,7 +158,7 @@ M.Detail = ui.component(function(props: Props): Node
 		FadeText {
 			function(): string
 				local o = owner:get()
-				return if o then o.name or "" else locale.s("orch.board.no_orchestrator")
+				return if o then o.name or "" else locale.s("bots.board.none")
 			end,
 			min_w = 0,
 			style = "caption",
@@ -716,7 +716,7 @@ M.Detail = ui.component(function(props: Props): Node
 		min_w = 0,
 		gap = "$zeron.space.hair",
 		fact("orch.board.fact.status", nil, status_fact),
-		fact("orch.board.fact.orchestrator", function(): boolean
+		fact("bots.board.fact", function(): boolean
 			return owner:get() ~= nil
 		end, ui.row { min_h = 20, items = "center", min_w = 0, FadeText {
 			function(): string

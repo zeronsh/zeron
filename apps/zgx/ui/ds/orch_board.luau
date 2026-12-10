@@ -743,12 +743,12 @@ local OrchBoard = ui.component(function(props: Props): Node
 		end
 		return (ContextMenu {
 			open = filter_open,
-			label = locale.t("orch.board.filter"),
+			label = locale.t("bots.board.filter"),
 			shrink = 0,
 			items = function(): { any }?
 				local entries: { any } = {
 					{
-						label = locale.s("orch.board.all_orchestrators"),
+						label = locale.s("bots.board.all"),
 						checked = function(): boolean
 							return ctx.filter() == nil
 						end,
@@ -794,7 +794,7 @@ local OrchBoard = ui.component(function(props: Props): Node
 			ui.button {
 				id = "orch-board-filter",
 				class = "orch-board-filter",
-				label = locale.t("orch.board.filter"),
+				label = locale.t("bots.board.filter"),
 				h = control.SCALE.sm,
 				px = "$space.2",
 				gap = "$space.2",
@@ -820,7 +820,7 @@ local OrchBoard = ui.component(function(props: Props): Node
 				FadeText {
 					function(): string
 						local o = chosen()
-						return if o then o.name else locale.s("orch.board.filter")
+						return if o then o.name else locale.s("bots.board.filter")
 					end,
 					max_w = 180,
 					style = "caption_strong",

@@ -389,6 +389,8 @@ return {
 	["ds.sidebar.bots"] = "Bots",
 	["ds.sidebar.new_bot"] = "New bot",
 	["ds.sidebar.bot_actions"] = "Bot actions",
+	["ds.orch.map.pivot_bots"] = "Bot hubs",
+	["ds.orch.map.card.next_start"] = "Next start {when}",
 	["ds.orch.action.on"] = "on {machine}",
 	["ds.orch.action.expires"] = "Expires in {t}",
 	["ds.orch.action.expired_short"] = "Expired",

@@ -596,7 +596,7 @@ test("board actions: the filter menu says a project only under two orchestrators
 	local app = board()
 	app:click("#orch-board-filter")
 	app:frames(20)
-	for _, name in { "All orchestrators", "Zeron fixes", "Exnomic VPN", "CI speed" } do
+	for _, name in { "All bots", "Zeron fixes", "Exnomic VPN", "CI speed" } do
 		expect(`{name} {app:has(`role:menuitem "{name}"`)}`).to_be(`{name} true`)
 	end
 	expect(app:count("role:menu >> .menu-row-detail")).to_be(0)

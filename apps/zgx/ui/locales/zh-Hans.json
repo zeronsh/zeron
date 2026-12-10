@@ -1324,6 +1324,7 @@
           "n_now": "{n} 个进行中",
           "n_review": "{n} 个待审核",
           "n_blocked": "{n} 个受阻",
+          "next_start": "下次启动 {when}",
           "idle": "Idle",
           "last_step": "last step {ago}",
           "eta": "about {eta} left",
@@ -1355,6 +1356,7 @@
           "ago": "{ago} ago",
           "seconds": "{n}s"
         },
+        "pivot_bots": "机器人枢纽",
         "pivot": "Hubs",
         "pivot_orchestrators": "Orchestrator hubs",
         "pivot_machines": "Machine hubs",
@@ -5650,6 +5652,12 @@
       "limits_hint": "一道保险：超过后它会等到明天。暂时还不能更改。",
       "archive": "归档",
       "archive_hint": "从侧边栏移出，保留它的一切。"
+    },
+    "board": {
+      "filter": "机器人",
+      "all": "所有机器人",
+      "none": "无机器人",
+      "fact": "机器人"
     }
   }
 }

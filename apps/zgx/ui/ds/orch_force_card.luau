@@ -515,7 +515,11 @@ function M.Card(props: Props): Node
 			tone = "primary",
 			w_full = true,
 		},
-		facts(function(): { string }
+		-- (A crew's, only for one that has a crew; a bot's next start.)
+		ui.show(function(): boolean
+			local x = n()
+			return x == nil or x.crewed ~= false
+		end, facts(function(): { string }
 			local t = tallies()
 			return {
 				locale.s("ds.orch.map.card.crew_label"),
@@ -523,7 +527,15 @@ function M.Card(props: Props): Node
 				locale.s("ds.orch.map.card.n_idle", { n = t.idle }),
 				locale.s("ds.orch.map.card.n_failed", { n = t.failed }),
 			}
-		end, "orch-force-card-crew", "$text.secondary"),
+		end, "orch-force-card-crew", "$text.secondary")),
+		ui.show(function(): boolean
+			local x = n()
+			return x ~= nil and type(x.next_due) == "number"
+		end, facts(function(): { string }
+			local x = n()
+			local due = x and x.next_due
+			return if type(due) == "number" then { locale.s("ds.orch.map.card.next_start", { when = locale.when(due) }) } else {}
+		end, "orch-force-card-next", "$text.secondary")),
 		facts(function(): { string }
 			local t = tallies()
 			return {
