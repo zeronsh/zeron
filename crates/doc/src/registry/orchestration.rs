@@ -20,8 +20,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Map;
 use zeron_proto::orchestration::flow::{Flow, FlowRun, RunState};
 use zeron_proto::orchestration::{
-    Ask, AskState, BoardCard, CrewMember, Dump, Grants, OrchestrationSettings, OrchestrationState, Orchestrator, Progress,
-    Route, Trigger, TriggerLogEntry, TriggerState, WorkItem,
+    ActionHead, Ask, AskState, BoardCard, CrewMember, CrewPolicy, Dump, Grants, Limits, OrchestrationSettings,
+    OrchestrationState, Orchestrator, Progress, Route, Trigger, TriggerLogEntry, TriggerState, WorkItem,
 };
 
 use super::*;
@@ -61,8 +61,19 @@ pub const KIND_TRIGGER_LOGS: &str = "triggerLogs";
 /// The most lines a trigger's log keeps.
 pub const TRIGGER_LOG_MAX: usize = 50;
 
+/// What makes a bot more than an orchestrator row (its grants, its fuses,
+/// and whether it has a crew), keyed by its id; the account's default
+/// grants (one row, [`DEFAULTS_ROW`]); and each ask's held action, keyed by
+/// the ask's id. Kinds of their own, not fields of those rows: a build from
+/// before bots writes those rows back without the fields it doesn't know.
+pub const KIND_BOTS: &str = "bots";
+pub const KIND_GRANT_DEFAULTS: &str = "grantDefaults";
+pub const KIND_ASK_ACTIONS: &str = "askActions";
+/// The default grants' row id.
+pub const DEFAULTS_ROW: &str = "defaults";
+
 /// Every orchestration kind (publishers watch their versions together).
-pub const ORCHESTRATION_KINDS: [&str; 11] = [
+pub const ORCHESTRATION_KINDS: [&str; 14] = [
     KIND_ORCHESTRATORS,
     KIND_CREW,
     KIND_WORK_ITEMS,
@@ -74,6 +85,9 @@ pub const ORCHESTRATION_KINDS: [&str; 11] = [
     KIND_TRIGGER_STATES,
     KIND_FLOWS,
     KIND_FLOW_RUNS,
+    KIND_BOTS,
+    KIND_GRANT_DEFAULTS,
+    KIND_ASK_ACTIONS,
 ];
 
 /// The ended runs of each flow the state carries, newest first (every live
@@ -129,6 +143,70 @@ impl Entity for Orchestrator {
     fn row_id(&self) -> &str {
         &self.id
     }
+
+    /// Without what its [`BotRow`] keeps.
+    fn to_fields(&self) -> Map<String, Value> {
+        let mut map = match serde_json::to_value(self) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        map.remove("grants");
+        map.remove("limits");
+        map
+    }
+}
+
+/// What an orchestrator row is joined with to be a bot: whether it has a
+/// crew (an older build writes its row back with a crew policy, which a
+/// bot without one ignores), its grants and its fuses.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BotRow {
+    id: String,
+    crew: bool,
+    #[serde(default)]
+    grants: Grants,
+    #[serde(default)]
+    limits: Limits,
+}
+
+impl Entity for BotRow {
+    const KIND: &'static str = KIND_BOTS;
+    const REQUIRED: &'static [&'static str] = &["id", "crew"];
+    fn row_id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// The account's default grants as their row holds them.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+struct DefaultsRow {
+    id: String,
+    #[serde(default)]
+    grants: Grants,
+}
+
+impl Entity for DefaultsRow {
+    const KIND: &'static str = KIND_GRANT_DEFAULTS;
+    const REQUIRED: &'static [&'static str] = &["id"];
+    fn row_id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// An ask's held action as its row holds it.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+struct AskActionRow {
+    id: String,
+    action: ActionHead,
+}
+
+impl Entity for AskActionRow {
+    const KIND: &'static str = KIND_ASK_ACTIONS;
+    const REQUIRED: &'static [&'static str] = &["id", "action"];
+    fn row_id(&self) -> &str {
+        &self.id
+    }
 }
 
 impl Entity for CrewMember {
@@ -163,17 +241,24 @@ impl Entity for Ask {
     fn row_id(&self) -> &str {
         &self.id
     }
+
+    /// Without its action, kept in its [`AskActionRow`].
+    fn to_fields(&self) -> Map<String, Value> {
+        let mut map = match serde_json::to_value(self) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        map.remove("action");
+        map
+    }
 }
 
-/// The settings as their row holds them: the settings, the account's
-/// default grants (one field) and the row's id.
+/// The settings as their row holds them: the settings and the row's id.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 struct SettingsRow {
     id: String,
     #[serde(flatten)]
     settings: OrchestrationSettings,
-    #[serde(default, skip_serializing_if = "Grants::is_default")]
-    defaults: Grants,
 }
 
 impl Entity for SettingsRow {
@@ -310,6 +395,14 @@ impl Entity for Dump {
         );
         fields
     }
+}
+
+/// `ask` with its held action from `actions`, when it has one.
+fn joined_ask(mut ask: Ask, actions: &std::collections::HashMap<String, ActionHead>) -> Ask {
+    if let Some(action) = actions.get(&ask.id) {
+        ask.action = Some(action.clone());
+    }
+    ask
 }
 
 /// Decode `fields` as `T`, passing over any field that doesn't read; `None`
@@ -464,17 +557,49 @@ impl RegistryDoc {
 
     // ── orchestrators ───────────────────────────────────────────────────────
 
+    /// Its row, and its [`BotRow`].
     pub fn upsert_orchestrator(&mut self, orchestrator: &Orchestrator) {
         self.write_entity(orchestrator);
+        let bot = BotRow {
+            id: orchestrator.id.clone(),
+            crew: orchestrator.crew.is_some(),
+            grants: orchestrator.grants.clone(),
+            limits: orchestrator.limits.clone(),
+        };
+        let known = self.read_entity::<BotRow>(&bot.id);
+        // (A row from before bots, never touched by this build: its crew is
+        // its row's; nothing to write until it says something new.)
+        let unchanged = known.as_ref().map_or(bot.crew && bot.grants.is_default() && bot.limits.is_default(), |k| {
+            k.crew == bot.crew && k.grants == bot.grants && k.limits == bot.limits
+        });
+        if !unchanged {
+            self.write_entity(&bot);
+        }
+    }
+
+    /// `orchestrator` with its [`BotRow`]'s.
+    fn joined(&self, mut orchestrator: Orchestrator) -> Orchestrator {
+        if let Some(bot) = self.read_entity::<BotRow>(&orchestrator.id) {
+            orchestrator.crew = match (bot.crew, orchestrator.crew) {
+                (false, _) => None,
+                (true, crew) => Some(crew.unwrap_or_default()),
+            };
+            orchestrator.grants = bot.grants;
+            orchestrator.limits = bot.limits;
+        } else {
+            // (A row from before bots: an orchestrator with its crew.)
+            orchestrator.crew = Some(orchestrator.crew.unwrap_or_else(CrewPolicy::default));
+        }
+        orchestrator
     }
 
     pub fn orchestrator(&self, id: &str) -> Option<Orchestrator> {
-        self.read_entity(id)
+        self.read_entity(id).map(|o| self.joined(o))
     }
 
     /// Oldest first.
     pub fn read_orchestrators(&self) -> Vec<Orchestrator> {
-        let mut all: Vec<Orchestrator> = self.read_entities();
+        let mut all: Vec<Orchestrator> = self.read_entities::<Orchestrator>().into_iter().map(|o| self.joined(o)).collect();
         all.sort_by(|a, b| {
             a.created_at
                 .cmp(&b.created_at)
@@ -567,10 +692,18 @@ impl RegistryDoc {
     /// The asks `pick` takes, oldest first (only those are copied; every
     /// ask the registry holds is passed to `pick`, closed long ago or not).
     pub fn asks_where(&self, pick: impl Fn(&Ask) -> bool) -> Vec<Ask> {
+        let actions = self.ask_actions();
         self.read_entities_with(|rows: &std::collections::HashMap<String, Ask>| {
-            let mut out: Vec<Ask> = rows.values().filter(|a| pick(a)).cloned().collect();
+            let mut out: Vec<Ask> = rows.values().map(|a| joined_ask(a.clone(), &actions)).filter(|a| pick(a)).collect();
             out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
             out
+        })
+    }
+
+    /// Every ask's held action, by the ask's id.
+    fn ask_actions(&self) -> std::collections::HashMap<String, ActionHead> {
+        self.read_entities_with(|rows: &std::collections::HashMap<String, AskActionRow>| {
+            rows.values().map(|r| (r.id.clone(), r.action.clone())).collect()
         })
     }
 
@@ -636,17 +769,25 @@ impl RegistryDoc {
 
     // ── asks ────────────────────────────────────────────────────────────────
 
+    /// Its row, and its held action's (never cleared: an ask read without
+    /// it keeps it).
     pub fn upsert_ask(&mut self, ask: &Ask) {
         self.write_entity(ask);
+        if let Some(action) = &ask.action {
+            self.write_entity(&AskActionRow { id: ask.id.clone(), action: action.clone() });
+        }
     }
 
     pub fn ask(&self, id: &str) -> Option<Ask> {
-        self.read_entity(id)
+        let mut ask: Ask = self.read_entity(id)?;
+        ask.action = self.read_entity::<AskActionRow>(id).map(|r| r.action);
+        Some(ask)
     }
 
     /// Oldest first.
     pub fn read_asks(&self) -> Vec<Ask> {
-        let mut all: Vec<Ask> = self.read_entities();
+        let actions = self.ask_actions();
+        let mut all: Vec<Ask> = self.read_entities::<Ask>().into_iter().map(|a| joined_ask(a, &actions)).collect();
         all.sort_by(|a, b| {
             a.created_at
                 .cmp(&b.created_at)
@@ -701,8 +842,7 @@ impl RegistryDoc {
 
     /// Write the profile's orchestration settings.
     pub fn upsert_orchestration_settings(&mut self, settings: &OrchestrationSettings) {
-        let defaults = self.default_grants();
-        self.write_entity(&SettingsRow { id: SETTINGS_ROW.to_owned(), settings: settings.clone(), defaults });
+        self.write_entity(&SettingsRow { id: SETTINGS_ROW.to_owned(), settings: settings.clone() });
     }
 
     /// The profile's orchestration settings (the defaults until written).
@@ -710,15 +850,14 @@ impl RegistryDoc {
         self.read_entity::<SettingsRow>(SETTINGS_ROW).map(|row| row.settings.migrated()).unwrap_or_default()
     }
 
-    /// Write the account's default grants (in the settings row).
+    /// Write the account's default grants.
     pub fn set_default_grants(&mut self, defaults: &Grants) {
-        let settings = self.read_entity::<SettingsRow>(SETTINGS_ROW).map(|row| row.settings).unwrap_or_default();
-        self.write_entity(&SettingsRow { id: SETTINGS_ROW.to_owned(), settings, defaults: defaults.clone() });
+        self.write_entity(&DefaultsRow { id: DEFAULTS_ROW.to_owned(), grants: defaults.clone() });
     }
 
     /// The account's default grants (none until written).
     pub fn default_grants(&self) -> Grants {
-        self.read_entity::<SettingsRow>(SETTINGS_ROW).map(|row| row.defaults).unwrap_or_default()
+        self.read_entity::<DefaultsRow>(DEFAULTS_ROW).map(|row| row.grants).unwrap_or_default()
     }
 
     // ── triggers ────────────────────────────────────────────────────────────
@@ -851,6 +990,7 @@ impl RegistryDoc {
     /// and the closed ones from the last [`CLOSED_ASKS_IN_STATE_DAYS`] or among
     /// the newest [`CLOSED_ASKS_IN_STATE_AT_LEAST`] closed.
     pub fn read_current_asks(&self, now: DateTime<Utc>) -> Vec<Ask> {
+        let actions = self.ask_actions();
         let since = now - chrono::TimeDelta::days(CLOSED_ASKS_IN_STATE_DAYS);
         let closed_at = |a: &Ask| a.answered_at.or(a.updated_at).unwrap_or(a.created_at);
         self.read_entities_with(|rows: &std::collections::HashMap<String, Ask>| {
@@ -866,6 +1006,9 @@ impl RegistryDoc {
             asks.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
             asks
         })
+        .into_iter()
+        .map(|a| joined_ask(a, &actions))
+        .collect()
     }
 
     /// Everything, as `WatchOrchestration` sends it: the newest
@@ -903,6 +1046,79 @@ mod tests {
 
     fn ts(ms: i64) -> DateTime<Utc> {
         DateTime::from_timestamp_millis(ms).unwrap()
+    }
+
+    /// A row as a build from before bots writes it back: the fields its
+    /// types know, every other one cleared.
+    fn old_write<T: Serialize>(doc: &mut RegistryDoc, kind: &str, id: &str, value: &T) {
+        #[derive(Debug, Clone, Serialize, serde::Deserialize)]
+        struct Old(Map<String, Value>);
+        let fields = match serde_json::to_value(value).unwrap() {
+            Value::Object(map) => map,
+            _ => unreachable!(),
+        };
+        let current = doc.overlay_row(kind, id).map(|r| r.fields).unwrap_or_default();
+        let mut set: BTreeMap<String, Value> = fields.clone().into_iter().collect();
+        for key in current.keys() {
+            if !fields.contains_key(key) {
+                set.insert(key.clone(), Value::Null);
+            }
+        }
+        let hlc = doc.next_hlc();
+        doc.enqueue_ops(vec![RowOp { kind: kind.to_owned(), id: id.to_owned(), op: OpKind::Upsert, set: Some(set), hlc, clocks: None }]);
+    }
+
+    #[test]
+    fn an_older_builds_writes_keep_a_bots_grants_its_crewlessness_the_defaults_and_held_actions() {
+        let mut doc = RegistryDoc::new("dev-a");
+        let mut bot = orchestrator("b1");
+        bot.crew = None;
+        bot.grants.skills = Some(vec!["triage".into()]);
+        bot.limits.turns_per_day = Some(9);
+        doc.upsert_orchestrator(&bot);
+        let defaults = Grants { skills: Some(vec![]), ..Default::default() };
+        doc.set_default_grants(&defaults);
+        doc.upsert_orchestration_settings(&OrchestrationSettings::default());
+        // An older build renames it: its type has a crew policy, no grants.
+        let mut old = serde_json::to_value(&bot).unwrap();
+        old["name"] = json!("Renamed");
+        old["crew"] = json!({});
+        for gone in ["grants", "limits"] {
+            old.as_object_mut().unwrap().remove(gone);
+        }
+        old_write(&mut doc, KIND_ORCHESTRATORS, "b1", &old);
+        let read = doc.orchestrator("b1").unwrap();
+        assert_eq!(read.name, "Renamed");
+        assert!(read.crew.is_none(), "still a bot without a crew");
+        assert_eq!((read.grants, read.limits), (bot.grants.clone(), bot.limits.clone()));
+        // Its settings and an ask, written back without what it doesn't know.
+        old_write(&mut doc, KIND_SETTINGS, SETTINGS_ROW, &json!({ "id": SETTINGS_ROW, "crewAutoArchive": false }));
+        assert_eq!(doc.default_grants(), defaults);
+        let head = ActionHead {
+            id: "act".into(),
+            label: "send".into(),
+            server: "gmail".into(),
+            tool: "send".into(),
+            args_preview: json!({}),
+            exec_on: "dev-a".into(),
+            expires_at: ts(9_000),
+            digest: "d".into(),
+            state: ActionState::Held,
+            outcome: None,
+            truncated: false,
+        };
+        let ask: Ask = serde_json::from_value(json!({ "id": "a1", "fromChat": "b1", "kind": "approval", "question": "Send?",
+            "state": "open", "createdAt": "2026-12-10T08:00:00Z" })).unwrap();
+        doc.upsert_ask(&Ask { action: Some(head.clone()), ..ask.clone() });
+        old_write(&mut doc, KIND_ASKS, "a1", &json!({ "id": "a1", "fromChat": "b1", "kind": "approval", "question": "Send?",
+            "state": "open", "createdAt": "2026-12-10T08:00:00Z", "urgent": true }));
+        assert_eq!(doc.ask("a1").unwrap().action, Some(head.clone()));
+        assert_eq!(doc.read_orchestration().asks[0].action, Some(head));
+        // A row from before bots, with no bot row: an orchestrator.
+        let mut legacy = serde_json::to_value(orchestrator("o2")).unwrap();
+        legacy.as_object_mut().unwrap().remove("crew");
+        old_write(&mut doc, KIND_ORCHESTRATORS, "o2", &legacy);
+        assert!(doc.orchestrator("o2").unwrap().has_crew());
     }
 
     fn orchestrator(id: &str) -> Orchestrator {

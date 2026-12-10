@@ -225,6 +225,10 @@ pub struct ActionHead {
     /// The arguments as the person is shown them (long values cut).
     #[serde(default)]
     pub args_preview: Value,
+    /// Something in the preview was cut: the whole arguments are read with
+    /// the `heldArgs` op before approving.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
     /// The device that runs it once approved.
     pub exec_on: String,
     pub expires_at: DateTime<Utc>,

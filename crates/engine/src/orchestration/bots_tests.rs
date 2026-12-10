@@ -431,7 +431,7 @@ async fn grants_refuse_allow_or_hold_and_an_outside_event_makes_a_write_ask() {
         .await
         .unwrap();
     assert!(!core.orchestration.state().defaults.is_default());
-    op(&core, Caller::Local, json!({"op":"setGrants","orchestratorId":bot,"grants":{"connectors":{"gmail":{"tools":{"delete":"off"}}}}}))
+    op(&core, Caller::Local, json!({"op":"setGrants","orchestratorId":bot,"grants":{"connectors":{"gmail":{"writes":"allowed","tools":{"delete":"off"}}}}}))
         .await
         .unwrap();
     assert!(op(&core, agent(&bot), json!({"op":"setGrants","orchestratorId":bot,"grants":{}})).await.is_err());

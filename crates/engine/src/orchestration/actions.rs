@@ -241,6 +241,7 @@ fn hold(
             server: server.to_owned(),
             tool: tool.to_owned(),
             args_preview: preview(args),
+            truncated: preview(args) != *args,
             exec_on: rpc.orchestration().device_id().to_owned(),
             expires_at: held.expires_at,
             digest: held.digest.clone(),
