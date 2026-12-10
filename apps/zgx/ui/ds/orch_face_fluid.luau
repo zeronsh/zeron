@@ -5,7 +5,9 @@
 -- its light sits. Pen's uniforms (u_seed, u_hue_index, u_state…) are packed
 -- into the four vec4s a zgx fill reads:
 --   params[0]  u_orange      "#ee5e14"
---   params[1]  u_on_orange   "#ffffff"
+--   params[1]  r  the material: 0.25 pixel, else 1;  a  0.5 glass, else 1
+--              g  a change: where the state it leaves was in its loop (u_from_t, s)
+--              b  a change: where its own clock (shaderTime) starts (u_base, s)
 --   params[2]  the theme's ink ("$text.primary"): its lightness is u_night, so a
 --              face follows the theme of the subtree it sits in
 --   params[3]  x  u_seed + 2^20 × (u_hue_index + 1)
@@ -384,9 +386,9 @@ fn face(q: vec2<f32>) -> vec3<f32> {
 // (A tile's body costs little: two stops of its colour, a gloss, and what it is
 // doing drawn as one light. No fluid: at the sizes a tile shows, its turns were never seen.)
 // What it is doing, as one light over its body (0 to 1): thinking breathes at its middle; at
-// work, the kind of work shows: reading runs a line down it, writing draws a line of text,
-// searching sends out a ring, running a quick sheen, browsing a slow one, delegating two lights
-// leaving it. (Waiting keeps its own colour: its sign says it, `drawSign`.)
+// work, the kind of work shows: reading runs a line down it, searching sends out a ring, running
+// a quick sheen, browsing a slow one, delegating two lights leaving it. Writing has none: its
+// eyes and their rhythm say it. (Waiting keeps its own colour: its sign says it, `drawSign`.)
 fn tileMotif(q: vec2<f32>, st: f32, act: f32, t: f32) -> f32 {
 	if (st > 0.5 && st < 1.5) {
 		let br = 0.5 - 0.5 * cos(TAU * t / 3.2);
@@ -399,16 +401,9 @@ fn tileMotif(q: vec2<f32>, st: f32, act: f32, t: f32) -> f32 {
 		let d = (q.y - (0.42 - fract(t / 2.4) * 0.84)) / 0.045;
 		return exp(-d * d) * 0.50;
 	}
-	if (a > 1.5 && a < 2.5) {
-		// Writing: a line of text drawn under its eyes, left to right, then the next one; a soft
-		// light, never a spot (a bright cursor read as a stain on the face).
-		let c = fract(t / 1.5);
-		let x = -0.28 + 0.56 * c;
-		let row = -0.17 - 0.09 * floor(fract(t / 4.5) * 3.0);
-		let band = exp(-pow((q.y - row) / 0.024, 2.0));
-		let drawn = ss(-0.31, -0.27, q.x) * (1.0 - ss(x - 0.015, x + 0.015, q.x));
-		return band * drawn * 0.36 * (1.0 - ss(0.82, 1.0, c));
-	}
+	// (Writing's line of text under its eyes is gone: a face's clock holds still at its body, so
+	// it stayed a soft spot under the left eye, its pen's first stroke, floating there.)
+	if (a > 1.5 && a < 2.5) { return 0.0; }
 	if (a > 2.5 && a < 3.5) {
 		let c = fract(t / 1.8);
 		let d = (length(q) - c * 0.70) / 0.040;
@@ -622,9 +617,14 @@ fn saccade(t: f32) -> f32 {
 	if (t <= 0.0) { return 0.0; }
 	return cubeOut(t / 0.085) + 0.13 * sin(PI * clamp((t - 0.06) / 0.17, 0.0, 1.0));
 }
+// A blink: the lids fall fast, hold shut a beat and rise more slowly, easing out, as an eye opens
+// slower than it shuts. Shut from 70 to 130 ms, so pixel art's 12 frames a second always catch it
+// shut; open again by 320 ms.
 fn blinkCurve(t: f32) -> f32 {
-	if (t <= 0.0 || t > 0.34) { return 0.0; }
-	return easeInOut(t / 0.075) * (1.0 - cubeOut((t - 0.105) / 0.20));
+	if (t <= 0.0 || t >= 0.32) { return 0.0; }
+	if (t < 0.07) { return ss(0.0, 0.07, t); }
+	if (t < 0.13) { return 1.0; }
+	return 1.0 - cubeOut((t - 0.13) / 0.19);
 }
 fn blinkAt(T: f32, period: f32, s: f32) -> f32 {
 	let c = T / period + s * 7.0;
@@ -860,16 +860,24 @@ fn express(st: f32, f: f32) {
 	}
 }
 // At rest a face does almost nothing: movement means activity. Idle, it blinks now and then
-// in its own way (a slow blink, a double one); every other state at rest holds still (waiting
-// and done hop once as they begin, in the change). The clip starts and ends still; its length
-// is presence.luau's GESTURES.
+// in its own way; every other state at rest holds still (waiting and done hop once as they
+// begin, in the change). orch_face.luau's `BLINKS` picks when and which: a blink is its clip from
+// 0, a double one from 10 s (the second a touch lighter, as a second blink is). The clip starts
+// and ends still.
 fn rest(st: f32, f: f32, t: f32) -> f32 {
 	rGaze = vec2<f32>(0.0); rTilt = 0.0; rHop = 0.0; rSq = 0.0; rNarrow = 0.0;
 	if (st > 0.5) { return 0.0; }
+	let u = (t - select(0.0, 10.0, t >= 10.0)) * blinkPace(f);
+	if (t >= 10.0) { return max(blinkCurve(u), 0.9 * blinkCurve(u - 0.36)); }
+	return blinkCurve(u);
+}
+// How fast a face blinks: Quiet slowly and softly, Bold quick and hard, the rest as blinkCurve.
+// (orch_face.luau's BLINKS gives each its clip's length by the same.)
+fn blinkPace(f: f32) -> f32 {
 	let i = floor(f + 0.5);
-	if (i < 0.5) { return blinkCurve(t * 0.75); }
-	if (i < 1.5) { return max(blinkCurve(t), blinkCurve(t - 0.36)); }
-	return blinkCurve(t);
+	if (i < 0.5) { return 0.74; }
+	if (i > 4.5 && i < 5.5) { return 1.18; }
+	return 1.0;
 }
 // A face's own gesture, which it plays when the pointer comes over it (pose's "Noticed"):
 // a glance, a side-eye, a tilt, a hop, a nod. It sets the r* lanes and returns its blink.
@@ -900,12 +908,13 @@ fn character(f: f32, t: f32) -> f32 {
 	}
 	return blinkCurve(t);
 }
-// How each kind of work moves the eyes: a loop of its own (presence.luau's MOVES), still at rest.
+// How each kind of work moves the eyes: a loop of its own (orch_face.luau's MOVES), still at rest.
 fn actPose(T: f32, m: f32, s: f32, reach: f32, breath: f32) {
 	let a = floor(gAct + 0.5);
 	let moving = m > 0.5;
 	if (a < 1.5) {
-		// Reading: along a line, a little low, in four steps, then back to its start.
+		// Reading: along a line, a little low, in four steps, then back to its start, dipping to the
+		// next line on the way (and up again by the loop's end, so it meets itself).
 		let P = 2.4;
 		let tt = fract(T / P + s) * P;
 		let dur = P - 0.40;
@@ -914,18 +923,24 @@ fn actPose(T: f32, m: f32, s: f32, reach: f32, breath: f32) {
 		let into = (at - i) * (dur / 4.0);
 		let back = easeInOut((tt - dur) / 0.30);
 		let x = mix(-0.70 + 1.40 * (i + min(saccade(into), 1.08)) / 4.0, -0.70, back);
-		pGaze = select(vec2<f32>(0.20, -0.50), vec2<f32>(x * reach, -0.50 - 0.12 * back), moving);
+		let dip = select(0.0, bump((tt - dur) / 0.40), tt > dur);
+		pGaze = select(vec2<f32>(0.20, -0.50), vec2<f32>(x * reach, -0.50 - 0.12 * dip), moving);
 		pSq = m * (-0.006 * breath);
 		pTilt = m * 0.012 * x;
 		pX = m * 0.008 * x;
 	} else if (a < 2.5) {
-		// Writing: eyes down on its line, the pen's small strokes, a nod at each word.
+		// Writing: eyes down on its line, the pen's small strokes, a nod at each word, then back to
+		// the line's start. (A sprite nods a pixel down: smaller, a nod is lost to its grid.)
 		let P = 1.6;
 		let tt = fract(T / P + s) * P;
-		let stroke = sin(TAU * tt / 0.4);
-		let nod = bump(fract(tt / 0.8) / 0.25);
-		pGaze = select(vec2<f32>(-0.10, -0.75), vec2<f32>((-0.35 + 0.70 * tt / P + 0.10 * stroke) * reach, -0.75), moving);
-		pHop = m * 0.006 * nod;
+		let line = P - 0.30;
+		let on = min(tt, line);
+		let back = easeInOut((tt - line) / 0.30);
+		let stroke = sin(TAU * on / (line / 4.0));
+		let nod = select(bump(fract(on / (line / 2.0)) / 0.30), 0.0, tt >= line);
+		let x = mix(-0.35 + 0.70 * on / line + 0.10 * stroke, -0.35, back);
+		pGaze = select(vec2<f32>(-0.10, -0.75), vec2<f32>(x * reach, -0.75 - 0.20 * nod), moving);
+		pHop = m * select(0.006, -0.032, gMode > 0.5) * nod;
 		pSq = m * 0.012 * nod;
 		pTilt = m * 0.010 * stroke;
 	} else if (a < 3.5) {
@@ -1028,7 +1043,8 @@ fn pose(st: f32, T: f32, m: f32, f: f32, s: f32) {
 		let a = rhash(id + s) * 1.5 - 0.75;
 		let b = rhash(before + s) * 1.5 - 0.75;
 		let x = select(0.55, mix(b, a, min(saccade(tt), 1.1)), moving);
-		let lift = 0.78 + 0.16 * (rhash(id * 1.9 + s) - 0.5);
+		// (Its height goes with it, never in one step.)
+		let lift = 0.78 + 0.16 * (mix(rhash(before * 1.9 + s), rhash(id * 1.9 + s), min(saccade(tt), 1.0)) - 0.5);
 		pGaze = vec2<f32>(x * reach, select(0.78, lift, moving));
 		pTilt = -0.040 + m * (0.026 * sway - 0.018 * x);
 		pSq = m * (0.008 - 0.016 * breath);
@@ -1046,7 +1062,8 @@ fn pose(st: f32, T: f32, m: f32, f: f32, s: f32) {
 		let back = easeInOut((tt - dur) / 0.20);
 		let x = mix(-0.72 + 1.44 * (i + min(saccade(into), 1.08)) / steps, -0.72, back);
 		let nod = select(0.0, bump(into / 0.20), tt < dur);
-		pGaze = select(vec2<f32>(0.45, -0.30), vec2<f32>(x * reach, -0.30 - 0.20 * back), moving);
+		let dip = select(0.0, bump((tt - dur) / 0.34), tt > dur);
+		pGaze = select(vec2<f32>(0.45, -0.30), vec2<f32>(x * reach, -0.30 - 0.20 * dip), moving);
 		pHop = m * (0.010 * nod);
 		pSq = m * (0.016 * nod - 0.006 * breath);
 		pTilt = m * (0.018 * x + 0.006 * sway);
@@ -1086,7 +1103,7 @@ fn pose(st: f32, T: f32, m: f32, f: f32, s: f32) {
 
 	pGaze = pGaze + rGaze; pTilt = pTilt + rTilt; pHop = pHop + rHop; pSq = pSq + rSq;
 	pNarrow = max(pNarrow, rNarrow);
-	// Noticed: the pointer came over it (presence.luau plays its clock from 20 s). It
+	// Noticed: the pointer came over it (orch_face.luau plays its clock from 20 s). It
 	// answers the hand without changing what it is doing: it plays its own gesture. Busy, it
 	// doesn't look.
 	let rt = gMoment - 20.0;
@@ -1100,12 +1117,9 @@ fn pose(st: f32, T: f32, m: f32, f: f32, s: f32) {
 			pNarrow = max(pNarrow, rNarrow);
 		}
 	}
-	// A blink flattens a mark into a line.
-	let shut = max(blink, pNarrow);
-	mShut = shut;
-	mL0.z = mix(mL0.z, max(mL0.z, 0.052), shut); mR0.z = mix(mR0.z, max(mR0.z, 0.052), shut);
-	mL0.w = mL0.w * (1.0 - shut); mR0.w = mR0.w * (1.0 - shut);
-	mL1.x = mix(mL1.x, min(mL1.x, 0.031), shut); mR1.x = mix(mR1.x, min(mR1.x, 0.031), shut);
+	// A blink (or a squint) closes the lids over the eye as it is: drawRich draws them
+	// (`blinkLids`).
+	mShut = max(blink, pNarrow);
 }
 // A stadium along a true circular arc, so a stroke keeps one width from end to end.
 fn markD(p: vec2<f32>, a: vec4<f32>, b: vec4<f32>) -> f32 {
@@ -1119,17 +1133,31 @@ fn markD(p: vec2<f32>, a: vec4<f32>, b: vec4<f32>) -> f32 {
 	let e = abs(q) - a.zw;
 	return length(max(e, vec2<f32>(0.0))) + min(max(e.x, e.y), 0.0) - b.x;
 }
-// What an eye's lids leave of it: above 0 is under a lid. `side` is 1 for the right eye.
+// What an eye's lids leave of it: above 0 is under a lid. `side` is 1 for the right eye. `mBow`
+// curves both lids up at the eye's corners (a kawaii eye shuts in a soft smile, not a dash).
+var<private> mBow: f32;
 fn lidCut(p: vec2<f32>, c: vec2<f32>, h: f32, lid: vec3<f32>, side: f32) -> f32 {
 	var d = -1.0e3;
+	let bow = mBow * (p.x - c.x) * (p.x - c.x) / max(h, 1.0e-3);
 	if (lid.x > 0.001) {
-		let top = c.y + h * (1.0 - 2.0 * lid.x) + side * (p.x - c.x) * tan(lid.y);
+		let top = c.y + h * (1.0 - 2.0 * lid.x) + side * (p.x - c.x) * tan(lid.y) + bow;
 		d = max(d, (p.y - top) * cos(lid.y));
 	}
 	if (lid.z > 0.001) {
-		d = max(d, c.y - h * (1.0 - 2.0 * lid.z) - p.y);
+		d = max(d, c.y - h * (1.0 - 2.0 * lid.z) + bow - p.y);
 	}
 	return d;
+}
+// The lids a blink (or a squint, `mShut`) closes over the eye's own: the top one falls to a line
+// a little below its middle and the bottom one rises to meet it, so a shut eye is a line as wide
+// as the eye, never an eye made smaller; a slanted lid levels as it shuts. `fm` is where they
+// meet and `th` the line they leave, as parts of the eye's height from its bottom.
+fn blinkLids(lid: vec3<f32>, fm: f32, th: f32) -> vec3<f32> {
+	let s = mShut;
+	if (s <= 0.001) { return lid; }
+	let top = 1.0 - fm - 0.5 * th;
+	let bot = fm - 0.5 * th;
+	return vec3<f32>(max(lid.x, mix(lid.x, top, s)), lid.y * (1.0 - s), max(lid.z, mix(lid.z, bot, s * s)));
 }
 fn faceD(fp: vec2<f32>) -> f32 {
 	let fg = fp - mLook;
@@ -1196,16 +1224,17 @@ fn disc(p: vec2<f32>, c: vec2<f32>, r: vec2<f32>, aa: f32) -> f32 {
 // the bottom, a darker rim and two clean highlights, a hairline lash, cheeks. Detail fades out
 // below a card's size, where it would only blur. (The anime, film and sharp eyes were tried here
 // and retired.)
-fn drawRich(col0: vec3<f32>, fp: vec2<f32>, aa: f32, lod: f32, offline: bool) -> vec3<f32> {
+fn drawRich(col0: vec3<f32>, fp: vec2<f32>, aa: f32, lod: f32, off: f32) -> vec3<f32> {
 	var col = col0;
 	let night = gNight;
 	let ck = min(gK, 1.0);
 	let fine = ss(0.15, 0.55, lod);
 	let fg = fp - mLook;
 	let ink = mix(oklch(0.21, 0.075 * ck, gH1), oklch(0.17, 0.05 * ck, gH1), night);
-	let closed = clamp(max(1.0 - mOpen, ss(0.55, 0.95, mShut)), 0.0, 1.0);
+	// (A blinking eye keeps its light until its lids nearly meet: shut, the line is its ink.)
+	let closed = clamp(max(1.0 - mOpen, ss(0.86, 0.97, mShut)), 0.0, 1.0);
 	// Cheeks, under the eyes.
-	if (mBlush > 0.01 && !offline) {
+	if (mBlush * (1.0 - off) > 0.01) {
 		let blush = mix(oklch(0.72, 0.14, 14.0), oklch(0.62, 0.13, 10.0), night);
 		for (var k = 0; k < 2; k = k + 1) {
 			let side = select(-1.0, 1.0, k == 1);
@@ -1218,7 +1247,7 @@ fn drawRich(col0: vec3<f32>, fp: vec2<f32>, aa: f32, lod: f32, offline: bool) ->
 					+ round(mLook * 0.6 / u) * u;
 				ba = select(0.0, 1.0, abs(fp.x - bc.x) < 1.5 * u && abs(fp.y - bc.y) < 0.5 * u);
 			}
-			col = over(col, blush, ba * 0.70 * min(mBlush, 1.6) / 1.6 * 1.25);
+			col = over(col, blush, ba * 0.70 * min(mBlush, 1.6) / 1.6 * 1.25 * (1.0 - off));
 		}
 	}
 	for (var k = 0; k < 2; k = k + 1) {
@@ -1226,7 +1255,11 @@ fn drawRich(col0: vec3<f32>, fp: vec2<f32>, aa: f32, lod: f32, offline: bool) ->
 		let side = select(-1.0, 1.0, right);
 		let X0 = select(mL0, mR0, right);
 		let X1 = select(mL1, mR1, right);
-		let lid = select(mLidL, mLidR, right);
+		let lid0 = select(mLidL, mLidR, right);
+		let hEye = max(X0.w + X1.x, 1.0e-3);
+		// (Shut, its lids meet two fifths of the way up; Kawaii's in a soft smile.)
+		var lid = blinkLids(lid0, 0.40, 0.030 / (2.0 * hEye));
+		mBow = select(0.0, 0.5 * mShut * mShut, mDeep > 0.5 && gCellU <= 0.0);
 		let tk = select(1.0 - mTurn, 1.0 + mTurn, right);
 		let pe = (fg - X0.xy) / tk + X0.xy;
 		var dV = eyeShape(pe, X0, X1, lid, side, tk).x;
@@ -1234,13 +1267,15 @@ fn drawRich(col0: vec3<f32>, fp: vec2<f32>, aa: f32, lod: f32, offline: bool) ->
 		// (Where a sprite's eye sits on its grid: a deep eye's glint is set from it.)
 		var ec = X0.xy;
 		if (gCellU > 0.0 && max(ww, X0.w + X1.x) < 1.4 * gCellU) {
-			// (A sprite's dot of an eye is a block of its pixels, two by two, one row as it blinks:
-			// three across, it would be a cross.)
+			// (A sprite's dot of an eye is a block of its pixels, two by two, its bottom row as it
+			// blinks (one row, it is gone for the shut frame): three across, it would be a cross.)
 			let u1 = gCellU;
 			let tall = X0.w + X1.x > 0.75 * u1;
 			let c = vec2<f32>(round(X0.x / u1) * u1, select((floor(X0.y / u1) + 0.5) * u1, round(X0.y / u1) * u1, tall));
-			let q = abs(pe - c) - vec2<f32>(u1, select(0.5 * u1, u1, tall));
-			dV = max(max(q.x, q.y), lidCut(pe, X0.xy, X0.w + X1.x, lid, side));
+			let hb = select(0.5 * u1, u1, tall);
+			let q = abs(pe - c) - vec2<f32>(u1, hb);
+			let shut = lidCut(pe, c, hb, blinkLids(vec3<f32>(0.0), select(0.5, 0.25, tall), select(0.0, 0.5, tall)), side);
+			dV = max(max(max(q.x, q.y), lidCut(pe, X0.xy, X0.w + X1.x, lid0, side)), shut);
 			ec = c;
 		} else if (gCellU > 0.0 && abs(X1.z) < 0.01) {
 			// (A sprite's eye is a whole number of its pixels each way, set on its grid, rounded as
@@ -1257,6 +1292,9 @@ fn drawRich(col0: vec3<f32>, fp: vec2<f32>, aa: f32, lod: f32, offline: bool) ->
 			// (One eye in the middle is an even number wide, so the sprite stays its own mirror.)
 			if ((nx > 3.5 && !turned) || abs(X0.x) < 0.01) { nx = 2.0 * round(v * 0.5); }
 			let n = vec2<f32>(max(nx, 2.0), max(round(2.0 * hE / u1), 1.0));
+			// (A blink takes it a whole row at a time, from the top, to the one row two fifths up.)
+			let jc = clamp(floor(0.40 * n.y), 0.0, n.y - 1.0);
+			lid = blinkLids(lid0, (jc + 0.5) / n.y, 1.0 / n.y);
 			let odd = n - 2.0 * floor(n * 0.5) > vec2<f32>(0.5);
 			// (Its middle between two pixels, or on one when that number is odd: the nearest such
 			// place away from the face's middle, so it sits alike at every size.)
@@ -1326,7 +1364,8 @@ fn drawRich(col0: vec3<f32>, fp: vec2<f32>, aa: f32, lod: f32, offline: bool) ->
 				let gc = ec + gA * mm;
 				let big = mm > 2.6 * u1;
 				var gs = select((floor(gc / u1) + 0.5) * u1, round(gc / u1) * u1, big);
-				if (eyeShape(gs, X0, X1, lid, side, 1.0).x > -0.25 * u1) {
+				// (Placed by the eye's own lids: a blink's covers it where it is.)
+				if (eyeShape(gs, X0, X1, lid0, side, 1.0).x > -0.25 * u1) {
 					gs = gs + u1 * vec2<f32>(sign(X0.x - gs.x), sign(X0.y - gs.y));
 				}
 				let r = select(0.5 * u1, u1, big);
@@ -1340,7 +1379,7 @@ fn drawRich(col0: vec3<f32>, fp: vec2<f32>, aa: f32, lod: f32, offline: bool) ->
 		}
 		// Shut (a blink, an arc), the eye is its ink.
 		eye = mix(eye, ink, closed);
-		if (offline) { eye = vec3<f32>(dot(eye, vec3<f32>(0.30, 0.55, 0.15))); }
+		eye = mix(eye, vec3<f32>(dot(eye, vec3<f32>(0.30, 0.55, 0.15))), off);
 		col = over(col, eye, aEye);
 		if (closed < 0.99 && !px) {
 			let open = 1.0 - closed;
@@ -1360,6 +1399,7 @@ fn drawRich(col0: vec3<f32>, fp: vec2<f32>, aa: f32, lod: f32, offline: bool) ->
 			col = over(col, edgeC, band * open * max(up * 0.50, light));
 		}
 	}
+	mBow = 0.0;
 	if (mM1.w > 0.01) {
 		var aM = 1.0 - ss(-aa, aa, markD(fg, mM0, mM1));
 		// (A sprite's mouth is drawn as its arcs are.)
@@ -1369,8 +1409,9 @@ fn drawRich(col0: vec3<f32>, fp: vec2<f32>, aa: f32, lod: f32, offline: bool) ->
 	return col;
 }
 // The face in the fluid: the Agent's deepest ink by day, its light by night, one clean edge.
-// Lit eyes are light in both themes; pupils are its deepest ink, with a glint.
-fn drawMarks(col0: vec3<f32>, b: vec2<f32>, f: f32, aa: f32, lod: f32, ember: f32, offline: bool) -> vec3<f32> {
+// Lit eyes are light in both themes; pupils are its deepest ink, with a glint. `off` is how far
+// it has gone offline (0 to 1), grey as it goes.
+fn drawMarks(col0: vec3<f32>, b: vec2<f32>, f: f32, aa: f32, lod: f32, ember: f32, off: f32) -> vec3<f32> {
 	var col = col0;
 	let night = gNight;
 	let fp = b / (1.0 + 0.36 * (1.0 - lod));
@@ -1381,14 +1422,14 @@ fn drawMarks(col0: vec3<f32>, b: vec2<f32>, f: f32, aa: f32, lod: f32, ember: f3
 		mLook = round(mLook / gCellU) * gCellU;
 		mTurn = 0.0;
 	}
-	if (mEye > 0.5) { return drawRich(col, fp, aa, lod, offline); }
+	if (mEye > 0.5) { return drawRich(col, fp, aa, lod, off); }
 	let ck = min(gK, 1.0);
 	let d = faceD(fp);
 	let strength = mR1.w;
 	let zp = (b - vec2<f32>(0.0, 0.02)) / vec2<f32>(0.50, 0.33);
 	let zone = exp(-dot(zp, zp)) * strength;
 	var dusk = mix(oklch(0.34, 0.100 * ck, gH1), oklch(0.42, 0.130, 40.0), ember);
-	if (offline) { dusk = vec3<f32>(0.20); }
+	dusk = mix(dusk, vec3<f32>(0.20), off);
 	col = mix(mix(col, col + (vec3<f32>(1.0) - col) * 0.18 * (1.0 - mLit), zone), mix(col, dusk, zone * 0.50), night);
 	let seat = faceD(fp + vec2<f32>(0.0, 0.011));
 	let catchLight = (1.0 - ss(-aa, aa, seat)) * ss(-aa, aa, d) * lod;
@@ -1398,7 +1439,7 @@ fn drawMarks(col0: vec3<f32>, b: vec2<f32>, f: f32, aa: f32, lod: f32, ember: f3
 		mix(oklch(0.270, 0.095, 34.0), oklch(0.330, 0.115, 36.0), rise), ember);
 	var glowInk = mix(mix(oklch(0.930, 0.040 * ck, gH1), oklch(0.995, 0.012, gH1), rise),
 		mix(oklch(0.945, 0.045, 74.0), oklch(0.995, 0.015, 82.0), rise), ember);
-	if (offline) { deep = vec3<f32>(0.32); glowInk = vec3<f32>(0.80); }
+	deep = mix(deep, vec3<f32>(0.32), off); glowInk = mix(glowInk, vec3<f32>(0.80), off);
 	let a = 1.0 - ss(-aa, aa, d);
 	// A lit eye by day keeps a hairline of its ink, so it never melts into a pale body.
 	if (mLit > 0.5) {
@@ -1409,8 +1450,8 @@ fn drawMarks(col0: vec3<f32>, b: vec2<f32>, f: f32, aa: f32, lod: f32, ember: f3
 	col = mix(col, inkCol, a * strength);
 	// Depth, where a face is large enough to show it: a mark is shaded under its top edge and
 	// takes the fluid's own light along its bottom one, and an open eye catches a glint.
-	let fine = ss(0.25, 0.60, lod) * strength;
-	if (mLit < 0.5 && fine > 0.001 && !offline) {
+	let fine = ss(0.25, 0.60, lod) * strength * (1.0 - off);
+	if (mLit < 0.5 && fine > 0.001) {
 		let topEdge = ss(-aa, aa, faceD(fp + vec2<f32>(0.0, 0.022))) * a;
 		let botEdge = ss(-aa, aa, faceD(fp - vec2<f32>(0.0, 0.022))) * a;
 		let shade = mix(deep * 0.70, mix(glowInk, oklch(0.80, 0.06 * ck, gH1), 0.6), night);
@@ -1584,8 +1625,53 @@ fn spriteD(p: vec2<f32>, res: vec2<f32>, pill: f32) -> f32 {
 	return sdTile(b * pill, pill * 0.5);
 }
 
-// params[0] ember (u_orange), params[1] light on orange (u_on_orange), params[2] the ink of the
-// theme (zimmer.ink: its lightness says night), params[3] the packed numbers (see material.luau).
+// Whether a state moves on its own clock (orch_face.luau's MOVES): thinking, working and its kinds.
+fn movesAt(raw: f32) -> f32 { return select(0.0, 1.0, (raw > 0.5 && raw < 2.5) || raw > 6.5); }
+// How far a change's face has come (0 to 1) at `p`, its progress, even in time. Most leave at
+// once and land soft, readable within a tenth of a second; one that hops changes face in the
+// air, after it gathers itself; going to sleep eases out and in.
+fn changeK(p: f32, to: f32) -> f32 {
+	if (to > 5.5 && to < 6.5) { return easeInOut(p); }
+	if ((to > 2.5 && to < 3.5) || (to > 4.5 && to < 5.5)) { return cubeOut(ss(0.06, 0.62, p)); }
+	return cubeOut(p);
+}
+// The body's part in a change (`changeK` is the face's). Waiting on you or done, one hop as high
+// as its face's amplitude: it gathers itself, leaves the floor stretched, lands squashed and
+// settles (a sprite dips a pixel to gather and to land). Every other change, a small gulp as it
+// takes the new state in; stuck, a shiver that dies away; woken, a stretch.
+fn entrance(p: f32, was: f32, to: f32) {
+	let amp = mAmp;
+	if ((to > 2.5 && to < 3.5) || (to > 4.5 && to < 5.5)) {
+		let crouch = select(0.0, bump(p / 0.16), p < 0.16);
+		let u = clamp((p - 0.14) / 0.46, 0.0, 1.0);
+		let up = p > 0.14 && p < 0.60;
+		let air = select(0.0, 4.0 * u * (1.0 - u), up);
+		let stretch = select(0.0, abs(1.0 - 2.0 * u) * ss(0.0, 0.12, u) * (1.0 - ss(0.86, 1.0, u)), up);
+		let land = select(0.0, bump((p - 0.58) / 0.18), p > 0.58 && p < 0.76);
+		let settle = select(0.0, bump((p - 0.74) / 0.26), p > 0.74);
+		pHop = pHop + 0.075 * amp * air;
+		pSq = pSq + amp * (0.055 * crouch - 0.050 * stretch + 0.065 * land - 0.015 * settle);
+		if (gMode > 0.5) { pHop = pHop - 0.045 * amp * max(crouch, land); }
+		return;
+	}
+	pSq = pSq + 0.040 * sin(PI * p) * (1.0 - p);
+	if (to > 3.5 && to < 4.5) {
+		pX = pX + 0.028 * sin(TAU * 3.0 * p) * (1.0 - p) * (1.0 - p) * ss(0.0, 0.06, p);
+	}
+	if (was > 5.5 && was < 6.5) {
+		pSq = pSq - 0.050 * bump(p / 0.70);
+	}
+}
+// How far the sign of the state it comes to has come: with the hop, as the body leaves the
+// floor; else just after the face starts to change.
+fn signIn(p: f32, to: f32) -> f32 {
+	if ((to > 2.5 && to < 3.5) || (to > 4.5 && to < 5.5)) { return ss(0.14, 0.46, p); }
+	return ss(0.08, 0.50, p);
+}
+
+// params[0] ember (u_orange), params[1] the material and a change's two clocks (see M.pack),
+// params[2] the ink of the theme (zimmer.ink: its lightness says night), params[3] the packed
+// numbers (see material.luau).
 fn fill(input: FillInput) -> vec4<f32> {
 	gOrange = input.params[0].rgb;
 	gOnOrange = vec3<f32>(1.0);
@@ -1668,6 +1754,9 @@ fn fill(input: FillInput) -> vec4<f32> {
 	let lChanging = (abs(lFrom - lSt) > 0.5 || abs(actFrom - actSt) > 0.5) && lProg < 0.999;
 	gAct = actSt;
 	var lK = 1.0;
+	// (The face's clocks: the state it is in, and while it changes the state it leaves.)
+	var lT = 1.3;
+	var lTf = 1.3;
 	var lPill = 0.0;
 	var lQ = vec2<f32>(0.0);
 	if (uLook > 0.5) {
@@ -1677,33 +1766,39 @@ fn fill(input: FillInput) -> vec4<f32> {
 		pSq = 0.0; pHop = 0.0; pTilt = 0.0; pX = 0.0;
 		if (uLook > 1.5) {
 			let s = rhash(floor(uSeed) + 0.5);
-			let m = step(0.5, uLive);
-			let T = select(1.3, input.time, m > 0.5);
+			// (A state moves on its own clock only while the face is live, and only a state that
+			// moves: thinking, working and its kinds.)
+			let live1 = step(0.5, uLive);
+			let mTo = live1 * movesAt(rawSt);
+			let mFrom = live1 * movesAt(rawFrom);
+			lT = select(1.3, input.time, mTo > 0.5);
 			if (lChanging) {
+				// A change carries on from where the face was: the state it leaves goes on from its
+				// place in its loop (params[1].g) by the change's own clock (input.time from
+				// params[1].b), and the state it comes to is already at its own place. Nothing blinks
+				// or answers the pointer meanwhile.
+				lTf = select(1.3, input.params[1].g + max(input.time - input.params[1].b, 0.0), mFrom > 0.5);
+				gMoment = -1.0;
 				gAct = actFrom;
-				restFace(faceAt); express(lFrom, faceAt); pose(lFrom, T, m, faceAt, s);
+				restFace(faceAt); express(lFrom, faceAt); pose(lFrom, lTf, mFrom, faceAt, s);
 				let aL0 = mL0; let aL1 = mL1; let aR0 = mR0; let aR1 = mR1;
 				let aSq = pSq; let aHop = pHop; let aTilt = pTilt; let aX = pX; let aG = pGaze;
 				let aOpen = mOpen; let aLidL = mLidL; let aLidR = mLidR;
-				let aBrow = mBrow; let aBlush = mBlush; let aGlint = mGlint;
+				let aBrow = mBrow; let aBlush = mBlush; let aGlint = mGlint; let aM0 = mM0; let aM1 = mM1;
 				gAct = actSt;
-				restFace(faceAt); express(lSt, faceAt); pose(lSt, T, m, faceAt, s);
-				lK = cubeOut(easeInOut(lProg));
+				restFace(faceAt); express(lSt, faceAt); pose(lSt, lT, mTo, faceAt, s);
+				lK = changeK(lProg, lSt);
 				mL0 = mix(aL0, mL0, lK); mL1 = mix(aL1, mL1, lK); mR0 = mix(aR0, mR0, lK); mR1 = mix(aR1, mR1, lK);
-				pSq = mix(aSq, pSq, lK) + 0.050 * sin(PI * lProg) * (1.0 - lProg);
+				mM0 = mix(aM0, mM0, lK); mM1 = mix(aM1, mM1, lK);
+				pSq = mix(aSq, pSq, lK);
 				pHop = mix(aHop, pHop, lK); pTilt = mix(aTilt, pTilt, lK); pX = mix(aX, pX, lK);
 				pGaze = mix(aG, pGaze, lK);
 				mOpen = mix(aOpen, mOpen, lK);
 				mLidL = mix(aLidL, mLidL, lK); mLidR = mix(aLidR, mLidR, lK);
 				mBrow = mix(aBrow, mBrow, lK); mBlush = mix(aBlush, mBlush, lK); mGlint = mix(aGlint, mGlint, lK);
-				// One hop on entering a state that calls for it, as big as the face's amplitude.
-				if ((lSt > 2.5 && lSt < 3.5) || (lSt > 4.5 && lSt < 5.5)) {
-					let h = bump(lProg / 0.55);
-					pHop = pHop + 0.065 * mAmp * h;
-					pSq = pSq - 0.040 * mAmp * h;
-				}
+				entrance(lProg, lFrom, lSt);
 			} else {
-				restFace(faceAt); express(lSt, faceAt); pose(lSt, T, m, faceAt, s);
+				restFace(faceAt); express(lSt, faceAt); pose(lSt, lT, mTo, faceAt, s);
 			}
 			tileFace();
 			if (gMode > 0.5) {
@@ -1865,13 +1960,15 @@ fn fill(input: FillInput) -> vec4<f32> {
 			let night0 = gNight;
 			if (gMode > 0.5) { gNight = 0.0; }
 			// (A sprite's marks have hard edges: each of its pixels is in a mark or not.)
-			col = drawMarks(col, gQ, faceAt, select(0.72 / lPill, 1.0e-4, gMode > 0.5), clamp((lPill - 10.0) / 40.0, 0.0, 1.0), ember, st > 5.5 && st < 6.5);
+			col = drawMarks(col, gQ, faceAt, select(0.72 / lPill, 1.0e-4, gMode > 0.5), clamp((lPill - 10.0) / 40.0, 0.0, 1.0), ember, fGrey);
 			gNight = night0;
 		}
 		// Its shadow: the body's own shape, a little below it. It tightens on the floor and
 		// spreads as the body leaves it, and it only ever darkens what is under it.
 		let lift = clamp(pHop / 0.125, 0.0, 1.0);
-		let sq = lQ - vec2<f32>(pX * 0.5, -0.050);
+		var sq = lQ - vec2<f32>(pX * 0.5, -0.050);
+		// (Squashed with the body, from the floor, so it never shows over a squashed body's top.)
+		sq = vec2<f32>(sq.x / (1.0 + pSq * 0.62), (sq.y + 0.5) / (1.0 - pSq) - 0.5);
 		let sd = sdTile(sq, mix(0.49, 0.46, lift));
 		let soft = mix(0.050, 0.085, lift);
 		var floorA = (1.0 - ss(-soft, soft, sd)) * mix(0.30, 0.15, lift) * mix(1.0, 1.25, gNight);
@@ -1948,14 +2045,16 @@ fn fill(input: FillInput) -> vec4<f32> {
 			let sp = res * 0.5 + vec2<f32>(gc.x, 0.08 - gc.y) * lPill;
 			let spG = gridC + (floor((sp - gridC) / cell) + 0.5) * cell;
 			let so = vec2<i32>(round((pin - spG) / cell));
-			let wFrom = 1.0 - lK;
-			let wNow = select(1.0, lK, lChanging);
-			if (kFrom > 0.5 && abs(kFrom - kNow) > 0.5) {
-				if (gMode > 0.5) { sg = drawPixelSign(sg, kFrom, wFrom, so, t, big); } else { sg = drawSign(sg, kFrom, wFrom, lQ, sc, sr, lPill, scale, t); }
+			// (The sign it leaves goes first; the new one comes with the body's gesture: `signIn`.)
+			let wFrom = 1.0 - ss(0.0, 0.40, lProg);
+			let wNow = select(1.0, signIn(lProg, lSt), lChanging);
+			// (Thinking speaks only where its dots can be seen, and they light in turn by its own
+			// clock.)
+			if (kFrom > 0.5 && abs(kFrom - kNow) > 0.5 && (abs(kFrom - 4.0) > 0.5 || lPill > 26.0)) {
+				if (gMode > 0.5) { sg = drawPixelSign(sg, kFrom, wFrom, so, lTf, big); } else { sg = drawSign(sg, kFrom, wFrom, lQ, sc, sr, lPill, scale, lTf); }
 			}
-			// (Thinking speaks only where its dots can be seen.)
 			if (kNow > 0.5 && (abs(kNow - 4.0) > 0.5 || lPill > 26.0)) {
-				if (gMode > 0.5) { sg = drawPixelSign(sg, kNow, wNow, so, t, big); } else { sg = drawSign(sg, kNow, wNow, lQ, sc, sr, lPill, scale, t); }
+				if (gMode > 0.5) { sg = drawPixelSign(sg, kNow, wNow, so, lT, big); } else { sg = drawSign(sg, kNow, wNow, lQ, sc, sr, lPill, scale, lT); }
 			}
 			rgb = sg.rgb;
 			outA = sg.a;
@@ -2017,9 +2116,15 @@ function M.pack(u: Uniforms): Params
 	return {
 		-- (A tile's first colour is Zeron's for a question waiting on you: its sign wears it.)
 		if num(u, "u_look", 0) > 0.5 then "$zeron.status.input" else token(u, "u_orange", "#ee5e14"),
-		-- (Its second colour says glass or solid: see-through on glass.)
-		-- (and its red the material's: ff solid or glass, 55 pixel).
-		`#{if num(u, "u_pixel", 0) >= 0.5 then "55" else "ff"}ffff{if num(u, "u_glass", 1) >= 0.5 then "80" else "ff"}`,
+		-- (Its second lane, numbers: the material (r 0.25 pixel, else 1; a 0.5 glass, else 1), and a
+		-- change's two clocks, where the state it leaves was in its loop (g, s) and where the change's
+		-- own clock starts (b, s).)
+		{
+			if num(u, "u_pixel", 0) >= 0.5 then 0.25 else 1,
+			num(u, "u_from_t", 0),
+			num(u, "u_base", 0),
+			if num(u, "u_glass", 1) >= 0.5 then 0.5 else 1,
+		},
 		"$text.primary",
 		{ seed + 1048576 * (hue + 1), codes + phase, z, math.clamp(num(u, "u_progress", 1), 0, 1) },
 	}
@@ -2059,6 +2164,6 @@ M.material = {
 	params = M.pack,
 	clock = true,
 	fallback = M.fallback,
-} 
+}
 
 return M

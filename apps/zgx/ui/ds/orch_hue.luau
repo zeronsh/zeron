@@ -322,7 +322,13 @@ function M.Face(props: FaceProps): Node
 			end,
 			label = props.label,
 		}
-	end)
+	end, {
+		-- (A face that changes, its look, colour or material, gives way to the next in a short
+		-- crossfade, never a cut; it doesn't scale, as a sprite can't. The new one comes in quickly
+		-- and the old one goes late, so the two never let the window show through.)
+		enter = motion.transition { opacity = { 0, 1 }, duration = 160, ease = "out(2)" },
+		exit = motion.transition { opacity = 0, duration = 160, ease = "in(3)" },
+	})
 end
 
 -- Its dot. Breathing (dimming to half and back) while `pulse` says so,

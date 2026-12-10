@@ -15,18 +15,10 @@
 -- and hold after 60 s. Under Reduce Motion a state is a still and a change is a
 -- presence.reduced_fade crossfade.
 local fluid = require("@self/orch_face_fluid")
+local motion = require("@self/motion")
 
 -- A living pill's face (P.2): the plain pill on the refined finish, or one of ten.
-export type Look =
-	"plain"
-	| "quiet"
-	| "round"
-	| "solo"
-	| "sly"
-	| "wide"
-	| "bold"
-	| "smile"
-	| "kawaii"
+export type Look = "plain" | "quiet" | "round" | "solo" | "sly" | "wide" | "bold" | "smile" | "kawaii"
 export type Status =
 	"idle"
 	| "thinking"
@@ -228,7 +220,8 @@ end
 -- anime ones and Zeron's own (its logo's tiles for eyes) were tried here and retired; an
 -- orchestrator that wore one wears its own drawn
 -- face instead.)
-M.retired = { soft = true, toon = true, film_oval = true, sparkle = true, sharp = true, stern = true, zeron = true } :: { [string]: boolean }
+M.retired =
+	{ soft = true, toon = true, film_oval = true, sparkle = true, sharp = true, stern = true, zeron = true } :: { [string]: boolean }
 M.offered = {} :: { Look }
 for i = 2, #M.looks do
 	table.insert(M.offered, M.looks[i])
@@ -309,13 +302,17 @@ function M.shadow_token(props: { hue: Hue?, home: boolean?, seed: number? }, sta
 	return `$presence.shadow.{props.hue or M.hue_of(props.seed or 0)}`
 end
 
--- Pen's uniforms for a face: what the drafted boards pass to agent-presence.glsl.
+-- Pen's uniforms for a face: what the drafted boards pass to agent-presence.glsl. A change's two
+-- clocks (presence's `plan`): where the state it leaves was in its loop (`from_t`, s) and where
+-- the change's own clock starts (`base`, s).
 function M.uniforms(
 	props: Props,
 	status: Status,
 	from: Status?,
 	progress: number?,
-	live: boolean
+	live: boolean,
+	from_t: number?,
+	base: number?
 ): { [string]: number | string }
 	local u: { [string]: number | string } = {
 		u_seed = props.seed or 0,
@@ -333,6 +330,8 @@ function M.uniforms(
 		u_hue2 = props.hue2 or -1,
 		u_look = if props.look then LOOK_INDEX[props.look] else 0,
 		u_quiet = if props.look then 1 else 0,
+		u_from_t = from_t or 0,
+		u_base = base or 0,
 	}
 	u.u_glass = if props.material == "solid" then 0 else 1
 	u.u_pixel = if props.material == "pixel" then 1 else 0
@@ -348,27 +347,27 @@ function M.uniforms(
 	return u
 end
 
--- How long a change to this state takes, and its curve (3.9).
-function M.change(from: Status, to: Status): (number, string)
-	local function t(name: string): number
-		return ui.theme.get(name) :: number
-	end
-	local function ease(name: string): string
-		return ui.theme.get(name) :: string
-	end
+-- How long a change to this state takes (ms). Its shape is the shader's (`changeK`, `entrance`):
+-- the face leaves at once and lands soft, and one that hops gathers itself first; each reads
+-- within its first quarter second, and the next change can take it over at any frame.
+function M.change(from: Status, to: Status): number
 	if to == "waits" then
-		return 900, "cubicBezier(0.22, 1, 0.36, 1)"
+		return 440
 	elseif to == "done" then
-		return 1200, "cubicBezier(0.22, 1, 0.36, 1)"
-	elseif to == "offline" or from == "offline" then
-		return 800, "cubicBezier(0.42, 0, 0.58, 1)"
+		return 480
+	elseif to == "offline" then
+		return 520
+	elseif from == "offline" then
+		return 480
+	elseif to == "stuck" then
+		return 380
 	end
-	return 600, "cubicBezier(0.42, 0, 0.58, 1)"
+	return 320
 end
 
 -- What a living pill does, at no cost while nothing happens. Movement means activity: an Agent
 -- at work moves on a short loop; idle it only blinks now and then, in its own way (the shader's
--- `rest`), on a timer (`GESTURES`); waiting on you or done it hops once as the state begins, then
+-- `rest`), on a timer (`BLINKS`); waiting on you or done it hops once as the state begins, then
 -- holds still; stuck and offline hold still. Its own gesture is for the pointer
 -- (`NOTICES`). The loops are declared: zgx draws them once into a small sheet and Core Animation
 -- plays it, so they take no frame, no wake and no CPU from the app (but in a layer, the
@@ -383,22 +382,25 @@ local MOVES: { [Status]: { period: number, fps: number } } = {
 	browsing = { period = 3.0, fps = 20 },
 	delegating = { period = 2.4, fps = 20 },
 }
--- An idle face's blink: how often (s, every 10 to 20, so a sidebar of faces never blinks in
--- time), and how long its clip runs (ms, the shader's length).
-local GESTURES: { [string]: { every: number, ms: number } } = {
-	quiet = { every = 17, ms = 500 },
-	round = { every = 11, ms = 800 },
-	solo = { every = 13, ms = 400 },
-	sly = { every = 15, ms = 400 },
-	wide = { every = 11.5, ms = 400 },
-	bold = { every = 14, ms = 400 },
-	smile = { every = 12.5, ms = 400 },
-	kawaii = { every = 12, ms = 400 },
+-- An idle face's blinks: about every `every` seconds, each gap drawn afresh between a quarter of
+-- it and nearly twice it, so a face never blinks like a clock; now and then a double blink
+-- (`double`, its chance). `pace` is the shader's blinkPace (Quiet's slow blink, Bold's quick
+-- one): it sets the clip's length.
+local BLINKS: { [string]: { every: number, double: number, pace: number } } = {
+	quiet = { every = 14, double = 0, pace = 0.74 },
+	round = { every = 10, double = 0.5, pace = 1 },
+	solo = { every = 12, double = 0.15, pace = 1 },
+	sly = { every = 12.5, double = 0.1, pace = 1 },
+	wide = { every = 10, double = 0.25, pace = 1 },
+	bold = { every = 12, double = 0.1, pace = 1.18 },
+	smile = { every = 11, double = 0.2, pace = 1 },
+	kawaii = { every = 10.5, double = 0.3, pace = 1 },
 }
--- No state but idle plays anything at rest: waiting and done hop once as they begin (the
--- change's own clip), then hold still, eyes on you.
-local STATE_GESTURES: { [Status]: { every: number, ms: number } } = {}
+-- (A blink's clip, as the shader's blinkCurve runs it: one blink, or two 0.36 s apart.)
+local BLINK_S, DOUBLE_S = 0.32, 0.68
 local GESTURE_FPS = 30
+-- A change of state is drawn at this rate (pixel art at its own): no more frames than it shows.
+local CHANGE_FPS = 30
 -- Pixel art moves as sprites do, a step at a time: fewer frames, and smaller sheets to bake.
 local PIXEL_FPS = 12
 
@@ -411,14 +413,51 @@ local NOTICE_AT = 20
 -- The printed faces move only on the styleguide's boards, which show their motion.
 M.specimens = false
 
-local function phase_of(seed: number?, period: number): number
-	return (ui.now() + (seed or 0) * 97) % period
+-- A number from 0 to 1 drawn from two, the same each time.
+local function rand(a: number, b: number): number
+	local x = math.sin(a * 12.9898 + b * 78.233) * 43758.5453
+	return x - math.floor(x)
+end
+
+-- Where a face is in a loop of `period` ms at `now`: its own moment, from its seed, the same
+-- wherever it shows and whenever it starts, so a loop picks up where a change left it and two
+-- faces of one Agent move as one.
+local function loop_at(seed: number?, period: number, now: number): number
+	return (now + (seed or 0) * 97) % period
+end
+
+-- When a face next blinks after `now` (ms), and whether twice. Time is cut in spans of `every`,
+-- each its own moment for each face (from its seed): a face blinks alike wherever it shows,
+-- and two faces seldom together.
+local function next_blink(
+	seed: number,
+	b: { every: number, double: number, pace: number },
+	now: number
+): (number, boolean)
+	local span = b.every * 1000
+	local off = rand(seed, 0.5) * span
+	local j = math.floor((now + off) / span)
+	local at, k = 0, j
+	while true do
+		at = k * span - off + span * (0.12 + 0.76 * rand(seed, k))
+		if at > now + 20 then
+			break
+		end
+		k += 1
+	end
+	return at, rand(seed + 0.31, k) < b.double
+end
+
+-- A change starts up to 70 ms late, by the face's seed and look, so faces that change together
+-- ripple rather than move as one; two faces of one Agent still move together.
+local function stagger(seed: number?, look: string?): number
+	return math.floor(rand(seed or 0, (LOOK_INDEX[look or ""] or 0) + 0.7) * 70)
 end
 
 -- Starts what a shown face does, and returns how to stop it: `stop(true)` leaves its
 -- animation to the clip that takes it over (a notice).
-local function play(el: Element, props: Props, status: Status, at: number?): (boolean?) -> ()
-	local fps = if props.material == "pixel" then PIXEL_FPS else nil
+local function play(el: Element, props: Props, status: Status): (boolean?) -> ()
+	local pixel = props.material == "pixel"
 	local moves = if props.look == "plain" then nil else MOVES[status]
 	if moves then
 		local period = moves.period * 1000
@@ -427,38 +466,39 @@ local function play(el: Element, props: Props, status: Status, at: number?): (bo
 			duration = period,
 			loop = true,
 			ease = "linear",
-			frameRate = fps or moves.fps,
+			frameRate = if pixel then PIXEL_FPS else moves.fps,
 		})
-		-- (After a change, from its start: the change ended on that frame. Else each face at its own
-		-- moment.)
-		anim.currentTime = if at then at else phase_of(props.seed, period)
+		anim.currentTime = loop_at(props.seed, period, ui.now())
 		return function(keep: boolean?)
 			if not keep then
 				anime.utils.remove(el)
 			end
 		end
 	end
-	local gesture = if status == "idle" then GESTURES[(props.look or "") :: string] else STATE_GESTURES[status]
-	if not gesture or props.look == "plain" then
+	local blink = if status == "idle" and props.look ~= "plain" then BLINKS[(props.look or "") :: string] else nil
+	if not blink then
 		return function(_: boolean?) end
 	end
-	-- A gesture now and then, on a timer, each face at its own moment: between two nothing
-	-- draws. (A loop resting between them would keep the window drawing wherever zgx can't bake
-	-- it: in the sidebar's layer, or among more faces than its sheets hold.)
-	local period, ms = gesture.every * 1000, gesture.ms
-	-- (One at a time: a clock that catches up, the window shown again, fires its missed ticks
-	-- together, and each would restart the last.)
+	local b = blink :: { every: number, double: number, pace: number }
+	local seed = props.seed or 0
+	-- A blink now and then, on a timer: between two nothing draws. (A loop resting between them
+	-- would keep the window drawing wherever zgx can't bake it: in the sidebar's layer, or among
+	-- more faces than its sheets hold.)
+	local cancel: (() -> ())? = nil
 	local playing = false
-	local function once()
+	local function blink_once(double: boolean)
+		-- (One at a time: a clock that catches up fires its missed timer late, never twice.)
 		if playing then
 			return
 		end
 		playing = true
+		local from = if double then 10 else 0
+		local length = (if double then DOUBLE_S else BLINK_S) / b.pace
 		anime.animate(el, {
-			shaderTime = { 0, ms / 1000 },
-			duration = ms,
+			shaderTime = { from, from + length },
+			duration = length * 1000,
 			ease = "linear",
-			frameRate = fps or GESTURE_FPS,
+			frameRate = if pixel then PIXEL_FPS else GESTURE_FPS,
 			-- (Its clock back at the start: a capped clip's last frame can fall short of its end,
 			-- and its face would hold there, mid-blink.)
 			onComplete = function()
@@ -467,17 +507,22 @@ local function play(el: Element, props: Props, status: Status, at: number?): (bo
 			end,
 		})
 	end
-	-- (Still until then, at its clip's start: its clock may hold where a notice left it.)
+	local function schedule()
+		local now = ui.now()
+		local at, double = next_blink(seed, b, now)
+		cancel = ui.after(at - now, function()
+			cancel = nil
+			blink_once(double)
+			schedule()
+		end)
+	end
+	-- (Still until then, at its clip's start: its clock may hold where a change or a notice left it.)
 	anime.utils.set(el, { shaderTime = 0 })
-	local stop_every: (() -> ())? = nil
-	local cancel_first = ui.after(period - phase_of(props.seed, period), function()
-		once()
-		stop_every = ui.every(period, once)
-	end)
+	schedule()
 	return function(keep: boolean?)
-		cancel_first()
-		if stop_every then
-			stop_every()
+		if cancel then
+			(cancel :: () -> ())()
+			cancel = nil
 		end
 		if not keep then
 			anime.utils.remove(el)
@@ -486,16 +531,50 @@ local function play(el: Element, props: Props, status: Status, at: number?): (bo
 	end
 end
 
--- The face node itself, for kits that build on it (the call's orb).
-function M.face(
-	props: Props,
-	status: Status,
+-- What a face shows for a state: a still (Reduce Motion, the first state, a fixed state) or a
+-- change from the previous state over `duration` ms, `delay` ms late, its clocks as
+-- `M.uniforms` takes them.
+export type Plan = {
 	from: Status?,
 	progress: number?,
 	live: boolean,
-	on_mount: ((Element) -> ())?,
-	settle: number?
-): Node
+	duration: number?,
+	delay: number?,
+	from_t: number?,
+	base: number?,
+}
+
+function M.plan(props: Props, status: Status, previous: Status?, reduced: boolean, now: number?): Plan
+	local live = props.live ~= false and not reduced
+	if reduced or previous == nil or previous == status then
+		return { from = props.from, progress = props.progress, live = live }
+	end
+	local t = now or ui.now()
+	local duration = M.change(previous, status)
+	local delay = stagger(props.seed, props.look)
+	-- The change's clock runs from now to its end, a second a second: the state it leaves goes on
+	-- from where its loop is now (`from_t`), and a state that moves is already where its loop is
+	-- (`base`), so its loop takes over on the change's last frame. A still one's clock runs up to 0,
+	-- where it rests.
+	local leaving, coming = MOVES[previous], MOVES[status]
+	local from_t = if leaving and live then loop_at(props.seed, leaving.period * 1000, t) / 1000 else 0
+	local base = if coming and live
+		then loop_at(props.seed, coming.period * 1000, t) / 1000
+		else -(delay + duration) / 1000
+	return {
+		from = previous,
+		progress = 0,
+		live = live,
+		duration = duration,
+		delay = delay,
+		from_t = from_t,
+		base = base,
+	}
+end
+
+-- The face node itself, for kits that build on it (the call's orb).
+function M.face(props: Props, status: Status, plan: Plan, on_mount: ((Element) -> ())?): Node
+	local from, progress, live = plan.from, plan.progress, plan.live
 	local w, h, r
 	if props.field then
 		w, h, r = props.w or 240, props.h or 142, 0
@@ -528,6 +607,14 @@ function M.face(
 	local started = 0
 	local shown: Element? = nil
 	local noticing = false
+	-- (Until then its change plays: a loop, a blink or a notice waits for it. Never longer than the
+	-- change, whatever the clock does meanwhile: a test's frozen clock stands in 2000.)
+	local settle = if changing then (plan.delay or 0) + (plan.duration or 0) else 0
+	local settled_at = ui.now() + settle
+	local function settling(): number
+		return math.clamp(settled_at - ui.now(), 0, settle)
+	end
+	local fps = if props.material == "pixel" then PIXEL_FPS else GESTURE_FPS
 	return ui.div {
 		id = props.id,
 		class = props.class,
@@ -537,7 +624,15 @@ function M.face(
 		rounded = ui.raw(r, "presence.r.*: half the height"),
 		bg_shader = fluid.shader,
 		shader_params = fluid.pack(
-			M.uniforms(props, status, from, if on_mount and not changing then 1 else progress, if living then live and props.look ~= "plain" and MOVES[status] ~= nil else live)
+			M.uniforms(
+				props,
+				status,
+				from,
+				if on_mount and not changing then 1 else progress,
+				if living then live and props.look ~= "plain" else live,
+				plan.from_t,
+				plan.base
+			)
 		),
 		shader_clock = not living and live and M.specimens,
 		on_visible = if living and live
@@ -551,24 +646,27 @@ function M.face(
 				if visible then
 					-- After a change of state: a loop can't bake while its look still moves.
 					local at = started
-					ui.after(settle or 0, function()
+					ui.after(settling(), function()
 						if at == started then
-							stop = play(el, props, status, if changing and at == 1 then 0 else nil)
+							stop = play(el, props, status)
 						end
 					end)
 				end
 			end
 			else nil,
-		on_hover = if living and live and NOTICES[status] and props.look ~= "plain"
+		on_hover = if living
+				and live
+				and NOTICES[status]
+				and props.look ~= "plain"
 			then function(over: boolean)
 				local el = shown
-				if not over or not el or noticing then
+				if not over or not el or noticing or settling() > 0 then
 					return
 				end
 				noticing = true
 				-- The clip replaces the loop on the same property (anime's default
 				-- composition); removing the loop first would take the clip with it. A
-				-- gesture's timer stops: the clip's end starts another.
+				-- blink's timer stops: the clip's end starts another.
 				if stop then
 					stop(true)
 				end
@@ -579,6 +677,7 @@ function M.face(
 					shaderTime = { NOTICE_AT, NOTICE_AT + NOTICE_MS / 1000 },
 					duration = NOTICE_MS,
 					ease = "linear",
+					frameRate = fps,
 					onComplete = function()
 						noticing = false
 						-- (Back at rest whatever comes next: the face shown again or anew meanwhile
@@ -594,8 +693,8 @@ function M.face(
 		shadow = if shadow_colour
 			then ui.raw({
 				x = 0,
-				y = short * (0.07),
-				blur = short * (0.2),
+				y = short * 0.07,
+				blur = short * 0.2,
 				spread = 0,
 				color = shadow_colour,
 			}, "presence.shadow.y and .blur × the height")
@@ -621,19 +720,19 @@ local function reader(v: Value<string>?): (() -> string)?
 end
 
 -- Follows a value that changes: `build(value, previous, reduced)` makes the face for each new
--- value; under Reduce Motion one face crossfades into the next in presence.reduced_fade.
+-- value; with motion reduced (macOS's or Zeron's own, ds/motion) one face crossfades into the
+-- next, within motion.FADE.
 function M.follow(value: Value<string>, build: (value: any, previous: any, reduced: boolean) -> Node): Node
 	local read = reader(value)
 	if not read then
 		local fixed = value :: string
-		return ui.presence(ui.prefers.reduced_motion, function(reduced: boolean)
+		return ui.presence(motion.reduced, function(reduced: boolean)
 			return build(fixed, nil, reduced)
 		end)
 	end
 	local follow = read
 	local last: string? = nil
-	return ui.presence(ui.prefers.reduced_motion, function(reduced: boolean)
-		local fade = 200
+	return ui.presence(motion.reduced, function(reduced: boolean)
 		return ui.presence(
 			follow,
 			function(current: string)
@@ -641,37 +740,38 @@ function M.follow(value: Value<string>, build: (value: any, previous: any, reduc
 				last = current
 				return build(current, previous, reduced)
 			end,
+			-- (The new face comes in quickly and the old one goes late, so the two never let the window
+			-- show through.)
 			if reduced
-				then { enter = { opacity = { 0, 1 }, duration = fade }, exit = { opacity = 0, duration = fade } }
+				then {
+					enter = { opacity = { 0, 1 }, duration = motion.FADE, ease = "out(2)" },
+					exit = { opacity = 0, duration = motion.FADE, ease = "in(3)" },
+				}
 				else nil
 		)
 	end)
 end
 
--- A tween of the face's progress lane, from the old flow to the new, in Rust. The face's
--- own params hold the start (progress 0), so its first frame is where the change comes from;
--- the end is set once the tween's time is up, so a face the tween never reached because it was
+-- A change on the face's two lanes, in Rust, at `fps`: its progress (shaderParam15, evenly from 0
+-- to 1 once its `delay` is over: the shader shapes it) and its own clock (shaderTime, from `base`,
+-- from now). The face's own params hold the start, so its first frame is where the change comes
+-- from; the end is set once its time is up, so a face the change never reached because it was
 -- out of view shows the new state.
-function M.tween(duration: number, ease: string): (Element) -> ()
+function M.tween(plan: Plan, fps: number): (Element) -> ()
+	local duration, delay, base = plan.duration or 0, plan.delay or 0, plan.base or 0
 	return function(el: Element)
-		anime.animate(el, { shaderParam15 = { 0, 1 }, duration = duration, ease = ease })
-		ui.after(duration, function()
+		anime.utils.set(el, { shaderTime = base })
+		anime.animate(el, {
+			shaderParam15 = { from = 0, to = 1, duration = duration, delay = delay },
+			shaderTime = { from = base, to = base + (delay + duration) / 1000, duration = delay + duration },
+			duration = delay + duration,
+			ease = "linear",
+			frameRate = fps,
+		})
+		ui.after(delay + duration, function()
 			anime.utils.set(el, { shaderParam15 = 1 })
 		end)
 	end
-end
-
--- What a face shows for a state: a still (Reduce Motion, the first state, a fixed
--- state) or a change from the previous state, tweened over its duration and curve.
-export type Plan = { from: Status?, progress: number?, live: boolean, duration: number?, ease: string? }
-
-function M.plan(props: Props, status: Status, previous: Status?, reduced: boolean): Plan
-	local live = props.live ~= false and not reduced
-	if reduced or previous == nil or previous == status then
-		return { from = props.from, progress = props.progress, live = live }
-	end
-	local duration, ease = M.change(previous, status)
-	return { from = previous, progress = 0, live = live, duration = duration, ease = ease }
 end
 
 -- A face given no look wears its own (face_for), never the bare fluid: the pill
@@ -679,12 +779,30 @@ end
 -- rail.Face lays it, so nothing around it moves. Auras (field), the voice
 -- surface (call) and a pill chosen plain keep the fluid alone.
 local function drawn(props: Props): Node
+	-- The change in flight: one taken over early starts from where the face still mostly was
+	-- (the state it was leaving), never from a pose it hadn't reached. (The shader's changeK is
+	-- past half way a fifth of the way in.)
+	local leaving: Status? = nil
+	local since, till = 0, 0
+	local fps = if props.material == "pixel" then PIXEL_FPS else CHANGE_FPS
 	return M.follow(
 		(props.state or "idle") :: Value<string>,
 		function(status: Status, previous: Status?, reduced: boolean): Node
-			local plan = M.plan(props, status, previous, reduced)
-			local tween = if plan.duration and plan.ease then M.tween(plan.duration, plan.ease) else nil
-			return M.face(props, status, plan.from, plan.progress, plan.live, tween, plan.duration)
+			local now = ui.now()
+			local from = previous
+			if previous and leaving and now - since > -100 and now - since < 0.2 * (till - since) then
+				from = leaving
+			end
+			local plan = M.plan(props, status, from, reduced, now)
+			if plan.duration then
+				leaving = from
+				since = now + (plan.delay or 0)
+				till = since + (plan.duration :: number)
+			else
+				leaving = nil
+			end
+			local tween = if plan.duration then M.tween(plan, fps) else nil
+			return M.face(props, status, plan, tween)
 		end
 	)
 end
