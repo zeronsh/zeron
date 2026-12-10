@@ -5355,7 +5355,13 @@
       "change_failed": "Couldn't change what starts it",
       "not_yet_badge": "Not yet",
       "empty_title": "It runs when you write to it",
-      "empty_body": "Add a schedule, a mention or an event so it starts by itself."
+      "empty_body": "Add a schedule, a mention or an event so it starts by itself.",
+      "edit": "Edit: {what}",
+      "edit_short": "Edit",
+      "add": "Add a time or event",
+      "fuse_title": "{n, plural, one {Today's start is used up} other {Today's # starts are used up}}",
+      "fuse_body": "It starts again tomorrow. You can raise the limit in its settings.",
+      "fuse_change": "Change the limit"
     },
     "can_use": {
       "not_on": "Not on {machine}",
@@ -5444,6 +5450,70 @@
       "title": "Start with a bot",
       "body": "A bot keeps a job for you: it starts by itself on a schedule, a mention or an event, uses what you allow, and asks before it sends anything out.",
       "create": "New bot"
+    },
+    "trigger": {
+      "error": {
+        "times": "Write times as 09:00, separated by commas",
+        "when": "Give it a time, or how often",
+        "repo": "Write the repository as owner/name",
+        "flow": "Choose a workflow"
+      },
+      "kind": {
+        "schedule": "On a schedule",
+        "mention": "When you mention it",
+        "message": "When another bot messages it",
+        "github": "On a GitHub event",
+        "plugin": "From a plugin (not available yet)",
+        "webhook": "From a webhook (not available yet)"
+      },
+      "event": "Event",
+      "zone_machine": "Its machine's time",
+      "any_bot": "Any bot",
+      "log": {
+        "title": "Last starts",
+        "skipped": "Skipped: {reason}",
+        "fired": "Started",
+        "times": "{when}, {n} times",
+        "loading": "Loading its last starts",
+        "unavailable": "Its history isn't available yet",
+        "failed": "Couldn't load its last starts",
+        "retry": "Retry",
+        "empty": "It hasn't started this way yet",
+        "older": "Show older"
+      },
+      "at": "At",
+      "minutes": "min",
+      "every": "Every",
+      "every_off": "Off",
+      "weekdays": "Weekdays only",
+      "zone": "Time zone",
+      "mention_hint": "It starts when you write @{name} in another chat, with that message.",
+      "from": "From",
+      "repo": "Repository",
+      "rule": "Only when",
+      "match_field": "Field",
+      "match_value": "Is",
+      "dedupe": "Skip repeats of",
+      "dedupe_hint": "A field that names the event, so the same one never starts it twice",
+      "then": "Then",
+      "then_wake": "Start a turn",
+      "then_flow": "Start a workflow",
+      "prompt": "Tell it",
+      "prompt_placeholder": "Read the new mail and draft the replies",
+      "no_flows": "It has no workflow yet",
+      "flow": "Workflow",
+      "flow_pick": "Choose a workflow",
+      "delete": "Delete",
+      "delete_ask": "It won't start this way any more.",
+      "new_title": "When should it run?",
+      "body": "Choose what starts it, and what it does then.",
+      "run_now": "Run now",
+      "fired": "Started",
+      "fire_failed": "Couldn't start it",
+      "save": "Save",
+      "add": "Add",
+      "on": "On",
+      "kind_label": "Starts"
     }
   }
 }

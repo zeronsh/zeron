@@ -66,6 +66,41 @@ fixture_chats:set_key({ "bot-vigie" }, {
 })
 fixture_chats:set_key({ "bot-scout" }, { messages = {}, session = session("bot-scout", "Scout") })
 
+-- What the engine says of a trigger's last starts (`triggerLog`), newest
+-- first: a page of 20 (a start, four skips folded into one line, …), then,
+-- asked for older, the rest. And the last trigger put, whole
+-- (`bot_last_trigger`), for the tests to read its fields.
+local last_trigger = ui.state("bot_last_trigger", nil :: any)
+do
+	local inner = orchestration.op
+	local function iso(secs: number): string
+		return os.date("!%Y-%m-%dT%H:%M:%SZ", secs) :: string
+	end
+	;(orchestration :: any).op = function(op: { [string]: any }): any
+		local p = inner(op)
+		if op.op == "putTrigger" then
+			last_trigger:set(op.trigger)
+		elseif op.op == "triggerLog" then
+			local entries: { any } = {}
+			if op.before == nil then
+				table.insert(entries, { triggerId = op.triggerId, at = iso(NOW - 3600), result = { kind = "fired" }, summary = "3 new mails" })
+				table.insert(entries, { triggerId = op.triggerId, at = iso(NOW - 90000), result = { kind = "skipped", reason = "paused" }, summary = "", count = 4 })
+				for i = 3, 20 do
+					table.insert(entries, { triggerId = op.triggerId, at = iso(NOW - 86400 * i), result = { kind = "fired" }, summary = `Morning round {i}` })
+				end
+			else
+				table.insert(entries, { triggerId = op.triggerId, at = iso(NOW - 86400 * 30), result = { kind = "fired" }, summary = "The first round" })
+			end
+			return {
+				after = function(_self: any, done: (any) -> (), _failed: ((any) -> ())?)
+					done({ entries = entries })
+				end,
+			}
+		end
+		return p
+	end
+end
+
 ui.command { id = "bot.vigie", title = "Vigie", run = function()
 	route.orchestrator("bot-vigie")
 end }

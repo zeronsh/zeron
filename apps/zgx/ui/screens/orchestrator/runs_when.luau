@@ -1,8 +1,11 @@
 --!strict
 -- A bot's Runs when tab: what starts it by itself, one row a trigger (its
 -- source in plain words, what it does then, its next or last start as its
--- host published it), each with its switch. With none, what starts it
--- now (you, writing to it) and how to add one.
+-- host published it), each with Edit (screens/orchestrator/trigger_editor:
+-- its fields, its last starts, Run now, Delete) and its switch; then Add.
+-- With none, what starts it now (you, writing to it) and how to add one.
+-- When its fuse has tripped (the day's starts used up), it says so first,
+-- with the way to change the limit.
 --
 --   RunsWhen { of = fn -> bot id }
 
@@ -12,6 +15,9 @@ local status = require("@ds/status")
 local orchestration = require("@account/orchestration")
 local words = require("@app/screens/orchestrator/bot_words")
 local toast = require("@ds/toast")
+local rows = require("@account/rows")
+local editor = require("@app/screens/orchestrator/trigger_editor")
+local actions = require("@app/screens/orchestrator/actions")
 
 local M = {}
 
@@ -50,6 +56,24 @@ local function set_enabled(t: any, on: boolean)
 	end)
 end
 
+-- How many times bot `id` started today, and its fuse (nil: the engine's,
+-- set high and not said).
+function M.starts_today(id: string?): (number, number?)
+	local n = 0
+	for _, t in orchestration.triggers_of(id) do
+		local st = orchestration.trigger_state(t.id)
+		n += (st and st.fired_today) or 0
+	end
+	local o = rows.orchestrator(id)
+	local limit = o and o.limits and o.limits.starts_per_day
+	return n, if type(limit) == "number" then limit else nil
+end
+
+function M.tripped(id: string?): boolean
+	local n, limit = M.starts_today(id)
+	return limit ~= nil and n >= limit
+end
+
 function M.RunsWhen(props: { of: () -> string? }): Node
 	local list = ui.computed(function(): { any }
 		return orchestration.triggers_of(props.of())
@@ -70,24 +94,70 @@ function M.RunsWhen(props: { of: () -> string? }): Node
 			badge = ui.show(function(): boolean
 				return words.second_wave(cur())
 			end, ds.Badge { ui.t("bots.runs.not_yet_badge") :: any, size = "sm" }),
-			control = ds.Switch {
-				value = function(): boolean
-					return cur().enabled ~= false
-				end,
-				label = function(): string
-					return words.source(cur())
-				end,
-				on_change = function(on: boolean)
-					set_enabled(now:peek(), on)
-				end,
-				size = "sm",
+			control = ui.row {
+				gap = "$space.2",
+				items = "center",
+				ds.IconButton {
+					icon = "pen",
+					label = function(): string
+						return s("bots.runs.edit", { what = words.source(cur()) })
+					end,
+					tooltip = locale.s("bots.runs.edit_short"),
+					size = "sm",
+					tone = "quiet",
+					on_click = function()
+						editor.edit(now:peek())
+					end,
+				},
+				ds.Switch {
+					value = function(): boolean
+						return cur().enabled ~= false
+					end,
+					label = function(): string
+						return words.source(cur())
+					end,
+					on_change = function(on: boolean)
+						set_enabled(now:peek(), on)
+					end,
+					size = "sm",
+				},
 			},
 		}
+	end
+	local function add()
+		local id = props.of()
+		if id then
+			editor.add(id)
+		end
 	end
 	return ui.column {
 		id = "bot-runs-when",
 		w_full = true,
 		gap = "$space.3",
+		-- Its fuse, tripped: why it won't start again today.
+		ui.show(function(): boolean
+			return M.tripped(props.of())
+		end, ui.div {
+			id = "bot-runs-fuse",
+			w_full = true,
+			ds.Callout {
+				tone = "warning",
+				title = function(): string
+					local _, limit = M.starts_today(props.of())
+					return s("bots.runs.fuse_title", { n = limit or 0 })
+				end,
+				body = ui.t("bots.runs.fuse_body") :: any,
+				action = {
+					label = ui.t("bots.runs.fuse_change") :: any,
+					on_click = function()
+						local id = props.of()
+						if id then
+							actions.settings(id)
+						end
+					end,
+				},
+			},
+		}),
 		ds.Settings.Each(list, row, { key = function(t: any): string
 			return t.id
 		end }),
@@ -98,6 +168,13 @@ function M.RunsWhen(props: { of: () -> string? }): Node
 			size = "sm",
 			title = ui.t("bots.runs.empty_title") :: any,
 			body = ui.t("bots.runs.empty_body") :: any,
+			action = { label = ui.t("bots.runs.add") :: any, icon = "plus", on_click = add },
+		}),
+		ui.show(function(): boolean
+			return #list:get() > 0
+		end, ui.row {
+			id = "bot-runs-add",
+			ds.Button { ds.Icon { name = "plus", size = "sm" }, ui.t("bots.runs.add") :: any, tone = "secondary", size = "sm", on_click = add },
 		}),
 	}
 end

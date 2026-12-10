@@ -1031,8 +1031,9 @@ function M.Dialogs(): Node
 		top = 0,
 		NewDialog(),
 		SettingsSheet(),
-		-- New bot, Make it a bot…, Give it a crew.
+		-- New bot, Make it a bot…, Give it a crew; what starts a bot.
 		require("@app/screens/orchestrator/new_bot").Dialogs(),
+		require("@app/screens/orchestrator/trigger_editor").Dialog(),
 	}
 end
 

@@ -5357,7 +5357,13 @@
       "change_failed": "无法更改它的启动方式",
       "not_yet_badge": "暂未支持",
       "empty_title": "你给它写信时它才运行",
-      "empty_body": "添加日程、提及或事件，让它自行启动。"
+      "empty_body": "添加日程、提及或事件，让它自行启动。",
+      "edit": "编辑：{what}",
+      "edit_short": "编辑",
+      "add": "添加时间或事件",
+      "fuse_title": "今天的 {n} 次启动已用完",
+      "fuse_body": "它明天会再次启动。你可以在设置中提高上限。",
+      "fuse_change": "更改上限"
     },
     "can_use": {
       "not_on": "不在 {machine} 上",
@@ -5446,6 +5452,70 @@
       "title": "从一个机器人开始",
       "body": "机器人替你守着一份工作：它会按日程、提及或事件自行启动，只使用你允许的东西，对外发送任何内容前都会先问你。",
       "create": "新建机器人"
+    },
+    "trigger": {
+      "error": {
+        "times": "时间写成 09:00，用逗号分隔",
+        "when": "请给出时间或频率",
+        "repo": "仓库写成 owner/name",
+        "flow": "请选择一个工作流"
+      },
+      "kind": {
+        "schedule": "按日程",
+        "mention": "提到它时",
+        "message": "其他机器人给它发消息时",
+        "github": "发生 GitHub 事件时",
+        "plugin": "来自插件（暂不可用）",
+        "webhook": "来自 Webhook（暂不可用）"
+      },
+      "event": "事件",
+      "zone_machine": "其所在机器的时间",
+      "any_bot": "任意机器人",
+      "log": {
+        "title": "最近的启动",
+        "skipped": "已跳过：{reason}",
+        "fired": "已启动",
+        "times": "{when}，{n} 次",
+        "loading": "正在加载最近的启动",
+        "unavailable": "它的历史暂不可用",
+        "failed": "无法加载最近的启动",
+        "retry": "重试",
+        "empty": "它还没有以这种方式启动过",
+        "older": "显示更早的"
+      },
+      "at": "时间",
+      "minutes": "分钟",
+      "every": "每隔",
+      "every_off": "关闭",
+      "weekdays": "仅工作日",
+      "zone": "时区",
+      "mention_hint": "当你在其他聊天中写 @{name} 时，它会带着那条消息启动。",
+      "from": "来自",
+      "repo": "仓库",
+      "rule": "仅当",
+      "match_field": "字段",
+      "match_value": "等于",
+      "dedupe": "跳过重复的",
+      "dedupe_hint": "用来标识事件的字段，同一事件不会让它启动两次",
+      "then": "然后",
+      "then_wake": "开始一轮",
+      "then_flow": "启动工作流",
+      "prompt": "告诉它",
+      "prompt_placeholder": "阅读新邮件并起草回复",
+      "no_flows": "它还没有工作流",
+      "flow": "工作流",
+      "flow_pick": "选择一个工作流",
+      "delete": "删除",
+      "delete_ask": "它将不再以这种方式启动。",
+      "new_title": "它应该何时运行？",
+      "body": "选择启动它的方式，以及之后做什么。",
+      "run_now": "立即运行",
+      "fired": "已启动",
+      "fire_failed": "无法启动它",
+      "save": "保存",
+      "add": "添加",
+      "on": "开启",
+      "kind_label": "启动方式"
     }
   }
 }
