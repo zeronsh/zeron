@@ -440,6 +440,7 @@ impl EngineRpc {
             context: ask.context.filter(|c| !c.trim().is_empty()),
             deferred_until: None,
             action: None,
+            proposal: None,
         }
     }
 

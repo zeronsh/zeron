@@ -21,7 +21,7 @@ use serde_json::Map;
 use zeron_proto::orchestration::flow::{Flow, FlowRun, RunState};
 use zeron_proto::orchestration::{
     ActionHead, Ask, AskState, BoardCard, BotState, CrewMember, Dump, Grants, Limits, OrchestrationSettings, OrchestrationState,
-    Orchestrator, Progress, Route, Trigger, TriggerLogEntry, TriggerState, WorkItem,
+    Orchestrator, Progress, Route, StandsDown, Trigger, TriggerLogEntry, TriggerState, WorkItem,
 };
 
 use super::*;
@@ -74,9 +74,13 @@ pub const KIND_ASK_ACTIONS: &str = "askActions";
 pub const KIND_BOT_STATES: &str = "botStates";
 /// The default grants' row id.
 pub const DEFAULTS_ROW: &str = "defaults";
+/// Whether an orchestrator is a bot or a chat orchestrating for a while,
+/// and how it stands down (`ModeRow`, keyed by its id). A kind of its own,
+/// for the same reason as [`KIND_BOTS`]: no build from before writes it.
+pub const KIND_ORCHESTRATOR_MODES: &str = "orchestratorModes";
 
 /// Every orchestration kind (publishers watch their versions together).
-pub const ORCHESTRATION_KINDS: [&str; 15] = [
+pub const ORCHESTRATION_KINDS: [&str; 16] = [
     KIND_ORCHESTRATORS,
     KIND_CREW,
     KIND_WORK_ITEMS,
@@ -92,6 +96,7 @@ pub const ORCHESTRATION_KINDS: [&str; 15] = [
     KIND_GRANT_DEFAULTS,
     KIND_ASK_ACTIONS,
     KIND_BOT_STATES,
+    KIND_ORCHESTRATOR_MODES,
 ];
 
 /// The ended runs of each flow the state carries, newest first (every live
@@ -152,15 +157,62 @@ impl Entity for Orchestrator {
         &self.id
     }
 
-    /// Without what its [`BotRow`] keeps.
+    /// Without what its [`BotRow`] and [`ModeRow`] keep.
     fn to_fields(&self) -> Map<String, Value> {
         let mut map = match serde_json::to_value(self) {
             Ok(Value::Object(map)) => map,
             _ => Map::new(),
         };
-        map.remove("grants");
-        map.remove("limits");
+        for key in ["grants", "limits", "bot", "crewSince", "standsDown", "askBefore"] {
+            map.remove(key);
+        }
         map
+    }
+}
+
+/// What an orchestrator row is joined with to say what it is: a bot, or a
+/// chat orchestrating for a while; since when it orchestrates, when it
+/// stands down by itself, and what it asks before. No row: a bot.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModeRow {
+    id: String,
+    #[serde(default = "yes")]
+    bot: bool,
+    #[serde(default)]
+    crew_since: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    stands_down: Option<StandsDown>,
+    #[serde(default)]
+    ask_before: Vec<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl ModeRow {
+    fn of(o: &Orchestrator) -> Self {
+        ModeRow {
+            id: o.id.clone(),
+            bot: o.bot,
+            crew_since: o.crew_since,
+            stands_down: o.stands_down,
+            ask_before: o.ask_before.clone(),
+        }
+    }
+
+    /// A row that says nothing a missing one doesn't.
+    fn is_default(&self) -> bool {
+        self.bot && self.crew_since.is_none() && self.stands_down.is_none() && self.ask_before.is_empty()
+    }
+}
+
+impl Entity for ModeRow {
+    const KIND: &'static str = KIND_ORCHESTRATOR_MODES;
+    const REQUIRED: &'static [&'static str] = &["id"];
+    fn row_id(&self) -> &str {
+        &self.id
     }
 }
 
@@ -591,6 +643,11 @@ impl RegistryDoc {
         if !unchanged {
             self.write_entity(&bot);
         }
+        let mode = ModeRow::of(orchestrator);
+        let known = self.read_entity::<ModeRow>(&mode.id);
+        if known.as_ref().map_or(!mode.is_default(), |k| *k != mode) {
+            self.write_entity(&mode);
+        }
     }
 
     /// `orchestrator` with its [`BotRow`]'s.
@@ -606,6 +663,11 @@ impl RegistryDoc {
             // (A row from before bots: an orchestrator with its crew.)
             orchestrator.crew = Some(orchestrator.crew.unwrap_or_default());
         }
+        let mode = self.read_entity::<ModeRow>(&orchestrator.id);
+        orchestrator.bot = mode.as_ref().is_none_or(|m| m.bot);
+        orchestrator.crew_since = mode.as_ref().and_then(|m| m.crew_since);
+        orchestrator.stands_down = mode.as_ref().and_then(|m| m.stands_down);
+        orchestrator.ask_before = mode.map(|m| m.ask_before).unwrap_or_default();
         orchestrator
     }
 
@@ -1270,6 +1332,10 @@ mod tests {
             updated_at: ts(1_000),
             workflow: None,
             flow_run: None,
+            bot: true,
+            crew_since: None,
+            stands_down: None,
+            ask_before: Vec::new(),
         }
     }
 
@@ -1422,6 +1488,7 @@ mod tests {
             context: None,
             deferred_until: None,
             action: None,
+            proposal: None,
         };
         doc.upsert_ask(&ask);
         let mut d = dump("d1");

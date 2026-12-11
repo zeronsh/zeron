@@ -1094,6 +1094,7 @@ mod tests {
             context: None,
             deferred_until: None,
             action: None,
+            proposal: None,
         }
     }
 

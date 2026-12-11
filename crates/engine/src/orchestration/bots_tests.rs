@@ -1483,3 +1483,437 @@ async fn a_github_trigger_fires_each_event_once_misses_none_skips_repeats_and_sa
     assert_eq!(fired(&core, &deduped), 2);
     core.sessions.shutdown().await;
 }
+
+// ── Orchestrating chats, and what an agent proposes ─────────────────────────
+
+/// `id`'s row as the engine reads it.
+fn row(core: &Core, id: &str) -> zeron_proto::orchestration::Orchestrator {
+    core.orchestration.orchestrator(id).unwrap()
+}
+
+/// Where card `id` is, and how it closed.
+fn card(core: &Core, id: &str) -> zeron_proto::orchestration::BoardCard {
+    core.orchestration
+        .state()
+        .cards
+        .into_iter()
+        .find(|c| c.id == id)
+        .unwrap()
+}
+
+/// `chat` (hosted here) in `crew`'s crew, on a new card of `crew`'s named
+/// `title`. The card's id.
+async fn crew_thread(core: &Core, crew: &str, chat: &str, title: &str) -> String {
+    here_chat(core, chat, None).await;
+    let card = op(
+        core,
+        Caller::Local,
+        json!({"op":"upsertItem","item":{"orchestratorId":crew,"title":title}}),
+    )
+    .await
+    .unwrap();
+    op(
+        core,
+        Caller::Local,
+        json!({"op":"addToCrew","orchestratorId":crew,"chatId":chat,"role":title,"itemId":card}),
+    )
+    .await
+    .unwrap();
+    card
+}
+
+/// The orchestrators hosted here whose time to stand down came, stood down.
+fn stand_down_due(core: &Core) -> Vec<String> {
+    one_rpc(core).rpc.stand_down_due(chrono::Utc::now())
+}
+
+fn interrupted(core: &Core, chat: &str) -> bool {
+    let handle = core.doc_host.open(chat).unwrap();
+    handle
+        .doc()
+        .read_commands()
+        .unwrap()
+        .into_iter()
+        .any(|c| matches!(c.payload, zeron_doc::SessionCommandPayload::Interrupt {}))
+}
+
+#[tokio::test]
+async fn a_chat_orchestrates_with_its_limits_and_stands_down_to_a_plain_chat_with_nothing_deleted()
+{
+    use super::ChatRole;
+    use zeron_proto::orchestration::{CloseHow, Place, StandsDown};
+    let (_temp, core, turns) = core_with_turns().await;
+    core.doc_host
+        .set_crew_wake_debounce(std::time::Duration::from_millis(10));
+    here_chat(&core, "work", None).await;
+    let limits = json!({"op":"orchestrateChat","chatId":"work","crew":{"devices":[core.device_id],"maxRunning":2},
+        "askBefore":["publishing or merging"]});
+    // The person starts it, never its agent.
+    assert!(op(&core, agent("work"), limits.clone()).await.is_err());
+    op(&core, Caller::Local, limits).await.unwrap();
+    let o = row(&core, "work");
+    assert!(!o.bot && o.has_crew() && o.crew_since.is_some() && o.stands_down.is_none());
+    assert_eq!(
+        (o.crew_policy().max_running, o.crew_policy().devices),
+        (Some(2), vec![core.device_id.clone()])
+    );
+    assert_eq!(o.ask_before, vec!["publishing or merging".to_owned()]);
+    assert!(matches!(
+        core.orchestration.role_of("work"),
+        ChatRole::Orchestrator { .. }
+    ));
+    // The app tells it from a bot in the state it watches.
+    let state = call(
+        &core,
+        Caller::Local,
+        methods::WATCH_ORCHESTRATION,
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let wire = state["orchestrators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "work")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (wire["bot"].clone(), wire["askBefore"].clone()),
+        (json!(false), json!(["publishing or merging"]))
+    );
+
+    // Two threads; one at work, one done; a card nobody started.
+    let installer = crew_thread(&core, "work", "installer", "Windows installer").await;
+    let signing = crew_thread(&core, "work", "signing", "Code signing").await;
+    let notes = op(
+        &core,
+        Caller::Local,
+        json!({"op":"upsertItem","item":{"orchestratorId":"work","title":"Release notes"}}),
+    )
+    .await
+    .unwrap();
+    let before = turns.count();
+    op(
+        &core,
+        agent("installer"),
+        json!({"op":"report","state":"done","summary":"packaged","itemId":installer}),
+    )
+    .await
+    .unwrap();
+    // (Its report wakes the chat: that turn goes on, as the chat's own.)
+    let woke = in_turn(&core, &turns, "work", before).await;
+    let run = turns.start(&core, "signing", None).await;
+
+    // Finish: the running thread goes on, nothing new starts, then it stands
+    // down by itself.
+    let reply = call(
+        &core,
+        Caller::Local,
+        methods::ORCHESTRATE,
+        json!({"op":"standDown","id":"work","mode":"finish"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["done"], json!(false));
+    assert_eq!(row(&core, "work").stands_down, Some(StandsDown::AfterCrew));
+    assert!(
+        op(&core, agent("work"), json!({"op":"startItem","id":notes}))
+            .await
+            .is_err(),
+        "standing down"
+    );
+    assert!(stand_down_due(&core).is_empty(), "a thread still works");
+    turns.end(&core, "signing", run).await;
+    assert_eq!(stand_down_due(&core), vec!["work".to_owned()]);
+
+    // A plain chat again; its chat, crew threads and cards all kept.
+    let o = row(&core, "work");
+    assert!(o.stood_down() && o.archived && o.stands_down.is_none());
+    assert_eq!(core.orchestration.role_of("work"), ChatRole::Plain);
+    assert!(
+        core.workspace
+            .chat("work")
+            .unwrap()
+            .is_some_and(|c| !c.archived)
+    );
+    for thread in ["installer", "signing"] {
+        let chat = core.workspace.chat(thread).unwrap().unwrap();
+        assert!(
+            chat.parent_chat_id.is_none() && core.orchestration.crew_of(thread).is_none(),
+            "{thread} released"
+        );
+    }
+    // What its thread said is done is done; the rest dropped, kept.
+    assert_eq!(card(&core, &installer).place, Place::Done);
+    for dropped in [&signing, &notes] {
+        let closed = card(&core, dropped).closed.expect("closed");
+        assert_eq!(closed.how, CloseHow::Dropped, "kept, dropped");
+    }
+    assert_eq!(
+        core.orchestration
+            .state()
+            .items
+            .iter()
+            .filter(|i| i.orchestrator_id.as_deref() == Some("work"))
+            .count(),
+        3
+    );
+
+    // Again, by its old op's name: it stops by itself once all its work is
+    // done.
+    op(
+        &core,
+        Caller::Local,
+        json!({"op":"promoteChat","chatId":"work","name":"Release","untilDone":true}),
+    )
+    .await
+    .unwrap();
+    let o = row(&core, "work");
+    assert!(
+        !o.bot
+            && !o.archived
+            && o.has_crew()
+            && o.stands_down == Some(StandsDown::WhenDone)
+            && o.name == "Release"
+    );
+    assert!(
+        stand_down_due(&core).is_empty(),
+        "nothing done yet: no work at all"
+    );
+    let docs = crew_thread(&core, "work", "docs", "Docs").await;
+    let run = turns.start(&core, "docs", None).await;
+    assert!(stand_down_due(&core).is_empty(), "its thread works");
+    turns.end(&core, "docs", run).await;
+    assert!(stand_down_due(&core).is_empty(), "its card is open");
+    op(&core, Caller::Local, json!({"op":"closeItem","id":docs}))
+        .await
+        .unwrap();
+    assert!(stand_down_due(&core).is_empty(), "its own turn goes on");
+    turns.end(&core, "work", woke).await;
+    assert_eq!(stand_down_due(&core), vec!["work".to_owned()]);
+    assert_eq!(core.orchestration.role_of("work"), ChatRole::Plain);
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_bot_orchestrates_for_a_while_and_stays_a_bot() {
+    use super::ChatRole;
+    let (_temp, core, turns) = core_with_turns().await;
+    let bot = new_bot(&core, "Ops", true, false).await;
+    op(
+        &core,
+        Caller::Local,
+        json!({"op":"orchestrateChat","chatId":bot,"crew":{"maxRunning":1}}),
+    )
+    .await
+    .unwrap();
+    let o = row(&core, &bot);
+    assert!(o.bot && o.has_crew() && o.name == "Ops" && o.crew_policy().max_running == Some(1));
+    let audit = crew_thread(&core, &bot, "audit", "Audit peers").await;
+    turns.start(&core, "audit", None).await;
+
+    // Now: its thread stopped, its crew gone, a bot still, its card its own.
+    let reply = call(
+        &core,
+        Caller::Local,
+        methods::ORCHESTRATE,
+        json!({"op":"standDown","id":bot,"mode":"now"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["done"], json!(true));
+    let o = row(&core, &bot);
+    assert!(o.bot && !o.has_crew() && !o.archived && !o.stood_down());
+    assert!(matches!(
+        core.orchestration.role_of(&bot),
+        ChatRole::Orchestrator { .. }
+    ));
+    assert!(interrupted(&core, "audit") && core.orchestration.crew_of("audit").is_none());
+    assert!(
+        card(&core, &audit).closed.is_none(),
+        "a bot's cards stay its own"
+    );
+
+    // An orchestrating chat made a bot keeps its crew.
+    here_chat(&core, "side", None).await;
+    op(
+        &core,
+        Caller::Local,
+        json!({"op":"orchestrateChat","chatId":"side"}),
+    )
+    .await
+    .unwrap();
+    assert!(!row(&core, "side").bot);
+    op(
+        &core,
+        Caller::Local,
+        json!({"op":"makeBot","chatId":"side"}),
+    )
+    .await
+    .unwrap();
+    let o = row(&core, "side");
+    assert!(o.bot && o.has_crew());
+    assert!(
+        op(
+            &core,
+            Caller::Local,
+            json!({"op":"makeBot","chatId":"side"})
+        )
+        .await
+        .is_err(),
+        "a bot already"
+    );
+    core.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_agent_proposes_a_crew_or_a_bot_and_the_persons_answer_does_it() {
+    use zeron_proto::orchestration::{AskKind, Proposal, StandsDown, TriggerThen};
+    let (_temp, core, _turns) = core_with_turns().await;
+    here_chat(&core, "talk", None).await;
+    let open_ask = |chat: &str| -> Ask {
+        core.orchestration
+            .state()
+            .asks
+            .into_iter()
+            .find(|a| a.from_chat == chat && a.state == AskState::Open)
+            .expect("an open ask")
+    };
+
+    // "Orchestrate this chat with a crew of 3?"
+    let crew = json!({"op":"ask","kind":"proposal","proposal":{"kind":"orchestrate",
+        "threads":["Windows installer","Code signing","Release notes"],"crew":{"maxRunning":4},
+        "askBefore":["publishing"],"untilDone":true},"context":"Three separate jobs."});
+    op(&core, agent("talk"), crew.clone()).await.unwrap();
+    let ask = open_ask("talk");
+    assert_eq!(
+        (ask.kind, ask.question.as_str()),
+        (AskKind::Proposal, "Orchestrate this chat with a crew of 3?")
+    );
+    assert_eq!(
+        ask.options
+            .iter()
+            .map(|o| o.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Start", "Adjust limits", "No, do them here"]
+    );
+    // Adjust limits is the app's: it stays open.
+    let reply = call(
+        &core,
+        Caller::Local,
+        methods::ORCHESTRATE,
+        json!({"op":"answerAsk","id":ask.id,"option":1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["open"], json!(true));
+    assert_eq!(open_ask("talk").id, ask.id);
+    // Start: it orchestrates with those limits, and its agent hears it.
+    op(
+        &core,
+        Caller::Local,
+        json!({"op":"answerAsk","id":ask.id,"option":0}),
+    )
+    .await
+    .unwrap();
+    let o = row(&core, "talk");
+    assert!(!o.bot && o.has_crew() && o.stands_down == Some(StandsDown::WhenDone));
+    assert_eq!(
+        (o.crew_policy().max_running, o.ask_before),
+        (Some(4), vec!["publishing".to_owned()])
+    );
+    assert!(
+        told(&core, "talk")
+            .last()
+            .is_some_and(|t| t.contains("Option 1: Start")),
+        "{:?}",
+        told(&core, "talk")
+    );
+    // Orchestrating already: it proposes no crew; nor does a crew thread.
+    assert!(op(&core, agent("talk"), crew.clone()).await.is_err());
+    crew_thread(&core, "talk", "thread", "Code signing").await;
+    assert!(op(&core, agent("thread"), crew).await.is_err());
+
+    // "Create a bot: PR watch": declined, nothing made; the agent told.
+    here_chat(&core, "ci", None).await;
+    let bots = |core: &Core| {
+        core.orchestration
+            .state()
+            .orchestrators
+            .iter()
+            .filter(|o| o.bot)
+            .count()
+    };
+    let before = bots(&core);
+    let bot = json!({"op":"ask","kind":"proposal","proposal":{"kind":"bot","name":"PR watch",
+        "purpose":"Watches your pull requests and tells you when checks fail.",
+        "routines":[{"source":{"kind":"schedule","everyMinutes":10},"prompt":"Check CI on the open pull requests"}]}});
+    op(&core, agent("ci"), bot.clone()).await.unwrap();
+    let ask = open_ask("ci");
+    assert_eq!(ask.question, "Create a bot: PR watch");
+    op(
+        &core,
+        Caller::Local,
+        json!({"op":"answerAsk","id":ask.id,"option":2}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bots(&core), before);
+    assert!(
+        told(&core, "ci")
+            .last()
+            .is_some_and(|t| t.contains("No thanks"))
+    );
+
+    // Accepted: made, with its routine, where its chat runs.
+    op(&core, agent("ci"), bot.clone()).await.unwrap();
+    let ask = open_ask("ci");
+    let reply = call(
+        &core,
+        Caller::Local,
+        methods::ORCHESTRATE,
+        json!({"op":"answerAsk","id":ask.id,"option":0}),
+    )
+    .await
+    .unwrap();
+    let made = reply["botId"].as_str().unwrap().to_owned();
+    let o = row(&core, &made);
+    assert!(o.bot && !o.has_crew() && o.name == "PR watch" && o.goal.starts_with("Watches"));
+    assert_eq!(
+        core.workspace.chat(&made).unwrap().unwrap().device_id,
+        core.device_id
+    );
+    let triggers: Vec<_> = core
+        .orchestration
+        .state()
+        .triggers
+        .into_iter()
+        .filter(|t| t.bot_id == made)
+        .collect();
+    assert!(
+        matches!(&triggers[..], [t] if t.then == TriggerThen::Wake { prompt: "Check CI on the open pull requests".into() })
+    );
+    assert!(
+        matches!(core.orchestration.state().asks.iter().find(|a| a.id == ask.id), Some(a) if a.state == AskState::Answered)
+    );
+
+    // Edit first: the New bot dialog creates it, and that closes it.
+    op(&core, agent("ci"), bot).await.unwrap();
+    let ask = open_ask("ci");
+    assert!(matches!(ask.proposal, Some(Proposal::Bot { .. })));
+    op(
+        &core,
+        Caller::Local,
+        json!({"op":"answerAsk","id":ask.id,"option":1}),
+    )
+    .await
+    .unwrap();
+    op(&core, Caller::Local, json!({"op":"createOrchestrator","name":"PR watcher","goal":"g","deviceId":REMOTE,"crew":false,"askId":ask.id}))
+        .await
+        .unwrap();
+    assert!(
+        matches!(core.orchestration.state().asks.iter().find(|a| a.id == ask.id), Some(a) if a.state == AskState::Answered)
+    );
+    core.sessions.shutdown().await;
+}

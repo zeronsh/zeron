@@ -572,6 +572,8 @@ pub(crate) fn start(orchestration: Orchestration) {
             let now = Utc::now();
             wake_due(&orchestration, &rpc, now);
             reconcile(&orchestration, &rpc, now);
+            // (Orchestrators that stand down by themselves, when it's time.)
+            rpc.stand_down_due(now);
             tracing::debug!(target: "perf", what = "wake_tick", us = perf_t.elapsed().as_micros() as u64);
             super::actions::apply_resolutions(&orchestration, &rpc, now).await;
             // (What bots no longer need, let go of hourly.)
@@ -845,6 +847,10 @@ impl crate::rpc::EngineRpc {
                 .orchestrator(&trigger.bot_id)
                 .filter(|b| b.kind == OrchestratorKind::Standard)
                 .ok_or_else(|| failed(format!("No bot {}", trigger.bot_id)))?;
+            // (Routines are a bot's: an orchestrating chat is made one first.)
+            if !bot.bot {
+                return Err(failed(format!("{} isn't a bot: make it one first", bot.name)));
+            }
             let existing = doc.trigger(&trigger.id);
             if existing.as_ref().is_some_and(|t| t.bot_id != trigger.bot_id) {
                 return Err(failed("That trigger is another bot's"));
@@ -1259,6 +1265,10 @@ mod tests {
             updated_at: now,
             workflow: None,
             flow_run: None,
+            bot: true,
+            crew_since: None,
+            stands_down: None,
+            ask_before: Vec::new(),
         };
         core.workspace.write_orchestration(|doc| doc.upsert_orchestrator(&row));
         let rpc = core.rpc_service();

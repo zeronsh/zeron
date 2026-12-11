@@ -1206,6 +1206,7 @@ impl EngineRpc {
                             context,
                             deferred_until: None,
                             action: None,
+                            proposal: None,
                         };
                         doc.upsert_ask(&ask);
                         new_asks.push(ask.id.clone());
@@ -1468,6 +1469,7 @@ impl EngineRpc {
                     context: None,
                     deferred_until: None,
                     action: None,
+                    proposal: None,
                 },
             };
             if ask.question == question && ask.context.as_deref() == Some(context.as_str()) && ask.links == links {
@@ -1597,6 +1599,7 @@ impl EngineRpc {
                     context: None,
                     deferred_until: None,
                     action: None,
+                    proposal: None,
                 },
             };
             let kind = if options.is_empty() { AskKind::Blocker } else { AskKind::Decision };

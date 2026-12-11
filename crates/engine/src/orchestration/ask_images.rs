@@ -260,6 +260,7 @@ mod tests {
             context: None,
             deferred_until: None,
             action: None,
+            proposal: None,
         };
         assert!(check_ask_image_count(&big_ask).is_err());
 

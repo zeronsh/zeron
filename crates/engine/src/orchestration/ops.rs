@@ -11,7 +11,7 @@
 use chrono::Utc;
 use serde_json::{Value, json};
 use zeron_proto::orchestration::{
-    AnswerVia, Ask, AskOrigin, AskState, CheckWhy, Checking, CommKind, CrewChoice, CrewMember, CrewPolicy, Mover, OrchestrateOp,
+    AnswerVia, Ask, AskKind, AskOrigin, AskState, CheckWhy, Checking, CommKind, CrewChoice, CrewMember, CrewPolicy, Mover, OrchestrateOp,
     Orchestrator, OrchestratorKind, WorkItemPatch, WorkState, seed_hue,
 };
 use zeron_proto::orchestration::flow::RunState;
@@ -133,7 +133,17 @@ impl EngineRpc {
                 crew,
                 prompt,
                 request_id,
+                ask_id,
             } => {
+                // The bot proposal it answers (the app's "Edit first"),
+                // checked before anything is made.
+                let ask_id = ask_id.filter(|a| !a.trim().is_empty());
+                if let Some(ask) = ask_id.as_deref() {
+                    if *who != Who::Person {
+                        return Err(failed("Only the person answers a proposal"));
+                    }
+                    self.open_proposal(ask, super::orchestrating::Proposed::Bot, None)?;
+                }
                 // One request, one orchestrator: the same request id again
                 // (a double submit, a retry) is answered with the first's.
                 let request_id = request_id.filter(|r| !r.trim().is_empty());
@@ -167,14 +177,19 @@ impl EngineRpc {
                 if let Some(prompt) = prompt.filter(|p| !p.trim().is_empty()) {
                     deliver(self, &id, &prompt, who.chat(), When::Now, None)?;
                 }
+                if let Some(ask) = ask_id.as_deref() {
+                    self.accept_proposal(ask, &format!("created, id {id}"), now)?;
+                }
                 Ok(json!({ "id": id }))
             }
-            OrchestrateOp::PromoteChat { chat_id, name } => {
-                self.make_bot(&chat_id, &name, Some(CrewPolicy::default()))?;
+            OrchestrateOp::OrchestrateChat { chat_id, name, crew, workflow, until_done, ask_before, ask_id } => {
+                let start = super::orchestrating::Start { chat_id: chat_id.clone(), name, crew, workflow, until_done, ask_before };
+                self.orchestrate_chat(start, ask_id.as_deref(), now)?;
                 Ok(json!({ "id": chat_id }))
             }
+            OrchestrateOp::StandDown { id, mode } => self.stand_down(&id, mode, now),
             OrchestrateOp::MakeBot { chat_id } => {
-                self.make_bot(&chat_id, "", None)?;
+                self.make_bot(&chat_id, now)?;
                 Ok(json!({ "id": chat_id }))
             }
             OrchestrateOp::GiveCrew { orchestrator_id } => {
@@ -182,6 +197,7 @@ impl EngineRpc {
                     let mut row = standard_bot(doc, &orchestrator_id)?;
                     if row.crew.is_none() {
                         row.crew = Some(CrewPolicy::default());
+                        row.crew_since = Some(now);
                         row.updated_at = now;
                         doc.upsert_orchestrator(&row);
                     }
@@ -190,42 +206,8 @@ impl EngineRpc {
                 Ok(json!({ "id": orchestrator_id }))
             }
             OrchestrateOp::RemoveCrew { orchestrator_id } => {
-                // Its threads released first (kept for history, top-level
-                // chats again), then the crew itself.
-                orch.workspace().write_orchestration(|doc| -> Result<Vec<String>, RpcError> {
-                    let mut row = standard_bot(doc, &orchestrator_id)?;
-                    let live = |r: &zeron_proto::orchestration::flow::FlowRun| {
-                        matches!(r.state, RunState::Running | RunState::Blocked) && r.flow.nodes.iter().any(|n| n.kind.is_role())
-                    };
-                    let running = row.flow_run.as_ref().is_some_and(live)
-                        || doc.read_current_flow_runs().iter().any(|r| r.bot_id == orchestrator_id && live(r));
-                    if running {
-                        return Err(failed("A flow with crew steps is running: stop it first"));
-                    }
-                    let mut released = Vec::new();
-                    for mut member in doc.read_crew().into_iter().filter(|m| m.orchestrator_id == orchestrator_id && !m.released) {
-                        member.released = true;
-                        doc.upsert_crew_member(&member);
-                        doc.set_chat_parent(&member.chat_id, None).map_err(|e| failed(e.to_string()))?;
-                        released.push(member.chat_id);
-                    }
-                    if row.crew.is_some() {
-                        row.crew = None;
-                        row.updated_at = now;
-                        doc.upsert_orchestrator(&row);
-                    }
-                    Ok(released)
-                })
-                .and_then(|released| {
-                    // A thread at work stops: what it does now was the bot's
-                    // to judge, and it is the person's chat again.
-                    for chat in released.iter().filter(|c| chat_status(self, c) != SessionStatus::Idle) {
-                        self.doc_host_ref()
-                            .queue_command_with_transfers(chat, zeron_doc::SessionCommandPayload::Interrupt {}, Vec::new())
-                            .map_err(|e| failed(e.to_string()))?;
-                    }
-                    Ok(())
-                })?;
+                orch.workspace().read_orchestration_with(|doc| standard_bot(doc, &orchestrator_id))?;
+                self.take_crew(&orchestrator_id, now)?;
                 Ok(json!({ "id": orchestrator_id }))
             }
             OrchestrateOp::UpdateOrchestrator {
@@ -774,9 +756,18 @@ impl EngineRpc {
                 recommendation,
                 links,
                 context,
+                proposal,
             } => {
                 let Who::Agent { chat, role } = who else {
                     return Err(failed("An ask comes from an agent's chat"));
+                };
+                // A proposal: its question and options are its own, on no card.
+                let (kind, question, options, item_id, recommendation) = match &proposal {
+                    Some(p) => {
+                        self.check_proposal(chat, role, p)?;
+                        (AskKind::Proposal, p.question(), p.options(), None, None)
+                    }
+                    None => (kind, question, options, item_id, recommendation),
                 };
                 if question.trim().is_empty() {
                     return Err(RpcError::BadParams("An ask needs a question".into()));
@@ -818,6 +809,7 @@ impl EngineRpc {
                     context: context.filter(|c| !c.trim().is_empty()),
                     deferred_until: None,
                     action: None,
+                    proposal,
                 };
                 super::ask_images::check_ask_image_count(&ask).map_err(RpcError::BadParams)?;
                 // Its pictures, kept in the uploads store (off the runtime,
@@ -871,6 +863,13 @@ impl EngineRpc {
             }
             OrchestrateOp::AnswerAsk { id, answer, option } => {
                 held_is_resolved(self, &id)?;
+                // A proposal's Start or Create bot is done here; its second
+                // option is the app's, and leaves it open.
+                if *who == Who::Person
+                    && let Some(reply) = self.answer_proposal(&id, option, now)?
+                {
+                    return Ok(reply);
+                }
                 self.answer_ask(who, id, answer, option).await
             }
             OrchestrateOp::DeferAsk { id, until } => {
@@ -1137,7 +1136,10 @@ impl EngineRpc {
             if !orchestrator.has_crew() {
                 return Err(failed(format!("{} has no crew: give it one first", orchestrator.name)));
             }
-            if doc.orchestrator(chat_id).is_some() {
+            if orchestrator.finishing() && matches!(who, Who::Agent { .. }) {
+                return Err(failed(format!("{} is standing down: no new crew work starts", orchestrator.name)));
+            }
+            if doc.orchestrator(chat_id).is_some_and(|o| !o.stood_down()) {
                 return Err(failed("An orchestrator isn't in a crew"));
             }
             let chat = doc
@@ -1249,56 +1251,6 @@ impl EngineRpc {
         Ok(())
     }
 
-    /// Make an existing top-level chat a bot (`crew`: an orchestrator), named
-    /// `name` (empty: as the chat is).
-    fn make_bot(&self, chat_id: &str, name: &str, crew: Option<CrewPolicy>) -> Result<(), RpcError> {
-        let orch = self.orchestration();
-        let chat = self
-            .workspace_host()
-            .chat(chat_id)
-            .map_err(engine_failed)?
-            .ok_or_else(|| failed(format!("No chat {chat_id}")))?;
-        if chat.parent_chat_id.is_some() {
-            return Err(failed("Only a top-level chat becomes a bot"));
-        }
-        if orch.orchestrator(chat_id).is_some() {
-            return Err(failed("That chat is already a bot"));
-        }
-        if orch.crew_of(chat_id).is_some() {
-            return Err(failed("That chat is in a crew: release it first"));
-        }
-        let name = name.trim();
-        let name = if name.is_empty() {
-            chat.title.clone().unwrap_or_else(|| if crew.is_some() { "Orchestrator" } else { "Bot" }.into())
-        } else {
-            name.to_owned()
-        };
-        let now = Utc::now();
-        let row = Orchestrator {
-            id: chat_id.to_owned(),
-            kind: OrchestratorKind::Standard,
-            name,
-            goal: String::new(),
-            rules: String::new(),
-            crew_rules: String::new(),
-            notes: String::new(),
-            hue: seed_hue(chat_id),
-            face: None,
-            crew,
-            wake: None,
-            grants: Default::default(),
-            limits: Default::default(),
-            paused: false,
-            archived: false,
-            created_at: now,
-            updated_at: now,
-            workflow: None,
-            flow_run: None,
-        };
-        orch.workspace().write_orchestration(|doc| doc.upsert_orchestrator(&row));
-        Ok(())
-    }
-
     /// A new orchestrator: its chat, created as `createChat` creates any,
     /// named, and its row. The id (the chat's).
     pub(crate) fn create_orchestrator_chat(
@@ -1343,6 +1295,10 @@ impl EngineRpc {
             updated_at: now,
             workflow: None,
             flow_run: None,
+            bot: true,
+            crew_since: Some(now),
+            stands_down: None,
+            ask_before: Vec::new(),
         };
         self.orchestration()
             .workspace()
@@ -1441,9 +1397,10 @@ pub(crate) fn permitted(who: &Who, op: &OrchestrateOp, rpc: &EngineRpc) -> Resul
             ChatRole::BrainDump { .. } => Ok(()),
             _ => refuse("Only the Brain dump creates orchestrators: ask the person"),
         },
-        OrchestrateOp::PromoteChat { .. } | OrchestrateOp::MakeBot { .. } => {
-            refuse("Only the person makes a chat a bot or an orchestrator")
+        OrchestrateOp::OrchestrateChat { .. } | OrchestrateOp::MakeBot { .. } => {
+            refuse("Only the person makes a chat a bot or starts it orchestrating")
         }
+        OrchestrateOp::StandDown { .. } => refuse("Only the person stands an orchestrator down"),
         OrchestrateOp::GiveCrew { .. } | OrchestrateOp::RemoveCrew { .. } => refuse("Only the person gives or takes a crew"),
         OrchestrateOp::PutTrigger { .. }
         | OrchestrateOp::DeleteTrigger { .. }
@@ -1528,6 +1485,9 @@ pub(crate) fn permitted(who: &Who, op: &OrchestrateOp, rpc: &EngineRpc) -> Resul
         OrchestrateOp::StartItem { id } => match (role, orch.item(id)) {
             (ChatRole::Orchestrator { .. }, Some(card)) if card.flow.is_some() => {
                 refuse("That card is a step of its flow's run: the engine starts it when its turn comes")
+            }
+            (ChatRole::Orchestrator { id: mine }, _) if orch.orchestrator(mine).is_some_and(|o| o.finishing()) => {
+                refuse("You are standing down: no new crew work starts")
             }
             (ChatRole::Orchestrator { id: mine }, Some(card)) if card.orchestrator_id.as_deref() == Some(mine.as_str()) => Ok(()),
             _ => refuse("An orchestrator starts only its own cards: the person starts the rest"),

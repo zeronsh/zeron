@@ -30,7 +30,7 @@ enum Seen<'a> {
 
 fn seen<'a>(state: &'a OrchestrationState, chat: Option<&str>) -> Seen<'a> {
     let Some(chat) = chat else { return Seen::Plain };
-    if let Some(o) = state.orchestrators.iter().find(|o| o.id == chat) {
+    if let Some(o) = state.orchestrators.iter().find(|o| o.id == chat && !o.stood_down()) {
         return match o.kind {
             OrchestratorKind::Standard => Seen::Orchestrator(&o.id),
             OrchestratorKind::BrainDump => Seen::BrainDump(&o.id),
@@ -69,6 +69,10 @@ fn named(o: &Orchestrator) -> Orchestrator {
         updated_at: o.updated_at,
         workflow: None,
         flow_run: None,
+        bot: o.bot,
+        crew_since: None,
+        stands_down: None,
+        ask_before: Vec::new(),
     }
 }
 
@@ -290,6 +294,10 @@ mod tests {
             paused: false,
             workflow: None,
             flow_run: None,
+            bot: true,
+            crew_since: None,
+            stands_down: None,
+            ask_before: Vec::new(),
             archived: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -371,6 +379,7 @@ mod tests {
             context: None,
             deferred_until: None,
             action: None,
+            proposal: None,
         }
     }
 
@@ -1274,6 +1283,7 @@ mod tests {
                     recommendation: None,
                     links: Vec::new(),
                     context: None,
+                    proposal: None,
                 },
             )
             .await;
@@ -1396,6 +1406,10 @@ mod tests {
                 updated_at: chrono::Utc::now(),
                 workflow: None,
                 flow_run: None,
+                bot: true,
+                crew_since: None,
+                stands_down: None,
+                ask_before: Vec::new(),
             });
         });
         let brain_dump_who = super::super::ops::Who::Agent {
@@ -1430,6 +1444,7 @@ mod tests {
                     recommendation: None,
                     links: Vec::new(),
                     context: None,
+                    proposal: None,
                 },
             )
             .await;

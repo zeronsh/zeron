@@ -1743,7 +1743,7 @@ async fn a_thread_with_finished_cards_that_asks_waits_on_its_newest_card_and_non
         urgent: false, state: AskState::Open, answer: None, created_at: chrono::Utc::now(), answered_at: None,
         dump_id: Some(dump.clone()), route_id: None, quiet: true, origin: AskOrigin::Tool, turn_id: None,
         updated_at: None, escalated_at: None, answered_via: None,
-        images: Vec::new(), recommendation: None, links: Vec::new(), context: None, deferred_until: None, action: None,
+        images: Vec::new(), recommendation: None, links: Vec::new(), context: None, deferred_until: None, action: None, proposal: None,
     };
     // Its newest work ends on a question for the person; the chase opened
     // during that turn (an engine's, not the thread's own `ask`).

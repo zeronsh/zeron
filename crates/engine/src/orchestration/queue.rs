@@ -430,7 +430,8 @@ impl EngineRpc {
         let Some(o) = self.orchestration().orchestrator(orchestrator) else {
             return Vec::new();
         };
-        if o.kind != OrchestratorKind::Standard || o.archived || o.paused {
+        // (Standing down: what runs finishes, nothing new starts.)
+        if o.kind != OrchestratorKind::Standard || o.archived || o.paused || o.finishing() {
             return Vec::new();
         }
         let Some(max) = o.crew.as_ref().and_then(|c| c.max_running) else {

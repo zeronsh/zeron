@@ -80,7 +80,8 @@ impl Role {
     /// The role of `chat` in `state`: from its rows only.
     pub fn of(chat: Option<&str>, state: &OrchestrationState) -> Self {
         let Some(chat) = chat else { return Role::Plain };
-        if let Some(o) = state.orchestrators.iter().find(|o| o.id == chat) {
+        // (A chat that stood down is plain again.)
+        if let Some(o) = state.orchestrators.iter().find(|o| o.id == chat && !o.stood_down()) {
             return match o.kind {
                 OrchestratorKind::BrainDump => Role::BrainDump { id: o.id.clone() },
                 OrchestratorKind::Standard if o.has_crew() => Role::Orchestrator { id: o.id.clone() },
@@ -906,11 +907,16 @@ pub fn role_prompt(role: &Role, chat: Option<&str>, state: &OrchestrationState) 
         Role::Plain => None,
         Role::Orchestrator { id } => {
             let o = state.orchestrators.iter().find(|o| &o.id == id)?;
-            Some(role_prompts::orchestrator(&o.name, &o.goal, &o.rules))
+            let head = if o.bot {
+                role_prompts::orchestrator(&o.name, &o.goal, &o.rules)
+            } else {
+                role_prompts::orchestrating_chat(&o.rules)
+            };
+            Some(head + &role_prompts::ask_before(&o.ask_before))
         }
         Role::Bot { id } => {
             let o = state.orchestrators.iter().find(|o| &o.id == id)?;
-            Some(role_prompts::bot(&o.name, &o.goal, &o.rules))
+            Some(role_prompts::bot(&o.name, &o.goal, &o.rules) + &role_prompts::ask_before(&o.ask_before))
         }
         Role::BrainDump { .. } => Some(role_prompts::BRAIN_DUMP.to_owned()),
         Role::Crew { orchestrator_id } => {
@@ -933,6 +939,9 @@ pub(super) fn crew_refusal(orchestrator: &zeron_proto::orchestration::Orchestrat
     if orchestrator.paused {
         return Some(format!("{} is paused: no new crew work starts until the person resumes it.", orchestrator.name));
     }
+    if orchestrator.finishing() {
+        return Some(format!("{} is standing down: its running threads finish, and no new crew work starts.", orchestrator.name));
+    }
     match orchestrator.crew.as_ref().and_then(|c| c.max_running) {
         Some(max) if starts && running >= max as usize => Some(format!(
             "{}'s crew is full: {running} of {max} threads are working. Wait for one to report done (or release one with crew_release), then start the next.",
@@ -946,7 +955,7 @@ pub(super) fn crew_refusal(orchestrator: &zeron_proto::orchestration::Orchestrat
 /// crew already runs `running` threads, its limit.
 pub(super) fn crew_queues(orchestrator: &zeron_proto::orchestration::Orchestrator, running: usize, starts: bool) -> Option<String> {
     match orchestrator.crew.as_ref().and_then(|c| c.max_running) {
-        Some(max) if starts && !orchestrator.paused && running >= max as usize => {
+        Some(max) if starts && !orchestrator.paused && !orchestrator.finishing() && running >= max as usize => {
             Some(format!("{}'s crew is full: {running} of {max} working", orchestrator.name))
         }
         _ => None,
@@ -1262,7 +1271,7 @@ impl Tools {
             tokio::try_join!(self.zeron.chats(), self.zeron.sessions(), self.zeron.spaces(), self.zeron.devices())?;
         let here = self.zeron.local_device_id().await.unwrap_or_default();
         let projects = world_projects(&spaces, &chats, &devices, &here);
-        let in_orchestration = |id: &str| state.orchestrators.iter().any(|o| o.id == id);
+        let in_orchestration = |id: &str| state.orchestrators.iter().any(|o| o.id == id && !o.stood_down());
         let orchestrators: Vec<Value> = state
             .orchestrators
             .iter()
@@ -1543,6 +1552,10 @@ mod tests {
             paused: false,
             workflow: None,
             flow_run: None,
+            bot: true,
+            crew_since: None,
+            stands_down: None,
+            ask_before: Vec::new(),
             archived: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),

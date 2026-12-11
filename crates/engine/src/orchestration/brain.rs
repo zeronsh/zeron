@@ -182,6 +182,10 @@ impl EngineRpc {
             updated_at: now,
             workflow: None,
             flow_run: None,
+            bot: true,
+            crew_since: None,
+            stands_down: None,
+            ask_before: Vec::new(),
         };
         self.orchestration()
             .workspace()

@@ -98,7 +98,7 @@ pub(crate) fn launch_of(
             .map(|(_, r)| r);
         routed.map(|r| Launch { item_id: r.item_id.clone(), ..Default::default() })
     };
-    if state.orchestrators.iter().any(|o| o.id == chat) {
+    if state.orchestrators.iter().any(|o| o.id == chat && !o.stood_down()) {
         return direct(chat);
     }
     if let Some(launch) = direct(chat) {
@@ -305,6 +305,7 @@ pub(crate) fn plan(
         context: found.context.clone(),
         deferred_until: None,
         action: None,
+        proposal: None,
     })
 }
 

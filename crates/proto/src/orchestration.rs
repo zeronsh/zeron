@@ -52,9 +52,10 @@ pub mod double_option {
 // ── Orchestrators ───────────────────────────────────────────────────────────
 
 /// A bot: a long-lived chat that keeps a job, starts by itself and uses
-/// what it is granted; given a crew, an orchestrator. It *is* a chat
-/// (`chat_id`, same id): its transcript, harness and model are the chat's.
-/// This row adds what makes it a bot. Synced (registry kind
+/// what it is granted; given a crew, an orchestrator. Or (`bot: false`) a
+/// plain chat orchestrating for a while. It *is* a chat (`chat_id`, same
+/// id): its transcript, harness and model are the chat's. This row adds
+/// what makes it a bot or an orchestrator. Synced (registry kind
 /// `orchestrators`), LWW per field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -113,12 +114,65 @@ pub struct Orchestrator {
     pub workflow: Option<flow::Workflow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow_run: Option<flow::FlowRun>,
+    /// A bot (a standing role: its name, face, memory, routines), or
+    /// `false`: a chat orchestrating for a while, which stays a plain chat in
+    /// its project, with no face and not among the Bots, and stands down to
+    /// one. A row from before is a bot.
+    #[serde(default = "default_true")]
+    pub bot: bool,
+    /// When it started orchestrating (its crew given), this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crew_since: Option<DateTime<Utc>>,
+    /// It stands down by itself: once all its work is done, or once the
+    /// threads still running finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stands_down: Option<StandsDown>,
+    /// What it asks the person before doing, in their words ("publishing or
+    /// merging"): told to it with its instructions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ask_before: Vec<String>,
+}
+
+/// When an orchestrator stands down by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StandsDown {
+    /// Once all its work is done: every card of its closed, no crew thread
+    /// at work, its own turn over (set when it starts).
+    WhenDone,
+    /// Once its crew threads still running finish: no new work starts
+    /// meanwhile (the person's stand-down, `finish`).
+    AfterCrew,
+    #[serde(other)]
+    Other,
+}
+
+/// How the person stands an orchestrator down.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StandDownMode {
+    /// Let the running crew threads finish, then stand down by itself.
+    #[default]
+    Finish,
+    /// Stop them now and stand down.
+    Now,
 }
 
 impl Orchestrator {
     /// Whether it has a crew (an orchestrator, not only a bot).
     pub fn has_crew(&self) -> bool {
         self.crew.is_some()
+    }
+
+    /// A chat that orchestrated and stood down: a plain chat again, its row
+    /// kept for its history (its board, its crew's).
+    pub fn stood_down(&self) -> bool {
+        !self.bot && !self.has_crew()
+    }
+
+    /// Standing down: its running threads finish, nothing new starts.
+    pub fn finishing(&self) -> bool {
+        self.stands_down == Some(StandsDown::AfterCrew)
     }
 
     /// Its crew's policy; a bot without a crew has the default one (what it
@@ -918,6 +972,91 @@ pub struct Ask {
     /// An Approval's held action: what will be sent once approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<ActionHead>,
+    /// A proposal's (kind `proposal`): what its chat's agent proposes, for
+    /// the person to answer in the conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<Proposal>,
+}
+
+/// What an agent proposes to the person, as an ask in its conversation.
+/// Its options are [`Proposal::options`]: the first does it (the engine
+/// acts), the second is the app's (it opens the limits, or the New bot
+/// dialog, and leaves the ask open), the third declines.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Proposal {
+    /// "Orchestrate this chat with a crew of N?": its chat gets a crew and a
+    /// board with these limits.
+    #[serde(rename_all = "camelCase")]
+    Orchestrate {
+        /// The threads it would start, by name.
+        threads: Vec<String>,
+        /// Where they run and how many at once.
+        #[serde(default)]
+        crew: CrewPolicy,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ask_before: Vec<String>,
+        /// It stops orchestrating by itself when all of them are done.
+        #[serde(default)]
+        until_done: bool,
+    },
+    /// "Create a bot: <name>": a bot with these routines.
+    #[serde(rename_all = "camelCase")]
+    Bot {
+        name: String,
+        /// What it's for (its goal).
+        purpose: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        routines: Vec<Routine>,
+        /// Where it runs; absent: where the proposing chat does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_id: Option<String>,
+        /// The connectors it would use (server ids), at the account's
+        /// levels.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        connectors: Vec<String>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// A routine a bot proposal suggests: a trigger that wakes it with `prompt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Routine {
+    pub source: TriggerSource,
+    #[serde(default)]
+    pub prompt: String,
+}
+
+impl Proposal {
+    /// Its option that does it (the engine acts on it).
+    pub const ACCEPT: usize = 0;
+    /// Its option the app answers itself: the limits, or the New bot dialog,
+    /// opened first; the ask stays open.
+    pub const ADJUST: usize = 1;
+
+    /// The question the person reads.
+    pub fn question(&self) -> String {
+        match self {
+            Proposal::Orchestrate { threads, .. } => {
+                format!("Orchestrate this chat with a crew of {}?", threads.len())
+            }
+            Proposal::Bot { name, .. } => format!("Create a bot: {}", prompt_text::one_line(name, prompt_text::LABEL_MAX)),
+            Proposal::Other => "A proposal".to_owned(),
+        }
+    }
+
+    /// Accept, adjust first, decline.
+    pub fn options(&self) -> Vec<AskOption> {
+        let labels: [&str; 3] = match self {
+            Proposal::Orchestrate { .. } => ["Start", "Adjust limits", "No, do them here"],
+            _ => ["Create bot", "Edit first", "No thanks"],
+        };
+        labels.into_iter().map(AskOption::new).collect()
+    }
 }
 
 impl Ask {
@@ -1012,6 +1151,8 @@ pub enum AskKind {
     /// Permission to do something (merge, deploy, spend).
     Approval,
     Blocker,
+    /// An agent's proposal in its conversation ([`Ask::proposal`]).
+    Proposal,
     #[serde(other)]
     Other,
 }
@@ -1763,6 +1904,26 @@ pub mod role_prompts {
         )
     }
 
+    /// A chat orchestrating for a while (not a bot): the orchestrator's
+    /// instructions, about this chat.
+    pub fn orchestrating_chat(rules: &str) -> String {
+        orchestrator("this chat", "the work the person asks for here", rules).replacen(
+            "You are an orchestrator in Zeron: this chat.",
+            "This chat is orchestrating in Zeron: you keep its conversation and context, and run its work through a crew of threads.",
+            1,
+        )
+    }
+
+    /// What it asks the person before (`ask_before`), as a line to add to
+    /// its instructions; empty when nothing.
+    pub fn ask_before(lines: &[String]) -> String {
+        let lines: Vec<String> = lines.iter().map(|l| one_line(l, LABEL_MAX)).filter(|l| !l.is_empty()).collect();
+        if lines.is_empty() {
+            return String::new();
+        }
+        format!("\n- Ask the person (`ask`) before: {}.", lines.join("; "))
+    }
+
     /// A bot without a crew: it does the work itself, in its own chat.
     pub fn bot(name: &str, goal: &str, rules: &str) -> String {
         format!(
@@ -2340,13 +2501,56 @@ pub enum OrchestrateOp {
         /// retry), it is answered with the orchestrator the first made.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        /// The bot proposal (an ask) this answers, from the New bot dialog
+        /// its "Edit first" opened: closed as accepted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask_id: Option<String>,
     },
-    /// Make an existing chat an orchestrator (the person's "make this an
-    /// orchestrator"): [`Self::MakeBot`] with a crew. Replies `{ id }`.
+    /// A chat starts orchestrating, with these limits: a crew and a board,
+    /// its own context kept, in the Control room; it stays a plain chat, not
+    /// a bot. On a bot: given a crew, a bot still. Already orchestrating:
+    /// its limits changed (an absent one unchanged). Replies `{ id }`.
+    /// (person; `promoteChat`, its old name, is read as this.)
+    #[serde(rename = "orchestrateChat", alias = "promoteChat", rename_all = "camelCase")]
+    OrchestrateChat {
+        chat_id: String,
+        /// Its name in the Control room; absent: the chat's title.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Its crew's devices, how many threads at once…; absent: as it is
+        /// (a new crew: the default policy).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crew: Option<CrewPolicy>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflow: Option<flow::Workflow>,
+        /// It stands down by itself once all its work is done.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_done: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask_before: Option<Vec<String>>,
+        /// The orchestrate proposal (an ask of this chat's) this answers,
+        /// its limits adjusted: closed as accepted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask_id: Option<String>,
+    },
+    /// Stop orchestrating. An orchestrating chat is a plain chat again; a
+    /// bot keeps being one, without its crew. Nothing is deleted: its crew
+    /// threads are released (top-level chats again), and an orchestrating
+    /// chat's open cards are closed, kept on the board: done when their
+    /// thread said so, else dropped (one waiting on the person stays as it
+    /// is). `finish` lets the
+    /// running threads finish first (no new work starts meanwhile); `now`
+    /// stops them. Replies `{ id, done }` (`done: false`: still finishing).
+    /// (person)
     #[serde(rename_all = "camelCase")]
-    PromoteChat { chat_id: String, name: String },
+    StandDown {
+        id: String,
+        #[serde(default)]
+        mode: StandDownMode,
+    },
     /// Make an existing chat a bot, without a crew ("Make it a bot…"), named
-    /// as the chat is. Replies `{ id }`. (person)
+    /// as the chat is; an orchestrating chat becomes a bot with its crew.
+    /// Replies `{ id }`. (person)
     #[serde(rename_all = "camelCase")]
     MakeBot { chat_id: String },
     /// Give a bot a crew (default policy), making it an orchestrator, or
@@ -2555,10 +2759,14 @@ pub enum OrchestrateOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<flow::FlowResult>,
     },
-    /// (agent) — raise an ask for the person. Replies `{ id }`.
+    /// (agent) — raise an ask for the person. Replies `{ id }`. With
+    /// `proposal` (kind `proposal`), its question and options are the
+    /// proposal's: to orchestrate (a chat not orchestrating) or to create a
+    /// bot (any chat but a crew thread).
     #[serde(rename_all = "camelCase")]
     Ask {
         kind: AskKind,
+        #[serde(default)]
         question: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         options: Vec<AskOption>,
@@ -2575,9 +2783,14 @@ pub enum OrchestrateOp {
         links: Vec<WorkLink>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposal: Option<Proposal>,
     },
     /// The person answers; the answer goes to the asker as a message. With
     /// `option` (0-based) the delivery names it; `answer` may then be "".
+    /// A proposal's first option does it (orchestrates the chat, creates the
+    /// bot) and replies `{ id, botId? }`; its second keeps it open and
+    /// replies `{ id, open: true }`.
     #[serde(rename_all = "camelCase")]
     AnswerAsk {
         id: String,

@@ -618,6 +618,7 @@ fn hold(
             state: ActionState::Held,
             outcome: None,
         }),
+        proposal: None,
     };
     let orchestration = rpc.orchestration();
     orchestration.workspace().write_orchestration(|doc| doc.upsert_ask(&ask));

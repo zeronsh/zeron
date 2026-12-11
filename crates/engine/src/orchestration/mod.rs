@@ -39,6 +39,7 @@ pub mod comms;
 pub(crate) mod loads;
 pub(crate) mod ops;
 pub(crate) mod one_shots;
+pub(crate) mod orchestrating;
 pub(crate) mod queue;
 pub(crate) mod progress;
 pub(crate) mod propose;
@@ -645,12 +646,12 @@ impl Orchestration {
     }
 
     /// What `chat_id` is: an orchestrator or Brain dump (its row has the
-    /// chat's id), a thread in a crew (not released), or plain. From the
-    /// rows alone, never from an id's shape: a role is a privilege.
-    /// Resolve `chat_id`'s live orchestration role inside an already-open
-    /// registry transaction.
+    /// chat's id; a chat that stood down is plain again), a thread in a crew
+    /// (not released), or plain. From the rows alone, never from an id's
+    /// shape: a role is a privilege. Resolve `chat_id`'s live orchestration
+    /// role inside an already-open registry transaction.
     pub(crate) fn role_in_doc(doc: &zeron_doc::RegistryDoc, chat_id: &str) -> ChatRole {
-        if let Some(o) = doc.orchestrator(chat_id) {
+        if let Some(o) = doc.orchestrator(chat_id).filter(|o| !o.stood_down()) {
             return match o.kind {
                 OrchestratorKind::BrainDump => ChatRole::BrainDump { id: o.id },
                 _ => ChatRole::Orchestrator { id: o.id },
