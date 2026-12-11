@@ -255,6 +255,18 @@ impl TurnControl {
         self.processes.woke().await;
     }
 
+    pub fn watch_wakes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.processes.watch_wakes()
+    }
+
+    pub fn set_wake_pending(&self, pending: Option<bool>) {
+        self.processes.set_wake_pending(pending);
+    }
+
+    pub fn take_wake_pending(&self) -> Option<bool> {
+        self.processes.take_wake_pending()
+    }
+
     pub fn mark_awaited(
         &self,
         ids: &[String],

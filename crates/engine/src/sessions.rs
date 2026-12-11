@@ -5920,6 +5920,13 @@ fn wake_grace() -> std::time::Duration {
         .unwrap_or(std::time::Duration::from_secs(15))
 }
 
+async fn next_wake(
+    rx: &mut tokio::sync::watch::Receiver<u64>,
+    seen: u64,
+) -> Result<(), tokio::sync::watch::error::RecvError> {
+    rx.wait_for(|&seq| seq > seen).await.map(|_| ())
+}
+
 async fn drive_run(
     inner: Arc<Inner>,
     chat_id: String,
@@ -6548,6 +6555,10 @@ async fn drive_run(
     live_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut background_processes = turn.watch_background_processes();
     let mut waiting_on = turn.watch_waiting();
+    let mut last_waiting = waiting_on.borrow().clone();
+    let mut waiting_dropped_in_turn = false;
+    let mut wake_rx = turn.watch_wakes();
+    let mut seen_wake = 0u64;
     let mut wait: Option<ParkedWait> = None;
     let wake_grace = wake_grace();
     let stops_when_idle = {
@@ -6644,31 +6655,39 @@ async fn drive_run(
                     inner.set_background_tasks(&chat_id, tasks);
                     continue;
                 }
-                Ok(()) = waiting_on.changed(), if idle_since.is_some() => {
+                Ok(()) = waiting_on.changed() => {
                     let on = waiting_on.borrow_and_update().clone();
-                    if let Some(parked) = wait.as_mut() {
-                        parked.grace = if on.is_empty() {
-                            parked.grace.or_else(|| Some(tokio::time::Instant::now() + wake_grace))
-                        } else {
-                            None
-                        };
-                        inner.set_waiting(
-                            &chat_id,
-                            Some(zeron_proto::SessionWaiting { since: parked.since, on }),
-                        );
-                    } else if !on.is_empty() && !interrupted && !inner.awaiting_input(&chat_id) {
-                        let since = Utc::now();
-                        wait = Some(ParkedWait {
-                            since,
-                            completed_turn: None,
-                            outcome: None,
-                            grace: None,
-                        });
-                        inner.set_waiting(
-                            &chat_id,
-                            Some(zeron_proto::SessionWaiting { since, on }),
-                        );
+                    if idle_since.is_some() {
+                        if let Some(parked) = wait.as_mut() {
+                            parked.grace = if on.is_empty() {
+                                parked.grace.or_else(|| Some(tokio::time::Instant::now() + wake_grace))
+                            } else {
+                                None
+                            };
+                            inner.set_waiting(
+                                &chat_id,
+                                Some(zeron_proto::SessionWaiting { since: parked.since, on: on.clone() }),
+                            );
+                        } else if !on.is_empty() && !interrupted && !inner.awaiting_input(&chat_id) {
+                            let since = Utc::now();
+                            wait = Some(ParkedWait {
+                                since,
+                                completed_turn: None,
+                                outcome: None,
+                                grace: None,
+                            });
+                            inner.set_waiting(
+                                &chat_id,
+                                Some(zeron_proto::SessionWaiting { since, on: on.clone() }),
+                            );
+                        }
+                    } else if last_waiting
+                        .iter()
+                        .any(|old| !on.iter().any(|cur| cur.id == old.id))
+                    {
+                        waiting_dropped_in_turn = true;
                     }
+                    last_waiting = on;
                     continue;
                 }
                 _ = tokio::time::sleep_until(
@@ -6687,11 +6706,14 @@ async fn drive_run(
                     }
                     continue;
                 }
-                () = turn.woke(), if idle_since.is_some() => {
+                Ok(()) = next_wake(&mut wake_rx, seen_wake), if idle_since.is_some() => {
+                    seen_wake = seen_wake.saturating_add(1);
                     self_scheduled.woke(tokio::time::Instant::now());
                     tracing::info!(chat = %chat_id, "parked session resumed by a wake turn");
                     idle_since = None;
                     wait = None;
+                    waiting_dropped_in_turn = false;
+                    last_waiting = waiting_on.borrow_and_update().clone();
                     self_continued_turn = true;
                     last_stream_activity = tokio::time::Instant::now();
                     entry_id = new_id();
@@ -7400,6 +7422,8 @@ async fn drive_run(
                 );
                 idle_since = None;
                 wait = None;
+                waiting_dropped_in_turn = false;
+                last_waiting = waiting_on.borrow_and_update().clone();
                 self_continued_turn = true;
                 entry_id = new_id();
                 segment_started = now_ms();
@@ -7430,6 +7454,8 @@ async fn drive_run(
                     AgentEvent::Steered { .. } => {
                         idle_since = None;
                         wait = None;
+                        waiting_dropped_in_turn = false;
+                        last_waiting = waiting_on.borrow_and_update().clone();
                         if let Some(turn_state) = lock(&inner.runs)
                             .get(&chat_id)
                             .filter(|h| h.run_id == run_id)
@@ -8231,14 +8257,43 @@ async fn drive_run(
                 self_continued_turn = false;
                 let outcome = (!pending_steer && turn_was_active).then_some(*status);
                 let on = waiting_on.borrow_and_update().clone();
+                let dropped_now = last_waiting
+                    .iter()
+                    .any(|old| !on.iter().any(|cur| cur.id == old.id));
+                let dropped = std::mem::take(&mut waiting_dropped_in_turn) || dropped_now;
+                last_waiting = on.clone();
+                let wake_already_queued = *wake_rx.borrow() > seen_wake;
+                let wake_pending = if wake_already_queued {
+                    None
+                } else {
+                    turn.take_wake_pending()
+                };
+                let pending_grace = if on.is_empty() {
+                    if wake_already_queued || wake_pending == Some(true) {
+                        Some(wake_grace)
+                    } else if dropped {
+                        Some(match wake_pending {
+                            Some(false) => wake_grace.min(std::time::Duration::from_millis(500)),
+                            _ => wake_grace.min(std::time::Duration::from_millis(1500)),
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 if *status == DoneStatus::Completed
                     && !interrupted
                     && !pending_steer
-                    && !on.is_empty()
-                    && (completed_turn.is_some() || wait.is_some())
+                    && (!on.is_empty() || pending_grace.is_some())
+                    && (completed_turn.is_some()
+                        || wait.is_some()
+                        || wake_already_queued
+                        || wake_pending == Some(true))
                 {
+                    let grace = pending_grace.map(|g| tokio::time::Instant::now() + g);
                     let since = if let Some(parked) = wait.as_mut() {
-                        parked.grace = None;
+                        parked.grace = grace;
                         if completed_turn.is_some() {
                             parked.completed_turn = completed_turn;
                             parked.outcome = outcome;
@@ -8250,13 +8305,17 @@ async fn drive_run(
                             since,
                             completed_turn,
                             outcome,
-                            grace: None,
+                            grace,
                         });
                         since
                     };
                     inner.set_runtime_wait(&chat_id, Some(zeron_proto::SessionWaiting { since, on }));
                     inner.set_status_with_completion(&chat_id, SessionStatus::Idle, false, None, None);
                     continue;
+                }
+                if interrupted || *status != DoneStatus::Completed {
+                    seen_wake = *wake_rx.borrow();
+                    let _ = turn.take_wake_pending();
                 }
                 let (completed_turn, outcome) = if let Some(parked) = wait.take() {
                     if !interrupted && !pending_steer {
@@ -10143,6 +10202,139 @@ mod tests {
         let s = settled(&rig).await;
         assert_eq!(s.status, SessionStatus::Idle);
         assert_eq!(waits_on(&s), ["ag-late"]);
+        rig.core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn queued_wake_turn_holds_waiting_without_bouncing_to_idle() {
+        let rig = wake_rig("chat-wait-queued-wake", true).await;
+        let mut watch = rig.core.sessions.watch_sessions();
+        let chat = rig.chat.to_owned();
+        let bounced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bounced_flag = bounced.clone();
+        let observer = tokio::spawn(async move {
+            while watch.changed().await.is_ok() {
+                if watch.borrow().iter().any(|s| {
+                    s.chat_id == chat
+                        && s.status == SessionStatus::Idle
+                        && s.waiting.is_none()
+                }) {
+                    bounced_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+
+        rig.turn.set_wake_pending(Some(true));
+        rig.feed.send(done(DoneStatus::Completed)).unwrap();
+        let s = settled(&rig).await;
+        assert_eq!(s.status, SessionStatus::Idle);
+        assert!(
+            s.waiting.is_some(),
+            "queued wake turn must keep the session in waiting rather than bouncing to idle"
+        );
+        assert_eq!(s.last_completed_turn, None);
+
+        // Next wake turn arrives: transitions cleanly back to Working.
+        rig.turn.note_wake();
+        let s = settled(&rig).await;
+        assert_eq!(s.status, SessionStatus::Working);
+        assert!(s.waiting.is_none());
+
+        observer.abort();
+        assert!(
+            !bounced.load(std::sync::atomic::Ordering::SeqCst),
+            "session must never bounce to unwaiting Idle while a wake turn is queued"
+        );
+
+        // Final turn ends with queued_turn_count == 0 -> finishes immediately.
+        rig.turn.set_wake_pending(Some(false));
+        rig.feed.send(done(DoneStatus::Completed)).unwrap();
+        let s = settled(&rig).await;
+        assert_eq!(s.status, SessionStatus::Idle);
+        assert!(s.waiting.is_none());
+        assert!(s.last_completed_turn.is_some());
+        rig.core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mid_turn_background_completion_holds_brief_grace_without_bouncing() {
+        let rig = wake_rig("chat-wait-midturn-drop", true).await;
+        rig.turn
+            .set_background_agents(vec![waiting_agent("ag1"), waiting_agent("ag2")]);
+        rig.feed.send(done(DoneStatus::Completed)).unwrap();
+        assert_eq!(waits_on(&settled(&rig).await), ["ag1", "ag2"]);
+
+        // ag1 finishes and wakes the parent; ag2 is still running when Turn 1 begins.
+        rig.turn.set_background_agents(vec![waiting_agent("ag2")]);
+        rig.turn.note_wake();
+        let s = settled(&rig).await;
+        assert_eq!(s.status, SessionStatus::Working);
+
+        // ag2 finishes *during* Turn 1, emptying waiting_on before Turn 1's Done arrives.
+        rig.turn.set_background_agents(Vec::new());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        rig.feed.send(done(DoneStatus::Completed)).unwrap();
+
+        // Even without queued_turn_count, the mid-turn drop holds a short grace instead of bouncing.
+        let s = settled(&rig).await;
+        assert!(
+            s.waiting.is_some(),
+            "mid-turn background completion must hold wake grace instead of bouncing out of Working"
+        );
+        assert_eq!(s.last_completed_turn, None);
+
+        // ag2's wake turn arrives and finishes cleanly.
+        rig.turn.note_wake();
+        assert_eq!(settled(&rig).await.status, SessionStatus::Working);
+        rig.feed.send(done(DoneStatus::Completed)).unwrap();
+        let s = settled(&rig).await;
+        assert_eq!(s.status, SessionStatus::Idle);
+        assert!(s.waiting.is_none());
+        assert!(s.last_completed_turn.is_some());
+        rig.core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn back_to_back_done_and_wake_burst_never_bounces_out_of_working() {
+        let rig = wake_rig("chat-wait-burst", true).await;
+        let mut watch = rig.core.sessions.watch_sessions();
+        let chat = rig.chat.to_owned();
+        let bounced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bounced_flag = bounced.clone();
+        let observer = tokio::spawn(async move {
+            while watch.changed().await.is_ok() {
+                if watch.borrow().iter().any(|s| {
+                    s.chat_id == chat
+                        && s.status == SessionStatus::Idle
+                        && s.waiting.is_none()
+                }) {
+                    bounced_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+
+        // Simulate a 1ms/6ms Claude notification burst arriving faster than drive_run drains rx.
+        rig.feed.send(done(DoneStatus::Completed)).unwrap();
+        rig.turn.note_wake();
+        rig.feed.send(done(DoneStatus::Completed)).unwrap();
+        rig.turn.note_wake();
+
+        let s = settled(&rig).await;
+        assert_eq!(s.status, SessionStatus::Working);
+        assert!(s.waiting.is_none());
+
+        observer.abort();
+        assert!(
+            !bounced.load(std::sync::atomic::Ordering::SeqCst),
+            "back-to-back Done + wake bursts must never flash unwaiting Idle"
+        );
+
+        // Final turn completes cleanly.
+        rig.feed.send(done(DoneStatus::Completed)).unwrap();
+        let s = settled(&rig).await;
+        assert_eq!(s.status, SessionStatus::Idle);
+        assert!(s.waiting.is_none());
+        assert!(s.last_completed_turn.is_some());
         rig.core.sessions.shutdown().await;
     }
 
