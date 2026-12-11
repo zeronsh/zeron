@@ -676,7 +676,9 @@
       "copy_code": "Copy code",
       "copied": "Copied",
       "view_named": "View {name}",
-      "done": "Done"
+      "done": "Done",
+      "footnote_ref": "Footnote {n}",
+      "footnote_back": "Back to reference {n}"
     },
     "mermaid": {
       "show_source": "Show source",
