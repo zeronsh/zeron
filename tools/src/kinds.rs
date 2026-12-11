@@ -73,7 +73,7 @@ pub fn classify(path: &str, bytes: &[u8]) -> Kind {
     if PUBLIC_PROSE.contains(&path) {
         return Kind::PublicProse;
     }
-    if GENERATED.contains(&path) {
+    if GENERATED.contains(&base(path)) {
         return Kind::Generated;
     }
     let name = base(path);
