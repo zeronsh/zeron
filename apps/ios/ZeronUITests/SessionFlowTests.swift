@@ -155,6 +155,23 @@ final class SessionFlowTests: XCTestCase {
         snapshot(app, "link-opened")
     }
 
+    func testFileLinkNeverLeavesTheApp() {
+        let app = launch(["-route", "chat:chat-cjk"])
+        XCTAssertTrue(app.scrollViews["transcript"].waitForExistence(timeout: 10))
+        let link = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'transcript-link' AND value CONTAINS 'zeron-file'")).firstMatch
+        XCTAssertTrue(link.waitForExistence(timeout: 10), "file link exposed")
+        for _ in 0..<4 where !link.isHittable { app.scrollViews["transcript"].swipeUp() }
+        link.tap()
+        XCTAssertTrue(app.staticTexts["file-viewer-title"].waitForExistence(timeout: 8), "the viewer says why")
+        XCTAssertEqual(app.staticTexts["file-viewer-title"].label, "File not found")
+        app.buttons["file-viewer-done"].tap()
+        XCTAssertTrue(link.waitForExistence(timeout: 5))
+        link.press(forDuration: 1.0)
+        XCTAssertTrue(app.buttons["Copy Path"].waitForExistence(timeout: 5), "Copy Path in the link's menu")
+        snapshot(app, "file-link-menu")
+        app.tap()
+    }
+
     func testNotificationTapOpensSession() throws {
         try XCTSkipUnless(FileManager.default.fileExists(atPath: "/tmp/zeron-push-host"), "no host push sender")
         let ready = "/tmp/zeron-push-ready"

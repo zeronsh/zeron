@@ -207,7 +207,7 @@ pub(crate) struct PText {
     pub lh: f32,
     pub base: f32,
     pub paints: Vec<SpanPaint>,
-    pub links: Vec<String>,
+    pub links: Vec<(String, super::display::LinkKind)>,
     pub chip: (f32, f32),
     pub badges: Vec<(usize, String)>,
     pub marks: Vec<(usize, String)>,
@@ -279,7 +279,7 @@ pub(crate) fn prepare_runs(ctx: &mut Ctx, runs: &[InlineRun], kind: TextKind, mu
     let mut text = String::new();
     let mut spans = Vec::with_capacity(runs.len());
     let mut paints = Vec::with_capacity(runs.len());
-    let mut links: Vec<String> = Vec::new();
+    let mut links: Vec<(String, super::display::LinkKind)> = Vec::new();
     let mut math = Vec::new();
     for run in runs {
         let s = &run.style;
@@ -296,19 +296,25 @@ pub(crate) fn prepare_runs(ctx: &mut Ctx, runs: &[InlineRun], kind: TextKind, mu
         if content.is_empty() {
             continue;
         }
-        let link = link.map(|url| {
-            let ix = links.iter().position(|l| *l == url).unwrap_or_else(|| {
-                links.push(url);
+        let mut link = link.map(|url| {
+            let ix = links.iter().position(|l| l.0 == url).unwrap_or_else(|| {
+                let kind = super::display::link_kind(&url);
+                links.push((url, kind));
                 links.len() - 1
             });
             ix as u16
         });
+        let plain_file = link.is_some_and(|ix| matches!(links[ix as usize].1, super::display::LinkKind::File { .. }));
+        if link.is_some_and(|ix| matches!(links[ix as usize].1, super::display::LinkKind::Unknown)) {
+            link = None;
+        }
+        let styled_link = link.is_some() && !plain_file;
         let formula = if s.math { layout_math(ctx, &content, false, math_size) } else { None };
         let chip = s.code || (s.math && formula.is_none());
         let style = if chip {
             code
         } else {
-            let weight = if s.bold { Weight::Semibold.max(base_weight) } else if link.is_some() { Weight::Medium.max(base_weight) } else { base_weight };
+            let weight = if s.bold { Weight::Semibold.max(base_weight) } else if styled_link { Weight::Medium.max(base_weight) } else { base_weight };
             ctx.typo.style(Family::Sans, weight, s.italic, size)
         };
         let start = text.len();
@@ -344,7 +350,7 @@ pub(crate) fn prepare_runs(ctx: &mut Ctx, runs: &[InlineRun], kind: TextKind, mu
             }
         };
         spans.push(span);
-        let color = if link.is_some() {
+        let color = if styled_link {
             ColorRole::Link
         } else if chip {
             ColorRole::InlineCodeText
@@ -546,7 +552,7 @@ fn prepare_table(
     (PTable { cells, align: align.to_vec(), cols }, width * height)
 }
 
-fn syntax_color(kind: zeron_syntax::HighlightKind) -> ColorRole {
+pub(crate) fn syntax_color(kind: zeron_syntax::HighlightKind) -> ColorRole {
     use zeron_syntax::HighlightKind as K;
     match kind {
         K::Comment => ColorRole::SyntaxComment,
@@ -791,12 +797,14 @@ pub(crate) fn place_text(t: &PText, x: f32, y: f32, width: f32, out: Option<&mut
                 });
             }
             if let Some(link) = paint.link {
+                let (url, kind) = &t.links[link as usize];
                 out.links.push(super::display::LinkHit {
                     x: x + f.x,
                     y: top,
                     w: f.width,
                     h: line_h,
-                    url: t.links[link as usize].clone(),
+                    url: url.clone(),
+                    kind: kind.clone(),
                     scroller: out.scroller,
                 });
             }

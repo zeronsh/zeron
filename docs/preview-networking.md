@@ -56,6 +56,74 @@ The CONNECT endpoint admits only known preview names at the proxy port, and its
 tunnels share bounded limits and account cancellation. Other website traffic
 retains normal routing.
 
+### Phone viewer proxy
+
+The mobile app runs its own HTTP CONNECT proxy (`ViewerProxy`, started with the
+client's direct connections) for its in-app preview webview. It binds
+`127.0.0.1` only, on a random port, and speaks plain HTTP CONNECT, not SOCKS5.
+The webview is configured to use it for preview hostnames alone.
+
+The listener takes CONNECT, or absolute-form HTTP, and nothing else: an
+origin-form request (`GET /` with `Host: <preview host>:<port>`) is refused with
+`400`, so a web page in the phone's browser cannot fetch or open a WebSocket to
+`<preview host>:<port>` and ride the proxy. Each CONNECT target must be a catalog
+preview hostname at this proxy's own port, otherwise it is answered `502` and
+nothing is opened. Requests inside a tunnel must be origin-form with exactly the
+CONNECT's authority as Host (another host, even another catalog host, is `400`).
+An absolute-form request has its Host rebuilt from host and port alone, so
+userinfo never reaches the service. Tunneled HTTP requests (WebSocket/HMR
+included) each ride a direct P2P stream to the hosting device; no code path in
+the proxy connects to a socket of the phone. There is no TURN or relay
+fallback.
+
+Remaining exposure: a native app on the same phone can still open a socket to the
+port and send CONNECT for a known preview host, reaching that service over P2P.
+The port is random, only catalog hosts are reachable, and the tunnel carries the
+same traffic the owner's webview would. iOS takes the listening socket away
+while the app is suspended; Android does not, so there the listener (and any
+other app's access) lasts as long as the process.
+
+The listener is supervised: when it ends (the OS took the socket, or accept
+failed persistently after backoff over transient errors such as EMFILE) the
+published port returns to 0 and `preview_target` answers `DirectUnavailable`
+until it rebinds, on a new port, after a growing delay. `on_foreground` checks
+that the listener still answers (it sends the port an origin-form request and
+expects this proxy's own `400` text, so another app that took a freed port
+doesn't pass) and rebinds at once if not. The webview must
+re-run `preview_target` and reconfigure its proxy when the port changes.
+
+The proxy counts failures of the direct path in a local counter,
+`Client::preview_network_failures`, as input to a later relay decision; the
+counter is never sent anywhere. It counts only network failures: the P2P
+connection could not be established, or the link died under open streams or
+tunnels (once per dead link, not once per stream). A service that is gone on the host, a dev server that hangs up, or the
+browser leaving is not counted. This proxy port is the phone's own and is not
+`PreviewSnapshot.proxy_port`, which is the desktop daemon's proxy.
+
+The iOS preview screen (`apps/ios/Zeron/Preview`) is that webview. It has a
+non-persistent data store and one `ProxyConfiguration`
+(`httpCONNECTProxy` to `127.0.0.1:<PreviewTarget.proxy_port>`, `matchDomains` =
+the preview hostnames plus the loopback names `localhost`, `127.0.0.1`,
+`[::1]`, … so the proxy refuses what a page aims at them, `allowFailover =
+false`). `matchDomains` is by name and does not match IP literals (checked on the
+simulator: an `<img src="http://127.0.0.1:…">` bypassed it and reached the
+phone's loopback), so a content rule list in the webview also blocks every
+`http(s)` and `ws(s)` load of `127.x.x.x`, `0.0.0.0`, `[::1]`, `[::]` and `[::ffff:…]`.
+Other hosts (a CDN the page uses) load directly, as in any browser; the store
+keeps nothing. Info.plist exempts `localhost`
+(subdomains included) from ATS so the plain-HTTP preview URL loads. Navigations
+the page starts to anything but a preview host at the proxy's port never load
+in the webview: another loopback address goes back through `preview_target`, a
+web page opens in the in-app browser, anything else is dropped. The screen asks
+`preview_target` again when the app returns to the foreground, when the network
+path changes, every two seconds while open (a moved port reloads the page on
+the new one; a failed ask is retried silently), and when a load fails to
+connect. `DeviceOffline` and `DirectUnavailable` are retried for about ten
+seconds before they are shown. Causes shown: device offline (`DeviceOffline`),
+port gone (`NoService`), network blocks P2P (`DirectUnavailable`, or a failed
+load while `previewNetworkFailures` grew), dev server did not answer (a failed
+load with the counter unchanged).
+
 The loopback proxy validates the Host against its catalog, then opens an opaque
 service ID through a transport-independent multiplexer. Locally, framed streams
 travel over a socket pair. Remotely, the identical frames travel over one ordered,

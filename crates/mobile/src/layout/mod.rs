@@ -1,5 +1,5 @@
 pub mod display;
-mod markdown;
+pub(crate) mod markdown;
 mod file_icons;
 mod rows;
 pub(crate) mod style;

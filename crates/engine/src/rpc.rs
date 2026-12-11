@@ -642,6 +642,19 @@ struct PublishImageParams {
     data: String,
 }
 
+async fn host_path_blocking<T: Send + 'static>(
+    timeout_message: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, RpcError> {
+    tokio::time::timeout(
+        crate::workspace_files::WORKSPACE_FILE_RPC_TIMEOUT,
+        tokio::task::spawn_blocking(work),
+    )
+    .await
+    .map_err(|_| RpcError::Failed(timeout_message.into()))?
+    .map_err(|error| RpcError::Failed(format!("host path task failed: {error}")))
+}
+
 fn no_turn_for_visual() -> RpcError {
     no_turn_for("show_visual")
 }
@@ -2561,6 +2574,9 @@ fn forwardable(method: &str) -> bool {
             | methods::LIST_WORKSPACE_DIRECTORY
             | methods::SEARCH_WORKSPACE_FILES
             | methods::WARM_WORKSPACE_SEARCH
+            | methods::GET_PATHS_METADATA
+            | methods::READ_HOST_FILE
+            | methods::READ_HOST_FILE_CHUNK
             | methods::SEARCH_WORKSPACE_CONTENT
             | methods::READ_WORKSPACE_IMAGE
             | methods::READ_WORKSPACE_FILE
@@ -5376,6 +5392,55 @@ impl RpcService for EngineRpc {
                 .map_err(RpcError::from)?;
                 RpcReply::value(&result)
             }
+            methods::GET_PATHS_METADATA => {
+                let request: zeron_proto::GetPathsMetadataRequest = parse_params(params)?;
+                if request.paths.is_empty()
+                    || request.paths.len() > zeron_proto::MAX_GET_PATHS_METADATA
+                {
+                    return Err(RpcError::BadParams(format!(
+                        "paths must hold 1..={} entries",
+                        zeron_proto::MAX_GET_PATHS_METADATA
+                    )));
+                }
+                let repos = self.repos.clone();
+                let result = host_path_blocking("paths metadata timed out", move || {
+                    let policy = crate::host_paths::HostPathPolicy::from_repos(&repos);
+                    let entries = request
+                        .paths
+                        .iter()
+                        .map(|path| crate::host_paths::metadata_of(&policy, path))
+                        .collect();
+                    zeron_proto::GetPathsMetadataResult { entries }
+                })
+                .await?;
+                RpcReply::value(&result)
+            }
+            methods::READ_HOST_FILE => {
+                let request: zeron_proto::ReadHostFileRequest = parse_params(params)?;
+                let repos = self.repos.clone();
+                let result = host_path_blocking("host file read timed out", move || {
+                    let policy = crate::host_paths::HostPathPolicy::from_repos(&repos);
+                    crate::host_paths::read_file(&policy, &request.path)
+                })
+                .await?;
+                match result {
+                    Ok(file) => RpcReply::value(&file),
+                    Err(error) => Err(error.into()),
+                }
+            }
+            methods::READ_HOST_FILE_CHUNK => {
+                let request: zeron_proto::ReadHostFileChunkRequest = parse_params(params)?;
+                let repos = self.repos.clone();
+                let result = host_path_blocking("host file read timed out", move || {
+                    let policy = crate::host_paths::HostPathPolicy::from_repos(&repos);
+                    crate::host_paths::read_file_chunk(&policy, &request.path, request.offset)
+                })
+                .await?;
+                match result {
+                    Ok(chunk) => RpcReply::value(&chunk),
+                    Err(error) => Err(error.into()),
+                }
+            }
             methods::READ_WORKSPACE_IMAGE => {
                 let request: zeron_proto::ReadWorkspaceImageRequest = parse_params(params)?;
                 let chunk = tokio::time::timeout(
@@ -6819,6 +6884,299 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn get_paths_metadata_keeps_order_and_nulls_bad_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(HarnessRegistry::new()),
+            HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        let rpc = core.rpc_service();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("note.md");
+        std::fs::write(&file, b"hello").unwrap();
+        let sub = outside.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let state = temp.path().join("docs.sqlite3");
+        std::fs::write(&state, b"x").unwrap();
+        let template = temp.path().join("templates/x/zeron-template.json");
+        std::fs::create_dir_all(template.parent().unwrap()).unwrap();
+        std::fs::write(&template, b"{}").unwrap();
+        let plugin = temp.path().join("plugins/p/plugin.json");
+        std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+        std::fs::write(&plugin, b"{}").unwrap();
+        let paths = vec![
+            file.to_string_lossy().into_owned(),
+            sub.to_string_lossy().into_owned(),
+            template.to_string_lossy().into_owned(),
+            outside.path().join("missing.rs").to_string_lossy().into_owned(),
+            state.to_string_lossy().into_owned(),
+            plugin.to_string_lossy().into_owned(),
+            "//host/share/x".into(),
+            "relative/path.rs".into(),
+        ];
+        let reply = rpc
+            .handle(methods::GET_PATHS_METADATA, serde_json::json!({ "paths": paths }))
+            .await
+            .unwrap();
+        let RpcReply::Value(value) = reply else {
+            panic!("unary reply expected")
+        };
+        let entries = value["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), paths.len());
+        assert_eq!(entries[0]["kind"], "file");
+        assert_eq!(entries[0]["size"], 5);
+        assert_eq!(entries[1]["kind"], "directory");
+        assert_eq!(entries[2]["kind"], "file");
+        assert_eq!(entries[2]["size"], 2);
+        for (index, entry) in entries.iter().enumerate().skip(3) {
+            assert!(entry.is_null(), "entry {index}: {entry}");
+        }
+        let mut full: Vec<String> = vec!["~".into()];
+        full.extend((0..63).map(|i| format!("/tmp/zeron-missing-{i}")));
+        let reply = rpc
+            .handle(methods::GET_PATHS_METADATA, serde_json::json!({ "paths": full }))
+            .await
+            .unwrap();
+        let RpcReply::Value(value) = reply else {
+            panic!("unary reply expected")
+        };
+        let entries = value["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 64);
+        assert_eq!(entries[0]["kind"], "directory");
+        for paths in [
+            serde_json::json!([]),
+            serde_json::json!(vec!["/tmp/x"; 65]),
+        ] {
+            let error = match rpc
+                .handle(methods::GET_PATHS_METADATA, serde_json::json!({ "paths": paths }))
+                .await
+            {
+                Err(error) => error,
+                Ok(_) => panic!("out-of-range paths accepted"),
+            };
+            assert!(matches!(error, RpcError::BadParams(_)), "{error}");
+        }
+        core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn read_host_file_reads_outside_workspace_read_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(HarnessRegistry::new()),
+            HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        let rpc = core.rpc_service();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("note.md");
+        std::fs::write(&file, b"hello\n").unwrap();
+        let reply = rpc
+            .handle(
+                methods::READ_HOST_FILE,
+                serde_json::json!({ "path": file.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let RpcReply::Value(value) = reply else {
+            panic!("unary reply expected")
+        };
+        assert_eq!(value["text"], "hello\n");
+        assert_eq!(value["encoding"], "utf8");
+        assert_eq!(value["readOnlyReason"], "outsideWorkspace");
+        assert_eq!(value["checkoutId"], "");
+        let binary = outside.path().join("blob.bin");
+        std::fs::write(&binary, b"a\0b").unwrap();
+        let reply = rpc
+            .handle(
+                methods::READ_HOST_FILE,
+                serde_json::json!({ "path": binary.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let RpcReply::Value(value) = reply else {
+            panic!("unary reply expected")
+        };
+        assert_eq!(value["encoding"], "binary");
+        assert_eq!(value["readOnlyReason"], "binary");
+        assert!(value["text"].is_null());
+
+        use zeron_rpc::capability_errors;
+        async fn expect_capability(
+            rpc: &EngineRpc,
+            path: serde_json::Value,
+            expected: &str,
+        ) {
+            let error = match rpc.handle(methods::READ_HOST_FILE, serde_json::json!({ "path": path })).await {
+                Err(error) => error,
+                Ok(_) => panic!("{path}: read unexpectedly succeeded"),
+            };
+            assert!(
+                matches!(&error, RpcError::Capability(code) if code == expected),
+                "{path}: {error}"
+            );
+        }
+
+        expect_capability(
+            &rpc,
+            outside.path().join("gone.rs").to_string_lossy().into_owned().into(),
+            capability_errors::HOST_FILE_NOT_FOUND,
+        )
+        .await;
+        expect_capability(
+            &rpc,
+            format!("{}/inner", file.display()).into(),
+            capability_errors::HOST_FILE_NOT_FOUND,
+        )
+        .await;
+        let large = outside.path().join("large.bin");
+        std::fs::write(&large, vec![b'x'; 8 * 1024 * 1024 + 1]).unwrap();
+        expect_capability(&rpc, large.to_string_lossy().into(), capability_errors::HOST_FILE_TOO_LARGE).await;
+        let state = temp.path().join("docs.sqlite3");
+        std::fs::write(&state, b"x").unwrap();
+        expect_capability(&rpc, state.to_string_lossy().into(), capability_errors::HOST_FILE_BLOCKED).await;
+        expect_capability(&rpc, "//host/share/x".into(), capability_errors::HOST_FILE_NETWORK_PATH).await;
+        expect_capability(&rpc, "relative/path.rs".into(), capability_errors::HOST_FILE_BLOCKED).await;
+
+        let mut fixtures = vec![(outside.path().to_path_buf(), "notRegularFile")];
+        #[cfg(unix)]
+        {
+            let fifo = outside.path().join("fifo");
+            let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            fixtures.push((fifo, "notRegularFile"));
+            let dangling = outside.path().join("dangling");
+            std::os::unix::fs::symlink(outside.path().join("gone"), &dangling).unwrap();
+            fixtures.push((dangling, "symlink"));
+        }
+        for (path, reason) in fixtures {
+            let started = std::time::Instant::now();
+            let reply = rpc
+                .handle(
+                    methods::READ_HOST_FILE,
+                    serde_json::json!({ "path": path.to_string_lossy() }),
+                )
+                .await
+                .unwrap();
+            let RpcReply::Value(value) = reply else {
+                panic!("unary reply expected")
+            };
+            assert_eq!(value["readOnlyReason"], reason, "{}", path.display());
+            assert!(value["text"].is_null());
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "{} wedged the reader",
+                path.display()
+            );
+        }
+        core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn read_host_file_chunk_serves_bytes_through_the_path_gate() {
+        use base64::Engine as _;
+        use zeron_rpc::capability_errors;
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(HarnessRegistry::new()),
+            HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        let rpc = core.rpc_service();
+        let outside = tempfile::tempdir().unwrap();
+        let png = outside.path().join("shot.png");
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend(vec![7u8; zeron_proto::HOST_FILE_CHUNK_BYTES]);
+        std::fs::write(&png, &bytes).unwrap();
+        let chunk = |path: serde_json::Value, offset: u64| {
+            let rpc = &rpc;
+            async move {
+                match rpc
+                    .handle(
+                        methods::READ_HOST_FILE_CHUNK,
+                        serde_json::json!({ "path": path, "offset": offset }),
+                    )
+                    .await
+                {
+                    Ok(RpcReply::Value(value)) => Ok(value),
+                    Ok(_) => panic!("unary reply expected"),
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        let first = chunk(png.to_string_lossy().into(), 0).await.unwrap();
+        assert_eq!(first["name"], "shot.png");
+        assert_eq!(first["mimeType"], "image/png");
+        assert_eq!(first["size"], bytes.len());
+        assert_eq!(first["done"], false);
+        assert_eq!(first["nextOffset"], zeron_proto::HOST_FILE_CHUNK_BYTES);
+        let next = first["nextOffset"].as_u64().unwrap();
+        let second = chunk(png.to_string_lossy().into(), next).await.unwrap();
+        assert_eq!(second["done"], true);
+        assert_eq!(second["revision"], first["revision"]);
+        let mut joined = Vec::new();
+        for part in [&first, &second] {
+            joined.extend(
+                base64::engine::general_purpose::STANDARD
+                    .decode(part["data"].as_str().unwrap())
+                    .unwrap(),
+            );
+        }
+        assert_eq!(joined, bytes);
+        let omitted = rpc
+            .handle(
+                methods::READ_HOST_FILE_CHUNK,
+                serde_json::json!({ "path": png.to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        let RpcReply::Value(omitted) = omitted else {
+            panic!("unary reply expected")
+        };
+        assert_eq!(omitted["data"], first["data"]);
+
+        let state = temp.path().join("docs.sqlite3");
+        std::fs::write(&state, b"secret").unwrap();
+        let large = outside.path().join("large.bin");
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&large)
+            .unwrap()
+            .set_len(zeron_proto::HOST_FILE_BYTES_MAX as u64 + 1)
+            .unwrap();
+        for (path, code) in [
+            (state.to_string_lossy().into_owned(), capability_errors::HOST_FILE_BLOCKED),
+            ("//host/share/x".to_owned(), capability_errors::HOST_FILE_NETWORK_PATH),
+            ("relative.png".to_owned(), capability_errors::HOST_FILE_BLOCKED),
+            (
+                outside.path().join("gone.png").to_string_lossy().into_owned(),
+                capability_errors::HOST_FILE_NOT_FOUND,
+            ),
+            (large.to_string_lossy().into_owned(), capability_errors::HOST_FILE_TOO_LARGE),
+            (
+                outside.path().to_string_lossy().into_owned(),
+                capability_errors::HOST_FILE_NOT_A_FILE,
+            ),
+        ] {
+            let error = chunk(path.clone().into(), 0).await.unwrap_err();
+            assert!(
+                matches!(&error, RpcError::Capability(got) if got == code),
+                "{path}: {error}"
+            );
+        }
+        core.sessions.shutdown().await;
+    }
+
     #[test]
     fn local_device_is_not_forwardable() {
         assert!(!forwardable(methods::LOCAL_DEVICE));
@@ -6857,6 +7215,12 @@ mod tests {
         assert!(!is_stream_method(methods::SEARCH_WORKSPACE_FILES));
         assert!(forwardable(methods::WARM_WORKSPACE_SEARCH));
         assert!(!is_stream_method(methods::WARM_WORKSPACE_SEARCH));
+        assert!(forwardable(methods::GET_PATHS_METADATA));
+        assert!(!is_stream_method(methods::GET_PATHS_METADATA));
+        assert!(forwardable(methods::READ_HOST_FILE));
+        assert!(!is_stream_method(methods::READ_HOST_FILE));
+        assert!(forwardable(methods::READ_HOST_FILE_CHUNK));
+        assert!(!is_stream_method(methods::READ_HOST_FILE_CHUNK));
         assert!(forwardable(methods::SEARCH_WORKSPACE_CONTENT));
         assert!(!is_stream_method(methods::SEARCH_WORKSPACE_CONTENT));
         assert!(forwardable(methods::SEARCH_HOME_FOLDERS));

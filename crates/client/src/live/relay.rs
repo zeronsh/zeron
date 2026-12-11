@@ -33,7 +33,7 @@ fn map_rpc(device_id: &str, method: &str, err: RpcError) -> ClientError {
     match err {
         RpcError::UnknownMethod(m) => ClientError::Unsupported(format!("{m} on {device_id}")),
         RpcError::BadParams(m) | RpcError::Failed(m) | RpcError::Capability(m) => {
-            ClientError::HostError(format!("{method}: {m}"))
+            ClientError::host_failure(method, &m)
         }
         RpcError::Transport(m) => ClientError::HostUnavailable(format!("{device_id}: {m}")),
         RpcError::Closed => ClientError::HostUnavailable(format!("{device_id}: connection closed")),

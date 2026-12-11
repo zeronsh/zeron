@@ -56,6 +56,7 @@ pub mod instance_lock;
 pub mod local_import;
 pub mod keep_running;
 pub mod heap;
+pub mod host_paths;
 pub mod managed;
 pub mod mcp_servers;
 mod hosted_models;
