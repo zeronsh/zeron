@@ -427,7 +427,8 @@ async fn a_wake_runs_as_the_orchestrator_is_set_not_as_its_last_run_did() {
     )
     .await;
     wait_for(|| prompts.lock().unwrap().len() == 1, "the person's run").await;
-    assert!(requests.lock().unwrap()[0].auto_approve);
+    // (A bot's chat never runs past the bot's own settings, even a one-off.)
+    assert_eq!(requests.lock().unwrap()[0].sandbox, zeron_proto::SandboxLevel::WorkspaceWrite);
     let _ = finish.send(());
     wait_for(|| !core.sessions.turn_in_flight(ORCH), "its end").await;
     report(&rpc, "done", "finished").await;
