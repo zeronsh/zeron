@@ -858,24 +858,31 @@ local Profile = ui.component(function(props: { bot: string }): Node
 		return ds.Text { text, id = lid, style = "body", tone = "secondary", wrap = true, w_full = true, px = "$space.2" }
 	end
 
-	-- Who it is: its face, its name and how it stands; what it's for; pause
-	-- and its settings, quiet at the end.
+	-- Who it is, centred: its face (which edits it: its settings in the
+	-- profile's place), its name, how it stands, what it's for. Pause sits
+	-- quiet in the corner.
 	local top = ui.column {
 		id = "bot-profile-top",
 		w_full = true,
+		relative = true,
+		items = "center",
 		gap = "$space.3",
-		ui.row {
-			w_full = true,
-			items = "center",
-			gap = "$space.4",
-			px = "$space.2",
-			hue.Dot {
+		PanelHome.Face {
+			id = "bot-face",
+			label = function(): string
+				local o = bot()
+				return locale.s("bots.profile.edit", { name = if o then o.name else "" })
+			end,
+			on_click = function()
+				actions.settings(id)
+			end,
+			face = hue.Dot {
 				hue = function(): number?
 					local o = bot()
 					return o and o.hue
 				end,
 				size = 10,
-				w = hue.GRID_FACE[3],
+				w = hue.GRID_FACE[2],
 				pulse = function(): boolean
 					return crew:get().working > 0 and not paused()
 				end,
@@ -884,82 +891,85 @@ local Profile = ui.component(function(props: { bot: string }): Node
 					return hue.orchestrator_face(chats:get()[id], needs:get(), crew:get().working)
 				end,
 			},
-			ui.column {
-				grow = 1,
-				min_w = 0,
-				gap = "$zeron.space.hair",
-				ds.FadeText {
-					function(): string
-						local o = bot()
-						return if o then o.name else ""
-					end,
-					id = "orch-name",
-					style = "heading",
-					tone = "primary",
-					w_full = true,
-					min_w = 0,
-				},
-				ds.Text {
-					function(): string
-						return locale.s(`bots.profile.status.{standing:get()}`)
-					end,
-					id = "bot-status",
-					style = "caption",
-					-- (Waiting on you is the one to act on: the accent.)
-					tone = function(): string
-						local st = standing:get()
-						return if st == "waiting" then "accent" elseif st == "working" then "secondary" else "tertiary"
-					end :: any,
-				},
+		},
+		ui.column {
+			w_full = true,
+			items = "center",
+			gap = "$zeron.space.hair",
+			ds.Text {
+				function(): string
+					local o = bot()
+					return if o then o.name else ""
+				end,
+				id = "orch-name",
+				style = "heading",
+				tone = "primary",
+				align = "center",
+				wrap = "balance",
+				w_full = true,
 			},
-			ui.row {
-				items = "center",
-				gap = "$space.1",
-				shrink = 0,
-				-- Paused: a word to resume it by; else its pause, a glyph.
-				ui.presence(function(): string
-					return if paused() then "paused" else "running"
-				end, function(kind: string): Node
-					if kind == "paused" then
-						return ds.Button {
-							ds.Icon { name = "action-play", size = "sm" },
-							ui.t("orch.page.resume") :: any,
-							id = "orch-pause",
-							tone = "secondary",
-							size = "xs",
-							tooltip = locale.s(if crewed(id) then "orch.page.resume_tip" else "bots.page.resume_tip"),
-							on_click = toggle_paused,
-						}
-					end
-					return ds.IconButton {
+			ds.Text {
+				function(): string
+					return locale.s(`bots.profile.status.{standing:get()}`)
+				end,
+				id = "bot-status",
+				style = "caption",
+				align = "center",
+				-- (Waiting on you is the one to act on: the accent.)
+				tone = function(): string
+					local st = standing:get()
+					return if st == "waiting" then "accent" elseif st == "working" then "secondary" else "tertiary"
+				end :: any,
+			},
+		},
+		ui.show(
+			function(): boolean
+				return goal() ~= ""
+			end,
+			ds.Text {
+				goal,
+				id = "orch-goal",
+				style = "body",
+				tone = "secondary",
+				align = "center",
+				wrap = "balance",
+				w_full = true,
+				px = "$space.2",
+			}
+		),
+		-- Paused: a word to resume it by; else its pause, a glyph.
+		ui.row {
+			absolute = true,
+			top = 0,
+			inset_end = 0,
+			ui.presence(function(): string
+				return if paused() then "paused" else "running"
+			end, function(kind: string): Node
+				if kind == "paused" then
+					return ds.Button {
+						ds.Icon { name = "action-play", size = "sm" },
+						ui.t("orch.page.resume") :: any,
 						id = "orch-pause",
-						icon = "action-pause",
-						label = ui.t("orch.page.pause") :: any,
-						tooltip = function(): string
-							return locale.s(if crewed(id) then "orch.page.pause_tip" else "bots.page.pause_tip")
-						end,
-						tooltip_side = "bottom",
-						size = "sm",
-						tone = "quiet",
+						tone = "secondary",
+						size = "xs",
+						tooltip = locale.s(if crewed(id) then "orch.page.resume_tip" else "bots.page.resume_tip"),
 						on_click = toggle_paused,
 					}
-				end, { shrink = 0 }),
-				ds.IconButton {
-					id = "orch-settings",
-					icon = "settings",
-					label = ui.t("orch.page.settings") :: any,
+				end
+				return ds.IconButton {
+					id = "orch-pause",
+					icon = "action-pause",
+					label = ui.t("orch.page.pause") :: any,
+					tooltip = function(): string
+						return locale.s(if crewed(id) then "orch.page.pause_tip" else "bots.page.pause_tip")
+					end,
 					tooltip_side = "bottom",
 					size = "sm",
 					tone = "quiet",
-					on_click = function()
-						actions.settings(id)
-					end,
-				},
-			},
+					on_click = toggle_paused,
+				}
+			end, { shrink = 0 }),
 		},
-		ui.show(function(): boolean
-			return goal() ~= ""
-		end, line(goal, "orch-goal")),
 	}
 
 	-- A bot's (no Tasks to hold them): what it needs from you, Needs you's

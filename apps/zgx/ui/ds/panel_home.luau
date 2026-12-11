@@ -164,6 +164,64 @@ function M.Action(
 	}
 end
 
+-- A face that edits what it's the face of: the face as a button, a pen on
+-- its corner under the pointer or the keys, its name and tooltip saying so.
+local PEN = "$zeron.icon_button.sm"
+function M.Face(props: {
+	face: Node,
+	label: string | Message | () -> string,
+	on_click: () -> (),
+	id: string?,
+}): Node
+	local hovered = ui.use_state(false)
+	local focused = ui.use_state(false)
+	return ui.button {
+		id = props.id,
+		label = props.label :: any,
+		tooltip = Tooltip { props.label :: any },
+		relative = true,
+		shrink = 0,
+		p = 0,
+		rounded = "$radius.lg",
+		focus = control.ring,
+		cursor = "pointer",
+		on_hover = function(inside: boolean)
+			hovered:set(inside)
+		end,
+		on_focus = function()
+			focused:set(true)
+		end,
+		on_blur = function()
+			focused:set(false)
+		end,
+		on_click = props.on_click,
+		props.face,
+		ui.row {
+			absolute = true,
+			bottom = 0,
+			inset_end = 0,
+			w = PEN,
+			h = PEN,
+			items = "center",
+			justify = "center",
+			rounded = "$radius.full",
+			bg = "$surface.raised",
+			border = control.HAIRLINE,
+			border_color = "$border.subtle",
+			color = "$text.secondary",
+			aria_hidden = true,
+			pointer_events = "none",
+			opacity = ui.tween(
+				ui.computed(function(): number
+					return if hovered:get() or focused:get() then 1 else 0
+				end),
+				motion.hover()
+			),
+			Icon { name = "pen", size = "sm" },
+		},
+	}
+end
+
 export type LaneGroup = { key: string, name: string, kind: "project" | "device", hue: string?, src: string?, emoji: string?, here: boolean?, cloud: boolean? }
 export type Lane = {
 	id: string,

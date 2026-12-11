@@ -18,7 +18,7 @@ local function open(): any
 	settle(app)
 	app:click('#titlebar >> role:button "Panel"')
 	settle(app)
-	app:click("#orch-settings")
+	app:click("#bot-face")
 	settle(app)
 	-- (Its Crew group, scrolled to.)
 	app:scroll("#orch-settings-scroll", 3000)

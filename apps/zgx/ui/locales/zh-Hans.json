@@ -5670,7 +5670,8 @@
         "crew": "{n, plural, other {编排时在 {machines} 上最多同时运行 # 个线程。}}",
         "crew_any": "编排时在 {machines} 上运行，线程数不限。",
         "asks": "写入 {names} 前会先询问你。"
-      }
+      },
+      "edit": "编辑 {name}"
     }
   }
 }

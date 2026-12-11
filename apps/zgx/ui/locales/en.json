@@ -5668,7 +5668,8 @@
         "crew": "{n, plural, one {Up to # thread at once on {machines} when it orchestrates.} other {Up to # threads at once on {machines} when it orchestrates.}}",
         "crew_any": "Any number of threads on {machines} when it orchestrates.",
         "asks": "Asks you before it writes to {names}."
-      }
+      },
+      "edit": "Edit {name}"
     }
   }
 }

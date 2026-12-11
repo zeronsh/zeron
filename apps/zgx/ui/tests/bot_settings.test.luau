@@ -17,14 +17,14 @@ local function shown(app: any, sel: string): boolean
 	return string.find(first, " hidden", 1, true) == nil
 end
 
--- Vigie's page, its settings open from its profile's gear.
+-- Vigie's page, its settings open from its profile's face.
 local function open(): any
 	local app = mount("bot_fixture.luau")
 	app:resize(1440, 900)
 	settle(app)
 	app:click('#titlebar >> role:button "Panel"')
 	settle(app)
-	app:click("#orch-settings")
+	app:click("#bot-face")
 	settle(app)
 	return app
 end
